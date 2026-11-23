@@ -1,7 +1,7 @@
-plugin "../../../plugins/audio-player" as AudioPlayer
+plugin "../../../plugins/music-player" as MusicPlayer
 
 app MusicArchetype {
-    let player = AudioPlayer()
+    let player = MusicPlayer()
     let trackUrl = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
     state playbackChanged: Bool = false
     state trackEnded: Bool = false
@@ -39,11 +39,14 @@ app MusicArchetype {
                         player.play()
                         message = "Playing"
                     } catch {
-                        case AudioPlayer.AudioPlayerError.invalidUrl {
+                        case MusicPlayer.MusicPlayerError.invalidUrl {
                             message = "The track URL is invalid."
                         }
-                        case AudioPlayer.AudioPlayerError.playbackFailed(error) {
+                        case MusicPlayer.MusicPlayerError.playbackFailed(error) {
                             message = error
+                        }
+                        else {
+                            message = "Playback error occurred."
                         }
                     }
                 }

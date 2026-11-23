@@ -63,11 +63,6 @@ pub struct PluginSummary {
 /// package's own README.
 pub const PLUGIN_SUMMARIES: &[PluginSummary] = &[
     PluginSummary {
-        id: "dev.nexa.audio-player",
-        display_name: "Audio Player",
-        capabilities: "Background audio streaming, lock screen playback controls",
-    },
-    PluginSummary {
         id: "dev.nexa.biometrics",
         display_name: "Biometrics",
         capabilities: "Face ID, Touch ID, and Android BiometricPrompt",
@@ -116,6 +111,11 @@ pub const PLUGIN_SUMMARIES: &[PluginSummary] = &[
         id: "dev.nexa.mmkv",
         display_name: "MMKV",
         capabilities: "High-speed memory-mapped key-value storage",
+    },
+    PluginSummary {
+        id: "dev.nexa.music-player",
+        display_name: "Music Player",
+        capabilities: "Background audio playback, queue management, lock screen controls",
     },
     PluginSummary {
         id: "dev.nexa.notifications",
