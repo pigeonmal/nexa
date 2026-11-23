@@ -554,10 +554,11 @@ fn render_swift_instance_events(
             .filter(|i| i.kind == InterfaceKind::NativeClass)
         {
             for event in &interface.events {
-                if !event
-                    .parameters
-                    .iter()
-                    .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
+                if event.return_type.is_some()
+                    || !event
+                        .parameters
+                        .iter()
+                        .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
                 {
                     continue;
                 }
@@ -631,10 +632,11 @@ fn render_swift_components(
                 .iter()
                 .all(|property| supported_runtime_value_type(&plan, &property.ty))
                 || !interface.events.iter().all(|event| {
-                    event
-                        .parameters
-                        .iter()
-                        .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
+                    event.return_type.is_none()
+                        && event
+                            .parameters
+                            .iter()
+                            .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
                 })
             {
                 continue;
@@ -831,10 +833,11 @@ fn render_kotlin_instance_events(
             .filter(|i| i.kind == InterfaceKind::NativeClass)
         {
             for event in &interface.events {
-                if !event
-                    .parameters
-                    .iter()
-                    .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
+                if event.return_type.is_some()
+                    || !event
+                        .parameters
+                        .iter()
+                        .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
                 {
                     continue;
                 }
@@ -888,10 +891,11 @@ fn render_kotlin_components(
                 .iter()
                 .all(|property| supported_runtime_value_type(&plan, &property.ty))
                 || !interface.events.iter().all(|event| {
-                    event
-                        .parameters
-                        .iter()
-                        .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
+                    event.return_type.is_none()
+                        && event
+                            .parameters
+                            .iter()
+                            .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
                 })
             {
                 continue;

@@ -430,13 +430,18 @@ pub(super) fn collect_plugin_signatures(
                                 .map_err(|message| CompileError::new(plugin.span, message))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
+                    let return_type = match &event.return_type {
+                        Some(ty) => plugin_type(&plugin.namespace, ty, false, &[])
+                            .map_err(|message| CompileError::new(plugin.span, message))?,
+                        None => Type::Void,
+                    };
                     signatures.insert(
                         key,
                         FunctionSignature {
                             parameters,
                             type_parameters: Vec::new(),
-                            return_type: Type::Void,
-                            is_async: false,
+                            return_type,
+                            is_async: event.is_async,
                             is_throwing: false,
                             receiver: Some(Type::Plugin {
                                 namespace: plugin.namespace.clone(),

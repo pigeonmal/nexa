@@ -11,6 +11,11 @@ app MusicArchetype {
 
     body {
         OnAppear {
+            player.resolveStream { trackId ->
+                // Custom stream resolver in pure Nexa:
+                // When an unresolvable track ID is encountered, fetch its stream URL dynamically.
+                return trackUrl
+            }
             player.stateChanged { current ->
                 playbackChanged = true
                 message = "Playback state updated"

@@ -3272,7 +3272,7 @@ impl Parser {
             self.cursor = parameter_start;
             parameters.clear();
         }
-        let actions = self.statements_after_open(false, true)?;
+        let actions = self.statements_after_open(true, true)?;
         Ok((parameters, actions))
     }
 

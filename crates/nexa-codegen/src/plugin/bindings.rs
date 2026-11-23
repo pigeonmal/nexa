@@ -614,10 +614,36 @@ fn event_callback_type(event: &BridgeEvent, swift: bool) -> String {
             .join(", ")
     };
     let callback = if swift {
-        if parameters.is_empty() {
+        if let Some(ref return_type) = event.return_type {
+            let ret = swift_type(return_type);
+            if event.is_async {
+                if parameters.is_empty() {
+                    format!("@Sendable () async -> {ret}")
+                } else {
+                    format!("@Sendable ({parameters}) async -> {ret}")
+                }
+            } else if parameters.is_empty() {
+                format!("@Sendable () -> {ret}")
+            } else {
+                format!("@Sendable ({parameters}) -> {ret}")
+            }
+        } else if parameters.is_empty() {
             "() -> Void".to_owned()
         } else {
             format!("({parameters}) -> Void")
+        }
+    } else if let Some(ref return_type) = event.return_type {
+        let ret = kotlin_type(return_type);
+        if event.is_async {
+            if parameters.is_empty() {
+                format!("suspend () -> {ret}")
+            } else {
+                format!("suspend ({parameters}) -> {ret}")
+            }
+        } else if parameters.is_empty() {
+            format!("() -> {ret}")
+        } else {
+            format!("({parameters}) -> {ret}")
         }
     } else if parameters.is_empty() {
         "() -> Unit".to_owned()
@@ -1122,40 +1148,18 @@ fn kotlin_property(property: &BridgeProperty) -> String {
 }
 
 fn swift_event(event: &BridgeEvent) -> String {
-    let parameters = event
-        .parameters
-        .iter()
-        .map(|parameter| swift_type(&parameter.ty))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let callback = if parameters.is_empty() {
-        "() -> Void".to_owned()
-    } else {
-        format!("({parameters}) -> Void")
-    };
     format!(
-        "var {}: ({})? {{ get set }}",
+        "var {}: {}? {{ get set }}",
         nexa_plugin_idl::event_callback_property(&event.name),
-        callback
+        event_callback_type(event, true)
     )
 }
 
 fn kotlin_event(event: &BridgeEvent) -> String {
-    let parameters = event
-        .parameters
-        .iter()
-        .map(|parameter| kotlin_type(&parameter.ty))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let callback = if parameters.is_empty() {
-        "() -> Unit".to_owned()
-    } else {
-        format!("({parameters}) -> Unit")
-    };
     format!(
-        "var {}: ({})?",
+        "var {}: {}?",
         nexa_plugin_idl::event_callback_property(&event.name),
-        callback
+        event_callback_type(event, false)
     )
 }
 

@@ -1620,6 +1620,15 @@ fn render_pop_to_root(depth: usize, out: &mut SourceWriter) {
 }
 
 pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceWriter) {
+    render_actions_with_label(actions, depth, None, out);
+}
+
+pub(crate) fn render_actions_with_label(
+    actions: &[Action],
+    depth: usize,
+    return_label: Option<&str>,
+    out: &mut SourceWriter,
+) {
     for action in actions {
         match action {
             Action::Expression(value) => {
@@ -1894,7 +1903,11 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
                 );
             }
             Action::Return { value } => {
-                out.line_at(depth, format_args!("return {}", expression(value)));
+                if let Some(label) = return_label {
+                    out.line_at(depth, format_args!("return@{label} {}", expression(value)));
+                } else {
+                    out.line_at(depth, format_args!("return {}", expression(value)));
+                }
             }
             Action::Assign { name, value } => {
                 out.line_at(
@@ -1939,7 +1952,7 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
                     out.push_str(" ->");
                 }
                 out.push('\n');
-                render_actions(actions, depth + 1, out);
+                render_actions_with_label(actions, depth + 1, Some(property), out);
                 indent(out, depth);
                 out.push_str("}\n");
             }
@@ -2092,11 +2105,11 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
                 else_branch,
             } => {
                 out.line_at(depth, format_args!("if ({}) {{", expression(condition)));
-                render_actions(then_branch, depth + 1, out);
+                render_actions_with_label(then_branch, depth + 1, return_label, out);
                 if let Some(else_branch) = else_branch {
                     indent(out, depth);
                     out.push_str("} else {\n");
-                    render_actions(else_branch, depth + 1, out);
+                    render_actions_with_label(else_branch, depth + 1, return_label, out);
                 }
                 indent(out, depth);
                 out.push_str("}\n");
@@ -2150,8 +2163,8 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
             } => {
                 indent(out, depth);
                 out.push_str("try {\n");
-                render_actions(body, depth + 1, out);
-                render_kotlin_error_catches(error_catches, catch_body.as_deref(), depth, out);
+                render_actions_with_label(body, depth + 1, return_label, out);
+                render_kotlin_error_catches(error_catches, catch_body.as_deref(), depth, return_label, out);
             }
             Action::Break => {
                 indent(out, depth);
@@ -2226,6 +2239,7 @@ fn render_kotlin_error_catches(
     catches: &[ErrorCatchArm],
     catch_all: Option<&[Action]>,
     depth: usize,
+    return_label: Option<&str>,
     out: &mut SourceWriter,
 ) {
     indent(out, depth);
@@ -2236,7 +2250,7 @@ fn render_kotlin_error_catches(
     if catches.is_empty() {
         out.push_str("} catch (_: Exception) {\n");
         if let Some(catch_all) = catch_all {
-            render_actions(catch_all, depth + 1, out);
+            render_actions_with_label(catch_all, depth + 1, return_label, out);
         }
         indent(out, depth);
         out.push_str("}\n");
@@ -2259,14 +2273,14 @@ fn render_kotlin_error_catches(
                 );
             }
         }
-        render_actions(&arm.body, depth + 3, out);
+        render_actions_with_label(&arm.body, depth + 3, return_label, out);
         indent(out, depth + 2);
         out.push_str("}\n");
     }
     indent(out, depth + 2);
     out.push_str("else -> {\n");
     if let Some(catch_all) = catch_all {
-        render_actions(catch_all, depth + 3, out);
+        render_actions_with_label(catch_all, depth + 3, return_label, out);
     } else {
         indent(out, depth + 3);
         out.push_str("throw error\n");
@@ -2818,6 +2832,32 @@ mod tests {
         assert_eq!(
             output.as_str(),
             "nexa_player.onProgressChanged = { nexa_position, nexa_duration ->\n    nexa_latest = nexa_position\n}\n"
+        );
+    }
+
+    #[test]
+    fn renders_returning_native_event_handler_on_its_instance() {
+        let actions = [Action::NativeEventSubscribe {
+            receiver: Expr::State(
+                "player".to_owned(),
+                Type::Plugin {
+                    namespace: "MusicPlayer".to_owned(),
+                    name: "MusicPlayer".to_owned(),
+                },
+            ),
+            property: "onResolveStream".to_owned(),
+            parameters: vec!["trackId".to_owned()],
+            actions: vec![Action::Return {
+                value: Expr::String("https://example.com/audio.mp3".to_owned()),
+            }],
+        }];
+        let mut output = SourceWriter::new();
+
+        render_actions(&actions, 0, &mut output);
+
+        assert_eq!(
+            output.as_str(),
+            "nexa_player.onResolveStream = { nexa_trackId ->\n    return@onResolveStream \"https://example.com/audio.mp3\"\n}\n"
         );
     }
 

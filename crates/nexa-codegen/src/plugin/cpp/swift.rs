@@ -345,7 +345,12 @@ fn swift_cpp_event_callback_type(event: &BridgeEvent) -> String {
         .map(|parameter| swift_cpp_value_type(&parameter.ty).expect("validated event type"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("({parameters}) -> Void")
+    if let Some(ref return_type) = event.return_type {
+        let ret = swift_cpp_value_type(return_type).expect("validated return type");
+        format!("({parameters}) -> {ret}")
+    } else {
+        format!("({parameters}) -> Void")
+    }
 }
 
 fn swift_cpp_event_token(

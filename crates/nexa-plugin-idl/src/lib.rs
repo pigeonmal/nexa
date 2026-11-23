@@ -92,6 +92,8 @@ pub struct Property {
 pub struct Event {
     pub name: String,
     pub parameters: Vec<Parameter>,
+    pub return_type: Option<TypeRef>,
+    pub is_async: bool,
 }
 
 /// Returns the generated native callback property name for an IDL event.
@@ -993,13 +995,25 @@ impl Parser {
 
     fn parse_event(&mut self, owner: &str) -> Result<Event, String> {
         let documentation = self.take_documentation();
+        let is_async = self.consume_identifier("async");
         self.expect_identifier("event")?;
         let name = self.expect_name("event name")?;
         let path = format!("interface:{owner}.event:{name}");
         self.record_documentation(path.clone(), documentation);
         let parameters = self.parse_parameters(&format!("{path}.parameter"))?;
+        let return_type = if self.consume(TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let is_async = is_async || return_type.is_some();
         self.consume(TokenKind::Semicolon);
-        Ok(Event { name, parameters })
+        Ok(Event {
+            name,
+            parameters,
+            return_type,
+            is_async,
+        })
     }
 
     fn parse_parameters(&mut self, path: &str) -> Result<Vec<Parameter>, String> {
@@ -2244,5 +2258,20 @@ mod type_parameter_tests {
         let method = &idl.interfaces[0].methods[0];
         assert_eq!(method.row_type_parameters, vec!["T"]);
         assert_eq!(method.row_error_case.as_deref(), Some("invalidValue"));
+    }
+
+    #[test]
+    fn parses_event_with_return_type() {
+        let idl = parse(
+            "native class Player {\n    event resolveStream(trackId: String) -> String?\n}\n",
+        )
+        .expect("event with return type should parse");
+        let event = &idl.interfaces[0].events[0];
+        assert_eq!(event.name, "resolveStream");
+        assert_eq!(event.parameters.len(), 1);
+        assert_eq!(event.parameters[0].name, "trackId");
+        assert_eq!(event.return_type.as_ref().map(|t| t.name.as_str()), Some("String"));
+        assert!(event.return_type.as_ref().unwrap().optional);
+        assert!(event.is_async);
     }
 }
