@@ -597,6 +597,59 @@ fn render_swift_instance_events(
             }
         }
     }
+    out.push_str("        return false\n    }\n\n    static func subscribeReturningInstanceEvent(receiver: Any, property: String, handler: @escaping (@Sendable ([Any]) async throws -> Any?)) -> Bool {\n");
+    for (namespace, contract) in plugins {
+        let plan = BridgePlan::validate_swift_contract(contract)?;
+        for interface in plan
+            .interfaces
+            .iter()
+            .filter(|i| i.kind == InterfaceKind::NativeClass)
+        {
+            for event in &interface.events {
+                let Some(return_type) = &event.return_type else {
+                    continue;
+                };
+                if !event
+                    .parameters
+                    .iter()
+                    .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
+                    || !supported_runtime_value_type(&plan, return_type)
+                {
+                    continue;
+                }
+                let property = nexa_plugin_idl::event_callback_property(&event.name);
+                out.push_str(&format!(
+                    "        if property == \"{}\", let nexaReceiver = receiver as? {} {{\n            nexaReceiver.{} = {{",
+                    swift_escape(&property), interface.name, property
+                ));
+                for (index, _) in event.parameters.iter().enumerate() {
+                    out.push_str(&format!(" nexaEvent{index}"));
+                    if index + 1 < event.parameters.len() {
+                        out.push(',');
+                    }
+                }
+                if !event.parameters.is_empty() {
+                    out.push_str(" in");
+                }
+                out.push_str("\n                var nexaArgs: [Any] = []\n");
+                for (index, parameter) in event.parameters.iter().enumerate() {
+                    let encoded = swift_encode_dev_value(
+                        &plan,
+                        &parameter.ty,
+                        &format!("nexaEvent{index}"),
+                        namespace,
+                        0,
+                    )
+                    .ok_or_else(|| "unsupported Dev event value type".to_owned())?;
+                    out.push_str(&format!("                nexaArgs.append({encoded})\n"));
+                }
+                let decoder = swift_decoder(return_type);
+                out.push_str(&format!(
+                    "                let nexaRaw = try? await handler(nexaArgs)\n                return Self.{decoder}(nexaRaw)\n            }}\n            return true\n        }}\n"
+                ));
+            }
+        }
+    }
     out.push_str("        return false\n    }\n\n    static func clearInstanceEvent(receiver: Any, property: String) -> Bool {\n");
     for (_namespace, contract) in plugins {
         let plan = BridgePlan::validate_swift_contract(contract)?;
@@ -867,6 +920,57 @@ fn render_kotlin_instance_events(
                     .ok_or_else(|| "unsupported Dev event value type".to_owned())?;
                 out.push_str(&encoded.join(", "));
                 out.push_str(")) }\n            return true\n        }\n");
+            }
+        }
+    }
+    out.push_str("        return false\n    }\n\n    fun subscribeReturningInstanceEvent(receiver: Any, property: String, handler: suspend (List<Any>) -> Any?): Boolean {\n");
+    for (namespace, contract) in plugins {
+        let plan = BridgePlan::validate_kotlin_contract(contract)?;
+        for interface in plan
+            .interfaces
+            .iter()
+            .filter(|i| i.kind == InterfaceKind::NativeClass)
+        {
+            for event in &interface.events {
+                let Some(return_type) = &event.return_type else {
+                    continue;
+                };
+                if !event
+                    .parameters
+                    .iter()
+                    .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
+                    || !supported_runtime_value_type(&plan, return_type)
+                {
+                    continue;
+                }
+                let property = nexa_plugin_idl::event_callback_property(&event.name);
+                out.push_str(&format!("        if (property == \"{}\" && receiver is {}) {{\n            receiver.{} = {{", kotlin_escape(&property), interface.name, property));
+                for (index, _) in event.parameters.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&format!("nexaEvent{index}"));
+                }
+                out.push_str(" ->\n                val nexaArgs = listOf<Any>(");
+                let encoded = event
+                    .parameters
+                    .iter()
+                    .enumerate()
+                    .map(|(index, parameter)| {
+                        kotlin_encode_dev_value(
+                            &plan,
+                            &parameter.ty,
+                            &format!("nexaEvent{index}"),
+                            namespace,
+                            0,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| "unsupported Dev event value type".to_owned())?;
+                out.push_str(&encoded.join(", "));
+                out.push_str(")\n                val nexaRaw = handler(nexaArgs)\n");
+                let decoder = kotlin_dev_decoder(return_type);
+                out.push_str(&format!("                {decoder}\n            }}\n            return true\n        }}\n"));
             }
         }
     }
@@ -3582,6 +3686,21 @@ fn swift_decoder(ty: &BridgeType) -> &'static str {
     }
 }
 
+fn kotlin_dev_decoder(ty: &BridgeType) -> String {
+    match ty {
+        BridgeType::Scalar(BridgeScalar::String) => "(nexaRaw as? String) ?: \"\"".to_owned(),
+        BridgeType::Scalar(BridgeScalar::Bool) => "(nexaRaw as? Boolean) ?: false".to_owned(),
+        BridgeType::Scalar(BridgeScalar::Bytes | BridgeScalar::BufferView) => "(decodeBytes(nexaRaw)) ?: ByteArray(0)".to_owned(),
+        BridgeType::Optional(inner) => match inner.as_ref() {
+            BridgeType::Scalar(BridgeScalar::String) => "decodeOptionalString(nexaRaw)".to_owned(),
+            BridgeType::Scalar(BridgeScalar::Bool) => "decodeOptionalBool(nexaRaw)".to_owned(),
+            BridgeType::Scalar(BridgeScalar::Bytes) => "decodeOptionalBytes(nexaRaw)".to_owned(),
+            _ => format!("decodeOptionalString(nexaRaw) as? {}", ty.kotlin_type()),
+        },
+        _ => format!("nexaRaw as? {}", ty.kotlin_type()),
+    }
+}
+
 fn swift_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -4317,5 +4436,33 @@ mod tests {
         assert!(kotlin.contains("nexaReceiver.currentSource()"));
         assert!(kotlin.contains("dev.nexa.core.NexaComponentRefError.NotAttached"));
         assert!(kotlin.contains("dev.nexa.core.NexaComponentRefError.Failure<*>"));
+    }
+
+    #[test]
+    fn returning_instance_events_are_supported_by_both_dev_bridges() {
+        let contracts = vec![(
+            "MusicPlayer".to_owned(),
+            nexa_plugin_idl::parse(
+                r#"
+                native class MusicPlayer {
+                    event ended()
+                    event resolveStream(trackId: String) -> String?
+                }
+                "#,
+            )
+            .expect("parse MusicPlayer contract"),
+        )];
+
+        let swift = swift(&contracts).expect("render Swift Dev bridge");
+        assert!(swift.contains("static func subscribeReturningInstanceEvent"));
+        assert!(swift.contains("if property == \"onResolveStream\", let nexaReceiver = receiver as? MusicPlayer"));
+        assert!(swift.contains("nexaReceiver.onResolveStream = { nexaEvent0 in"));
+        assert!(swift.contains("Self.decodeOptionalString(nexaRaw)"));
+
+        let kotlin = kotlin(&contracts).expect("render Kotlin Dev bridge");
+        assert!(kotlin.contains("fun subscribeReturningInstanceEvent"));
+        assert!(kotlin.contains("if (property == \"onResolveStream\" && receiver is MusicPlayer)"));
+        assert!(kotlin.contains("receiver.onResolveStream = {nexaEvent0 ->"));
+        assert!(kotlin.contains("decodeOptionalString(nexaRaw)"));
     }
 }
