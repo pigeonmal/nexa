@@ -1,0 +1,12 @@
+component BallDot(ball: Ball) {
+    body {
+        when ball.colorIndex {
+            0: { Shape(shape: Circle, width: ball.diameter, height: ball.diameter, fill: "#E64B73", offsetX: ball.x, offsetY: ball.y) }
+            1: { Shape(shape: Circle, width: ball.diameter, height: ball.diameter, fill: "#E347A7", offsetX: ball.x, offsetY: ball.y) }
+            2: { Shape(shape: Circle, width: ball.diameter, height: ball.diameter, fill: "#FFD15A", offsetX: ball.x, offsetY: ball.y) }
+            3: { Shape(shape: Circle, width: ball.diameter, height: ball.diameter, fill: "#16C6A7", offsetX: ball.x, offsetY: ball.y) }
+            4: { Shape(shape: Circle, width: ball.diameter, height: ball.diameter, fill: "#138FB3", offsetX: ball.x, offsetY: ball.y) }
+            else: { Shape(shape: Circle, width: ball.diameter, height: ball.diameter, fill: "#9660DA", offsetX: ball.x, offsetY: ball.y) }
+        }
+    }
+}

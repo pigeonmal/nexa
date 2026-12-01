@@ -28,6 +28,7 @@ fn base_module(body: Vec<Node>) -> Module {
                 ty: NumericType::Int32,
             },
             mutable: true,
+            derived: false,
         }],
         screens: Vec::new(),
         components: Vec::new(),
@@ -102,6 +103,7 @@ fn multi_step_patch_sequence_matches_each_full_module_revision() {
                 ty: Type::Bool,
                 initial: Expr::Bool(true),
                 mutable: true,
+                derived: false,
             });
             m
         },
@@ -112,12 +114,16 @@ fn multi_step_patch_sequence_matches_each_full_module_revision() {
                 id: ScreenId(1),
                 name: "Details".to_owned(),
                 parameters: vec![],
+                return_type: None,
                 states: vec![],
                 body: vec![text("Details Screen Content")],
                 status_bar: None,
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: None,
             });
             m
         },

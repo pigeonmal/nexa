@@ -455,6 +455,7 @@ pub enum ThemeTokenValue {
 pub struct ScreenDecl {
     pub name: String,
     pub parameters: Vec<FunctionParameter>,
+    pub return_type: Option<TypeSyntax>,
     pub states: Vec<StateDecl>,
     pub body: Vec<Node>,
     pub span: Span,
@@ -490,6 +491,7 @@ pub struct StateDecl {
     pub ty: Option<TypeSyntax>,
     pub initial: Expr,
     pub mutable: bool,
+    pub derived: bool,
     pub span: Span,
     pub source_file: Option<String>,
 }
@@ -597,6 +599,8 @@ pub enum ChildBody {
     },
     /// FastList row bindings plus row body.
     Rows(ListRows),
+    /// Collection iteration bindings plus body for native child repetition.
+    ForEachRows(ListRows),
 }
 
 /// FastList row closure: validated source, bindings, and row body.
@@ -682,14 +686,6 @@ pub struct TabDecl {
     pub icon: Option<Expr>,
     pub badge: Option<Expr>,
     pub role: Option<Expr>,
-    /// Native title for the destination's navigation stack.
-    pub navigation_title: Option<Expr>,
-    /// Requests the platform's large navigation title presentation.
-    pub large_title: Option<Expr>,
-    /// Optional text state that a native navigation search field edits.
-    pub searchable: Option<Expr>,
-    /// Placeholder shown by the search field rendered for a searchable tab.
-    pub search_prompt: Option<Expr>,
     pub children: Vec<Node>,
     pub span: Span,
 }

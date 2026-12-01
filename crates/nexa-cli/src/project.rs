@@ -946,6 +946,10 @@ const IOS_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
 
 const ANDROID_DEV_RUNTIME_TEST: &str =
     include_str!("../../../runtime/android/tests/NexaDevPatchTest.kt");
+const ANDROID_DEV_NAVIGATION_TEST: &str =
+    include_str!("../../../runtime/android/tests/NexaDevNavigationTest.kt");
+const ANDROID_DEV_BOTTOM_SHEET_TEST: &str =
+    include_str!("../../../runtime/android/tests/NexaBottomSheetTest.kt");
 
 const ANDROID_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
@@ -2271,7 +2275,7 @@ fn android_plan(
     let light_colors = nexa_codegen::design_system::kotlin_color_scheme(false);
     let default_colors = format!("if (isSystemInDarkTheme()) {dark_colors} else {light_colors}");
     let activity_surface = if project_features.uses_bottom_bar {
-        "Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent)"
+        "Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground)"
     } else {
         "Surface(modifier = Modifier.fillMaxSize())"
     };
@@ -2453,6 +2457,26 @@ fn android_plan(
             ),
         );
         plan = plan.with_file(
+            format!("android/app/src/test/java/{package_path}/NexaDevNavigationTest.kt"),
+            dev_runtime_source_with_fonts(
+                "NexaDevNavigationTest.kt",
+                ANDROID_DEV_NAVIGATION_TEST,
+                package,
+                module,
+                font_catalog,
+            ),
+        );
+        plan = plan.with_file(
+            format!("android/app/src/test/java/{package_path}/NexaBottomSheetTest.kt"),
+            dev_runtime_source_with_fonts(
+                "NexaBottomSheetTest.kt",
+                ANDROID_DEV_BOTTOM_SHEET_TEST,
+                package,
+                module,
+                font_catalog,
+            ),
+        );
+        plan = plan.with_file(
             "android/app/src/debug/AndroidManifest.xml",
             "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"><uses-permission android:name=\"android.permission.INTERNET\"/><application android:usesCleartextTraffic=\"true\"/></manifest>\n",
         );
@@ -2462,6 +2486,12 @@ fn android_plan(
         }
         plan = plan.with_removal(format!(
             "android/app/src/test/java/{package_path}/NexaDevPatchTest.kt"
+        ));
+        plan = plan.with_removal(format!(
+            "android/app/src/test/java/{package_path}/NexaDevNavigationTest.kt"
+        ));
+        plan = plan.with_removal(format!(
+            "android/app/src/test/java/{package_path}/NexaBottomSheetTest.kt"
         ));
         plan = plan.with_removal(format!("{source_directory}/NexaDevPluginBridge.kt"));
         plan = plan.with_removal("android/app/src/debug/AndroidManifest.xml");
@@ -3180,7 +3210,7 @@ mod tests {
     }
 
     #[test]
-    fn dev_android_projects_ship_the_patch_engine_with_its_jvm_tests() {
+    fn dev_android_projects_ship_runtime_logic_with_its_jvm_tests() {
         let mut config = super::config::ProjectConfig::from_defaults(&[], "PatchTests")
             .expect("resolve default project configuration");
         config.android_min_sdk = 24;
@@ -3221,7 +3251,50 @@ mod tests {
         assert!(test_source.contains("fun nestedSetBuildsCandidateWithoutMutatingBase()"));
         assert!(test_source.contains("fun duplicateAndAncestorPathsAreRejected()"));
         assert!(test_source.contains("fun screenScopedClassificationCollectsIndices()"));
+        assert!(test_source.contains("fun rootNavigationCommandsResolveToTheActiveNativeStack()"));
         assert!(!test_source.contains("__NEXA_PACKAGE__"));
+
+        let navigation_test_source = dev_runtime_source(
+            "NexaDevNavigationTest.kt",
+            super::ANDROID_DEV_NAVIGATION_TEST,
+            "dev.nexa.patchtests",
+            &module,
+        );
+        assert!(navigation_test_source.starts_with("package dev.nexa.patchtests"));
+        assert!(navigation_test_source.contains(
+            "fun popToRouteMatchesScreenPayloadOnSharedNativeDestinationAndKeepsLatestMatch()"
+        ));
+        assert!(navigation_test_source.contains("fun missingPopTargetDoesNotMutateTheStack()"));
+        assert!(!navigation_test_source.contains("__NEXA_PACKAGE__"));
+
+        let bottom_sheet_test_source = dev_runtime_source(
+            "NexaBottomSheetTest.kt",
+            super::ANDROID_DEV_BOTTOM_SHEET_TEST,
+            "dev.nexa.patchtests",
+            &module,
+        );
+        assert!(bottom_sheet_test_source.starts_with("package dev.nexa.patchtests"));
+        assert!(
+            bottom_sheet_test_source.contains(
+                "fun partialOnlyDetentCreatesValidSheetStateWithoutAllowingFullExpansion()"
+            )
+        );
+        assert!(
+            bottom_sheet_test_source
+                .contains("fun hiddenStateIsOnlyAllowedWhenDismissalIsEnabledOrPresentationEnds()")
+        );
+        assert!(!bottom_sheet_test_source.contains("__NEXA_PACKAGE__"));
+    }
+
+    #[test]
+    fn ios_dev_navigation_commands_resolve_the_root_sentinel_from_screen_context() {
+        let actions = include_str!("../../../runtime/ios/NexaDevActions.swift");
+
+        assert!(actions.contains("requested == \"app/root\""));
+        assert!(actions.contains("resolveCommandStackIdentity(push[\"navigator\"] as? String"));
+        assert!(
+            actions.contains("resolveCommandStackIdentity(popToRoute[\"navigator\"] as? String")
+        );
     }
 
     #[test]
@@ -3478,11 +3551,7 @@ mod tests {
         ));
         assert!(kotlin.contains("contentAlignment = Alignment.Center"));
         assert!(kotlin.contains("propagateMinConstraints = true"));
-        assert!(
-            kotlin.contains(
-                "val badge = (tab.opt(\"badge\") as? String)?.takeIf(String::isNotEmpty)"
-            )
-        );
+        assert!(kotlin.contains("?: (tab.opt(\"badge\") as? String)?.takeIf(String::isNotEmpty)"));
         assert!(!kotlin.contains("tab.optString(\"badge\")"));
         assert!(kotlin.contains("NexaPageIndicatorRow("));
         assert!(!kotlin.contains("nexaDevPageIndicator"));
@@ -3897,8 +3966,45 @@ mod tests {
 
     #[test]
     fn app_owned_native_resources_are_shared_across_route_lifetimes() {
-        let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plugins/video-player/tests/demo/RouteSharing.nx");
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/video-player");
+        if !plugin.join("plugin.config.nx").is_file() {
+            return;
+        }
+        let scratch = nexa_testkit::TempDir::new("nexa-route-sharing");
+        let entry = scratch.path().join("App.nx");
+        let plugin_path = serde_json::to_string(&plugin).expect("encode video player plugin path");
+        std::fs::write(
+            &entry,
+            format!(
+                r#"plugin {plugin_path} as VideoPlayer
+
+app VideoPlayerRouteSharing {{
+    let sharedPlayer = VideoPlayer()
+
+    screen Library {{
+        Column {{
+            Button("Play shared player") {{ sharedPlayer.play() }}
+            NavigationLink(destination: Details) {{ Text("Open details") }}
+        }}
+    }}
+
+    screen Details {{
+        NavigationTitle("Details")
+        Column {{
+            Button("Pause shared player") {{ sharedPlayer.pause() }}
+            Button("Return to library") {{ Navigation.back() }}
+        }}
+    }}
+
+    body {{
+        OnDisappear {{ sharedPlayer.dispose() }}
+        NavigationStack(root: Library)
+    }}
+}}
+"#
+            ),
+        )
+        .expect("write route-sharing plugin test app");
         let compilations =
             compile_file_with_warnings_for_targets(&entry, &[Target::Swift, Target::Kotlin])
                 .expect("route-sharing plugin test app should compile for both native targets");

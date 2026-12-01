@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "sourceLanguage": "en",
+  "strings": {
+    "+100": {
+      "source": "+100",
+      "translations": {}
+    },
+    "+50": {
+      "source": "+50",
+      "translations": {}
+    },
+    "Add 100 balls": {
+      "source": "Add 100 balls",
+      "translations": {}
+    },
+    "Add 50 balls": {
+      "source": "Add 50 balls",
+      "translations": {}
+    },
+    "Bouncing Balls": {
+      "source": "Bouncing Balls",
+      "translations": {}
+    },
+    "LIVE CIRCLE VIEWS": {
+      "source": "LIVE CIRCLE VIEWS",
+      "translations": {}
+    },
+    "NEXA · NATIVE RENDERING": {
+      "source": "NEXA · NATIVE RENDERING",
+      "translations": {}
+    },
+    "Pause": {
+      "source": "Pause",
+      "translations": {}
+    },
+    "Remove 100 balls": {
+      "source": "Remove 100 balls",
+      "translations": {}
+    },
+    "Remove 50 balls": {
+      "source": "Remove 50 balls",
+      "translations": {}
+    },
+    "Resume": {
+      "source": "Resume",
+      "translations": {}
+    },
+    "{count}": {
+      "source": "{count}",
+      "arguments": [
+        "count"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
+    "−100": {
+      "source": "−100",
+      "translations": {}
+    },
+    "−50": {
+      "source": "−50",
+      "translations": {}
+    }
+  }
+}

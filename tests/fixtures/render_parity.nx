@@ -48,6 +48,7 @@ app RenderParity {
     state refreshCount: Int32 = 0
     state pagePosition: Int32 = 0
     state canNavigate: Bool = true
+    state inlineSheetPresented: Bool = false
     state loading: Bool = false
     state disabled: Bool = true
     state inputFocusCallbackCount: Int32 = 0
@@ -61,17 +62,18 @@ app RenderParity {
 
     screen Main {
         let parityListRef = ComponentRef<FastList>()
-        let emailInputRef = ComponentRef<TextInput>()
         let sheetRef = ComponentRef<BottomSheet>()
         let controlledSheetRef = ComponentRef<BottomSheet>()
         StatusBar(style: Default, hidden: false, background: "#000000", navigationBarBackground: "#000000")
         Appearance(mode: "dark") {
             Column {
-                AppBottomBar(selected: selectedTab, tint: "#E11D48") {
-                    Tab(index: 0, label: "Controls", icon: Icons.system.tune, title: "Controls") {
-                        Toolbar(placement: Trailing) {
-                            Button("Toolbar action", accessibilityLabel: "Toolbar action") {
-                                toolbarActionCount = toolbarActionCount + 1
+                AppBottomBar(selected: selectedTab, tint: "#E11D48", hideWhenPushed: false, reselectToRoot: true, minimizeOnScroll: false) {
+                    Tab(index: 0, label: "Controls", icon: Icons.system.tune) {
+                        NavigationTitle("Controls") {
+                            Toolbar(placement: Trailing) {
+                                Button("Toolbar action", accessibilityLabel: "Toolbar action") {
+                                    toolbarActionCount = toolbarActionCount + 1
+                                }
                             }
                         }
                         Text("Toolbar actions: $toolbarActionCount", fontSize: 12)
@@ -95,6 +97,9 @@ app RenderParity {
                                 ParityCard(title: "Custom component") {
                                     Text("Projected content", fontSize: 12, color: "#A0A0A0")
                                 }
+                                ForEach(periods) { item, index in
+                                    Text(item)
+                                }
                                 Row(gap: 8, margin: Insets(top: 0), alignment: Center) {
                                     Text("Row layout")
                                     Icon(Icons.system.check_circle, size: 24, color: "#E11D48", description: "Completed")
@@ -108,6 +113,7 @@ app RenderParity {
                                 Divider(color: "#606060", thickness: 1)
                                 Shape(shape: Capsule, width: 28, height: 4, fill: "#E11D48", animation: Tween(duration: 0.2, easing: Linear))
                                 Shape(shape: Circle, width: 8, height: 8, fill: "#2563EB")
+                                Shape(shape: Circle, width: 8, height: 8, fill: "#2563EB", offsetX: 24, offsetY: 32)
                                 Shape(shape: Rounded(3), width: 16, height: 8, fill: "#7C3AED")
                                 Spacer(width: 8, height: 8)
                                 Row {
@@ -293,7 +299,8 @@ app RenderParity {
                         }
                     }
 
-                    Tab(index: 1, label: "Lists", icon: Icons.system.list, title: "Lists") {
+                    Tab(index: 1, label: "Lists", icon: Icons.system.list) {
+                        NavigationTitle("Lists")
                         Column(gap: 8) {
                             Text("Virtualized list", fontSize: 20, fontWeight: Semibold)
                             NavigationLink(destination: ListParameters) {
@@ -353,15 +360,19 @@ app RenderParity {
                                 index in
                                 Text("Grid row \(index)")
                             }
-                            FastList(sections: sectionItems) {
+                            FastList(sections: sectionItems, key: .self) {
                                 item, index, section in
                                 Text("Section \(section), row \(index): \(item)")
                             }.sectionHeader {
                                 Text("Sectioned list header")
                             }
-                            FastList(movableItems) {
+                            FastList(movableItems, key: .self) {
                                 item, index in
-                                Text(item)
+                                Text(
+                                    item,
+                                    accessibilityLabel: item,
+                                    accessibilityHint: "Row \(index + 1)"
+                                )
                             }.onMove {
                                 from, to ->
                                 movableItems.move(from, to)
@@ -369,7 +380,8 @@ app RenderParity {
                         }
                     }
 
-                    Tab(index: 2, label: "Workspace", icon: Icons.system.folder, title: "Workspace") {
+                    Tab(index: 2, label: "Workspace", icon: Icons.system.folder) {
+                        NavigationTitle("Workspace")
                         NavigationSplitView(detailVisible: detailVisible) {
                             Sidebar {
                                 Column(gap: 12, padding: 16) {
@@ -393,7 +405,8 @@ app RenderParity {
                         }
                     }
 
-                    Tab(index: 3, label: "Pages", icon: Icons.system.calendar, title: "Pages") {
+                    Tab(index: 3, label: "Pages", icon: Icons.system.calendar) {
+                        NavigationTitle("Pages")
                         PagePager(selected: selectedPage) {
                             Tab(index: 0) {
                                 Column(gap: 16, padding: 24) {
@@ -452,28 +465,56 @@ app RenderParity {
     }
 
     screen Detail {
+        state detailSearch: String = ""
+        OnFocus {
+            toolbarActionCount = toolbarActionCount
+        }
+        OnBlur {
+            toolbarActionCount = toolbarActionCount
+        }
+        NavigationTitle(
+            "Detail",
+            comment: "Detail screen title",
+            subtitle: "Parity detail",
+            mode: Inline,
+            alignment: Automatic,
+            searchable: detailSearch,
+            searchPrompt: "Search detail",
+            hideBackButton: false,
+            backTitle: "Back",
+            background: "#000000",
+            tint: "#FFFFFF"
+        )
         Column(gap: 12, padding: 16) {
             Button("Back to previous screen", style: Plain) { Navigation.back() }
             Text("Navigation destination", accessibilityLabel: "Navigation destination")
-            NavigationLink(destination: TextEntry) {
+            NavigationLink(destination: TextEntry, presentation: Sheet, detents: [0.5, 0.9]) {
                 Text("Open nested navigation screen", accessibilityLabel: "Open nested navigation screen")
+            }
+            Button("Show inline parity sheet") {
+                inlineSheetPresented = true
+            }
+            BottomSheet(isPresented: inlineSheetPresented, contentSized: true) {
+                Text("Inline parity sheet")
             }
         }
     }
 
     screen TextEntry {
+        let titleInputRef = ComponentRef<TextInput>()
+        NavigationTitle("Text entry")
         KeyboardAware(dismiss: Never, behavior: Stay, hideHorizontalScrollbar: false, hideVerticalScrollbar: false, focusedInputOffset: 4) {
             Column(gap: 12, padding: 16) {
                 Button("Back to previous screen", style: Plain) { Navigation.back() }
                 Text("Nested navigation destination", accessibilityLabel: "Nested navigation destination")
-                TextInput(value: title, placeholder: "Task title", keyboardType: Text, capitalization: None, comment: "Task title input", fontSize: 16, fontFamily: "Gilroy-Regular", textColor: "#FFFFFF", placeholderColor: "#888888", clearable: true).onChange {
+                TextInput(value: title, placeholder: "Task title", keyboardType: Text, capitalization: None, comment: "Task title input", fontSize: 16, fontFamily: "Gilroy-Regular", textColor: "#FFFFFF", placeholderColor: "#888888", clearable: true, ref: titleInputRef).onChange {
                     changed ->
                     title = changed
                 }
                 Text("Title: $title", fontSize: 12)
             }
             KeyboardToolbar {
-                Text("Keyboard toolbar actions")
+                Button("Dismiss keyboard") { titleInputRef.blur() }
             }
         }.onShow { event ->
             keyboardTransitionHeight = event.height
@@ -485,6 +526,7 @@ app RenderParity {
     }
 
     screen StyleParameters {
+        let emailInputRef = ComponentRef<TextInput>()
         let largeSheetRef = ComponentRef<BottomSheet>()
         Form {
             Button("Back to catalog", style: Plain) { Navigation.back() }
@@ -778,6 +820,7 @@ app RenderParity {
     }
 
     screen ListParameters {
+        NavigationTitle("List parameters")
         Column(gap: 12, padding: 16) {
             Button("Back to lists", style: Plain) { Navigation.back() }
             Text("Page snap list parameters", comment: "Pagination screenshot fixture", accessibilityLabel: "Page snap list parameters")

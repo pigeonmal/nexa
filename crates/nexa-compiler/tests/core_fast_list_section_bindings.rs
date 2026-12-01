@@ -77,7 +77,7 @@ fn swipe_only_item_capture_is_preserved_when_row_content_is_static() {
         "Column",
         r#"Text("Saved track")"#,
         r#"Text("Library")"#,
-        r#".swipeActions { Button("Select") { selected = item } }"#,
+        r#".swipeActions { item in Button("Select") { selected = item } }"#,
     );
     assert!(swift.contains("let nexa_item: String"));
     assert!(!swift.contains("let nexa_index: Int32"));

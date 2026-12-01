@@ -37,7 +37,7 @@ pub(crate) fn resolve_screen_id(key: &str) -> Option<ScreenId> {
 }
 
 use crate::generator::{
-    components::render_children,
+    components::{render_children, render_node},
     expressions::expression,
     utils::{indent, swift_string},
 };
@@ -228,7 +228,7 @@ pub(crate) fn render_confirmation_action_button(
     }
 }
 
-pub(crate) fn render_swipe_action_button(button: &Node, depth: usize, out: &mut SourceWriter) {
+pub(crate) fn render_native_action_button(button: &Node, depth: usize, out: &mut SourceWriter) {
     let Node::Button {
         label,
         icon,
@@ -930,7 +930,9 @@ pub(crate) fn render_pressable(
         out.push('\n');
         indent(out, label_depth);
         out.push('}');
-        out.push_str(&format!(".modifier(NexaPressableFrameModifier(fillMaxSize: {fill_max_size}))"));
+        out.push_str(&format!(
+            ".modifier(NexaPressableFrameModifier(fillMaxSize: {fill_max_size}))"
+        ));
         if !matches!(disabled, nexa_ir::Expr::Bool(false)) {
             out.push_str(".disabled(");
             out.push_str(&expression(disabled));
@@ -976,7 +978,7 @@ pub(crate) fn render_pressable(
         out.push_str("},\n");
         indent(out, root_depth + 1);
         out.push_str("menu: {\n");
-        render_children(context_menu, module, features, label_depth, out);
+        render_menu_children(context_menu, module, features, label_depth, out);
         out.push('\n');
         indent(out, root_depth + 1);
         out.push_str("}\n");
@@ -992,7 +994,9 @@ pub(crate) fn render_pressable(
     out.push('\n');
     indent(out, depth);
     out.push('}');
-    out.push_str(&format!(".modifier(NexaPressableFrameModifier(fillMaxSize: {fill_max_size}))"));
+    out.push_str(&format!(
+        ".modifier(NexaPressableFrameModifier(fillMaxSize: {fill_max_size}))"
+    ));
     if !matches!(disabled, nexa_ir::Expr::Bool(false)) {
         out.push_str(".disabled(");
         out.push_str(&expression(disabled));
@@ -1102,10 +1106,36 @@ fn render_context_menu(
         return;
     }
     out.push_str(".contextMenu {\n");
-    render_children(context_menu, module, features, depth + 1, out);
+    render_menu_children(context_menu, module, features, depth + 1, out);
     out.push('\n');
     indent(out, depth);
     out.push('}');
+}
+
+fn render_menu_children(
+    children: &[Node],
+    module: &Module,
+    features: &Features,
+    depth: usize,
+    out: &mut SourceWriter,
+) {
+    if children.is_empty() {
+        out.line_at(depth, format_args!("EmptyView()"));
+        return;
+    }
+
+    // SwiftUI menu builders collect Button views as native menu actions. A
+    // VStack here turns them into a custom preview and adds the unwanted blank
+    // preview area and extra spacing seen on iOS.
+    out.line_at(depth, format_args!("Group {{"));
+    for child in children {
+        match child {
+            Node::Button { .. } => render_native_action_button(child, depth + 1, out),
+            _ => render_node(child, module, features, depth + 1, out),
+        }
+        out.push('\n');
+    }
+    out.line_at(depth, format_args!("}}"));
 }
 
 fn long_press_duration_seconds(duration_ms: &Expr) -> String {
@@ -1283,6 +1313,7 @@ fn task_actions_may_throw(actions: &[Action]) -> bool {
         Action::NavigationBack | Action::TaskCancel { .. } | Action::Break | Action::Continue => {
             false
         }
+        Action::NavigationBackWithResult { value } => expression_may_throw(value),
         Action::NavigationCommand(cmd) => match cmd.as_ref() {
             nexa_ir::NavigationCommand::Push { arguments, .. }
             | nexa_ir::NavigationCommand::ReplaceTop { arguments, .. }
@@ -1503,51 +1534,132 @@ fn render_actions_with_cancellation(
             Action::NavigationPush {
                 destination,
                 arguments,
+                presentation,
+                detents,
             } => {
-                out.line_at(
-                    depth,
-                    format_args!(
-                        "nexaNavigationPath.wrappedValue.append({})",
-                        super::navigation::action_route_value(*destination, arguments)
-                    ),
-                );
+                let route = super::navigation::action_route_value(*destination, arguments);
+                match presentation {
+                    nexa_ir::NavigationPresentation::Card => {
+                        out.line_at(
+                            depth,
+                            format_args!("nexaNavigationPath.wrappedValue.append({route})"),
+                        );
+                    }
+                    nexa_ir::NavigationPresentation::Sheet => {
+                        let detents_lit = detents
+                            .iter()
+                            .map(|d| format!("{d}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        out.line_at(
+                            depth,
+                            format_args!(
+                                "nexaPresentSheet.wrappedValue = NexaPresentedRoute(route: {route}, detents: [{detents_lit}])"
+                            ),
+                        );
+                    }
+                    nexa_ir::NavigationPresentation::FullScreen => {
+                        out.line_at(
+                            depth,
+                            format_args!(
+                                "nexaPresentFullScreen.wrappedValue = NexaPresentedRoute(route: {route}, detents: [])"
+                            ),
+                        );
+                    }
+                }
             }
             Action::NavigationBack => {
                 out.line_at(
                     depth,
-                    format_args!("if !nexaNavigationPath.wrappedValue.isEmpty {{ nexaNavigationPath.wrappedValue.removeLast() }}"),
+                    format_args!("if !nexaNavigationPath.wrappedValue.isEmpty {{ nexaNavigationPath.wrappedValue.removeLast() }} else {{ nexaModalDismiss?() }}"),
+                );
+            }
+            Action::NavigationBackWithResult { value } => {
+                out.line_at(
+                    depth,
+                    format_args!(
+                        "NexaNavigationResultRegistry.shared.complete(id: nexaRouteIdentity, value: {})",
+                        expression(value)
+                    ),
+                );
+                out.line_at(
+                    depth,
+                    format_args!("if !nexaNavigationPath.wrappedValue.isEmpty {{ nexaNavigationPath.wrappedValue.removeLast() }} else {{ nexaModalDismiss?() }}"),
                 );
             }
             Action::NavigationCommand(cmd) => match cmd.as_ref() {
                 nexa_ir::NavigationCommand::Push {
-                    route, arguments, ..
+                    route,
+                    arguments,
+                    presentation,
+                    detents,
+                    ..
                 } => {
                     let dest = route.as_str();
                     let screen_id = resolve_screen_id(dest);
-                    if let Some(screen_id) = screen_id {
-                        out.line_at(
-                            depth,
-                            format_args!(
-                                "nexaNavigationPath.wrappedValue.append({})",
-                                super::navigation::action_route_value(screen_id, arguments)
-                            ),
-                        );
+                    let route_expr = if let Some(screen_id) = screen_id {
+                        super::navigation::action_route_value(screen_id, arguments)
                     } else {
                         let mut values = vec!["UUID()".to_owned()];
                         values.extend(arguments.iter().map(expression));
-                        out.line_at(
-                            depth,
-                            format_args!(
-                                "nexaNavigationPath.wrappedValue.append(NexaNavigationRoute.{dest}({}))",
-                                values.join(", ")
-                            ),
-                        );
+                        format!("NexaNavigationRoute.{dest}({})", values.join(", "))
+                    };
+                    match presentation {
+                        nexa_ir::NavigationPresentation::Card => {
+                            out.line_at(
+                                depth,
+                                format_args!(
+                                    "nexaNavigationPath.wrappedValue.append({route_expr})"
+                                ),
+                            );
+                        }
+                        nexa_ir::NavigationPresentation::Sheet => {
+                            let detents_lit = detents
+                                .iter()
+                                .map(|d| format!("{d}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            out.line_at(
+                                depth,
+                                format_args!(
+                                    "nexaPresentSheet.wrappedValue = NexaPresentedRoute(route: {route_expr}, detents: [{detents_lit}])"
+                                ),
+                            );
+                        }
+                        nexa_ir::NavigationPresentation::FullScreen => {
+                            out.line_at(
+                                depth,
+                                format_args!(
+                                    "nexaPresentFullScreen.wrappedValue = NexaPresentedRoute(route: {route_expr}, detents: [])"
+                                ),
+                            );
+                        }
                     }
                 }
                 nexa_ir::NavigationCommand::Pop { .. } => {
                     out.line_at(
                         depth,
                         format_args!("if !nexaNavigationPath.wrappedValue.isEmpty {{ nexaNavigationPath.wrappedValue.removeLast() }}"),
+                    );
+                }
+                nexa_ir::NavigationCommand::PopCount { count, .. } => {
+                    let count_expr = expression(count);
+                    out.line_at(
+                        depth,
+                        format_args!("let nexaPopCount = min(Int(max(0, {count_expr})), nexaNavigationPath.wrappedValue.count); if nexaPopCount > 0 {{ nexaNavigationPath.wrappedValue.removeLast(nexaPopCount) }}"),
+                    );
+                }
+                nexa_ir::NavigationCommand::PopToRoot { .. } => {
+                    out.line_at(
+                        depth,
+                        format_args!("nexaNavigationPath.wrappedValue.removeAll()"),
+                    );
+                }
+                nexa_ir::NavigationCommand::PopToRoute { route, .. } => {
+                    let route_lit = crate::generator::utils::swift_string(route.as_str());
+                    out.line_at(
+                        depth,
+                        format_args!("if let idx = nexaNavigationPath.wrappedValue.lastIndex(where: {{ $0.routeKey == {route_lit} }}) {{ nexaNavigationPath.wrappedValue.removeSubrange((idx + 1)...) }} else {{ nexaNavigationPath.wrappedValue.removeAll() }}"),
                     );
                 }
                 nexa_ir::NavigationCommand::PopTo {
@@ -1629,6 +1741,13 @@ fn render_actions_with_cancellation(
                     out.line_at(
                         depth,
                         format_args!("NotificationCenter.default.post(name: NSNotification.Name(\"NexaSelectTab\"), object: \"{nav}\")"),
+                    );
+                }
+                nexa_ir::NavigationCommand::SelectTabIndex { index } => {
+                    let index_expr = expression(index);
+                    out.line_at(
+                        depth,
+                        format_args!("NotificationCenter.default.post(name: NSNotification.Name(\"NexaSelectTab\"), object: String({index_expr}))"),
                     );
                 }
                 nexa_ir::NavigationCommand::OpenExternalRoute { uri } => {
@@ -2131,9 +2250,9 @@ mod tests {
             &items,
             "priority",
             PickerOptions {
-                icon: Some(&nexa_ir::Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
-                    "flag_filled".to_owned(),
-                ))))),
+                icon: Some(&nexa_ir::Expr::Icon(Box::new(IconSpec::system(
+                    SystemIcon::Shared("flag_filled".to_owned()),
+                )))),
                 item_icons: None,
                 label: None,
                 tint: Some(&tint),
@@ -2157,9 +2276,15 @@ mod tests {
             Expr::String("Title".to_owned()),
         ]);
         let item_icons = nexa_ir::Expr::Array(vec![
-            nexa_ir::Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("calendar".to_owned())))),
-            nexa_ir::Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("flag_filled".to_owned())))),
-            nexa_ir::Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("edit".to_owned())))),
+            nexa_ir::Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "calendar".to_owned(),
+            )))),
+            nexa_ir::Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "flag_filled".to_owned(),
+            )))),
+            nexa_ir::Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "edit".to_owned(),
+            )))),
         ]);
         let mut output = SourceWriter::new();
 
@@ -2220,7 +2345,9 @@ mod tests {
             },
             None,
             None,
-            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("close".to_owned()))))),
+            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "close".to_owned(),
+            ))))),
             None,
             None,
             Some(nexa_ir::ButtonStyle::Plain),
@@ -2244,7 +2371,9 @@ mod tests {
             &Expr::String(String::new()),
             None,
             Some(&Expr::String("Add".to_owned())),
-            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("add".to_owned()))))),
+            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "add".to_owned(),
+            ))))),
             None,
             None,
             Some(nexa_ir::ButtonStyle::BorderedProminent),

@@ -41,6 +41,7 @@ impl SemanticCapabilities {
 pub(super) struct ScreenSignature {
     pub(super) id: ScreenId,
     pub(super) parameters: Vec<nexa_ir::FunctionParameter>,
+    pub(super) return_type: Option<Type>,
 }
 
 pub(super) type ScreenSignatures = HashMap<String, ScreenSignature>;
@@ -71,6 +72,7 @@ pub(super) struct ExprContext<'a> {
     pub(super) screen_ids: Option<&'a ScreenSignatures>,
     /// Navigation actions are available only inside screen-owned action blocks.
     pub(super) allow_navigation_actions: bool,
+    pub(super) screen_return_type: Option<&'a Type>,
     pub(super) source_file: Option<&'a str>,
     pub(super) custom_icons: Option<&'a nexa_icon_font::IconRegistry>,
     pub(super) themes: Option<&'a ThemeSymbols>,
@@ -108,6 +110,7 @@ impl<'a> ExprContext<'a> {
             nullable_generic_plugin_reads: false,
             screen_ids: None,
             allow_navigation_actions: false,
+            screen_return_type: None,
             source_file: None,
             custom_icons: None,
             themes: None,
@@ -158,6 +161,7 @@ pub(super) struct TypeRegistries<'a> {
     pub nullable_generic_plugin_reads: bool,
     pub screen_ids: Option<&'a ScreenSignatures>,
     pub allow_navigation_actions: bool,
+    pub screen_return_type: Option<&'a Type>,
     pub source_file: Option<&'a str>,
     pub custom_icons: Option<&'a nexa_icon_font::IconRegistry>,
     pub themes: Option<&'a ThemeSymbols>,
@@ -171,6 +175,7 @@ impl Default for TypeRegistries<'_> {
             nullable_generic_plugin_reads: false,
             screen_ids: None,
             allow_navigation_actions: false,
+            screen_return_type: None,
             source_file: None,
             custom_icons: None,
             themes: None,
@@ -219,6 +224,8 @@ pub(super) struct SemanticContext<'a> {
     pub(super) native_aliases: &'a HashMap<String, String>,
     pub(super) allow_navigation_stack: bool,
     pub(super) allow_navigation_back: bool,
+    pub(super) allow_toolbar: bool,
+    pub(super) screen_return_type: Option<&'a Type>,
     /// Top-level value struct declarations, in scope wherever expressions
     /// are lowered, so an explicit plugin type argument resolves its fields.
     pub(super) structs: &'a StructTypes,
@@ -256,6 +263,8 @@ impl<'a> SemanticContext<'a> {
             enums,
             allow_navigation_stack: true,
             allow_navigation_back: false,
+            allow_toolbar: false,
+            screen_return_type: None,
             target,
             nullable_generic_plugin_reads,
             source_file: None,
@@ -281,6 +290,8 @@ impl<'a> SemanticContext<'a> {
             enums: self.enums,
             allow_navigation_stack: self.allow_navigation_stack,
             allow_navigation_back: self.allow_navigation_back,
+            allow_toolbar: self.allow_toolbar,
+            screen_return_type: self.screen_return_type,
             target: self.target,
             nullable_generic_plugin_reads: self.nullable_generic_plugin_reads,
             source_file: self.source_file,
@@ -304,6 +315,18 @@ impl<'a> SemanticContext<'a> {
         }
     }
 
+    pub(super) fn with_toolbar(&self, allow_toolbar: bool) -> Self {
+        Self {
+            allow_toolbar,
+            ..*self
+        }
+    }
+
+    pub(super) fn with_screen_return_type(mut self, screen_return_type: Option<&'a Type>) -> Self {
+        self.screen_return_type = screen_return_type;
+        self
+    }
+
     /// Narrows to the slice of this context that expression lowering needs.
     pub(super) fn exprs(&self, allow_await: bool) -> ExprContext<'_> {
         ExprContext {
@@ -315,6 +338,7 @@ impl<'a> SemanticContext<'a> {
             nullable_generic_plugin_reads: self.nullable_generic_plugin_reads,
             screen_ids: Some(self.screen_ids),
             allow_navigation_actions: self.allow_navigation_back,
+            screen_return_type: self.screen_return_type,
             source_file: self.source_file,
             custom_icons: self.custom_icons,
             themes: Some(self.themes),
@@ -328,6 +352,7 @@ impl<'a> SemanticContext<'a> {
             nullable_generic_plugin_reads: self.nullable_generic_plugin_reads,
             screen_ids: Some(self.screen_ids),
             allow_navigation_actions: self.allow_navigation_back,
+            screen_return_type: self.screen_return_type,
             source_file: self.source_file,
             custom_icons: self.custom_icons,
             themes: Some(self.themes),

@@ -67,6 +67,10 @@ fn component_signature(name: &str) -> Option<Value> {
             labels.push("value".to_owned());
             parameters.push(json!({ "label": "value" }));
         }
+        catalog::PositionalModel::OptionalSingle => {
+            labels.push("value?".to_owned());
+            parameters.push(json!({ "label": "value?" }));
+        }
         catalog::PositionalModel::ListSource => {
             labels.push("source".to_owned());
             parameters.push(json!({ "label": "source" }));

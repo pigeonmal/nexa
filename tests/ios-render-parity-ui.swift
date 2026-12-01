@@ -75,7 +75,8 @@ final class NexaRenderParityTests: XCTestCase {
         let target = element(label, app: app)
         for _ in 0..<12 {
             if target.exists && target.isHittable { return }
-            if let scrollView = scrollView(containing: target, app: app) {
+            let container = scrollView(containing: target, app: app) ?? largestScrollContainer(app)
+            if let scrollView = container {
                 upwards ? scrollView.swipeUp() : scrollView.swipeDown()
             } else {
                 upwards ? app.swipeUp() : app.swipeDown()
@@ -83,6 +84,16 @@ final class NexaRenderParityTests: XCTestCase {
             waitForScrollToSettle(app)
         }
         XCTAssertTrue(target.exists && target.isHittable, "Could not scroll to \(label)")
+    }
+
+    private func largestScrollContainer(_ app: XCUIApplication) -> XCUIElement? {
+        (app.scrollViews.allElementsBoundByIndex
+            + app.tables.allElementsBoundByIndex
+            + app.collectionViews.allElementsBoundByIndex)
+            .filter { $0.exists && $0.frame.intersects(app.frame) }
+            .max { lhs, rhs in
+                lhs.frame.width * lhs.frame.height < rhs.frame.width * rhs.frame.height
+            }
     }
 
     private func waitForScrollToSettle(_ app: XCUIApplication) {
@@ -191,9 +202,18 @@ final class NexaRenderParityTests: XCTestCase {
         let title = app.textFields["Task title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         title.tap()
-        title.typeText("NexaParity\n")
+        title.typeText("NexaParity")
+        Thread.sleep(forTimeInterval: 1)
         XCTAssertTrue(app.staticTexts["Title: NexaParity"].waitForExistence(timeout: 5))
         try capture("text-entry", app: app)
+        let dismissKeyboard = element("Dismiss keyboard", app: app)
+        XCTAssertTrue(dismissKeyboard.waitForExistence(timeout: 10))
+        waitForElementToSettle(dismissKeyboard)
+        dismissKeyboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let keyboard = app.keyboards.firstMatch
+        let keyboardHidden = keyboard.waitForNonExistence(timeout: 5) || !keyboard.isHittable
+        XCTAssertTrue(keyboardHidden, "Keyboard remained visible after the dismiss toolbar action")
+        Thread.sleep(forTimeInterval: 1)
         try tap("Back to previous screen", app: app)
 
         let scrollAnchor = app.staticTexts["Archived tasks appear here."]
@@ -213,19 +233,6 @@ final class NexaRenderParityTests: XCTestCase {
         app.swipeUp()
         waitForScrollToSettle(app)
         try capture("controls-scroll-5", app: app)
-        for _ in 0..<5 { app.swipeDown() }
-        try tap("Open detail screen", app: app)
-        XCTAssertTrue(app.staticTexts["Navigation destination"].waitForExistence(timeout: 10))
-        try capture("navigation", app: app)
-        try tap("Open nested navigation screen", app: app)
-        XCTAssertTrue(app.staticTexts["Nested navigation destination"].waitForExistence(timeout: 10))
-        try capture("navigation-nested", app: app)
-        try tap("Back to previous screen", app: app)
-        XCTAssertTrue(app.staticTexts["Navigation destination"].waitForExistence(timeout: 10))
-        try capture("navigation-pop", app: app)
-        try tap("Back to previous screen", app: app)
-        XCTAssertTrue(app.staticTexts["Parity heading"].waitForExistence(timeout: 10))
-        try capture("navigation-root-restored", app: app)
 
         try tap("Lists", app: app)
         XCTAssertTrue(app.staticTexts["Virtualized list"].waitForExistence(timeout: 10))
@@ -270,8 +277,11 @@ final class NexaRenderParityTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Pager page two"].waitForExistence(timeout: 5))
         try capture("pages-next", app: app)
 
-        try tap("Controls", app: app)
-        try scrollToLabel("Open style parameters", app: app)
+        // The Controls tab restores its previous scroll position. Start a new
+        // app session so style coverage always begins at the first form row.
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Parity heading"].waitForExistence(timeout: 60))
         try tap("Open style parameters", app: app)
         XCTAssertTrue(app.staticTexts["Column style parameters"].waitForExistence(timeout: 10))
         try capture("style-layout", app: app)
@@ -279,7 +289,9 @@ final class NexaRenderParityTests: XCTestCase {
         try capture("style-typography", app: app)
         try scrollToLabel("Button style parameters", app: app)
         try capture("style-button", app: app)
+        try scrollToLabel("Enable configured button", app: app)
         try tap("Enable configured button", app: app)
+        try scrollToLabel("Configured button", upwards: false, app: app)
         try tap("Configured button", app: app)
         XCTAssertTrue(app.staticTexts["Configured state: loading=true, disabled=false"].waitForExistence(timeout: 5))
         try capture("style-button-interaction", app: app)

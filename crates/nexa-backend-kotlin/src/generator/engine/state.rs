@@ -331,6 +331,7 @@ mod tests {
                     ty: numeric,
                 },
                 mutable: true,
+                derived: false,
             };
             let initializer = kotlin_state_initializer(&state);
             assert!(

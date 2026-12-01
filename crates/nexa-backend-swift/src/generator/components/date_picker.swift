@@ -120,7 +120,10 @@ struct NexaDatePickerPrimitive: View {
         if isCompactPresentation, !pickerIsEnabled {
             disabledCompactPicker
         } else {
-            let picker = DatePicker("", selection: selectedDate, in: minimumDate...maximumDate, displayedComponents: displayedComponents)
+            let lowerBound = minimumDate
+            let upperBound = maximumDate
+            let range = lowerBound <= upperBound ? lowerBound...upperBound : Date.distantPast...Date.distantFuture
+            let picker = DatePicker("", selection: selectedDate, in: range, displayedComponents: displayedComponents)
                 .labelsHidden()
 
             switch style {

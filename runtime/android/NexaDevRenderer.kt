@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -511,7 +512,6 @@ internal fun nexaDevNodeObject(rawNode: Any?): JSONObject = when (rawNode) {
 
 internal enum class NexaDevButtonPresentation {
     Default,
-    FormRow,
     ConfirmationAction,
 }
 
@@ -980,7 +980,6 @@ internal fun NexaDevNode(
                             ) {
                                 NexaDevNode(
                                     child, module, store, locals, scope,
-                                    buttonPresentation = NexaDevButtonPresentation.FormRow,
                                 )
                             }
                             val next = children.optJSONObject(index + 1)
@@ -1018,7 +1017,6 @@ internal fun NexaDevNode(
                                 store,
                                 locals,
                                 scope,
-                                buttonPresentation = NexaDevButtonPresentation.FormRow,
                             )
                         }
                         if (showDividers && index + 1 < children.length()) {
@@ -1436,6 +1434,21 @@ internal fun NexaDevNode(
         }
         "Text", "Spacer", "Divider", "Icon", "SystemIcon", "FontIcon", "LinearGradient", NexaDevNodeKind.SHAPE ->
             NexaDevRenderTextNode(kind, fields, module, store, locals, scope, modifier)
+        "ForEach" -> {
+            val values = store.evaluatePresented(fields.opt("collection"), locals, scope) as? List<*> ?: emptyList<Any?>()
+            val itemName = fields.optString("item", "item")
+            val indexName = fields.optString("index", "index")
+            val children = fields.optJSONArray("children") ?: JSONArray()
+            for (index in values.indices) {
+                val item = values[index]
+                androidx.compose.runtime.key(index) {
+                    val rowLocals = locals.toMutableMap()
+                    rowLocals[itemName] = item ?: JSONObject.NULL
+                    rowLocals[indexName] = index
+                    RenderChildren(children, module, store, rowLocals, scope)
+                }
+            }
+        }
         "Button", "Pressable", "TextInput", "FastList", "Switch", "Slider",
         "ProgressBar", "ProgressRing", "SegmentedControl", "Picker", "PickerDate" ->
             NexaDevRenderControlNode(kind, fields, module, store, locals, scope, modifier, buttonPresentation)
@@ -1725,6 +1738,32 @@ private fun NexaDevRenderTextNode(
                 ?.takeUnless { it === JSONObject.NULL }
             val heightExpression = fields.opt("height_expression")
                 ?.takeUnless { it === JSONObject.NULL }
+            val offsetXExpression = fields.opt("offset_x_expression")
+                ?.takeUnless { it === JSONObject.NULL }
+            val offsetYExpression = fields.opt("offset_y_expression")
+                ?.takeUnless { it === JSONObject.NULL }
+            val shapeModifier = if (offsetXExpression != null || offsetYExpression != null) {
+                val offsetX = if (offsetXExpression == null) {
+                    0f
+                } else {
+                    val value = (store.evaluatePresented(offsetXExpression, locals, scope) as? Number)
+                        ?.toFloat() ?: 0f
+                    if (value.isFinite()) value else 0f
+                }
+                val offsetY = if (offsetYExpression == null) {
+                    0f
+                } else {
+                    val value = (store.evaluatePresented(offsetYExpression, locals, scope) as? Number)
+                        ?.toFloat() ?: 0f
+                    if (value.isFinite()) value else 0f
+                }
+                modifier.absoluteOffset(
+                    x = offsetX.dp,
+                    y = offsetY.dp,
+                )
+            } else {
+                modifier
+            }
             val rawAnimation = fields.opt("animation")
                 ?.takeUnless { it === JSONObject.NULL }
             val measurement = fields.optString(NexaDevKeys.SHAPE_MEASUREMENT)
@@ -1769,7 +1808,7 @@ private fun NexaDevRenderTextNode(
                 NexaMeasuredShapePrimitive(
                     fill = fill,
                     shape = shape,
-                    modifier = modifier,
+                    modifier = shapeModifier,
                     width = width,
                     height = height,
                     widthReader = measuredWidth,
@@ -1777,7 +1816,7 @@ private fun NexaDevRenderTextNode(
                 )
             } else {
                 Spacer(
-                    modifier = modifier
+                    modifier = shapeModifier
                         .size(width, height)
                         .background(fill, shape = shape),
                 )
@@ -1908,7 +1947,6 @@ private fun NexaDevRenderControlNode(
                 accessibilityLabel = accessibilityLabel,
                 iconOnlyCircle = icon != null && buttonShape == CircleShape && label.isEmpty(),
                 fullWidth = buttonPresentation == NexaDevButtonPresentation.ConfirmationAction,
-                leadingContent = buttonPresentation == NexaDevButtonPresentation.FormRow,
                 onClick = { store.perform(fields.optJSONArray("actions") ?: JSONArray(), scope, locals) },
             )
         }
@@ -2776,8 +2814,15 @@ private fun NexaDevRenderNavigationNode(
                     nexaDevColor(value, isSystemInDarkTheme())
                 }
             }
+            val isPresentedState = fields.nexaDevOptionalString("is_presented")
+            val externalPresented = isPresentedState?.let { store.state(it, scope) as? Boolean ?: false }
+            val onExternalPresentedChange: ((Boolean) -> Unit)? = isPresentedState?.let { key ->
+                { nextValue -> store.setState(key, nextValue, scope) }
+            }
             NexaBottomSheetPrimitive(
                 componentRef = componentRef,
+                externalPresented = externalPresented,
+                onExternalPresentedChange = onExternalPresentedChange,
                 contentSized = contentSized,
                 contentPadding = fields.optDouble("content_padding", 0.0).toFloat().dp,
                 cornerRadius = cornerRadius,
@@ -2895,16 +2940,21 @@ private fun NexaDevRenderNavigationNode(
                     ?: resolveNavigatorIdFromScope(scope)
                 val controller = LocalNexaDevNavController.current
                     ?: store.resolveNavController(stackIdentity = navId, locals = locals, scope = scope)
-                val route = store.encodeScreenRoute(
-                    destination,
-                    fields.optJSONArray("arguments") ?: JSONArray(),
-                    locals,
-                    scope,
-                    navigatorId = navId,
-                )
                 NexaNavigationLinkPrimitive(
                     enabled = enabled,
-                    onClick = { controller?.navigate(route) },
+                    onClick = {
+                        val route = store.encodeScreenRoute(
+                            destination,
+                            fields.optJSONArray("arguments") ?: JSONArray(),
+                            locals,
+                            scope,
+                            navigatorId = navId,
+                        )
+                        store.navigate(
+                            controller, navId, route, fields.optString("presentation", "Card"),
+                            fields.optJSONArray("detents"),
+                        )
+                    },
                     trailing = {
                         Icon(
                             imageVector = Icons.Filled.ChevronRight,
@@ -4166,8 +4216,15 @@ private fun NexaDevRenderAppBottomBarNode(
     scope: String,
     modifier: Modifier,
 ) {
-        val state = fields.optString("state")
+        val state = fields.nexaDevOptionalString("state")?.takeIf(String::isNotEmpty)
         val tabs = fields.optJSONArray("tabs") ?: JSONArray()
+        val automaticSelection = if (state == null) {
+            androidx.compose.runtime.saveable.rememberSaveable {
+                androidx.compose.runtime.mutableIntStateOf(tabs.optJSONObject(0)?.optInt("index") ?: 0)
+            }
+        } else null
+        val reselectToRoot = fields.optBoolean("reselect_to_root", false)
+        val tabResetRevisions = remember { androidx.compose.runtime.mutableStateMapOf<Int, Int>() }
         val customBar = if (fields.has("custom_bar") && fields.opt("custom_bar") != JSONObject.NULL) {
             fields.optJSONArray("custom_bar") ?: JSONArray()
         } else {
@@ -4180,8 +4237,24 @@ private fun NexaDevRenderAppBottomBarNode(
         } else {
             nexaDevColor(tintValue, isSystemInDarkTheme())
         }
-        val selected = (store.state(state, scope) as? Number)?.toInt() ?: 0
+        val selected = if (state != null) (store.state(state, scope) as? Number)?.toInt() ?: 0
+            else automaticSelection?.intValue ?: 0
+        val selectTab: (Int) -> Unit = { tabIndex ->
+            if (reselectToRoot && selected == tabIndex) {
+                tabResetRevisions[tabIndex] = (tabResetRevisions[tabIndex] ?: 0) + 1
+            } else if (state != null) {
+                store.setState(state, tabIndex, scope)
+            } else {
+                automaticSelection?.intValue = tabIndex
+            }
+        }
+        val hideWhenPushed = fields.optBoolean("hide_when_pushed", false)
+        val isHiddenByPush = hideWhenPushed && LocalNexaNavigationStackDepth.current > 0
         val tabStateHolder = rememberSaveableStateHolder()
+        val visitedTabs = remember { androidx.compose.runtime.mutableStateMapOf<Int, Boolean>() }
+        LaunchedEffect(selected) { visitedTabs[selected] = true }
+        val currentTabs by rememberUpdatedState(tabs)
+        val currentSelectTab by rememberUpdatedState(selectTab)
         DisposableEffect(store) {
             val unregister = store.registerTabListener { target ->
                 val t = target.lowercase()
@@ -4196,7 +4269,7 @@ private fun NexaDevRenderAppBottomBarNode(
                         label, "tab_$label", role
                     ).filter { it.isNotEmpty() }
                     if (t in matches) {
-                        store.setState(state, tabIndex, scope)
+                        currentSelectTab(tabIndex)
                         break
                     }
                 }
@@ -4205,18 +4278,29 @@ private fun NexaDevRenderAppBottomBarNode(
         }
         NexaAppBottomBarPrimitive(
             tint = tint,
+            hideWhenPushed = hideWhenPushed,
+            minimizeOnScroll = fields.optBoolean("minimize_on_scroll", false),
             showNavigationSuite = customBar == null,
             navigationSuiteItems = { tabItemColors ->
                 if (customBar == null) {
                     for (index in 0 until tabs.length()) {
                         val tab = tabs.optJSONObject(index) ?: continue
                         val tabIndex = tab.optInt("index", index)
-                        val label = tab.optString("label")
+                        val label = tab.opt("label_expr")
+                            ?.takeUnless { it == JSONObject.NULL }
+                            ?.let { store.stringify(store.evaluate(it, locals, scope)) }
+                            ?: tab.optString("label")
                         val iconSelection = tab.optJSONObject("icon") ?: JSONObject()
-                        val badge = (tab.opt("badge") as? String)?.takeIf(String::isNotEmpty)
+                        val badge = tab.opt("badge_expr")
+                            ?.takeUnless { it == JSONObject.NULL }
+                            ?.let { evaluated ->
+                                val v = store.evaluate(evaluated, locals, scope)
+                                if (v == JSONObject.NULL) null else store.stringify(v).takeIf(String::isNotEmpty)
+                            }
+                            ?: (tab.opt("badge") as? String)?.takeIf(String::isNotEmpty)
                         item(
                             selected = selected == tabIndex,
-                            onClick = { store.setState(state, tabIndex, scope) },
+                            onClick = { selectTab(tabIndex) },
                             icon = {
                                 val tabIcon = nexaDevIconSpec(iconSelection, store, locals, scope)
                                 if (tabIcon != null) NexaIconContent(icon = tabIcon, description = "", size = 24.dp)
@@ -4232,20 +4316,49 @@ private fun NexaDevRenderAppBottomBarNode(
             },
         ) {
             val renderSelectedTab: @Composable () -> Unit = {
-                val activeTab = (0 until tabs.length())
-                    .firstNotNullOfOrNull { index -> tabs.optJSONObject(index)?.let { tab ->
-                        tab.takeIf { it.optInt("index", index) == selected }
-                    } }
-                if (activeTab != null) {
-                    val activeIndex = activeTab.optInt("index", 0)
-                    tabStateHolder.SaveableStateProvider(key = "nexa-tab-$activeIndex") {
-                        val title = activeTab.nexaDevOptionalString("navigation_title")
-                            ?.takeIf(String::isNotEmpty)
+                for (index in 0 until tabs.length()) {
+                    val activeTab = tabs.optJSONObject(index) ?: continue
+                    val activeIndex = activeTab.optInt("index", index)
+                    val isTabActive = selected == activeIndex
+                    if (visitedTabs[activeIndex] == true || isTabActive) {
+                        Box(
+                            modifier = if (isTabActive) {
+                                Modifier.fillMaxSize()
+                            } else {
+                                Modifier.then(
+                                    object : androidx.compose.ui.layout.LayoutModifier {
+                                        override fun androidx.compose.ui.layout.MeasureScope.measure(
+                                            measurable: androidx.compose.ui.layout.Measurable,
+                                            constraints: androidx.compose.ui.unit.Constraints,
+                                        ): androidx.compose.ui.layout.MeasureResult = layout(0, 0) {}
+                                    }
+                                ).clearAndSetSemantics { }
+                            }
+                        ) {
+                            CompositionLocalProvider(
+                                LocalNexaTabActive provides isTabActive,
+                                LocalNexaTabResetRevision provides (tabResetRevisions[activeIndex] ?: 0),
+                                LocalNexaTabNavigationStackIdentity provides "$scope/bottom-tab/$activeIndex",
+                            ) {
+                                tabStateHolder.SaveableStateProvider(key = "nexa-tab-$activeIndex") {
+                                    val navTitle = activeTab.optJSONObject("navigation_title")
+                                    val title = navTitle?.opt("title")
+                                        ?.takeUnless { it == JSONObject.NULL }
+                                        ?.let { store.stringify(store.evaluatePresented(it, locals, scope)) }
+                                        ?.takeIf(String::isNotEmpty)
                         val children = activeTab.optJSONArray("children") ?: JSONArray()
-                        val (contentChildren, toolbarItems) = remember(module, children) {
-                            nexaDevToolbarLayout(children)
+                        val navToolbars = navTitle?.optJSONArray("toolbars") ?: JSONArray()
+                        val toolbarItems = remember(module, navToolbars) {
+                            (0 until navToolbars.length()).mapNotNull { toolbarIndex ->
+                                val toolbar = navToolbars.optJSONObject(toolbarIndex)
+                                    ?.optJSONObject("Toolbar")
+                                    ?: return@mapNotNull null
+                                val placement = toolbar.optString("placement", "Trailing")
+                                val items = toolbar.optJSONArray("children") ?: JSONArray()
+                                placement to items
+                            }
                         }
-                        if (title == null && toolbarItems.isEmpty()) {
+                        if (navTitle == null && toolbarItems.isEmpty()) {
                             NexaDevNodeList(
                                 children,
                                 module,
@@ -4255,8 +4368,7 @@ private fun NexaDevRenderAppBottomBarNode(
                             )
                         } else {
                             val contentBackground = MaterialTheme.colorScheme.background
-                            val hasKeyboardInset = activeTab
-                                .nexaDevOptionalString("search_state")
+                            val hasKeyboardInset = (navTitle?.opt("searchable") as? String)
                                 ?.isNotEmpty() == true
                             val contentModifier = when {
                                 hasKeyboardInset -> Modifier
@@ -4265,11 +4377,12 @@ private fun NexaDevRenderAppBottomBarNode(
                                     .imePadding()
                                 else -> Modifier.fillMaxSize()
                             }
-                            if (title != null || toolbarItems.isNotEmpty()) {
+                            if (navTitle != null || toolbarItems.isNotEmpty()) {
+                                val largeMode = navTitle?.optString("mode", "Inline") == "Large"
                                 NexaNavigationChrome(
                                     identity = "nexa-tab-title-$activeIndex",
                                     title = title ?: "",
-                                    largeTitle = activeTab.optBoolean("large_title") && title != null,
+                                    largeTitle = largeMode && title != null,
                                     centerTitle = true,
                                     containerColor = contentBackground,
                                     modifier = contentModifier,
@@ -4296,7 +4409,7 @@ private fun NexaDevRenderAppBottomBarNode(
                                 ) {
                                     RenderTabSearchInput(activeTab, module, store, locals, scope)
                                     NexaDevNodeList(
-                                        contentChildren,
+                                        children,
                                         module,
                                         store,
                                         parameters = locals,
@@ -4307,13 +4420,16 @@ private fun NexaDevRenderAppBottomBarNode(
                                 Column(contentModifier) {
                                     RenderTabSearchInput(activeTab, module, store, locals, scope)
                                     NexaDevNodeList(
-                                        contentChildren,
+                                        children,
                                         module,
                                         store,
                                         parameters = locals,
                                         scope = scope,
                                     )
                                 }
+                            }
+                        }
+                    }
                             }
                         }
                     }
@@ -4326,14 +4442,16 @@ private fun NexaDevRenderAppBottomBarNode(
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         renderSelectedTab()
                     }
-                    Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)) {
-                        NexaDevNodeList(
-                            customBar,
-                            module,
-                            store,
-                            parameters = locals,
-                            scope = scope,
-                        )
+                    if (!isHiddenByPush) {
+                        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)) {
+                            NexaDevNodeList(
+                                customBar,
+                                module,
+                                store,
+                                parameters = locals,
+                                scope = scope,
+                            )
+                        }
                     }
                 }
             }
@@ -4430,14 +4548,19 @@ private fun RenderTabSearchInput(
     locals: Map<String, Any>,
     scope: String,
 ) {
-    val state = (tab.opt("search_state") as? String)
+    val navTitle = tab.optJSONObject("navigation_title") ?: return
+    val state = (navTitle.opt("searchable") as? String)
         ?.takeIf(String::isNotEmpty)
         ?: return
     val fields = JSONObject()
         .put("state", state)
         .put(
             "placeholder",
-            tab.nexaDevOptionalString("search_prompt")?.takeIf(String::isNotEmpty) ?: "Search",
+            navTitle.opt("search_prompt")
+                ?.takeUnless { it == JSONObject.NULL }
+                ?.let { store.stringify(store.evaluate(it, locals, scope)) }
+                ?.takeIf(String::isNotEmpty)
+                ?: "Search",
         )
         .put("keyboard", "Text")
         .put("secure", false)

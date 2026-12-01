@@ -254,14 +254,29 @@ pub enum NavigationCommand {
         navigator: NavigatorId,
         route: RouteKey,
         arguments: Vec<Expr>,
+        #[serde(default)]
+        presentation: crate::NavigationPresentation,
+        #[serde(default)]
+        detents: Vec<f32>,
     },
     Pop {
+        navigator: NavigatorId,
+    },
+    PopCount {
+        navigator: NavigatorId,
+        count: Expr,
+    },
+    PopToRoot {
         navigator: NavigatorId,
     },
     PopTo {
         navigator: NavigatorId,
         entry: EntryId,
         inclusive: bool,
+    },
+    PopToRoute {
+        navigator: NavigatorId,
+        route: RouteKey,
     },
     ReplaceTop {
         navigator: NavigatorId,
@@ -275,6 +290,9 @@ pub enum NavigationCommand {
     },
     SelectTab {
         navigator: NavigatorId,
+    },
+    SelectTabIndex {
+        index: Expr,
     },
     OpenExternalRoute {
         uri: String,
@@ -377,6 +395,8 @@ pub fn reduce_navigation_command(
             navigator,
             route,
             arguments,
+            presentation,
+            detents,
         } => {
             let stack = snapshot
                 .navigators
@@ -394,6 +414,8 @@ pub fn reduce_navigation_command(
                     navigator: navigator.clone(),
                     route,
                     arguments,
+                    presentation,
+                    detents,
                 },
                 affected_navigator: navigator,
                 previous_top,
@@ -415,6 +437,95 @@ pub fn reduce_navigation_command(
                     navigator: navigator.clone(),
                 },
                 affected_navigator: navigator,
+                previous_top,
+                new_top,
+            })
+        }
+        NavigationCommand::PopCount { navigator, count } => {
+            let stack = snapshot
+                .navigators
+                .get_mut(&navigator)
+                .ok_or_else(|| NavigationError::NavigatorNotFound(navigator.clone()))?;
+            let n = match &count {
+                Expr::Number { raw, .. } => raw.parse::<usize>().unwrap_or(1),
+                _ => 1,
+            };
+            if n > 0 && stack.entries.len() <= 1 {
+                return Err(NavigationError::IllegalRootPop(navigator));
+            }
+            let previous_top = stack.entries.last().map(|e| e.entry_id.clone());
+            let target_len = stack.entries.len().saturating_sub(n).max(1);
+            stack.entries.truncate(target_len);
+            let new_top = stack.entries.last().map(|e| e.entry_id.clone());
+            Ok(NavigationTransition {
+                command: NavigationCommand::PopCount {
+                    navigator: navigator.clone(),
+                    count,
+                },
+                affected_navigator: navigator,
+                previous_top,
+                new_top,
+            })
+        }
+        NavigationCommand::PopToRoot { navigator } => {
+            let stack = snapshot
+                .navigators
+                .get_mut(&navigator)
+                .ok_or_else(|| NavigationError::NavigatorNotFound(navigator.clone()))?;
+            let previous_top = stack.entries.last().map(|e| e.entry_id.clone());
+            stack.entries.truncate(1);
+            let new_top = stack.entries.last().map(|e| e.entry_id.clone());
+            Ok(NavigationTransition {
+                command: NavigationCommand::PopToRoot {
+                    navigator: navigator.clone(),
+                },
+                affected_navigator: navigator,
+                previous_top,
+                new_top,
+            })
+        }
+        NavigationCommand::PopToRoute { navigator, route } => {
+            let stack = snapshot
+                .navigators
+                .get_mut(&navigator)
+                .ok_or_else(|| NavigationError::NavigatorNotFound(navigator.clone()))?;
+            let previous_top = stack.entries.last().map(|e| e.entry_id.clone());
+            if let Some(idx) = stack.entries.iter().rposition(|e| e.route == route) {
+                stack.entries.truncate(idx + 1);
+            }
+            let new_top = stack.entries.last().map(|e| e.entry_id.clone());
+            Ok(NavigationTransition {
+                command: NavigationCommand::PopToRoute {
+                    navigator: navigator.clone(),
+                    route,
+                },
+                affected_navigator: navigator,
+                previous_top,
+                new_top,
+            })
+        }
+        NavigationCommand::SelectTabIndex { index } => {
+            let nav = match &index {
+                Expr::Number { raw, .. } => raw
+                    .parse::<i32>()
+                    .map(NavigatorId::tab)
+                    .unwrap_or_else(|_| snapshot.active_navigator.clone()),
+                _ => snapshot.active_navigator.clone(),
+            };
+            let previous_top = snapshot
+                .navigators
+                .get(&snapshot.active_navigator)
+                .and_then(|s| s.entries.last().map(|e| e.entry_id.clone()));
+            if snapshot.navigators.contains_key(&nav) {
+                snapshot.active_navigator = nav.clone();
+            }
+            let new_top = snapshot
+                .navigators
+                .get(&snapshot.active_navigator)
+                .and_then(|s| s.entries.last().map(|e| e.entry_id.clone()));
+            Ok(NavigationTransition {
+                command: NavigationCommand::SelectTabIndex { index },
+                affected_navigator: nav,
                 previous_top,
                 new_top,
             })
@@ -613,6 +724,8 @@ mod tests {
                 navigator: root.clone(),
                 route: RouteKey::new("Details"),
                 arguments: vec![],
+                presentation: crate::NavigationPresentation::Card,
+                detents: vec![],
             },
             &mut gen_id,
         )
@@ -628,6 +741,8 @@ mod tests {
                 navigator: root.clone(),
                 route: RouteKey::new("Details"),
                 arguments: vec![],
+                presentation: crate::NavigationPresentation::Card,
+                detents: vec![],
             },
             &mut gen_id,
         )
@@ -705,6 +820,8 @@ mod tests {
                 navigator: tab1.clone(),
                 route: RouteKey::new("TabDetail"),
                 arguments: vec![],
+                presentation: crate::NavigationPresentation::Card,
+                detents: vec![],
             },
             &mut gen_id,
         )

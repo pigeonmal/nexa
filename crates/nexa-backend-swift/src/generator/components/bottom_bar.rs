@@ -22,17 +22,34 @@ pub(crate) fn render_bottom_bar_helpers(
         nodes,
         &mut |node| {
             if let Node::AppBottomBar { state, tabs, .. } = node {
-                let prefix = format!("nexa_{}_tab", state_name(state));
+                let prefix = if state.is_empty() {
+                    "nexa_auto_tab".to_owned()
+                } else {
+                    format!("nexa_{}_tab", state_name(state))
+                };
                 for (i, tab) in tabs.iter().enumerate() {
                     out.push_str(&format!(
                         "\n    @ViewBuilder\n    private func {prefix}_{i}() -> some View {{\n"
                     ));
-                    if let Some(search_state) = &tab.search_state {
+                    if let Some(search_state) = tab
+                        .navigation_title
+                        .as_ref()
+                        .and_then(|nav| nav.searchable.as_deref())
+                    {
+                        let search_prompt = tab
+                            .navigation_title
+                            .as_ref()
+                            .and_then(|nav| nav.search_prompt.as_ref())
+                            .and_then(|expr| match expr {
+                                nexa_ir::Expr::String(value) => Some(value.as_str()),
+                                _ => None,
+                            })
+                            .unwrap_or("Search");
                         out.push_str("        VStack(spacing: 0) {\n");
                         input::render_text_input(
                             TextInputProps {
                                 state: search_state,
-                                placeholder: tab.search_prompt.as_deref().unwrap_or("Search"),
+                                placeholder: search_prompt,
                                 comment: None,
                                 keyboard: nexa_ir::KeyboardType::Text,
                                 secure: false,
@@ -65,13 +82,7 @@ pub(crate) fn render_bottom_bar_helpers(
                     } else {
                         out.push_str("        Group {\n");
                     }
-                    let content: Vec<_> = tab
-                        .children
-                        .iter()
-                        .filter(|child| !matches!(child, Node::Toolbar { .. }))
-                        .cloned()
-                        .collect();
-                    render_children(&content, module, features, 3, out);
+                    render_children(&tab.children, module, features, 3, out);
                     out.push_str(
                         "\n        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)",
                     );
@@ -181,6 +192,9 @@ pub(crate) fn render_page_pager(
 pub(crate) fn render_app_bottom_bar(
     state: &str,
     tint: Option<&nexa_ir::ColorExpression>,
+    hide_when_pushed: bool,
+    reselect_to_root: bool,
+    minimize_on_scroll: bool,
     tabs: &[BottomBarTab],
     custom_bar: Option<&[Node]>,
     module: &Module,
@@ -188,24 +202,75 @@ pub(crate) fn render_app_bottom_bar(
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    let prefix = format!("nexa_{}_tab", state_name(state));
+    let is_auto = state.is_empty();
+    let prefix = if is_auto {
+        "nexa_auto_tab".to_owned()
+    } else {
+        format!("nexa_{}_tab", state_name(state))
+    };
+    let mut selected_binding = if is_auto {
+        "__nexaAutoTabSelection".to_owned()
+    } else {
+        format!("${}", state_name(state))
+    };
+    let selected_value = if is_auto {
+        "__nexaAutoTabSelection.wrappedValue".to_owned()
+    } else {
+        state_name(state)
+    };
     let tint = tint
         .map(crate::generator::colors::expression_for_color)
         .unwrap_or_else(|| "nil".to_owned());
     let activates_search = tabs.iter().any(|tab| tab.role.as_deref() == Some("search"));
 
-    out.line_at(depth, format_args!("if #available(iOS 18.0, *) {{"));
+    if is_auto {
+        let first_index = tabs.first().map_or(0, |tab| tab.index);
+        out.line_at(
+            depth,
+            format_args!(
+                "NexaAutoTabHost(initialSelection: {first_index}) {{ __nexaAutoTabSelection in"
+            ),
+        );
+    }
+    let inner_depth = depth + usize::from(is_auto);
+    if reselect_to_root {
+        out.line_at(
+            inner_depth,
+            format_args!(
+                "let nexaTabSelection = Binding<Int32>(get: {{ {selected_value} }}, set: {{ newValue in if {selected_value} == newValue {{ NotificationCenter.default.post(name: NSNotification.Name(\"NexaTabReselect\"), object: newValue) }}; {selected_value} = newValue }})"
+            ),
+        );
+        selected_binding = "nexaTabSelection".to_owned();
+    }
+    out.line_at(inner_depth, format_args!("if #available(iOS 18.0, *) {{"));
     out.line_at(
-        depth + 1,
-        format_args!("TabView(selection: ${}) {{", state_name(state)),
+        inner_depth + 1,
+        format_args!("TabView(selection: {selected_binding}) {{"),
     );
     for (i, tab) in tabs.iter().enumerate() {
-        render_modern_tab_ref(tab, &prefix, i, depth + 2, custom_bar.is_some(), out);
+        render_modern_tab_ref(tab, &prefix, i, inner_depth + 2, custom_bar.is_some(), out);
     }
-    indent(out, depth + 1);
+    indent(out, inner_depth + 1);
+    let minimize_arg = if minimize_on_scroll {
+        ", minimizeOnScroll: true"
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "}}.modifier(NexaAppBottomBarPrimitive(tint: {tint}, adaptiveStyle: {}, activatesSearchTab: {activates_search}))",
+        "}}.modifier(NexaAppBottomBarPrimitive(tint: {tint}, adaptiveStyle: {}, activatesSearchTab: {activates_search}{minimize_arg}))",
         custom_bar.is_none()
+    ));
+    out.push_str(&format!(
+        ".environment(\\.nexaHideTabBarWhenPushed, {hide_when_pushed})"
+    ));
+    if custom_bar.is_some() {
+        out.push_str(".environment(\\.nexaCustomTabBarPresent, true)");
+    }
+    out.push_str(&format!(
+        ".environment(\\.nexaTabReselectToRoot, {reselect_to_root})"
+    ));
+    out.push_str(&format!(
+        ".environment(\\.nexaSelectedTabIndex, {selected_value})"
     ));
     if let Some(custom_bar) = custom_bar {
         out.push_str(".modifier(NexaAppBottomBarSafeAreaPrimitive())");
@@ -214,26 +279,45 @@ pub(crate) fn render_app_bottom_bar(
         );
         out.push('\n');
         for child in custom_bar {
-            crate::generator::components::render_node(child, module, features, depth + 2, out);
+            crate::generator::components::render_node(
+                child,
+                module,
+                features,
+                inner_depth + 2,
+                out,
+            );
             out.push('\n');
         }
-        out.line_at(depth + 1, format_args!("}}"));
+        out.line_at(inner_depth + 1, format_args!("}}"));
     }
-    render_app_tab_navigation_modifiers(state, tabs, module, features, depth + 1, out);
+    render_app_tab_navigation_modifiers(
+        &selected_value,
+        tabs,
+        module,
+        features,
+        inner_depth + 1,
+        out,
+    );
     out.push('\n');
-    out.line_at(depth, format_args!("}} else {{"));
+    out.line_at(inner_depth, format_args!("}} else {{"));
     out.line_at(
-        depth + 1,
-        format_args!("TabView(selection: ${}) {{", state_name(state)),
+        inner_depth + 1,
+        format_args!("TabView(selection: {selected_binding}) {{"),
     );
     for (i, tab) in tabs.iter().enumerate() {
-        render_legacy_tab_ref(tab, &prefix, i, depth + 2, custom_bar.is_some(), out);
+        render_legacy_tab_ref(tab, &prefix, i, inner_depth + 2, custom_bar.is_some(), out);
     }
-    indent(out, depth + 1);
+    indent(out, inner_depth + 1);
     out.push('}');
     out.push_str(&format!(
         ".modifier(NexaAppBottomBarPrimitive(tint: {tint}, adaptiveStyle: false, activatesSearchTab: false))"
     ));
+    out.push_str(&format!(
+        ".environment(\\.nexaHideTabBarWhenPushed, {hide_when_pushed}).environment(\\.nexaTabReselectToRoot, {reselect_to_root}).environment(\\.nexaSelectedTabIndex, {selected_value})"
+    ));
+    if custom_bar.is_some() {
+        out.push_str(".environment(\\.nexaCustomTabBarPresent, true)");
+    }
     if let Some(custom_bar) = custom_bar {
         out.push_str(".modifier(NexaAppBottomBarSafeAreaPrimitive())");
         out.push_str(
@@ -241,57 +325,81 @@ pub(crate) fn render_app_bottom_bar(
         );
         out.push('\n');
         for child in custom_bar {
-            crate::generator::components::render_node(child, module, features, depth + 2, out);
+            crate::generator::components::render_node(
+                child,
+                module,
+                features,
+                inner_depth + 2,
+                out,
+            );
             out.push('\n');
         }
-        out.line_at(depth + 1, format_args!("}}"));
+        out.line_at(inner_depth + 1, format_args!("}}"));
     }
-    render_app_tab_navigation_modifiers(state, tabs, module, features, depth + 1, out);
+    render_app_tab_navigation_modifiers(
+        &selected_value,
+        tabs,
+        module,
+        features,
+        inner_depth + 1,
+        out,
+    );
     out.push('\n');
-    out.line_at(depth, format_args!("}}"));
+    out.line_at(inner_depth, format_args!("}}"));
+    if is_auto {
+        out.push('\n');
+        out.line_at(depth, format_args!("}}"));
+    }
 }
 
 fn render_app_tab_navigation_modifiers(
-    state: &str,
+    selected: &str,
     tabs: &[BottomBarTab],
     module: &Module,
     features: &Features,
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    let selected = state_name(state);
     let titled_tabs = tabs
         .iter()
-        .filter_map(|tab| tab.navigation_title.as_ref().map(|title| (tab, title)))
+        .filter(|tab| tab.navigation_title.is_some())
         .collect::<Vec<_>>();
-    let has_tab_toolbar = tabs
-        .iter()
-        .any(|tab| !collect_navigation_toolbars(&tab.children).is_empty());
-    if !titled_tabs.is_empty() || has_tab_toolbar {
+    if !titled_tabs.is_empty() {
         let title = titled_tabs
             .iter()
             .rev()
-            .fold("\"\"".to_owned(), |fallback, (tab, title)| {
+            .fold("\"\"".to_owned(), |fallback, tab| {
+                let title_code = tab
+                    .navigation_title
+                    .as_ref()
+                    .and_then(|nav| nav.title.as_ref())
+                    .map(crate::generator::engine::expressions::expression)
+                    .unwrap_or_else(|| "\"\"".to_owned());
                 format!(
-                    "({selected} == Int32({} ) ? String(localized: {}) : {fallback})",
-                    tab.index,
-                    swift_string(title)
+                    "({selected} == Int32({} ) ? {title_code} : {fallback})",
+                    tab.index
                 )
             });
         let large = titled_tabs
             .iter()
             .rev()
-            .fold("false".to_owned(), |fallback, (tab, _)| {
+            .fold("false".to_owned(), |fallback, tab| {
+                let is_large = tab.navigation_title.as_ref().is_some_and(|nav| {
+                    matches!(nav.mode, Some(nexa_ir::NavigationTitleMode::Large))
+                });
                 format!(
-                    "({selected} == Int32({} ) ? {} : {fallback})",
-                    tab.index, tab.large_title
+                    "({selected} == Int32({} ) ? {is_large} : {fallback})",
+                    tab.index
                 )
             });
         out.push_str(&format!(
             "\n.navigationTitle({title})\n.modifier(NexaNavigationTitleDisplayModeModifier(inline: !{large}))\n.toolbar {{\n"
         ));
         for tab in tabs {
-            let toolbars = collect_navigation_toolbars(&tab.children);
+            let Some(nav_title) = &tab.navigation_title else {
+                continue;
+            };
+            let toolbars = collect_navigation_toolbars(&nav_title.toolbars);
             if toolbars.is_empty() {
                 continue;
             }
@@ -332,7 +440,10 @@ fn render_app_tab_navigation_modifiers(
                     );
                     out.push('\n');
                 }
-                out.line_at(depth + 3, format_args!("}}.environment(\\.nexaInToolbar, true)"));
+                out.line_at(
+                    depth + 3,
+                    format_args!("}}.environment(\\.nexaInToolbar, true)"),
+                );
                 out.line_at(depth + 2, format_args!("}}"));
             }
             out.line_at(depth + 1, format_args!("}}"));
@@ -412,7 +523,10 @@ pub(crate) fn render_navigation_toolbar_items(
         out.line_at(depth + 1, format_args!("Group {{"));
         crate::generator::components::render_node(child, module, features, depth + 2, out);
         out.push('\n');
-        out.line_at(depth + 1, format_args!("}}.environment(\\.nexaInToolbar, true)"));
+        out.line_at(
+            depth + 1,
+            format_args!("}}.environment(\\.nexaInToolbar, true)"),
+        );
         out.line_at(depth, format_args!("}}"));
     }
 }
@@ -436,6 +550,10 @@ fn render_modern_tab_ref(
     } else {
         format!("{prefix}_{index}()")
     };
+    let content = format!(
+        "{content}.environment(\\.nexaTabIndex, Int32({}))",
+        tab.index
+    );
     out.push_str(&format!(
         "Tab(value: Int32({}){}) {{\n{}{content}\n{}}} label: {{\n{}{}\n{}}}",
         tab.index,
@@ -446,7 +564,12 @@ fn render_modern_tab_ref(
         swift_tab_label(tab),
         "    ".repeat(depth)
     ));
-    if let Some(badge) = &tab.badge {
+    if let Some(badge_expr) = &tab.badge_expr {
+        let expr_str = crate::generator::engine::expressions::expression(badge_expr);
+        out.push_str(&format!(
+            ".badge(({expr_str}).flatMap {{ $0.isEmpty ? nil : Text($0) }})"
+        ));
+    } else if let Some(badge) = &tab.badge {
         out.push_str(&format!(".badge({})", swift_string(badge)));
     }
     out.push('\n');
@@ -462,11 +585,14 @@ fn render_legacy_tab_ref(
 ) {
     indent(out, depth);
     let content = if has_custom_bar {
-        format!("{prefix}_{index}().toolbar(.hidden, for: .tabBar)\n")
+        format!("{prefix}_{index}().toolbar(.hidden, for: .tabBar)")
     } else {
-        format!("{prefix}_{index}()\n")
+        format!("{prefix}_{index}()")
     };
-    out.push_str(&content);
+    out.push_str(&format!(
+        "{content}.environment(\\.nexaTabIndex, Int32({}))\n",
+        tab.index
+    ));
     indent(out, depth + 1);
     out.push_str(".tabItem {\n");
     indent(out, depth + 2);
@@ -478,7 +604,13 @@ fn render_legacy_tab_ref(
         "    ".repeat(depth),
         tab.index
     ));
-    if let Some(badge) = &tab.badge {
+    if let Some(badge_expr) = &tab.badge_expr {
+        let expr_str = crate::generator::engine::expressions::expression(badge_expr);
+        out.push_str(&format!(
+            "\n{}.badge(({expr_str}).flatMap {{ $0.isEmpty ? nil : $0 }})",
+            "    ".repeat(depth)
+        ));
+    } else if let Some(badge) = &tab.badge {
         out.push_str(&format!(
             "\n{}.badge({})",
             "    ".repeat(depth),
@@ -489,10 +621,19 @@ fn render_legacy_tab_ref(
 }
 
 fn swift_tab_label(tab: &BottomBarTab) -> String {
-    let source = nexa_ir::Expr::String(tab.label.clone());
-    let text = match tab.comment.as_deref() {
-        Some(comment) => crate::generator::expressions::localized_text_view(&source, Some(comment)),
-        None => crate::generator::expressions::localized_text_view(&source, None),
+    let text = if let Some(label_expr) = &tab.label_expr {
+        format!(
+            "Text({})",
+            crate::generator::engine::expressions::expression(label_expr)
+        )
+    } else {
+        let source = nexa_ir::Expr::String(tab.label.clone());
+        match tab.comment.as_deref() {
+            Some(comment) => {
+                crate::generator::expressions::localized_text_view(&source, Some(comment))
+            }
+            None => crate::generator::expressions::localized_text_view(&source, None),
+        }
     };
     tab.icon.as_ref().map_or(text.clone(), |icon| {
         format!(
@@ -515,14 +656,26 @@ mod tests {
         let tab = BottomBarTab {
             index: 4,
             label: "Search".to_owned(),
+            label_expr: None,
             comment: None,
             icon: None,
             badge: None,
+            badge_expr: None,
             role: Some("search".to_owned()),
-            navigation_title: Some("Search".to_owned()),
-            large_title: true,
-            search_state: Some("query".to_owned()),
-            search_prompt: Some("Search tasks...".to_owned()),
+            navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                title: Some(nexa_ir::Expr::String("Search".to_owned())),
+                subtitle: None,
+                mode: Some(nexa_ir::NavigationTitleMode::Large),
+                alignment: None,
+                searchable: Some("query".to_owned()),
+                search_prompt: Some(nexa_ir::Expr::String("Search tasks...".to_owned())),
+                hide_back_button: false,
+                back_title: None,
+                background: None,
+                tint: None,
+                custom_content: Vec::new(),
+                toolbars: Vec::new(),
+            }),
             children: Vec::new(),
         };
         Module {
@@ -541,6 +694,9 @@ mod tests {
             body: vec![Node::AppBottomBar {
                 state: "selectedTab".to_owned(),
                 tint: None,
+                hide_when_pushed: false,
+                reselect_to_root: true,
+                minimize_on_scroll: false,
                 tabs: vec![tab],
                 custom_bar: None,
             }],
@@ -628,6 +784,9 @@ mod tests {
         render_app_bottom_bar(
             "selectedTab",
             None,
+            false,
+            true,
+            false,
             match &module.body[0] {
                 Node::AppBottomBar { tabs, .. } => tabs,
                 _ => unreachable!(),
@@ -655,16 +814,24 @@ mod tests {
         let Node::AppBottomBar { tabs, .. } = &mut module.body[0] else {
             unreachable!("test module contains an app bottom bar")
         };
-        tabs[0].children.push(Node::Toolbar {
-            placement: ToolbarPlacement::Trailing,
-            children: vec![Node::Text {
-                value: nexa_ir::Expr::String("Done".to_owned()),
-                style: nexa_ir::TextStyle::default(),
-            }],
-        });
+        tabs[0]
+            .navigation_title
+            .as_mut()
+            .expect("tab has navigation_title")
+            .toolbars
+            .push(Node::Toolbar {
+                placement: ToolbarPlacement::Trailing,
+                children: vec![Node::Text {
+                    value: nexa_ir::Expr::String("Done".to_owned()),
+                    style: nexa_ir::TextStyle::default(),
+                }],
+            });
         let Node::AppBottomBar {
             state,
             tint,
+            hide_when_pushed,
+            reselect_to_root,
+            minimize_on_scroll,
             tabs,
             custom_bar,
         } = &module.body[0]
@@ -675,6 +842,9 @@ mod tests {
         render_app_bottom_bar(
             state,
             tint.as_ref(),
+            *hide_when_pushed,
+            *reselect_to_root,
+            *minimize_on_scroll,
             tabs,
             custom_bar.as_deref(),
             &module,
@@ -693,6 +863,48 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_tab_badges_emit_text_for_modern_tabs_and_strings_for_legacy_tabs() {
+        let mut module = empty_module_with_search_tab();
+        let Node::AppBottomBar { tabs, .. } = &mut module.body[0] else {
+            unreachable!("test module contains an app bottom bar")
+        };
+        tabs[0].badge_expr = Some(nexa_ir::Expr::State(
+            "badge".to_owned(),
+            nexa_ir::Type::Optional(Box::new(nexa_ir::Type::String)),
+        ));
+
+        let Node::AppBottomBar {
+            state,
+            tint,
+            hide_when_pushed,
+            reselect_to_root,
+            minimize_on_scroll,
+            tabs,
+            custom_bar,
+        } = &module.body[0]
+        else {
+            unreachable!("test module contains an app bottom bar")
+        };
+        let mut output = SourceWriter::new();
+        render_app_bottom_bar(
+            state,
+            tint.as_ref(),
+            *hide_when_pushed,
+            *reselect_to_root,
+            *minimize_on_scroll,
+            tabs,
+            custom_bar.as_deref(),
+            &module,
+            &Features::default(),
+            0,
+            &mut output,
+        );
+
+        assert!(output.contains(".badge((nexa_badge).flatMap { $0.isEmpty ? nil : Text($0) })"));
+        assert!(output.contains(".badge((nexa_badge).flatMap { $0.isEmpty ? nil : $0 })"));
+    }
+
+    #[test]
     fn tab_notification_aliases_are_unique_when_index_matches_position() {
         let mut module = empty_module_with_search_tab();
         let Node::AppBottomBar { tabs, .. } = &mut module.body[0] else {
@@ -705,6 +917,9 @@ mod tests {
         let Node::AppBottomBar {
             state,
             tint,
+            hide_when_pushed,
+            reselect_to_root,
+            minimize_on_scroll,
             tabs,
             custom_bar,
         } = &module.body[0]
@@ -715,6 +930,9 @@ mod tests {
         render_app_bottom_bar(
             state,
             tint.as_ref(),
+            *hide_when_pushed,
+            *reselect_to_root,
+            *minimize_on_scroll,
             tabs,
             custom_bar.as_deref(),
             &module,
@@ -743,6 +961,9 @@ mod tests {
         render_app_bottom_bar(
             "selectedTab",
             None,
+            false,
+            true,
+            false,
             tab,
             Some(&custom_bar),
             &module,
@@ -751,7 +972,16 @@ mod tests {
             &mut output,
         );
 
-        assert!(output.contains("TabView(selection: $nexa_selectedTab)"));
+        assert!(output.contains("TabView(selection: nexaTabSelection)"));
+        assert!(output.contains("NexaTabReselect"));
+        assert!(output.contains(".environment(\\.nexaTabIndex, Int32(4))"));
+        assert_eq!(
+            output
+                .as_str()
+                .matches(".environment(\\.nexaCustomTabBarPresent, true)")
+                .count(),
+            2,
+        );
         assert_eq!(
             output
                 .as_str()

@@ -1,0 +1,24 @@
+config {
+    app {
+        displayName: "Bouncing Balls Benchmark",
+        version: "1.0.0",
+        buildNumber: 1
+    }
+    assets {
+        icon: "",
+        splash: ""
+    }
+    ios {
+        minVersion: "16.0",
+        bundleIdentifier: "dev.nexa.bouncingballsbenchmark",
+        icon: ""
+    }
+    android {
+        minSdk: 24,
+        targetSdk: 36,
+        applicationId: "dev.nexa.bouncingballsbenchmark",
+        icon: ""
+    }
+    permissions {
+    }
+}

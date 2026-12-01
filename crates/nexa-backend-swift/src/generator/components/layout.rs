@@ -11,7 +11,7 @@ use crate::generator::{
     utils::{indent, number},
 };
 
-use super::RenderScope;
+use super::{RenderScope, controls};
 
 pub(crate) fn render_layout(
     kind: LayoutKind,
@@ -379,7 +379,38 @@ pub(crate) fn render_form_row(
             show_dividers,
         ),
     );
-    render_node(node, scope.module, scope.features, depth + 1, out);
+    match node {
+        Node::Button {
+            label,
+            accessibility_label,
+            icon,
+            loading,
+            disabled,
+            style,
+            size,
+            shape,
+            tint,
+            glass,
+            actions,
+            ..
+        } => controls::render_button_node(
+            label,
+            None,
+            accessibility_label.as_deref(),
+            icon.as_ref(),
+            loading.as_ref(),
+            disabled.as_ref(),
+            *style,
+            *size,
+            *shape,
+            tint.as_ref(),
+            *glass,
+            actions,
+            depth + 1,
+            out,
+        ),
+        _ => render_node(node, scope.module, scope.features, depth + 1, out),
+    }
     out.line_at(depth, format_args!("}}"));
 }
 
@@ -1076,11 +1107,12 @@ mod tests {
                 style: TextStyle::default(),
             },
             Node::BottomSheet {
-                component_ref: Expr::ComponentRefCreate {
+                component_ref: Some(Expr::ComponentRefCreate {
                     namespace: "Nexa".to_owned(),
                     name: "BottomSheet".to_owned(),
                     identity: "sheet-ref".to_owned(),
-                },
+                }),
+                is_presented: None,
                 content_sized: false,
                 content_padding: 0.0,
                 corner_radius: None,
@@ -1253,6 +1285,7 @@ mod tests {
         );
 
         let generated = output.finish();
+        assert!(!generated.contains("fullWidth:"));
         assert_eq!(
             generated
                 .matches(

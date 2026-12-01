@@ -233,9 +233,9 @@ internal fun NexaFastStaggeredGridReorderableItem(
                     if (autoScrollJob?.isActive == true) return
 
                     autoScrollJob = reorderState.launchTask {
-                        var previousFrame = withFrameNanos { it }
+                        var previousFrame = androidx.compose.runtime.withFrameNanos { it }
                         while (source >= 0) {
-                            val frameTime = withFrameNanos { it }
+                            val frameTime = androidx.compose.runtime.withFrameNanos { it }
                             val deltaSeconds =
                                 ((frameTime - previousFrame) / 1_000_000_000f).coerceIn(0f, 0.05f)
                             previousFrame = frameTime

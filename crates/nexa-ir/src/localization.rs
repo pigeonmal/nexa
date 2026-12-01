@@ -99,7 +99,9 @@ pub fn android_format_value(expression: &Expr) -> Option<String> {
             let mut index = 0;
             for part in parts {
                 match part {
-                    InterpolatedPart::Literal(literal) => value.push_str(literal),
+                    InterpolatedPart::Literal(literal) => {
+                        value.push_str(&literal.replace('%', "%%"));
+                    }
                     InterpolatedPart::Value(argument) => {
                         index += 1;
                         value.push_str(&format!("%{index}${}", android_format_kind(argument)));
@@ -122,7 +124,9 @@ pub fn apple_format_value(expression: &Expr) -> Option<String> {
             let mut index = 0;
             for part in parts {
                 match part {
-                    InterpolatedPart::Literal(literal) => value.push_str(literal),
+                    InterpolatedPart::Literal(literal) => {
+                        value.push_str(&literal.replace('%', "%%"));
+                    }
                     InterpolatedPart::Value(argument) => {
                         index += 1;
                         let specifier = match expression_type(argument) {
@@ -264,11 +268,18 @@ pub fn extract(module: &Module) -> BTreeMap<String, TextEntry> {
                 if let crate::Node::AppBottomBar { tabs, .. } = node {
                     for tab in tabs {
                         insert_text(&mut entries, tab.label.clone(), tab.comment.clone());
-                        if let Some(title) = &tab.navigation_title {
-                            insert_text(&mut entries, title.clone(), None);
-                        }
-                        if let Some(prompt) = &tab.search_prompt {
-                            insert_text(&mut entries, prompt.clone(), None);
+                        if let Some(nav_title) = &tab.navigation_title {
+                            for expr in [
+                                nav_title.title.as_ref(),
+                                nav_title.subtitle.as_ref(),
+                                nav_title.search_prompt.as_ref(),
+                                nav_title.back_title.as_ref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                insert_localized_expression(&mut entries, expr);
+                            }
                         }
                     }
                 }
@@ -335,13 +346,38 @@ pub fn extract(module: &Module) -> BTreeMap<String, TextEntry> {
                 insert_localized_expression(&mut entries, expression)
             });
         }
-        for actions in [screen.on_appear.as_deref(), screen.on_disappear.as_deref()]
-            .into_iter()
-            .flatten()
+        for actions in [
+            screen.on_appear.as_deref(),
+            screen.on_disappear.as_deref(),
+            screen.on_focus.as_deref(),
+            screen.on_blur.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             walk_actions(actions, &mut |expression| {
                 insert_localized_expression(&mut entries, expression)
             });
+        }
+        if let Some(nav_title) = &screen.navigation_title {
+            for expr in [
+                nav_title.title.as_ref(),
+                nav_title.subtitle.as_ref(),
+                nav_title.search_prompt.as_ref(),
+                nav_title.back_title.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                walk_expression(expr, &mut |expression| {
+                    insert_localized_expression(&mut entries, expression)
+                });
+            }
+            for nodes in [&nav_title.custom_content, &nav_title.toolbars] {
+                walk_ir(nodes, &mut |_| {}, &mut |expression| {
+                    insert_localized_expression(&mut entries, expression)
+                });
+            }
         }
     }
     for component in &module.components {
@@ -544,5 +580,31 @@ fn android_format_kind(expression: &Expr) -> char {
         Some(NumericType::Float32 | NumericType::Float64) => 'f',
         Some(_) => 'd',
         None => 's',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatted_interpolations_escape_literal_percent_signs() {
+        let expression = Expr::Interpolation(vec![
+            InterpolatedPart::Literal("Progress: ".to_owned()),
+            InterpolatedPart::Value(Box::new(Expr::State(
+                "progress".to_owned(),
+                Type::Numeric(NumericType::Int32),
+            ))),
+            InterpolatedPart::Literal("% complete".to_owned()),
+        ]);
+
+        assert_eq!(
+            android_format_value(&expression).as_deref(),
+            Some("Progress: %1$d%% complete")
+        );
+        assert_eq!(
+            apple_format_value(&expression).as_deref(),
+            Some("Progress: %1$d%% complete")
+        );
     }
 }

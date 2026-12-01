@@ -351,11 +351,25 @@ const NEXA_COLLECTION_HELPERS: &str = r#"private func nexaGroupByStable<Element,
 "#;
 
 const NEXA_SHARED_COMPONENT_PRIMITIVES: &str = concat!(
-    r#"// nexa-codegen: NexaEdgeToEdgeRootModifier
+    r#"// nexa-codegen: NexaSafeAreaRootWidthKey
 struct NexaSafeAreaRootWidthKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+// nexa-codegen: NexaEdgeToEdgeRootEnvironmentKey
+private struct NexaEdgeToEdgeRootEnvironmentKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+// nexa-codegen: nexaEdgeToEdgeRoot
+extension EnvironmentValues {
+    var nexaEdgeToEdgeRoot: Bool {
+        get { self[NexaEdgeToEdgeRootEnvironmentKey.self] }
+        set { self[NexaEdgeToEdgeRootEnvironmentKey.self] = newValue }
+    }
+}
+
+// nexa-codegen: nexaSafeAreaRootFillsWidth
 extension EnvironmentValues {
     var nexaSafeAreaRootFillsWidth: Bool {
         get { self[NexaSafeAreaRootWidthKey.self] }
@@ -363,6 +377,97 @@ extension EnvironmentValues {
     }
 }
 
+// nexa-codegen: NexaHideTabBarWhenPushedEnvironmentKey
+struct NexaHideTabBarWhenPushedEnvironmentKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+// nexa-codegen: NexaCustomTabBarPresentEnvironmentKey
+struct NexaCustomTabBarPresentEnvironmentKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+// nexa-codegen: NexaTabReselectToRootEnvironmentKey
+struct NexaTabReselectToRootEnvironmentKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+// nexa-codegen: NexaTabIndexEnvironmentKey
+struct NexaTabIndexEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Int32 = -1
+}
+
+// nexa-codegen: NexaSelectedTabIndexEnvironmentKey
+struct NexaSelectedTabIndexEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Int32 = -1
+}
+
+// nexa-codegen: nexaHideTabBarWhenPushed
+extension EnvironmentValues {
+    var nexaHideTabBarWhenPushed: Bool {
+        get { self[NexaHideTabBarWhenPushedEnvironmentKey.self] }
+        set { self[NexaHideTabBarWhenPushedEnvironmentKey.self] = newValue }
+    }
+
+    // nexa-codegen: nexaCustomTabBarPresent
+    var nexaCustomTabBarPresent: Bool {
+        get { self[NexaCustomTabBarPresentEnvironmentKey.self] }
+        set { self[NexaCustomTabBarPresentEnvironmentKey.self] = newValue }
+    }
+}
+
+// nexa-codegen: nexaTabReselectToRoot
+extension EnvironmentValues {
+    var nexaTabReselectToRoot: Bool {
+        get { self[NexaTabReselectToRootEnvironmentKey.self] }
+        set { self[NexaTabReselectToRootEnvironmentKey.self] = newValue }
+    }
+}
+
+// nexa-codegen: nexaTabIndex
+extension EnvironmentValues {
+    var nexaTabIndex: Int32 {
+        get { self[NexaTabIndexEnvironmentKey.self] }
+        set { self[NexaTabIndexEnvironmentKey.self] = newValue }
+    }
+}
+
+// nexa-codegen: nexaSelectedTabIndex
+extension EnvironmentValues {
+    var nexaSelectedTabIndex: Int32 {
+        get { self[NexaSelectedTabIndexEnvironmentKey.self] }
+        set { self[NexaSelectedTabIndexEnvironmentKey.self] = newValue }
+    }
+}
+
+// nexa-codegen: NexaHideTabBarModifier
+@MainActor
+private struct NexaHideTabBarModifier: ViewModifier {
+    @Environment(\.nexaHideTabBarWhenPushed) private var hideTabBarWhenPushed
+    @Environment(\.nexaCustomTabBarPresent) private var customTabBarPresent
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if !hideTabBarWhenPushed && !customTabBarPresent {
+            if #available(iOS 18.0, *) {
+                content
+                    .toolbarVisibility(.visible, for: .tabBar)
+                    .toolbar(.visible, for: .tabBar)
+            } else {
+                content.toolbar(.visible, for: .tabBar)
+            }
+        } else if #available(iOS 18.0, *) {
+            content
+                .toolbarVisibility(.hidden, for: .tabBar)
+                .toolbar(.hidden, for: .tabBar)
+        } else {
+            content
+                .toolbar(.hidden, for: .tabBar)
+        }
+    }
+}
+
+// nexa-codegen: NexaVisualSafeAreaSnapshot
 struct NexaVisualSafeAreaSnapshot: Equatable {
     var top: CGFloat = 0
     var bottom: CGFloat = 0
@@ -395,6 +500,7 @@ struct NexaVisualSafeAreaSnapshot: Equatable {
 
 }
 
+// nexa-codegen: NexaWindowMetricsSnapshot
 struct NexaWindowMetricsSnapshot: Equatable {
     let viewportSize: CGSize
     let safeInsets: NexaVisualSafeAreaSnapshot
@@ -408,36 +514,47 @@ struct NexaWindowMetricsSnapshot: Equatable {
     }
 }
 
+// nexa-codegen: NexaWindowMetricsKey
 struct NexaWindowMetricsKey: EnvironmentKey {
     static let defaultValue = NexaWindowMetricsSnapshot()
 }
 
+// nexa-codegen: NexaVisualSafeAreaInsetsKey
 struct NexaVisualSafeAreaInsetsKey: EnvironmentKey {
     static let defaultValue = NexaVisualSafeAreaSnapshot()
 }
 
+// nexa-codegen: NexaFormTopPaddingKey
 private struct NexaFormTopPaddingKey: EnvironmentKey {
     static let defaultValue: CGFloat = 0
 }
 
+// nexa-codegen: nexaWindowMetrics
 extension EnvironmentValues {
     var nexaWindowMetrics: NexaWindowMetricsSnapshot {
         get { self[NexaWindowMetricsKey.self] }
         set { self[NexaWindowMetricsKey.self] = newValue }
     }
 
+}
+
+// nexa-codegen: nexaVisualSafeAreaInsets
+extension EnvironmentValues {
     var nexaVisualSafeAreaInsets: NexaVisualSafeAreaSnapshot {
         get { self[NexaVisualSafeAreaInsetsKey.self] }
         set { self[NexaVisualSafeAreaInsetsKey.self] = newValue }
     }
+}
 
+// nexa-codegen: nexaFormTopPadding
+extension EnvironmentValues {
     var nexaFormTopPadding: CGFloat {
         get { self[NexaFormTopPaddingKey.self] }
         set { self[NexaFormTopPaddingKey.self] = newValue }
     }
-
 }
 
+// nexa-codegen: NexaAnimatedWhen
 private struct NexaAnimatedWhen<Value: Hashable, Content: View>: View {
     let value: Value
     let animation: Animation
@@ -475,17 +592,19 @@ private struct NexaAnimatedWhen<Value: Hashable, Content: View>: View {
     }
 }
 
+// nexa-codegen: NexaEdgeToEdgeRootModifier
 private struct NexaEdgeToEdgeRootModifier: ViewModifier {
     let enabled: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        let rootContent = content.environment(\.nexaEdgeToEdgeRoot, enabled)
         if enabled {
-            content
+            rootContent
                 .ignoresSafeArea(.container, edges: .all)
                 .ignoresSafeArea(.keyboard, edges: .bottom)
         } else {
-            content
+            rootContent
         }
     }
 }
@@ -1638,7 +1757,11 @@ struct NexaButtonPrimitive<Label: View>: View {
                 let outline = NexaSharedButtonOutline(kind: shape)
                 accessible(Button(action: activate) { labelContent }
                     .disabled(disabled || loading)
-                    .buttonStyle(NexaSharedBorderedButtonStyle(tint: tint, shape: outline, size: size))
+                    .buttonStyle(NexaSharedBorderedButtonStyle(
+                        tint: tint,
+                        shape: outline,
+                        size: size
+                    ))
                     .modifier(NexaSharedGlassModifier(enabled: glass, tint: self.tint, shape: shape)))
             case .borderedProminent:
                 accessible(Button(action: activate) { labelContent }
@@ -3260,6 +3383,7 @@ struct NexaFormPrimitive<Content: View>: View {
     let firstChildIsSection: Bool
     private let content: Content
     @Environment(\.multilineTextAlignment) private var inheritedTextAlignment
+    @Environment(\.nexaEdgeToEdgeRoot) private var isEdgeToEdgeRoot
 
     init(
         background: Color? = nil,
@@ -3287,6 +3411,8 @@ struct NexaFormPrimitive<Content: View>: View {
             bottom: contentPadding.bottom + inheritedPadding.bottom,
             trailing: contentPadding.trailing + inheritedPadding.trailing)
     }
+
+    private var ignoresTopSafeArea: Bool { isEdgeToEdgeRoot }
 
     var body: some View {
         let form = Form {
@@ -3332,17 +3458,36 @@ struct NexaFormPrimitive<Content: View>: View {
 
     @ViewBuilder
     private func configuredForm<FormContent: View>(_ form: FormContent) -> some View {
+        // At an edge-to-edge app root, Form must not add its own top safe-area
+        // padding. Nested Forms stay within the parent navigation viewport.
+        let edgeToEdgeForm = form.modifier(
+            NexaFormTopSafeAreaModifier(ignoreTopSafeArea: ignoresTopSafeArea)
+        )
         if #available(iOS 17.0, *) {
-            form
+            edgeToEdgeForm
                 .contentMargins(.leading, effectivePadding.leading, for: .scrollContent)
                 .contentMargins(.trailing, effectivePadding.trailing, for: .scrollContent)
         } else {
-            form.listRowInsets(EdgeInsets(
+            edgeToEdgeForm.listRowInsets(EdgeInsets(
                 top: 0,
                 leading: effectivePadding.leading,
                 bottom: 0,
                 trailing: effectivePadding.trailing
             ))
+        }
+    }
+}
+
+// nexa-codegen: NexaFormTopSafeAreaModifier
+private struct NexaFormTopSafeAreaModifier: ViewModifier {
+    let ignoreTopSafeArea: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if ignoreTopSafeArea {
+            content.ignoresSafeArea(.container, edges: .top)
+        } else {
+            content
         }
     }
 }
@@ -3498,18 +3643,9 @@ struct NexaAppearancePrimitive<Content: View>: View {
         }
     }
 
-    private var preferredColorScheme: ColorScheme? {
-        switch mode {
-        case "dark": .dark
-        case "light": .light
-        default: nil
-        }
-    }
-
     var body: some View {
         content
             .environment(\.colorScheme, resolvedColorScheme)
-            .preferredColorScheme(preferredColorScheme)
     }
 }
 
@@ -3684,7 +3820,7 @@ struct NexaKeyboardAwarePrimitive<Content: View, Toolbar: View>: View {
                     toolbar
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity)
-                        .offset(y: -keyboardOverlap)
+                        .padding(.bottom, keyboardOverlap)
                         .opacity(keyboardVisible ? 1 : 0)
                         .allowsHitTesting(keyboardVisible)
                         .accessibilityHidden(!keyboardVisible)
@@ -4014,7 +4150,8 @@ private struct NexaRefreshBounceModifier: ViewModifier {
 struct NexaBottomSheetPrimitive<Content: View>: View {
     @State private var isPresented = false
     @State private var refGeneration: UInt64?
-    let componentRef: NexaBottomSheetRef
+    let componentRef: NexaBottomSheetRef?
+    let externalPresented: Binding<Bool>?
     let contentSized: Bool
     let contentPadding: CGFloat
     let cornerRadius: CGFloat?
@@ -4031,7 +4168,8 @@ struct NexaBottomSheetPrimitive<Content: View>: View {
     private let content: Content
 
     init(
-        componentRef: NexaBottomSheetRef,
+        componentRef: NexaBottomSheetRef?,
+        externalPresented: Binding<Bool>? = nil,
         contentSized: Bool,
         contentPadding: CGFloat,
         cornerRadius: CGFloat?,
@@ -4047,6 +4185,7 @@ struct NexaBottomSheetPrimitive<Content: View>: View {
         @ViewBuilder content: () -> Content
     ) {
         self.componentRef = componentRef
+        self.externalPresented = externalPresented
         self.contentSized = contentSized
         self.contentPadding = contentPadding
         self.cornerRadius = cornerRadius
@@ -4063,10 +4202,19 @@ struct NexaBottomSheetPrimitive<Content: View>: View {
     }
 
     @ViewBuilder var body: some View {
-        let presentation = $isPresented
+        let presentation = Binding(
+            get: { externalPresented?.wrappedValue ?? isPresented },
+            set: { next in
+                if let externalPresented {
+                    externalPresented.wrappedValue = next
+                } else {
+                    isPresented = next
+                }
+            }
+        )
         Color.clear
             .frame(width: 0, height: 0)
-            .sheet(isPresented: $isPresented, onDismiss: {
+            .sheet(isPresented: presentation, onDismiss: {
                 onDismiss()
             }) {
                 NexaBottomSheetContentPrimitive(
@@ -4095,7 +4243,7 @@ struct NexaBottomSheetPrimitive<Content: View>: View {
                         allowsBackgroundInteraction: allowsBackgroundInteraction
                     ))
             }
-            .onChange(of: isPresented) { presented in
+            .onChange(of: externalPresented?.wrappedValue ?? isPresented) { presented in
                 if presented {
                     selectedDetent = contentSized
                         ? .height(measuredContentHeight)
@@ -4103,13 +4251,15 @@ struct NexaBottomSheetPrimitive<Content: View>: View {
                 }
             }
             .onAppear {
-                refGeneration = componentRef.attach(
-                    present: { presentation.wrappedValue = true },
-                    dismiss: { presentation.wrappedValue = false }
-                )
+                if let componentRef {
+                    refGeneration = componentRef.attach(
+                        present: { presentation.wrappedValue = true },
+                        dismiss: { presentation.wrappedValue = false }
+                    )
+                }
             }
             .onDisappear {
-                if let refGeneration {
+                if let componentRef, let refGeneration {
                     componentRef.detach(generation: refGeneration)
                 }
             }
@@ -4411,22 +4561,48 @@ struct NexaNavigationSplitViewPrimitive<Sidebar: View, Detail: View>: View {
     }
 }
 
+// nexa-codegen: nexaNavigationCanGoBack
+private struct NexaNavigationCanGoBackEnvironmentKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    var nexaNavigationCanGoBack: Bool {
+        get { self[NexaNavigationCanGoBackEnvironmentKey.self] }
+        set { self[NexaNavigationCanGoBackEnvironmentKey.self] = newValue }
+    }
+}
+
 // nexa-codegen: NexaNavigationScreenPrimitive
 struct NexaNavigationScreenPrimitive<Content: View>: View {
     let title: String
     let inline: Bool
     let leadingTitle: Bool
+    let hideBackButton: Bool
+    let showBackButton: Bool
+    let checksNavigationPath: Bool
+    let backTitle: String?
     let content: Content
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.nexaNavigationCanGoBack) private var navigationCanGoBack
 
     init(
         title: String,
         inline: Bool,
         leadingTitle: Bool,
+        hideBackButton: Bool = false,
+        showBackButton: Bool = true,
+        checksNavigationPath: Bool = true,
+        backTitle: String? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
         self.inline = inline
         self.leadingTitle = leadingTitle
+        self.hideBackButton = hideBackButton
+        self.showBackButton = showBackButton
+        self.checksNavigationPath = checksNavigationPath
+        self.backTitle = backTitle
         self.content = content()
     }
 
@@ -4446,6 +4622,17 @@ struct NexaNavigationScreenPrimitive<Content: View>: View {
         .navigationTitle(title)
             .modifier(NexaNavigationTitleDisplayModeModifier(inline: inline))
             .toolbar {
+                if let backTitle, !hideBackButton, canShowBackButton {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button(action: { dismiss() }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.backward")
+                                Text(backTitle)
+                            }
+                        }
+                        .accessibilityLabel(backTitle)
+                    }
+                }
                 if inline && leadingTitle {
                     ToolbarItem(placement: .principal) {
                         leadingNavigationTitle
@@ -4453,7 +4640,8 @@ struct NexaNavigationScreenPrimitive<Content: View>: View {
                 }
             }
             .toolbar(.visible, for: .navigationBar)
-            .toolbar(.hidden, for: .tabBar)
+            .modifier(NexaHideTabBarModifier())
+            .navigationBarBackButtonHidden(hideBackButton || (backTitle != nil && canShowBackButton))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
@@ -4465,6 +4653,10 @@ struct NexaNavigationScreenPrimitive<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityLabel(title)
             .accessibilityAddTraits(.isHeader)
+    }
+
+    private var canShowBackButton: Bool {
+        showBackButton && (!checksNavigationPath || navigationCanGoBack)
     }
 }
 
@@ -4510,29 +4702,45 @@ const NEXA_APP_BOTTOM_BAR_PRIMITIVE: &str = r#"struct NexaAppBottomBarPrimitive:
     private let tint: Color?
     private let adaptiveStyle: Bool
     private let activatesSearchTab: Bool
+    private let minimizeOnScroll: Bool
 
     init(
         tint: Color?,
         adaptiveStyle: Bool,
-        activatesSearchTab: Bool
+        activatesSearchTab: Bool,
+        minimizeOnScroll: Bool = false
     ) {
         self.tint = tint
         self.adaptiveStyle = adaptiveStyle
         self.activatesSearchTab = activatesSearchTab
+        self.minimizeOnScroll = minimizeOnScroll
     }
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *), adaptiveStyle {
             if #available(iOS 26.0, *), activatesSearchTab {
-                applyTint(content.tabViewStyle(.sidebarAdaptable)
-                    .tabViewSearchActivation(.searchTabSelection))
+                applyMinimize(applyTint(content.tabViewStyle(.sidebarAdaptable)
+                    .tabViewSearchActivation(.searchTabSelection)))
             } else {
-                applyTint(content.tabViewStyle(.sidebarAdaptable))
+                applyMinimize(applyTint(content.tabViewStyle(.sidebarAdaptable)))
             }
         } else {
-            applyTint(content)
+            applyMinimize(applyTint(content))
         }
+    }
+
+    @ViewBuilder
+    private func applyMinimize<Content: View>(_ content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), minimizeOnScroll {
+            content.tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 
     @ViewBuilder
@@ -4556,16 +4764,91 @@ struct NexaAppBottomBarSafeAreaPrimitive: ViewModifier {
     }
 }
 
+struct NexaAutoTabHost<Content: View>: View {
+    @State private var selection: Int32
+    private let content: (Binding<Int32>) -> Content
+
+    init(initialSelection: Int32, @ViewBuilder content: @escaping (Binding<Int32>) -> Content) {
+        _selection = State(initialValue: initialSelection)
+        self.content = content
+    }
+
+    var body: some View {
+        content($selection)
+    }
+}
+
 struct NexaTabLabelPrimitive: View {
     let title: Text
     let icon: NexaIconSpec
+
+    @MainActor private static var cachedImages: [String: UIImage] = [:]
+
+    @MainActor
+    private static func tabIconImage(for icon: NexaIconSpec, defaultSize: CGFloat) -> UIImage? {
+        guard let glyph = icon.glyph, let fontFamily = icon.fontFamily else {
+            return nil
+        }
+        let pointSize = icon.size ?? defaultSize
+        let cacheKey = "\(fontFamily)|\(glyph)|\(pointSize)|\(icon.preservesColor)|\(icon.layers.count)"
+        if icon.tint == nil && icon.layerColors.isEmpty, let cached = cachedImages[cacheKey] {
+            return cached
+        }
+        let font = UIFont(name: fontFamily, size: pointSize) ?? UIFont.systemFont(ofSize: pointSize)
+        let canvasSize = CGSize(width: ceil(pointSize), height: ceil(pointSize))
+        let renderer = UIGraphicsImageRenderer(size: canvasSize)
+        let image = renderer.image { _ in
+            let drawLayer: (String, UIColor) -> Void = { text, color in
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: color,
+                ]
+                let attributed = NSAttributedString(string: text, attributes: attributes)
+                let textSize = attributed.size()
+                let origin = CGPoint(
+                    x: (canvasSize.width - textSize.width) / 2.0,
+                    y: (canvasSize.height - textSize.height) / 2.0
+                )
+                attributed.draw(at: origin)
+            }
+            if icon.layers.isEmpty {
+                let glyphText = UnicodeScalar(Int(glyph)).map { String($0) } ?? "\u{FFFD}"
+                let color = icon.tint.map { UIColor($0) } ?? UIColor.label
+                drawLayer(glyphText, color)
+            } else {
+                for (index, layer) in icon.layers.enumerated() {
+                    let layerColor: UIColor
+                    if index < icon.layerColors.count {
+                        layerColor = UIColor(icon.layerColors[index])
+                    } else if let explicitTint = icon.tint {
+                        layerColor = UIColor(explicitTint)
+                    } else if icon.preservesColor {
+                        layerColor = UIColor(layer.color)
+                    } else {
+                        layerColor = UIColor.label
+                    }
+                    drawLayer(layer.text, layerColor)
+                }
+            }
+        }
+        let renderingMode: UIImage.RenderingMode = (icon.preservesColor || icon.tint != nil || !icon.layerColors.isEmpty)
+            ? .alwaysOriginal
+            : .alwaysTemplate
+        let rendered = image.withRenderingMode(renderingMode)
+        if icon.tint == nil && icon.layerColors.isEmpty {
+            cachedImages[cacheKey] = rendered
+        }
+        return rendered
+    }
 
     var body: some View {
         Label { title } icon: {
             if let symbol = icon.symbol {
                 Image(systemName: symbol).accessibilityHidden(true)
+            } else if let tabImage = Self.tabIconImage(for: icon, defaultSize: 22) {
+                Image(uiImage: tabImage).accessibilityHidden(true)
             } else {
-                NexaIconView(icon: icon, description: "", size: 20)
+                NexaIconView(icon: icon, description: "", size: 22)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -5558,10 +5841,10 @@ mod tests {
         generate_units_with_network_and_project_features, shared_component_primitives,
     };
     use nexa_ir::{
-        Action, AnimationSpec, Color, ColorExpression, ColorValue, Component, Expr, FastListMove,
-        FastListSwipeActions, Function, FunctionParameter, IconSpec, ImageScale, ImageSource,
-        LayoutKind, ListAxis, ListCommon, ListPlan, Module, Node, NumericType, PickerDateProps,
-        PickerDateSelection, PickerDateStyle, PickerDateType, Screen, ScreenId,
+        Action, AnimationSpec, BottomBarTab, Color, ColorExpression, ColorValue, Component, Expr,
+        FastListMove, FastListSwipeActions, Function, FunctionParameter, IconSpec, ImageScale,
+        ImageSource, LayoutKind, ListAxis, ListCommon, ListPlan, Module, Node, NumericType,
+        PickerDateProps, PickerDateSelection, PickerDateStyle, PickerDateType, Screen, ScreenId,
         SectionedListCommon, State, SystemIcon, TaskExecutor, TextStyle, Type, ViewStyle,
         ViewTransition, WhenCase,
     };
@@ -5572,6 +5855,46 @@ mod tests {
         assert!(
             NEXA_APP_BOTTOM_BAR_PRIMITIVE
                 .contains("safeAreaSnapshot.removing(Edge.bottom, direction: .leftToRight)")
+        );
+    }
+
+    #[test]
+    fn shared_root_and_animation_helpers_are_reachable_from_generated_callsites() {
+        let column = nexa_codegen::source_sections::reachable(
+            NEXA_SHARED_COMPONENT_PRIMITIVES,
+            "NexaColumnPrimitive()",
+        );
+        assert!(column.contains("struct NexaSafeAreaRootWidthKey: EnvironmentKey"));
+        assert!(column.contains("var nexaSafeAreaRootFillsWidth: Bool"));
+
+        let root = nexa_codegen::source_sections::reachable(
+            NEXA_SHARED_COMPONENT_PRIMITIVES,
+            "NexaLayoutRoot(content: content)",
+        );
+        assert!(root.contains("private struct NexaEdgeToEdgeRootModifier: ViewModifier"));
+
+        let edge_root = nexa_codegen::source_sections::reachable(
+            NEXA_SHARED_COMPONENT_PRIMITIVES,
+            "NexaEdgeToEdgeRoot { nexaWindowMetrics in",
+        );
+        assert!(edge_root.contains("struct NexaWindowMetricsSnapshot: Equatable"));
+        assert!(edge_root.contains("struct NexaVisualSafeAreaSnapshot: Equatable"));
+        assert!(edge_root.contains("var nexaWindowMetrics: NexaWindowMetricsSnapshot"));
+        assert!(edge_root.contains("var nexaVisualSafeAreaInsets: NexaVisualSafeAreaSnapshot"));
+
+        let tab_bar = nexa_codegen::source_sections::reachable(
+            NEXA_SHARED_COMPONENT_PRIMITIVES,
+            "NexaHideTabBarModifier",
+        );
+        assert!(tab_bar.contains("struct NexaHideTabBarWhenPushedEnvironmentKey: EnvironmentKey"));
+        assert!(tab_bar.contains("var nexaHideTabBarWhenPushed: Bool"));
+
+        let animated = nexa_codegen::source_sections::reachable(
+            NEXA_SHARED_COMPONENT_PRIMITIVES,
+            "NexaAnimatedWhen(value: visible)",
+        );
+        assert!(
+            animated.contains("private struct NexaAnimatedWhen<Value: Hashable, Content: View>")
         );
     }
 
@@ -5727,6 +6050,7 @@ mod tests {
         assert!(!dev_runtime.contains("NexaDevSafeAreaPaddingPrimitive"));
         let dev_renderer = include_str!("../../../../runtime/ios/NexaDevRenderer.swift");
         assert!(dev_renderer.contains("case \"ViewInsets\":"));
+        assert!(dev_renderer.contains(".environment(\\.nexaEdgeToEdgeRoot, true)"));
 
         let dev_safe_area_inset = dev_runtime
             .split("struct NexaDevSafeAreaInsetPrimitive<Content: View, Attached: View>: View {")
@@ -5814,6 +6138,20 @@ mod tests {
         assert!(form.contains(
             ".environment(\\.nexaFormTopPadding, firstChildIsSection ? effectivePadding.top : 0)"
         ));
+        assert!(
+            form.contains("NexaFormTopSafeAreaModifier(ignoreTopSafeArea: ignoresTopSafeArea)")
+        );
+        assert!(form.contains("@Environment(\\.nexaEdgeToEdgeRoot) private var isEdgeToEdgeRoot"));
+        assert!(form.contains("private var ignoresTopSafeArea: Bool { isEdgeToEdgeRoot }"));
+        assert!(!form.contains("nexaVisualSafeAreaInsets"));
+        assert!(!form.contains("explicitlyIncludesSafeArea"));
+        let form_safe_area = primitives
+            .split("private struct NexaFormTopSafeAreaModifier: ViewModifier {")
+            .nth(1)
+            .and_then(|source| source.split("// nexa-codegen:").next())
+            .unwrap_or_default();
+        assert!(form_safe_area.contains("if ignoreTopSafeArea"));
+        assert!(form_safe_area.contains("content.ignoresSafeArea(.container, edges: .top)"));
         assert!(!form.contains("marginSafeAreaCompensation"));
         assert!(!form.contains("nexaFormTopMarginCompensation"));
         assert!(!form.contains("logicalWindowSafeAreaInsets"));
@@ -5836,6 +6174,7 @@ mod tests {
         assert!(native_list.contains("NexaScrollViewport { content }"));
         assert!(!native_list.contains("windowSafeAreaInsets"));
         assert!(root_modifier.contains(".ignoresSafeArea(.container, edges: .all)"));
+        assert!(root_modifier.contains("environment(\\.nexaEdgeToEdgeRoot, enabled)"));
 
         let list_runtime = include_str!("components/list_runtime.rs");
         assert!(list_runtime.contains("func nexaConfigureEdgeToEdgeScrollView("));
@@ -5945,6 +6284,32 @@ mod tests {
     }
 
     #[test]
+    fn navigation_title_reaches_its_environment_helpers() {
+        let primitives = nexa_codegen::source_sections::reachable(
+            NEXA_SHARED_COMPONENT_PRIMITIVES,
+            "NexaNavigationScreenPrimitive()",
+        );
+
+        assert!(
+            primitives.contains("struct NexaHideTabBarWhenPushedEnvironmentKey: EnvironmentKey")
+        );
+        assert!(
+            primitives.contains("struct NexaCustomTabBarPresentEnvironmentKey: EnvironmentKey")
+        );
+        assert!(primitives.contains("private struct NexaHideTabBarModifier: ViewModifier"));
+        assert!(
+            primitives.contains(
+                "@Environment(\\.nexaCustomTabBarPresent) private var customTabBarPresent"
+            )
+        );
+        assert!(
+            primitives
+                .contains("private struct NexaNavigationCanGoBackEnvironmentKey: EnvironmentKey")
+        );
+        assert!(primitives.contains("var nexaNavigationCanGoBack: Bool"));
+    }
+
+    #[test]
     fn reusable_component_slots_keep_concrete_generic_view_content() {
         let module = Module {
             widgets: Vec::new(),
@@ -6025,6 +6390,8 @@ mod tests {
         assert!(primitives.contains(".accessibilityLabel(Text(accessibilityLabel))"));
         assert!(primitives.contains("private struct NexaSharedProminentButtonStyle: ButtonStyle"));
         assert!(primitives.contains("NexaSharedProminentButtonStyle("));
+        assert!(!primitives.contains("let fullWidth: Bool"));
+        assert!(!primitives.contains("maxWidth: fullWidth ? .infinity : nil"));
         assert!(primitives.contains(".layoutPriority(1)"));
         assert!(primitives.contains("case .regular, nil: (CGFloat(0), CGFloat(0))"));
         assert!(primitives.contains("private var plainLabelContent: some View"));
@@ -6546,7 +6913,7 @@ mod tests {
             bottom_sheet
                 .contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)")
         );
-        assert!(bottom_sheet.contains(".sheet(isPresented: $isPresented, onDismiss: {"));
+        assert!(bottom_sheet.contains(".sheet(isPresented: presentation, onDismiss: {"));
         assert!(bottom_sheet.contains(
             "Color.clear\n            .frame(width: 0, height: 0)\n            .sheet(isPresented:"
         ));
@@ -6605,6 +6972,11 @@ mod tests {
             .nth(1)
             .and_then(|source| source.split("case .stay:").next())
             .expect("avoid behavior is emitted");
+        let stay = keyboard_aware
+            .split("case .stay:")
+            .nth(1)
+            .and_then(|source| source.split("    var body: some View").next())
+            .expect("stay behavior is emitted");
 
         assert!(keyboard_aware.contains("keyboardWillChangeFrameNotification"));
         assert!(keyboard_aware.contains("keyboardAnimationCurveUserInfoKey"));
@@ -6619,6 +6991,8 @@ mod tests {
         assert!(avoid.contains("keyboardVisible && hasToolbar ? keyboardToolbarHeight : 0"));
         assert!(avoid.contains(".opacity(keyboardVisible ? 1 : 0)"));
         assert!(!avoid.contains("if hasToolbar && keyboardVisible"));
+        assert!(stay.contains(".padding(.bottom, keyboardOverlap)"));
+        assert!(!stay.contains(".offset(y: -keyboardOverlap)"));
         assert!(keyboard_aware.contains("nexaKeyboardScreenBounds()"));
         assert!(keyboard_aware.contains("frame.maxY >= screenBounds.maxY - 1"));
         assert!(keyboard_aware.contains("if visible && !wasVisible"));
@@ -6743,6 +7117,7 @@ mod tests {
                 ty: task_handle_type.clone(),
                 initial: Expr::Null(task_handle_type),
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -6793,42 +7168,64 @@ mod tests {
             states: Vec::new(),
             screens: Vec::new(),
             components: Vec::new(),
-            body: vec![Node::Pressable {
-                disabled: Expr::Bool(true),
-                haptic: None,
-                fill_max_size: false,
-                children: vec![Node::Text {
-                    value: Expr::String("Row".to_owned()),
-                    style: TextStyle::default(),
-                }],
-                actions: Vec::new(),
-                double_tap_actions: Vec::new(),
-                long_press_duration_ms: Expr::Number {
-                    raw: "500".to_owned(),
-                    ty: NumericType::Int32,
-                },
-                long_press_actions: Vec::new(),
-                context_menu: vec![Node::Button {
-                    label: Expr::LocalizedText {
-                        key: "Edit".to_owned(),
-                        value: Box::new(Expr::String("Edit".to_owned())),
-                        comment: Some("Context menu action".to_owned()),
-                    },
-                    icon: Some(Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("edit".to_owned()))))),
-                    loading: None,
-                    disabled: None,
-                    style: None,
-                    size: None,
-                    shape: None,
-                    tint: None,
-                    glass: false,
-                    accessibility_label: None,
+            body: vec![Node::Toolbar {
+                placement: nexa_ir::ToolbarPlacement::Trailing,
+                children: vec![Node::Pressable {
+                    disabled: Expr::Bool(true),
+                    haptic: None,
+                    fill_max_size: false,
+                    children: vec![Node::Text {
+                        value: Expr::String("Row".to_owned()),
+                        style: TextStyle::default(),
+                    }],
                     actions: Vec::new(),
+                    double_tap_actions: Vec::new(),
+                    long_press_duration_ms: Expr::Number {
+                        raw: "500".to_owned(),
+                        ty: NumericType::Int32,
+                    },
+                    long_press_actions: Vec::new(),
+                    context_menu: vec![
+                        Node::Button {
+                            label: Expr::LocalizedText {
+                                key: "Edit".to_owned(),
+                                value: Box::new(Expr::String("Edit".to_owned())),
+                                comment: Some("Context menu action".to_owned()),
+                            },
+                            icon: Some(Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                                "edit".to_owned(),
+                            ))))),
+                            loading: None,
+                            disabled: None,
+                            style: None,
+                            size: None,
+                            shape: None,
+                            tint: None,
+                            glass: false,
+                            accessibility_label: None,
+                            actions: Vec::new(),
+                        },
+                        Node::Button {
+                            label: Expr::String("Delete".to_owned()),
+                            icon: Some(Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                                "delete".to_owned(),
+                            ))))),
+                            loading: None,
+                            disabled: None,
+                            style: None,
+                            size: None,
+                            shape: None,
+                            tint: None,
+                            glass: false,
+                            accessibility_label: None,
+                            actions: Vec::new(),
+                        },
+                    ],
+                    drag_parameters: Vec::new(),
+                    drag_actions: Vec::new(),
+                    pinch_parameter: None,
+                    pinch_actions: Vec::new(),
                 }],
-                drag_parameters: Vec::new(),
-                drag_actions: Vec::new(),
-                pinch_parameter: None,
-                pinch_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,
@@ -6844,14 +7241,20 @@ mod tests {
         assert!(swift.contains("SpatialTapGesture(coordinateSpace: .local)"));
         assert!(swift.contains("nexaPressableGeometry.size).contains(nexaTap.location)"));
         assert!(swift.contains(".disabled(true).opacity((true) ? 0.5 : 1.0)"));
-        assert!(swift.contains(".contextMenu {"));
+        assert!(swift.contains("Menu(content: menu, label: toolbarLabel, primaryAction: onTap)"));
+        assert!(swift.contains("menu: {\n                                Group {"));
+        assert_eq!(swift.matches("Button(action: {").count(), 2);
+        assert!(!swift.contains(
+            "NexaColumnPrimitive(alignment: .center, textAlignment: .center, spacing: 0)"
+        ));
         assert!(swift.contains(
             "Label { Text(\"Edit\", comment: \"Context menu action\") } icon: { Image(systemName: \"pencil\") }"
         ));
+        assert!(swift.contains("Label(\"Delete\", systemImage: \"trash\")"));
     }
 
     #[test]
-    fn appearance_wraps_content_in_native_swiftui_color_scheme() {
+    fn appearance_scopes_native_swiftui_color_scheme_to_its_content() {
         let module = Module {
             widgets: Vec::new(),
             app_name: "AppearanceApp".to_owned(),
@@ -6884,8 +7287,8 @@ mod tests {
         let swift = generate(&module);
         assert!(swift.contains("NexaAppearancePrimitive(mode: \"dark\")"));
         assert!(swift.contains(".environment(\\.colorScheme, resolvedColorScheme)"));
-        assert!(swift.contains(".preferredColorScheme(preferredColorScheme)"));
-        assert!(swift.contains("private var preferredColorScheme: ColorScheme?"));
+        assert!(!swift.contains(".preferredColorScheme("));
+        assert!(!swift.contains("private var preferredColorScheme"));
         assert!(swift.contains("Text(\"Hello\")"));
         // AOT output includes only primitives reachable from the app body.
         assert!(!swift.contains("struct NexaButtonPrimitive<Label: View>"));
@@ -6967,6 +7370,7 @@ mod tests {
                     ty: NumericType::Int32,
                 },
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -7124,6 +7528,7 @@ mod tests {
             ty: Type::Optional(Box::new(Type::TaskHandle)),
             initial: Expr::Null(Type::Optional(Box::new(Type::TaskHandle))),
             mutable: true,
+            derived: false,
         });
         let paginated_swift = generate(&paginated_module);
         assert!(paginated_swift.contains("NexaTaskScopeView { nexaTaskScope in"));
@@ -7152,6 +7557,7 @@ mod tests {
                 ty: Type::Bool,
                 initial: Expr::Bool(true),
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -7374,6 +7780,7 @@ mod tests {
                     id: ScreenId(0),
                     name: "Home".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: Vec::new(),
                     body: vec![Node::Appearance {
                         mode: Expr::String("dark".to_owned()),
@@ -7383,11 +7790,15 @@ mod tests {
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: None,
                 },
                 Screen {
                     id: ScreenId(1),
                     name: "Details".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: Vec::new(),
                     body: vec![Node::Text {
                         value: Expr::String("Detail screen".to_owned()),
@@ -7397,6 +7808,22 @@ mod tests {
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                        title: Some(Expr::String("Details".to_owned())),
+                        subtitle: None,
+                        mode: None,
+                        alignment: None,
+                        searchable: None,
+                        search_prompt: None,
+                        hide_back_button: false,
+                        back_title: None,
+                        background: None,
+                        tint: None,
+                        toolbars: Vec::new(),
+                        custom_content: Vec::new(),
+                    }),
                 },
             ],
             components: Vec::new(),
@@ -7418,6 +7845,37 @@ mod tests {
         };
 
         let swift = generate(&module);
+        let mut tinted_title_module = module.clone();
+        let tinted_title = tinted_title_module.screens[1]
+            .navigation_title
+            .as_mut()
+            .expect("details title exists");
+        tinted_title.subtitle = Some(Expr::String("Native header".to_owned()));
+        tinted_title.tint = Some(ColorExpression::Static(ColorValue::Static(Color {
+            red: 17,
+            green: 17,
+            blue: 17,
+            alpha: 255,
+        })));
+        let tinted_title_swift = generate(&tinted_title_module);
+        assert!(
+            tinted_title_swift
+                .contains("Text(\"Details\").font(.headline).lineLimit(1).foregroundStyle(")
+        );
+        assert!(
+            tinted_title_swift.contains("Text(\"Native header\").font(.caption).foregroundStyle(")
+        );
+        assert!(tinted_title_swift.contains(".opacity(0.72)).lineLimit(1)"));
+        let mut untinted_title_module = tinted_title_module.clone();
+        untinted_title_module.screens[1]
+            .navigation_title
+            .as_mut()
+            .expect("details title exists")
+            .tint = None;
+        let untinted_title_swift = generate(&untinted_title_module);
+        assert!(untinted_title_swift.contains(
+            "Text(\"Native header\").font(.caption).foregroundStyle(.secondary).lineLimit(1)"
+        ));
         let app_body = swift
             .split("struct NexaScreen0: View")
             .next()
@@ -7464,11 +7922,15 @@ mod tests {
         assert!(appearance_position < navigation_position);
         assert!(swift.contains("static let defaultValue: Binding<[NexaNavigationRoute]>"));
         assert!(swift.contains("@State private var path: [NexaNavigationRoute] = []"));
+        assert!(swift.contains("struct NexaHideTabBarWhenPushedEnvironmentKey: EnvironmentKey"));
+        assert!(swift.contains("var nexaHideTabBarWhenPushed: Bool"));
+        assert!(swift.contains("static let defaultValue = false"));
+        assert!(swift.contains(".environment(\\.nexaHideTabBarWhenPushed, hideTabBarWhenPushed)"));
         assert!(!swift.contains("Binding<NavigationPath>"));
         assert!(swift.contains("struct NexaNavigationBackSwipeModifier: ViewModifier"));
         assert!(swift.contains("struct NexaNavigationBackGestureProbe: UIViewRepresentable"));
         assert!(
-            !app_body
+            app_body
                 .contains(".modifier(NexaNavigationBackSwipeModifier(path: __nexaNavigationPath))")
         );
         assert!(
@@ -7480,7 +7942,7 @@ mod tests {
         assert!(swift.contains("view.effectiveUserInterfaceLayoutDirection == .rightToLeft"));
         assert!(swift.contains("return isLeadingEdgeSwipe && abs(velocity.x) > abs(velocity.y)"));
         assert!(!swift.contains("DragGesture(minimumDistance: 18"));
-        assert!(app_body.contains("NexaNavigationScreenPrimitive(title: \"Details\""));
+        assert!(swift.contains("NexaNavigationScreenPrimitive(title: \"Details\""));
         let navigation_stack_environment = app_body
             .find("}.environment(\\.nexaNavigationPath, __nexaNavigationPath)")
             .expect("navigation stack environment is emitted");
@@ -7493,7 +7955,11 @@ mod tests {
         let hidden_root_toolbar = app_body
             .find(".toolbar(.hidden, for: .navigationBar)")
             .expect("toolbar-free root screen hides its navigation bar");
+        let edge_to_edge_screen = app_body
+            .find(".environment(\\.nexaEdgeToEdgeRoot, true)")
+            .expect("toolbar-free root screen reports its safe-area ownership");
         assert!(edge_to_edge_modifier < destination_position);
+        assert!(edge_to_edge_screen < destination_position);
         assert!(hidden_root_toolbar < destination_position);
         assert!(navigation_stack_environment > destination_position);
         assert!(
@@ -7503,6 +7969,53 @@ mod tests {
         assert!(
             !app_body[navigation_stack_environment..]
                 .contains(".toolbar(.hidden, for: .navigationBar)")
+        );
+        let mut tabbed_root_module = module.clone();
+        tabbed_root_module.screens[0].body.push(Node::AppBottomBar {
+            state: "selectedTab".to_owned(),
+            tint: None,
+            hide_when_pushed: false,
+            reselect_to_root: true,
+            minimize_on_scroll: false,
+            tabs: vec![BottomBarTab {
+                index: 0,
+                label: "Home".to_owned(),
+                label_expr: None,
+                comment: None,
+                icon: None,
+                badge: None,
+                badge_expr: None,
+                role: None,
+                navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                    title: Some(Expr::String("Home".to_owned())),
+                    subtitle: None,
+                    mode: None,
+                    alignment: None,
+                    searchable: None,
+                    search_prompt: None,
+                    hide_back_button: false,
+                    back_title: None,
+                    background: None,
+                    tint: None,
+                    toolbars: Vec::new(),
+                    custom_content: Vec::new(),
+                }),
+                children: Vec::new(),
+            }],
+            custom_bar: None,
+        });
+        let tabbed_root_swift = generate(&tabbed_root_module);
+        let tabbed_root_app = tabbed_root_swift
+            .split("struct NexaScreen0: View")
+            .next()
+            .expect("tabbed navigation host is emitted before screen declarations");
+        assert!(
+            !tabbed_root_app.contains(".toolbar(.hidden, for: .navigationBar)"),
+            "a tab NavigationTitle must keep the root navigation toolbar visible"
+        );
+        assert!(
+            !tabbed_root_app.contains(".ignoresSafeArea(.container, edges: .top)"),
+            "a tab NavigationTitle must retain the toolbar's safe-area inset"
         );
         assert!(multiple_stack_app.contains(".ignoresSafeArea(.container, edges: .all)"));
         assert!(swift.contains("@Namespace private var nexaSharedNamespace"));
@@ -7515,6 +8028,23 @@ mod tests {
             "GeometryReader { proxy in\n            content.frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)\n        }\n        // Android navigation content uses zero Scaffold window insets and extends\n        // beneath the system navigation area. Keep pushed iOS screens edge-to-edge\n        // at the bottom as well; otherwise SwiftUI leaves a safe-area-sized gap\n        // after the final scroll content.\n        .ignoresSafeArea(.container, edges: .bottom)\n        .navigationTitle"
         ));
         assert!(swift.contains(".toolbar(.visible, for: .navigationBar)"));
+        assert!(swift.contains(".modifier(NexaHideTabBarModifier())"));
+        let titled_case = app_body
+            .find("case let .screen1(routeIdentity):")
+            .expect("details destination is emitted");
+        let titled_route = titled_case
+            + app_body[titled_case..]
+                .find(".id(routeIdentity).environment(\\.nexaRouteIdentity, routeIdentity)")
+                .expect("titled destination carries its route identity");
+        let titled_route_output = &app_body[titled_route..titled_route + 320];
+        assert!(
+            titled_route_output.contains(".modifier(NexaHideTabBarModifier())"),
+            "titled route output: {titled_route_output}"
+        );
+        assert!(swift.contains("let hideTabBar = hideTabBarWhenPushed && !path.isEmpty"));
+        assert!(
+            swift.contains(".toolbarVisibility(hideTabBar ? .hidden : .visible, for: .tabBar)")
+        );
         assert!(swift.contains(".navigationTitle(title)"));
         assert!(swift.contains("NexaNavigationTitleDisplayModeModifier(inline: inline)"));
         assert!(swift.contains("content.toolbarTitleDisplayMode(inline ? .inline : .large)"));
@@ -7534,14 +8064,19 @@ mod tests {
         ));
         assert!(!swift.contains("NexaNavigationEdgeBackGesture"));
         assert!(swift.contains("ToolbarItem(placement: .principal)"));
-        assert!(!swift.contains("Image(systemName: \"chevron.backward\")"));
         assert!(swift.contains(".accessibilityLabel(title)"));
         assert!(swift.contains(".frame(maxWidth: .infinity, alignment: .leading)"));
         assert!(!swift.contains(".offset(x: -13)"));
         assert!(swift.contains("Text(title)"));
         assert!(swift.contains("if inline && leadingTitle"));
         assert!(swift.contains("inline: true"));
-        assert!(swift.contains("leadingTitle: true"));
+        let mut leading_module = module.clone();
+        leading_module.screens[1]
+            .navigation_title
+            .as_mut()
+            .expect("Details has navigation_title")
+            .alignment = Some(nexa_ir::NavigationTitleAlignment::Leading);
+        assert!(generate(&leading_module).contains("leadingTitle: true"));
         assert!(!swift.contains("NexaNavigationChromeProbe"));
         assert!(!swift.contains("NexaNavigationChromeState"));
         assert!(!swift.contains("NexaTitleBarModifier"));
@@ -7552,10 +8087,11 @@ mod tests {
         assert!(swift.contains("matchedGeometryEffect(id: id, in: namespace)"));
 
         let mut large_module = module.clone();
-        let Node::NavigationStack { title_mode, .. } = &mut large_module.body[0] else {
-            panic!("test module should have a navigation stack");
-        };
-        *title_mode = nexa_ir::NavigationTitleMode::Large;
+        large_module.screens[1]
+            .navigation_title
+            .as_mut()
+            .expect("Details has navigation_title")
+            .mode = Some(nexa_ir::NavigationTitleMode::Large);
         assert!(generate(&large_module).contains("inline: false"));
 
         let mut centered_module = module.clone();
@@ -7578,14 +8114,26 @@ mod tests {
         *title_alignment = nexa_ir::NavigationTitleAlignment::Automatic;
         assert!(generate(&automatic_without_toolbar).contains("leadingTitle: false"));
 
-        automatic_without_toolbar.screens[0]
-            .body
-            .push(Node::Toolbar {
-                placement: nexa_ir::ToolbarPlacement::Trailing,
-                children: vec![Node::Text {
-                    value: Expr::String("Save".to_owned()),
-                    style: TextStyle::default(),
+        automatic_without_toolbar.screens[0].navigation_title =
+            Some(nexa_ir::NavigationTitleConfig {
+                title: Some(Expr::String("Home".to_owned())),
+                subtitle: None,
+                mode: None,
+                alignment: None,
+                searchable: None,
+                search_prompt: None,
+                hide_back_button: false,
+                back_title: None,
+                background: None,
+                tint: None,
+                toolbars: vec![Node::Toolbar {
+                    placement: nexa_ir::ToolbarPlacement::Trailing,
+                    children: vec![Node::Text {
+                        value: Expr::String("Save".to_owned()),
+                        style: TextStyle::default(),
+                    }],
                 }],
+                custom_content: Vec::new(),
             });
         let with_root_toolbar = generate(&automatic_without_toolbar);
         let navigation_host = with_root_toolbar
@@ -7731,6 +8279,7 @@ mod tests {
                 ty: Type::String,
                 initial: call,
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -8016,6 +8565,7 @@ mod tests {
                     ty: NumericType::Float64,
                 },
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -8103,6 +8653,7 @@ mod tests {
                     ty: NumericType::Float64,
                 },
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -8169,6 +8720,7 @@ mod tests {
                 is_constructor: true,
             },
             mutable: false,
+            derived: false,
         }
     }
 
@@ -8221,6 +8773,7 @@ mod tests {
             ty: Type::String,
             initial: Expr::String("Reading list".to_owned()),
             mutable: false,
+            derived: false,
         });
         module.body = vec![Node::Text {
             value: Expr::State("screenTitle".to_owned(), Type::String),
@@ -8300,6 +8853,7 @@ mod tests {
                         ty: NumericType::Int32,
                     },
                     mutable: true,
+                    derived: false,
                 },
             ],
             screens: vec![
@@ -8307,6 +8861,7 @@ mod tests {
                     id: ScreenId(0),
                     name: "PlayerScreen".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: vec![
                         State {
                             name: "player".to_owned(),
@@ -8320,6 +8875,7 @@ mod tests {
                                 is_constructor: true,
                             },
                             mutable: false,
+                            derived: false,
                         },
                         State {
                             name: "screenCount".to_owned(),
@@ -8329,26 +8885,55 @@ mod tests {
                                 ty: NumericType::Int32,
                             },
                             mutable: true,
+                            derived: false,
                         },
                     ],
-                    body: vec![Node::NavigationLink {
-                        destination: ScreenId(1),
-                        arguments: Vec::new(),
-                        guard: None,
-                        children: vec![Node::Text {
-                            value: Expr::String("Push another instance".to_owned()),
+                    body: vec![
+                        Node::Text {
+                            value: Expr::State(
+                                "sharedCount".to_owned(),
+                                Type::Numeric(NumericType::Int32),
+                            ),
                             style: TextStyle::default(),
-                        }],
-                    }],
+                        },
+                        Node::NavigationLink {
+                            destination: ScreenId(1),
+                            arguments: Vec::new(),
+                            guard: None,
+                            presentation: nexa_ir::NavigationPresentation::Card,
+                            detents: Vec::new(),
+                            children: vec![Node::Text {
+                                value: Expr::String("Push another instance".to_owned()),
+                                style: TextStyle::default(),
+                            }],
+                        },
+                    ],
                     status_bar: None,
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                        title: Some(Expr::String("Details".to_owned())),
+                        subtitle: None,
+                        mode: None,
+                        alignment: None,
+                        searchable: None,
+                        search_prompt: None,
+                        hide_back_button: false,
+                        back_title: None,
+                        background: None,
+                        tint: None,
+                        toolbars: Vec::new(),
+                        custom_content: Vec::new(),
+                    }),
                 },
                 Screen {
                     id: ScreenId(1),
                     name: "Details".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: Vec::new(),
                     body: vec![Node::Button {
                         label: Expr::String("Play shared player".to_owned()),
@@ -8380,6 +8965,22 @@ mod tests {
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                        title: Some(Expr::String("Details".to_owned())),
+                        subtitle: None,
+                        mode: None,
+                        alignment: None,
+                        searchable: None,
+                        search_prompt: None,
+                        hide_back_button: false,
+                        back_title: None,
+                        background: None,
+                        tint: None,
+                        toolbars: Vec::new(),
+                        custom_content: Vec::new(),
+                    }),
                 },
             ],
             components: Vec::new(),
@@ -8723,6 +9324,7 @@ mod tests {
                         is_constructor: true,
                     },
                     mutable: false,
+                    derived: false,
                 },
                 State {
                     name: "notes".to_owned(),
@@ -8740,6 +9342,7 @@ mod tests {
                         kind: nexa_ir::MemberKind::ClassField("notes".to_owned()),
                     },
                     mutable: false,
+                    derived: false,
                 },
             ],
             screens: Vec::new(),

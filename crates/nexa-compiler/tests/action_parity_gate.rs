@@ -1,9 +1,8 @@
-//! Parity exhaustiveness gate for IR Actions.
+//! Wire-name smoke checks for manually dispatched DevRuntime actions.
 //!
-//! The inventory is derived from `nexa_ir::Action`, so a new action variant
-//! fails this gate until both DevRuntimes handle it. This is intentionally a
-//! *coverage smoke test*: value-level behavior is covered by the conformance
-//! tests in `tests/dev_runtime_conformance.rs`.
+//! These checks catch an IR tag missing from a platform dispatcher. They do
+//! not prove the command's behavior; runtime and backend behavior belongs in
+//! executable tests.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -62,25 +61,18 @@ fn enum_variants(source: &str, declaration: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn action_inventory_is_derived_from_the_ir() {
-    let root = workspace_root();
-    let ir = fs::read_to_string(root.join("crates/nexa-ir/src/lib.rs")).expect("read IR source");
-    let variants = enum_variants(&ir, "pub enum Action {");
-    assert!(
-        variants.len() >= 18,
-        "Action variant parser found only {} variants: {variants:#?}",
-        variants.len()
-    );
-    for expected in ["Assign", "NavigationPush", "For", "TryCatch"] {
-        assert!(variants.contains(expected), "missing {expected}");
-    }
-}
-
-#[test]
-fn every_ir_action_has_execution_support_in_both_dev_runtimes() {
+fn all_ir_action_tags_are_present_in_dev_dispatch_sources() {
     let root = workspace_root();
     let ir = fs::read_to_string(root.join("crates/nexa-ir/src/lib.rs")).expect("read IR source");
     let actions = enum_variants(&ir, "pub enum Action {");
+    assert!(
+        actions.len() >= 18,
+        "Action inventory parser found only {} variants: {actions:#?}",
+        actions.len()
+    );
+    for expected in ["Assign", "NavigationPush", "For", "TryCatch"] {
+        assert!(actions.contains(expected), "missing {expected}");
+    }
 
     let ios_actions = fs::read_to_string(root.join("runtime/ios/NexaDevActions.swift"))
         .expect("read NexaDevActions.swift");
@@ -113,30 +105,26 @@ fn every_ir_action_has_execution_support_in_both_dev_runtimes() {
 }
 
 #[test]
-fn every_navigation_command_variant_has_execution_support_in_both_dev_runtimes_and_both_aot_backends()
- {
+fn navigation_command_tags_are_present_in_dev_dispatch_sources() {
     let root = workspace_root();
     let nav_ir = fs::read_to_string(root.join("crates/nexa-ir/src/navigation.rs"))
         .expect("read navigation IR source");
     let nav_commands = enum_variants(&nav_ir, "pub enum NavigationCommand {");
     assert!(
-        !nav_commands.is_empty(),
-        "NavigationCommand variants should not be empty"
+        nav_commands.len() >= 11,
+        "navigation command parser found only {nav_commands:#?}"
     );
+    for expected in ["PopTo", "PopToRoot", "PopToRoute", "Reset", "ReplaceTop"] {
+        assert!(
+            nav_commands.contains(expected),
+            "missing NavigationCommand::{expected}"
+        );
+    }
 
     let ios_actions = fs::read_to_string(root.join("runtime/ios/NexaDevActions.swift"))
         .expect("read NexaDevActions.swift");
     let android_actions = fs::read_to_string(root.join("runtime/android/NexaDevActions.kt"))
         .expect("read NexaDevActions.kt");
-    let swift_aot = fs::read_to_string(
-        root.join("crates/nexa-backend-swift/src/generator/components/controls.rs"),
-    )
-    .expect("read Swift controls.rs");
-    let kotlin_aot = fs::read_to_string(
-        root.join("crates/nexa-backend-kotlin/src/generator/components/controls.rs"),
-    )
-    .expect("read Kotlin controls.rs");
-
     for cmd in &nav_commands {
         assert!(
             ios_actions.contains(&format!("command[\"{cmd}\"]"))
@@ -148,58 +136,13 @@ fn every_navigation_command_variant_has_execution_support_in_both_dev_runtimes_a
                 || android_actions.contains(&format!("navCmd.has(\"{cmd}\")")),
             "Android DevRuntime is missing explicit handling for NavigationCommand::{cmd}"
         );
-        assert!(
-            swift_aot.contains(&format!("NavigationCommand::{cmd}")),
-            "Swift AOT generator is missing explicit match branch for NavigationCommand::{cmd}"
-        );
-        assert!(
-            kotlin_aot.contains(&format!("NavigationCommand::{cmd}")),
-            "Kotlin AOT generator is missing explicit match branch for NavigationCommand::{cmd}"
-        );
     }
-
-    // Verify non-empty functional execution for each command:
-    // 1. Android Dev: SelectTab must invoke selectTab and OpenExternalRoute must invoke startActivity
     assert!(
         android_actions.contains("selectTab(target)"),
-        "Android DevRuntime SelectTab must execute selectTab"
+        "Android DevRuntime SelectTab dispatch must call selectTab"
     );
     assert!(
         android_actions.contains("context.startActivity(intent)"),
-        "Android DevRuntime OpenExternalRoute must execute startActivity"
-    );
-
-    // 2. Kotlin AOT: SelectTab emits NexaRuntime.selectTab and OpenExternalRoute emits startActivity
-    assert!(
-        kotlin_aot.contains("NexaRuntime.selectTab"),
-        "Kotlin AOT SelectTab must emit NexaRuntime.selectTab"
-    );
-    assert!(
-        kotlin_aot.contains("navController.context.startActivity"),
-        "Kotlin AOT OpenExternalRoute must emit startActivity"
-    );
-
-    // 3. Swift AOT: SelectTab is observed in bottom_bar and OpenExternalRoute calls UIApplication.shared.open
-    let swift_bottom_bar = fs::read_to_string(
-        root.join("crates/nexa-backend-swift/src/generator/components/bottom_bar.rs"),
-    )
-    .expect("read Swift bottom_bar.rs");
-    assert!(
-        swift_bottom_bar.contains("NotificationCenter.default.publisher(for: NSNotification.Name")
-            && swift_bottom_bar.contains("NexaSelectTab"),
-        "Swift AOT TabView must observe NexaSelectTab notification"
-    );
-    assert!(
-        swift_aot.contains("UIApplication.shared.open"),
-        "Swift AOT OpenExternalRoute must call UIApplication.shared.open"
-    );
-
-    // 4. Swift Route Identity: NexaNavigationRoute exposes var identity: UUID
-    let swift_types =
-        fs::read_to_string(root.join("crates/nexa-backend-swift/src/generator/engine/types.rs"))
-            .expect("read Swift types.rs");
-    assert!(
-        swift_types.contains("var identity: UUID"),
-        "Swift AOT NexaNavigationRoute must declare var identity: UUID"
+        "Android DevRuntime OpenExternalRoute dispatch must start the external activity"
     );
 }

@@ -637,6 +637,14 @@ fn strip_source_offsets(module: &mut Module, change_hint: Option<&DevModuleChang
         screen.body = folder.fold_nodes(std::mem::take(&mut screen.body));
         strip_optional_actions(&mut screen.on_appear, &mut folder);
         strip_optional_actions(&mut screen.on_disappear, &mut folder);
+        strip_optional_actions(&mut screen.on_focus, &mut folder);
+        strip_optional_actions(&mut screen.on_blur, &mut folder);
+        if let Some(nav_title) = screen.navigation_title.take()
+            && let Some(Node::NavigationTitle(stripped)) =
+                folder.fold_node(Node::NavigationTitle(Box::new(nav_title)))
+        {
+            screen.navigation_title = Some(*stripped);
+        }
     }
     if change_hint.is_none() {
         for widget in &mut module.widgets {
@@ -733,9 +741,12 @@ fn node_kind(node: &Node) -> &'static str {
         Node::Appearance { .. } => "Appearance",
         Node::OnAppear { .. } => "OnAppear",
         Node::OnDisappear { .. } => "OnDisappear",
+        Node::OnFocus { .. } => "OnFocus",
+        Node::OnBlur { .. } => "OnBlur",
         Node::OnActive { .. } => "OnActive",
         Node::OnInactive { .. } => "OnInactive",
         Node::OnBackground { .. } => "OnBackground",
+        Node::NavigationTitle(_) => "NavigationTitle",
         Node::Layout { kind, .. } => match kind {
             nexa_ir::LayoutKind::Column => "Column",
             nexa_ir::LayoutKind::Row => "Row",
@@ -774,6 +785,7 @@ fn node_kind(node: &Node) -> &'static str {
         Node::RefreshControl { .. } => "RefreshControl",
         Node::AppBottomBar { .. } => "AppBottomBar",
         Node::PagePager { .. } => "PagePager",
+        Node::ForEach { .. } => "ForEach",
         Node::FastList { .. } => "FastList",
         Node::If { .. } => "If",
         Node::When { .. } => "When",
@@ -852,6 +864,7 @@ fn node_child_groups(node: &Node) -> Vec<(String, &[Node])> {
             }
             groups
         }
+        Node::ForEach { children, .. } => vec![("body".to_owned(), children)],
         Node::If {
             then_body,
             else_body,

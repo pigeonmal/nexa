@@ -58,7 +58,11 @@ pub(super) fn lower_image_component(
         ast::ImageSource::Asset(asset) => {
             let asset_span = asset.span();
             let asset = require_string_literal(&asset, "Image asset")?;
-            ImageSource::Asset(validate_image_asset_filename(&asset, asset_span, "Image asset")?)
+            ImageSource::Asset(validate_image_asset_filename(
+                &asset,
+                asset_span,
+                "Image asset",
+            )?)
         }
         ast::ImageSource::Url(url) => {
             let lowered_url = lower_expr(&url, Some(&Type::String), &cx.exprs(false))?;
@@ -145,13 +149,12 @@ fn validate_image_asset_filename(
         ));
     }
     let ext_lower = ext.to_ascii_lowercase();
-    if !matches!(
-        ext_lower.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif"
-    ) {
+    if !matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
         return Err(CompileError::new(
             span,
-            format!("{label} has unsupported extension `.{ext}`; use .png, .jpg, .jpeg, .webp, or .gif"),
+            format!(
+                "{label} has unsupported extension `.{ext}`; use .png, .jpg, .jpeg, .webp, or .gif"
+            ),
         ));
     }
     Ok(format!("{stem}.{ext_lower}"))

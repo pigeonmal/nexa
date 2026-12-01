@@ -128,9 +128,7 @@ fn named_icon_sets_resolve_in_standalone_and_component_icon_slots_on_both_target
                 )
             )
         };
-        let is_mazicon = |expr: &nexa_ir::Expr| {
-            matches!(expr, nexa_ir::Expr::Icon(icon) if icon.as_ref() == &expected)
-        };
+        let is_mazicon = |expr: &nexa_ir::Expr| matches!(expr, nexa_ir::Expr::Icon(icon) if icon.as_ref() == &expected);
         let is_system_search = |expr: &nexa_ir::Expr| {
             matches!(
                 expr,
@@ -426,7 +424,7 @@ fn imported_screen_modules_join_the_app_navigation_graph() {
         module.screens[0].body.first(),
         Some(nexa_ir::Node::Layout { children, .. })
             if children.iter().any(|node| matches!(node, nexa_ir::Node::Button { actions, .. }
-                if matches!(actions.as_slice(), [nexa_ir::Action::NavigationPush { destination: nexa_ir::ScreenId(1), arguments }]
+                if matches!(actions.as_slice(), [nexa_ir::Action::NavigationPush { destination: nexa_ir::ScreenId(1), arguments, .. }]
                     if matches!(arguments.as_slice(), [nexa_ir::Expr::Number { raw, .. }] if raw == "42"))))
     ));
     assert!(matches!(

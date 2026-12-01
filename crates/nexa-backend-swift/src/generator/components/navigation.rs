@@ -19,10 +19,13 @@ use nexa_ir::State;
 
 use super::RenderScope;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_link(
     destination: ScreenId,
     arguments: &[Expr],
     guard: Option<&Expr>,
+    presentation: nexa_ir::NavigationPresentation,
+    detents: &[f32],
     children: &[Node],
     scope: &RenderScope<'_>,
     depth: usize,
@@ -36,17 +39,45 @@ pub(crate) fn render_link(
         || "true".to_owned(),
         crate::generator::engine::expressions::expression,
     );
-    out.line_at(
-        depth,
-        format_args!(
-            "NexaNavigationLinkPrimitive(value: {}, enabled: {enabled}) {{",
-            route_value(destination, arguments)
-        ),
-    );
-    render_children(children, scope.module, scope.features, depth + 1, out);
-    out.push('\n');
-    indent(out, depth);
-    out.push('}');
+    let route = route_value(destination, arguments);
+    match presentation {
+        nexa_ir::NavigationPresentation::Card => {
+            out.line_at(
+                depth,
+                format_args!("NexaNavigationLinkPrimitive(value: {route}, enabled: {enabled}) {{"),
+            );
+            render_children(children, scope.module, scope.features, depth + 1, out);
+            out.push('\n');
+            indent(out, depth);
+            out.push('}');
+        }
+        nexa_ir::NavigationPresentation::Sheet | nexa_ir::NavigationPresentation::FullScreen => {
+            let (binding, detents_lit) = match presentation {
+                nexa_ir::NavigationPresentation::Sheet => (
+                    "nexaPresentSheet",
+                    detents
+                        .iter()
+                        .map(|d| format!("{d}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                nexa_ir::NavigationPresentation::FullScreen => {
+                    ("nexaPresentFullScreen", String::new())
+                }
+                nexa_ir::NavigationPresentation::Card => unreachable!(),
+            };
+            out.line_at(
+                depth,
+                format_args!(
+                    "Button {{ {binding}.wrappedValue = NexaPresentedRoute(route: {route}, detents: [{detents_lit}]) }} label: {{"
+                ),
+            );
+            render_children(children, scope.module, scope.features, depth + 1, out);
+            out.push('\n');
+            indent(out, depth);
+            out.push_str(&format!("}}.buttonStyle(.plain).disabled(!({enabled}))"));
+        }
+    }
 }
 
 pub(crate) fn action_route_value(destination: ScreenId, arguments: &[Expr]) -> String {
@@ -68,9 +99,10 @@ pub(crate) fn render_navigation_stack(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let features = _features;
     let NavigationTitleOptions {
-        mode,
-        alignment,
+        mode: _default_mode,
+        alignment: _default_alignment,
         show_native_bar,
     } = title;
     let app_appearance_mode = super::appearance::module_mode(module, root);
@@ -84,7 +116,12 @@ pub(crate) fn render_navigation_stack(
         );
     }
     let depth = depth + usize::from(app_appearance_mode.is_some());
-    let root_has_toolbar = screen_has_navigation_toolbar(module, root);
+    let root_has_nav_title = screen_has_navigation_title(module, root);
+    let has_hidden_nav_bar_screen = !show_native_bar
+        || module
+            .screens
+            .iter()
+            .any(|screen| screen.navigation_title.is_none());
     let host_depth = depth;
     out.line_at(
         host_depth,
@@ -99,15 +136,22 @@ pub(crate) fn render_navigation_stack(
         root,
         arguments,
         "__nexaRootScreenIdentity",
+        features,
     ));
     if !show_native_bar {
         out.push('\n');
         indent(out, depth + 2);
+        out.push_str(".environment(\\.nexaEdgeToEdgeRoot, true)");
+        out.push('\n');
+        indent(out, depth + 2);
         out.push_str(".ignoresSafeArea(.container, edges: .all)");
-    } else if !root_has_toolbar {
+    } else if !root_has_nav_title {
         // Keep edge-to-edge behavior local to the root screen. Applying this
         // to NavigationStack also affects pushed destinations, allowing their
         // content to render beneath the status and navigation bars.
+        out.push('\n');
+        indent(out, depth + 2);
+        out.push_str(".environment(\\.nexaEdgeToEdgeRoot, true)");
         out.push('\n');
         indent(out, depth + 2);
         out.push_str(".toolbar(.hidden, for: .navigationBar)");
@@ -118,67 +162,7 @@ pub(crate) fn render_navigation_stack(
     out.push('\n');
     indent(out, depth + 2);
     out.push_str(".navigationDestination(for: NexaNavigationRoute.self) { route in\n");
-    indent(out, depth + 3);
-    out.push_str("switch route {\n");
-    for screen in &module.screens {
-        indent(out, depth + 3);
-        if screen.parameters.is_empty() {
-            out.push_str(&format!(
-                "case let .{}(routeIdentity):\n",
-                navigation_case_name(screen.id)
-            ));
-        } else {
-            out.push_str(&format!(
-                "case let .{}(routeIdentity, {}):\n",
-                navigation_case_name(screen.id),
-                screen
-                    .parameters
-                    .iter()
-                    .map(|parameter| nexa_codegen::names::state_name(&parameter.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        indent(out, depth + 4);
-        let destination = screen_call(
-            module,
-            screen.id,
-            &screen
-                .parameters
-                .iter()
-                .map(|parameter| Expr::State(parameter.name.clone(), parameter.ty.clone()))
-                .collect::<Vec<_>>(),
-            "routeIdentity",
-        );
-        let leading_title = match alignment {
-            // Automatic preserves SwiftUI's native inline title placement.
-            // Leading is an explicit opt-in for a title beside the system Back button.
-            nexa_ir::NavigationTitleAlignment::Automatic => false,
-            nexa_ir::NavigationTitleAlignment::Leading => true,
-            nexa_ir::NavigationTitleAlignment::Center => false,
-        };
-        if show_native_bar {
-            out.push_str(&format!(
-                "NexaNavigationScreenPrimitive(title: {}, inline: {}, leadingTitle: {}) {{\n",
-                swift_string(&screen.name),
-                matches!(mode, nexa_ir::NavigationTitleMode::Inline),
-                leading_title
-            ));
-            indent(out, depth + 5);
-            out.push_str(&destination);
-            out.push('\n');
-            indent(out, depth + 4);
-            out.push('}');
-        } else {
-            out.push_str(&destination);
-            out.push_str(
-                "\n    .toolbar(.hidden, for: .navigationBar)\n    .modifier(NexaHideTabBarModifier())\n    .ignoresSafeArea(.container, edges: .all)",
-            );
-        }
-        out.push('\n');
-    }
-    indent(out, depth + 3);
-    out.push_str("}\n");
+    render_navigation_route_switch(module, features, show_native_bar, true, depth + 3, out);
     indent(out, depth + 2);
     out.push_str("}\n");
     indent(out, depth + 1);
@@ -186,9 +170,16 @@ pub(crate) fn render_navigation_stack(
     render_deep_link_dispatch(module, depth + 2, out);
     indent(out, depth + 1);
     out.push_str("}\n");
+    if !module.screens.is_empty() {
+        indent(out, depth + 1);
+        out.push_str(".modifier(NexaModalPresentationModifier { route in\n");
+        render_navigation_route_switch(module, features, true, false, depth + 2, out);
+        indent(out, depth + 1);
+        out.push_str("})\n");
+    }
     indent(out, depth);
     out.push_str("}.environment(\\.nexaNavigationPath, __nexaNavigationPath)");
-    if !show_native_bar {
+    if has_hidden_nav_bar_screen {
         out.push_str(".modifier(NexaNavigationBackSwipeModifier(path: __nexaNavigationPath))");
     }
     if !show_native_bar {
@@ -206,17 +197,89 @@ pub(crate) fn render_navigation_stack(
     }
 }
 
-fn screen_has_navigation_toolbar(module: &Module, screen_id: ScreenId) -> bool {
+fn render_navigation_route_switch(
+    module: &Module,
+    features: &Features,
+    show_native_bar: bool,
+    hide_tab_bar_when_hidden: bool,
+    depth: usize,
+    out: &mut SourceWriter,
+) {
+    indent(out, depth);
+    out.push_str("switch route {\n");
+    for screen in &module.screens {
+        indent(out, depth);
+        if screen.parameters.is_empty() {
+            out.push_str(&format!(
+                "case let .{}(routeIdentity):\n",
+                navigation_case_name(screen.id)
+            ));
+        } else {
+            out.push_str(&format!(
+                "case let .{}(routeIdentity, {}):\n",
+                navigation_case_name(screen.id),
+                screen
+                    .parameters
+                    .iter()
+                    .map(|parameter| nexa_codegen::names::state_name(&parameter.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        indent(out, depth + 1);
+        let destination = screen_call(
+            module,
+            screen.id,
+            &screen
+                .parameters
+                .iter()
+                .map(|parameter| Expr::State(parameter.name.clone(), parameter.ty.clone()))
+                .collect::<Vec<_>>(),
+            "routeIdentity",
+            features,
+        );
+        out.push_str(&destination);
+        let hides_native_bar = !(show_native_bar && screen_has_navigation_title(module, screen.id));
+        if hides_native_bar {
+            out.push('\n');
+            indent(out, depth + 2);
+            out.push_str(".toolbar(.hidden, for: .navigationBar)");
+        }
+        if hide_tab_bar_when_hidden {
+            out.push('\n');
+            indent(out, depth + 2);
+            out.push_str(".modifier(NexaHideTabBarModifier())");
+        }
+        if hides_native_bar && hide_tab_bar_when_hidden {
+            out.push('\n');
+            indent(out, depth + 2);
+            out.push_str(".ignoresSafeArea(.container, edges: .all)");
+        }
+        out.push('\n');
+    }
+    indent(out, depth);
+    out.push_str("}\n");
+}
+
+fn screen_has_navigation_title(module: &Module, screen_id: ScreenId) -> bool {
     let Some(screen) = module.screens.iter().find(|screen| screen.id == screen_id) else {
         return false;
     };
-    let mut has_toolbar = false;
+    if screen.navigation_title.is_some() {
+        return true;
+    }
+
+    let mut tab_has_navigation_title = false;
     walk_ir(
         &screen.body,
-        &mut |node| has_toolbar |= matches!(node, Node::Toolbar { .. }),
+        &mut |node| {
+            if let Node::AppBottomBar { tabs, .. } = node {
+                tab_has_navigation_title |= tabs.iter().any(|tab| tab.navigation_title.is_some());
+            }
+        },
         &mut |_| {},
     );
-    has_toolbar
+    tab_has_navigation_title
 }
 
 fn render_deep_link_dispatch(module: &Module, depth: usize, out: &mut SourceWriter) {
@@ -241,6 +304,13 @@ fn render_deep_link_dispatch(module: &Module, depth: usize, out: &mut SourceWrit
     indent(out, depth);
     out.push_str("switch route {\n");
     for screen in &module.screens {
+        if screen
+            .parameters
+            .iter()
+            .any(|p| !matches!(p.ty, Type::String | Type::Bool | Type::Numeric(_)))
+        {
+            continue;
+        }
         out.line_at(
             depth + 1,
             format_args!("case \"{}\":", route_slug(&screen.name)),
@@ -340,6 +410,17 @@ pub(crate) fn render_screen_view(
         screen_view_name(screen.id)
     ));
     out.push_str("    @Environment(\\.nexaNavigationPath) private var nexaNavigationPath\n");
+    out.push_str("    @Environment(\\.nexaRouteIdentity) private var nexaRouteIdentity\n");
+    let has_focus_hooks = screen.on_focus.is_some() || screen.on_blur.is_some();
+    if has_focus_hooks {
+        out.push_str(
+            "    @EnvironmentObject private var nexaNavigationActivity: NexaNavigationActivity\n",
+        );
+        out.push_str("    @State private var nexaIsScreenFocused = false\n");
+    }
+    out.push_str("    @Environment(\\.nexaPresentSheet) private var nexaPresentSheet\n");
+    out.push_str("    @Environment(\\.nexaPresentFullScreen) private var nexaPresentFullScreen\n");
+    out.push_str("    @Environment(\\.nexaModalDismiss) private var nexaModalDismiss\n");
     let screen_ui = features.facts.ui.screens.get(&screen.name);
     if screen_ui.is_some_and(|scope| scope.window_metrics) {
         out.push_str("    @Environment(\\.nexaWindowMetrics) private var nexaWindowMetrics\n");
@@ -354,7 +435,9 @@ pub(crate) fn render_screen_view(
         out.push_str("    @State private var nexaTaskScope = NexaTaskScope()\n");
     }
     for state in &module.states {
-        if !screen_state_is_passed_as_binding(state) {
+        if !screen_state_is_passed_as_binding(state)
+            || !screen_needs_app_state(screen, state, features)
+        {
             continue;
         }
         out.line_at(
@@ -368,7 +451,10 @@ pub(crate) fn render_screen_view(
         );
     }
     for state in &module.states {
-        if state.is_native_class_constructor_binding() && !state.mutable {
+        if state.is_native_class_constructor_binding()
+            && !state.mutable
+            && screen_needs_app_state(screen, state, features)
+        {
             out.line_at(
                 1,
                 format_args!(
@@ -449,6 +535,9 @@ pub(crate) fn render_screen_view(
         )
     }));
     init_parameters.extend(module.states.iter().filter_map(|state| {
+        if !screen_needs_app_state(screen, state, features) {
+            return None;
+        }
         if screen_state_is_passed_as_binding(state) {
             Some(format!(
                 "{}: Binding<{}>",
@@ -475,6 +564,9 @@ pub(crate) fn render_screen_view(
             out.push_str(&format!("        self.{name} = {name}\n"));
         }
         for state in &module.states {
+            if !screen_needs_app_state(screen, state, features) {
+                continue;
+            }
             if screen_state_is_passed_as_binding(state) {
                 let name = nexa_codegen::names::state_name(&state.name);
                 out.push_str(&format!("        self._{name} = {name}\n"));
@@ -490,27 +582,149 @@ pub(crate) fn render_screen_view(
         }
         out.push_str("    }\n\n");
     }
-    out.push_str("    var body: some View {\n");
-    out.push_str("        Group {\n");
-    let content = screen
-        .body
-        .iter()
-        .filter(|node| !matches!(node, Node::Toolbar { .. }))
-        .cloned()
-        .collect::<Vec<_>>();
-    render_children(&content, module, features, 3, out);
-    out.push_str(
-        "\n        }\n            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)\n",
+    lifecycle::render_screen_focus_state(
+        screen.on_focus.as_deref(),
+        screen.on_blur.as_deref(),
+        1,
+        out,
     );
-    for toolbar in screen
-        .body
-        .iter()
-        .filter(|node| matches!(node, Node::Toolbar { .. }))
-    {
-        super::bottom_bar::render_navigation_toolbar(toolbar, module, features, 2, out);
+    if has_focus_hooks {
         out.push('\n');
     }
+    out.push_str("    var body: some View {\n");
+    if let Some(nav_title) = &screen.navigation_title {
+        let title_expr = nav_title
+            .title
+            .as_ref()
+            .map(expression)
+            .unwrap_or_else(|| "\"\"".to_owned());
+        let is_inline = !matches!(nav_title.mode, Some(nexa_ir::NavigationTitleMode::Large));
+        let is_leading = matches!(
+            nav_title.alignment,
+            Some(nexa_ir::NavigationTitleAlignment::Leading)
+        );
+        let back_title = nav_title
+            .back_title
+            .as_ref()
+            .map(expression)
+            .unwrap_or_else(|| "nil".to_owned());
+        out.line_at(
+            2,
+            format_args!(
+                "NexaNavigationScreenPrimitive(title: {title_expr}, inline: {is_inline}, leadingTitle: {is_leading}, hideBackButton: {}, backTitle: {back_title}) {{",
+                nav_title.hide_back_button,
+            ),
+        );
+        out.push_str("            Group {\n");
+        render_children(&screen.body, module, features, 4, out);
+        out.push_str(
+            "\n            }\n                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)\n",
+        );
+        out.push_str("        }\n");
+        for toolbar in &nav_title.toolbars {
+            super::bottom_bar::render_navigation_toolbar(toolbar, module, features, 2, out);
+            out.push('\n');
+        }
+        if !nav_title.custom_content.is_empty() {
+            out.line_at(2, format_args!(".toolbar {{"));
+            out.line_at(3, format_args!("ToolbarItem(placement: .principal) {{"));
+            render_children(&nav_title.custom_content, module, features, 4, out);
+            out.push('\n');
+            out.line_at(3, format_args!("}}"));
+            out.line_at(2, format_args!("}}"));
+        } else if let (Some(title), Some(subtitle)) = (&nav_title.title, &nav_title.subtitle) {
+            let align = if is_leading { ".leading" } else { ".center" };
+            let frame_align = if is_leading {
+                ".frame(maxWidth: .infinity, alignment: .leading)"
+            } else {
+                ""
+            };
+            let title_style = nav_title.tint.as_ref().map_or_else(String::new, |tint| {
+                format!(
+                    ".foregroundStyle({})",
+                    crate::generator::engine::colors::expression_for_color(tint)
+                )
+            });
+            let subtitle_style = nav_title.tint.as_ref().map_or_else(
+                || ".foregroundStyle(.secondary)".to_owned(),
+                |tint| {
+                    format!(
+                        ".foregroundStyle({}.opacity(0.72))",
+                        crate::generator::engine::colors::expression_for_color(tint)
+                    )
+                },
+            );
+            out.line_at(2, format_args!(".toolbar {{"));
+            out.line_at(3, format_args!("ToolbarItem(placement: .principal) {{"));
+            out.line_at(4, format_args!("VStack(alignment: {align}, spacing: 0) {{"));
+            out.line_at(
+                5,
+                format_args!(
+                    "Text({}).font(.headline).lineLimit(1){title_style}",
+                    expression(title)
+                ),
+            );
+            out.line_at(
+                5,
+                format_args!(
+                    "Text({}).font(.caption){subtitle_style}.lineLimit(1)",
+                    expression(subtitle)
+                ),
+            );
+            out.line_at(4, format_args!("}}{frame_align}"));
+            out.line_at(3, format_args!("}}"));
+            out.line_at(2, format_args!("}}"));
+        }
+        if let Some(binding_name) = &nav_title.searchable {
+            let prompt_arg = nav_title
+                .search_prompt
+                .as_ref()
+                .map(|expr| format!(", prompt: Text({})", expression(expr)))
+                .unwrap_or_default();
+            out.line_at(
+                2,
+                format_args!(
+                    ".searchable(text: ${}{prompt_arg})",
+                    nexa_codegen::names::state_name(binding_name)
+                ),
+            );
+        }
+        if let Some(bg) = &nav_title.background {
+            out.line_at(
+                2,
+                format_args!(
+                    ".toolbarBackground({}, for: .navigationBar)",
+                    crate::generator::engine::colors::expression_for_color(bg)
+                ),
+            );
+            out.line_at(
+                2,
+                format_args!(".toolbarBackground(.visible, for: .navigationBar)"),
+            );
+        }
+        if let Some(tint) = &nav_title.tint {
+            out.line_at(
+                2,
+                format_args!(
+                    ".tint({})",
+                    crate::generator::engine::colors::expression_for_color(tint)
+                ),
+            );
+        }
+    } else {
+        out.push_str("        Group {\n");
+        render_children(&screen.body, module, features, 3, out);
+        out.push_str(
+            "\n        }\n            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)\n",
+        );
+    }
     lifecycle::render_on_appear(screen.on_appear.as_deref(), screen.on_appear_async, 2, out);
+    lifecycle::render_screen_focus_modifiers(
+        screen.on_focus.as_deref(),
+        screen.on_blur.as_deref(),
+        2,
+        out,
+    );
     lifecycle::render_on_disappear(
         screen.on_disappear.as_deref(),
         &lifecycle::task_handles(&screen.states),
@@ -518,9 +732,17 @@ pub(crate) fn render_screen_view(
         2,
         out,
     );
+    if screen.return_type.is_some() {
+        out.push_str("\n            .onDisappear { NexaNavigationResultRegistry.shared.cancelIfPending(id: nexaRouteIdentity) }");
+    }
     status_bar::render(screen.status_bar.or(module.status_bar), 2, out);
     out.push_str("\n    }\n");
-    super::bottom_bar::render_bottom_bar_helpers(&screen.body, module, features, out);
+    let mut helper_nodes = screen.body.clone();
+    if let Some(nav_title) = &screen.navigation_title {
+        helper_nodes.extend(nav_title.toolbars.iter().cloned());
+        helper_nodes.extend(nav_title.custom_content.iter().cloned());
+    }
+    super::bottom_bar::render_bottom_bar_helpers(&helper_nodes, module, features, out);
     out.push_str("}\n");
 }
 
@@ -540,10 +762,15 @@ fn screen_call(
     screen: ScreenId,
     arguments: &[Expr],
     route_identity: &str,
+    features: &Features,
 ) -> String {
+    let target_screen = module.screens.iter().find(|item| item.id == screen);
     let mut values = Vec::new();
     values.extend(arguments.iter().map(expression));
     for state in &module.states {
+        if target_screen.is_some_and(|item| !screen_needs_app_state(item, state, features)) {
+            continue;
+        }
         let name = nexa_codegen::names::state_name(&state.name);
         if screen_state_is_passed_as_binding(state) {
             let binding = if state.is_native_class_constructor_binding() {
@@ -557,10 +784,34 @@ fn screen_call(
         }
     }
     format!(
-        "{}({}).id({route_identity})",
+        "{}({}).id({route_identity}).environment(\\.nexaRouteIdentity, {route_identity})",
         screen_view_name(screen),
         values.join(", ")
     )
+}
+
+fn screen_needs_app_state(screen: &nexa_ir::Screen, state: &State, features: &Features) -> bool {
+    if screen_contains_navigation_stack(screen) {
+        return true;
+    }
+    features
+        .facts
+        .ui
+        .screens
+        .get(&screen.name)
+        .is_none_or(|scope| scope.referenced_states.contains(&state.name))
+}
+
+fn screen_contains_navigation_stack(screen: &nexa_ir::Screen) -> bool {
+    let mut found = false;
+    walk_ir(
+        &screen.body,
+        &mut |node| {
+            found |= matches!(node, Node::NavigationStack { .. });
+        },
+        &mut |_| {},
+    );
+    found
 }
 
 fn screen_state_is_passed_as_binding(state: &State) -> bool {

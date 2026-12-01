@@ -721,8 +721,12 @@ def main() -> int:
         return 2
     aot, dev = map(Path, sys.argv[1:])
     failures = 0
-    aot_phases = {path.stem for path in aot.glob("*.json")}
-    dev_phases = {path.stem for path in dev.glob("*.json")}
+    aot_phases = {
+        path.stem for path in aot.glob("*.json") if not path.name.endswith(".manifest.json")
+    }
+    dev_phases = {
+        path.stem for path in dev.glob("*.json") if not path.name.endswith(".manifest.json")
+    }
     if not aot_phases:
         print(f"no AOT accessibility captures found in {aot}", file=sys.stderr)
         return 2

@@ -249,6 +249,7 @@ pub(crate) fn render(context: ImportContext<'_>) -> String {
     imports.add(true, "androidx.compose.foundation.layout.height");
     imports.add(true, "androidx.compose.foundation.layout.heightIn");
     imports.add(true, "androidx.compose.foundation.layout.offset");
+    imports.add(true, "androidx.compose.foundation.layout.absoluteOffset");
     imports.add(true, "androidx.compose.foundation.layout.padding");
     imports.add(
         true,

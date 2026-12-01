@@ -4,7 +4,8 @@ use nexa_ir::{Action, ColorExpression, Expr, Module, Node};
 use crate::generator::{components::render_children, features::Features};
 
 pub(crate) struct BottomSheetRenderArgs<'a> {
-    pub(crate) component_ref: &'a Expr,
+    pub(crate) component_ref: Option<&'a Expr>,
+    pub(crate) is_presented: Option<&'a str>,
     pub(crate) content_sized: bool,
     pub(crate) content_padding: f32,
     pub(crate) corner_radius: Option<f32>,
@@ -26,6 +27,7 @@ pub(crate) struct BottomSheetRenderArgs<'a> {
 pub(crate) fn render_bottom_sheet(args: BottomSheetRenderArgs<'_>, out: &mut SourceWriter) {
     let BottomSheetRenderArgs {
         component_ref,
+        is_presented,
         content_sized,
         content_padding,
         corner_radius,
@@ -69,13 +71,20 @@ pub(crate) fn render_bottom_sheet(args: BottomSheetRenderArgs<'_>, out: &mut Sou
         crate::generator::colors::expression_for_color,
     );
     out.line_at(depth, format_args!("NexaBottomSheetPrimitive("));
-    out.line_at(
-        depth + 1,
-        format_args!(
-            "componentRef: {},",
-            crate::generator::engine::expressions::expression(component_ref)
-        ),
+    let ref_expr = component_ref.map_or_else(
+        || "nil".to_owned(),
+        crate::generator::engine::expressions::expression,
     );
+    out.line_at(depth + 1, format_args!("componentRef: {ref_expr},"));
+    if let Some(binding) = is_presented {
+        out.line_at(
+            depth + 1,
+            format_args!(
+                "externalPresented: ${},",
+                nexa_codegen::names::state_name(binding)
+            ),
+        );
+    }
     out.line_at(depth + 1, format_args!("contentSized: {content_sized},"));
     out.line_at(
         depth + 1,
@@ -156,11 +165,12 @@ mod tests {
         let mut out = SourceWriter::new();
         render_bottom_sheet(
             super::BottomSheetRenderArgs {
-                component_ref: &nexa_ir::Expr::ComponentRefCreate {
+                component_ref: Some(&nexa_ir::Expr::ComponentRefCreate {
                     namespace: "Nexa".to_owned(),
                     name: "BottomSheet".to_owned(),
                     identity: "sheet-ref".to_owned(),
-                },
+                }),
+                is_presented: None,
                 content_sized: false,
                 content_padding: 0.0,
                 corner_radius: None,

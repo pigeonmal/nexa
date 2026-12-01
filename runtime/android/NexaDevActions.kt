@@ -91,10 +91,17 @@ private fun NexaDevStateStore.performNavigationAction(
             }
         }
         val route = encodeScreenRoute(destination.optString("name"), values, navigatorId = navId)
-        controller?.navigate(route)
+        navigate(controller, navId, route, push.optString("presentation", "Card"), push.optJSONArray("detents"))
         return true
     }
     if (action.has("NavigationBack")) {
+        popNavigation(explicitController = controller, navigatorId = navId, scope = scope, locals = locals)
+        return true
+    }
+    val backWithResult = action.optJSONObject("NavigationBackWithResult")
+    if (backWithResult != null) {
+        val resultValue = evaluate(backWithResult.opt("value"), locals, scope)
+        completeNavigationResult(controller?.currentBackStackEntry, resultValue)
         popNavigation(explicitController = controller, navigatorId = navId, scope = scope, locals = locals)
         return true
     }
@@ -102,56 +109,62 @@ private fun NexaDevStateStore.performNavigationAction(
     if (navCmd != null) {
         val pushCmd = navCmd.optJSONObject("Push")
         if (pushCmd != null) {
-            val cmdNavId = pushCmd.optString("navigator").takeIf(String::isNotEmpty) ?: navId
+            val cmdNavId = resolveNavigationCommandNavigatorId(pushCmd.optString("navigator"), locals, scope)
             val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
             val route = pushCmd.optString("route")
             val args = pushCmd.optJSONArray("arguments") ?: JSONArray()
             val targetRoute = encodeCommandTargetRoute(route, args, locals, scope, cmdNavId)
-            cmdController?.navigate(targetRoute)
+            navigate(cmdController, cmdNavId, targetRoute, pushCmd.optString("presentation", "Card"), pushCmd.optJSONArray("detents"))
             return true
         }
         val popCmd = navCmd.optJSONObject("Pop")
         if (popCmd != null || navCmd.has("Pop")) {
-            val cmdNavId = popCmd?.optString("navigator")?.takeIf(String::isNotEmpty) ?: navId
+            val cmdNavId = resolveNavigationCommandNavigatorId(popCmd?.optString("navigator"), locals, scope)
             val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
             popNavigation(explicitController = cmdController, navigatorId = cmdNavId, scope = scope, locals = locals)
             return true
         }
         val popToCmd = navCmd.optJSONObject("PopTo")
         if (popToCmd != null) {
-            val cmdNavId = popToCmd.optString("navigator").takeIf(String::isNotEmpty) ?: navId
+            val cmdNavId = resolveNavigationCommandNavigatorId(popToCmd.optString("navigator"), locals, scope)
             val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
             val entry = popToCmd.optString("entry")
             val inclusive = popToCmd.optBoolean("inclusive", false)
             if (cmdController != null && entry.isNotEmpty()) {
                 val backStack = cmdController.currentBackStack.value
-                val matched = backStack.firstOrNull { bse ->
-                    val r = bse.destination.route ?: ""
-                    val decoded = if (r.startsWith("nexa/")) decodeScreenRoute(r.removePrefix("nexa/")) else null
-                    val eid = decoded?.optString("entryId") ?: ""
-                    eid == entry || r == entry
-                }
+                val matched = nexaFindFirstNavigationEntry(
+                    entries = backStack,
+                    targetEntry = entry,
+                    entryId = { bse ->
+                        bse.arguments?.getString("routeData")
+                            ?.let(::decodeScreenRoute)
+                            ?.optString("entryId")
+                    },
+                    destinationRoute = { bse -> bse.destination.route },
+                )
                 if (matched != null) {
-                    cmdController.popBackStack(matched.destination.id, inclusive)
+                    cmdController.popBackStackToEntry(matched.id, inclusive)
                 }
             }
             return true
         }
         val resetCmd = navCmd.optJSONObject("Reset")
         if (resetCmd != null) {
-            val cmdNavId = resetCmd.optString("navigator").takeIf(String::isNotEmpty) ?: navId
+            val cmdNavId = resolveNavigationCommandNavigatorId(resetCmd.optString("navigator"), locals, scope)
             val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
             val route = resetCmd.optString("route")
             val args = resetCmd.optJSONArray("arguments") ?: JSONArray()
             val targetRoute = encodeCommandTargetRoute(route, args, locals, scope, cmdNavId)
-            cmdController?.navigate(targetRoute) {
-                popUpTo(0)
+            cmdController?.let { controller ->
+                controller.navigate(targetRoute) {
+                    popUpTo(controller.graph.startDestinationId) { inclusive = false }
+                }
             }
             return true
         }
         val replaceTopCmd = navCmd.optJSONObject("ReplaceTop")
         if (replaceTopCmd != null) {
-            val cmdNavId = replaceTopCmd.optString("navigator").takeIf(String::isNotEmpty) ?: navId
+            val cmdNavId = resolveNavigationCommandNavigatorId(replaceTopCmd.optString("navigator"), locals, scope)
             val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
             val route = replaceTopCmd.optString("route")
             val args = replaceTopCmd.optJSONArray("arguments") ?: JSONArray()
@@ -160,10 +173,62 @@ private fun NexaDevStateStore.performNavigationAction(
             cmdController?.navigate(targetRoute)
             return true
         }
+        val popCountCmd = navCmd.optJSONObject("PopCount")
+        if (popCountCmd != null) {
+            val cmdNavId = resolveNavigationCommandNavigatorId(popCountCmd.optString("navigator"), locals, scope)
+            val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
+            val count = (evaluate(popCountCmd.opt("count"), locals, scope) as? Number)?.toInt() ?: 1
+            if (cmdController != null) {
+                val availablePops = (cmdController.currentBackStack.value.count {
+                    it.arguments?.getString("routeData") != null
+                } - 1).coerceAtLeast(0)
+                repeat(minOf(count.coerceAtLeast(0), availablePops)) {
+                    if (!popNavigation(explicitController = cmdController, navigatorId = cmdNavId, scope = scope, locals = locals)) return true
+                }
+            }
+            return true
+        }
+        val popToRootCmd = navCmd.optJSONObject("PopToRoot")
+        if (popToRootCmd != null || navCmd.has("PopToRoot")) {
+            val cmdNavId = resolveNavigationCommandNavigatorId(popToRootCmd?.optString("navigator"), locals, scope)
+            val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
+            cmdController?.let { popNavigationToRoot(it) }
+            return true
+        }
+        val popToRouteCmd = navCmd.optJSONObject("PopToRoute")
+        if (popToRouteCmd != null) {
+            val cmdNavId = resolveNavigationCommandNavigatorId(popToRouteCmd.optString("navigator"), locals, scope)
+            val cmdController = resolveNavController(stackIdentity = cmdNavId, locals = locals, scope = scope)
+            val targetRoute = popToRouteCmd.optString("route")
+            if (cmdController != null && targetRoute.isNotEmpty()) {
+                val matched = nexaFindLastNavigationEntryForRoute(
+                    entries = cmdController.currentBackStack.value,
+                    targetRoute = targetRoute,
+                    destinationRoute = { bse -> bse.destination.route },
+                    screenName = { bse ->
+                        bse.arguments?.getString("routeData")
+                            ?.let(::decodeScreenRoute)
+                            ?.optString("screen")
+                    },
+                )
+                if (matched != null) {
+                    cmdController.popBackStackToEntry(matched.id, false)
+                } else {
+                    popNavigationToRoot(cmdController)
+                }
+            }
+            return true
+        }
         val selectTabCmd = navCmd.optJSONObject("SelectTab")
         if (selectTabCmd != null) {
             val target = selectTabCmd.optString("navigator")
             selectTab(target)
+            return true
+        }
+        val selectTabIndexCmd = navCmd.optJSONObject("SelectTabIndex")
+        if (selectTabIndexCmd != null) {
+            val idx = (evaluate(selectTabIndexCmd.opt("index"), locals, scope) as? Number)?.toInt() ?: 0
+            selectTab(idx.toString())
             return true
         }
         val openExternalCmd = navCmd.optJSONObject("OpenExternalRoute")
@@ -183,6 +248,21 @@ private fun NexaDevStateStore.performNavigationAction(
         return true
     }
     return false
+}
+
+internal fun resolveNavigationCommandNavigatorId(
+    requestedNavigatorId: String?,
+    locals: Map<String, Any>,
+    scope: String,
+): String {
+    val currentNavigatorId = (locals["__nexa_navigation_stack_identity"] as? String)
+        ?.takeIf(String::isNotEmpty)
+        ?: resolveNavigatorIdFromScope(scope)
+    return when {
+        requestedNavigatorId.isNullOrEmpty() -> currentNavigatorId
+        requestedNavigatorId == "app/root" -> currentNavigatorId
+        else -> requestedNavigatorId
+    }
 }
 
 internal fun NexaDevStateStore.perform(actions: JSONArray, scope: String, locals: Map<String, Any>) {
@@ -594,14 +674,20 @@ internal fun NexaDevStateStore.clearNativeTasksOwnedBy(owner: String) {
     }
 }
 
-internal fun NexaDevStateStore.clearNativeTasks(scope: String? = null) {
+internal fun NexaDevStateStore.clearNativeTasks(
+    scope: String? = null,
+    preserveNavigationResultWaiters: Boolean = false,
+) {
     val prefix = scope?.let { "$it/task/" }
-    val selected = foregroundTasks.keys.filter { prefix == null || it.startsWith(prefix) }
+    val selected = foregroundTasks.entries.filter { (key, task) ->
+        (prefix == null || key.startsWith(prefix)) &&
+            (!preserveNavigationResultWaiters || task.job !in navigationResultWaiters)
+    }
     if (selected.isNotEmpty()) {
         runtimeTrace("task_cancel scope=${scope?.let { runtimeTraceScope(it) } ?: "all"} count=${selected.size}")
     }
-    for (key in selected) {
-        foregroundTasks.remove(key)?.job?.cancel()
+    for ((key, task) in selected) {
+        if (foregroundTasks.remove(key, task)) task.job.cancel()
     }
 }
 
@@ -1004,29 +1090,30 @@ internal suspend fun NexaDevStateStore.performAsync(
     scope: String,
     locals: Map<String, Any>,
 ): NexaDevActionFlow {
+    var actionLocals = locals
     for (index in 0 until actions.length()) {
         val raw = actions.opt(index)
         if (raw is String) {
             if (raw == "Break") return NexaDevActionFlow.Break
             if (raw == "Continue") return NexaDevActionFlow.Continue
             if (raw == "NavigationBack") {
-                val navId = (locals["__nexa_navigation_stack_identity"] as? String)
+                val navId = (actionLocals["__nexa_navigation_stack_identity"] as? String)
                     ?: resolveNavigatorIdFromScope(scope)
                 val controller = resolveNavController(
                     stackIdentity = navId,
-                    locals = locals,
+                    locals = actionLocals,
                     scope = scope
                 )
-                popNavigation(explicitController = controller, navigatorId = navId, scope = scope, locals = locals)
+                popNavigation(explicitController = controller, navigatorId = navId, scope = scope, locals = actionLocals)
             }
             continue
         }
         val action = raw as? JSONObject ?: continue
-        if (performNavigationAction(action, scope, locals)) continue
+        if (performNavigationAction(action, scope, actionLocals)) continue
         val tryCatch = action.optJSONObject("TryCatch")
         if (tryCatch != null) {
             try {
-                val flow = performAsync(tryCatch.optJSONArray("body") ?: JSONArray(), scope, locals)
+                val flow = performAsync(tryCatch.optJSONArray("body") ?: JSONArray(), scope, actionLocals)
                 if (flow != NexaDevActionFlow.Normal) return flow
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -1035,14 +1122,14 @@ internal suspend fun NexaDevStateStore.performAsync(
                     failure,
                     tryCatch.optJSONArray("error_catches") ?: JSONArray(),
                     scope,
-                    locals,
+                    actionLocals,
                 )
                 if (caught != null) {
                     if (caught != NexaDevActionFlow.Normal) return caught
                 } else {
                     val catchBody = tryCatch.optJSONArray("catch_body")
                     if (catchBody != null) {
-                        val flow = performAsync(catchBody, scope, locals)
+                        val flow = performAsync(catchBody, scope, actionLocals)
                         if (flow != NexaDevActionFlow.Normal) return flow
                     } else {
                         android.util.Log.e("NexaDevRuntime", "Async dev action failed", failure)
@@ -1053,7 +1140,7 @@ internal suspend fun NexaDevStateStore.performAsync(
                 android.util.Log.e("NexaDevRuntime", "Async dev action failed", error)
                 val catchBody = tryCatch.optJSONArray("catch_body")
                 if (catchBody != null) {
-                    val flow = performAsync(catchBody, scope, locals)
+                    val flow = performAsync(catchBody, scope, actionLocals)
                     if (flow != NexaDevActionFlow.Normal) return flow
                 } else {
                     throw error
@@ -1061,18 +1148,27 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
+        val binding = action.optJSONObject("Let")
+        if (binding != null) {
+            val name = binding.optString("name")
+            if (name.isNotEmpty()) {
+                val value = evaluateAsync(binding.opt("value"), actionLocals, scope)
+                actionLocals = actionLocals + (name to value)
+            }
+            continue
+        }
         val assign = action.optJSONObject("Assign")
         if (assign != null) {
             val name = assign.optString("name")
-            val nextValue = evaluateAsync(assign.opt("value"), locals, scope)
+            val nextValue = evaluateAsync(assign.opt("value"), actionLocals, scope)
             setState(name, nextValue, scope)
             continue
         }
         val nativeAssignment = action.optJSONObject("NativePropertyAssign")
         if (nativeAssignment != null) {
-            val receiver = evaluateAsync(nativeAssignment.opt("receiver"), locals, scope)
+            val receiver = evaluateAsync(nativeAssignment.opt("receiver"), actionLocals, scope)
             val property = nativeAssignment.optString("property")
-            val value = evaluateAsync(nativeAssignment.opt("value"), locals, scope)
+            val value = evaluateAsync(nativeAssignment.opt("value"), actionLocals, scope)
             if (!NexaDevPluginBridge.writeInstanceProperty(receiver, property, value)) {
                 android.util.Log.w("NexaDevRuntime", "Native property write is unsupported: $property")
             }
@@ -1080,7 +1176,7 @@ internal suspend fun NexaDevStateStore.performAsync(
         }
         val subscription = action.optJSONObject("NativeEventSubscribe")
         if (subscription != null) {
-            val receiver = evaluateAsync(subscription.opt("receiver"), locals, scope)
+            val receiver = evaluateAsync(subscription.opt("receiver"), actionLocals, scope)
             val property = subscription.optString("property")
             if (!subscribeNativeEvent(
                 receiver = receiver,
@@ -1088,7 +1184,7 @@ internal suspend fun NexaDevStateStore.performAsync(
                 actions = subscription.optJSONArray("actions") ?: JSONArray(),
                 parameterNames = subscription.optJSONArray("parameters") ?: JSONArray(),
                 scope = scope,
-                locals = locals,
+                locals = actionLocals,
             )) {
                 android.util.Log.w("NexaDevRuntime", "Native event subscription is unsupported: $property")
             }
@@ -1102,7 +1198,7 @@ internal suspend fun NexaDevStateStore.performAsync(
                     parameter = parameter,
                     actions = networkSubscription.optJSONArray("actions") ?: JSONArray(),
                     scope = scope,
-                    locals = locals,
+                    locals = actionLocals,
                 )
             }
             continue
@@ -1114,7 +1210,7 @@ internal suspend fun NexaDevStateStore.performAsync(
                 executor = taskLaunch.optString("executor"),
                 actions = taskLaunch.optJSONArray("actions") ?: JSONArray(),
                 scope = scope,
-                locals = locals,
+                locals = actionLocals,
             )
             continue
         }
@@ -1125,38 +1221,38 @@ internal suspend fun NexaDevStateStore.performAsync(
         }
         val withAnimation = action.optJSONObject("WithAnimation")
         if (withAnimation != null) {
-            val flow = performWithAnimation(withAnimation, scope, locals)
+            val flow = performWithAnimation(withAnimation, scope, actionLocals)
             if (flow != NexaDevActionFlow.Normal) return flow
             continue
         }
         val branch = action.optJSONObject("If")
         if (branch != null) {
-            val conditionValue = evaluateAsync(branch.opt("condition"), locals, scope)
+            val conditionValue = evaluateAsync(branch.opt("condition"), actionLocals, scope)
             val selected = if (truthy(conditionValue)) {
                 branch.optJSONArray("then_branch")
             } else {
                 branch.optJSONArray("else_branch")
             }
-            val flow = performAsync(selected ?: JSONArray(), scope, locals)
+            val flow = performAsync(selected ?: JSONArray(), scope, actionLocals)
             if (flow != NexaDevActionFlow.Normal) return flow
             continue
         }
         val expression = action.opt("Expression")
         if (expression != null) {
-            evaluateAsync(expression, locals, scope)
+            evaluateAsync(expression, actionLocals, scope)
             continue
         }
         val loop = action.optJSONObject("For")
         if (loop != null) {
             val name = loop.optString("name")
-            val iterable = evaluateAsync(loop.opt("iterable"), locals, scope)
+            val iterable = evaluateAsync(loop.opt("iterable"), actionLocals, scope)
             val items = when (iterable) {
                 is List<*> -> iterable
                 is Set<*> -> iterable.toList()
                 else -> emptyList<Any?>()
             }
             iteration@ for (item in items) {
-                val nextLocals = locals.toMutableMap()
+                val nextLocals = actionLocals.toMutableMap()
                 nextLocals[name] = item.orNullValue()
                 when (performAsync(loop.optJSONArray("body") ?: JSONArray(), scope, nextLocals)) {
                     NexaDevActionFlow.Break -> break@iteration
@@ -1169,10 +1265,10 @@ internal suspend fun NexaDevStateStore.performAsync(
         if (mapLoop != null) {
             val keyName = mapLoop.optString("key_name")
             val valueName = mapLoop.optString("value_name")
-            val iterable = evaluateAsync(mapLoop.opt("iterable"), locals, scope)
+            val iterable = evaluateAsync(mapLoop.opt("iterable"), actionLocals, scope)
             val map = iterable as? Map<*, *> ?: emptyMap<Any?, Any?>()
             iteration@ for ((key, value) in map) {
-                val nextLocals = locals.toMutableMap()
+                val nextLocals = actionLocals.toMutableMap()
                 nextLocals[keyName] = key.orNullValue()
                 nextLocals[valueName] = value.orNullValue()
                 when (performAsync(mapLoop.optJSONArray("body") ?: JSONArray(), scope, nextLocals)) {
@@ -1187,9 +1283,9 @@ internal suspend fun NexaDevStateStore.performAsync(
             var iterations = 0
             iteration@ while (
                 iterations++ < 10_000 &&
-                    truthy(evaluateAsync(whileLoop.opt("condition"), locals, scope))
+                    truthy(evaluateAsync(whileLoop.opt("condition"), actionLocals, scope))
             ) {
-                when (performAsync(whileLoop.optJSONArray("body") ?: JSONArray(), scope, locals)) {
+                when (performAsync(whileLoop.optJSONArray("body") ?: JSONArray(), scope, actionLocals)) {
                     NexaDevActionFlow.Break -> break@iteration
                     NexaDevActionFlow.Continue, NexaDevActionFlow.Normal -> Unit
                 }
@@ -1202,7 +1298,7 @@ internal suspend fun NexaDevStateStore.performAsync(
             val rawArguments = mutation.optJSONArray("arguments") ?: JSONArray()
             val arguments = ArrayList<Any>(rawArguments.length())
             for (argumentIndex in 0 until rawArguments.length()) {
-                arguments += evaluateAsync(rawArguments.opt(argumentIndex), locals, scope)
+                arguments += evaluateAsync(rawArguments.opt(argumentIndex), actionLocals, scope)
             }
             applyCollectionMutation(mutation, name, scope, arguments)
             continue

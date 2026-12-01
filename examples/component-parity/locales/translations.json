@@ -82,6 +82,10 @@
       "source": "A",
       "translations": {}
     },
+    "A literal badge and a system icon tab.": {
+      "source": "A literal badge and a system icon tab.",
+      "translations": {}
+    },
     "Above": {
       "source": "Above",
       "translations": {}
@@ -155,6 +159,26 @@
       "source": "Action {actions}",
       "arguments": [
         "actions"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
+    "Action {titleCustomActionCount}": {
+      "source": "Action {titleCustomActionCount}",
+      "arguments": [
+        "titleCustomActionCount"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
+    "Action {titleLargeActionCount}": {
+      "source": "Action {titleLargeActionCount}",
+      "arguments": [
+        "titleLargeActionCount"
       ],
       "argument_types": [
         "Int32"
@@ -331,12 +355,32 @@
       "source": "At most 4 lines",
       "translations": {}
     },
+    "Audit": {
+      "source": "Audit",
+      "translations": {}
+    },
+    "Automatic app bottom bar parameters": {
+      "source": "Automatic app bottom bar parameters",
+      "translations": {}
+    },
+    "Automatic selection and native bar parameters": {
+      "source": "Automatic selection and native bar parameters",
+      "translations": {}
+    },
     "Automatic · explicit native style": {
       "source": "Automatic · explicit native style",
       "translations": {}
     },
+    "Awaited screen result (pushForResult)": {
+      "source": "Awaited screen result (pushForResult)",
+      "translations": {}
+    },
     "B": {
       "source": "B",
+      "translations": {}
+    },
+    "Back": {
+      "source": "Back",
       "translations": {}
     },
     "Background action: {backgroundActionCount}": {
@@ -365,6 +409,20 @@
       "source": "Below",
       "translations": {}
     },
+    "Binding sheet dismiss callbacks: {inlineSheetDismissCount}": {
+      "source": "Binding sheet dismiss callbacks: {inlineSheetDismissCount}",
+      "arguments": [
+        "inlineSheetDismissCount"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
+    "Binding sheet with default detents": {
+      "source": "Binding sheet with default detents",
+      "translations": {}
+    },
     "Blue color range": {
       "source": "Blue color range",
       "translations": {}
@@ -383,6 +441,16 @@
     },
     "Blur email": {
       "source": "Blur email",
+      "translations": {}
+    },
+    "Blur events: {blurEvents}": {
+      "source": "Blur events: {blurEvents}",
+      "arguments": [
+        "blurEvents"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
       "translations": {}
     },
     "Blur radius 2": {
@@ -411,6 +479,14 @@
     },
     "Bottom": {
       "source": "Bottom",
+      "translations": {}
+    },
+    "Bottom bar coverage": {
+      "source": "Bottom bar coverage",
+      "translations": {}
+    },
+    "Bottom bar root audit": {
+      "source": "Bottom bar root audit",
       "translations": {}
     },
     "Bottom end": {
@@ -461,8 +537,22 @@
       "source": "Callout",
       "translations": {}
     },
+    "Can go back: {value1}": {
+      "source": "Can go back: {value1}",
+      "arguments": [
+        "value1"
+      ],
+      "argument_types": [
+        "String"
+      ],
+      "translations": {}
+    },
     "Cancel": {
       "source": "Cancel",
+      "translations": {}
+    },
+    "Cancel (returns null)": {
+      "source": "Cancel (returns null)",
       "translations": {}
     },
     "Capsule": {
@@ -522,6 +612,10 @@
       "source": "Change headline",
       "translations": {}
     },
+    "Change tab label": {
+      "source": "Change tab label",
+      "translations": {}
+    },
     "Changes saved": {
       "source": "Changes saved",
       "translations": {}
@@ -552,6 +646,10 @@
     },
     "Close from content": {
       "source": "Close from content",
+      "translations": {}
+    },
+    "Close inline sheet": {
+      "source": "Close inline sheet",
       "translations": {}
     },
     "Colors": {
@@ -596,6 +694,10 @@
     },
     "Compare status-bar foreground, background, and safe-area handling.": {
       "source": "Compare status-bar foreground, background, and safe-area handling.",
+      "translations": {}
+    },
+    "Compare the bar in system, light, and dark appearance.": {
+      "source": "Compare the bar in system, light, and dark appearance.",
       "translations": {}
     },
     "Compare with the padded card above": {
@@ -660,8 +762,32 @@
       ],
       "translations": {}
     },
+    "Custom TabBar content": {
+      "source": "Custom TabBar content",
+      "translations": {}
+    },
+    "Custom app bottom bar": {
+      "source": "Custom app bottom bar",
+      "translations": {}
+    },
+    "Custom font-glyph tab icon, dynamic label and optional badge.": {
+      "source": "Custom font-glyph tab icon, dynamic label and optional badge.",
+      "translations": {}
+    },
+    "Custom route title": {
+      "source": "Custom route title",
+      "translations": {}
+    },
     "Custom spring motion": {
       "source": "Custom spring motion",
+      "translations": {}
+    },
+    "Custom tab bar": {
+      "source": "Custom tab bar",
+      "translations": {}
+    },
+    "Custom title content and hidden back": {
+      "source": "Custom title content and hidden back",
       "translations": {}
     },
     "Custom track background range": {
@@ -674,6 +800,10 @@
     },
     "Customized date picker": {
       "source": "Customized date picker",
+      "translations": {}
+    },
+    "Dark": {
+      "source": "Dark",
       "translations": {}
     },
     "Dark appearance surface": {
@@ -808,8 +938,24 @@
       ],
       "translations": {}
     },
+    "Derived memoized state": {
+      "source": "Derived memoized state",
+      "translations": {}
+    },
     "Detail": {
       "source": "Detail",
+      "translations": {}
+    },
+    "Detail OnFocus: {detailFocusCount} | OnBlur: {detailBlurCount}": {
+      "source": "Detail OnFocus: {detailFocusCount} | OnBlur: {detailBlurCount}",
+      "arguments": [
+        "detailFocusCount",
+        "detailBlurCount"
+      ],
+      "argument_types": [
+        "Int32",
+        "Int32"
+      ],
       "translations": {}
     },
     "Dialog": {
@@ -998,6 +1144,10 @@
       ],
       "translations": {}
     },
+    "Enable conditional Card link": {
+      "source": "Enable conditional Card link",
+      "translations": {}
+    },
     "Enabled action": {
       "source": "Enabled action",
       "translations": {}
@@ -1124,6 +1274,10 @@
     },
     "Featured": {
       "source": "Featured",
+      "translations": {}
+    },
+    "Filter fruits (derived)": {
+      "source": "Filter fruits (derived)",
       "translations": {}
     },
     "Final field": {
@@ -1276,6 +1430,16 @@
       ],
       "translations": {}
     },
+    "Focus events: {focusEvents}": {
+      "source": "Focus events: {focusEvents}",
+      "arguments": [
+        "focusEvents"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
     "Focus final field": {
       "source": "Focus final field",
       "translations": {}
@@ -1407,6 +1571,14 @@
       ],
       "translations": {}
     },
+    "Home": {
+      "source": "Home",
+      "translations": {}
+    },
+    "Home tab content": {
+      "source": "Home tab content",
+      "translations": {}
+    },
     "Horizontal axis": {
       "source": "Horizontal axis",
       "translations": {}
@@ -1495,6 +1667,30 @@
       "source": "Image role sample",
       "translations": {}
     },
+    "Imperative navigation & lifecycle": {
+      "source": "Imperative navigation & lifecycle",
+      "translations": {}
+    },
+    "Imperative push (Card)": {
+      "source": "Imperative push (Card)",
+      "translations": {}
+    },
+    "Imperative push (FullScreen)": {
+      "source": "Imperative push (FullScreen)",
+      "translations": {}
+    },
+    "Imperative push (Sheet)": {
+      "source": "Imperative push (Sheet)",
+      "translations": {}
+    },
+    "Imperative stack actions": {
+      "source": "Imperative stack actions",
+      "translations": {}
+    },
+    "In BottomBarCases the bar stays visible; tap Inbox to test reselect-to-root.": {
+      "source": "In BottomBarCases the bar stays visible; tap Inbox to test reselect-to-root.",
+      "translations": {}
+    },
     "Inbox": {
       "source": "Inbox",
       "translations": {}
@@ -1503,8 +1699,16 @@
       "source": "Inbox tab content",
       "translations": {}
     },
+    "Increase formatted percentage": {
+      "source": "Increase formatted percentage",
+      "translations": {}
+    },
     "Increment context action": {
       "source": "Increment context action",
+      "translations": {}
+    },
+    "Inline sheet": {
+      "source": "Inline sheet",
       "translations": {}
     },
     "Inner gap stays local": {
@@ -1545,6 +1749,26 @@
       "source": "Italic text",
       "translations": {}
     },
+    "Item #{itemId}": {
+      "source": "Item #{itemId}",
+      "arguments": [
+        "itemId"
+      ],
+      "argument_types": [
+        "String"
+      ],
+      "translations": {}
+    },
+    "Item ID: {itemId}": {
+      "source": "Item ID: {itemId}",
+      "arguments": [
+        "itemId"
+      ],
+      "argument_types": [
+        "String"
+      ],
+      "translations": {}
+    },
     "Keep scrolling content stable while refreshing.": {
       "source": "Keep scrolling content stable while refreshing.",
       "translations": {}
@@ -1573,6 +1797,62 @@
     },
     "Large": {
       "source": "Large",
+      "translations": {}
+    },
+    "Large centered title": {
+      "source": "Large centered title",
+      "translations": {}
+    },
+    "Large title and default toolbar placement": {
+      "source": "Large title and default toolbar placement",
+      "translations": {}
+    },
+    "Large title row 1": {
+      "source": "Large title row 1",
+      "translations": {}
+    },
+    "Large title row 10": {
+      "source": "Large title row 10",
+      "translations": {}
+    },
+    "Large title row 11": {
+      "source": "Large title row 11",
+      "translations": {}
+    },
+    "Large title row 12": {
+      "source": "Large title row 12",
+      "translations": {}
+    },
+    "Large title row 2": {
+      "source": "Large title row 2",
+      "translations": {}
+    },
+    "Large title row 3": {
+      "source": "Large title row 3",
+      "translations": {}
+    },
+    "Large title row 4": {
+      "source": "Large title row 4",
+      "translations": {}
+    },
+    "Large title row 5": {
+      "source": "Large title row 5",
+      "translations": {}
+    },
+    "Large title row 6": {
+      "source": "Large title row 6",
+      "translations": {}
+    },
+    "Large title row 7": {
+      "source": "Large title row 7",
+      "translations": {}
+    },
+    "Large title row 8": {
+      "source": "Large title row 8",
+      "translations": {}
+    },
+    "Large title row 9": {
+      "source": "Large title row 9",
       "translations": {}
     },
     "LargeTitle": {
@@ -1643,6 +1923,14 @@
     },
     "Letter spacing": {
       "source": "Letter spacing",
+      "translations": {}
+    },
+    "Lifecycle focus and blur": {
+      "source": "Lifecycle focus and blur",
+      "translations": {}
+    },
+    "Light": {
+      "source": "Light",
       "translations": {}
     },
     "Light appearance surface": {
@@ -1733,6 +2021,16 @@
     },
     "Marquee animations": {
       "source": "Marquee animations",
+      "translations": {}
+    },
+    "Matches: {count}": {
+      "source": "Matches: {count}",
+      "arguments": [
+        "count"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
       "translations": {}
     },
     "Max: {sliderHigh}": {
@@ -1906,6 +2204,10 @@
       "source": "Native default range",
       "translations": {}
     },
+    "Native header": {
+      "source": "Native header",
+      "translations": {}
+    },
     "Native shape primitives": {
       "source": "Native shape primitives",
       "translations": {}
@@ -1914,12 +2216,44 @@
       "source": "Native title behavior",
       "translations": {}
     },
-    "Navigate away and back to compare lifecycle delivery.": {
-      "source": "Navigate away and back to compare lifecycle delivery.",
+    "Navigate back": {
+      "source": "Navigate back",
       "translations": {}
     },
     "Navigation title system": {
       "source": "Navigation title system",
+      "translations": {}
+    },
+    "Navigation, modals & results": {
+      "source": "Navigation, modals & results",
+      "translations": {}
+    },
+    "Navigation.back()": {
+      "source": "Navigation.back()",
+      "translations": {}
+    },
+    "Navigation.pop(1)": {
+      "source": "Navigation.pop(1)",
+      "translations": {}
+    },
+    "Navigation.pop(2)": {
+      "source": "Navigation.pop(2)",
+      "translations": {}
+    },
+    "Navigation.popTo(Catalog)": {
+      "source": "Navigation.popTo(Catalog)",
+      "translations": {}
+    },
+    "Navigation.popToRoot()": {
+      "source": "Navigation.popToRoot()",
+      "translations": {}
+    },
+    "Navigation.reset(Catalog)": {
+      "source": "Navigation.reset(Catalog)",
+      "translations": {}
+    },
+    "NavigationCases": {
+      "source": "NavigationCases",
       "translations": {}
     },
     "Nested quick actions": {
@@ -1944,6 +2278,14 @@
     },
     "No fill · transparent": {
       "source": "No fill · transparent",
+      "translations": {}
+    },
+    "No icon": {
+      "source": "No icon",
+      "translations": {}
+    },
+    "No icon tab": {
+      "source": "No icon tab",
       "translations": {}
     },
     "No inset": {
@@ -1973,6 +2315,10 @@
     },
     "No visual overrides · native platform styling": {
       "source": "No visual overrides · native platform styling",
+      "translations": {}
+    },
+    "Non-scalar route arguments": {
+      "source": "Non-scalar route arguments",
       "translations": {}
     },
     "None role": {
@@ -2005,6 +2351,42 @@
     },
     "Offset 160": {
       "source": "Offset 160",
+      "translations": {}
+    },
+    "OnAppear: {appearCount} | OnDisappear: {disappearCount}": {
+      "source": "OnAppear: {appearCount} | OnDisappear: {disappearCount}",
+      "arguments": [
+        "appearCount",
+        "disappearCount"
+      ],
+      "argument_types": [
+        "Int32",
+        "Int32"
+      ],
+      "translations": {}
+    },
+    "OnAppear: {detailAppearCount} | OnDisappear: {detailDisappearCount}": {
+      "source": "OnAppear: {detailAppearCount} | OnDisappear: {detailDisappearCount}",
+      "arguments": [
+        "detailAppearCount",
+        "detailDisappearCount"
+      ],
+      "argument_types": [
+        "Int32",
+        "Int32"
+      ],
+      "translations": {}
+    },
+    "OnFocus: {focusCount} | OnBlur: {blurCount}": {
+      "source": "OnFocus: {focusCount} | OnBlur: {blurCount}",
+      "arguments": [
+        "focusCount",
+        "blurCount"
+      ],
+      "argument_types": [
+        "Int32",
+        "Int32"
+      ],
       "translations": {}
     },
     "One item": {
@@ -2051,12 +2433,20 @@
       "source": "Open custom map sheet",
       "translations": {}
     },
+    "Open detail with a struct argument": {
+      "source": "Open detail with a struct argument",
+      "translations": {}
+    },
     "Open dialog": {
       "source": "Open dialog",
       "translations": {}
     },
     "Open example website": {
       "source": "Open example website",
+      "translations": {}
+    },
+    "Open inline sheet": {
+      "source": "Open inline sheet",
       "translations": {}
     },
     "Open layout parity inside sheet": {
@@ -2130,6 +2520,10 @@
       "source": "Paged vertical rows",
       "translations": {}
     },
+    "Parity app sections": {
+      "source": "Parity app sections",
+      "translations": {}
+    },
     "Parity pages": {
       "source": "Parity pages",
       "translations": {}
@@ -2160,8 +2554,54 @@
       "source": "Pause or resume marquee",
       "translations": {}
     },
+    "Payload ID: {id}": {
+      "source": "Payload ID: {id}",
+      "arguments": [
+        "id"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
+    "Payload title: {title}": {
+      "source": "Payload title: {title}",
+      "arguments": [
+        "title"
+      ],
+      "argument_types": [
+        "String"
+      ],
+      "translations": {}
+    },
+    "Phases 1-4": {
+      "source": "Phases 1-4",
+      "translations": {}
+    },
     "Phone · Send": {
       "source": "Phone · Send",
+      "translations": {}
+    },
+    "Pick": {
+      "source": "Pick",
+      "translations": {}
+    },
+    "Pick Contact (pushForResult)": {
+      "source": "Pick Contact (pushForResult)",
+      "translations": {}
+    },
+    "Pick a Contact": {
+      "source": "Pick a Contact",
+      "translations": {}
+    },
+    "Picked: {pickedContact}": {
+      "source": "Picked: {pickedContact}",
+      "arguments": [
+        "pickedContact"
+      ],
+      "argument_types": [
+        "String"
+      ],
       "translations": {}
     },
     "Picker": {
@@ -2208,8 +2648,24 @@
       "source": "Popular",
       "translations": {}
     },
+    "Present FullScreen": {
+      "source": "Present FullScreen",
+      "translations": {}
+    },
+    "Present Sheet [0.35, 0.75]": {
+      "source": "Present Sheet [0.35, 0.75]",
+      "translations": {}
+    },
+    "Present Sheet with default detents": {
+      "source": "Present Sheet with default detents",
+      "translations": {}
+    },
     "Presentation and environment": {
       "source": "Presentation and environment",
+      "translations": {}
+    },
+    "Presentations & detents": {
+      "source": "Presentations & detents",
       "translations": {}
     },
     "Pressable": {
@@ -2246,6 +2702,16 @@
       ],
       "translations": {}
     },
+    "Progress: {progressPercent}% complete": {
+      "source": "Progress: {progressPercent}% complete",
+      "arguments": [
+        "progressPercent"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
     "ProgressBar": {
       "source": "ProgressBar",
       "translations": {}
@@ -2272,6 +2738,38 @@
     },
     "Pull to refresh sheet rows": {
       "source": "Pull to refresh sheet rows",
+      "translations": {}
+    },
+    "Push Card (NavigationLink)": {
+      "source": "Push Card (NavigationLink)",
+      "translations": {}
+    },
+    "Push a route, then reselect Inbox": {
+      "source": "Push a route, then reselect Inbox",
+      "translations": {}
+    },
+    "Push detail route (bar remains visible)": {
+      "source": "Push detail route (bar remains visible)",
+      "translations": {}
+    },
+    "Push detail to test focus and blur": {
+      "source": "Push detail to test focus and blur",
+      "translations": {}
+    },
+    "Push detail; the bar should hide": {
+      "source": "Push detail; the bar should hide",
+      "translations": {}
+    },
+    "Push nested detail, then pop two": {
+      "source": "Push nested detail, then pop two",
+      "translations": {}
+    },
+    "Pushed tab route": {
+      "source": "Pushed tab route",
+      "translations": {}
+    },
+    "Pushing detail blurs this route; returning focuses it again. Appearance counters track view lifecycle separately.": {
+      "source": "Pushing detail blurs this route; returning focuses it again. Appearance counters track view lifecycle separately.",
       "translations": {}
     },
     "Range selection · one native calendar": {
@@ -2362,6 +2860,10 @@
       "source": "Reorderable masonry cards",
       "translations": {}
     },
+    "Replace with Detail": {
+      "source": "Replace with Detail",
+      "translations": {}
+    },
     "Reset inputs": {
       "source": "Reset inputs",
       "translations": {}
@@ -2382,12 +2884,36 @@
       "source": "Reset values",
       "translations": {}
     },
+    "Return Alice": {
+      "source": "Return Alice",
+      "translations": {}
+    },
+    "Return Bob": {
+      "source": "Return Bob",
+      "translations": {}
+    },
+    "Return to navigation cases": {
+      "source": "Return to navigation cases",
+      "translations": {}
+    },
+    "Return to parity catalog": {
+      "source": "Return to parity catalog",
+      "translations": {}
+    },
     "Return to task details": {
       "source": "Return to task details",
       "translations": {}
     },
     "Return to toolbar title cases": {
       "source": "Return to toolbar title cases",
+      "translations": {}
+    },
+    "Return with Navigation.back()": {
+      "source": "Return with Navigation.back()",
+      "translations": {}
+    },
+    "Returns String?": {
+      "source": "Returns String?",
       "translations": {}
     },
     "Reverse row {index}": {
@@ -2426,6 +2952,10 @@
     },
     "Rounded design": {
       "source": "Rounded design",
+      "translations": {}
+    },
+    "Route parameters & lifecycle": {
+      "source": "Route parameters & lifecycle",
       "translations": {}
     },
     "Row": {
@@ -2498,6 +3028,10 @@
       "source": "Saved",
       "translations": {}
     },
+    "Saved tab content": {
+      "source": "Saved tab content",
+      "translations": {}
+    },
     "Scale": {
       "source": "Scale",
       "translations": {}
@@ -2542,6 +3076,10 @@
       ],
       "translations": {}
     },
+    "Scroll content": {
+      "source": "Scroll content",
+      "translations": {}
+    },
     "Scroll position: {reverseListPosition}": {
       "source": "Scroll position: {reverseListPosition}",
       "arguments": [
@@ -2576,6 +3114,10 @@
       "source": "Scroll the content to the final paragraph.",
       "translations": {}
     },
+    "Scroll this list to exercise minimizeOnScroll.": {
+      "source": "Scroll this list to exercise minimizeOnScroll.",
+      "translations": {}
+    },
     "Scroll to collapse": {
       "source": "Scroll to collapse",
       "translations": {}
@@ -2594,6 +3136,166 @@
     },
     "ScrollView": {
       "source": "ScrollView",
+      "translations": {}
+    },
+    "Scrollable inbox row 1": {
+      "source": "Scrollable inbox row 1",
+      "translations": {}
+    },
+    "Scrollable inbox row 10": {
+      "source": "Scrollable inbox row 10",
+      "translations": {}
+    },
+    "Scrollable inbox row 11": {
+      "source": "Scrollable inbox row 11",
+      "translations": {}
+    },
+    "Scrollable inbox row 12": {
+      "source": "Scrollable inbox row 12",
+      "translations": {}
+    },
+    "Scrollable inbox row 13": {
+      "source": "Scrollable inbox row 13",
+      "translations": {}
+    },
+    "Scrollable inbox row 14": {
+      "source": "Scrollable inbox row 14",
+      "translations": {}
+    },
+    "Scrollable inbox row 15": {
+      "source": "Scrollable inbox row 15",
+      "translations": {}
+    },
+    "Scrollable inbox row 16": {
+      "source": "Scrollable inbox row 16",
+      "translations": {}
+    },
+    "Scrollable inbox row 17": {
+      "source": "Scrollable inbox row 17",
+      "translations": {}
+    },
+    "Scrollable inbox row 18": {
+      "source": "Scrollable inbox row 18",
+      "translations": {}
+    },
+    "Scrollable inbox row 19": {
+      "source": "Scrollable inbox row 19",
+      "translations": {}
+    },
+    "Scrollable inbox row 2": {
+      "source": "Scrollable inbox row 2",
+      "translations": {}
+    },
+    "Scrollable inbox row 20": {
+      "source": "Scrollable inbox row 20",
+      "translations": {}
+    },
+    "Scrollable inbox row 21": {
+      "source": "Scrollable inbox row 21",
+      "translations": {}
+    },
+    "Scrollable inbox row 22": {
+      "source": "Scrollable inbox row 22",
+      "translations": {}
+    },
+    "Scrollable inbox row 23": {
+      "source": "Scrollable inbox row 23",
+      "translations": {}
+    },
+    "Scrollable inbox row 24": {
+      "source": "Scrollable inbox row 24",
+      "translations": {}
+    },
+    "Scrollable inbox row 25": {
+      "source": "Scrollable inbox row 25",
+      "translations": {}
+    },
+    "Scrollable inbox row 26": {
+      "source": "Scrollable inbox row 26",
+      "translations": {}
+    },
+    "Scrollable inbox row 27": {
+      "source": "Scrollable inbox row 27",
+      "translations": {}
+    },
+    "Scrollable inbox row 28": {
+      "source": "Scrollable inbox row 28",
+      "translations": {}
+    },
+    "Scrollable inbox row 29": {
+      "source": "Scrollable inbox row 29",
+      "translations": {}
+    },
+    "Scrollable inbox row 3": {
+      "source": "Scrollable inbox row 3",
+      "translations": {}
+    },
+    "Scrollable inbox row 30": {
+      "source": "Scrollable inbox row 30",
+      "translations": {}
+    },
+    "Scrollable inbox row 31": {
+      "source": "Scrollable inbox row 31",
+      "translations": {}
+    },
+    "Scrollable inbox row 32": {
+      "source": "Scrollable inbox row 32",
+      "translations": {}
+    },
+    "Scrollable inbox row 33": {
+      "source": "Scrollable inbox row 33",
+      "translations": {}
+    },
+    "Scrollable inbox row 34": {
+      "source": "Scrollable inbox row 34",
+      "translations": {}
+    },
+    "Scrollable inbox row 35": {
+      "source": "Scrollable inbox row 35",
+      "translations": {}
+    },
+    "Scrollable inbox row 36": {
+      "source": "Scrollable inbox row 36",
+      "translations": {}
+    },
+    "Scrollable inbox row 37": {
+      "source": "Scrollable inbox row 37",
+      "translations": {}
+    },
+    "Scrollable inbox row 38": {
+      "source": "Scrollable inbox row 38",
+      "translations": {}
+    },
+    "Scrollable inbox row 39": {
+      "source": "Scrollable inbox row 39",
+      "translations": {}
+    },
+    "Scrollable inbox row 4": {
+      "source": "Scrollable inbox row 4",
+      "translations": {}
+    },
+    "Scrollable inbox row 40": {
+      "source": "Scrollable inbox row 40",
+      "translations": {}
+    },
+    "Scrollable inbox row 5": {
+      "source": "Scrollable inbox row 5",
+      "translations": {}
+    },
+    "Scrollable inbox row 6": {
+      "source": "Scrollable inbox row 6",
+      "translations": {}
+    },
+    "Scrollable inbox row 7": {
+      "source": "Scrollable inbox row 7",
+      "translations": {}
+    },
+    "Scrollable inbox row 8": {
+      "source": "Scrollable inbox row 8",
+      "translations": {}
+    },
+    "Scrollable inbox row 9": {
+      "source": "Scrollable inbox row 9",
       "translations": {}
     },
     "Scrolling enabled": {
@@ -2617,6 +3319,14 @@
     "Search email": {
       "source": "Search email",
       "comment": "Username autofill and searchable input",
+      "translations": {}
+    },
+    "Search items": {
+      "source": "Search items",
+      "translations": {}
+    },
+    "Search parity rows": {
+      "source": "Search parity rows",
       "translations": {}
     },
     "Search tab content": {
@@ -2689,8 +3399,28 @@
       "source": "SegmentedControl",
       "translations": {}
     },
+    "Select Home tab": {
+      "source": "Select Home tab",
+      "translations": {}
+    },
+    "Select Inbox tab": {
+      "source": "Select Inbox tab",
+      "translations": {}
+    },
+    "Select Saved tab": {
+      "source": "Select Saved tab",
+      "translations": {}
+    },
     "Select a bounded date range": {
       "source": "Select a bounded date range",
+      "translations": {}
+    },
+    "Select a result": {
+      "source": "Select a result",
+      "translations": {}
+    },
+    "Select a tab to switch sections": {
+      "source": "Select a tab to switch sections",
       "translations": {}
     },
     "Selectable text": {
@@ -3032,6 +3762,16 @@
       "source": "Status bar",
       "translations": {}
     },
+    "Status: {resultStatus}": {
+      "source": "Status: {resultStatus}",
+      "arguments": [
+        "resultStatus"
+      ],
+      "argument_types": [
+        "String"
+      ],
+      "translations": {}
+    },
     "StatusBar": {
       "source": "StatusBar",
       "translations": {}
@@ -3044,6 +3784,10 @@
       "argument_types": [
         "Float64"
       ],
+      "translations": {}
+    },
+    "Struct route argument": {
+      "source": "Struct route argument",
       "translations": {}
     },
     "Subheadline": {
@@ -3086,8 +3830,26 @@
       "source": "Switch states",
       "translations": {}
     },
+    "Switching tabs keeps the root audit active.": {
+      "source": "Switching tabs keeps the root audit active.",
+      "translations": {}
+    },
+    "System": {
+      "source": "System",
+      "translations": {}
+    },
     "System appearance surface": {
       "source": "System appearance surface",
+      "translations": {}
+    },
+    "Tab search state: {searchText}": {
+      "source": "Tab search state: {searchText}",
+      "arguments": [
+        "searchText"
+      ],
+      "argument_types": [
+        "String"
+      ],
       "translations": {}
     },
     "Tall": {
@@ -3146,6 +3908,10 @@
       "source": "Task note",
       "translations": {}
     },
+    "Test hideWhenPushed from app root": {
+      "source": "Test hideWhenPushed from app root",
+      "translations": {}
+    },
     "Text": {
       "source": "Text",
       "translations": {}
@@ -3190,13 +3956,29 @@
       "source": "TextReveal highlights words as the playback position advances. The app supplies word timings; this preview does not play audio.",
       "translations": {}
     },
+    "The bar hides here when hideWhenPushed is enabled.": {
+      "source": "The bar hides here when hideWhenPushed is enabled.",
+      "translations": {}
+    },
+    "The centered title view is supplied as custom NavigationTitle content.": {
+      "source": "The centered title view is supplied as custom NavigationTitle content.",
+      "translations": {}
+    },
     "The drag handle, Back, and outside dismissal are disabled.": {
       "source": "The drag handle, Back, and outside dismissal are disabled.",
+      "translations": {}
+    },
+    "The expanded title stays leading; after collapsing, it follows the Center alignment.": {
+      "source": "The expanded title stays leading; after collapsing, it follows the Center alignment.",
       "translations": {}
     },
     "The inline title uses the platform's native centered placement beside a trailing button and menu. Long press More actions for its menu.": {
       "source": "The inline title uses the platform's native centered placement beside a trailing button and menu. Long press More actions for its menu.",
       "comment": "Native title, toolbar action, and context menu behavior",
+      "translations": {}
+    },
+    "The native back button is hidden. Use the app action below to leave this route.": {
+      "source": "The native back button is hidden. Use the app action below to leave this route.",
       "translations": {}
     },
     "The task details sheet stays open underneath.": {
@@ -3209,6 +3991,10 @@
     },
     "The title follows the Back control and leading toolbar item.": {
       "source": "The title follows the Back control and leading toolbar item.",
+      "translations": {}
+    },
+    "The toolbar omits placement, so the platform default is exercised.": {
+      "source": "The toolbar omits placement, so the platform default is exercised.",
       "translations": {}
     },
     "Thickness: 12 · cornerRadius: 6": {
@@ -3224,6 +4010,10 @@
       "comment": "Dialog with cancel and delete actions",
       "translations": {}
     },
+    "This app-root bar starts visible. Push detail to verify hideWhenPushed.": {
+      "source": "This app-root bar starts visible. Push detail to verify hideWhenPushed.",
+      "translations": {}
+    },
     "This card has extra project details for a taller masonry tile.": {
       "source": "This card has extra project details for a taller masonry tile.",
       "translations": {}
@@ -3234,6 +4024,18 @@
     },
     "This fixed-width text must truncate with an ellipsis": {
       "source": "This fixed-width text must truncate with an ellipsis",
+      "translations": {}
+    },
+    "This pushed route keeps the bar visible; the app-root audit checks hideWhenPushed.": {
+      "source": "This pushed route keeps the bar visible; the app-root audit checks hideWhenPushed.",
+      "translations": {}
+    },
+    "This tab omits its index to exercise automatic index assignment.": {
+      "source": "This tab omits its index to exercise automatic index assignment.",
+      "translations": {}
+    },
+    "This tab omits its optional icon.": {
+      "source": "This tab omits its optional icon.",
       "translations": {}
     },
     "Time and date-time": {
@@ -3360,6 +4162,14 @@
       "source": "Title with a leading toolbar item",
       "translations": {}
     },
+    "Title with leading toolbar": {
+      "source": "Title with leading toolbar",
+      "translations": {}
+    },
+    "Title without toolbar": {
+      "source": "Title without toolbar",
+      "translations": {}
+    },
     "Title without toolbar items": {
       "source": "Title without toolbar items",
       "translations": {}
@@ -3370,6 +4180,15 @@
     },
     "Title3": {
       "source": "Title3",
+      "translations": {}
+    },
+    "TitleCases": {
+      "source": "TitleCases",
+      "comment": "Title cases screen heading",
+      "translations": {}
+    },
+    "TitleLeadingCases": {
+      "source": "TitleLeadingCases",
       "translations": {}
     },
     "Today": {
@@ -3404,6 +4223,10 @@
       "source": "Toggle conditional navigation",
       "translations": {}
     },
+    "Toggle dynamic badge": {
+      "source": "Toggle dynamic badge",
+      "translations": {}
+    },
     "Toggle empty-state copy": {
       "source": "Toggle empty-state copy",
       "translations": {}
@@ -3428,8 +4251,26 @@
       "source": "Toolbar",
       "translations": {}
     },
+    "Toolbar action": {
+      "source": "Toolbar action",
+      "translations": {}
+    },
+    "Toolbar actions: {titleLargeActionCount}": {
+      "source": "Toolbar actions: {titleLargeActionCount}",
+      "arguments": [
+        "titleLargeActionCount"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
+      "translations": {}
+    },
     "Toolbar placement": {
       "source": "Toolbar placement",
+      "translations": {}
+    },
+    "ToolbarCases": {
+      "source": "ToolbarCases",
       "translations": {}
     },
     "Top": {

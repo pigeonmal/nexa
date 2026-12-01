@@ -30,6 +30,23 @@ public object NexaRuntime {{
         tabListeners.forEach {{ it(target) }}
     }}
 
+    private val routeArgSeq = java.util.concurrent.atomic.AtomicLong(1L)
+    private val routeArgs = java.util.concurrent.ConcurrentHashMap<Long, Any>()
+
+    public fun putRouteArg(value: Any): String {{
+        val id = routeArgSeq.getAndIncrement()
+        routeArgs[id] = value
+        return id.toString()
+    }}
+
+    @Suppress("UNCHECKED_CAST")
+    public fun <T> getRouteArg(token: String?): T =
+        routeArgs[token?.toLongOrNull()] as T
+
+    public fun removeRouteArg(token: String?) {{
+        token?.toLongOrNull()?.let {{ routeArgs.remove(it) }}
+    }}
+
 "#
     ));
     if include_app_icon {

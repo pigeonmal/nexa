@@ -128,6 +128,24 @@ fn generated_android_activity_binds_runtime_before_compose_starts() {
 }
 
 #[test]
+fn android_bottom_bar_host_uses_theme_foreground_on_transparent_surface() {
+    let project = TestProject::new("nexa-android-bottom-bar-content-color");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dev_bottom_bar.nx");
+    let entry = project.write_app(&fs::read_to_string(fixture).expect("read bottom bar fixture"));
+    let output = project.join("android");
+    nexa_cli::generate_project(&entry, "android", &output, "BottomBarSmoke")
+        .expect("generate Android bottom bar host");
+    let activity = fs::read_to_string(
+        output.join("android/app/src/main/java/com/nexa/bottombarsmoke/MainActivity.kt"),
+    )
+    .expect("read generated Android activity");
+    assert!(activity.contains(
+        "color = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground"
+    ));
+    assert!(activity.contains("if (isSystemInDarkTheme())"));
+}
+
+#[test]
 fn generated_android_project_uses_the_compile_sdk_checked_by_doctor() {
     let project = TestProject::new("nexa-android-compile-sdk");
     let entry = project.join("App.nx");

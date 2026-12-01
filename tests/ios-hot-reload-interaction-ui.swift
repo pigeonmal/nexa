@@ -75,6 +75,20 @@ final class NexaHotReloadInteractionTests: XCTestCase {
         openDetails.tap()
         XCTAssertTrue(app.staticTexts["Details V1"].waitForExistence(timeout: 10))
 
+        let pick = app.buttons["Pick contact"]
+        XCTAssertTrue(pick.waitForExistence(timeout: 10))
+        pick.tap()
+        let alice = app.buttons["Choose Alice"]
+        XCTAssertTrue(alice.waitForExistence(timeout: 10))
+        alice.tap()
+        XCTAssertTrue(app.staticTexts["Picked: Alice"].waitForExistence(timeout: 10))
+
+        pick.tap()
+        let cancel = app.buttons["Cancel picking"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 10))
+        cancel.tap()
+        XCTAssertTrue(app.staticTexts["Picked: Cancelled"].waitForExistence(timeout: 10))
+
         let goHome = app.buttons["Go Home"]
         XCTAssertTrue(goHome.waitForExistence(timeout: 10))
         goHome.tap()

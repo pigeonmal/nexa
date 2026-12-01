@@ -124,6 +124,7 @@ final class NexaDevStateStore: ObservableObject {
     @Published private(set) var moduleGeneration = 0
     @Published private(set) var appLifecycleEpoch = 0
     @Published var languageOverride: String? = UserDefaults.standard.string(forKey: "dev.nexa.locale.override")
+    @Published private var presentedRoutes: [String: NexaDevPresentedRoute] = [:]
     @Published private var navigationPaths: [String: [NexaDevRoute]] = [:]
     /// Disabled by default; the dev console can opt into value-free trace events.
     var runtimeTraceEnabled = false
@@ -140,7 +141,6 @@ final class NexaDevStateStore: ObservableObject {
     var functions: [String: [String: Any]] = [:]
     var structs: [String: [[String: Any]]] = [:]
     var enumCases: [String: [String]] = [:]
-    var routeArguments: [String: (screen: String, values: [String: Any], signature: String)] = [:]
     var routeInstanceTokens = Set<String>()
     private var navigationRoot: String?
     private var navigationScreensSignature: String?
@@ -274,12 +274,14 @@ final class NexaDevStateStore: ObservableObject {
         guard let tagged = sourceExpression as? [String: Any],
               let parts = tagged["Interpolation"] as? [[String: Any]]
         else { return [] }
-        return parts.enumerated().compactMap { index, part in
-            guard let raw = part["Value"] else { return nil }
-            let name = Self.localizedArgumentName(raw, index: index)
+        var arguments: [(name: String, value: Any, formatted: String)] = []
+        for part in parts {
+            guard let raw = part["Value"] else { continue }
+            let name = Self.localizedArgumentName(raw, index: arguments.count)
             let value = evaluate(raw, locals: locals, scope: scope)
-            return (name, value, localizedArgumentText(raw, value: value))
+            arguments.append((name, value, localizedArgumentText(raw, value: value)))
         }
+        return arguments
     }
 
     private func localizedArgumentText(_ expression: Any, value: Any) -> String {
@@ -654,8 +656,9 @@ final class NexaDevStateStore: ObservableObject {
         if navigationRoot != rootScreen || navigationScreensSignature != screensSignature {
             navigationRoot = rootScreen
             navigationScreensSignature = screensSignature
+            cancelPendingNavigationResults()
+            presentedRoutes.removeAll(keepingCapacity: true)
             navigationPaths.removeAll(keepingCapacity: true)
-            routeArguments.removeAll(keepingCapacity: true)
             routeInstanceTokens.removeAll(keepingCapacity: true)
         }
         invalidateAllScopes()
@@ -663,6 +666,10 @@ final class NexaDevStateStore: ObservableObject {
             hasInstalledModule = true
             appLifecycleEpoch += 1
         }
+        // Publish a distinct generation for every full install, including the
+        // first module. The render fence observes this value to wait for the
+        // frame produced by the newly installed Dev IR.
+        moduleGeneration += 1
     }
 
     func navigationPath(for stackIdentity: String) -> [NexaDevRoute] {
@@ -671,21 +678,47 @@ final class NexaDevStateStore: ObservableObject {
 
     func setNavigationPath(_ path: [NexaDevRoute], for stackIdentity: String) {
         let previous = navigationPaths[stackIdentity] ?? []
+        guard previous != path else { return }
         navigationPaths[stackIdentity] = path
-        for oldRoute in previous {
-            if !path.contains(where: { $0.entryId == oldRoute.entryId }) {
-                routeArguments.removeValue(forKey: oldRoute.entryId)
-                clearScope(scope: "navigator/\(stackIdentity)/entry/\(oldRoute.entryId)/screen/\(oldRoute.screen)")
-            }
+        invalidateScope("navigation/\(stackIdentity)")
+        let unchangedPrefix = zip(previous, path).prefix(while: { $0 == $1 }).count
+        guard unchangedPrefix < previous.count else { return }
+        let retainedEntries = Set(path.dropFirst(unchangedPrefix).map(\.entryId))
+        for oldRoute in previous.dropFirst(unchangedPrefix) where !retainedEntries.contains(oldRoute.entryId) {
+            completeNavigationResult(for: oldRoute.entryId, value: NSNull())
+            clearScope(scope: "navigator/\(stackIdentity)/entry/\(oldRoute.entryId)/screen/\(oldRoute.screen)")
         }
+    }
+
+    func presentedRoute(for stackIdentity: String, presentation: String) -> NexaDevPresentedRoute? {
+        guard let route = presentedRoutes[stackIdentity], route.presentation == presentation else { return nil }
+        return route
+    }
+
+    func presentNavigationRoute(_ route: NexaDevRoute, presentation: String, detents: [Double]) {
+        dismissNavigationPresentation(for: route.navigatorId)
+        presentedRoutes[route.navigatorId] = NexaDevPresentedRoute(
+            route: route, presentation: presentation, detents: detents
+        )
+        invalidateScope("navigation/\(route.navigatorId)")
+    }
+
+    func dismissNavigationPresentation(for stackIdentity: String) {
+        guard let presented = presentedRoutes.removeValue(forKey: stackIdentity) else { return }
+        let modalStack = presented.stackIdentity
+        dismissNavigationPresentation(for: modalStack)
+        setNavigationPath([], for: modalStack)
+        navigationPaths.removeValue(forKey: modalStack)
+        clearScope(scope: "navigator/\(modalStack)/entry/\(presented.id)/screen/\(presented.route.screen)")
+        invalidateScope("navigation/\(stackIdentity)")
     }
 
     func resolveNavigatorId(stackIdentity: String? = nil, locals: [String: Any]? = nil, scope: String) -> String {
         if let stackIdentity {
-            return navigationPaths.keys.contains(stackIdentity) ? stackIdentity : ""
+            return stackIdentity
         }
         if let localId = locals?["__nexa_navigation_stack_identity"] as? String {
-            return navigationPaths.keys.contains(localId) ? localId : ""
+            return localId
         }
         if scope.hasPrefix("navigator/") {
             let afterPrefix = scope.dropFirst("navigator/".count)
@@ -705,13 +738,17 @@ final class NexaDevStateStore: ObservableObject {
         return ""
     }
 
-    func pushNavigation(destination: Int, expressions: [Any], locals: [String: Any], scope: String) {
+    @discardableResult
+    func pushNavigation(
+        destination: Int, expressions: [Any], locals: [String: Any], scope: String,
+        entryId: String? = nil, presentation: String = "Card", detents: [Double] = []
+    ) -> NexaDevRoute? {
         let screens = currentModule["screens"] as? [[String: Any]] ?? []
         guard screens.indices.contains(destination),
               let screenName = screens[destination]["name"] as? String
         else {
             NSLog("NexaDevRuntime pushNavigation FAILED: destination=%d screensCount=%d", destination, screens.count)
-            return
+            return nil
         }
         let parameters = screens[destination]["parameters"] as? [[String: Any]] ?? []
         var values: [String: Any] = [:]
@@ -719,31 +756,32 @@ final class NexaDevStateStore: ObservableObject {
             guard let name = parameter["name"] as? String else { continue }
             values[name] = evaluate(expression, locals: locals, scope: scope)
         }
-        let signature = Self.canonicalSignature(parameters)
         let stackIdentity = resolveNavigatorId(
             stackIdentity: locals["__nexa_navigation_stack_identity"] as? String,
             locals: locals,
             scope: scope
         )
-        let route = navigationRoute(screen: screenName, values: values, signature: signature, navigatorId: stackIdentity)
+        guard !stackIdentity.isEmpty else { return nil }
+        let route = navigationRoute(screen: screenName, values: values, navigatorId: stackIdentity, entryId: entryId)
+        if presentation != "Card" {
+            presentNavigationRoute(route, presentation: presentation, detents: detents)
+            return route
+        }
         if let binding = locals["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]> {
             binding.wrappedValue.append(route)
-            invalidateScope(scope)
-            invalidateScope(stackIdentity)
-            objectWillChange.send()
             NSLog("NexaDevRuntime pushNavigation via binding to: %@", screenName)
-            return
+            return route
         }
-        NSLog("NexaDevRuntime pushNavigation destination=%@ stackIdentity=%@ availableKeys=%@", screenName, stackIdentity, Array(navigationPaths.keys))
         var path = navigationPath(for: stackIdentity)
         path.append(route)
         setNavigationPath(path, for: stackIdentity)
-        invalidateScope(scope)
-        invalidateScope(stackIdentity)
-        objectWillChange.send()
+        return route
     }
 
-    func pushNavigation(screenName: String, expressions: [Any], locals: [String: Any], scope: String, stackIdentity: String? = nil) {
+    func pushNavigation(
+        screenName: String, expressions: [Any], locals: [String: Any], scope: String,
+        stackIdentity: String? = nil, presentation: String = "Card", detents: [Double] = []
+    ) {
         let screens = currentModule["screens"] as? [[String: Any]] ?? []
         guard let screen = screens.first(where: { $0["name"] as? String == screenName }) else { return }
         let parameters = screen["parameters"] as? [[String: Any]] ?? []
@@ -752,26 +790,23 @@ final class NexaDevStateStore: ObservableObject {
             guard let name = parameter["name"] as? String else { continue }
             values[name] = evaluate(expression, locals: locals, scope: scope)
         }
-        let signature = Self.canonicalSignature(parameters)
         let resolvedStack = stackIdentity ?? resolveNavigatorId(
             stackIdentity: locals["__nexa_navigation_stack_identity"] as? String,
             locals: locals,
             scope: scope
         )
-        let route = navigationRoute(screen: screenName, values: values, signature: signature, navigatorId: resolvedStack)
+        let route = navigationRoute(screen: screenName, values: values, navigatorId: resolvedStack)
+        if presentation != "Card" {
+            presentNavigationRoute(route, presentation: presentation, detents: detents)
+            return
+        }
         if let binding = locals["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]> {
             binding.wrappedValue.append(route)
-            invalidateScope(scope)
-            invalidateScope(resolvedStack)
-            objectWillChange.send()
             return
         }
         var path = navigationPath(for: resolvedStack)
         path.append(route)
         setNavigationPath(path, for: resolvedStack)
-        invalidateScope(scope)
-        invalidateScope(resolvedStack)
-        objectWillChange.send()
     }
 
     func resetNavigation(screenName: String, expressions: [Any], locals: [String: Any], scope: String, stackIdentity: String? = nil) {
@@ -784,30 +819,94 @@ final class NexaDevStateStore: ObservableObject {
         pushNavigation(screenName: screenName, expressions: expressions, locals: locals, scope: scope, stackIdentity: resolvedStack)
     }
 
-    func popNavigation(stackIdentity: String?, scope: String, locals: [String: Any]? = nil) {
-        let effectiveStack = resolveNavigatorId(stackIdentity: stackIdentity, locals: locals, scope: scope)
+    private struct NexaDevSendableBox: @unchecked Sendable {
+        let value: Any
+    }
 
-        if let binding = locals?["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]> {
-            if !binding.wrappedValue.isEmpty {
-                let popped = binding.wrappedValue.removeLast()
-                clearScope(scope: "navigator/\(effectiveStack)/entry/\(popped.entryId)/screen/\(popped.screen)")
-                routeArguments.removeValue(forKey: popped.entryId)
+    private struct PendingNavigationResult {
+        let continuation: CheckedContinuation<NexaDevSendableBox, Never>
+        let taskID: String?
+    }
+
+    private var pendingNavigationResults: [String: PendingNavigationResult] = [:]
+
+    var navigationResultTaskIDs: Set<String> {
+        Set(pendingNavigationResults.values.compactMap(\.taskID))
+    }
+
+    func pushNavigationForResult(
+        destination: Int,
+        expressions: [Any],
+        locals: [String: Any],
+        scope: String
+    ) async throws -> Any {
+        try Task.checkCancellation()
+        // Use a separate request identity so cancelling a waiter never pops a route.
+        let requestID = UUID().uuidString
+        let boxed = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard let route = pushNavigation(
+                    destination: destination,
+                    expressions: expressions,
+                    locals: locals,
+                    scope: scope,
+                    entryId: requestID
+                ) else {
+                    continuation.resume(returning: NexaDevSendableBox(value: NSNull()))
+                    return
+                }
+                pendingNavigationResults[route.entryId] = PendingNavigationResult(
+                    continuation: continuation,
+                    taskID: locals[nexaDevTaskIDLocal] as? String
+                )
             }
-            invalidateScope(scope)
-            invalidateScope(effectiveStack)
-            objectWillChange.send()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.completeNavigationResult(for: requestID, value: NSNull())
+            }
+        }
+        try Task.checkCancellation()
+        return boxed.value
+    }
+
+    private func completeNavigationResult(for entryId: String, value: Any) {
+        pendingNavigationResults.removeValue(forKey: entryId)?
+            .continuation.resume(returning: NexaDevSendableBox(value: value))
+    }
+
+    private func cancelPendingNavigationResults() {
+        for pending in pendingNavigationResults.values {
+            pending.continuation.resume(returning: NexaDevSendableBox(value: NSNull()))
+        }
+        pendingNavigationResults.removeAll(keepingCapacity: true)
+    }
+
+    func popNavigation(
+        stackIdentity: String?,
+        scope: String,
+        locals: [String: Any]? = nil,
+        count: Int = 1,
+        result: Any = NSNull()
+    ) {
+        let effectiveStack = resolveNavigatorId(stackIdentity: stackIdentity, locals: locals, scope: scope)
+        let binding = locals?["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]>
+        var path = binding?.wrappedValue ?? navigationPath(for: effectiveStack)
+        guard count > 0 else { return }
+        guard let popped = path.last else {
+            if let parentStack = presentedRoutes.first(where: { $0.value.stackIdentity == effectiveStack })?.key {
+                dismissNavigationPresentation(for: parentStack)
+            }
             return
         }
-
-        var path = navigationPath(for: effectiveStack)
-        guard !path.isEmpty else { return }
-        let popped = path.removeLast()
-        clearScope(scope: "navigator/\(effectiveStack)/entry/\(popped.entryId)/screen/\(popped.screen)")
-        routeArguments.removeValue(forKey: popped.entryId)
-        setNavigationPath(path, for: effectiveStack)
+        completeNavigationResult(for: popped.entryId, value: result)
+        path.removeLast(min(count, path.count))
+        if let binding {
+            binding.wrappedValue = path
+        } else {
+            setNavigationPath(path, for: effectiveStack)
+        }
         invalidateScope(scope)
         invalidateScope(effectiveStack)
-        objectWillChange.send()
     }
 
     func popToNavigation(targetEntryId: String, inclusive: Bool, stackIdentity: String? = nil, scope: String = "app", locals: [String: Any]? = nil) {
@@ -821,7 +920,6 @@ final class NexaDevStateStore: ObservableObject {
                 if cutoff < current.count {
                     for entry in current[cutoff...] {
                         clearScope(scope: "navigator/\(effectiveStack)/entry/\(entry.entryId)/screen/\(entry.screen)")
-                        routeArguments.removeValue(forKey: entry.entryId)
                     }
                     current.removeSubrange(cutoff...)
                     binding.wrappedValue = current
@@ -839,7 +937,6 @@ final class NexaDevStateStore: ObservableObject {
             if cutoff < path.count {
                 for entry in path[cutoff...] {
                     clearScope(scope: "navigator/\(effectiveStack)/entry/\(entry.entryId)/screen/\(entry.screen)")
-                    routeArguments.removeValue(forKey: entry.entryId)
                 }
                 path.removeSubrange(cutoff...)
                 setNavigationPath(path, for: effectiveStack)
@@ -848,6 +945,67 @@ final class NexaDevStateStore: ObservableObject {
                 objectWillChange.send()
             }
         }
+    }
+
+    func popToRootNavigation(stackIdentity: String? = nil, scope: String = "app", locals: [String: Any]? = nil) {
+        let effectiveStack = resolveNavigatorId(stackIdentity: stackIdentity, locals: locals, scope: scope)
+        if let binding = locals?["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]> {
+            for entry in binding.wrappedValue {
+                clearScope(scope: "navigator/\(effectiveStack)/entry/\(entry.entryId)/screen/\(entry.screen)")
+            }
+            binding.wrappedValue.removeAll()
+            invalidateScope(scope)
+            invalidateScope(effectiveStack)
+            objectWillChange.send()
+            return
+        }
+        let path = navigationPath(for: effectiveStack)
+        for entry in path {
+            clearScope(scope: "navigator/\(effectiveStack)/entry/\(entry.entryId)/screen/\(entry.screen)")
+        }
+        setNavigationPath([], for: effectiveStack)
+        invalidateScope(scope)
+        invalidateScope(effectiveStack)
+        objectWillChange.send()
+    }
+
+    func popToRouteNavigation(route: String, stackIdentity: String? = nil, scope: String = "app", locals: [String: Any]? = nil) {
+        let effectiveStack = resolveNavigatorId(stackIdentity: stackIdentity, locals: locals, scope: scope)
+        if let binding = locals?["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]> {
+            var current = binding.wrappedValue
+            if let index = current.lastIndex(where: { $0.screen == route }) {
+                let cutoff = index + 1
+                if cutoff < current.count {
+                    for entry in current[cutoff...] {
+                        clearScope(scope: "navigator/\(effectiveStack)/entry/\(entry.entryId)/screen/\(entry.screen)")
+                    }
+                    current.removeSubrange(cutoff...)
+                    binding.wrappedValue = current
+                    invalidateScope(scope)
+                    invalidateScope(effectiveStack)
+                    objectWillChange.send()
+                }
+                return
+            }
+            popToRootNavigation(stackIdentity: stackIdentity, scope: scope, locals: locals)
+            return
+        }
+        var path = navigationPath(for: effectiveStack)
+        if let index = path.lastIndex(where: { $0.screen == route }) {
+            let cutoff = index + 1
+            if cutoff < path.count {
+                for entry in path[cutoff...] {
+                    clearScope(scope: "navigator/\(effectiveStack)/entry/\(entry.entryId)/screen/\(entry.screen)")
+                }
+                path.removeSubrange(cutoff...)
+                setNavigationPath(path, for: effectiveStack)
+                invalidateScope(scope)
+                invalidateScope(effectiveStack)
+                objectWillChange.send()
+            }
+            return
+        }
+        popToRootNavigation(stackIdentity: stackIdentity, scope: scope, locals: locals)
     }
 
     func hotRestart(module: [String: Any]) {
@@ -875,8 +1033,9 @@ final class NexaDevStateStore: ObservableObject {
             }
         }
         values = nextValues
+        cancelPendingNavigationResults()
+        presentedRoutes.removeAll(keepingCapacity: true)
         navigationPaths.removeAll(keepingCapacity: true)
-        routeArguments.removeAll(keepingCapacity: true)
         routeInstanceTokens.removeAll(keepingCapacity: true)
         stateReaders.removeAll(keepingCapacity: true)
         invalidateAllScopes()
@@ -1024,14 +1183,13 @@ final class NexaDevStateStore: ObservableObject {
             if stateReaders[key]?.isEmpty == true { stateReaders.removeValue(forKey: key) }
         }
         clearNativeEventSubscriptions(scope: scope)
-        clearNativeTasks(scope: scope)
+        clearNativeTasks(scope: scope, preserveNavigationResultWaiters: true)
 
         guard routeIdentity != "root",
               !navigationPath(for: navigationStackIdentity).contains(where: { $0.entryId == routeIdentity })
         else { return }
 
         clearScope(scope: scope)
-        routeArguments.removeValue(forKey: routeIdentity)
     }
 
     func evaluate(_ expression: Any, locals: [String: Any], scope: String = "app") -> Any {
@@ -1043,6 +1201,11 @@ final class NexaDevStateStore: ObservableObject {
             case "IsCompactWidth": return UIScreen.main.bounds.width < 600
             case "IsRegularHeight": return UIScreen.main.bounds.height >= 600
             case "IsCompactHeight": return UIScreen.main.bounds.height < 600
+            case "NavigationCanGoBack":
+                let effectiveStack = resolveNavigatorId(locals: locals, scope: scope)
+                let binding = locals["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]>
+                let path = binding?.wrappedValue ?? navigationPath(for: effectiveStack)
+                return !path.isEmpty
             default: return NSNull()
             }
         }
@@ -1052,6 +1215,8 @@ final class NexaDevStateStore: ObservableObject {
         switch kind {
         case "Icon":
             return tagged
+        case "NavigationPushForResult":
+            return NSNull()
         case "IconWith":
             var updated = payload as? [String: Any] ?? [:]
             if let base = updated["base"] {
@@ -1580,6 +1745,17 @@ final class NexaDevStateStore: ObservableObject {
             return locals[name] ?? moduleValues[name] ?? value(name, scope: scope)
         case "Await", "TryAwait":
             return try await evaluateAsync(payload, locals: locals, scope: scope)
+        case "NavigationPushForResult":
+            let push = payload as? [String: Any] ?? [:]
+            let destination = (push["destination"] as? NSNumber)?.intValue
+                ?? (push["destination"] as? Int)
+                ?? -1
+            return try await pushNavigationForResult(
+                destination: destination,
+                expressions: push["arguments"] as? [Any] ?? [],
+                locals: locals,
+                scope: scope
+            )
         case "TimeCall":
             let call = payload as? [String: Any] ?? [:]
             let method = call["method"] as? String ?? ""
@@ -2333,10 +2509,6 @@ final class NexaDevStateStore: ObservableObject {
             return double.rounded() == double ? String(Int64(double)) : String(double)
         }
         return String(describing: value)
-    }
-
-    static func canonicalSignature(_ parameters: [[String: Any]]) -> String {
-        canonicalJSON(parameters.map { $0["ty"] ?? NSNull() })
     }
 
     static func stateShapeSignature(_ type: Any?, enumCases: [String: [String]]) -> String {

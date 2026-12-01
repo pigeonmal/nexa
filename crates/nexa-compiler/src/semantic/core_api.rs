@@ -291,6 +291,41 @@ const SPECIAL_API_ROWS: &[(&str, &str, &str)] = &[
         "Pops one route; does nothing at the navigation root.",
     ),
     (
+        "Navigation.pop",
+        "`(count: Int32 = 1) -> Void`",
+        "Pops `count` routes from the current navigation stack.",
+    ),
+    (
+        "Navigation.popToRoot",
+        "`() -> Void`",
+        "Clears the current navigation stack back to its root screen.",
+    ),
+    (
+        "Navigation.popTo",
+        "`(ScreenName) -> Void`",
+        "Pops back to the most recent instance of the target screen in the stack.",
+    ),
+    (
+        "Navigation.replace",
+        "`(ScreenName(arguments...)) -> Void`",
+        "Replaces the top route on the current stack with a new screen.",
+    ),
+    (
+        "Navigation.reset",
+        "`(ScreenName(arguments...)) -> Void`",
+        "Clears the stack and sets a new route as the active screen.",
+    ),
+    (
+        "Navigation.selectTab",
+        "`(index: Int32) -> Void`",
+        "Selects the tab at `index` in the active `AppBottomBar`.",
+    ),
+    (
+        "Navigation.canGoBack",
+        "`() -> Bool`",
+        "Returns `true` when the current navigation stack can pop.",
+    ),
+    (
         "ComponentRef<T>",
         "`ComponentRef<T>() -> ComponentRef<T>`",
         "Creates an identity-stable handle for a built-in or native plugin component, or a reusable `.nx` component that declares ref methods.",

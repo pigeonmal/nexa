@@ -1273,10 +1273,7 @@ fn replace_current_color_with_sentinel(source: &str) -> (String, Option<[u8; 3]>
         ([0x01, 0xFE, 0x03], "#01fe03"),
         ([0x01, 0x02, 0xFE], "#0102fe"),
     ];
-    let Some((rgb, hex)) = candidates
-        .into_iter()
-        .find(|(_, hex)| !lower.contains(hex))
-    else {
+    let Some((rgb, hex)) = candidates.into_iter().find(|(_, hex)| !lower.contains(hex)) else {
         return (source.to_owned(), None);
     };
     let mut out = String::with_capacity(source.len());

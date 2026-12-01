@@ -1366,7 +1366,7 @@ impl Parser {
         let mut ref_methods = Vec::new();
         let mut body = None;
         while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
-            if self.word_is("state") || self.word_is("let") {
+            if self.word_is("state") || self.word_is("let") || self.word_is("derived") {
                 states.push(self.state_decl()?);
             } else if self.word_is("fn") {
                 ref_methods.push(self.function_decl(false)?);
@@ -1417,7 +1417,7 @@ impl Parser {
                 let declaration = self.enum_decl()?;
                 self.enum_names.insert(declaration.name.clone());
                 enums.push(declaration);
-            } else if self.word_is("state") || self.word_is("let") {
+            } else if self.word_is("state") || self.word_is("let") || self.word_is("derived") {
                 states.push(self.state_decl()?);
             } else if self.word_is("async") {
                 functions.push(self.function_decl(true)?);
@@ -1556,12 +1556,18 @@ impl Parser {
             }
             self.expect(Kind::RParen, "expected `)` after screen parameters")?;
         }
+        let return_type = if self.take(&Kind::Minus) {
+            self.expect(Kind::Greater, "expected `->` before screen return type")?;
+            Some(self.type_syntax()?)
+        } else {
+            None
+        };
         self.expect(Kind::LBrace, "expected `{` after screen name")?;
         let mut states = Vec::new();
         let mut body = Vec::new();
         let mut body_started = false;
         while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
-            if self.word_is("state") || self.word_is("let") {
+            if self.word_is("state") || self.word_is("let") || self.word_is("derived") {
                 if body_started {
                     return self.error_here(
                         "screen state and let declarations must appear before screen UI nodes",
@@ -1578,6 +1584,7 @@ impl Parser {
         Ok(ScreenDecl {
             name,
             parameters,
+            return_type,
             states,
             body,
             span: Span {
@@ -1796,6 +1803,7 @@ impl Parser {
     fn state_decl(&mut self) -> Result<StateDecl, CompileError> {
         let keyword = self.advance().clone();
         let mutable = matches!(&keyword.kind, Kind::Ident(word) if word == "state");
+        let derived = matches!(&keyword.kind, Kind::Ident(word) if word == "derived");
         let (name, span) = self.ident()?;
         let ty = if self.take(&Kind::Colon) {
             Some(self.type_syntax()?)
@@ -1810,6 +1818,7 @@ impl Parser {
             ty,
             initial,
             mutable,
+            derived,
             span,
             source_file: None,
         })
@@ -2087,7 +2096,12 @@ impl Parser {
                 ]
             };
             let mut args = self.named_args(allowed_args)?;
-            let index = self.required_arg(&mut args, "index", "Tab requires `index`")?;
+            let index = if pager {
+                self.required_arg(&mut args, "index", "Tab requires `index`")?
+            } else {
+                args.remove("index")
+                    .unwrap_or_else(|| Expr::Number(tabs.len().to_string(), span))
+            };
             let label = match args.remove("label") {
                 Some(label) => label,
                 None if pager => Expr::String(String::new(), span),
@@ -2106,40 +2120,14 @@ impl Parser {
             };
             let badge = args.remove("badge");
             let role = args.remove("role");
-            let navigation_title = args.remove("title");
-            let large_title = args.remove("largeTitle");
-            let searchable = args.remove("searchable");
-            let search_prompt = args.remove("searchPrompt");
-            if pager
-                && (searchable.is_some()
-                    || search_prompt.is_some()
-                    || navigation_title.is_some()
-                    || large_title.is_some())
-            {
-                return Err(CompileError::new(
-                    span,
-                    "PagePager tabs cannot declare navigation titles or search",
-                ));
-            }
-            if large_title.is_some() && navigation_title.is_none() {
-                return Err(CompileError::new(
-                    span,
-                    "Tab `largeTitle` requires a `title`",
-                ));
-            }
-            if search_prompt.is_some() && searchable.is_none() {
-                return Err(CompileError::new(
-                    span,
-                    "Tab `searchPrompt` requires `searchable` text state",
-                ));
-            }
-            if searchable.is_some()
-                && !matches!(role.as_ref(), Some(Expr::String(value, _)) if value == "search")
-            {
-                return Err(CompileError::new(
-                    span,
-                    "Tab `searchable` requires `role: \"search\"`",
-                ));
+            if let Some((unknown, value)) = args.into_iter().next() {
+                let message = match unknown.as_str() {
+                    "title" | "largeTitle" | "searchable" | "searchPrompt" => format!(
+                        "Tab `{unknown}` was removed; declare `NavigationTitle(...)` inside the Tab body instead"
+                    ),
+                    _ => format!("unknown Tab option `{unknown}`"),
+                };
+                return Err(CompileError::new(value.span(), message));
             }
             let children = self.block_nodes()?;
             tabs.push(TabDecl {
@@ -2149,10 +2137,6 @@ impl Parser {
                 icon,
                 badge,
                 role,
-                navigation_title,
-                large_title,
-                searchable,
-                search_prompt,
                 children,
                 span,
             });
@@ -2405,6 +2389,29 @@ impl Parser {
                     &format!("expected `)` after {} options", schema.name),
                 )?;
             }
+            PositionalModel::OptionalSingle => {
+                if self.take(&Kind::LParen) {
+                    if !self.check(&Kind::RParen) {
+                        let saved = self.cursor;
+                        let is_named = self.ident().is_ok() && self.check(&Kind::Colon);
+                        self.cursor = saved;
+                        if is_named {
+                            arguments =
+                                self.named_args_contents(&catalog::schema_option_names(schema))?;
+                        } else {
+                            positional.push(self.expr()?);
+                            if self.take(&Kind::Comma) {
+                                arguments = self
+                                    .named_args_contents(&catalog::schema_option_names(schema))?;
+                            }
+                        }
+                    }
+                    self.expect(
+                        Kind::RParen,
+                        &format!("expected `)` after {} options", schema.name),
+                    )?;
+                }
+            }
             PositionalModel::ListSource => {
                 let (source, args, key) = self.list_source_and_args(span, schema)?;
                 arguments = args;
@@ -2435,6 +2442,13 @@ impl Parser {
         let children = match schema.children {
             ChildModel::None => ChildBody::None,
             ChildModel::Nodes => ChildBody::Nodes(self.block_nodes()?),
+            ChildModel::OptionalNodes => {
+                if self.check(&Kind::LBrace) {
+                    ChildBody::Nodes(self.block_nodes()?)
+                } else {
+                    ChildBody::None
+                }
+            }
             ChildModel::OptionalActions => {
                 if self.check(&Kind::LBrace) {
                     ChildBody::Actions(self.block_stmts()?)
@@ -2463,6 +2477,21 @@ impl Parser {
                 ChildBody::Rows(ListRows {
                     source,
                     key,
+                    item,
+                    index,
+                    section,
+                    children,
+                })
+            }
+            ChildModel::ForEachRows => {
+                let collection = positional.first().cloned().ok_or_else(|| {
+                    CompileError::new(span, "ForEach requires a positional collection")
+                })?;
+                let source = ListSource::Items(collection);
+                let (item, index, section, children) = self.list_row_block(&source, span)?;
+                ChildBody::ForEachRows(ListRows {
+                    source,
+                    key: None,
                     item,
                     index,
                     section,

@@ -5,10 +5,11 @@ use nexa_ir::{
     Module, Node, ScreenId, TaskExecutor,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 thread_local! {
     static KNOWN_SCREENS: RefCell<HashMap<String, ScreenId>> = RefCell::new(HashMap::new());
+    static NON_SCALAR_ROUTE_SCREENS: RefCell<HashSet<ScreenId>> = RefCell::new(HashSet::new());
 }
 
 pub(crate) fn register_known_screens(screens: &[nexa_ir::Screen]) {
@@ -22,6 +23,19 @@ pub(crate) fn register_known_screens(screens: &[nexa_ir::Screen]) {
             map.insert(format!("nexa_screen_{}", screen.id.0), screen.id);
         }
     });
+    NON_SCALAR_ROUTE_SCREENS.with(|cell| {
+        let mut set = cell.borrow_mut();
+        set.clear();
+        for screen in screens {
+            if super::navigation::screen_has_non_scalar_route_params(screen) {
+                set.insert(screen.id);
+            }
+        }
+    });
+}
+
+pub(crate) fn is_non_scalar_route_screen(id: ScreenId) -> bool {
+    NON_SCALAR_ROUTE_SCREENS.with(|cell| cell.borrow().contains(&id))
 }
 
 pub(crate) fn resolve_screen_id(key: &str) -> Option<ScreenId> {
@@ -353,7 +367,6 @@ pub(crate) fn render_button(
     tint: Option<&nexa_ir::ColorExpression>,
     actions: &[Action],
     full_width: bool,
-    leading_content: bool,
     depth: usize,
     out: &mut SourceWriter,
 ) {
@@ -369,7 +382,6 @@ pub(crate) fn render_button(
         tint,
         actions,
         full_width,
-        leading_content,
         depth,
         out,
     );
@@ -388,7 +400,6 @@ pub(crate) fn render_button_node(
     tint: Option<&nexa_ir::ColorExpression>,
     actions: &[Action],
     full_width: bool,
-    leading_content: bool,
     depth: usize,
     out: &mut SourceWriter,
 ) {
@@ -459,10 +470,6 @@ pub(crate) fn render_button_node(
         format_args!("iconOnlyCircle = {icon_only_circle},"),
     );
     out.line_at(depth + 1, format_args!("fullWidth = {full_width},"));
-    out.line_at(
-        depth + 1,
-        format_args!("leadingContent = {leading_content},"),
-    );
     out.line_at(depth + 1, format_args!("onClick = {{"));
     render_actions(actions, depth + 2, out);
     out.line_at(depth + 1, format_args!("}},"));
@@ -1515,6 +1522,30 @@ pub(crate) fn render_event_closure(
     out.finish()
 }
 
+fn render_pop_to_root_body(depth: usize, out: &mut SourceWriter) {
+    out.line_at(
+        depth,
+        format_args!("val nexaRootEntryId = navController.currentBackStack.value.firstOrNull {{ it.destination.id == navController.graph.startDestinationId }}?.id"),
+    );
+    out.line_at(depth, format_args!("if (nexaRootEntryId != null) {{"));
+    out.line_at(
+        depth + 1,
+        format_args!("while (navController.currentBackStack.value.lastOrNull {{ it.destination.id != navController.graph.id }}?.id != nexaRootEntryId) {{"),
+    );
+    out.line_at(
+        depth + 2,
+        format_args!("if (!navController.popBackStack()) break"),
+    );
+    out.line_at(depth + 1, format_args!("}}"));
+    out.line_at(depth, format_args!("}}"));
+}
+
+fn render_pop_to_root(depth: usize, out: &mut SourceWriter) {
+    out.line_at(depth, format_args!("run {{"));
+    render_pop_to_root_body(depth + 1, out);
+    out.line_at(depth, format_args!("}}"));
+}
+
 pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceWriter) {
     for action in actions {
         match action {
@@ -1524,34 +1555,70 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
             Action::NavigationPush {
                 destination,
                 arguments,
+                presentation,
+                detents,
             } => {
-                out.line_at(
-                    depth,
-                    format_args!(
-                        "navController.navigate({})",
-                        super::navigation::action_route_value(*destination, arguments)
-                    ),
-                );
-            }
-            Action::NavigationBack => {
-                out.line_at(depth, format_args!("navController.popBackStack()"));
-            }
-            Action::NavigationCommand(cmd) => match cmd.as_ref() {
-                nexa_ir::NavigationCommand::Push {
-                    route, arguments, ..
-                } => {
-                    let dest = route.as_str();
-                    let screen_id = resolve_screen_id(dest);
-                    if let Some(screen_id) = screen_id {
+                let route = super::navigation::action_route_value(*destination, arguments);
+                match presentation {
+                    nexa_ir::NavigationPresentation::Card => {
+                        out.line_at(depth, format_args!("navController.navigate({route})"));
+                    }
+                    nexa_ir::NavigationPresentation::Sheet => {
+                        let detents_lit = detents
+                            .iter()
+                            .map(|d| format!("{d}f"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         out.line_at(
                             depth,
                             format_args!(
-                                "navController.navigate({})",
-                                super::navigation::action_route_value(screen_id, arguments)
+                                "nexaModalRoute?.value = NexaPresentedModalRoute(route = {route}, presentation = \"Sheet\", detents = listOf({detents_lit}))"
                             ),
                         );
+                    }
+                    nexa_ir::NavigationPresentation::FullScreen => {
+                        out.line_at(
+                            depth,
+                            format_args!(
+                                "nexaModalRoute?.value = NexaPresentedModalRoute(route = {route}, presentation = \"FullScreen\", detents = emptyList())"
+                            ),
+                        );
+                    }
+                }
+            }
+            Action::NavigationBack => {
+                out.line_at(
+                    depth,
+                    format_args!("navController.currentBackStackEntry?.arguments?.getString(\"__nexaResultId\")?.let {{ NexaNavigationResultRegistry.cancelIfPending(it) }}; if (navController.previousBackStackEntry != null) navController.popBackStack() else nexaModalDismiss?.invoke()"),
+                );
+            }
+            Action::NavigationBackWithResult { value } => {
+                out.line_at(
+                    depth,
+                    format_args!(
+                        "nexaResultId?.let {{ NexaNavigationResultRegistry.complete(it, {}) }}",
+                        expression(value)
+                    ),
+                );
+                out.line_at(
+                    depth,
+                    format_args!("if (navController.previousBackStackEntry != null) navController.popBackStack() else nexaModalDismiss?.invoke()"),
+                );
+            }
+            Action::NavigationCommand(cmd) => match cmd.as_ref() {
+                nexa_ir::NavigationCommand::Push {
+                    route,
+                    arguments,
+                    presentation,
+                    detents,
+                    ..
+                } => {
+                    let dest = route.as_str();
+                    let screen_id = resolve_screen_id(dest);
+                    let route_expr = if let Some(screen_id) = screen_id {
+                        super::navigation::action_route_value(screen_id, arguments)
                     } else if arguments.is_empty() {
-                        out.line_at(depth, format_args!("navController.navigate(\"{dest}\")"));
+                        format!("\"{dest}\"")
                     } else {
                         let mut value = format!("\"{dest}\"");
                         for arg in arguments {
@@ -1559,11 +1626,86 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
                             value.push_str(&expression(arg));
                             value.push_str(".toString())");
                         }
-                        out.line_at(depth, format_args!("navController.navigate({value})"));
+                        value
+                    };
+                    match presentation {
+                        nexa_ir::NavigationPresentation::Card => {
+                            out.line_at(
+                                depth,
+                                format_args!("navController.navigate({route_expr})"),
+                            );
+                        }
+                        nexa_ir::NavigationPresentation::Sheet => {
+                            let detents_lit = detents
+                                .iter()
+                                .map(|d| format!("{d}f"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            out.line_at(
+                                depth,
+                                format_args!(
+                                    "nexaModalRoute?.value = NexaPresentedModalRoute(route = {route_expr}, presentation = \"Sheet\", detents = listOf({detents_lit}))"
+                                ),
+                            );
+                        }
+                        nexa_ir::NavigationPresentation::FullScreen => {
+                            out.line_at(
+                                depth,
+                                format_args!(
+                                    "nexaModalRoute?.value = NexaPresentedModalRoute(route = {route_expr}, presentation = \"FullScreen\", detents = emptyList())"
+                                ),
+                            );
+                        }
                     }
                 }
                 nexa_ir::NavigationCommand::Pop { .. } => {
                     out.line_at(depth, format_args!("navController.popBackStack()"));
+                }
+                nexa_ir::NavigationCommand::PopCount { count, .. } => {
+                    let count_expr = expression(count);
+                    out.line_at(
+                        depth,
+                        format_args!("repeat(minOf(maxOf(0, ({count_expr}).toInt()), maxOf(0, navController.currentBackStack.value.count {{ it.destination.id != navController.graph.id }} - 1))) {{ navController.popBackStack() }}"),
+                    );
+                }
+                nexa_ir::NavigationCommand::PopToRoot { .. } => {
+                    render_pop_to_root(depth, out);
+                }
+                nexa_ir::NavigationCommand::PopToRoute { route, .. } => {
+                    let route_str = route.as_str();
+                    if let Some(screen_id) = resolve_screen_id(route_str) {
+                        out.line_at(depth, format_args!("run {{"));
+                        out.line_at(
+                            depth + 1,
+                            format_args!(
+                                "val nexaTargetDestinationId = navController.currentBackStack.value.lastOrNull {{ it.destination.route?.substringBefore(\"/\")?.substringBefore(\"?\") == \"nexa_screen_{}\" }}?.destination?.id",
+                                screen_id.0
+                            ),
+                        );
+                        out.line_at(
+                            depth + 1,
+                            format_args!("if (nexaTargetDestinationId != null) {{"),
+                        );
+                        out.line_at(
+                            depth + 2,
+                            format_args!(
+                                "navController.popBackStack(nexaTargetDestinationId, false)"
+                            ),
+                        );
+                        out.line_at(depth + 1, format_args!("}} else {{"));
+                        render_pop_to_root_body(depth + 2, out);
+                        out.line_at(depth + 1, format_args!("}}"));
+                        out.line_at(depth, format_args!("}}"));
+                    } else {
+                        out.line_at(
+                            depth,
+                            format_args!(
+                                "run {{ if (!navController.popBackStack(\"{route_str}\", false)) {{"
+                            ),
+                        );
+                        render_pop_to_root_body(depth + 1, out);
+                        out.line_at(depth, format_args!("}} }}"));
+                    }
                 }
                 nexa_ir::NavigationCommand::PopTo {
                     entry, inclusive, ..
@@ -1621,12 +1763,12 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
                         let nav_call = super::navigation::action_route_value(screen_id, arguments);
                         out.line_at(
                             depth,
-                            format_args!("navController.navigate({nav_call}) {{ popUpTo(0) }}"),
+                            format_args!("navController.navigate({nav_call}) {{ popUpTo(navController.graph.startDestinationId) {{ inclusive = false }} }}"),
                         );
                     } else if arguments.is_empty() {
                         out.line_at(
                             depth,
-                            format_args!("navController.navigate(\"{dest}\") {{ popUpTo(0) }}"),
+                            format_args!("navController.navigate(\"{dest}\") {{ popUpTo(navController.graph.startDestinationId) {{ inclusive = false }} }}"),
                         );
                     } else {
                         let mut value = format!("\"{dest}\"");
@@ -1637,13 +1779,20 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
                         }
                         out.line_at(
                             depth,
-                            format_args!("navController.navigate({value}) {{ popUpTo(0) }}"),
+                            format_args!("navController.navigate({value}) {{ popUpTo(navController.graph.startDestinationId) {{ inclusive = false }} }}"),
                         );
                     }
                 }
                 nexa_ir::NavigationCommand::SelectTab { navigator } => {
                     let nav = navigator.as_str();
                     out.line_at(depth, format_args!("NexaRuntime.selectTab(\"{nav}\")"));
+                }
+                nexa_ir::NavigationCommand::SelectTabIndex { index } => {
+                    let index_expr = expression(index);
+                    out.line_at(
+                        depth,
+                        format_args!("NexaRuntime.selectTab(({index_expr}).toString())"),
+                    );
                 }
                 nexa_ir::NavigationCommand::OpenExternalRoute { uri } => {
                     out.line_at(
@@ -2053,7 +2202,8 @@ fn render_kotlin_error_catches(
 mod tests {
     use nexa_codegen::SourceWriter;
     use nexa_ir::{
-        Action, CollectionMutation, Expr, IconSpec, NumericType, SystemIcon, TaskExecutor, Type,
+        Action, CollectionMutation, Expr, IconSpec, NavigationCommand, NavigatorId, NumericType,
+        RouteKey, SystemIcon, TaskExecutor, Type,
     };
 
     use super::{
@@ -2108,9 +2258,15 @@ mod tests {
             Expr::String("Title".to_owned()),
         ]);
         let item_icons = Expr::Array(vec![
-            Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("calendar".to_owned())))),
-            Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("flag_filled".to_owned())))),
-            Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("edit".to_owned())))),
+            Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "calendar".to_owned(),
+            )))),
+            Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "flag_filled".to_owned(),
+            )))),
+            Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "edit".to_owned(),
+            )))),
         ]);
         let mut output = SourceWriter::new();
 
@@ -2173,7 +2329,6 @@ mod tests {
             None,
             &[],
             false,
-            false,
             0,
             &mut output,
         );
@@ -2205,7 +2360,6 @@ mod tests {
             None,
             &[],
             false,
-            false,
             0,
             &mut output,
         );
@@ -2232,7 +2386,6 @@ mod tests {
             None,
             &[],
             false,
-            false,
             0,
             &mut output,
         );
@@ -2254,7 +2407,9 @@ mod tests {
         render_button(
             &label,
             None,
-            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("add".to_owned()))))),
+            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "add".to_owned(),
+            ))))),
             None,
             None,
             None,
@@ -2262,7 +2417,6 @@ mod tests {
             Some(nexa_ir::ButtonShape::Circle),
             None,
             &[],
-            false,
             false,
             0,
             &mut output,
@@ -2285,7 +2439,9 @@ mod tests {
         render_button(
             &label,
             Some(&accessibility_label),
-            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("add".to_owned()))))),
+            Some(&Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                "add".to_owned(),
+            ))))),
             None,
             None,
             Some(nexa_ir::ButtonStyle::BorderedProminent),
@@ -2293,7 +2449,6 @@ mod tests {
             Some(nexa_ir::ButtonShape::Circle),
             None,
             &[],
-            false,
             false,
             0,
             &mut output,
@@ -2318,7 +2473,6 @@ mod tests {
             None,
             None,
             &[],
-            false,
             false,
             0,
             &mut output,
@@ -2487,6 +2641,63 @@ mod tests {
         assert!(output.contains("in nexa_items.indices"));
         assert!(output.contains("nexa_items.removeAt(nexaMoveFrom"));
         assert!(output.contains("nexa_items.add(nexaMoveTo"));
+    }
+
+    #[test]
+    fn renders_bounded_pop_and_graph_safe_root_reset_commands() {
+        let actions = [
+            Action::NavigationCommand(Box::new(NavigationCommand::PopCount {
+                navigator: NavigatorId::root(),
+                count: Expr::Number {
+                    raw: "2".to_owned(),
+                    ty: NumericType::Int32,
+                },
+            })),
+            Action::NavigationCommand(Box::new(NavigationCommand::PopToRoot {
+                navigator: NavigatorId::root(),
+            })),
+            Action::NavigationCommand(Box::new(NavigationCommand::PopToRoute {
+                navigator: NavigatorId::root(),
+                route: RouteKey::new("Catalog"),
+            })),
+            Action::NavigationCommand(Box::new(NavigationCommand::Reset {
+                navigator: NavigatorId::root(),
+                route: RouteKey::new("Catalog"),
+                arguments: Vec::new(),
+            })),
+        ];
+        super::register_known_screens(&[nexa_ir::Screen {
+            id: nexa_ir::ScreenId(0),
+            name: "Catalog".to_owned(),
+            parameters: Vec::new(),
+            return_type: None,
+            states: Vec::new(),
+            body: Vec::new(),
+            status_bar: None,
+            on_appear: None,
+            on_appear_async: false,
+            on_disappear: None,
+            on_focus: None,
+            on_blur: None,
+            navigation_title: None,
+        }]);
+        let mut output = SourceWriter::new();
+
+        render_actions(&actions, 0, &mut output);
+
+        assert!(output.contains("repeat(minOf(maxOf(0, (2).toInt())"));
+        assert!(
+            output
+                .contains("val nexaRootEntryId = navController.currentBackStack.value.firstOrNull")
+        );
+        assert!(output.contains("navController.graph.startDestinationId"));
+        assert!(output.contains(
+            "val nexaTargetDestinationId = navController.currentBackStack.value.lastOrNull"
+        ));
+        assert!(output.contains(
+            "navController.navigate(\"nexa_screen_0\") { popUpTo(navController.graph.startDestinationId) { inclusive = false } }"
+        ));
+        assert!(!output.contains("popUpTo(0)"));
     }
 
     #[test]

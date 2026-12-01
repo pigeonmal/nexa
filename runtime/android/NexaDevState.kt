@@ -8,11 +8,17 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.navigation.NavBackStackEntry
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -186,6 +192,12 @@ internal data class NexaDevForegroundTask(
     val owner: String?,
 )
 
+internal fun nexaDevStateStorageKey(name: String, scope: String, hasScopedValue: Boolean): String {
+    val scopedKey = "$scope/state/$name"
+    val isScreenScope = scope.startsWith("screen/") || scope.contains("/screen/")
+    return if (hasScopedValue || !isScreenScope) scopedKey else "app/state/$name"
+}
+
 internal class NexaDevStateStore(internal val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     internal val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -254,7 +266,12 @@ internal class NexaDevStateStore(internal val context: Context) {
         scope: String? = null
     ): androidx.navigation.NavHostController? {
         if (stackIdentity != null) {
-            return if (stackIdentity.isNotEmpty()) navControllers[stackIdentity] else null
+            if (stackIdentity.isEmpty()) return null
+            return navControllers[stackIdentity]
+                ?: (locals?.get("__nexa_navigation_controller") as? androidx.navigation.NavHostController)
+                    ?.takeIf {
+                        (locals?.get("__nexa_navigation_stack_identity") as? String) == stackIdentity
+                    }
         }
         val localId = locals?.get("__nexa_navigation_stack_identity") as? String
         if (localId != null) {
@@ -278,6 +295,104 @@ internal class NexaDevStateStore(internal val context: Context) {
         return null
     }
 
+    private val pendingNavigationResults = mutableMapOf<String, CompletableDeferred<Any>>()
+    internal val navigationResultWaiters: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+    private val trackedNavigationScopes = mutableSetOf<String>()
+
+    fun trackNavigationScope(entry: NavBackStackEntry, scope: String) {
+        if (!trackedNavigationScopes.add(entry.id)) return
+        entry.lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                trackedNavigationScopes.remove(entry.id)
+                clearScope(scope)
+            }
+        })
+    }
+
+    suspend fun pushNavigationForResult(
+        destinationIndex: Int,
+        rawArguments: JSONArray,
+        locals: Map<String, Any>,
+        scope: String
+    ): Any {
+        val currentModule = module ?: return JSONObject.NULL
+        val screens = currentModule.optJSONArray("screens") ?: return JSONObject.NULL
+        val destination = screens.optJSONObject(destinationIndex) ?: return JSONObject.NULL
+        val parameters = destination.optJSONArray("parameters") ?: JSONArray()
+        val values = JSONObject()
+        for (argumentIndex in 0 until minOf(parameters.length(), rawArguments.length())) {
+            val parameter = parameters.optJSONObject(argumentIndex) ?: continue
+            val name = parameter.optString("name")
+            if (name.isNotEmpty()) {
+                values.put(name, evaluate(rawArguments.opt(argumentIndex), locals, scope))
+            }
+        }
+        val navId = (locals["__nexa_navigation_stack_identity"] as? String)
+            ?: resolveNavigatorIdFromScope(scope)
+        val waiter = currentCoroutineContext()[Job]
+        val route = encodeScreenRoute(destination.optString("name"), values, navigatorId = navId)
+        val deferred = CompletableDeferred<Any>()
+        if (waiter != null) navigationResultWaiters.add(waiter)
+        try {
+            return withContext(Dispatchers.Main.immediate) {
+                val controller = resolveNavController(stackIdentity = navId, locals = locals, scope = scope)
+                    ?: return@withContext JSONObject.NULL
+                val previousEntry = controller.currentBackStackEntry
+                controller.navigate(route)
+                val entry = controller.currentBackStackEntry
+                    ?.takeIf { it !== previousEntry }
+                    ?: return@withContext JSONObject.NULL
+                val lifecycle = entry.lifecycle
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_DESTROY) deferred.complete(JSONObject.NULL)
+                }
+                lifecycle.addObserver(observer)
+                pendingNavigationResults[entry.id] = deferred
+                try {
+                    deferred.await()
+                } finally {
+                    lifecycle.removeObserver(observer)
+                    pendingNavigationResults.remove(entry.id)
+                }
+            }
+        } finally {
+            if (waiter != null) navigationResultWaiters.remove(waiter)
+        }
+    }
+
+    fun completeNavigationResult(entry: NavBackStackEntry?, value: Any) {
+        if (entry != null) pendingNavigationResults[entry.id]?.complete(value)
+    }
+
+    val presentedRoutes = mutableStateMapOf<String, NexaDevPresentedRoute>()
+
+    fun navigate(
+        controller: androidx.navigation.NavHostController?,
+        navigatorId: String?,
+        route: String,
+        presentation: String,
+        detents: JSONArray?,
+    ) {
+        if (presentation == "Card") {
+            controller?.navigate(route)
+            return
+        }
+        if (navigatorId == null || controller == null) return
+        dismissNavigationPresentation(navigatorId)
+        presentedRoutes[navigatorId] = NexaDevPresentedRoute(
+            route, "$navigatorId/modal/${java.util.UUID.randomUUID()}", presentation,
+            detents?.let { values -> List(values.length()) { values.getDouble(it).toFloat() } }.orEmpty(),
+        )
+    }
+
+    fun dismissNavigationPresentation(navigatorId: String) {
+        val presented = presentedRoutes.remove(navigatorId) ?: return
+        dismissNavigationPresentation(presented.stackIdentity)
+    }
+
+    private fun presentationParent(navigatorId: String?): String? =
+        presentedRoutes.entries.firstOrNull { it.value.stackIdentity == navigatorId }?.key
+
     fun popNavigation(
         explicitController: androidx.navigation.NavHostController? = null,
         navigatorId: String? = null,
@@ -292,7 +407,10 @@ internal class NexaDevStateStore(internal val context: Context) {
                 }
             } catch (_: Throwable) {}
         }
-        return false
+        val parent = presentationParent(navigatorId ?: locals?.get("__nexa_navigation_stack_identity") as? String)
+            ?: return false
+        dismissNavigationPresentation(parent)
+        return true
     }
 
     var languageOverride by mutableStateOf<String?>(
@@ -383,7 +501,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                 when {
                     part.has("Literal") -> append(part.optString("Literal"))
                     part.has("Value") -> {
-                        part.optJSONObject("Value")?.let { raw ->
+                        part.opt("Value")?.let { raw ->
                             append(localizedArgumentText(raw, evaluate(raw, locals, scope)))
                         }
                     }
@@ -399,16 +517,17 @@ internal class NexaDevStateStore(internal val context: Context) {
     ): List<Triple<String, Any, String>> {
         val expression = sourceExpression as? JSONObject ?: return emptyList()
         val parts = expression.optJSONArray("Interpolation") ?: return emptyList()
-        return (0 until parts.length()).mapNotNull { index ->
-            val part = parts.optJSONObject(index) ?: return@mapNotNull null
-            val raw = part.optJSONObject("Value") ?: return@mapNotNull null
-            val value = evaluate(raw, locals, scope)
-            Triple(localizedArgumentName(raw, index), value, localizedArgumentText(raw, value))
+        return buildList {
+            for (index in 0 until parts.length()) {
+                val raw = parts.optJSONObject(index)?.opt("Value") ?: continue
+                val value = evaluate(raw, locals, scope)
+                add(Triple(localizedArgumentName(raw, size), value, localizedArgumentText(raw, value)))
+            }
         }
     }
 
-    private fun localizedArgumentText(expression: JSONObject, value: Any): String =
-        when (localizedNumericType(expression)) {
+    private fun localizedArgumentText(expression: Any, value: Any): String =
+        when ((expression as? JSONObject)?.let(::localizedNumericType)) {
             "Float32" -> String.format(Locale.getDefault(), "%f", (value as? Number)?.toFloat() ?: 0f)
             "Float64" -> String.format(Locale.getDefault(), "%f", (value as? Number)?.toDouble() ?: 0.0)
             else -> stringify(value)
@@ -441,7 +560,8 @@ internal class NexaDevStateStore(internal val context: Context) {
         else -> null
     }
 
-    private fun localizedArgumentName(expression: JSONObject, index: Int): String {
+    private fun localizedArgumentName(raw: Any, index: Int): String {
+        val expression = raw as? JSONObject ?: return "value${index + 1}"
         val iterator = expression.keys()
         if (!iterator.hasNext()) return "value${index + 1}"
         return when (val kind = iterator.next()) {
@@ -773,6 +893,7 @@ internal class NexaDevStateStore(internal val context: Context) {
     }
 
     fun hotRestart() {
+        presentedRoutes.clear()
         clearNativeTasks()
         clearNativeEventSubscriptions()
         animationSpecs.clear()
@@ -982,11 +1103,7 @@ internal class NexaDevStateStore(internal val context: Context) {
 
     private fun stateStorageKey(name: String, scope: String): String {
         val scopedKey = "$scope/state/$name"
-        return if (values.containsKey(scopedKey) || !scope.startsWith("screen/")) {
-            scopedKey
-        } else {
-            "app/state/$name"
-        }
+        return nexaDevStateStorageKey(name, scope, values.containsKey(scopedKey))
     }
 
     fun state(name: String, scope: String = "app"): Any =
@@ -1140,6 +1257,10 @@ internal class NexaDevStateStore(internal val context: Context) {
                 "ScreenHeight" -> locals["__nexa_screen_height"] ?: 0.0
                 "IsRegularWidth", "IsRegularHeight" -> true
                 "IsCompactWidth", "IsCompactHeight" -> false
+                "NavigationCanGoBack" -> {
+                    val nav = resolveNavController(locals = locals, scope = scope)
+                    nav?.previousBackStackEntry != null
+                }
                 else -> raw
             }
             else -> return raw ?: JSONObject.NULL
@@ -1150,6 +1271,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         val payload = expression.opt(kind)
         return when (kind) {
             "Icon" -> expression
+            "NavigationPushForResult" -> JSONObject.NULL
             "IconWith" -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val copy = JSONObject(fields.toString())
@@ -1611,6 +1733,12 @@ internal class NexaDevStateStore(internal val context: Context) {
                 )
             }
             "Await", "TryAwait" -> evaluateAsync(payload, locals, scope)
+            "NavigationPushForResult" -> {
+                val push = payload as? JSONObject ?: JSONObject()
+                val destination = push.optInt("destination", -1)
+                val rawArguments = push.optJSONArray("arguments") ?: JSONArray()
+                pushNavigationForResult(destination, rawArguments, locals, scope)
+            }
             "TimeCall" -> {
                 val call = payload as? JSONObject ?: JSONObject()
                 val method = call.optString("method")

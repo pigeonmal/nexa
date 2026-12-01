@@ -32,6 +32,12 @@ fn workspace_root() -> PathBuf {
 const RESOLVED_BEFORE_RENDER: &[(&str, &str)] = &[
     ("OnAppear", "lowered to Screen::on_appear"),
     ("OnDisappear", "lowered to Screen::on_disappear"),
+    ("OnFocus", "lowered to Screen::on_focus"),
+    ("OnBlur", "lowered to Screen::on_blur"),
+    (
+        "NavigationTitle",
+        "lowered to Screen or Tab navigation chrome",
+    ),
     ("OnActive", "lowered to lifecycle actions"),
     ("OnInactive", "lowered to lifecycle actions"),
     ("OnBackground", "lowered to lifecycle actions"),

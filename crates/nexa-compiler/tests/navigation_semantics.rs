@@ -14,6 +14,95 @@ use nexa_codegen::Backend;
 use nexa_compiler::{IncrementalProjectCompiler, Target};
 use nexa_testkit::TestProject;
 
+#[test]
+fn navigation_sheet_keeps_fractional_detents_without_a_bottom_sheet_component() {
+    let project = TestProject::new("navigation_sheet_detents");
+    let entry = project.write_app(
+        r#"
+        app SheetNavigation {
+            screen Home {
+                NavigationLink(destination: Detail, presentation: Sheet, detents: [0.35, 0.75]) {
+                    Text("Open details")
+                }
+            }
+            screen Detail { Text("Details") }
+            body { NavigationStack(root: Home) }
+        }
+    "#,
+    );
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::Kotlin)
+        .expect("compile a navigation sheet without a BottomSheet component");
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("detents = listOf(0.35f, 0.75f)"));
+    assert!(kotlin.contains("detents = detents, initialDetent = detents.first()"));
+    assert!(kotlin.contains("internal fun NexaBottomSheetPrimitive("));
+    assert!(kotlin.contains("import androidx.compose.foundation.gestures.anchoredDraggable"));
+}
+
+#[test]
+fn navigation_sheet_in_a_screen_toolbar_enables_modal_host() {
+    let project = TestProject::new("navigation_toolbar_sheet");
+    let entry = project.write_app(
+        r#"
+        app ToolbarSheet {
+            screen Home {
+                NavigationTitle("Orders") {
+                    Toolbar(placement: Trailing) {
+                        Button("Open details") {
+                            Navigation.push(Detail, presentation: Sheet, detents: [0.4, 0.8])
+                        }
+                    }
+                }
+                Text("Orders")
+            }
+            screen Detail { Text("Details") }
+            body { NavigationStack(root: Home) }
+        }
+    "#,
+    );
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::Kotlin)
+        .expect("compile a navigation sheet launched from a toolbar");
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("nexaModalRoute.value?.let { modal ->"));
+    assert!(kotlin.contains("detents = detents, initialDetent = detents.first()"));
+}
+
+#[test]
+fn navigation_sheet_in_component_lifecycle_enables_modal_host() {
+    let project = TestProject::new("navigation_component_lifecycle_sheet");
+    let entry = project.write_app(
+        r#"
+        component SheetLauncher() {
+            body { Text("Launcher") }
+        }
+
+        app ComponentLifecycleSheet {
+            screen Home { SheetLauncher() }
+            screen Detail { Text("Details") }
+            body { NavigationStack(root: Home) }
+        }
+    "#,
+    );
+    let mut module = nexa_compiler::compile_file_for_target(&entry, Target::Kotlin)
+        .expect("compile a component with a lifecycle sheet action");
+    let destination = module
+        .screens
+        .iter()
+        .find(|screen| screen.name == "Detail")
+        .expect("detail screen")
+        .id;
+    module.components[0].on_appear = Some(vec![nexa_ir::Action::NavigationPush {
+        destination,
+        arguments: Vec::new(),
+        presentation: nexa_ir::NavigationPresentation::Sheet,
+        detents: vec![0.4, 0.8],
+    }]);
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("nexaModalRoute.value?.let { modal ->"));
+    assert!(kotlin.contains("detents = detents, initialDetent = detents.first()"));
+}
+
 fn compile_both_modes(
     app_source: &str,
     project_name: &str,
@@ -204,6 +293,8 @@ fn nested_navigation_stacks_and_tab_stacks_produce_distinct_scoped_navigators_an
             navigator: tab0.clone(),
             route: nexa_ir::RouteKey::new("TabADetails"),
             arguments: vec![],
+            presentation: nexa_ir::NavigationPresentation::Card,
+            detents: vec![],
         },
         &mut next_entry_id,
     )
@@ -278,6 +369,8 @@ fn nav_t01_duplicate_push_produces_isolated_entry_identities() {
                 raw: "7".to_string(),
                 ty: nexa_ir::NumericType::Int32,
             }],
+            presentation: nexa_ir::NavigationPresentation::Card,
+            detents: vec![],
         },
         &mut next_entry_id,
     )
@@ -293,6 +386,8 @@ fn nav_t01_duplicate_push_produces_isolated_entry_identities() {
                 raw: "7".to_string(),
                 ty: nexa_ir::NumericType::Int32,
             }],
+            presentation: nexa_ir::NavigationPresentation::Card,
+            detents: vec![],
         },
         &mut next_entry_id,
     )
@@ -380,6 +475,8 @@ fn nav_t03_tab_histories_survive_switching_and_back_only_affects_active_tab() {
                 navigator: tab0.clone(),
                 route: nexa_ir::RouteKey::new(format!("Tab0Screen{i}")),
                 arguments: vec![],
+                presentation: nexa_ir::NavigationPresentation::Card,
+                detents: vec![],
             },
             &mut next_entry_id,
         )
@@ -406,6 +503,8 @@ fn nav_t03_tab_histories_survive_switching_and_back_only_affects_active_tab() {
             navigator: tab1.clone(),
             route: nexa_ir::RouteKey::new("Tab1Details"),
             arguments: vec![],
+            presentation: nexa_ir::NavigationPresentation::Card,
+            detents: vec![],
         },
         &mut next_entry_id,
     )
@@ -534,6 +633,8 @@ fn nav_t02_home_to_details_a_details_b_back_twice_preserves_root() {
             navigator: nav.clone(),
             route: nexa_ir::RouteKey::new("DetailsA"),
             arguments: vec![],
+            presentation: nexa_ir::NavigationPresentation::Card,
+            detents: vec![],
         },
         &mut next_entry_id,
     )
@@ -546,6 +647,8 @@ fn nav_t02_home_to_details_a_details_b_back_twice_preserves_root() {
             navigator: nav.clone(),
             route: nexa_ir::RouteKey::new("DetailsB"),
             arguments: vec![],
+            presentation: nexa_ir::NavigationPresentation::Card,
+            detents: vec![],
         },
         &mut next_entry_id,
     )
@@ -629,6 +732,8 @@ fn nav_t04_and_t08_reset_and_pop_to_conformance() {
                 navigator: nav.clone(),
                 route: nexa_ir::RouteKey::new(*name),
                 arguments: vec![],
+                presentation: nexa_ir::NavigationPresentation::Card,
+                detents: vec![],
             },
             &mut next_entry_id,
         )
@@ -713,6 +818,7 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
                 id: nexa_ir::ScreenId(0),
                 name: "Home".to_owned(),
                 parameters: vec![],
+                return_type: None,
                 states: vec![],
                 body: vec![nexa_ir::Node::Button {
                     label: nexa_ir::Expr::String("GoDetails".to_owned()),
@@ -731,11 +837,33 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
                                 navigator: nexa_ir::NavigatorId::new("app"),
                                 route: nexa_ir::RouteKey::new("Details"),
                                 arguments: vec![nexa_ir::Expr::String("item_123".to_owned())],
+                                presentation: nexa_ir::NavigationPresentation::Card,
+                                detents: vec![],
                             },
                         )),
                         nexa_ir::Action::NavigationCommand(Box::new(
                             nexa_ir::NavigationCommand::Pop {
                                 navigator: nexa_ir::NavigatorId::new("app"),
+                            },
+                        )),
+                        nexa_ir::Action::NavigationCommand(Box::new(
+                            nexa_ir::NavigationCommand::PopCount {
+                                navigator: nexa_ir::NavigatorId::new("app"),
+                                count: nexa_ir::Expr::Number {
+                                    raw: "2".to_owned(),
+                                    ty: nexa_ir::NumericType::Int32,
+                                },
+                            },
+                        )),
+                        nexa_ir::Action::NavigationCommand(Box::new(
+                            nexa_ir::NavigationCommand::PopToRoot {
+                                navigator: nexa_ir::NavigatorId::new("app"),
+                            },
+                        )),
+                        nexa_ir::Action::NavigationCommand(Box::new(
+                            nexa_ir::NavigationCommand::PopToRoute {
+                                navigator: nexa_ir::NavigatorId::new("app"),
+                                route: nexa_ir::RouteKey::new("Details"),
                             },
                         )),
                         nexa_ir::Action::NavigationCommand(Box::new(
@@ -775,6 +903,9 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: None,
             },
             nexa_ir::Screen {
                 id: nexa_ir::ScreenId(1),
@@ -783,12 +914,16 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
                     name: "itemId".to_owned(),
                     ty: nexa_ir::Type::String,
                 }],
+                return_type: None,
                 states: vec![],
                 body: vec![],
                 status_bar: None,
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: None,
             },
         ],
         components: vec![],
@@ -814,6 +949,9 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
         "nexaNavigationPath.wrappedValue.append(NexaNavigationRoute.screen1(UUID(), \"item_123\"))"
     ));
     assert!(swift_code.contains("if !nexaNavigationPath.wrappedValue.isEmpty { nexaNavigationPath.wrappedValue.removeLast() }"));
+    assert!(swift_code.contains("let nexaPopCount = min(Int(max(0,"));
+    assert!(swift_code.contains("removeLast(nexaPopCount)"));
+    assert!(swift_code.contains("lastIndex(where: { $0.routeKey == \"Details\" })"));
     assert!(swift_code.contains("firstIndex(where: { \"\\($0.identity)\" == \"entry_abc\" })"));
     assert!(swift_code.contains("var identity: UUID"));
     assert!(swift_code.contains("nexaNavigationPath.wrappedValue.removeAll()"));
@@ -827,8 +965,851 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
         "navController.navigate(\"nexa_screen_1\" + \"/\" + Uri.encode(\"item_123\".toString()))"
     ));
     assert!(kotlin_code.contains("navController.popBackStack()"));
-    assert!(kotlin_code.contains("navController.popBackStack"));
-    assert!(kotlin_code.contains("navController.navigate(\"nexa_screen_1\") { popUpTo(0) }"));
+    assert!(kotlin_code.contains("repeat(minOf(maxOf(0, (2).toInt())"));
+    assert!(
+        kotlin_code.contains(
+            "val nexaTargetDestinationId = navController.currentBackStack.value.lastOrNull"
+        )
+    );
+    assert!(kotlin_code.contains(
+        "navController.navigate(\"nexa_screen_1\") { popUpTo(navController.graph.startDestinationId) { inclusive = false } }"
+    ));
     assert!(kotlin_code.contains("NexaRuntime.selectTab(\"tab_profile\")"));
     assert!(kotlin_code.contains("navController.context.startActivity"));
+}
+
+#[test]
+fn phase1_navigation_optimizations_and_imperative_api_lower_across_targets() {
+    let source = r#"
+        struct Order {
+            id: Int32,
+            customer: String,
+            note: String?,
+        }
+
+        app StoreApp {
+            state cartCount: Int32 = 2
+            state unusedCounter: Int32 = 0
+
+            screen OrdersHome {
+                Column(gap: 12) {
+                    Text("Cart: $cartCount")
+                    Button("Open Order") {
+                        Navigation.push(OrderDetail(Order(42, "Nina", null), true))
+                    }
+                    Button("Jump to Cart") {
+                        Navigation.selectTab(1)
+                    }
+                }
+            }
+
+            screen OrderDetail(order: Order, highlight: Bool) {
+                Column(gap: 12) {
+                    Text("Customer: ${order.customer}")
+                    Button("Complete") {
+                        Navigation.replace(Receipt(order.id))
+                    }
+                    Button("Pop Root") {
+                        if Navigation.canGoBack() {
+                            Navigation.popToRoot()
+                        }
+                    }
+                }
+            }
+
+            screen Receipt(orderId: Int32) {
+                Column(gap: 12) {
+                    Text("Paid #$orderId")
+                    Button("Pop 2") {
+                        Navigation.pop(2)
+                    }
+                    Button("Pop To Home") {
+                        Navigation.popTo(OrdersHome)
+                    }
+                    Button("Reset") {
+                        Navigation.reset(OrdersHome)
+                    }
+                }
+            }
+
+            screen MainTabs {
+                AppBottomBar {
+                    Tab(index: 3, label: "Orders", icon: Icons.system.home) {
+                        NavigationStack(root: OrdersHome)
+                    }
+                    Tab(
+                        label: "Cart",
+                        icon: Icons.system.star,
+                        badge: cartCount > 0 ? "$cartCount" : null
+                    ) {
+                        Text("Items: $cartCount")
+                    }
+                }
+            }
+
+            body {
+                NavigationStack(root: MainTabs)
+            }
+        }
+    "#;
+
+    let project = TestProject::new("phase1_nav_test");
+    let entry = project.write_app(source);
+    let swift_module =
+        nexa_compiler::compile_file_for_target(&entry, Target::Swift).expect("compile for Swift");
+    let kotlin_module =
+        nexa_compiler::compile_file_for_target(&entry, Target::Kotlin).expect("compile for Kotlin");
+
+    let swift_code = nexa_backend_swift::SwiftBackend.generate(&swift_module);
+    assert!(swift_code.contains("Order: Equatable, Hashable, Sendable"));
+    assert!(swift_code.contains("NexaAutoTabHost(initialSelection: 3)"));
+    assert!(swift_code.contains("var routeKey: String"));
+    assert!(swift_code.contains("nexaNavigationPath.wrappedValue.removeAll()"));
+    assert!(swift_code.contains("(!nexaNavigationPath.wrappedValue.isEmpty)"));
+    assert!(swift_code.contains("nexaPopCount"));
+    // State pruning: Receipt (NexaScreen2) does not touch cartCount or unusedCounter
+    let receipt_idx = swift_code
+        .find("struct NexaScreen2: View")
+        .expect("NexaScreen2 must be emitted");
+    let receipt_end = swift_code[receipt_idx..]
+        .find("\n}\n")
+        .map(|off| receipt_idx + off)
+        .unwrap_or(swift_code.len());
+    let receipt_struct = &swift_code[receipt_idx..receipt_end];
+    assert!(
+        !receipt_struct.contains("nexa_cartCount"),
+        "Receipt should not receive unused app state cartCount"
+    );
+    assert!(
+        !receipt_struct.contains("nexa_unusedCounter"),
+        "Receipt should not receive unused app state unusedCounter"
+    );
+
+    let kotlin_code = nexa_backend_kotlin::KotlinBackend.generate(&kotlin_module);
+    assert!(kotlin_code.contains("NexaRouteArgs1"));
+    assert!(kotlin_code.contains("NexaRuntime.putRouteArg("));
+    assert!(kotlin_code.contains("NexaRuntime.getRouteArg<NexaRouteArgs1>"));
+    assert!(kotlin_code.contains("VisitedTabs"));
+    assert!(kotlin_code.contains("mutableIntStateOf(3)"));
+    assert!(kotlin_code.contains("LocalNexaTabActive provides"));
+    assert!(kotlin_code.contains("navController.enableOnBackPressed(nexaTabActive)"));
+    assert!(kotlin_code.contains("(navController.previousBackStackEntry != null)"));
+    assert!(
+        kotlin_code
+            .contains("val nexaRootEntryId = navController.currentBackStack.value.firstOrNull")
+    );
+    assert!(kotlin_code.contains("while (navController.currentBackStack.value.lastOrNull"));
+    assert!(kotlin_code.contains("NexaRuntime.selectTab("));
+}
+
+#[test]
+fn deep_links_and_platform_specific_custom_tab_bar_work_in_new_navigation() {
+    let source = r#"
+        struct Payload {
+            id: Int32,
+        }
+
+        app DeepLinkAndTabApp {
+            state tab: Int32 = 0
+
+            screen Home {
+                AppBottomBar(selected: tab) {
+                    Tab(label: "Home", icon: Icons.system.home) {
+                        Button("Open Status") {
+                            Navigation.push(OrderStatus(77, "shipped"))
+                        }
+                    }
+                    Tab(label: "Payload", icon: Icons.system.star) {
+                        Button("Open Payload") {
+                            Navigation.push(PayloadDetail(Payload(9)))
+                        }
+                    }
+                    TabBar {
+                        platform android {
+                            Row(gap: 12) {
+                                Button("Home") { tab = 0 }
+                                Button("Payload") { tab = 1 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            screen OrderStatus(orderId: Int32, status: String) {
+                Text("Order #$orderId: $status")
+            }
+
+            screen PayloadDetail(payload: Payload) {
+                Text("Payload #${payload.id}")
+            }
+
+            body {
+                NavigationStack(root: Home)
+            }
+        }
+    "#;
+
+    let project = TestProject::new("deeplink_and_platform_tabbar_test");
+    let entry = project.write_app(source);
+    let swift_module =
+        nexa_compiler::compile_file_for_target(&entry, Target::Swift).expect("compile for Swift");
+    let kotlin_module =
+        nexa_compiler::compile_file_for_target(&entry, Target::Kotlin).expect("compile for Kotlin");
+
+    let swift_code = nexa_backend_swift::SwiftBackend.generate(&swift_module);
+    // Deep link dispatch exists for scalar OrderStatus, and safely skips PayloadDetail
+    assert!(swift_code.contains(".onOpenURL { url in"));
+    assert!(swift_code.contains("case \"order-status\":"));
+    assert!(!swift_code.contains("case \"payload-detail\":"));
+    // iOS gets native TabView because TabBar { android { ... } } pruned to None
+    assert!(swift_code.contains("adaptiveStyle: true"));
+    assert!(!swift_code.contains("NexaAppBottomBarSafeAreaPrimitive()"));
+
+    let kotlin_code = nexa_backend_kotlin::KotlinBackend.generate(&kotlin_module);
+    // Android deep link dispatch handles scalar OrderStatus, skips PayloadDetail
+    assert!(kotlin_code.contains("segments[0].equals(\"order-status\", ignoreCase = true)"));
+    assert!(!kotlin_code.contains("segments[0].equals(\"payload-detail\", ignoreCase = true)"));
+    // Android gets custom TabBar
+    assert!(kotlin_code.contains("showNavigationSuite = false,"));
+}
+
+#[test]
+fn navigation_title_i18n_toolbar_searchable_and_no_implicit_title() {
+    let source = r##"
+        app NavPhase2App {
+            screen Home {
+                Text("No title here")
+                Button("Open Order") {
+                    Navigation.push(OrderDetail("42"))
+                }
+            }
+
+            screen OrderDetail(orderId: String) {
+                state query: String = ""
+                NavigationTitle(
+                    "Order #$orderId",
+                    comment: "Order screen title",
+                    subtitle: "Processing",
+                    mode: Inline,
+                    alignment: Leading,
+                    searchable: query,
+                    searchPrompt: "Filter items",
+                    hideBackButton: true,
+                    background: "#FFFFFF",
+                    tint: "#111111"
+                ) {
+                    Toolbar(placement: Trailing) {
+                        Button("Share") { }
+                    }
+                }
+                Text("Items for $query")
+            }
+
+            body {
+                NavigationStack(root: Home)
+            }
+        }
+    "##;
+
+    let project = TestProject::new("nav_phase2_title_test");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file(&entry).expect("compile Phase 2 navigation");
+    assert!(module.screens[0].navigation_title.is_none());
+    let nav_title = module.screens[1]
+        .navigation_title
+        .as_ref()
+        .expect("OrderDetail has NavigationTitle");
+    assert!(matches!(
+        nav_title.title.as_ref(),
+        Some(nexa_ir::Expr::LocalizedText {
+            comment: Some(comment),
+            ..
+        }) if comment == "Order screen title"
+    ));
+    assert_eq!(nav_title.searchable.as_deref(), Some("query"));
+    assert!(nav_title.hide_back_button);
+    assert_eq!(nav_title.toolbars.len(), 1);
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains(".toolbar(.hidden, for: .navigationBar)"));
+    assert!(swift.contains("hideBackButton: true"));
+    assert!(swift.contains(".searchable(text: $nexa_query, prompt: Text("));
+    assert!(swift.contains(".toolbarBackground("));
+    assert!(swift.contains(".tint("));
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("showBackButton = !nexaIsRoot && !true,"));
+    assert!(kotlin.contains("searchQuery = nexa_query,"));
+    assert!(kotlin.contains("onSearchQueryChange = { nexa_query = it },"));
+    assert!(kotlin.contains("barBackground = "));
+    assert!(kotlin.contains("barTint = "));
+}
+
+#[test]
+fn navigation_title_back_title_is_rendered_on_both_native_back_controls() {
+    let source = r#"
+        app BackTitleApp {
+            screen Home {
+                NavigationTitle("Home")
+                Button("Open details") { Navigation.push(Details) }
+            }
+            screen Details {
+                NavigationTitle("Details", backTitle: "Back")
+                Text("Details")
+            }
+            body { NavigationStack(root: Home) }
+        }
+    "#;
+    let project = TestProject::new("navigation_title_back_title");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file(&entry).expect("compile back title");
+    let back_title = module.screens[1]
+        .navigation_title
+        .as_ref()
+        .and_then(|title| title.back_title.as_ref());
+    assert!(matches!(
+        back_title,
+        Some(nexa_ir::Expr::LocalizedText { value, .. })
+            if matches!(value.as_ref(), nexa_ir::Expr::String(value) if value == "Back")
+    ));
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains("backTitle: ") && swift.contains("\"Back\""));
+    assert!(swift.contains("Image(systemName: \"chevron.backward\")"));
+    assert!(swift.contains("Text(backTitle)"));
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("backTitle = "));
+    assert!(kotlin.contains("val visibleBackTitle = backTitle?.takeIf(String::isNotEmpty)"));
+    assert!(kotlin.contains(
+        "androidx.compose.material3.Text(\n                                visibleBackTitle,"
+    ));
+}
+
+#[test]
+fn standalone_toolbar_outside_navigation_title_or_tab_is_rejected() {
+    let source = r#"
+        app BadToolbar {
+            screen Home {
+                Toolbar(placement: Trailing) {
+                    Button("Save") { }
+                }
+                Text("Home")
+            }
+            body {
+                NavigationStack(root: Home)
+            }
+        }
+    "#;
+    let project = TestProject::new("standalone_toolbar_rejected");
+    let entry = project.write_app(source);
+    let err = nexa_compiler::compile_file(&entry).expect_err("standalone Toolbar must fail");
+    assert!(
+        err.to_string().contains(
+            "Toolbar is only allowed inside `NavigationTitle` or an `AppBottomBar` `Tab`"
+        ),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn on_focus_and_on_blur_lower_and_codegen_for_both_targets() {
+    let source = r#"
+        app FocusLifecycleApp {
+            screen Home {
+                state focusCount: Int32 = 0
+                OnFocus {
+                    focusCount = focusCount + 1
+                }
+                OnBlur {
+                    focusCount = focusCount + 10
+                }
+                Text("Count: $focusCount")
+            }
+            body {
+                NavigationStack(root: Home)
+            }
+        }
+    "#;
+    let project = TestProject::new("focus_blur_lifecycle");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file(&entry).expect("compile OnFocus/OnBlur");
+    assert!(module.screens[0].on_focus.is_some());
+    assert!(module.screens[0].on_blur.is_some());
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains(".onAppear {"));
+    assert!(swift.contains("nexaNavigationActivity.activeRouteIdentity == nexaRouteIdentity"));
+    assert!(swift.contains(".onChange(of: nexaNavigationActivity.activeRouteIdentity)"));
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("nexaScreenFocusState"));
+    assert!(kotlin.contains("LocalNexaTabActive.current"));
+    assert!(kotlin.contains("currentBackStackEntryAsState().value?.id == nexaBackStackEntry.id"));
+    assert!(kotlin.contains("if (nexaScreenIsActive) {"));
+    assert!(!kotlin.contains("Lifecycle.Event.ON_RESUME"));
+    assert!(!kotlin.contains("Lifecycle.Event.ON_PAUSE"));
+}
+
+#[test]
+fn phase3_modal_presentations_inline_bottom_sheet_and_bottom_bar_behaviors() {
+    let source = r#"
+        app PlayerPhase3App {
+            state showQuickFilter: Bool = false
+
+            screen Library {
+                NavigationTitle("Library", mode: Large) {
+                    Toolbar(placement: Trailing) {
+                        Button("Filter") { showQuickFilter = true }
+                    }
+                }
+
+                Column(gap: 12, padding: 16) {
+                    NavigationLink(destination: QueueScreen, presentation: Sheet, detents: [0.5, 0.9]) {
+                        Text("Open Queue Link")
+                    }
+                    Button("Open Queue Sheet") {
+                        Navigation.push(QueueScreen, presentation: Sheet, detents: [0.5, 0.9])
+                    }
+                    Button("Open Now Playing") {
+                        Navigation.push(NowPlaying("t9"), presentation: FullScreen)
+                    }
+                }
+
+                BottomSheet(isPresented: showQuickFilter, contentSized: true) {
+                    Column(gap: 12, padding: 16) {
+                        Text("Sort by")
+                        Button("Done") { showQuickFilter = false }
+                    }
+                }
+            }
+
+            screen QueueScreen {
+                NavigationTitle("Up Next") {
+                    Toolbar(placement: Trailing) {
+                        Button("Close") { Navigation.back() }
+                    }
+                }
+                Text("Queued tracks")
+            }
+
+            screen NowPlaying(trackId: String) {
+                Column(padding: 16) {
+                    Text("Playing $trackId")
+                    Button("Close") { Navigation.back() }
+                }
+            }
+
+            body {
+                AppBottomBar(
+                    hideWhenPushed: true,
+                    reselectToRoot: true,
+                    minimizeOnScroll: true
+                ) {
+                    Tab(label: "Library", icon: Icons.system.home) {
+                        NavigationStack(root: Library)
+                    }
+                }
+            }
+        }
+    "#;
+
+    let project = TestProject::new("phase3_nav_and_sheet");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file(&entry).expect("compile Phase 3 app");
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains("nexaPresentSheet.wrappedValue = NexaPresentedRoute("));
+    assert!(swift.contains("nexaPresentFullScreen.wrappedValue = NexaPresentedRoute("));
+    assert!(swift.contains("NexaModalPresentationModifier"));
+    assert!(swift.contains("externalPresented: $nexa_showQuickFilter"));
+    assert!(swift.contains("minimizeOnScroll: true"));
+    assert!(swift.contains(".environment(\\.nexaHideTabBarWhenPushed, true)"));
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("presentation = \"Sheet\""));
+    assert!(kotlin.contains("presentation = \"FullScreen\""));
+    assert!(kotlin.contains("NexaBottomSheetPrimitive("));
+    assert!(
+        kotlin.contains("onExternalPresentedChange = { if (!it) nexaModalRoute.value = null }")
+    );
+    assert!(kotlin.contains("externalPresented = nexa_showQuickFilter"));
+    assert!(kotlin.contains("onExternalPresentedChange = { nexa_showQuickFilter = it }"));
+    assert!(kotlin.contains("else nexaModalDismiss?.invoke()"));
+}
+
+#[test]
+fn native_overlay_callbacks_keep_write_only_state_and_capture_screen_bindings() {
+    let source = r##"
+        app OverlayCallbackApp {
+            state showSheet: Bool = false
+            state dismissed: Bool = false
+            state keyboardHeight: Float64 = 0
+            state titleTint: String = "#224466"
+
+            screen Details {
+                NavigationTitle("Details", tint: titleTint)
+                KeyboardAware {
+                    Text("Details")
+                }.onShow { event ->
+                    keyboardHeight = event.height
+                }
+                BottomSheet(isPresented: showSheet, contentSized: true) {
+                    Text("Details sheet")
+                }.onDismiss {
+                    dismissed = true
+                }
+            }
+
+            body {
+                NavigationStack(root: Details)
+            }
+        }
+    "##;
+    let project = TestProject::new("overlay_callback_bindings");
+    let entry = project.write_app(source);
+    for target in [Target::Swift, Target::Kotlin] {
+        let module = nexa_compiler::compile_file_for_target(&entry, target)
+            .expect("compile native overlay callbacks");
+        for name in ["showSheet", "dismissed", "keyboardHeight", "titleTint"] {
+            assert!(module.states.iter().any(|state| state.name == name));
+        }
+        match target {
+            Target::Swift => {
+                let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+                assert!(swift.contains("nexa_showSheet: Binding<Bool>"));
+                assert!(swift.contains("nexa_dismissed: Binding<Bool>"));
+                assert!(swift.contains("nexa_keyboardHeight: Binding<Double>"));
+                assert!(swift.contains("nexa_titleTint: Binding<String>"));
+            }
+            Target::Kotlin => {
+                let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+                assert!(kotlin.contains("externalPresented = nexa_showSheet"));
+                assert!(kotlin.contains("nexa_dismissed = true"));
+                assert!(kotlin.contains("nexa_keyboardHeight ="));
+            }
+            Target::All => unreachable!("test runs each native backend separately"),
+        }
+    }
+}
+
+#[test]
+fn phase3_validation_rejects_detents_without_sheet_and_empty_bottom_sheet() {
+    let bad_detents = r#"
+        app BadDetents {
+            screen Home {
+                Button("Open") {
+                    Navigation.push(Details, presentation: Card, detents: [0.5])
+                }
+            }
+            screen Details { Text("Details") }
+            body { NavigationStack(root: Home) }
+        }
+    "#;
+    let project1 = TestProject::new("bad_detents");
+    let entry1 = project1.write_app(bad_detents);
+    let err1 = nexa_compiler::compile_file(&entry1).expect_err("detents without Sheet must fail");
+    assert!(err1.to_string().contains("detents"), "{err1}");
+
+    let empty_sheet = r#"
+        app EmptySheet {
+            body {
+                BottomSheet(contentSized: true) {
+                    Text("Missing binding")
+                }
+            }
+        }
+    "#;
+    let project2 = TestProject::new("empty_sheet");
+    let entry2 = project2.write_app(empty_sheet);
+    let err2 = nexa_compiler::compile_file(&entry2)
+        .expect_err("BottomSheet without ref/isPresented must fail");
+    assert!(
+        err2.to_string()
+            .contains("requires either `ref` or `isPresented`"),
+        "{err2}"
+    );
+}
+
+#[test]
+fn phase4_derived_state_and_push_for_result_lower_and_codegen() {
+    let source = r#"
+        app ContactsApp {
+            screen Home {
+                state selectedContact: String = "None"
+                state query: String = "Al"
+                state contacts = ["Alice", "Bob", "Albert"]
+                derived filtered = contacts.filter { item -> item.startsWith(query) }
+
+                Column {
+                    Text(selectedContact)
+                    Text("Matches: \(filtered.count)")
+                }
+                OnAppear async {
+                    let picked = await Navigation.pushForResult(ContactPicker)
+                    if picked != null {
+                        selectedContact = picked ?? ""
+                    }
+                }
+            }
+
+            screen ContactPicker -> String {
+                Column {
+                    Button("Select Alice") {
+                        Navigation.back(result: "Alice")
+                    }
+                    Button("Cancel") {
+                        Navigation.back()
+                    }
+                }
+            }
+
+            body {
+                NavigationStack(root: Home)
+            }
+        }
+    "#;
+    let project = TestProject::new("phase4_derived_and_result");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file(&entry).expect("Phase 4 app should compile");
+
+    let home = module
+        .screens
+        .iter()
+        .find(|screen| screen.name == "Home")
+        .expect("Home screen");
+    let filtered = home
+        .states
+        .iter()
+        .find(|state| state.name == "filtered")
+        .expect("filtered derived state");
+    assert!(filtered.derived);
+    assert!(!filtered.mutable);
+
+    let picker = module
+        .screens
+        .iter()
+        .find(|screen| screen.name == "ContactPicker")
+        .expect("ContactPicker screen");
+    assert_eq!(picker.return_type, Some(nexa_ir::Type::String));
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(
+        swift.contains("private var nexa_filtered: [String]"),
+        "{swift}"
+    );
+    assert!(swift.contains("withCheckedContinuation"), "{swift}");
+    assert!(
+        swift.contains("NexaNavigationResultRegistry.shared.complete"),
+        "{swift}"
+    );
+    assert!(
+        swift.contains("NexaNavigationResultRegistry.shared.cancelIfPending"),
+        "{swift}"
+    );
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("derivedStateOf"), "{kotlin}");
+    assert!(
+        kotlin.contains("NexaNavigationResultRegistry.register"),
+        "{kotlin}"
+    );
+    assert!(kotlin.contains("nexaDeferred.await()"), "{kotlin}");
+    assert!(
+        kotlin.contains("NexaNavigationResultRegistry.complete"),
+        "{kotlin}"
+    );
+    assert!(
+        kotlin.contains("NexaNavigationResultRegistry.cancelIfPending"),
+        "{kotlin}"
+    );
+}
+
+#[test]
+fn phase4_validation_rejects_unawaited_push_for_result_and_missing_screen_return_type() {
+    let unawaited = r#"
+        app UnawaitedResult {
+            screen Home {
+                Button("Pick") {
+                    Navigation.pushForResult(Picker)
+                }
+            }
+            screen Picker -> String {
+                Button("Done") { Navigation.back(result: "ok") }
+            }
+            body { NavigationStack(root: Home) }
+        }
+    "#;
+    let project1 = TestProject::new("unawaited_result");
+    let entry1 = project1.write_app(unawaited);
+    let err1 = nexa_compiler::compile_file(&entry1).expect_err("unawaited pushForResult must fail");
+    assert!(err1.to_string().contains("await"), "{err1}");
+
+    let missing_return = r#"
+        app MissingReturnType {
+            screen Home {
+                OnAppear async {
+                    let x = await Navigation.pushForResult(Picker)
+                }
+                Text("Home")
+            }
+            screen Picker {
+                Text("No return type")
+            }
+            body { NavigationStack(root: Home) }
+        }
+    "#;
+    let project2 = TestProject::new("missing_return_type");
+    let entry2 = project2.write_app(missing_return);
+    let err2 = nexa_compiler::compile_file(&entry2)
+        .expect_err("pushForResult on screen without return type must fail");
+    assert!(err2.to_string().contains("-> Type"), "{err2}");
+
+    let bad_back_result = r#"
+        app BadBackResult {
+            screen Home {
+                Button("Back") {
+                    Navigation.back(result: "unexpected")
+                }
+            }
+            body { NavigationStack(root: Home) }
+        }
+    "#;
+    let project3 = TestProject::new("bad_back_result");
+    let entry3 = project3.write_app(bad_back_result);
+    let err3 = nexa_compiler::compile_file(&entry3)
+        .expect_err("Navigation.back(result:) without screen return type must fail");
+    assert!(err3.to_string().contains("-> Type"), "{err3}");
+}
+
+#[test]
+fn tab_uses_navigation_title_and_toolbar_just_like_screen() {
+    let source = r#"
+        app UnifiedTabs {
+            state selectedTab: Int32 = 0
+            state searchQuery: String = ""
+            state added: Int32 = 0
+
+            body {
+                AppBottomBar(selected: selectedTab) {
+                    Tab(index: 0, label: "Inbox", icon: Icons.system.inbox) {
+                        NavigationTitle("Inbox", mode: Large, searchable: searchQuery, searchPrompt: "Filter") {
+                            Toolbar(placement: Trailing) {
+                                Button("Add", style: Plain) {
+                                    added = added + 1
+                                }
+                            }
+                        }
+                        Column(padding: 16) {
+                            Text("Added: \(added)")
+                        }
+                    }
+                    Tab(index: 1, label: "Settings", icon: Icons.system.settings) {
+                        Column(padding: 16) {
+                            Text("No title or toolbar")
+                        }
+                    }
+                }
+            }
+        }
+    "#;
+    let project = TestProject::new("unified_tabs");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file(&entry)
+        .expect("Unified Tab NavigationTitle app should compile");
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains(".navigationTitle("), "{swift}");
+    assert!(
+        swift.contains("ToolbarItemGroup(placement: .topBarTrailing)"),
+        "{swift}"
+    );
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("NexaNavigationChrome("), "{kotlin}");
+    assert!(kotlin.contains("largeTitle = true,"), "{kotlin}");
+
+    let old_tab_title = r#"
+        app OldTabTitle {
+            state selectedTab: Int32 = 0
+            body {
+                AppBottomBar(selected: selectedTab) {
+                    Tab(index: 0, label: "Inbox", title: "Inbox") {
+                        Text("Old")
+                    }
+                }
+            }
+        }
+    "#;
+    let project2 = TestProject::new("old_tab_title");
+    let entry2 = project2.write_app(old_tab_title);
+    assert!(
+        nexa_compiler::compile_file(&entry2).is_err(),
+        "Tab(title:) must be rejected"
+    );
+
+    let standalone_toolbar_in_tab = r#"
+        app StandaloneToolbarInTab {
+            state selectedTab: Int32 = 0
+            body {
+                AppBottomBar(selected: selectedTab) {
+                    Tab(index: 0, label: "Inbox") {
+                        Toolbar(placement: Trailing) {
+                            Button("Add") {}
+                        }
+                        Text("Body")
+                    }
+                }
+            }
+        }
+    "#;
+    let project3 = TestProject::new("standalone_toolbar_in_tab");
+    let entry3 = project3.write_app(standalone_toolbar_in_tab);
+    let err3 = nexa_compiler::compile_file(&entry3)
+        .expect_err("standalone Toolbar in Tab must be rejected");
+    assert!(err3.to_string().contains("NavigationTitle"), "{err3}");
+}
+
+#[test]
+fn tab_custom_icon_renders_image_on_ios_and_compose_on_android() {
+    let source = r#"
+        app CustomTabIconApp {
+            state selectedTab: Int32 = 0
+            body {
+                AppBottomBar(selected: selectedTab) {
+                    Tab(index: 0, label: "Brand", icon: Icons.system.inbox) {
+                        Text("Home")
+                    }
+                }
+            }
+        }
+    "#;
+    let project = TestProject::new("custom_tab_icon");
+    let entry = project.write_app(source);
+    let mut module = nexa_compiler::compile_file(&entry).expect("CustomTabIconApp should compile");
+    let nexa_ir::Node::AppBottomBar { tabs, .. } = &mut module.body[0] else {
+        panic!("expected AppBottomBar");
+    };
+    tabs[0].icon = Some(nexa_ir::Expr::Icon(Box::new(nexa_ir::IconSpec {
+        source: nexa_ir::IconSource::FontGlyph {
+            font_family: "BrandIcons".to_owned(),
+            font_resource: "brand_icons".to_owned(),
+            glyph: 0xe001,
+            layers: Vec::new(),
+        },
+        size: None,
+        color: None,
+        description: None,
+        layer_colors: Vec::new(),
+    })));
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains("NexaTabLabelPrimitive("), "{swift}");
+    assert!(swift.contains("Image(uiImage: tabImage)"), "{swift}");
+    assert!(swift.contains("UIGraphicsImageRenderer"), "{swift}");
+    assert!(swift.contains("fontFamily: \"BrandIcons\""), "{swift}");
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("NexaIconContent("), "{kotlin}");
+    assert!(kotlin.contains("brand_icons"), "{kotlin}");
 }

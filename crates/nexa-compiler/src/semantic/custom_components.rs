@@ -426,6 +426,7 @@ fn lower_component(
             ty,
             initial,
             mutable,
+            derived: state.derived,
         });
     }
 
@@ -469,6 +470,7 @@ fn lower_component(
             "app lifecycle events are only allowed at the app body's top level",
         ));
     }
+    super::reject_screen_only_nodes(&body, declaration.span, "component")?;
 
     let parameters = signature
         .parameters
@@ -816,7 +818,9 @@ fn invocation_child_nodes(inv: &ast::ComponentInvocation) -> Vec<&Vec<ast::Node>
                 groups.push(custom_bar);
             }
         }
-        ast::ChildBody::Rows(rows) => groups.push(&rows.children),
+        ast::ChildBody::Rows(rows) | ast::ChildBody::ForEachRows(rows) => {
+            groups.push(&rows.children)
+        }
         ast::ChildBody::SplitPanes { sidebar, detail } => {
             groups.push(sidebar);
             groups.push(detail);
@@ -871,6 +875,11 @@ fn collect_ir_component_calls(node: &Node, calls: &mut HashSet<String>) {
         | Node::Dialog { children, .. }
         | Node::ConfirmationDialog { children, .. }
         | Node::RefreshControl { children, .. } => {
+            for child in children {
+                collect_ir_component_calls(child, calls);
+            }
+        }
+        Node::ForEach { children, .. } => {
             for child in children {
                 collect_ir_component_calls(child, calls);
             }
@@ -978,9 +987,12 @@ fn collect_ir_component_calls(node: &Node, calls: &mut HashSet<String>) {
         | Node::Direction { .. }
         | Node::OnAppear { .. }
         | Node::OnDisappear { .. }
+        | Node::OnFocus { .. }
+        | Node::OnBlur { .. }
         | Node::OnActive { .. }
         | Node::OnInactive { .. }
-        | Node::OnBackground { .. } => {}
+        | Node::OnBackground { .. }
+        | Node::NavigationTitle(_) => {}
     }
 }
 

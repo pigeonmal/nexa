@@ -117,9 +117,9 @@ pub const COMPONENTS: &[ComponentEntry] = &[
     },
     ComponentEntry {
         name: "Shape",
-        summary: "Draws a filled native shape at an explicit size",
+        summary: "Draws a filled native shape at an explicit size and position",
         snippet: "Shape(shape: Capsule, width: ${1:32}, height: ${2:4}, fill: \"#FFFFFF\")",
-        probe: "app P { state expanded: Bool = false body { Column { Shape(shape: Capsule, width: expanded ? 32 : 4, height: 4, fill: \"#FFFFFF\", animation: Tween(duration: 0.2, easing: Linear)) Shape(shape: Rounded(8), width: 24, height: 24, fill: \"#FF0000\") } } }",
+        probe: "app P { state expanded: Bool = false body { Column { Shape(shape: Capsule, width: expanded ? 32 : 4, height: 4, fill: \"#FFFFFF\", animation: Tween(duration: 0.2, easing: Linear)) Shape(shape: Rounded(8), width: 24, height: 24, fill: \"#FF0000\", offsetX: 12, offsetY: 8) } } }",
     },
     ComponentEntry {
         name: "Text",
@@ -296,16 +296,28 @@ pub const COMPONENTS: &[ComponentEntry] = &[
         probe: "app P { state page: Int32 = 0\n body { PagePager(selected: page) { Tab(index: 0) { Text(\"x\") } } } }",
     },
     ComponentEntry {
+        name: "NavigationTitle",
+        summary: "Declares the native screen title, search bar, and nested toolbars",
+        snippet: "NavigationTitle(\"${1:Title}\") {\n    Toolbar(placement: Trailing) {\n        $0\n    }\n}",
+        probe: "app P { screen S { NavigationTitle(\"Orders\", mode: Large) { Toolbar(placement: Trailing) { Button(\"Add\") { } } } } body { NavigationStack(root: S) } }",
+    },
+    ComponentEntry {
         name: "Toolbar",
-        summary: "Places native actions in a navigation toolbar",
+        summary: "Places native actions inside NavigationTitle or a Tab",
         snippet: "Toolbar(placement: Trailing) {\n    $0\n}",
-        probe: "app P { body { Toolbar(placement: Trailing) { Button(\"Add\") { } } } }",
+        probe: "app P { screen S { NavigationTitle(\"S\") { Toolbar(placement: Trailing) { Button(\"Add\") { } } } } body { NavigationStack(root: S) } }",
     },
     ComponentEntry {
         name: "FastList",
         summary: "High-performance virtualized list with configurable dividers and responsive grids",
         snippet: "FastList(${1:items}, hideVerticalScrollbar: true) { ${2:item}, ${3:index} in\n    $0\n}",
         probe: "app P { state enabled: Bool = true\n state dragCount: Int32 = 0\n body { FastList(count: 3, scrollEnabled: enabled, showDividers: false) { index in Text(\"x\") }.onScrollBeginDrag { dragCount += 1 } } }",
+    },
+    ComponentEntry {
+        name: "ForEach",
+        summary: "Repeats native child views for every item in a typed array",
+        snippet: "ForEach(${1:items}) { ${2:item}, ${3:index} in\n    $0\n}",
+        probe: "app P { state items: Array<String> = [\"A\"] body { Stack { ForEach(items) { item, index in Text(item) } } } }",
     },
     ComponentEntry {
         name: "StatusBar",
@@ -330,6 +342,18 @@ pub const COMPONENTS: &[ComponentEntry] = &[
         summary: "Lifecycle trigger executed when the view disappears",
         snippet: "OnDisappear {\n    $0\n}",
         probe: "app P { state n: Int32 = 0\n body { OnDisappear { n = 1 } } }",
+    },
+    ComponentEntry {
+        name: "OnFocus",
+        summary: "Lifecycle trigger executed when a screen becomes the active route",
+        snippet: "OnFocus {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n screen S { OnFocus { n = 1 } Text(\"S\") }\n body { NavigationStack(root: S) } }",
+    },
+    ComponentEntry {
+        name: "OnBlur",
+        summary: "Lifecycle trigger executed when a screen stops being the active route",
+        snippet: "OnBlur {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n screen S { OnBlur { n = 1 } Text(\"S\") }\n body { NavigationStack(root: S) } }",
     },
     ComponentEntry {
         name: "OnActive",
@@ -382,6 +406,11 @@ pub const KEYWORDS: &[KeywordEntry] = &[
         name: "let",
         kind: KeywordKind::Declaration,
         summary: "Declares an immutable local binding",
+    },
+    KeywordEntry {
+        name: "derived",
+        kind: KeywordKind::Declaration,
+        summary: "Declares memoized derived state",
     },
     KeywordEntry {
         name: "fn",
@@ -484,6 +513,7 @@ app Kw {
     }
     state n: Int32 = 0
     let limit: Int32 = 3
+    derived doubled = n * 2
     enum Level { low, high }
     async fn load() -> Void {
         await Video.prepare()
@@ -832,6 +862,8 @@ pub enum PositionalModel {
     None,
     /// Exactly one required positional expression (`Text("label", ...)`).
     Single,
+    /// Zero or one positional expression (`NavigationTitle("label", ...)`).
+    OptionalSingle,
     /// FastList source grammar: a positional collection, `count:`, or
     /// `sections:`, parsed by the dedicated source reader.
     ListSource,
@@ -865,6 +897,8 @@ pub enum ChildModel {
     None,
     /// A required `{ ... }` node block (`Column`, `Link`, ...).
     Nodes,
+    /// An optional `{ ... }` node block (`NavigationTitle`).
+    OptionalNodes,
     /// An optional trailing action block (`Button`, `TextInput`).
     OptionalActions,
     /// A required trailing action block (`OnAppear` family).
@@ -875,6 +909,8 @@ pub enum ChildModel {
     SplitPanes,
     /// FastList row bindings plus row body.
     ListRows,
+    /// Typed array bindings plus child body for ForEach.
+    ForEachRows,
 }
 
 /// The payload a trailing dot-modifier accepts.
@@ -1473,8 +1509,14 @@ pub const BOTTOM_SHEET_PARAMETER_DOCS: &[ComponentParameterDoc] = &[
     ComponentParameterDoc {
         name: "ref",
         type_name: "`ComponentRef<BottomSheet>`",
-        default: "Required",
+        default: "Omitted",
         behavior: "Controls presentation through the typed `present()` and `dismiss()` methods",
+    },
+    ComponentParameterDoc {
+        name: "isPresented",
+        type_name: "mutable `Bool` binding",
+        default: "Omitted",
+        behavior: "Binds sheet visibility directly to a mutable boolean state without requiring a `ComponentRef`",
     },
     ComponentParameterDoc {
         name: "contentSized",
@@ -1855,6 +1897,8 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
             req("width"),
             req("height"),
             req("fill"),
+            opt("offsetX"),
+            opt("offsetY"),
             opt("animation"),
         ],
         exclusive: &[],
@@ -2330,11 +2374,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         features: &[FeatureTag::Media],
         parens: ParensModel::Required,
         positional: PositionalModel::Single,
-        arguments: &[
-            opt("description"),
-            opt("size"),
-            opt("color"),
-        ],
+        arguments: &[opt("description"), opt("size"), opt("color")],
         exclusive: &[],
         children: ChildModel::None,
         modifiers: &[],
@@ -2457,6 +2497,8 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
                 "NavigationLink requires a declared screen as `destination`",
             ),
             opt("when"),
+            opt("presentation"),
+            opt("detents"),
         ],
         exclusive: &[],
         children: ChildModel::Nodes,
@@ -2529,7 +2571,8 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         parens: ParensModel::Required,
         positional: PositionalModel::None,
         arguments: &[
-            req("ref"),
+            opt("ref"),
+            opt("isPresented"),
             opt("contentSized"),
             opt("contentPadding"),
             opt("cornerRadius"),
@@ -2606,9 +2649,15 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         name: "AppBottomBar",
         doc: "components.md#appbottombar",
         features: &[FeatureTag::Tabs],
-        parens: ParensModel::Required,
+        parens: ParensModel::Optional,
         positional: PositionalModel::None,
-        arguments: &[req("selected"), opt("tint")],
+        arguments: &[
+            opt("selected"),
+            opt("tint"),
+            opt("hideWhenPushed"),
+            opt("reselectToRoot"),
+            opt("minimizeOnScroll"),
+        ],
         exclusive: &[],
         children: ChildModel::Tabs,
         modifiers: &[],
@@ -2624,6 +2673,30 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         arguments: &[req("selected")],
         exclusive: &[],
         children: ChildModel::Tabs,
+        modifiers: &[],
+        flags: &[],
+        trailing_message: None,
+    },
+    ComponentSchema {
+        name: "NavigationTitle",
+        doc: "components.md#navigationtitle",
+        features: &[FeatureTag::Navigation, FeatureTag::Tabs],
+        parens: ParensModel::Optional,
+        positional: PositionalModel::OptionalSingle,
+        arguments: &[
+            opt("comment"),
+            opt("subtitle"),
+            opt("mode"),
+            opt("alignment"),
+            opt("searchable"),
+            opt("searchPrompt"),
+            opt("hideBackButton"),
+            opt("backTitle"),
+            opt("background"),
+            opt("tint"),
+        ],
+        exclusive: &[],
+        children: ChildModel::OptionalNodes,
         modifiers: &[],
         flags: &[],
         trailing_message: None,
@@ -2712,6 +2785,19 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         ),
     },
     ComponentSchema {
+        name: "ForEach",
+        doc: "components.md#foreach",
+        features: &[FeatureTag::Composition],
+        parens: ParensModel::Required,
+        positional: PositionalModel::Single,
+        arguments: &[],
+        exclusive: &[],
+        children: ChildModel::ForEachRows,
+        modifiers: &[],
+        flags: &[],
+        trailing_message: None,
+    },
+    ComponentSchema {
         name: "Appearance",
         doc: "components.md#appearance",
         features: &[FeatureTag::Theming],
@@ -2773,6 +2859,32 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "OnDisappear",
+        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        features: &[FeatureTag::Lifecycle],
+        parens: ParensModel::None,
+        positional: PositionalModel::None,
+        arguments: &[],
+        exclusive: &[],
+        children: ChildModel::RequiredActions,
+        modifiers: &[],
+        flags: &[],
+        trailing_message: None,
+    },
+    ComponentSchema {
+        name: "OnFocus",
+        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        features: &[FeatureTag::Lifecycle],
+        parens: ParensModel::None,
+        positional: PositionalModel::None,
+        arguments: &[],
+        exclusive: &[],
+        children: ChildModel::RequiredActions,
+        modifiers: &[],
+        flags: &[],
+        trailing_message: None,
+    },
+    ComponentSchema {
+        name: "OnBlur",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -2856,8 +2968,12 @@ pub fn supports_accessibility_options(schema: &ComponentSchema) -> bool {
         "Appearance"
             | "Content"
             | "Direction"
+            | "ForEach"
+            | "NavigationTitle"
             | "OnAppear"
             | "OnDisappear"
+            | "OnFocus"
+            | "OnBlur"
             | "OnActive"
             | "OnInactive"
             | "OnBackground"
@@ -3054,7 +3170,9 @@ fn audit_signature(schema: &ComponentSchema) -> String {
     let mut head = String::new();
     match schema.positional {
         PositionalModel::None => {}
+        PositionalModel::Single if schema.name == "ForEach" => head.push_str("collection"),
         PositionalModel::Single => head.push_str("value, "),
+        PositionalModel::OptionalSingle => head.push_str("value?, "),
         PositionalModel::ListSource => head.push_str("collection | count: | sections:, "),
     }
     let options: Vec<String> = schema_option_names(schema)
@@ -3081,6 +3199,9 @@ fn audit_signature(schema: &ComponentSchema) -> String {
     match schema.children {
         ChildModel::None => format!("`{}({head})`{parens_note}", schema.name),
         ChildModel::Nodes => format!("`{}({head}) {{ ... }}`{parens_note}", schema.name),
+        ChildModel::OptionalNodes => {
+            format!("`{}({head}) {{ ... }}?`{parens_note}", schema.name)
+        }
         ChildModel::OptionalActions => {
             format!(
                 "`{}({head})`{parens_note} with optional trailing `{{ ... }}` actions",
@@ -3106,6 +3227,10 @@ fn audit_signature(schema: &ComponentSchema) -> String {
         ),
         ChildModel::ListRows => format!(
             "`{}(collection | count: | sections:, axis:, ...)` with `{{ bindings in ... }}` rows",
+            schema.name
+        ),
+        ChildModel::ForEachRows => format!(
+            "`{}(collection) {{ item, index in ... }}` with one native child per array item",
             schema.name
         ),
     }
@@ -3237,6 +3362,7 @@ pub fn render_syntax_audit() -> String {
                 match schema.children {
                     ChildModel::None => "none",
                     ChildModel::Nodes => "node block",
+                    ChildModel::OptionalNodes => "optional node block",
                     ChildModel::OptionalActions => "optional action block",
                     ChildModel::RequiredActions => "action block",
                     ChildModel::Tabs if schema.name == "AppBottomBar" => {
@@ -3245,6 +3371,7 @@ pub fn render_syntax_audit() -> String {
                     ChildModel::Tabs => "`Tab` declarations",
                     ChildModel::SplitPanes => "sidebar and detail blocks",
                     ChildModel::ListRows => "row bindings plus row body",
+                    ChildModel::ForEachRows => "array item and index bindings plus child body",
                 }
             ));
             if !schema.flags.is_empty() {

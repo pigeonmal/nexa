@@ -448,6 +448,7 @@ fn reachable_widget_module(module: &Module, widget: &Widget) -> Module {
         ty: widget.entry_type.clone(),
         initial: widget.entry_provider.clone(),
         mutable: false,
+        derived: false,
     }];
     if let Some(placeholder) = &widget.placeholder_provider {
         scoped.states.push(nexa_ir::State {
@@ -455,6 +456,7 @@ fn reachable_widget_module(module: &Module, widget: &Widget) -> Module {
             ty: widget.entry_type.clone(),
             initial: placeholder.clone(),
             mutable: false,
+            derived: false,
         });
     }
     scoped.screens.clear();

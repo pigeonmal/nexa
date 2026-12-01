@@ -8,15 +8,37 @@ pub(super) fn lower_bottom_sheet_component(
 ) -> Result<Node, CompileError> {
     let span = inv.span;
     let mut args = inv.arguments;
-    let component_ref = take_required_arg(&mut args, &inv.name, "ref", span)?;
-    let component_ref = lower_expr(
-        &component_ref,
-        Some(&Type::ComponentRef {
-            namespace: "Nexa".to_owned(),
-            name: "BottomSheet".to_owned(),
-        }),
-        &cx.exprs(false),
-    )?;
+    let component_ref = args
+        .remove("ref")
+        .map(|value| {
+            lower_expr(
+                &value,
+                Some(&Type::ComponentRef {
+                    namespace: "Nexa".to_owned(),
+                    name: "BottomSheet".to_owned(),
+                }),
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
+    let is_presented = args
+        .remove("isPresented")
+        .map(|value| {
+            require_mutable_binding(
+                &value,
+                &Type::Bool,
+                cx.symbols,
+                span,
+                "BottomSheet isPresented",
+            )
+        })
+        .transpose()?;
+    if component_ref.is_none() && is_presented.is_none() {
+        return Err(CompileError::new(
+            span,
+            "BottomSheet requires either `ref` or `isPresented`",
+        ));
+    }
     let content_padding = args
         .remove("contentPadding")
         .map(|value| number_value(&value, "BottomSheet contentPadding"))
@@ -107,6 +129,7 @@ pub(super) fn lower_bottom_sheet_component(
     let lowered_children = lower_nodes(children, &sheet_cx)?;
     Ok(Node::BottomSheet {
         component_ref,
+        is_presented,
         content_sized,
         content_padding,
         corner_radius,

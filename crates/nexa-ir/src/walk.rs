@@ -9,6 +9,91 @@ use crate::{
 };
 
 /// Visits IR nodes and expressions in preorder without building an intermediate tree.
+fn walk_navigation_title_config(
+    config: &crate::NavigationTitleConfig,
+    visit_node: &mut impl FnMut(&Node),
+    visit_expression: &mut impl FnMut(&Expr),
+) {
+    for expr in [
+        config.title.as_ref(),
+        config.subtitle.as_ref(),
+        config.search_prompt.as_ref(),
+        config.back_title.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk_expression(expr, visit_expression);
+    }
+    for color in [config.background.as_ref(), config.tint.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let crate::ColorExpression::Dynamic(expr) = color {
+            walk_expression(expr, visit_expression);
+        }
+    }
+    walk_ir(&config.custom_content, visit_node, visit_expression);
+    walk_ir(&config.toolbars, visit_node, visit_expression);
+}
+
+fn visit_navigation_title_config<V: IrVisitor>(
+    config: &crate::NavigationTitleConfig,
+    visitor: &mut V,
+) {
+    for expr in [
+        config.title.as_ref(),
+        config.subtitle.as_ref(),
+        config.search_prompt.as_ref(),
+        config.back_title.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visitor.visit_expr(expr);
+    }
+    for color in [config.background.as_ref(), config.tint.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let crate::ColorExpression::Dynamic(expr) = color {
+            visitor.visit_expr(expr);
+        }
+    }
+    visitor.visit_nodes(&config.custom_content);
+    visitor.visit_nodes(&config.toolbars);
+}
+
+fn fold_navigation_title_config<F: IrFolder>(
+    config: crate::NavigationTitleConfig,
+    folder: &mut F,
+) -> crate::NavigationTitleConfig {
+    crate::NavigationTitleConfig {
+        title: config.title.map(|expr| folder.fold_expr(expr)),
+        subtitle: config.subtitle.map(|expr| folder.fold_expr(expr)),
+        mode: config.mode,
+        alignment: config.alignment,
+        searchable: config.searchable,
+        search_prompt: config.search_prompt.map(|expr| folder.fold_expr(expr)),
+        hide_back_button: config.hide_back_button,
+        back_title: config.back_title.map(|expr| folder.fold_expr(expr)),
+        background: config.background.map(|color| match color {
+            crate::ColorExpression::Dynamic(expr) => {
+                crate::ColorExpression::Dynamic(Box::new(folder.fold_expr(*expr)))
+            }
+            other => other,
+        }),
+        tint: config.tint.map(|color| match color {
+            crate::ColorExpression::Dynamic(expr) => {
+                crate::ColorExpression::Dynamic(Box::new(folder.fold_expr(*expr)))
+            }
+            other => other,
+        }),
+        custom_content: folder.fold_nodes(config.custom_content),
+        toolbars: folder.fold_nodes(config.toolbars),
+    }
+}
+
 pub fn walk_ir(
     nodes: &[Node],
     visit_node: &mut impl FnMut(&Node),
@@ -43,6 +128,9 @@ pub fn walk_ir(
             }
             Node::Form { children, .. } | Node::Toolbar { children, .. } => {
                 walk_ir(children, visit_node, visit_expression)
+            }
+            Node::NavigationTitle(config) => {
+                walk_navigation_title_config(config, visit_node, visit_expression);
             }
             Node::KeyboardAware {
                 children,
@@ -128,7 +216,9 @@ pub fn walk_ir(
                 children,
                 ..
             } => {
-                walk_expression(component_ref, visit_expression);
+                if let Some(component_ref) = component_ref {
+                    walk_expression(component_ref, visit_expression);
+                }
                 if let Some(crate::ColorExpression::Dynamic(color)) = background_color {
                     walk_expression(color, visit_expression);
                 }
@@ -222,6 +312,8 @@ pub fn walk_ir(
             }
             Node::OnAppear { actions, .. }
             | Node::OnDisappear { actions }
+            | Node::OnFocus { actions }
+            | Node::OnBlur { actions }
             | Node::OnActive { actions }
             | Node::OnInactive { actions }
             | Node::OnBackground { actions } => walk_actions(actions, visit_expression),
@@ -235,8 +327,17 @@ pub fn walk_ir(
                     walk_expression(color, visit_expression);
                 }
                 for tab in tabs {
+                    if let Some(label_expr) = &tab.label_expr {
+                        walk_expression(label_expr, visit_expression);
+                    }
                     if let Some(icon) = &tab.icon {
                         walk_expression(icon, visit_expression);
+                    }
+                    if let Some(badge_expr) = &tab.badge_expr {
+                        walk_expression(badge_expr, visit_expression);
+                    }
+                    if let Some(nav_title) = &tab.navigation_title {
+                        walk_navigation_title_config(nav_title, visit_node, visit_expression);
                     }
                     walk_ir(&tab.children, visit_node, visit_expression);
                 }
@@ -276,6 +377,14 @@ pub fn walk_ir(
                     walk_ir(swipe_actions, visit_node, visit_expression);
                 }
                 walk_ir(plan.children(), visit_node, visit_expression);
+            }
+            Node::ForEach {
+                collection,
+                children,
+                ..
+            } => {
+                walk_expression(collection, visit_expression);
+                walk_ir(children, visit_node, visit_expression);
             }
             Node::If {
                 condition,
@@ -619,11 +728,18 @@ pub fn walk_ir(
             Node::Shape {
                 width_expression,
                 height_expression,
+                offset_x_expression,
+                offset_y_expression,
                 ..
             } => {
-                for expression in [width_expression.as_ref(), height_expression.as_ref()]
-                    .into_iter()
-                    .flatten()
+                for expression in [
+                    width_expression.as_ref(),
+                    height_expression.as_ref(),
+                    offset_x_expression.as_ref(),
+                    offset_y_expression.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
                 {
                     walk_expression(expression, visit_expression);
                 }
@@ -728,6 +844,8 @@ pub fn walk_callback_actions(nodes: &[Node], visit: &mut impl FnMut(&[Action])) 
             let actions = match node {
                 Node::OnAppear { actions, .. }
                 | Node::OnDisappear { actions }
+                | Node::OnFocus { actions }
+                | Node::OnBlur { actions }
                 | Node::OnActive { actions }
                 | Node::OnInactive { actions }
                 | Node::OnBackground { actions }
@@ -769,6 +887,15 @@ pub fn walk_callback_actions(nodes: &[Node], visit: &mut impl FnMut(&[Action])) 
                     None
                 }
                 Node::RefreshControl { actions, .. } => Some(actions.as_slice()),
+                Node::KeyboardAware {
+                    on_show, on_hide, ..
+                } => {
+                    for handler in [on_show, on_hide].into_iter().flatten() {
+                        visit(&handler.actions);
+                        walk_nested_callback_actions(&handler.actions, visit);
+                    }
+                    None
+                }
                 Node::BottomSheet { on_dismiss, .. } => Some(on_dismiss.as_slice()),
                 Node::FastList { plan } => {
                     if let Some(actions) = plan.on_end_reached() {
@@ -850,6 +977,7 @@ fn walk_nested_callback_actions(actions: &[Action], visit: &mut impl FnMut(&[Act
             Action::Expression(_)
             | Action::NavigationPush { .. }
             | Action::NavigationBack
+            | Action::NavigationBackWithResult { .. }
             | Action::NavigationCommand(_)
             | Action::Let { .. }
             | Action::Return { .. }
@@ -1046,6 +1174,7 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
         | Expr::ScreenWidth
         | Expr::ScreenHeight
         | Expr::SystemInset(_)
+        | Expr::NavigationCanGoBack
         | Expr::This(_) => {}
         Expr::Icon(spec) => {
             if let Some(crate::ColorExpression::Dynamic(color)) = &spec.color {
@@ -1055,6 +1184,11 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
                 if let crate::ColorExpression::Dynamic(color) = layer_color {
                     walk_expression(color, visit);
                 }
+            }
+        }
+        Expr::NavigationPushForResult { arguments, .. } => {
+            for argument in arguments {
+                walk_expression(argument, visit);
             }
         }
         Expr::IconWith {
@@ -1221,6 +1355,7 @@ fn walk_action_expressions(
                 }
             }
             Action::NavigationBack => {}
+            Action::NavigationBackWithResult { value } => walk_expression(value, visit),
             Action::NavigationCommand(cmd) => match cmd.as_ref() {
                 crate::NavigationCommand::Push { arguments, .. }
                 | crate::NavigationCommand::ReplaceTop { arguments, .. }
@@ -1229,6 +1364,8 @@ fn walk_action_expressions(
                         walk_expression(argument, visit);
                     }
                 }
+                crate::NavigationCommand::PopCount { count, .. } => walk_expression(count, visit),
+                crate::NavigationCommand::SelectTabIndex { index } => walk_expression(index, visit),
                 _ => {}
             },
             Action::Let { value, .. } | Action::Return { value } => walk_expression(value, visit),
@@ -1342,6 +1479,7 @@ pub fn walk_action_tree(actions: &[Action], visit: &mut impl FnMut(&Action)) {
             Action::Expression(_)
             | Action::NavigationPush { .. }
             | Action::NavigationBack
+            | Action::NavigationBackWithResult { .. }
             | Action::NavigationCommand(_)
             | Action::Let { .. }
             | Action::Return { .. }
@@ -1505,9 +1643,20 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             }
             visitor.visit_nodes(std::slice::from_ref(child.as_ref()));
         }
+        Node::ForEach {
+            collection,
+            children,
+            ..
+        } => {
+            visitor.visit_expr(collection);
+            visitor.visit_nodes(children);
+        }
         Node::Form { children, .. }
         | Node::Toolbar { children, .. }
         | Node::Dialog { children, .. } => visitor.visit_nodes(children),
+        Node::NavigationTitle(config) => {
+            visit_navigation_title_config(config, visitor);
+        }
         Node::KeyboardAware {
             children,
             toolbar,
@@ -1576,7 +1725,9 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             children,
             ..
         } => {
-            visitor.visit_expr(component_ref);
+            if let Some(component_ref) = component_ref {
+                visitor.visit_expr(component_ref);
+            }
             if let Some(crate::ColorExpression::Dynamic(color)) = background_color {
                 visitor.visit_expr(color);
             }
@@ -1671,6 +1822,8 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
         }
         Node::OnAppear { actions, .. }
         | Node::OnDisappear { actions }
+        | Node::OnFocus { actions }
+        | Node::OnBlur { actions }
         | Node::OnActive { actions }
         | Node::OnInactive { actions }
         | Node::OnBackground { actions } => visitor.visit_actions(actions),
@@ -1684,8 +1837,17 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visitor.visit_expr(color);
             }
             for tab in tabs {
+                if let Some(label_expr) = &tab.label_expr {
+                    walk_expression(label_expr, &mut |expression| visitor.visit_expr(expression));
+                }
                 if let Some(icon) = &tab.icon {
                     walk_expression(icon, &mut |expression| visitor.visit_expr(expression));
+                }
+                if let Some(badge_expr) = &tab.badge_expr {
+                    walk_expression(badge_expr, &mut |expression| visitor.visit_expr(expression));
+                }
+                if let Some(nav_title) = &tab.navigation_title {
+                    visit_navigation_title_config(nav_title, visitor);
                 }
                 visitor.visit_nodes(&tab.children);
             }
@@ -2081,11 +2243,18 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
         Node::Shape {
             width_expression,
             height_expression,
+            offset_x_expression,
+            offset_y_expression,
             ..
         } => {
-            for expression in [width_expression.as_ref(), height_expression.as_ref()]
-                .into_iter()
-                .flatten()
+            for expression in [
+                width_expression.as_ref(),
+                height_expression.as_ref(),
+                offset_x_expression.as_ref(),
+                offset_y_expression.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 visitor.visit_expr(expression);
             }
@@ -2314,10 +2483,16 @@ pub fn walk_expr_children<V: IrVisitor>(expr: &Expr, visitor: &mut V) {
         | Expr::ScreenWidth
         | Expr::ScreenHeight
         | Expr::SystemInset(_)
+        | Expr::NavigationCanGoBack
         | Expr::This(_) => {}
         Expr::Icon(spec) => {
             if let Some(crate::ColorExpression::Dynamic(color)) = &spec.color {
                 visitor.visit_expr(color);
+            }
+        }
+        Expr::NavigationPushForResult { arguments, .. } => {
+            for argument in arguments {
+                visitor.visit_expr(argument);
             }
         }
         Expr::IconWith { base, color, .. } => {
@@ -2338,6 +2513,7 @@ pub fn walk_action_children<V: IrVisitor>(action: &Action, visitor: &mut V) {
             }
         }
         Action::NavigationBack => {}
+        Action::NavigationBackWithResult { value } => visitor.visit_expr(value),
         Action::NavigationCommand(cmd) => match cmd.as_ref() {
             crate::NavigationCommand::Push { arguments, .. }
             | crate::NavigationCommand::ReplaceTop { arguments, .. }
@@ -2346,6 +2522,8 @@ pub fn walk_action_children<V: IrVisitor>(action: &Action, visitor: &mut V) {
                     visitor.visit_expr(argument);
                 }
             }
+            crate::NavigationCommand::PopCount { count, .. } => visitor.visit_expr(count),
+            crate::NavigationCommand::SelectTabIndex { index } => visitor.visit_expr(index),
             _ => {}
         },
         Action::Let { value, .. } | Action::Return { value } => visitor.visit_expr(value),
@@ -2414,6 +2592,17 @@ pub fn walk_action_children<V: IrVisitor>(action: &Action, visitor: &mut V) {
 
 pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Node> {
     match node {
+        Node::ForEach {
+            collection,
+            item,
+            index,
+            children,
+        } => Some(Node::ForEach {
+            collection: folder.fold_expr(collection),
+            item,
+            index,
+            children: folder.fold_nodes(children),
+        }),
         Node::ViewInsets {
             mut padding,
             mut margin,
@@ -2565,6 +2754,9 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             placement,
             children: folder.fold_nodes(children),
         }),
+        Node::NavigationTitle(config) => Some(Node::NavigationTitle(Box::new(
+            fold_navigation_title_config(*config, folder),
+        ))),
         Node::KeyboardAware {
             dismiss,
             behavior,
@@ -2594,6 +2786,7 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
         }),
         Node::BottomSheet {
             component_ref,
+            is_presented,
             content_sized,
             content_padding,
             corner_radius,
@@ -2608,7 +2801,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             on_dismiss,
             children,
         } => Some(Node::BottomSheet {
-            component_ref: folder.fold_expr(component_ref),
+            component_ref: component_ref.map(|expr| folder.fold_expr(expr)),
+            is_presented,
             content_sized,
             content_padding,
             corner_radius,
@@ -2680,6 +2874,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             destination,
             arguments,
             guard,
+            presentation,
+            detents,
             children,
         } => Some(Node::NavigationLink {
             destination,
@@ -2688,6 +2884,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
                 .map(|arg| folder.fold_expr(arg))
                 .collect(),
             guard: guard.map(|g| folder.fold_expr(g)),
+            presentation,
+            detents,
             children: folder.fold_nodes(children),
         }),
         Node::NavigationSplitView {
@@ -2731,6 +2929,12 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
         Node::OnDisappear { actions } => Some(Node::OnDisappear {
             actions: folder.fold_actions(actions),
         }),
+        Node::OnFocus { actions } => Some(Node::OnFocus {
+            actions: folder.fold_actions(actions),
+        }),
+        Node::OnBlur { actions } => Some(Node::OnBlur {
+            actions: folder.fold_actions(actions),
+        }),
         Node::OnActive { actions } => Some(Node::OnActive {
             actions: folder.fold_actions(actions),
         }),
@@ -2743,6 +2947,9 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
         Node::AppBottomBar {
             state,
             tint,
+            hide_when_pushed,
+            reselect_to_root,
+            minimize_on_scroll,
             tabs,
             custom_bar,
         } => Some(Node::AppBottomBar {
@@ -2753,19 +2960,23 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
                 }
                 other => other,
             }),
+            hide_when_pushed,
+            reselect_to_root,
+            minimize_on_scroll,
             tabs: tabs
                 .into_iter()
                 .map(|tab| BottomBarTab {
                     index: tab.index,
                     label: tab.label,
+                    label_expr: tab.label_expr.map(|expr| folder.fold_expr(expr)),
                     comment: tab.comment,
                     icon: tab.icon.map(|icon| folder.fold_expr(icon)),
                     badge: tab.badge,
+                    badge_expr: tab.badge_expr.map(|expr| folder.fold_expr(expr)),
                     role: tab.role,
-                    navigation_title: tab.navigation_title,
-                    large_title: tab.large_title,
-                    search_state: tab.search_state,
-                    search_prompt: tab.search_prompt,
+                    navigation_title: tab
+                        .navigation_title
+                        .map(|config| fold_navigation_title_config(config, folder)),
                     children: folder.fold_nodes(tab.children),
                 })
                 .collect(),
@@ -3158,6 +3369,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             fill,
             width_expression,
             height_expression,
+            offset_x_expression,
+            offset_y_expression,
             measurement,
             animation,
         } => Some(Node::Shape {
@@ -3167,6 +3380,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             fill,
             width_expression: width_expression.map(|expression| folder.fold_expr(expression)),
             height_expression: height_expression.map(|expression| folder.fold_expr(expression)),
+            offset_x_expression: offset_x_expression.map(|expression| folder.fold_expr(expression)),
+            offset_y_expression: offset_y_expression.map(|expression| folder.fold_expr(expression)),
             measurement,
             animation,
         }),
@@ -3706,6 +3921,7 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
         | Expr::ScreenWidth
         | Expr::ScreenHeight
         | Expr::SystemInset(_)
+        | Expr::NavigationCanGoBack
         | Expr::This(_) => expr,
         Expr::Icon(mut spec) => {
             spec.color = spec.color.map(|color| fold_color_expression(color, folder));
@@ -3716,6 +3932,18 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
                 .collect();
             Expr::Icon(spec)
         }
+        Expr::NavigationPushForResult {
+            destination,
+            arguments,
+            result_type,
+        } => Expr::NavigationPushForResult {
+            destination,
+            arguments: arguments
+                .into_iter()
+                .map(|arg| folder.fold_expr(arg))
+                .collect(),
+            result_type,
+        },
         Expr::IconWith {
             base,
             description,
@@ -3741,19 +3969,28 @@ pub fn fold_action_children<F: IrFolder>(action: Action, folder: &mut F) -> Opti
         Action::NavigationPush {
             destination,
             arguments,
+            presentation,
+            detents,
         } => Some(Action::NavigationPush {
             destination,
             arguments: arguments
                 .into_iter()
                 .map(|argument| folder.fold_expr(argument))
                 .collect(),
+            presentation,
+            detents,
         }),
         Action::NavigationBack => Some(Action::NavigationBack),
+        Action::NavigationBackWithResult { value } => Some(Action::NavigationBackWithResult {
+            value: folder.fold_expr(value),
+        }),
         Action::NavigationCommand(cmd) => match *cmd {
             crate::NavigationCommand::Push {
                 navigator,
                 route,
                 arguments,
+                presentation,
+                detents,
             } => Some(Action::NavigationCommand(Box::new(
                 crate::NavigationCommand::Push {
                     navigator,
@@ -3762,6 +3999,8 @@ pub fn fold_action_children<F: IrFolder>(action: Action, folder: &mut F) -> Opti
                         .into_iter()
                         .map(|arg| folder.fold_expr(arg))
                         .collect(),
+                    presentation,
+                    detents,
                 },
             ))),
             crate::NavigationCommand::ReplaceTop {
@@ -3792,6 +4031,17 @@ pub fn fold_action_children<F: IrFolder>(action: Action, folder: &mut F) -> Opti
                         .collect(),
                 },
             ))),
+            crate::NavigationCommand::PopCount { navigator, count } => Some(
+                Action::NavigationCommand(Box::new(crate::NavigationCommand::PopCount {
+                    navigator,
+                    count: folder.fold_expr(count),
+                })),
+            ),
+            crate::NavigationCommand::SelectTabIndex { index } => Some(Action::NavigationCommand(
+                Box::new(crate::NavigationCommand::SelectTabIndex {
+                    index: folder.fold_expr(index),
+                }),
+            )),
             other => Some(Action::NavigationCommand(Box::new(other))),
         },
         Action::Let { name, ty, value } => Some(Action::Let {

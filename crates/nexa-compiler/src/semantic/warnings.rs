@@ -848,7 +848,7 @@ fn walk_invocation(
                         walk_child_nodes(custom_bar, names, used, target, file, warnings);
                     }
                 }
-                ast::ChildBody::Rows(rows) => {
+                ast::ChildBody::Rows(rows) | ast::ChildBody::ForEachRows(rows) => {
                     walk_child_nodes(&rows.children, names, used, target, file, warnings)
                 }
                 ast::ChildBody::SplitPanes { sidebar, detail } => {
@@ -1227,12 +1227,10 @@ fn expression_references_name(expression: &ast::Expr, name: &str) -> bool {
             positional,
             arguments,
             ..
-        } => {
-            positional
-                .iter()
-                .chain(arguments.values())
-                .any(|argument| expression_references_name(argument, name))
-        }
+        } => positional
+            .iter()
+            .chain(arguments.values())
+            .any(|argument| expression_references_name(argument, name)),
         ast::Expr::MethodCall {
             base,
             arguments,

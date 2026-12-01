@@ -182,16 +182,52 @@ pub struct ComponentParameter {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NavigationTitleConfig {
+    #[serde(default)]
+    pub title: Option<Expr>,
+    #[serde(default)]
+    pub subtitle: Option<Expr>,
+    #[serde(default)]
+    pub mode: Option<NavigationTitleMode>,
+    #[serde(default)]
+    pub alignment: Option<NavigationTitleAlignment>,
+    #[serde(default)]
+    pub searchable: Option<String>,
+    #[serde(default)]
+    pub search_prompt: Option<Expr>,
+    #[serde(default)]
+    pub hide_back_button: bool,
+    #[serde(default)]
+    pub back_title: Option<Expr>,
+    #[serde(default)]
+    pub background: Option<ColorExpression>,
+    #[serde(default)]
+    pub tint: Option<ColorExpression>,
+    #[serde(default)]
+    pub custom_content: Vec<Node>,
+    #[serde(default)]
+    pub toolbars: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Screen {
     pub id: ScreenId,
     pub name: String,
     pub parameters: Vec<FunctionParameter>,
+    #[serde(default)]
+    pub return_type: Option<Type>,
     pub states: Vec<State>,
     pub body: Vec<Node>,
     pub status_bar: Option<StatusBarConfig>,
     pub on_appear: Option<Vec<Action>>,
     pub on_appear_async: bool,
     pub on_disappear: Option<Vec<Action>>,
+    #[serde(default)]
+    pub on_focus: Option<Vec<Action>>,
+    #[serde(default)]
+    pub on_blur: Option<Vec<Action>>,
+    #[serde(default)]
+    pub navigation_title: Option<NavigationTitleConfig>,
 }
 
 /// Typed, platform-neutral widget UI and immutable timeline entry shape.
@@ -254,6 +290,8 @@ pub struct State {
     pub ty: Type,
     pub initial: Expr,
     pub mutable: bool,
+    #[serde(default)]
+    pub derived: bool,
 }
 
 impl State {
@@ -723,6 +761,12 @@ pub enum Expr {
     ScreenWidth,
     ScreenHeight,
     SystemInset(adaptive_layout::LayoutEdge),
+    NavigationCanGoBack,
+    NavigationPushForResult {
+        destination: ScreenId,
+        arguments: Vec<Expr>,
+        result_type: Type,
+    },
 }
 
 /// A typed width or height relative to the nearest parent or app window.
@@ -745,6 +789,14 @@ pub struct EdgeInsets {
     pub bottom: Option<Box<Expr>>,
     pub leading: Option<Box<Expr>>,
     pub trailing: Option<Box<Expr>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigationPresentation {
+    #[default]
+    Card,
+    Sheet,
+    FullScreen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,6 +906,13 @@ pub enum Node {
     OnDisappear {
         actions: Vec<Action>,
     },
+    OnFocus {
+        actions: Vec<Action>,
+    },
+    OnBlur {
+        actions: Vec<Action>,
+    },
+    NavigationTitle(Box<NavigationTitleConfig>),
     OnActive {
         actions: Vec<Action>,
     },
@@ -946,6 +1005,10 @@ pub enum Node {
         width_expression: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_expression: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_x_expression: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_y_expression: Option<Expr>,
         #[serde(default, skip_serializing_if = "ShapeMeasurement::is_none")]
         measurement: ShapeMeasurement,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1183,6 +1246,10 @@ pub enum Node {
         destination: ScreenId,
         arguments: Vec<Expr>,
         guard: Option<Expr>,
+        #[serde(default)]
+        presentation: NavigationPresentation,
+        #[serde(default)]
+        detents: Vec<f32>,
         children: Vec<Node>,
     },
     Link {
@@ -1222,7 +1289,10 @@ pub enum Node {
         children: Vec<Node>,
     },
     BottomSheet {
-        component_ref: Expr,
+        #[serde(default)]
+        component_ref: Option<Expr>,
+        #[serde(default)]
+        is_presented: Option<String>,
         /// Sizes the sheet to its laid-out content instead of using fractional detents.
         #[serde(default)]
         content_sized: bool,
@@ -1280,6 +1350,12 @@ pub enum Node {
     AppBottomBar {
         state: String,
         tint: Option<ColorExpression>,
+        #[serde(default)]
+        hide_when_pushed: bool,
+        #[serde(default = "default_true")]
+        reselect_to_root: bool,
+        #[serde(default)]
+        minimize_on_scroll: bool,
         tabs: Vec<BottomBarTab>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         custom_bar: Option<Vec<Node>>,
@@ -1290,6 +1366,13 @@ pub enum Node {
     },
     Toolbar {
         placement: ToolbarPlacement,
+        children: Vec<Node>,
+    },
+    /// Repeats statically typed native child views over a dynamic array.
+    ForEach {
+        collection: Expr,
+        item: String,
+        index: String,
         children: Vec<Node>,
     },
     FastList {
@@ -1391,22 +1474,17 @@ pub struct BottomBarTab {
     pub index: i32,
     pub label: String,
     #[serde(default)]
+    pub label_expr: Option<Expr>,
+    #[serde(default)]
     pub comment: Option<String>,
     pub icon: Option<Expr>,
     pub badge: Option<String>,
+    #[serde(default)]
+    pub badge_expr: Option<Expr>,
     pub role: Option<String>,
-    /// Optional native navigation title for this destination.
+    /// Optional `NavigationTitle` configuration declared inside this tab.
     #[serde(default)]
-    pub navigation_title: Option<String>,
-    /// Use the native large title presentation when a navigation title exists.
-    #[serde(default)]
-    pub large_title: bool,
-    /// Mutable string state bound to the search field rendered for this tab.
-    #[serde(default)]
-    pub search_state: Option<String>,
-    /// Native navigation search prompt.
-    #[serde(default)]
-    pub search_prompt: Option<String>,
+    pub navigation_title: Option<NavigationTitleConfig>,
     pub children: Vec<Node>,
 }
 
@@ -2410,9 +2488,17 @@ pub enum Action {
     NavigationPush {
         destination: ScreenId,
         arguments: Vec<Expr>,
+        #[serde(default)]
+        presentation: NavigationPresentation,
+        #[serde(default)]
+        detents: Vec<f32>,
     },
     /// Returns to the previous route when the current screen has one.
     NavigationBack,
+    /// Returns a typed result from a screen to the awaiting caller and pops/dismisses.
+    NavigationBackWithResult {
+        value: Expr,
+    },
     /// Canonical Navigation v2 command.
     NavigationCommand(Box<NavigationCommand>),
     /// Immutable binding scoped to the current action block.
@@ -2586,6 +2672,7 @@ mod state_tests {
                 is_constructor: true,
             },
             mutable: false,
+            derived: false,
         };
 
         assert!(binding.is_native_class_instance_binding());
@@ -2609,6 +2696,7 @@ mod state_tests {
                 is_constructor: true,
             },
             mutable: true,
+            derived: false,
         };
 
         assert!(binding.is_native_class_constructor_binding());
@@ -2628,6 +2716,7 @@ mod state_tests {
                 case_name: "idle".to_owned(),
             },
             mutable: false,
+            derived: false,
         };
 
         assert!(!binding.is_native_class_instance_binding());
@@ -2652,6 +2741,7 @@ mod state_tests {
                 is_constructor: true,
             },
             mutable: false,
+            derived: false,
         };
 
         assert!(binding.is_native_class_instance_binding());

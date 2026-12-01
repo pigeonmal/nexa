@@ -131,6 +131,7 @@ private final class NexaImageLoader {
     }
 
     func image(for url: URL, height: Int = nexaImagePixelLimit) async throws -> NexaLoadedImage {
+        try Task.checkCancellation()
         if let cached = cache.object(forKey: cacheKey(url: url, height: height)) {
             return .staticImage(cached)
         }

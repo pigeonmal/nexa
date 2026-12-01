@@ -71,6 +71,29 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
         Expr::ScreenHeight => {
             "LocalNexaWindowMetrics.current.viewportHeightDp.toDouble()".to_owned()
         }
+        Expr::NavigationCanGoBack => "(navController.previousBackStackEntry != null)".to_owned(),
+        Expr::NavigationPushForResult {
+            destination,
+            arguments,
+            result_type,
+        } => {
+            let route_id = nexa_codegen::names::navigation_route_name(*destination);
+            let target_type = crate::generator::engine::types::kotlin_type(result_type);
+            let mut route_expr = format!("\"{route_id}\"");
+            if !arguments.is_empty() {
+                if arguments.len() == 1 && !matches!(result_type, Type::Void) {
+                    // Use the same route_value convention: check if non-scalar or scalar
+                }
+                for arg in arguments {
+                    route_expr.push_str(" + \"/\" + android.net.Uri.encode((");
+                    route_expr.push_str(&render(arg));
+                    route_expr.push_str(").toString())");
+                }
+            }
+            format!(
+                "run {{ val nexaResultId = java.util.UUID.randomUUID().toString(); val nexaDeferred = NexaNavigationResultRegistry.register(nexaResultId); navController.navigate({route_expr} + \"?__nexaResultId=\" + nexaResultId); (nexaDeferred.await() as? {target_type}) }}"
+            )
+        }
         Expr::SystemInset(edge) => format!(
             "LocalNexaWindowMetrics.current.systemInset(NexaSafeAreaEdge.{}, androidx.compose.ui.platform.LocalLayoutDirection.current).value.toDouble()",
             match edge {

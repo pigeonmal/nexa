@@ -19,6 +19,7 @@ skip_aot=${NEXA_PARITY_SKIP_AOT:-0}
 reuse_project=${NEXA_PARITY_REUSE_PROJECT:-0}
 modal_only=${NEXA_PARITY_ANDROID_MODAL_ONLY:-0}
 navigation_only=${NEXA_PARITY_NAVIGATION_ONLY:-0}
+export NEXA_DEV_FRAME_FENCE=${NEXA_DEV_FRAME_FENCE:-1}
 parity_phases=(initial toolbar button switch text-entry controls-scroll-3 controls-scroll-5 navigation navigation-nested navigation-pop navigation-root-restored style-layout style-typography style-button style-button-interaction style-input style-images style-pressable pressable-long large-sheet lists lists-refresh lists-scroll-1 lists-scroll-3 list-parameters list-parameters-next workspace pages pages-next bottom-sheet dialog confirmation)
 if [[ "$navigation_only" == 1 ]]; then
     parity_phases=(navigation navigation-nested navigation-pop navigation-root-restored)
@@ -55,8 +56,9 @@ if int(match.group(2)) < 24:
     config.write_text(source[:match.start(2)] + "24" + source[match.end(2):])
 PY
     cp "$script_dir/fixtures/render_parity.nx" "$project/App.nx"
-    mkdir -p "$project/assets/images"
+    mkdir -p "$project/assets/images" "$project/assets/fonts"
     cp "$script_dir/fixtures/parity_sample.png" "$project/assets/images/parity_sample.png"
+    cp "$script_dir/../examples/component-parity/assets/fonts/"gilroy_*.ttf "$project/assets/fonts/"
 fi
 if [[ "$reuse_project" == 1 && ( ! -f "$project/App.nx" || ! -f "$project/nexa.config.nx" ) ]]; then
     echo "NEXA_PARITY_REUSE_PROJECT=1 requires a prepared parity project: $project" >&2
@@ -121,6 +123,35 @@ android_dump_hierarchy() {
     return 1
 }
 
+android_xml_has_visible_label() {
+    local xml=$1
+    local label=$2
+    python3 - "$xml" "$label" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+label = sys.argv[2]
+screen = root.find(".//node")
+screen_bounds = screen.attrib.get("bounds", "") if screen is not None else ""
+screen_match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", screen_bounds)
+screen_width = int(screen_match.group(3)) if screen_match else 0
+screen_height = int(screen_match.group(4)) if screen_match else 0
+
+for node in root.iter("node"):
+    if node.attrib.get("text") != label and node.attrib.get("content-desc") != label:
+        continue
+    match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.attrib.get("bounds", ""))
+    if match is None:
+        continue
+    left, top, right, bottom = map(int, match.groups())
+    if right > left and bottom > top and right > 0 and bottom > 0 and left < screen_width and top < screen_height:
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 wait_for_dev_log() {
     local expected=$1
     for _ in $(seq 1 240); do
@@ -150,14 +181,21 @@ capture_ios() {
         test_filter=(-only-testing:NexaRenderParityTests/NexaRenderParityTests/testNavigationScreenTransitions)
     fi
 
+    rm -rf "$result_bundle"
     cp "$script_dir/ios-render-parity-ui.swift" "$test_source"
     test_runner_bundle_id=$(ruby "$script_dir/add-ios-ui-test-target.rb" \
         "$ios_project" NexaRenderParityTests.swift "$test_name")
-    xcodebuild test -project "$ios_project" -scheme "$test_name" \
-        -destination "platform=iOS Simulator,id=$simulator_id" \
-        -derivedDataPath "$output/ios-simulator-derived" \
-        -resultBundlePath "$result_bundle" "${test_filter[@]}" CODE_SIGNING_ALLOWED=NO \
-        >"$artifacts/$variant.xcodebuild.log" 2>&1 || {
+    if [[ "$navigation_only" == 1 ]]; then
+        xcodebuild test -project "$ios_project" -scheme "$test_name" \
+            -destination "platform=iOS Simulator,id=$simulator_id" \
+            -derivedDataPath "$output/ios-simulator-derived" \
+            -resultBundlePath "$result_bundle" "${test_filter[@]}" CODE_SIGNING_ALLOWED=NO
+    else
+        xcodebuild test -project "$ios_project" -scheme "$test_name" \
+            -destination "platform=iOS Simulator,id=$simulator_id" \
+            -derivedDataPath "$output/ios-simulator-derived" \
+            -resultBundlePath "$result_bundle" CODE_SIGNING_ALLOWED=NO
+    fi >"$artifacts/$variant.xcodebuild.log" 2>&1 || {
             tail -n 100 "$artifacts/$variant.xcodebuild.log" >&2
             return 1
         }
@@ -296,7 +334,7 @@ android_scroll_to_label() {
     local xml="$project/build/android-current.xml"
     for _ in $(seq 1 24); do
         android_dump_hierarchy "$xml"
-        if grep -Fq "text=\"$label\"" "$xml" || grep -Fq "content-desc=\"$label\"" "$xml"; then
+        if android_xml_has_visible_label "$xml" "$label"; then
             return 0
         fi
         if [[ "$direction" == down ]]; then
@@ -410,10 +448,12 @@ run_android_interactions() {
     android_scroll_to_label "Open text input screen" down
     android_tap_label "Open text input screen"
     android_tap_label "Task title"
+    sleep 0.5
     adb shell input text NexaParity
-    adb shell input keyevent 4
     android_wait_for_text "Title: NexaParity"
     capture_android_phase "$variant" text-entry
+    android_tap_label "Dismiss keyboard"
+    sleep 0.5
     android_tap_label "Back to previous screen"
     android_swipe up
     android_swipe up
@@ -480,7 +520,8 @@ run_android_interactions() {
     android_tap_label "Controls"
     android_scroll_to_label "Open style parameters"
     android_tap_label "Open style parameters"
-    android_wait_for_text "Column style parameters"
+    android_wait_for_text "Text input parameters"
+    android_scroll_to_label "Column style parameters" down
     capture_android_phase "$variant" style-layout
     android_scroll_to_label "Typography style parameters"
     android_align_label_y "Typography style parameters" 400
@@ -636,7 +677,7 @@ if [[ "$platform" == ios ]]; then
     dev_pid=$!
     wait_for_dev_log "Nexa iOS dev runtime connected."
     wait_for_dev_log "Nexa iOS dev runtime applied module"
-    if [[ "${NEXA_DEV_FRAME_FENCE:-1}" == 1 ]]; then
+    if [[ "$NEXA_DEV_FRAME_FENCE" == 1 ]]; then
         wait_for_dev_log "Nexa iOS dev runtime presented frame"
     fi
     capture_ios dev
@@ -648,7 +689,7 @@ else
     dev_pid=$!
     wait_for_dev_log "Nexa Android dev runtime connected."
     wait_for_dev_log "Nexa Android dev runtime applied module"
-    if [[ "${NEXA_DEV_FRAME_FENCE:-1}" == 1 ]]; then
+    if [[ "$NEXA_DEV_FRAME_FENCE" == 1 ]]; then
         wait_for_dev_log "Nexa Android dev runtime presented frame"
     fi
     run_android_interactions dev

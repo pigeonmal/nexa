@@ -57,6 +57,21 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
         Expr::IsCompactHeight => "(nexaVerticalSizeClass == .compact)".to_owned(),
         Expr::ScreenWidth => "Double(nexaWindowMetrics.viewportSize.width)".to_owned(),
         Expr::ScreenHeight => "Double(nexaWindowMetrics.viewportSize.height)".to_owned(),
+        Expr::NavigationCanGoBack => "(!nexaNavigationPath.wrappedValue.isEmpty)".to_owned(),
+        Expr::NavigationPushForResult {
+            destination,
+            arguments,
+            result_type,
+        } => {
+            let route_case = nexa_codegen::names::navigation_case_name(*destination);
+            let mut values = vec!["nexaResultRouteId".to_owned()];
+            values.extend(arguments.iter().map(render));
+            let target_type = crate::generator::engine::types::swift_type(result_type);
+            format!(
+                "((await withCheckedContinuation {{ (nexaContinuation: CheckedContinuation<NexaNavigationResultBox, Never>) in let nexaResultRouteId = UUID(); NexaNavigationResultRegistry.shared.register(id: nexaResultRouteId, continuation: nexaContinuation); nexaNavigationPath.wrappedValue.append(NexaNavigationRoute.{route_case}({})) }}).value as? {target_type})",
+                values.join(", ")
+            )
+        }
         Expr::SystemInset(edge) => format!(
             "Double(nexaWindowMetrics.safeInsets.logical(layoutDirection).{})",
             match edge {
@@ -459,7 +474,9 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             format!("NexaPermissions.{method}({})", render(permission))
         }
         Expr::Await(value) => {
-            if value.is_throwing_call() {
+            if matches!(value.as_ref(), Expr::NavigationPushForResult { .. }) {
+                render(value)
+            } else if value.is_throwing_call() {
                 format!("(try await {})", render(value))
             } else {
                 format!("(await {})", render(value))

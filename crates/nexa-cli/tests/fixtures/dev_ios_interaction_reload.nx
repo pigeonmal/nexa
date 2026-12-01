@@ -35,13 +35,37 @@ app IosInteractionSmoke {
     }
 
     screen Details {
+        state picked: String = "No result"
+        NavigationTitle("Details") {
+            Toolbar(placement: Trailing) {
+                Button("Pick contact", style: Plain) {
+                    Task.launch(executor: TaskExecutor.Main) {
+                        let result = await Navigation.pushForResult(ContactPicker)
+                        picked = result ?? "Cancelled"
+                    }
+                }
+            }
+        }
         Column {
             Text("Details V1")
+            Text("Picked: $picked")
             Row(gap: 24) {
                 Text("Row Start")
                 Text("Row End")
             }
             Button("Go Home") { Navigation.back() }
+        }
+    }
+
+    screen ContactPicker -> String {
+        NavigationTitle("Contacts")
+        Column {
+            Button("Choose Alice") {
+                Navigation.back(result: "Alice")
+            }
+            Button("Cancel picking") {
+                Navigation.back()
+            }
         }
     }
 

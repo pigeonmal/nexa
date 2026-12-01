@@ -1339,11 +1339,19 @@ private fun nexaConstrainPickerTimestamp(
             val first = maxOf(minimum ?: Long.MIN_VALUE, dayStart.timeInMillis)
             val last = minOf(maximum ?: Long.MAX_VALUE, nextDay.timeInMillis - 1L)
             if (first > last) value
-            else nexaFloorToMinute(value, zone).coerceIn(nexaCeilToMinute(first, zone), nexaFloorToMinute(last, zone))
+            else nexaConstrainPickerMinute(value, first, last, zone)
         }
-        else -> nexaFloorToMinute(value, zone).coerceIn(
-            minimum?.let { nexaCeilToMinute(it, zone) } ?: Long.MIN_VALUE,
-            maximum?.let { nexaFloorToMinute(it, zone) } ?: Long.MAX_VALUE,
-        )
+        else -> nexaConstrainPickerMinute(value, minimum, maximum, zone)
     }
+}
+
+private fun nexaConstrainPickerMinute(
+    value: Long,
+    minimum: Long?,
+    maximum: Long?,
+    zone: java.util.TimeZone,
+): Long {
+    val lower = minimum?.let { nexaCeilToMinute(it, zone) } ?: Long.MIN_VALUE
+    val upper = maximum?.let { nexaFloorToMinute(it, zone) } ?: Long.MAX_VALUE
+    return if (lower <= upper) nexaFloorToMinute(value, zone).coerceIn(lower, upper) else value
 }

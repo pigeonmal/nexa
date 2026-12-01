@@ -13,7 +13,16 @@ pub(crate) fn render(module: &Module, out: &mut SourceWriter) {
 
 fn render_struct(declaration: &StructDecl, out: &mut SourceWriter) {
     let native_name = nexa_codegen::names::struct_name(&declaration.name);
-    out.push_str(&format!("struct {native_name}: Equatable, Sendable {{\n"));
+    let hashable = declaration
+        .fields
+        .iter()
+        .all(|field| is_swift_hashable(&field.ty));
+    let conformances = if hashable {
+        "Equatable, Hashable, Sendable"
+    } else {
+        "Equatable, Sendable"
+    };
+    out.push_str(&format!("struct {native_name}: {conformances} {{\n"));
     for field in &declaration.fields {
         out.push_str("    ");
         out.push_str(&format!(
@@ -23,4 +32,23 @@ fn render_struct(declaration: &StructDecl, out: &mut SourceWriter) {
         ));
     }
     out.push_str("}\n\n");
+}
+
+fn is_swift_hashable(ty: &nexa_ir::Type) -> bool {
+    match ty {
+        nexa_ir::Type::String
+        | nexa_ir::Type::Bytes
+        | nexa_ir::Type::Bool
+        | nexa_ir::Type::Numeric(_)
+        | nexa_ir::Type::Enum(_)
+        | nexa_ir::Type::Icon => true,
+        nexa_ir::Type::Optional(inner)
+        | nexa_ir::Type::Array(inner)
+        | nexa_ir::Type::Set(inner) => is_swift_hashable(inner),
+        nexa_ir::Type::Map(key, value) => is_swift_hashable(key) && is_swift_hashable(value),
+        nexa_ir::Type::Struct { fields, .. } => fields
+            .iter()
+            .all(|(_, field_ty)| is_swift_hashable(field_ty)),
+        _ => false,
+    }
 }

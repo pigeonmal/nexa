@@ -198,13 +198,13 @@ Reference: components.md#section
 
 ### `Shape`
 
-Draws a filled native shape at an explicit size
+Draws a filled native shape at an explicit size and position
 
-Signature: `Shape(shape, width, height, fill, animation:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:)`
+Signature: `Shape(shape, width, height, fill, offsetX:, offsetY:, animation:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:)`
 
 Required options: `shape`, `width`, `height`, `fill`
 
-Optional options: `animation`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
+Optional options: `offsetX`, `offsetY`, `animation`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
 
 Children: none
 
@@ -563,11 +563,11 @@ Reference: components.md#link
 
 Navigates to a declared screen destination
 
-Signature: `NavigationLink(destination, when:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
+Signature: `NavigationLink(destination, when:, presentation:, detents:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
 
 Required options: `destination`
 
-Optional options: `when`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
+Optional options: `when`, `presentation`, `detents`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
 
 Children: node block
 
@@ -606,6 +606,20 @@ Children: none
 Modifiers: none
 
 Reference: components.md#navigationstack--navigationlink
+
+### `NavigationTitle`
+
+Declares the native screen title, search bar, and nested toolbars
+
+Signature: `NavigationTitle(value?, comment:, subtitle:, mode:, alignment:, searchable:, searchPrompt:, hideBackButton:, backTitle:, background:, tint:) { ... }?` (parentheses optional)
+
+Optional options: `comment`, `subtitle`, `mode`, `alignment`, `searchable`, `searchPrompt`, `hideBackButton`, `backTitle`, `background`, `tint`
+
+Children: optional node block
+
+Modifiers: none
+
+Reference: components.md#navigationtitle
 
 ### `PagePager`
 
@@ -663,11 +677,35 @@ Modifiers: none
 
 Reference: state-and-navigation.md#4-lifecycle-hooks
 
+### `OnBlur`
+
+Lifecycle trigger executed when a screen stops being the active route
+
+Signature: `OnBlur { ... }` actions
+
+Children: action block
+
+Modifiers: none
+
+Reference: state-and-navigation.md#4-lifecycle-hooks
+
 ### `OnDisappear`
 
 Lifecycle trigger executed when the view disappears
 
 Signature: `OnDisappear { ... }` actions
+
+Children: action block
+
+Modifiers: none
+
+Reference: state-and-navigation.md#4-lifecycle-hooks
+
+### `OnFocus`
+
+Lifecycle trigger executed when a screen becomes the active route
+
+Signature: `OnFocus { ... }` actions
 
 Children: action block
 
@@ -721,9 +759,7 @@ Bottom tab bar bound to a selected-tab binding
 
 Signature: `AppBottomBar(selected:) { Tab(..) ... TabBar { ... }? }`
 
-Required options: `selected`
-
-Optional options: `tint`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
+Optional options: `selected`, `tint`, `hideWhenPushed`, `reselectToRoot`, `minimizeOnScroll`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
 
 Children: `Tab` destinations and an optional custom `TabBar` block
 
@@ -731,9 +767,23 @@ Modifiers: none
 
 Reference: components.md#appbottombar
 
+### `NavigationTitle`
+
+Declares the native screen title, search bar, and nested toolbars
+
+Signature: `NavigationTitle(value?, comment:, subtitle:, mode:, alignment:, searchable:, searchPrompt:, hideBackButton:, backTitle:, background:, tint:) { ... }?` (parentheses optional)
+
+Optional options: `comment`, `subtitle`, `mode`, `alignment`, `searchable`, `searchPrompt`, `hideBackButton`, `backTitle`, `background`, `tint`
+
+Children: optional node block
+
+Modifiers: none
+
+Reference: components.md#navigationtitle
+
 ### `Toolbar`
 
-Places native actions in a navigation toolbar
+Places native actions inside NavigationTitle or a Tab
 
 Signature: `Toolbar(placement:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
 
@@ -815,11 +865,9 @@ Reference: components.md#accessibility-options
 
 Native modal sheet controlled through a typed component reference
 
-Signature: `BottomSheet(ref, contentSized:, contentPadding:, cornerRadius:, detents:, initialDetent:, showDragIndicator:, allowsDismissal:, allowsBackgroundInteraction:, shouldDismissOnBackPress:, backgroundColor:, scrimColor:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
+Signature: `BottomSheet(ref:, isPresented:, contentSized:, contentPadding:, cornerRadius:, detents:, initialDetent:, showDragIndicator:, allowsDismissal:, allowsBackgroundInteraction:, shouldDismissOnBackPress:, backgroundColor:, scrimColor:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
 
-Required options: `ref`
-
-Optional options: `contentSized`, `contentPadding`, `cornerRadius`, `detents`, `initialDetent`, `showDragIndicator`, `allowsDismissal`, `allowsBackgroundInteraction`, `shouldDismissOnBackPress`, `backgroundColor`, `scrimColor`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
+Optional options: `ref`, `isPresented`, `contentSized`, `contentPadding`, `cornerRadius`, `detents`, `initialDetent`, `showDragIndicator`, `allowsDismissal`, `allowsBackgroundInteraction`, `shouldDismissOnBackPress`, `backgroundColor`, `scrimColor`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
 
 Children: node block
 
@@ -875,6 +923,18 @@ Modifiers: none
 
 Reference: components.md#custom-components--content
 
+### `ForEach`
+
+Repeats native child views for every item in a typed array
+
+Signature: `ForEach(collection) { item, index in ... }` with one native child per array item
+
+Children: array item and index bindings plus child body
+
+Modifiers: none
+
+Reference: components.md#foreach
+
 ## Shared view modifiers
 
 These modifiers wrap an existing rendered view and keep layout policy separate from its component type.
@@ -897,7 +957,7 @@ Reference: components.md#safe-area-and-edge-attached-content
 
 ## Vocabulary
 
-Keywords: app, screen, component, state, let, fn, async, await, enum, struct, plugin, try, catch, case, return, if, else, while, for, in, break, continue
+Keywords: app, screen, component, state, let, derived, fn, async, await, enum, struct, plugin, try, catch, case, return, if, else, while, for, in, break, continue
 
 Types: String, Bool, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Bytes, Result, Array, Map, Set, Regex, RegexMatch, Range, Pair, Triple, Icon, Void, Ok, Err
 

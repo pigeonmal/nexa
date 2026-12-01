@@ -63,7 +63,7 @@ screen Completed {
                     }
                 }
             }
-        }.swipeActions {
+        }.swipeActions { task in
             Button("Delete", icon: Icons.system.delete, style: Borderless) {
                 cancelTaskReminders(reminders, task.id, notifications)
                 reminders = deleteTaskReminders(reminders, task.id)

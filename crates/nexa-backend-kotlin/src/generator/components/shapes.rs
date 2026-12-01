@@ -8,6 +8,8 @@ pub(super) struct ShapeDimensions<'a> {
     pub(super) height: f32,
     pub(super) width_expression: Option<&'a Expr>,
     pub(super) height_expression: Option<&'a Expr>,
+    pub(super) offset_x_expression: Option<&'a Expr>,
+    pub(super) offset_y_expression: Option<&'a Expr>,
     pub(super) measurement: ShapeMeasurement,
 }
 
@@ -67,16 +69,32 @@ pub(super) fn render(
             ShapeMeasurement::Height | ShapeMeasurement::Both
         ),
     );
+    let offset =
+        if dimensions.offset_x_expression.is_some() || dimensions.offset_y_expression.is_some() {
+            let offset_value = |value: Option<&Expr>| {
+                value.map_or_else(
+                    || "0.0".to_owned(),
+                    |value| format!("({})", expression(value)),
+                )
+            };
+            format!(
+                ".absoluteOffset(x = {}.dp, y = {}.dp)",
+                offset_value(dimensions.offset_x_expression),
+                offset_value(dimensions.offset_y_expression),
+            )
+        } else {
+            String::new()
+        };
     if use_measurement {
         out.line_at(
             depth,
             format_args!(
-                "NexaMeasuredShapePrimitive(fill = {fill}, shape = {shape}, {width}, {height})"
+                "NexaMeasuredShapePrimitive(fill = {fill}, shape = {shape}, modifier = Modifier{offset}, {width}, {height})"
             ),
         );
     } else {
         out.line_at(depth, format_args!(
-            "Spacer(modifier = Modifier.size({width}, {height}).background({fill}, shape = {shape}))"
+            "Spacer(modifier = Modifier{offset}.size({width}, {height}).background({fill}, shape = {shape}))"
         ));
     }
 }

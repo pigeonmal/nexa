@@ -180,6 +180,44 @@ pub(crate) fn render_app(module: &Module, depth: usize, out: &mut SourceWriter) 
     out.push_str(&format!("{indent}}}\n"));
 }
 
+pub(crate) fn render_screen_focus_lifecycle(
+    on_focus: Option<&[Action]>,
+    on_blur: Option<&[Action]>,
+    depth: usize,
+    out: &mut SourceWriter,
+) {
+    if on_focus.is_none() && on_blur.is_none() {
+        return;
+    }
+    let indent = "    ".repeat(depth);
+    let nested = "    ".repeat(depth + 1);
+    let deep = "    ".repeat(depth + 2);
+    out.push_str(&format!(
+        "{indent}val nexaScreenFocusState = androidx.compose.runtime.remember(nexaBackStackEntry) {{ androidx.compose.runtime.mutableStateOf(false) }}\n"
+    ));
+    out.push_str(&format!(
+        "{indent}val nexaScreenIsActive = LocalNexaTabActive.current && nexaModalRoute?.value == null && navController.currentBackStackEntryAsState().value?.id == nexaBackStackEntry.id\n"
+    ));
+    out.push_str(&format!("{indent}androidx.compose.runtime.SideEffect {{\n"));
+    out.push_str(&format!(
+        "{nested}if (nexaScreenFocusState.value != nexaScreenIsActive) {{\n"
+    ));
+    out.push_str(&format!(
+        "{deep}nexaScreenFocusState.value = nexaScreenIsActive\n"
+    ));
+    out.push_str(&format!("{deep}if (nexaScreenIsActive) {{\n"));
+    if let Some(actions) = on_focus {
+        controls::render_actions(actions, depth + 4, out);
+    }
+    out.push_str(&format!("{deep}}} else {{\n"));
+    if let Some(actions) = on_blur {
+        controls::render_actions(actions, depth + 4, out);
+    }
+    out.push_str(&format!("{deep}}}\n"));
+    out.push_str(&format!("{nested}}}\n"));
+    out.push_str(&format!("{indent}}}\n"));
+}
+
 fn render_lifecycle_case(
     event: &str,
     actions: Option<&[Action]>,
@@ -213,7 +251,7 @@ mod tests {
     use nexa_codegen::SourceWriter;
     use nexa_ir::{Expr, State, Type};
 
-    use super::render_task_cancellation_on_dispose;
+    use super::{render_screen_focus_lifecycle, render_task_cancellation_on_dispose};
 
     #[test]
     fn task_jobs_cancel_when_their_composition_scope_is_disposed() {
@@ -222,6 +260,7 @@ mod tests {
             ty: Type::Optional(Box::new(Type::TaskHandle)),
             initial: Expr::Null(Type::Optional(Box::new(Type::TaskHandle))),
             mutable: true,
+            derived: false,
         }];
         let mut output = SourceWriter::new();
 
@@ -231,5 +270,27 @@ mod tests {
             "DisposableEffect(Unit) {\n        onDispose {\n            nexa_refreshTask?.cancel()"
         ));
         assert!(output.ends_with("    }\n"));
+    }
+
+    #[test]
+    fn screen_focus_hooks_follow_the_active_navigation_entry() {
+        let focus = [nexa_ir::Action::Expression(Expr::String(
+            "focused".to_owned(),
+        ))];
+        let blur = [nexa_ir::Action::Expression(Expr::String(
+            "blurred".to_owned(),
+        ))];
+        let mut output = SourceWriter::new();
+
+        render_screen_focus_lifecycle(Some(&focus), Some(&blur), 1, &mut output);
+
+        assert!(
+            output.contains("currentBackStackEntryAsState().value?.id == nexaBackStackEntry.id")
+        );
+        assert!(output.contains("LocalNexaTabActive.current"));
+        assert!(output.contains("if (nexaScreenIsActive) {"));
+        assert!(output.contains("} else {"));
+        assert!(!output.contains("Lifecycle.Event.ON_RESUME"));
+        assert!(!output.contains("Lifecycle.Event.ON_PAUSE"));
     }
 }

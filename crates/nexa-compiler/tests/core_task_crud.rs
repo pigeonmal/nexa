@@ -364,8 +364,7 @@ test "soft-deleted records remain as hidden tombstones" {
     assert!(generated_source.contains("ForEach(nexa_section_rows_"));
     assert!(generated_source.contains("NexaIdentifiedListRows(count:"));
     assert!(!generated_source.contains("NexaIdentifiedListRow(id: AnyHashable("));
-    assert!(generated_source.contains("ToolbarItem(placement: .topBarLeading)"));
-    assert!(generated_source.contains("ToolbarItem(placement: .topBarTrailing)"));
+    assert!(generated_source.contains("ToolbarItemGroup(placement: .topBarTrailing)"));
     assert!(generated_source.contains("Picker("));
     assert!(generated_source.contains("nexa_source.sorted {"));
     assert!(generated_source.contains("MediaPickerControl"));

@@ -517,7 +517,10 @@ fn add_member_completions(
                     items,
                     icon.name.to_owned(),
                     Some(CompletionItemKind::EnumMember),
-                    Some(format!("SF: {}, Material: {}", icon.sf_symbol, icon.material_name)),
+                    Some(format!(
+                        "SF: {}, Material: {}",
+                        icon.sf_symbol, icon.material_name
+                    )),
                     None,
                     icon.name,
                 );

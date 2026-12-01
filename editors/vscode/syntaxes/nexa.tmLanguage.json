@@ -105,7 +105,7 @@
         },
         {
           "name": "keyword.declaration.nexa",
-          "match": "\\b(app|async|component|enum|fn|let|plugin|screen|state|struct)\\b"
+          "match": "\\b(app|async|component|derived|enum|fn|let|plugin|screen|state|struct)\\b"
         },
         {
           "name": "constant.language.boolean.nexa",
@@ -165,7 +165,7 @@
       "patterns": [
         {
           "name": "support.class.component.nexa",
-          "match": "\\b(AppBottomBar|Appearance|BottomSheet|Button|Column|ConfirmationDialog|Content|ContentUnavailable|Dialog|Direction|Divider|FastList|Form|Icon|Image|KeyboardAware|KeyboardToolbar|LinearGradient|Link|NavigationLink|NavigationSplitView|NavigationStack|NumberFlow|OnActive|OnAppear|OnBackground|OnDisappear|OnInactive|PagePager|Picker|PickerDate|Pressable|ProgressBar|ProgressRing|RefreshControl|Row|ScrollView|Section|SegmentedControl|Shape|Slider|Spacer|Stack|StatusBar|Switch|Tab|TabBar|Text|TextInput|TextReveal|Toolbar)\\b"
+          "match": "\\b(AppBottomBar|Appearance|BottomSheet|Button|Column|ConfirmationDialog|Content|ContentUnavailable|Dialog|Direction|Divider|FastList|ForEach|Form|Icon|Image|KeyboardAware|KeyboardToolbar|LinearGradient|Link|NavigationLink|NavigationSplitView|NavigationStack|NavigationTitle|NumberFlow|OnActive|OnAppear|OnBackground|OnBlur|OnDisappear|OnFocus|OnInactive|PagePager|Picker|PickerDate|Pressable|ProgressBar|ProgressRing|RefreshControl|Row|ScrollView|Section|SegmentedControl|Shape|Slider|Spacer|Stack|StatusBar|Switch|Tab|TabBar|Text|TextInput|TextReveal|Toolbar)\\b"
         }
       ]
     },

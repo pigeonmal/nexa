@@ -361,6 +361,20 @@ __NEXA_SHARED_ICON_SF_CASES__
 }
 
 @MainActor
+private func nexaDevTabBadge(
+    _ tab: [String: Any],
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> String {
+    guard let expression = tab["badge_expr"], !(expression is NSNull) else {
+        return tab["badge"] as? String ?? ""
+    }
+    let value = store.evaluate(expression, locals: locals, scope: scope)
+    return value is NSNull ? "" : store.stringify(value)
+}
+
+@MainActor
 private func nexaDevIconSpec(
     _ rawIcon: Any?,
     store: NexaDevStateStore,
@@ -503,6 +517,37 @@ private func nexaDevTabToolbars(_ nodes: [Any]) -> [[String: Any]] {
         }
     }
     return toolbars
+}
+
+private func nexaDevTabToolbars(_ tab: [String: Any]) -> [[String: Any]] {
+    let navigationTitle = tab["navigation_title"] as? [String: Any]
+    let configuredToolbars = navigationTitle?["toolbars"] as? [Any] ?? []
+    if !configuredToolbars.isEmpty {
+        return nexaDevTabToolbars(configuredToolbars)
+    }
+    return nexaDevTabToolbars(tab["children"] as? [Any] ?? [])
+}
+
+private func nexaDevContainsTabNavigationTitle(_ nodes: [Any]) -> Bool {
+    for rawNode in nodes {
+        guard let tagged = rawNode as? [String: Any], let (tag, payload) = tagged.first,
+              let fields = payload as? [String: Any]
+        else { continue }
+        if tag == "AppBottomBar" {
+            for tab in fields["tabs"] as? [[String: Any]] ?? [] {
+                if tab["navigation_title"] is [String: Any]
+                    || !nexaDevTabToolbars(tab).isEmpty {
+                    return true
+                }
+            }
+        }
+        for key in ["children", "content", "then_body", "else_body", "sidebar", "detail"] {
+            if let children = fields[key] as? [Any], nexaDevContainsTabNavigationTitle(children) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 private extension View {
@@ -1055,6 +1100,7 @@ struct NexaDevNodeList: View {
     var stateScope: String = "app"
     var rendersFormRows = false
     var appliesFormRowMetrics = false
+    var rendersNativeMenuItems = false
     var formShowDividers = true
     var firstFormSection = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1120,6 +1166,16 @@ struct NexaDevNodeList: View {
         let activeNodes = resolvedNodes
         if activeNodes.isEmpty {
             EmptyView()
+        } else if rendersNativeMenuItems {
+            ForEach(activeNodes.indices, id: \.self) { index in
+                renderNode(
+                    activeNodes[index],
+                    locals: locals,
+                    scope: stateScope,
+                    identity: "\(nodeIdentity)/\(index)",
+                    isNativeMenuItem: true
+                )
+            }
         } else if rendersFormRows {
             ForEach(activeNodes.indices, id: \.self) { index in
                 if appliesFormRowMetrics,
@@ -1333,7 +1389,8 @@ struct NexaDevNodeList: View {
         locals: [String: Any],
         scope: String,
         identity: String,
-        isFirstFormSection: Bool = false
+        isFirstFormSection: Bool = false,
+        isNativeMenuItem: Bool = false
     ) -> AnyView {
         AnyView(
             renderNodeContent(
@@ -1341,7 +1398,8 @@ struct NexaDevNodeList: View {
                 locals: locals,
                 scope: scope,
                 identity: identity,
-                isFirstFormSection: isFirstFormSection
+                isFirstFormSection: isFirstFormSection,
+                isNativeMenuItem: isNativeMenuItem
             )
                 .environment(\.nexaDevNodeIdentity, identity)
         )
@@ -1366,7 +1424,8 @@ struct NexaDevNodeList: View {
         identity: String,
         formContentPadding: EdgeInsets = .init(),
         formMargin: EdgeInsets = .init(),
-        isFirstFormSection: Bool = false
+        isFirstFormSection: Bool = false,
+        isNativeMenuItem: Bool = false
     ) -> AnyView {
         let kind: String
         let fields: [String: Any]
@@ -1457,7 +1516,13 @@ struct NexaDevNodeList: View {
             let mode = store.stringify(store.evaluate(fields["mode"] ?? "system", locals: locals, scope: scope))
             let children = fields["children"] as? [Any] ?? []
             let content = NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
-            return AnyView(content.preferredColorScheme(mode == "dark" ? .dark : mode == "light" ? .light : nil))
+            let resolvedColorScheme: ColorScheme
+            switch mode {
+            case "dark": resolvedColorScheme = .dark
+            case "light": resolvedColorScheme = .light
+            default: resolvedColorScheme = colorScheme
+            }
+            return AnyView(content.environment(\.colorScheme, resolvedColorScheme))
         case "Form":
             let children = fields["children"] as? [Any] ?? []
             let firstChildIsSection = (children.first as? [String: Any])?["FormSection"] != nil
@@ -2216,12 +2281,26 @@ struct NexaDevNodeList: View {
             }
             let width = dimension("width", fallback: 0)
             let height = dimension("height", fallback: 0)
+            func offset(_ key: String) -> CGFloat {
+                guard let expression = fields["\(key)_expression"], !(expression is NSNull) else {
+                    return 0
+                }
+                let value = (store.evaluate(expression, locals: locals, scope: scope) as? NSNumber)?.doubleValue ?? 0
+                return CGFloat(value.isFinite ? value : 0)
+            }
+            let offsetX = offset("offset_x")
+            let offsetY = offset("offset_y")
+            let hasOffset = fields["offset_x_expression"].map { !($0 is NSNull) } == true
+                || fields["offset_y_expression"].map { !($0 is NSNull) } == true
             let animation = nexaDevAnimation(fields["animation"])
             let fill = devColor(fields["fill"], isDark: colorScheme == .dark) ?? .clear
             func renderShape<S: Shape>(_ shape: S) -> AnyView {
                 let framed = shape.fill(fill).frame(width: width, height: height)
-                guard let animation else { return AnyView(framed) }
-                return AnyView(framed.animation(animation, value: CGSize(width: width, height: height)))
+                let positioned = hasOffset
+                    ? AnyView(framed.offset(x: offsetX, y: offsetY))
+                    : AnyView(framed)
+                guard let animation else { return positioned }
+                return AnyView(positioned.animation(animation, value: CGSize(width: width, height: height)))
             }
             if shapeFields["Circle"] != nil || encodedShape == "Circle" {
                 return renderShape(Circle())
@@ -2376,6 +2455,28 @@ struct NexaDevNodeList: View {
                 }
                 return devColor(tintValue, isDark: colorScheme == .dark)
             }()
+            if isNativeMenuItem {
+                return AnyView(
+                    Button(action: { store.perform(actions, scope: scope, locals: locals) }) {
+                        if loading {
+                            ProgressView()
+                        } else if let icon, let symbol = icon.symbol {
+                            Label(label, systemImage: symbol)
+                        } else if let icon {
+                            Label {
+                                Text(label)
+                            } icon: {
+                                NexaIconView(icon: icon, description: "", size: 17)
+                            }
+                        } else {
+                            Text(label)
+                        }
+                    }
+                    .disabled(disabled || loading)
+                    .accessibilityLabel(accessibilityLabel)
+                    .tint(tint)
+                )
+            }
             return AnyView(NexaButtonPrimitive(
                 style: style,
                 size: size,
@@ -2503,7 +2604,14 @@ struct NexaDevNodeList: View {
                         },
                         toolbarLabel: { hitTarget },
                         menu: {
-                            NexaDevNodeList(nodes: contextMenu, module: module, store: store, parameters: locals, stateScope: scope)
+                            NexaDevNodeList(
+                                nodes: contextMenu,
+                                module: module,
+                                store: store,
+                                parameters: locals,
+                                stateScope: scope,
+                                rendersNativeMenuItems: true
+                            )
                         }
                     )
                 )
@@ -2519,7 +2627,14 @@ struct NexaDevNodeList: View {
                 pressableWithMenu = pressable
             } else {
                 pressableWithMenu = AnyView(pressable.contextMenu {
-                    NexaDevNodeList(nodes: contextMenu, module: module, store: store, parameters: locals, stateScope: scope)
+                    NexaDevNodeList(
+                        nodes: contextMenu,
+                        module: module,
+                        store: store,
+                        parameters: locals,
+                        stateScope: scope,
+                        rendersNativeMenuItems: true
+                    )
                 })
             }
             guard dragParameters.count == 4 || pinchParameter != nil else { return pressableWithMenu }
@@ -3235,6 +3350,29 @@ struct NexaDevNodeList: View {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             })
+        case "ForEach":
+            let values = store.evaluate(fields["collection"] ?? [], locals: locals, scope: scope) as? [Any] ?? []
+            let itemName = fields["item"] as? String ?? "item"
+            let indexName = fields["index"] as? String ?? "index"
+            let children = fields["children"] as? [Any] ?? []
+            return AnyView(ForEach(values.indices, id: \.self) { position in
+                let rowLocals = {
+                    var itemLocals = locals
+                    itemLocals[itemName] = values[position]
+                    itemLocals[indexName] = Int32(position)
+                    return itemLocals
+                }()
+                Group {
+                    ForEach(children.indices, id: \.self) { childIndex in
+                        self.renderNode(
+                            children[childIndex],
+                            locals: rowLocals,
+                            scope: scope,
+                            identity: "\(identity)/items/\(position)/\(childIndex)"
+                        )
+                    }
+                }
+            })
         case "If":
             let condition = fields["condition"].map { store.truthy(store.evaluate($0, locals: locals, scope: scope)) } ?? false
             let stateName = nexaDevTransitionStateName(fields["condition"])
@@ -3362,9 +3500,14 @@ struct NexaDevNodeList: View {
                 if let renderedToolbar { renderedToolbar }
             })
         case "AppBottomBar":
-            let state = fields["state"] as? String ?? ""
+            let rawState = fields["state"] as? String ?? ""
+            let state = rawState.isEmpty ? "__nexa_auto_tab_\(identity)" : rawState
             let tabs = fields["tabs"] as? [[String: Any]] ?? []
+            let initialTab = rawState.isEmpty ? (tabs.first?["index"] as? Int ?? 0) : 0
             let customBar = fields["custom_bar"] as? [Any]
+            let hideWhenPushed = fields["hide_when_pushed"] as? Bool ?? false
+            let reselectToRoot = fields["reselect_to_root"] as? Bool ?? false
+            let minimizeOnScroll = fields["minimize_on_scroll"] as? Bool ?? false
             let tintValue = fields["tint"] as? [String: Any]
             let tint: Color? = {
                 guard let tintValue else { return nil }
@@ -3374,18 +3517,36 @@ struct NexaDevNodeList: View {
                 return devColor(tintValue, isDark: colorScheme == .dark)
             }()
             let selection = Binding(
-                get: { (store.value(state, scope: scope) as? NSNumber)?.intValue ?? 0 },
+                get: { (store.value(state, scope: scope) as? NSNumber)?.intValue ?? initialTab },
                 set: {
+                    let current = (store.value(state, scope: scope) as? NSNumber)?.intValue ?? initialTab
+                    if reselectToRoot && current == $0 {
+                        NotificationCenter.default.post(
+                            name: NSNotification.Name("NexaTabReselect"),
+                            object: Int32($0)
+                        )
+                    }
                     store.setValue(state, value: $0, scope: scope)
                 }
             )
             let selectedTab = selection.wrappedValue
-            let tabToolbars = tabs.map { tab in
-                nexaDevTabToolbars(tab["children"] as? [Any] ?? [])
+            let tabToolbars = tabs.map { tab -> [[String: Any]] in
+                nexaDevTabToolbars(tab)
+            }
+            let tabTitle: ([String: Any]) -> String = { tab in
+                guard let labelExpression = tab["label_expr"], !(labelExpression is NSNull) else {
+                    return tab["label"] as? String ?? ""
+                }
+                return store.stringify(store.evaluate(labelExpression, locals: locals, scope: scope))
             }
             let tabContent: (Int) -> AnyView = { index in
                 let tab = tabs[index]
-                let children = nexaDevTabContentWithoutToolbars(tab["children"] as? [Any] ?? [])
+                let navTitle = tab["navigation_title"] as? [String: Any]
+                let sourceChildren = tab["children"] as? [Any] ?? []
+                let hasConfiguredToolbars = !(navTitle?["toolbars"] as? [Any] ?? []).isEmpty
+                let children = hasConfiguredToolbars
+                    ? sourceChildren
+                    : nexaDevTabContentWithoutToolbars(sourceChildren)
                 let content = NexaDevNodeList(
                     nodes: children,
                     module: module,
@@ -3393,12 +3554,16 @@ struct NexaDevNodeList: View {
                     parameters: locals,
                     stateScope: scope
                 ).environment(\.nexaDevNodeIdentity, "\(identity)/tab/\(index)")
+                    .environment(\.nexaDevTabIndex, Int32(tab["index"] as? Int ?? index))
                 let tabContent: AnyView
-                if let searchState = tab["search_state"] as? String {
+                if let searchState = navTitle?["searchable"] as? String, !searchState.isEmpty {
+                    let searchPrompt = navTitle?["search_prompt"].map {
+                        store.stringify(store.evaluate($0, locals: locals, scope: scope))
+                    } ?? "Search"
                     let searchInput: [String: Any] = [
                         "TextInput": [
                             "state": searchState,
-                            "placeholder": tab["search_prompt"] as? String ?? "Search",
+                            "placeholder": searchPrompt,
                             "keyboard": "Text",
                             "secure": false,
                             "multiline": false,
@@ -3447,9 +3612,9 @@ struct NexaDevNodeList: View {
                     ForEach(0..<tabs.count, id: \.self) { index in
                         let tab = tabs[index]
                         let icon = nexaDevIconSpec(tab["icon"], store: store, locals: locals, scope: scope, isDark: colorScheme == .dark)
-                        let title = tab["label"] as? String ?? ""
+                        let title = tabTitle(tab)
                         let tag = tab["index"] as? Int ?? index
-                        let badge = tab["badge"] as? String ?? ""
+                        let badge = nexaDevTabBadge(tab, store: store, locals: locals, scope: scope)
                         if let icon {
                             if tab["role"] as? String == "search" {
                                 if badge.isEmpty {
@@ -3486,7 +3651,8 @@ struct NexaDevNodeList: View {
                 }.modifier(NexaAppBottomBarPrimitive(
                     tint: tint,
                     adaptiveStyle: customBar == nil,
-                    activatesSearchTab: tabs.contains { $0["role"] as? String == "search" }
+                    activatesSearchTab: tabs.contains { $0["role"] as? String == "search" },
+                    minimizeOnScroll: minimizeOnScroll
                 )))
             } else {
                 tabView = AnyView(TabView(selection: selection) {
@@ -3495,13 +3661,15 @@ struct NexaDevNodeList: View {
                         let tabItem = tabContent(index)
                             .tabItem {
                                 let icon = nexaDevIconSpec(tab["icon"], store: store, locals: locals, scope: scope, isDark: colorScheme == .dark)
+                                let legacyTitle = tabTitle(tab)
                                 if let icon {
-                                    NexaIconView(icon: icon, description: "", size: 20)
+                                    NexaTabLabelPrimitive(title: Text(legacyTitle), icon: icon)
+                                } else {
+                                    Text(legacyTitle)
                                 }
-                                Text(tab["label"] as? String ?? "")
                             }
                             .tag(tab["index"] as? Int ?? index)
-                        let badge = tab["badge"] as? String ?? ""
+                        let badge = nexaDevTabBadge(tab, store: store, locals: locals, scope: scope)
                         if badge.isEmpty {
                             tabItem
                         } else {
@@ -3511,7 +3679,8 @@ struct NexaDevNodeList: View {
                 }.modifier(NexaAppBottomBarPrimitive(
                     tint: tint,
                     adaptiveStyle: false,
-                    activatesSearchTab: false
+                    activatesSearchTab: false,
+                    minimizeOnScroll: minimizeOnScroll
                 )))
             }
             tabView = AnyView(tabView.onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("NexaSelectTab"))) { note in
@@ -3531,6 +3700,12 @@ struct NexaDevNodeList: View {
                     }
                 }
             })
+            tabView = AnyView(
+                tabView
+                    .environment(\.nexaDevHideTabBarWhenPushed, hideWhenPushed)
+                    .environment(\.nexaDevCustomTabBarPresent, customBar != nil)
+                    .environment(\.nexaDevTabReselectToRoot, reselectToRoot)
+            )
             if let customBar {
                 var barView: AnyView = tabView
                 if #available(iOS 18.0, *) {
@@ -3552,8 +3727,7 @@ struct NexaDevNodeList: View {
                     })
             }
             let titledTabs = tabs.filter {
-                guard let title = $0["navigation_title"] as? String else { return false }
-                return !title.isEmpty
+                $0["navigation_title"] is [String: Any] || !nexaDevTabToolbars($0).isEmpty
             }
             let activeToolbars = tabs.indices.first { tabIndex in
                 let tab = tabs[tabIndex]
@@ -3562,8 +3736,9 @@ struct NexaDevNodeList: View {
             }.map { tabToolbars[$0] } ?? []
             if !titledTabs.isEmpty || !activeToolbars.isEmpty {
                 let activeTab = tabs.first(where: { ($0["index"] as? Int) == selectedTab })
-                let activeTitle = activeTab?["navigation_title"] as? String ?? ""
-                let inline = activeTab?["large_title"] as? Bool != true
+                let activeNavTitle = activeTab?["navigation_title"] as? [String: Any]
+                let activeTitle = activeNavTitle?["title"].map { store.stringify(store.evaluate($0, locals: locals, scope: scope)) } ?? ""
+                let inline = (activeNavTitle?["mode"] as? String) != "Large"
                 tabView = AnyView(
                     tabView
                         .navigationTitle(activeTitle)
@@ -3598,7 +3773,9 @@ struct NexaDevNodeList: View {
                         }
                 )
             }
-            return tabView
+            return AnyView(
+                tabView.environment(\.nexaDevSelectedTabIndex, Int32(selectedTab))
+            )
         case "PagePager":
             let state = fields["state"] as? String ?? ""
             let pages = fields["pages"] as? [[Any]] ?? []
@@ -3680,8 +3857,17 @@ struct NexaDevNodeList: View {
             } else {
                 scrimColor = nil
             }
+            let isPresentedState = fields["is_presented"] as? String
+            let externalPresented: Binding<Bool>? = isPresentedState.flatMap { stateName in
+                guard !stateName.isEmpty else { return nil }
+                return Binding(
+                    get: { store.truthy(store.value(stateName, scope: scope)) },
+                    set: { store.setValue(stateName, value: $0, scope: scope) }
+                )
+            }
             return AnyView(NexaBottomSheetPrimitive(
                 componentRef: componentRef,
+                externalPresented: externalPresented,
                 contentSized: contentSized,
                 contentPadding: contentPadding,
                 cornerRadius: cornerRadius,
@@ -3754,18 +3940,33 @@ struct NexaDevNodeList: View {
                 return AnyView(NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope))
             }
             let arguments = fields["arguments"] as? [Any] ?? []
-            let parameters = screens[screenIndex]["parameters"] as? [[String: Any]] ?? []
-            let argumentValues: [String: Any] = Dictionary(uniqueKeysWithValues: zip(parameters, arguments).compactMap { parameter, expression -> (String, Any)? in
-                guard let name = parameter["name"] as? String else { return nil }
-                return (name, store.evaluate(expression, locals: locals, scope: scope))
-            })
-            let signature = NexaDevStateStore.canonicalSignature(parameters)
-            let navId = (locals["__nexa_navigation_stack_identity"] as? String)
-                ?? store.resolveNavigatorId(stackIdentity: nil, locals: locals, scope: scope)
-            let route = store.navigationRoute(screen: screenName, values: argumentValues, signature: signature, navigatorId: navId)
-            return AnyView(NexaNavigationLinkPrimitive(value: route, enabled: enabled) {
+            let presentation = fields["presentation"] as? String ?? "Card"
+            if presentation != "Card" {
+                let detents = (fields["detents"] as? [NSNumber] ?? []).map(\.doubleValue)
+                return AnyView(Button {
+                    store.pushNavigation(
+                        destination: screenIndex, expressions: arguments, locals: locals, scope: scope,
+                        presentation: presentation, detents: detents
+                    )
+                } label: {
+                    NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled))
+            }
+            return AnyView(Button {
+                store.pushNavigation(
+                    destination: screenIndex,
+                    expressions: arguments,
+                    locals: locals,
+                    scope: scope
+                )
+            } label: {
                 NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
-            })
+            }
+            .buttonStyle(.plain)
+            .disabled(!enabled)
+            .accessibilityAddTraits(.isLink))
         default:
             return AnyView(EmptyView())
         }
@@ -3900,8 +4101,20 @@ private struct NexaDevNavigationBackGestureProbe: UIViewRepresentable {
 }
 
 private struct NexaHideTabBarModifier: ViewModifier {
+    @Environment(\.nexaDevHideTabBarWhenPushed) private var hideTabBarWhenPushed
+    @Environment(\.nexaDevCustomTabBarPresent) private var customTabBarPresent
+
+    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
+        if !hideTabBarWhenPushed && !customTabBarPresent {
+            if #available(iOS 18.0, *) {
+                content
+                    .toolbarVisibility(.visible, for: .tabBar)
+                    .toolbar(.visible, for: .tabBar)
+            } else {
+                content.toolbar(.visible, for: .tabBar)
+            }
+        } else if #available(iOS 18.0, *) {
             content
                 .toolbarVisibility(.hidden, for: .tabBar)
                 .toolbar(.hidden, for: .tabBar)
@@ -3912,9 +4125,58 @@ private struct NexaHideTabBarModifier: ViewModifier {
     }
 }
 
+@MainActor
+private final class NexaDevNavigationActivity: ObservableObject {
+    @Published private(set) var activeRouteEntryId: String?
+
+    func setActiveRouteEntryId(_ entryId: String?) {
+        guard activeRouteEntryId != entryId else { return }
+        activeRouteEntryId = entryId
+    }
+}
+
+@MainActor
+private struct NexaDevScreenFocusModifier: ViewModifier {
+    @EnvironmentObject private var navigationActivity: NexaDevNavigationActivity
+    @State private var isFocused = false
+    let entryId: String
+    let onFocus: () -> Void
+    let onBlur: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { updateFocus() }
+            .onChange(of: navigationActivity.activeRouteEntryId) { _ in updateFocus() }
+            .onDisappear {
+                guard isFocused else { return }
+                isFocused = false
+                onBlur()
+            }
+    }
+
+    private func updateFocus() {
+        let shouldFocus = navigationActivity.activeRouteEntryId == entryId
+        guard shouldFocus != isFocused else { return }
+        isFocused = shouldFocus
+        if shouldFocus {
+            onFocus()
+        } else {
+            onBlur()
+        }
+    }
+}
+
 private struct NexaDevNavigationStackHostView: View {
-    @ObservedObject var store: NexaDevStateStore
+    let store: NexaDevStateStore
+    @ObservedObject private var stackRevision: NexaDevScopeRevision
+    @State private var localPath: [NexaDevRoute]
+    @StateObject private var navigationActivity = NexaDevNavigationActivity()
+    @Environment(\.nexaDevTabIndex) private var tabIndex
+    @Environment(\.nexaDevSelectedTabIndex) private var selectedTabIndex
+    @Environment(\.nexaDevTabReselectToRoot) private var reselectToRoot
+    @Environment(\.nexaDevHideTabBarWhenPushed) private var hideTabBarWhenPushed
     let stackIdentity: String
+    let rootEntryId: String
     let showNavigationBar: Bool
     let titleMode: String
     let titleAlignment: String
@@ -3922,74 +4184,162 @@ private struct NexaDevNavigationStackHostView: View {
     let screens: [[String: Any]]
     let renderScreen: ([String: Any], [String: Any], String, String, String) -> AnyView
 
-    var body: some View {
-        let leadingTitle: Bool
-        if titleAlignment == "Leading" {
-            leadingTitle = true
-        } else {
-            leadingTitle = false
-        }
-        let scope = stackIdentity
-        let path = Binding(
-            get: { store.navigationPath(for: stackIdentity) },
-            set: {
-                store.setNavigationPath($0, for: stackIdentity)
-                store.invalidateScope(scope)
+    init(
+        store: NexaDevStateStore,
+        stackIdentity: String,
+        rootEntryId: String = "root",
+        showNavigationBar: Bool,
+        titleMode: String,
+        titleAlignment: String,
+        rootContent: AnyView,
+        screens: [[String: Any]],
+        renderScreen: @escaping ([String: Any], [String: Any], String, String, String) -> AnyView
+    ) {
+        self.store = store
+        self.stackRevision = store.revisionObserver(for: "navigation/\(stackIdentity)")
+        self.stackIdentity = stackIdentity
+        self.rootEntryId = rootEntryId
+        self.showNavigationBar = showNavigationBar
+        self.titleMode = titleMode
+        self.titleAlignment = titleAlignment
+        self.rootContent = rootContent
+        self.screens = screens
+        self.renderScreen = renderScreen
+        _localPath = State(initialValue: store.navigationPath(for: stackIdentity))
+    }
+
+    private func presentationBinding(_ presentation: String) -> Binding<NexaDevPresentedRoute?> {
+        Binding(
+            get: { store.presentedRoute(for: stackIdentity, presentation: presentation) },
+            set: { route in
+                if route == nil, store.presentedRoute(for: stackIdentity, presentation: presentation) != nil {
+                    store.dismissNavigationPresentation(for: stackIdentity)
+                }
             }
         )
-        let popAction: () -> Void = {
-            store.popNavigation(stackIdentity: stackIdentity, scope: scope)
+    }
+
+    private func presentedContent(_ presented: NexaDevPresentedRoute) -> AnyView {
+        let destination = presented.route
+        guard let screen = screens.first(where: { $0["name"] as? String == destination.screen })
+        else { return AnyView(EmptyView()) }
+        let modalStack = presented.stackIdentity
+        let scope = "navigator/\(modalStack)/entry/\(presented.id)/screen/\(destination.screen)"
+        return AnyView(NexaDevNavigationStackHostView(
+            store: store,
+            stackIdentity: modalStack,
+            rootEntryId: presented.id,
+            showNavigationBar: true,
+            titleMode: titleMode,
+            titleAlignment: titleAlignment,
+            rootContent: renderScreen(screen, destination.values, scope, presented.id, modalStack),
+            screens: screens,
+            renderScreen: renderScreen
+        ))
+    }
+
+    private func navigationDestination(
+        for route: NexaDevRoute,
+        path: Binding<[NexaDevRoute]>
+    ) -> AnyView {
+        guard route.navigatorId == stackIdentity,
+              let screen = screens.first(where: { $0["name"] as? String == route.screen })
+        else { return AnyView(EmptyView()) }
+        let scope = "navigator/\(route.navigatorId)/entry/\(route.entryId)/screen/\(route.screen)"
+        let screenContent = renderScreen(screen, route.values, scope, route.entryId, route.navigatorId)
+            .environment(\.nexaDevNavigationPath, path)
+            .environment(\.nexaDevNavigationStackIdentity, stackIdentity)
+            .environment(\.nexaDevHideTabBarWhenPushed, hideTabBarWhenPushed)
+
+        if showNavigationBar, screen["navigation_title"] is [String: Any] {
+            return AnyView(screenContent.modifier(NexaHideTabBarModifier()))
         }
+        return AnyView(
+            screenContent
+                .toolbar(.hidden, for: .navigationBar)
+                .modifier(NexaHideTabBarModifier())
+                .ignoresSafeArea(.container, edges: .all)
+        )
+    }
+
+    var body: some View {
+        let _ = stackRevision.revision
+        let presentedRoute = store.presentedRoute(for: stackIdentity, presentation: "FullScreen")
+            ?? store.presentedRoute(for: stackIdentity, presentation: "Sheet")
+        let activeRouteEntryId: String? = selectedTabIndex == tabIndex
+            ? (presentedRoute?.id ?? localPath.last?.entryId ?? rootEntryId)
+            : nil
+        let path = Binding(
+            get: { localPath },
+            set: { updatedPath in
+                localPath = updatedPath
+                store.setNavigationPath(updatedPath, for: stackIdentity)
+            }
+        )
         let stack = NavigationStack(path: path) {
             rootContent
                 .environment(\.nexaDevNavigationPath, path)
                 .environment(\.nexaDevNavigationStackIdentity, stackIdentity)
                 .navigationDestination(for: NexaDevRoute.self) { route in
-                    guard let destination = store.routeDestination(route),
-                          let screen = screens.first(where: { $0["name"] as? String == destination.screen })
-                    else { return AnyView(EmptyView()) }
-                    let scope = "navigator/\(route.navigatorId)/entry/\(route.entryId)/screen/\(destination.screen)"
-                    let screenContent = renderScreen(screen, destination.values, scope, route.entryId, route.navigatorId)
-                        .environment(\.nexaDevNavigationPath, path)
-                        .environment(\.nexaDevNavigationStackIdentity, stackIdentity)
-
-                    if showNavigationBar {
-                        return AnyView(
-                            NexaNavigationScreenPrimitive(
-                                title: destination.screen,
-                                inline: titleMode == "Inline",
-                                leadingTitle: leadingTitle
-                            ) {
-                                screenContent
-                            }
-                        )
-                    }
-                    return AnyView(
-                        screenContent
-                            .toolbar(.hidden, for: .navigationBar)
-                            .modifier(NexaHideTabBarModifier())
-                            .ignoresSafeArea(.container, edges: .all)
-                    )
+                    navigationDestination(for: route, path: path)
                 }
         }
-        .environment(\.nexaDevNavigationPath, path)
-        .environment(\.nexaDevNavigationStackIdentity, stackIdentity)
 
         let styledStack = stack
+            .environment(\.nexaDevNavigationPath, path)
+            .environment(\.nexaDevNavigationStackIdentity, stackIdentity)
+            .environmentObject(navigationActivity)
+            .onAppear {
+                navigationActivity.setActiveRouteEntryId(activeRouteEntryId)
+            }
+            .onChange(of: activeRouteEntryId) { updatedEntryId in
+                navigationActivity.setActiveRouteEntryId(updatedEntryId)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("NexaTabReselect"))) { note in
+                guard reselectToRoot,
+                      (note.object as? NSNumber)?.int32Value == tabIndex,
+                      !store.navigationPath(for: stackIdentity).isEmpty else { return }
+                store.setNavigationPath([], for: stackIdentity)
+                store.invalidateScope(stackIdentity)
+            }
             .onOpenURL { url in
                 store.handleDeepLink(url: url, screens: screens, stackIdentity: stackIdentity)
             }
+            .onChange(of: store.navigationPath(for: stackIdentity)) { updatedPath in
+                if localPath != updatedPath {
+                    localPath = updatedPath
+                }
+            }
             .modifier(NexaDevNavigationBackSwipeModifier(path: path))
+            .sheet(item: presentationBinding("Sheet")) { presented in
+                if presented.detents.isEmpty {
+                    presentedContent(presented)
+                } else {
+                    presentedContent(presented)
+                        .presentationDetents(Set(presented.detents.map { .fraction($0) }))
+                }
+            }
+            .fullScreenCover(item: presentationBinding("FullScreen")) { presented in
+                presentedContent(presented)
+            }
+        let hideTabBar = hideTabBarWhenPushed && !path.wrappedValue.isEmpty
+        let tabBarStyledStack: AnyView = if #available(iOS 18.0, *) {
+            AnyView(styledStack
+                .toolbarVisibility(hideTabBar ? .hidden : .visible, for: .tabBar)
+                .toolbar(hideTabBar ? .hidden : .visible, for: .tabBar))
+        } else {
+            AnyView(styledStack.toolbar(hideTabBar ? .hidden : .visible, for: .tabBar))
+        }
 
         if !showNavigationBar {
             return AnyView(
-                styledStack
+                tabBarStyledStack
                     .toolbar(.hidden, for: .navigationBar)
                     .modifier(NexaHideTabBarModifier())
                     .ignoresSafeArea(.container, edges: .all)
             )
         } else {
-            return AnyView(styledStack)
+            return tabBarStyledStack
         }
     }
 }
@@ -4012,12 +4362,19 @@ private struct NexaDevNavigationStackHostView: View {
         let stackIdentity = "\(identity)/root/\(rootScreenName)"
         let rootValues = argumentValues(rootScreen, expressions: rootArguments, locals: locals, scope: scope)
         let content = renderScreen(rootScreen, parameters: rootValues, scope: "screen/\(rootScreenName)", entryId: "root", navigatorId: stackIdentity)
-        let hasRootToolbar = !nexaDevTabToolbars(rootScreen["body"] as? [Any] ?? []).isEmpty
+        let hasRootHeader = rootScreen["navigation_title"] is [String: Any]
+            || !nexaDevTabToolbars(rootScreen["body"] as? [Any] ?? []).isEmpty
+            || nexaDevContainsTabNavigationTitle(rootScreen["body"] as? [Any] ?? [])
         let rootContent: AnyView = if !showNavigationBar {
-            AnyView(content.ignoresSafeArea(.container, edges: .all))
-        } else if !hasRootToolbar {
             AnyView(
                 content
+                    .environment(\.nexaEdgeToEdgeRoot, true)
+                    .ignoresSafeArea(.container, edges: .all)
+            )
+        } else if !hasRootHeader {
+            AnyView(
+                content
+                    .environment(\.nexaEdgeToEdgeRoot, true)
                     .toolbar(.hidden, for: .navigationBar)
                     .ignoresSafeArea(.container, edges: .top)
             )
@@ -4069,7 +4426,12 @@ private struct NexaDevNavigationStackHostView: View {
         screenParameters["__nexa_navigation_entry_id"] = entryId
         let screenStatusBar = (currentScreen["status_bar"] as? [String: Any])
             ?? (module["status_bar"] as? [String: Any])
-        return AnyView(NexaDevNodeList(
+        let screenBindings = store.bindings(
+            stateDeclarations,
+            parameters: screenParameters,
+            scope: effectiveScope
+        )
+        let screenContent = NexaDevNodeList(
             nodes: currentScreen["body"] as? [Any] ?? [],
             module: store.currentModule,
             store: store,
@@ -4083,6 +4445,139 @@ private struct NexaDevNavigationStackHostView: View {
             config: screenStatusBar,
             safeInsets: visualSafeInsets,
             isDark: colorScheme == .dark
+        ))
+        var decoratedScreen: AnyView
+        if let navTitle = currentScreen["navigation_title"] as? [String: Any] {
+            func text(_ key: String) -> String? {
+                guard let expression = navTitle[key], !(expression is NSNull) else { return nil }
+                return store.stringify(store.evaluate(expression, locals: screenBindings, scope: effectiveScope))
+            }
+            func color(_ key: String) -> Color? {
+                guard let value = navTitle[key] as? [String: Any] else { return nil }
+                if let dynamic = value["Dynamic"] {
+                    return devHexColor(store.stringify(store.evaluate(dynamic, locals: screenBindings, scope: effectiveScope)))
+                }
+                return devColor(value, isDark: colorScheme == .dark)
+            }
+            let title = text("title") ?? ""
+            let subtitle = text("subtitle")
+            let titleTint = color("tint")
+            let backTitle = text("back_title")
+            let inline = (navTitle["mode"] as? String) != "Large"
+            let leading = (navTitle["alignment"] as? String) == "Leading"
+            let hideBackButton = navTitle["hide_back_button"] as? Bool ?? false
+            let toolbars = nexaDevTabToolbars(navTitle["toolbars"] as? [Any] ?? [])
+            let customTitle = navTitle["custom_content"] as? [Any] ?? []
+            var titled = AnyView(NexaNavigationScreenPrimitive(
+                title: title,
+                inline: inline,
+                leadingTitle: leading && subtitle == nil && customTitle.isEmpty,
+                hideBackButton: hideBackButton,
+                showBackButton: entryId != "root",
+                checksNavigationPath: false,
+                backTitle: backTitle
+            ) {
+                screenContent
+            })
+            if !customTitle.isEmpty {
+                titled = AnyView(titled.toolbar {
+                    ToolbarItem(placement: .principal) {
+                        NexaDevNodeList(
+                            nodes: customTitle,
+                            module: store.currentModule,
+                            store: store,
+                            parameters: screenBindings,
+                            stateScope: effectiveScope
+                        )
+                    }
+                })
+            } else if let subtitle {
+                titled = AnyView(titled.toolbar {
+                    ToolbarItem(placement: .principal) {
+                        VStack(alignment: leading ? .leading : .center, spacing: 0) {
+                            Text(title)
+                                .font(.headline)
+                                .lineLimit(1)
+                                .foregroundStyle(titleTint ?? Color.primary)
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(titleTint?.opacity(0.72) ?? Color.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: leading ? .infinity : nil, alignment: leading ? .leading : .center)
+                    }
+                })
+            }
+            if let name = navTitle["searchable"] as? String, !name.isEmpty {
+                let search = Binding(
+                    get: { store.stringify(store.value(name, scope: effectiveScope)) },
+                    set: { store.setValue(name, value: $0, scope: effectiveScope) }
+                )
+                titled = AnyView(titled.searchable(text: search, prompt: Text(text("search_prompt") ?? "Search")))
+            }
+            if let background = color("background") {
+                titled = AnyView(titled
+                    .toolbarBackground(background, for: .navigationBar)
+                    .toolbarBackground(.visible, for: .navigationBar))
+            }
+            if let tint = color("tint") {
+                titled = AnyView(titled.tint(tint))
+            }
+            if !toolbars.isEmpty {
+                titled = AnyView(titled.toolbar {
+                    if toolbars.contains(where: { $0["placement"] as? String == "Leading" }) {
+                        ToolbarItemGroup(placement: .topBarLeading) {
+                            ForEach(toolbars.indices, id: \.self) { toolbarIndex in
+                                let toolbar = toolbars[toolbarIndex]
+                                if toolbar["placement"] as? String == "Leading" {
+                                    let children = toolbar["children"] as? [Any] ?? []
+                                    ForEach(children.indices, id: \.self) { itemIndex in
+                                        renderToolbarItem(children[itemIndex], locals: screenBindings, scope: effectiveScope, identity: "\(effectiveScope)/toolbar/\(toolbarIndex)/leading/\(itemIndex)")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if toolbars.contains(where: { $0["placement"] as? String == "Trailing" }) {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            ForEach(toolbars.indices, id: \.self) { toolbarIndex in
+                                let toolbar = toolbars[toolbarIndex]
+                                if toolbar["placement"] as? String == "Trailing" {
+                                    let children = toolbar["children"] as? [Any] ?? []
+                                    ForEach(children.indices, id: \.self) { itemIndex in
+                                        renderToolbarItem(children[itemIndex], locals: screenBindings, scope: effectiveScope, identity: "\(effectiveScope)/toolbar/\(toolbarIndex)/trailing/\(itemIndex)")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+            decoratedScreen = titled
+        } else {
+            let hasTabNavigationTitle = nexaDevContainsTabNavigationTitle(
+                currentScreen["body"] as? [Any] ?? []
+            )
+            decoratedScreen = hasTabNavigationTitle
+                ? AnyView(screenContent)
+                : AnyView(screenContent.toolbar(.hidden, for: .navigationBar))
+        }
+        let performRouteLifecycle: ([Any]?) -> Void = { actions in
+            guard let actions, !actions.isEmpty else { return }
+            var screenBindings = store.bindings(
+                stateDeclarations,
+                parameters: screenParameters,
+                scope: effectiveScope
+            )
+            screenBindings["__nexa_navigation_stack_identity"] = navigatorId
+            screenBindings["__nexa_navigation_entry_id"] = entryId
+            store.perform(actions, scope: effectiveScope, locals: screenBindings)
+        }
+        return AnyView(decoratedScreen
+        .modifier(NexaDevScreenFocusModifier(
+            entryId: entryId,
+            onFocus: { performRouteLifecycle(currentScreen["on_focus"] as? [Any]) },
+            onBlur: { performRouteLifecycle(currentScreen["on_blur"] as? [Any]) }
         ))
         .onAppear {
             var screenBindings = store.bindings(

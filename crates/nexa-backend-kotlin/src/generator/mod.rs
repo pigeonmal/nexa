@@ -1051,7 +1051,6 @@ internal fun NexaButtonPrimitive(
     disabled: Boolean,
     iconOnlyCircle: Boolean,
     fullWidth: Boolean,
-    leadingContent: Boolean,
     accessibilityLabel: String? = null,
     onClick: () -> Unit,
 ) {
@@ -1096,10 +1095,10 @@ internal fun NexaButtonPrimitive(
         onClick()
     }
     val plainButtonStyle = resolvedStyle == "Plain" || resolvedStyle == "Borderless"
-    val defaultPlainContentColor = if (resolvedStyle == "Borderless") {
-        androidx.compose.material3.MaterialTheme.colorScheme.primary
-    } else {
-        androidx.compose.material3.MaterialTheme.colorScheme.onSurface
+    val defaultPlainContentColor = when {
+        inToolbar -> androidx.compose.material3.LocalContentColor.current
+        resolvedStyle == "Borderless" -> androidx.compose.material3.MaterialTheme.colorScheme.primary
+        else -> androidx.compose.material3.MaterialTheme.colorScheme.onSurface
     }
     val plainContentColor = when {
         !plainButtonStyle -> androidx.compose.ui.graphics.Color.Unspecified
@@ -1111,7 +1110,11 @@ internal fun NexaButtonPrimitive(
             androidx.compose.material3.CircularProgressIndicator(
                 modifier = androidx.compose.ui.Modifier.size(androidx.compose.ui.unit.Dp(__NEXA_BUTTON_LOADING_INDICATOR_SIZE__.toFloat())),
                 color = if (plainButtonStyle) {
-                    (tint ?: androidx.compose.material3.MaterialTheme.colorScheme.primary).copy(alpha = 0.38f)
+                    (tint ?: if (inToolbar) {
+                        androidx.compose.material3.LocalContentColor.current
+                    } else {
+                        androidx.compose.material3.MaterialTheme.colorScheme.primary
+                    }).copy(alpha = 0.38f)
                 } else {
                     androidx.compose.material3.MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                 },
@@ -1135,19 +1138,6 @@ internal fun NexaButtonPrimitive(
             )
         }
     }
-    val buttonContent: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit = if (leadingContent) {
-        {
-            androidx.compose.foundation.layout.Box(
-                modifier = androidx.compose.ui.Modifier.fillMaxWidth(),
-                contentAlignment = androidx.compose.ui.Alignment.CenterStart,
-            ) {
-                androidx.compose.foundation.layout.Row(
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    content = buttonContents,
-                )
-            }
-        }
-    } else buttonContents
     when (resolvedStyle) {
         "Plain", "Borderless" -> androidx.compose.material3.TextButton(
             modifier = accessibleModifier,
@@ -1156,11 +1146,15 @@ internal fun NexaButtonPrimitive(
             shape = resolvedShape,
             colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
                 containerColor = androidx.compose.ui.graphics.Color.Transparent,
-                contentColor = tint ?: androidx.compose.ui.graphics.Color.Unspecified,
+                contentColor = tint ?: if (inToolbar) {
+                    androidx.compose.material3.LocalContentColor.current
+                } else {
+                    androidx.compose.ui.graphics.Color.Unspecified
+                },
                 disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,
             ),
             contentPadding = contentPadding,
-            content = buttonContent,
+            content = buttonContents,
         )
         "Bordered" -> {
             val defaultTint = if (androidx.compose.material3.MaterialTheme.colorScheme.background == androidx.compose.ui.graphics.Color.Black) {
@@ -1177,7 +1171,7 @@ internal fun NexaButtonPrimitive(
                 colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(contentColor = outlinedTint, disabledContentColor = outlinedTint.copy(alpha = 0.38f)),
                 border = androidx.compose.foundation.BorderStroke(androidx.compose.ui.unit.Dp(1f), outlinedTint.copy(alpha = if (enabled) 1f else 0.12f)),
                 contentPadding = contentPadding,
-                content = buttonContent,
+                content = buttonContents,
             )
         }
         else -> androidx.compose.material3.Button(
@@ -1187,7 +1181,7 @@ internal fun NexaButtonPrimitive(
             shape = resolvedShape,
             colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = tint ?: androidx.compose.ui.graphics.Color.Unspecified),
             contentPadding = contentPadding,
-            content = buttonContent,
+            content = buttonContents,
         )
     }
 }
@@ -1280,6 +1274,58 @@ private fun androidx.compose.ui.Modifier.nexaBottomSheetDragHandleModifier(): an
     }
 
 // nexa-codegen: NexaBottomSheetPrimitive
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+internal fun nexaNativeModalSheetDetentValues(
+    detents: List<Float>,
+): List<androidx.compose.material3.SheetValue> = detents.mapNotNull { detent ->
+    when (detent) {
+        0.5f -> androidx.compose.material3.SheetValue.PartiallyExpanded
+        1f -> androidx.compose.material3.SheetValue.Expanded
+        else -> null
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+internal fun nexaNativeModalSheetEnabledValues(
+    contentSized: Boolean,
+    detents: List<Float>,
+): Set<androidx.compose.material3.SheetValue> {
+    val nativeValues = if (contentSized) {
+        emptyList()
+    } else {
+        nexaNativeModalSheetDetentValues(detents)
+    }
+    // Material 3 requires Expanded in every SheetState, even when Nexa does
+    // not expose a full-height detent. confirmValueChange below keeps it
+    // unavailable to users unless that detent was declared.
+    return setOf(
+        androidx.compose.material3.SheetValue.Hidden,
+        androidx.compose.material3.SheetValue.Expanded,
+    ) + nativeValues
+}
+
+internal fun nexaNativeModalSheetAllowsExpansion(
+    contentSized: Boolean,
+    detents: List<Float>,
+): Boolean = contentSized || 1f in detents
+
+internal fun nexaNativeModalSheetGesturesEnabled(
+    contentSized: Boolean,
+    detents: List<Float>,
+): Boolean = nexaNativeModalSheetAllowsExpansion(contentSized, detents)
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+internal fun nexaNativeModalSheetAllowsValueChange(
+    value: androidx.compose.material3.SheetValue,
+    allowsDismissal: Boolean,
+    isPresented: Boolean,
+    allowsExpansion: Boolean,
+): Boolean = when (value) {
+    androidx.compose.material3.SheetValue.Hidden -> allowsDismissal || !isPresented
+    androidx.compose.material3.SheetValue.Expanded -> allowsExpansion
+    else -> true
+}
+
 @androidx.compose.runtime.Composable
 @OptIn(
     androidx.compose.foundation.ExperimentalFoundationApi::class,
@@ -1288,7 +1334,9 @@ private fun androidx.compose.ui.Modifier.nexaBottomSheetDragHandleModifier(): an
     androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
 )
 internal fun NexaBottomSheetPrimitive(
-    componentRef: NexaBottomSheetRef,
+    componentRef: NexaBottomSheetRef? = null,
+    externalPresented: Boolean? = null,
+    onExternalPresentedChange: ((Boolean) -> Unit)? = null,
     contentSized: Boolean,
     contentPadding: androidx.compose.ui.unit.Dp,
     cornerRadius: androidx.compose.ui.unit.Dp?,
@@ -1306,24 +1354,36 @@ internal fun NexaBottomSheetPrimitive(
     val isPresented = androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(false)
     }
-    val onDismissRequest = { isPresented.value = false }
+    val effectivePresented = externalPresented ?: isPresented.value
+    val setPresented: (Boolean) -> Unit = { next ->
+        if (onExternalPresentedChange != null) {
+            onExternalPresentedChange(next)
+        } else {
+            isPresented.value = next
+        }
+    }
+    val onDismissRequest = { setPresented(false) }
     androidx.compose.runtime.DisposableEffect(componentRef) {
-        val generation = componentRef.attach(
-            present = { isPresented.value = true },
-            dismiss = { isPresented.value = false },
-        )
-        onDispose { componentRef.detach(generation) }
+        if (componentRef != null) {
+            val generation = componentRef.attach(
+                present = { setPresented(true) },
+                dismiss = { setPresented(false) },
+            )
+            onDispose { componentRef.detach(generation) }
+        } else {
+            onDispose {}
+        }
     }
     val wasPresented = androidx.compose.runtime.remember {
-        androidx.compose.runtime.mutableStateOf(isPresented.value)
+        androidx.compose.runtime.mutableStateOf(effectivePresented)
     }
     val retainedInComposition = androidx.compose.runtime.remember {
-        androidx.compose.runtime.mutableStateOf(isPresented.value)
+        androidx.compose.runtime.mutableStateOf(effectivePresented)
     }
     val currentOnDismiss by androidx.compose.runtime.rememberUpdatedState(onDismiss)
-    val currentIsPresented by androidx.compose.runtime.rememberUpdatedState(isPresented.value)
-    androidx.compose.runtime.LaunchedEffect(isPresented.value) {
-        if (isPresented.value) {
+    val currentIsPresented by androidx.compose.runtime.rememberUpdatedState(effectivePresented)
+    androidx.compose.runtime.LaunchedEffect(effectivePresented) {
+        if (effectivePresented) {
             wasPresented.value = true
             retainedInComposition.value = true
         }
@@ -1339,7 +1399,7 @@ internal fun NexaBottomSheetPrimitive(
 
     if (allowsBackgroundInteraction) {
         NexaNonModalBottomSheetPrimitive(
-            isPresented = isPresented.value,
+            isPresented = effectivePresented,
             contentSized = contentSized,
             contentPadding = contentPadding,
             cornerRadius = cornerRadius,
@@ -1356,37 +1416,34 @@ internal fun NexaBottomSheetPrimitive(
         return
     }
 
-    val nativeValues = detents.mapNotNull { detent ->
-        when (detent) {
-            0.5f -> androidx.compose.material3.SheetValue.PartiallyExpanded
-            1f -> androidx.compose.material3.SheetValue.Expanded
-            else -> null
-        }
-    }
+    val nativeValues = nexaNativeModalSheetDetentValues(detents)
     if (contentSized || nativeValues.size == detents.size) {
-        val enabledValues = setOf(androidx.compose.material3.SheetValue.Hidden) +
-            if (contentSized) {
-                setOf(androidx.compose.material3.SheetValue.Expanded)
-            } else {
-                nativeValues
-            }
+        val enabledValues = nexaNativeModalSheetEnabledValues(contentSized, detents)
         val nativeInitialDetent = if (contentSized || initialDetent == 1f) {
             androidx.compose.material3.SheetValue.Expanded
         } else {
             androidx.compose.material3.SheetValue.PartiallyExpanded
         }
         val dismissalEnabled by androidx.compose.runtime.rememberUpdatedState(allowsDismissal)
-        val presentationRequested by androidx.compose.runtime.rememberUpdatedState(isPresented.value)
+        val presentationRequested by androidx.compose.runtime.rememberUpdatedState(effectivePresented)
+        val sheetGesturesEnabled = nexaNativeModalSheetGesturesEnabled(contentSized, detents)
+        val expansionEnabled by androidx.compose.runtime.rememberUpdatedState(
+            sheetGesturesEnabled,
+        )
         val sheetState = androidx.compose.material3.rememberBottomSheetState(
             initialValue = androidx.compose.material3.SheetValue.Hidden,
             enabledValues = enabledValues,
             confirmValueChange = { value ->
-                value != androidx.compose.material3.SheetValue.Hidden ||
-                    dismissalEnabled || !presentationRequested
+                nexaNativeModalSheetAllowsValueChange(
+                    value = value,
+                    allowsDismissal = dismissalEnabled,
+                    isPresented = presentationRequested,
+                    allowsExpansion = expansionEnabled,
+                )
             },
         )
-        androidx.compose.runtime.LaunchedEffect(isPresented.value, sheetState) {
-            if (!isPresented.value) {
+        androidx.compose.runtime.LaunchedEffect(effectivePresented, sheetState) {
+            if (!effectivePresented) {
                 sheetState.hide()
                 if (!sheetState.isVisible) onExitAnimationFinished()
             }
@@ -1423,13 +1480,16 @@ internal fun NexaBottomSheetPrimitive(
             scrimColor = scrimColor ?: androidx.compose.material3.BottomSheetDefaults.ScrimColor,
             dragHandle = if (showDragIndicator) {
                 {
-                    androidx.compose.material3.BottomSheetDefaults.DragHandle(
-                        modifier = androidx.compose.ui.Modifier.nexaBottomSheetDragHandleModifier(),
-                    )
+                    if (sheetGesturesEnabled) {
+                        androidx.compose.material3.BottomSheetDefaults.DragHandle(
+                            modifier = androidx.compose.ui.Modifier.nexaBottomSheetDragHandleModifier(),
+                        )
+                    }
                 }
             } else {
                 null
             },
+            sheetGesturesEnabled = sheetGesturesEnabled,
             properties = androidx.compose.material3.ModalBottomSheetProperties(
                 shouldDismissOnBackPress = allowsDismissal && shouldDismissOnBackPress,
                 shouldDismissOnClickOutside = allowsDismissal,
@@ -1457,7 +1517,7 @@ internal fun NexaBottomSheetPrimitive(
     }
 
     NexaCustomBottomSheetPrimitive(
-        isPresented = isPresented.value,
+        isPresented = effectivePresented,
         cornerRadius = cornerRadius,
         contentPadding = contentPadding,
         detents = detents,
@@ -1953,6 +2013,14 @@ internal fun NexaNavigationScreenPrimitive(
     leadingTitle: Boolean,
     showBackButton: Boolean = true,
     onBack: () -> Unit,
+    backTitle: String? = null,
+    subtitle: String? = null,
+    barBackground: androidx.compose.ui.graphics.Color? = null,
+    barTint: androidx.compose.ui.graphics.Color? = null,
+    titleContent: (@androidx.compose.runtime.Composable () -> Unit)? = null,
+    searchQuery: String? = null,
+    onSearchQueryChange: ((String) -> Unit)? = null,
+    searchPrompt: String = "Search",
     leadingActions: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
     actions: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
     content: @androidx.compose.runtime.Composable () -> Unit,
@@ -1963,15 +2031,15 @@ internal fun NexaNavigationScreenPrimitive(
     }
     val hasTitleOverride = navigationTitleSlot.identity.value != null
     val slotRevision = navigationTitleSlot.slotRevision.intValue
-    val displayTitle = when {
-        hasTitleOverride -> navigationTitleSlot.title.value
-        showBackButton -> title
-        else -> ""
+    val displayTitle = if (hasTitleOverride) {
+        navigationTitleSlot.title.value
+    } else {
+        title
     }
     val displayLargeTitle = if (hasTitleOverride) {
         navigationTitleSlot.largeTitle.value
     } else {
-        !inline && showBackButton
+        !inline
     }
     val displayCenterTitle = if (hasTitleOverride) navigationTitleSlot.centerTitle.value else !leadingTitle
     val displayLeadingActions: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
@@ -1998,8 +2066,16 @@ internal fun NexaNavigationScreenPrimitive(
         centerTitle = displayCenterTitle,
         showBackButton = showBackButton,
         onBack = onBack,
+        backTitle = backTitle,
         containerColor = colorScheme.background,
         modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+        subtitle = if (hasTitleOverride) null else subtitle,
+        barBackground = barBackground,
+        barTint = barTint,
+        titleContent = if (hasTitleOverride) null else titleContent,
+        searchQuery = searchQuery,
+        onSearchQueryChange = onSearchQueryChange,
+        searchPrompt = searchPrompt,
         leadingActions = displayLeadingActions,
         actions = displayActions,
     ) {
@@ -2017,6 +2093,7 @@ internal fun NexaToolbarRow(
     inLeadingSlot: Boolean,
     showBackButton: Boolean = false,
     onBack: () -> Unit = {},
+    backTitle: String? = null,
     content: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
 ) {
     androidx.compose.runtime.CompositionLocalProvider(LocalNexaInToolbar provides true) {
@@ -2027,11 +2104,38 @@ internal fun NexaToolbarRow(
             ),
         ) {
             if (inLeadingSlot && showBackButton) {
-                androidx.compose.material3.IconButton(onClick = onBack) {
-                    androidx.compose.material3.Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                    )
+                val visibleBackTitle = backTitle?.takeIf(String::isNotEmpty)
+                if (visibleBackTitle == null) {
+                    androidx.compose.material3.IconButton(onClick = onBack) {
+                        androidx.compose.material3.Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                        )
+                    }
+                } else {
+                    androidx.compose.material3.TextButton(
+                        onClick = onBack,
+                        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                            contentColor = androidx.compose.material3.LocalContentColor.current,
+                        ),
+                    ) {
+                        androidx.compose.foundation.layout.Row(
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(
+                                androidx.compose.ui.unit.Dp(4f),
+                            ),
+                        ) {
+                            androidx.compose.material3.Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = null,
+                            )
+                            androidx.compose.material3.Text(
+                                visibleBackTitle,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
             content()
@@ -2046,14 +2150,17 @@ internal fun NexaInlineTopBar(
     centerTitle: Boolean,
     showBackButton: Boolean,
     onBack: () -> Unit,
+    backTitle: String? = null,
     containerColor: androidx.compose.ui.graphics.Color,
     leadingActions: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
     actions: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
+    subtitle: String? = null,
+    contentColor: androidx.compose.ui.graphics.Color = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,
+    titleContent: (@androidx.compose.runtime.Composable () -> Unit)? = null,
 ) {
-    val colorScheme = androidx.compose.material3.MaterialTheme.colorScheme
     androidx.compose.material3.Surface(
         color = containerColor,
-        contentColor = colorScheme.onSurface,
+        contentColor = contentColor,
     ) {
         androidx.compose.ui.layout.Layout(
             modifier = androidx.compose.ui.Modifier
@@ -2064,13 +2171,38 @@ internal fun NexaInlineTopBar(
                     inLeadingSlot = true,
                     showBackButton = showBackButton,
                     onBack = onBack,
+                    backTitle = backTitle,
                     content = leadingActions,
                 )
                 NexaToolbarRow(
                     inLeadingSlot = false,
                     content = actions,
                 )
-                if (title.isNotEmpty()) {
+                if (titleContent != null) {
+                    titleContent()
+                } else if (title.isNotEmpty() && subtitle != null) {
+                    androidx.compose.foundation.layout.Column(
+                        horizontalAlignment = if (centerTitle) {
+                            androidx.compose.ui.Alignment.CenterHorizontally
+                        } else {
+                            androidx.compose.ui.Alignment.Start
+                        },
+                    ) {
+                        androidx.compose.material3.Text(
+                            text = title,
+                            style = NexaNavigationChromeTextStyle(),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                        androidx.compose.material3.Text(
+                            text = subtitle,
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            color = contentColor.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    }
+                } else if (title.isNotEmpty()) {
                     androidx.compose.material3.Text(
                         text = title,
                         style = NexaNavigationChromeTextStyle(),
@@ -2155,17 +2287,30 @@ internal fun NexaNavigationScaffold(
     centerTitle: Boolean,
     showBackButton: Boolean,
     onBack: () -> Unit,
+    backTitle: String? = null,
     containerColor: androidx.compose.ui.graphics.Color,
     modifier: androidx.compose.ui.Modifier,
+    subtitle: String? = null,
+    barBackground: androidx.compose.ui.graphics.Color? = null,
+    barTint: androidx.compose.ui.graphics.Color? = null,
+    titleContent: (@androidx.compose.runtime.Composable () -> Unit)? = null,
+    searchQuery: String? = null,
+    onSearchQueryChange: ((String) -> Unit)? = null,
+    searchPrompt: String = "Search",
     leadingActions: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
     actions: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
     content: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
+    val topBarColor = barBackground ?: containerColor
+    val topBarContentColor = barTint ?: androidx.compose.material3.MaterialTheme.colorScheme.onSurface
     val scrollBehavior = if (largeTitle && title.isNotEmpty()) {
         androidx.compose.material3.TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     } else {
         null
     }
+    val centerCollapsedTitle =
+        centerTitle && (scrollBehavior?.state?.collapsedFraction ?: 0f) >= 0.99f
+    val centerTitleAtCurrentSize = centerTitle && (!largeTitle || centerCollapsedTitle)
     val scaffoldModifier = if (scrollBehavior != null) {
         modifier.nestedScroll(scrollBehavior.nestedScrollConnection)
     } else {
@@ -2182,22 +2327,100 @@ internal fun NexaNavigationScaffold(
         topBar = {
             if (scrollBehavior != null) {
                 val colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
-                    containerColor = containerColor,
-                    scrolledContainerColor = containerColor,
+                    containerColor = topBarColor,
+                    scrolledContainerColor = topBarColor,
+                    titleContentColor = topBarContentColor,
+                    navigationIconContentColor = topBarContentColor,
+                    actionIconContentColor = topBarContentColor,
                 )
                 androidx.compose.material3.LargeFlexibleTopAppBar(
                     title = {
-                        androidx.compose.material3.Text(
-                            title,
-                            maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                        )
+                        if (titleContent != null) {
+                            if (centerCollapsedTitle) {
+                                androidx.compose.foundation.layout.Box(
+                                    modifier = androidx.compose.ui.Modifier.fillMaxWidth(),
+                                    contentAlignment = androidx.compose.ui.Alignment.Center,
+                                ) {
+                                    titleContent()
+                                }
+                            } else {
+                                titleContent()
+                            }
+                        } else if (subtitle != null) {
+                            androidx.compose.foundation.layout.Column(
+                                modifier = if (centerCollapsedTitle) {
+                                    androidx.compose.ui.Modifier.fillMaxWidth()
+                                } else {
+                                    androidx.compose.ui.Modifier
+                                },
+                                horizontalAlignment = if (centerCollapsedTitle) {
+                                    androidx.compose.ui.Alignment.CenterHorizontally
+                                } else {
+                                    androidx.compose.ui.Alignment.Start
+                                },
+                            ) {
+                                androidx.compose.material3.Text(
+                                    title,
+                                    modifier = if (centerCollapsedTitle) {
+                                        androidx.compose.ui.Modifier.fillMaxWidth()
+                                    } else {
+                                        androidx.compose.ui.Modifier
+                                    },
+                                    textAlign = if (centerCollapsedTitle) {
+                                        androidx.compose.ui.text.style.TextAlign.Center
+                                    } else {
+                                        androidx.compose.ui.text.style.TextAlign.Start
+                                    },
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                                androidx.compose.material3.Text(
+                                    subtitle,
+                                    modifier = if (centerCollapsedTitle) {
+                                        androidx.compose.ui.Modifier.fillMaxWidth()
+                                    } else {
+                                        androidx.compose.ui.Modifier
+                                    },
+                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    color = topBarContentColor.copy(alpha = 0.72f),
+                                    textAlign = if (centerCollapsedTitle) {
+                                        androidx.compose.ui.text.style.TextAlign.Center
+                                    } else {
+                                        androidx.compose.ui.text.style.TextAlign.Start
+                                    },
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
+                        } else {
+                            androidx.compose.material3.Text(
+                                title,
+                                modifier = if (centerCollapsedTitle) {
+                                    androidx.compose.ui.Modifier.fillMaxWidth()
+                                } else {
+                                    androidx.compose.ui.Modifier
+                                },
+                                textAlign = if (centerCollapsedTitle) {
+                                    androidx.compose.ui.text.style.TextAlign.Center
+                                } else {
+                                    androidx.compose.ui.text.style.TextAlign.Start
+                                },
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    titleHorizontalAlignment = if (centerTitleAtCurrentSize) {
+                        androidx.compose.ui.Alignment.CenterHorizontally
+                    } else {
+                        androidx.compose.ui.Alignment.Start
                     },
                     navigationIcon = {
                         NexaToolbarRow(
                             inLeadingSlot = true,
                             showBackButton = showBackButton,
                             onBack = onBack,
+                            backTitle = backTitle,
                             content = leadingActions,
                         )
                     },
@@ -2216,9 +2439,13 @@ internal fun NexaNavigationScaffold(
                     centerTitle = centerTitle,
                     showBackButton = showBackButton,
                     onBack = onBack,
-                    containerColor = containerColor,
+                    backTitle = backTitle,
+                    containerColor = topBarColor,
                     leadingActions = leadingActions,
                     actions = actions,
+                    subtitle = subtitle,
+                    contentColor = topBarContentColor,
+                    titleContent = titleContent,
                 )
             }
         },
@@ -2231,8 +2458,23 @@ internal fun NexaNavigationScaffold(
         ) {
             androidx.compose.foundation.layout.Column(
                 modifier = androidx.compose.ui.Modifier.fillMaxSize(),
-                content = content,
-            )
+            ) {
+                if (onSearchQueryChange != null && searchQuery != null) {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchQueryChange,
+                        singleLine = true,
+                        placeholder = { androidx.compose.material3.Text(searchPrompt) },
+                        modifier = androidx.compose.ui.Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = androidx.compose.ui.unit.Dp(16f),
+                                vertical = androidx.compose.ui.unit.Dp(8f),
+                            ),
+                    )
+                }
+                content()
+            }
         }
     }
 }
@@ -2289,6 +2531,50 @@ internal class NexaNavigationTitleSlot {
 
 internal val LocalNexaNavigationTitleSlot =
     androidx.compose.runtime.staticCompositionLocalOf<NexaNavigationTitleSlot?> { null }
+
+internal val LocalNexaTabActive =
+    androidx.compose.runtime.staticCompositionLocalOf<Boolean> { true }
+
+// Tracks pushed destinations through nested NavigationStacks so bottom bars
+// can respond without sharing a concrete NavController.
+internal val LocalNexaNavigationStackDepth =
+    androidx.compose.runtime.staticCompositionLocalOf<Int> { 0 }
+
+internal data class NexaPresentedModalRoute(
+    val route: String,
+    val presentation: String,
+    val detents: List<Float>,
+)
+
+internal val LocalNexaModalRoute =
+    androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.runtime.MutableState<NexaPresentedModalRoute?>?> { null }
+
+internal val LocalNexaModalDismiss =
+    androidx.compose.runtime.staticCompositionLocalOf<(() -> Unit)?> { null }
+
+internal val LocalNexaTabResetRevision =
+    androidx.compose.runtime.staticCompositionLocalOf<Int> { 0 }
+
+internal val LocalNexaTabNavigationStackIdentity =
+    androidx.compose.runtime.staticCompositionLocalOf<String?> { null }
+
+internal object NexaNavigationResultRegistry {
+    private val pending = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Any?>>()
+
+    fun register(id: String): kotlinx.coroutines.CompletableDeferred<Any?> {
+        val deferred = kotlinx.coroutines.CompletableDeferred<Any?>()
+        pending[id] = deferred
+        return deferred
+    }
+
+    fun complete(id: String, value: Any?) {
+        pending.remove(id)?.complete(value)
+    }
+
+    fun cancelIfPending(id: String) {
+        pending.remove(id)?.complete(null)
+    }
+}
 
 // nexa-codegen: NexaNavigationLinkPrimitive
 @androidx.compose.runtime.Composable
@@ -3881,6 +4167,8 @@ internal fun NexaPageIndicatorRow(
 const NEXA_APP_BOTTOM_BAR_PRIMITIVE: &str = r#"@androidx.compose.runtime.Composable
 internal fun NexaAppBottomBarPrimitive(
     tint: androidx.compose.ui.graphics.Color?,
+    hideWhenPushed: Boolean = false,
+    minimizeOnScroll: Boolean = false,
     showNavigationSuite: Boolean = true,
     navigationSuiteItems: androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScope.(androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteItemColors?) -> Unit,
     content: @androidx.compose.runtime.Composable () -> Unit,
@@ -3907,8 +4195,60 @@ internal fun NexaAppBottomBarPrimitive(
         )
     }
     if (showNavigationSuite) {
+        val scaffoldState = androidx.compose.material3.adaptive.navigationsuite.rememberNavigationSuiteScaffoldState()
+        val isHiddenByPush = hideWhenPushed && LocalNexaNavigationStackDepth.current > 0
+        val wasHiddenByPush = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+        androidx.compose.runtime.LaunchedEffect(isHiddenByPush) {
+            if (wasHiddenByPush.value && !isHiddenByPush) scaffoldState.show()
+            wasHiddenByPush.value = isHiddenByPush
+        }
+        val scrollDirection = androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
+        val scrollConnection = androidx.compose.runtime.remember(minimizeOnScroll, scrollDirection) {
+            object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+                private var lastDirection = 0
+
+                override fun onPostScroll(
+                    consumed: androidx.compose.ui.geometry.Offset,
+                    available: androidx.compose.ui.geometry.Offset,
+                    source: androidx.compose.ui.input.nestedscroll.NestedScrollSource,
+                ): androidx.compose.ui.geometry.Offset {
+                    if (minimizeOnScroll && source == androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput) {
+                        val direction = when {
+                            consumed.y < -1f -> -1
+                            consumed.y > 1f -> 1
+                            else -> 0
+                        }
+                        if (direction != 0 && direction != lastDirection) {
+                            lastDirection = direction
+                            scrollDirection.intValue = direction
+                        }
+                    }
+                    return androidx.compose.ui.geometry.Offset.Zero
+                }
+            }
+        }
+        androidx.compose.runtime.LaunchedEffect(scrollDirection.intValue) {
+            if (minimizeOnScroll) {
+                if (scrollDirection.intValue < 0) scaffoldState.hide()
+                else if (scrollDirection.intValue > 0) scaffoldState.show()
+            }
+        }
+        val scaffoldModifier = if (minimizeOnScroll) {
+            androidx.compose.ui.Modifier.nestedScroll(scrollConnection)
+        } else {
+            androidx.compose.ui.Modifier
+        }
         androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold(
             navigationSuiteItems = { navigationSuiteItems(itemColors) },
+            modifier = scaffoldModifier,
+            layoutType = if (isHiddenByPush) {
+                androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType.None
+            } else {
+                androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(
+                    androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2(),
+                )
+            },
+            state = scaffoldState,
             content = content,
         )
     } else {
@@ -4543,6 +4883,10 @@ fn generate_with_analysis(
         has_lifecycle_events: module.on_active.is_some()
             || module.on_inactive.is_some()
             || module.on_background.is_some()
+            || module
+                .screens
+                .iter()
+                .any(|screen| screen.on_focus.is_some() || screen.on_blur.is_some())
             || !module.widgets.is_empty(),
         has_widgets: !module.widgets.is_empty(),
         has_immutable_structs: structs::has_immutable_structs(module),
@@ -4935,7 +5279,12 @@ public class NexaBottomSheetRef {
             }
             for state in &module.states {
                 let name = nexa_codegen::names::state_name(&state.name);
-                if state.mutable {
+                if state.derived {
+                    out.push_str(&format!(
+                        "    val {name} by androidx.compose.runtime.remember {{ androidx.compose.runtime.derivedStateOf {{ {} }} }}\n",
+                        crate::generator::expressions::expression(&state.initial)
+                    ));
+                } else if state.mutable {
                     if state::is_mutable_collection(state) {
                         out.push_str(&format!(
                             "    val {name} = remember {{ {} }}\n",
@@ -5291,6 +5640,93 @@ mod tests {
     }
 
     #[test]
+    fn screen_tasks_use_navigation_entry_lifecycle_scope() {
+        let module = Module {
+            app_name: "NavigationTaskScope".to_owned(),
+            plugins: Vec::new(),
+            plugin_assets: Vec::new(),
+            enums: Vec::new(),
+            structs: Vec::new(),
+            functions: Vec::new(),
+            background_tasks: Vec::new(),
+            states: Vec::new(),
+            globals: Vec::new(),
+            screens: vec![
+                Screen {
+                    id: ScreenId(0),
+                    name: "Home".to_owned(),
+                    parameters: Vec::new(),
+                    return_type: None,
+                    states: Vec::new(),
+                    body: vec![Node::Text {
+                        value: Expr::String("Home".to_owned()),
+                        style: TextStyle::default(),
+                    }],
+                    status_bar: None,
+                    on_appear: Some(vec![Action::TaskLaunch {
+                        handle: None,
+                        executor: TaskExecutor::Main,
+                        actions: Vec::new(),
+                    }]),
+                    on_appear_async: false,
+                    on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: None,
+                },
+                Screen {
+                    id: ScreenId(1),
+                    name: "Picker".to_owned(),
+                    parameters: Vec::new(),
+                    return_type: Some(Type::String),
+                    states: Vec::new(),
+                    body: vec![Node::Text {
+                        value: Expr::String("Picker".to_owned()),
+                        style: TextStyle::default(),
+                    }],
+                    status_bar: None,
+                    on_appear: Some(vec![Action::NavigationBack]),
+                    on_appear_async: false,
+                    on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: None,
+                },
+            ],
+            widgets: Vec::new(),
+            components: Vec::new(),
+            body: vec![Node::NavigationStack {
+                root: ScreenId(0),
+                arguments: Vec::new(),
+                show_navigation_bar: true,
+                title_mode: nexa_ir::NavigationTitleMode::Inline,
+                title_alignment: nexa_ir::NavigationTitleAlignment::Automatic,
+            }],
+            status_bar: None,
+            direction: None,
+            on_appear: None,
+            on_appear_async: false,
+            on_disappear: None,
+            on_active: None,
+            on_inactive: None,
+            on_background: None,
+        };
+
+        let kotlin = generate(&module);
+
+        assert!(kotlin.contains("import androidx.lifecycle.lifecycleScope"));
+        assert!(kotlin.contains("val nexaTaskScope = nexaBackStackEntry.lifecycleScope"));
+        assert!(!kotlin.contains("val nexaTaskScope = rememberCoroutineScope()"));
+        assert!(kotlin.contains("Lifecycle.Event.ON_DESTROY"));
+        assert!(kotlin.contains("BackHandler(enabled = nexaResultId != null)"));
+        assert!(
+            kotlin
+                .contains("nexaResultId?.let { NexaNavigationResultRegistry.cancelIfPending(it) }")
+        );
+        assert!(kotlin.contains("currentBackStackEntry?.arguments?.getString(\"__nexaResultId\")?.let { NexaNavigationResultRegistry.cancelIfPending(it) }"));
+    }
+
+    #[test]
     fn app_bottom_bar_tint_is_scoped_to_navigation_items() {
         assert!(NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("selectedIconColor = tint"));
         assert!(NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("selectedTextColor = tint"));
@@ -5299,6 +5735,13 @@ mod tests {
         );
         assert!(!NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("copy(primary = tint)"));
         assert!(!NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("MaterialTheme("));
+        assert!(
+            NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("LocalNexaNavigationStackDepth.current > 0")
+        );
+        assert!(NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("NavigationSuiteType.None"));
+        assert!(NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("scaffoldState.hide()"));
+        assert!(NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("scaffoldState.show()"));
+        assert!(NEXA_APP_BOTTOM_BAR_PRIMITIVE.contains("NestedScrollConnection"));
     }
 
     #[test]
@@ -5592,6 +6035,7 @@ mod tests {
                     ty: NumericType::Int32,
                 },
                 mutable: true,
+                derived: false,
             }],
             globals: Vec::new(),
             screens: Vec::new(),
@@ -5897,15 +6341,23 @@ mod tests {
         assert!(primitives.contains("color = if (plainButtonStyle) {"));
         assert!(primitives.contains("Modifier.size(androidx.compose.ui.unit.Dp(20.toFloat()))"));
         assert!(primitives.contains("val plainContentColor = when {"));
-        assert!(primitives.contains("if (resolvedStyle == \"Borderless\") {\n        androidx.compose.material3.MaterialTheme.colorScheme.primary"));
-        assert!(primitives.contains("tint ?: androidx.compose.material3.MaterialTheme.colorScheme.primary).copy(alpha = 0.38f)"));
+        assert!(
+            primitives
+                .contains("inToolbar -> androidx.compose.material3.LocalContentColor.current")
+        );
+        assert!(primitives.contains(
+            "resolvedStyle == \"Borderless\" -> androidx.compose.material3.MaterialTheme.colorScheme.primary"
+        ));
+        assert!(
+            primitives.contains("else -> (tint ?: defaultPlainContentColor).copy(alpha = 0.38f)")
+        );
         assert!(primitives.contains(
             "PaddingValues(horizontal = androidx.compose.ui.unit.Dp(0.toFloat()), vertical = androidx.compose.ui.unit.Dp(0.toFloat()))"
         ));
         assert!(primitives.contains("textAlign = textAlign ?: LocalNexaTextAlignment.current"));
         assert!(!primitives.contains("LocalNexaTextFillWidth"));
         assert!(primitives.contains(
-            "containerColor = androidx.compose.ui.graphics.Color.Transparent,\n                contentColor = tint ?: androidx.compose.ui.graphics.Color.Unspecified,\n                disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,"
+            "containerColor = androidx.compose.ui.graphics.Color.Transparent,\n                contentColor = tint ?: if (inToolbar) {\n                    androidx.compose.material3.LocalContentColor.current\n                } else {\n                    androidx.compose.ui.graphics.Color.Unspecified\n                },\n                disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,"
         ));
         assert!(primitives.contains("internal fun NexaFormPrimitive("));
         assert!(primitives.contains("internal fun NexaFormSectionPrimitive("));
@@ -6435,10 +6887,20 @@ mod tests {
         assert!(primitives.contains("internal fun NexaInlineTopBar("));
         assert!(primitives.contains("internal fun NexaToolbarRow("));
         assert!(primitives.contains("LocalNexaInToolbar provides true"));
+        assert!(
+            primitives
+                .contains("inToolbar -> androidx.compose.material3.LocalContentColor.current")
+        );
+        assert!(
+            primitives
+                .contains("contentColor = androidx.compose.material3.LocalContentColor.current")
+        );
         assert!(!primitives.contains("internal fun NexaTitleBar("));
         assert!(primitives.contains("key(identity)"));
         assert!(primitives.contains("androidx.compose.material3.Scaffold("));
-        assert!(primitives.contains("contentColor = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,"));
+        assert!(primitives.contains(
+            "contentColor = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,"
+        ));
         let navigation = primitives
             .split("// nexa-codegen: NexaNavigationScreenPrimitive")
             .nth(1)
@@ -6455,13 +6917,24 @@ mod tests {
         ));
         assert!(!navigation.contains("groupedSurface"));
         assert!(primitives.contains("TopAppBarDefaults.exitUntilCollapsedScrollBehavior()"));
+        assert!(primitives.contains("val centerCollapsedTitle ="));
+        assert!(primitives.contains("scrollBehavior?.state?.collapsedFraction ?: 0f) >= 0.99f"));
+        assert!(primitives.contains(
+            "val centerTitleAtCurrentSize = centerTitle && (!largeTitle || centerCollapsedTitle)"
+        ));
+        assert!(primitives.contains("TextAlign.Center"));
         assert!(primitives.contains("LargeFlexibleTopAppBar("));
+        assert!(primitives.contains(
+            "titleHorizontalAlignment = if (centerTitleAtCurrentSize) {\n                        androidx.compose.ui.Alignment.CenterHorizontally"
+        ));
         assert!(primitives.contains("androidx.compose.ui.layout.Layout("));
-        assert!(primitives.contains(".windowInsetsPadding(androidx.compose.material3.TopAppBarDefaults.windowInsets)"));
+        assert!(primitives.contains(
+            ".windowInsetsPadding(androidx.compose.material3.TopAppBarDefaults.windowInsets)"
+        ));
         assert!(
             primitives.contains("modifier.nestedScroll(scrollBehavior.nestedScrollConnection)")
         );
-        assert!(primitives.contains("scrolledContainerColor = containerColor"));
+        assert!(primitives.contains("scrolledContainerColor = topBarColor"));
         assert!(primitives.contains("androidx.compose.material3.Text("));
         assert!(primitives.contains("leadingActions = leadingActions,"));
         assert!(primitives.contains("actions = actions,"));
@@ -6547,6 +7020,22 @@ mod tests {
         assert!(bottom_sheet.contains("NexaCustomBottomSheetPrimitive("));
         assert!(bottom_sheet.contains("ModalBottomSheet("));
         assert!(bottom_sheet.contains("nativeValues.size == detents.size"));
+        assert!(bottom_sheet.contains("nexaNativeModalSheetEnabledValues(contentSized, detents)"));
+        assert!(
+            bottom_sheet.contains("nexaNativeModalSheetAllowsExpansion(contentSized, detents)")
+        );
+        assert!(
+            bottom_sheet.contains("nexaNativeModalSheetGesturesEnabled(contentSized, detents)")
+        );
+        assert!(bottom_sheet.contains("sheetGesturesEnabled = sheetGesturesEnabled"));
+        assert!(
+            bottom_sheet
+                .contains("androidx.compose.material3.SheetValue.Expanded -> allowsExpansion")
+        );
+        assert!(
+            bottom_sheet
+                .contains("androidx.compose.material3.SheetValue.Expanded,\n    ) + nativeValues")
+        );
         assert!(
             bottom_sheet.contains("initialValue = androidx.compose.material3.SheetValue.Hidden")
         );
@@ -6736,7 +7225,9 @@ mod tests {
                 long_press_actions: Vec::new(),
                 context_menu: vec![Node::Button {
                     label: Expr::String("Edit".to_owned()),
-                    icon: Some(Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared("edit".to_owned()))))),
+                    icon: Some(Expr::Icon(Box::new(IconSpec::system(SystemIcon::Shared(
+                        "edit".to_owned(),
+                    ))))),
                     loading: None,
                     disabled: None,
                     style: None,
@@ -6896,7 +7387,9 @@ mod tests {
                         },
                         Node::ContentUnavailable {
                             title: Expr::String("No reminders".to_owned()),
-                            icon: Expr::Icon(Box::new(IconSpec::font_glyph("Mazicon", "Mazicon", 61696))),
+                            icon: Expr::Icon(Box::new(IconSpec::font_glyph(
+                                "Mazicon", "Mazicon", 61696,
+                            ))),
                             description: None,
                             title_color: None,
                             description_color: None,
@@ -6986,12 +7479,14 @@ mod tests {
                         ty: NumericType::Int32,
                     },
                     mutable: true,
+                    derived: false,
                 },
                 State {
                     name: "commentsPresented".to_owned(),
                     ty: Type::Bool,
                     initial: Expr::Bool(false),
                     mutable: true,
+                    derived: false,
                 },
             ],
             screens: Vec::new(),
@@ -7032,11 +7527,12 @@ mod tests {
                     }),
                 },
                 Node::BottomSheet {
-                    component_ref: Expr::ComponentRefCreate {
+                    component_ref: Some(Expr::ComponentRefCreate {
                         namespace: "Nexa".to_owned(),
                         name: "BottomSheet".to_owned(),
                         identity: "comments-sheet".to_owned(),
-                    },
+                    }),
+                    is_presented: None,
                     content_sized: false,
                     content_padding: 0.0,
                     corner_radius: None,
@@ -7080,7 +7576,7 @@ mod tests {
         assert!(kotlin.contains(
             "if (firstVisiblePosition >= 0 && firstVisiblePosition != lastVisiblePosition)"
         ));
-        assert_eq!(kotlin.matches("@OptIn(").count(), 4);
+        assert_eq!(kotlin.matches("@OptIn(").count(), 7);
         assert!(kotlin.contains("internal fun NexaTextPrimitive("));
         assert!(kotlin.contains("textShadow: NexaGlyphShadow? = null"));
         assert!(kotlin.contains("TextStyle(shadow = resolvedTextShadow)"));
@@ -7120,12 +7616,16 @@ mod tests {
                 id: ScreenId(0),
                 name: "Home".to_owned(),
                 parameters: Vec::new(),
+                return_type: None,
                 states: Vec::new(),
                 body: vec![image],
                 status_bar: None,
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: None,
             }],
             components: Vec::new(),
             body: vec![Node::NavigationStack {
@@ -7172,12 +7672,14 @@ mod tests {
                 ty: Type::String,
                 initial: Expr::String("system".to_owned()),
                 mutable: true,
+                derived: false,
             }],
             screens: vec![
                 Screen {
                     id: ScreenId(0),
                     name: "Home".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: Vec::new(),
                     body: vec![Node::Appearance {
                         mode: Expr::State("appearanceMode".to_owned(), Type::String),
@@ -7190,23 +7692,29 @@ mod tests {
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: None,
                 },
                 Screen {
                     id: ScreenId(1),
                     name: "Task Details".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: vec![
                         State {
                             name: "searchQuery".to_owned(),
                             ty: Type::String,
                             initial: Expr::String(String::new()),
                             mutable: true,
+                            derived: false,
                         },
                         State {
                             name: "searchSuggestions".to_owned(),
                             ty: Type::Array(Box::new(Type::String)),
                             initial: Expr::Array(Vec::new()),
                             mutable: true,
+                            derived: false,
                         },
                     ],
                     body: vec![
@@ -7214,28 +7722,10 @@ mod tests {
                             kind: LayoutKind::Column,
                             gap: 0.0,
                             style: Default::default(),
-                            children: vec![
-                                Node::Toolbar {
-                                    placement: nexa_ir::ToolbarPlacement::Trailing,
-                                    children: vec![Node::Button {
-                                        label: Expr::String("Save".to_owned()),
-                                        icon: None,
-                                        loading: None,
-                                        disabled: None,
-                                        style: None,
-                                        size: None,
-                                        shape: None,
-                                        tint: None,
-                                        glass: false,
-                                        accessibility_label: None,
-                                        actions: Vec::new(),
-                                    }],
-                                },
-                                Node::Text {
-                                    value: Expr::String("Details".to_owned()),
-                                    style: TextStyle::default(),
-                                },
-                            ],
+                            children: vec![Node::Text {
+                                value: Expr::String("Details".to_owned()),
+                                style: TextStyle::default(),
+                            }],
                         },
                         Node::Form {
                             show_dividers: true,
@@ -7258,6 +7748,41 @@ mod tests {
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                        title: Some(Expr::String("Task Details".to_owned())),
+                        subtitle: Some(Expr::String("Native header".to_owned())),
+                        mode: None,
+                        alignment: None,
+                        searchable: None,
+                        search_prompt: None,
+                        hide_back_button: false,
+                        back_title: None,
+                        background: Some(nexa_ir::ColorExpression::Dynamic(Box::new(
+                            Expr::String("#FFFFFF".to_owned()),
+                        ))),
+                        tint: Some(nexa_ir::ColorExpression::Dynamic(Box::new(Expr::String(
+                            "#111111".to_owned(),
+                        )))),
+                        toolbars: vec![Node::Toolbar {
+                            placement: nexa_ir::ToolbarPlacement::Trailing,
+                            children: vec![Node::Button {
+                                label: Expr::String("Save".to_owned()),
+                                icon: None,
+                                loading: None,
+                                disabled: None,
+                                style: None,
+                                size: None,
+                                shape: None,
+                                tint: None,
+                                glass: false,
+                                accessibility_label: None,
+                                actions: Vec::new(),
+                            }],
+                        }],
+                        custom_content: Vec::new(),
+                    }),
                 },
             ],
             components: Vec::new(),
@@ -7308,12 +7833,15 @@ mod tests {
         assert!(!root.contains("Scaffold("));
         assert!(destination.contains("NexaNavigationScreenPrimitive("));
         assert!(destination.contains("title = \"Task Details\""));
-        assert!(destination.contains("inline = nexaTitleInline"));
-        assert!(destination.contains("leadingTitle = nexaLeadingTitle"));
+        assert!(destination.contains("subtitle = \"Native header\""));
+        assert!(destination.contains("barBackground ="));
+        assert!(destination.contains("barTint ="));
+        assert!(destination.contains("inline = true"));
+        assert!(destination.contains("leadingTitle = false"));
         assert!(!destination.contains("hasTrailingActions ="));
         assert!(!destination.contains("firstSection ="));
         assert!(destination.contains(
-            "onBack = { if (navController.previousBackStackEntry != null) navController.popBackStack() }"
+            "onBack = { navController.currentBackStackEntry?.arguments?.getString(\"__nexaResultId\")?.let { NexaNavigationResultRegistry.cancelIfPending(it) }; if (navController.previousBackStackEntry != null) navController.popBackStack() else nexaModalDismiss?.invoke() }"
         ));
         assert!(kotlin.contains("class NexaRouteState1("));
         assert!(kotlin.contains("nexaBackStackEntry.viewModelStore.get(\"nexa-route-state-1\")"));
@@ -7340,6 +7868,33 @@ mod tests {
         assert!(!destination.contains("NexaNavigationChrome("));
         assert!(!kotlin.contains(".padding(bottom = navigationBarInset)"));
         assert!(!kotlin.contains("import androidx.compose.material3.TopAppBar\n"));
+
+        let mut custom_title_module = module.clone();
+        let custom_title = custom_title_module.screens[1]
+            .navigation_title
+            .as_mut()
+            .expect("destination title exists");
+        custom_title.title = None;
+        custom_title.alignment = Some(nexa_ir::NavigationTitleAlignment::Center);
+        custom_title.custom_content.push(Node::Text {
+            value: Expr::String("Centered custom title".to_owned()),
+            style: TextStyle::default(),
+        });
+        let custom_title_kotlin = generate(&custom_title_module);
+        let custom_title_screen = custom_title_kotlin
+            .split("fun nexaScreen1(")
+            .nth(1)
+            .expect("custom-title screen composable exists");
+        assert!(
+            custom_title_screen.contains("Box(contentAlignment = Alignment.Center)"),
+            "custom-title screen must center its natural-width content"
+        );
+        assert!(!custom_title_screen.contains(
+            "Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center)"
+        ));
+        assert!(!custom_title_screen.contains(
+            "Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center, propagateMinConstraints = true)"
+        ));
 
         let mut large_module = module.clone();
         let Node::NavigationStack { title_mode, .. } = &mut large_module.body[0] else {
@@ -7418,38 +7973,52 @@ mod tests {
                 id: ScreenId(0),
                 name: "Home".to_owned(),
                 parameters: Vec::new(),
+                return_type: None,
                 states: Vec::new(),
                 body: vec![Node::Layout {
                     kind: LayoutKind::Column,
                     gap: 0.0,
                     style: Default::default(),
-                    children: vec![
-                        Node::Toolbar {
-                            placement: nexa_ir::ToolbarPlacement::Trailing,
-                            children: vec![Node::Button {
-                                label: Expr::String("Save".to_owned()),
-                                icon: None,
-                                loading: None,
-                                disabled: None,
-                                style: None,
-                                size: None,
-                                shape: None,
-                                tint: None,
-                                glass: false,
-                                accessibility_label: None,
-                                actions: Vec::new(),
-                            }],
-                        },
-                        Node::Text {
-                            value: Expr::String("Home content".to_owned()),
-                            style: TextStyle::default(),
-                        },
-                    ],
+                    children: vec![Node::Text {
+                        value: Expr::String("Home content".to_owned()),
+                        style: TextStyle::default(),
+                    }],
                 }],
                 status_bar: None,
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                    title: Some(Expr::String("Home".to_owned())),
+                    subtitle: None,
+                    mode: None,
+                    alignment: None,
+                    searchable: None,
+                    search_prompt: None,
+                    hide_back_button: false,
+                    back_title: None,
+                    background: None,
+                    tint: None,
+                    toolbars: vec![Node::Toolbar {
+                        placement: nexa_ir::ToolbarPlacement::Trailing,
+                        children: vec![Node::Button {
+                            label: Expr::String("Save".to_owned()),
+                            icon: None,
+                            loading: None,
+                            disabled: None,
+                            style: None,
+                            size: None,
+                            shape: None,
+                            tint: None,
+                            glass: false,
+                            accessibility_label: None,
+                            actions: Vec::new(),
+                        }],
+                    }],
+                    custom_content: Vec::new(),
+                }),
             }],
             components: Vec::new(),
             body: vec![Node::NavigationStack {
@@ -7478,9 +8047,9 @@ mod tests {
             .next()
             .expect("root screen body exists");
 
-        assert!(root.contains("if (nexaIsRoot) {"), "{root}");
+        assert!(root.contains("if (!nexaShowNavigationBar) {"), "{root}");
         assert!(root.contains("NexaNavigationScreenPrimitive("));
-        assert!(root.contains("showBackButton = !nexaIsRoot"));
+        assert!(root.contains("showBackButton = !nexaIsRoot && !false,"));
         assert!(root.contains("actions = {"));
         assert!(root.contains("nexaScreenContent()"));
         assert!(!root.contains(
@@ -7512,12 +8081,16 @@ mod tests {
                 id: ScreenId(0),
                 name: "Home".to_owned(),
                 parameters: Vec::new(),
+                return_type: None,
                 states: Vec::new(),
                 body: vec![stack()],
                 status_bar: None,
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: None,
             }],
             components: Vec::new(),
             body: vec![stack()],
@@ -7623,6 +8196,7 @@ mod tests {
                 ty: Type::String,
                 initial: call,
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -7845,6 +8419,7 @@ mod tests {
                     ty: NumericType::Float64,
                 },
                 mutable: true,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),
@@ -7940,6 +8515,7 @@ mod tests {
                 ty: NumericType::Float64,
             },
             mutable: true,
+            derived: false,
         };
         let mut module = Module {
             widgets: Vec::new(),
@@ -8069,6 +8645,7 @@ mod tests {
                 is_constructor: true,
             },
             mutable: false,
+            derived: false,
         };
         let module = Module {
             widgets: Vec::new(),
@@ -8090,6 +8667,7 @@ mod tests {
                         ty: NumericType::Int32,
                     },
                     mutable: true,
+                    derived: false,
                 },
             ],
             screens: vec![
@@ -8097,6 +8675,7 @@ mod tests {
                     id: ScreenId(0),
                     name: "PlayerScreen".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: vec![
                         native_instance_state("player"),
                         State {
@@ -8107,12 +8686,15 @@ mod tests {
                                 ty: NumericType::Int32,
                             },
                             mutable: true,
+                            derived: false,
                         },
                     ],
                     body: vec![Node::NavigationLink {
                         destination: ScreenId(1),
                         arguments: Vec::new(),
                         guard: None,
+                        presentation: nexa_ir::NavigationPresentation::Card,
+                        detents: Vec::new(),
                         children: vec![Node::Text {
                             value: Expr::String("Push another instance".to_owned()),
                             style: TextStyle::default(),
@@ -8122,11 +8704,15 @@ mod tests {
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: None,
                 },
                 Screen {
                     id: ScreenId(1),
                     name: "Details".to_owned(),
                     parameters: Vec::new(),
+                    return_type: None,
                     states: Vec::new(),
                     body: vec![Node::Button {
                         label: Expr::String("Play shared player".to_owned()),
@@ -8158,6 +8744,9 @@ mod tests {
                     on_appear: None,
                     on_appear_async: false,
                     on_disappear: None,
+                    on_focus: None,
+                    on_blur: None,
+                    navigation_title: None,
                 },
             ],
             components: Vec::new(),
@@ -8252,6 +8841,7 @@ mod tests {
                         is_constructor: true,
                     },
                     mutable: false,
+                    derived: false,
                 }],
                 body: Vec::new(),
                 ref_methods: Vec::new(),
@@ -8328,12 +8918,16 @@ mod tests {
                 id: ScreenId(0),
                 name: "BusyScreen".to_owned(),
                 parameters: Vec::new(),
+                return_type: None,
                 states: Vec::new(),
                 body: vec![pressable_with_task()],
                 status_bar: None,
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: None,
             }],
             components: vec![
                 Component {
@@ -8380,15 +8974,15 @@ mod tests {
         let scope_declaration = "val nexaTaskScope = rememberCoroutineScope()";
         assert_eq!(
             kotlin.matches(scope_declaration).count(),
-            2,
+            1,
             "unexpected Compose scope placements:\n{kotlin}"
         );
         let screen_function = kotlin
             .find("fun nexaScreen0(")
             .expect("busy screen composable was generated");
         let screen_scope = kotlin
-            .find(scope_declaration)
-            .expect("screen scope is declared");
+            .find("val nexaTaskScope = nexaBackStackEntry.lifecycleScope")
+            .expect("screen task scope follows the navigation entry lifecycle");
         let nav_host = kotlin.find("NavHost(").expect("navigation host exists");
         assert!(
             screen_function < screen_scope && screen_scope < nav_host,
@@ -8570,6 +9164,7 @@ mod tests {
                 id: ScreenId(0),
                 name: "Main".to_owned(),
                 parameters: Vec::new(),
+                return_type: None,
                 states: vec![State {
                     name: "loadResult".to_owned(),
                     ty: result_ty,
@@ -8582,6 +9177,7 @@ mod tests {
                         error_type: err_type,
                     },
                     mutable: false,
+                    derived: false,
                 }],
                 body: vec![Node::Text {
                     value: Expr::String("Hello".to_owned()),
@@ -8591,6 +9187,9 @@ mod tests {
                 on_appear: None,
                 on_appear_async: false,
                 on_disappear: None,
+                on_focus: None,
+                on_blur: None,
+                navigation_title: None,
             }],
             components: Vec::new(),
             body: vec![Node::NavigationStack {
@@ -8654,6 +9253,7 @@ mod tests {
                         is_constructor: true,
                     },
                     mutable: false,
+                    derived: false,
                 },
                 State {
                     name: "notes".to_owned(),
@@ -8671,6 +9271,7 @@ mod tests {
                         kind: nexa_ir::MemberKind::ClassField("notes".to_owned()),
                     },
                     mutable: false,
+                    derived: false,
                 },
             ],
             screens: Vec::new(),

@@ -1,7 +1,7 @@
 component ParityCard(title: String) {
     body {
-        Column(gap: 8, padding: 12, background: "#FFFFFF") {
-            Text(title, fontSize: 13, color: "#777780")
+        Column(gap: 8, padding: 12, background: Theme.ParityCardSurface) {
+            Text(title, fontSize: 13, color: Theme.ParityCardCaption)
             Content()
         }
     }
@@ -28,15 +28,74 @@ component MarqueeMountProbe() {
 }
 
 app ComponentParity {
+    // Keep shared cards readable in both system appearances.
+    theme {
+        color ParityCardSurface(light: "#FFFFFF", dark: "#242428")
+        color ParityCardCaption(light: "#66666F", dark: "#C6C6CE")
+    }
     state appActivations: Int32 = 0
     state appDeactivations: Int32 = 0
     state appBackgroundEntries: Int32 = 0
+    state showBottomBarRootAudit: Bool = false
 
     screen Catalog {
-        Form(padding: Insets(top: SystemInsets.top)) {
+        if showBottomBarRootAudit {
+            AppBottomBar(hideWhenPushed: true, reselectToRoot: true) {
+                Tab(index: 0, label: "Audit", icon: Icons.system.home) {
+                    NavigationTitle("Bottom bar root audit", mode: Inline)
+                    Column(gap: 12, padding: 16) {
+                        Text("This app-root bar starts visible. Push detail to verify hideWhenPushed.")
+                        Button("Return to parity catalog") {
+                            showBottomBarRootAudit = false
+                        }
+                        NavigationLink(destination: BottomBarDetailCases) {
+                            Text("Push detail; the bar should hide")
+                        }
+                    }
+                }
+                Tab(index: 1, label: "Saved", icon: Icons.system.bookmark) {
+                    NavigationTitle("Saved", mode: Inline)
+                    Text("Switching tabs keeps the root audit active.")
+                }
+            }
+        } else {
+          Form(padding: Insets(top: SystemInsets.top)) {
             Section(title: "Featured") {
+                Button("Test hideWhenPushed from app root") {
+                    showBottomBarRootAudit = true
+                }
                 NavigationLink(destination: ToolbarCases) {
                     Text("Toolbar placement")
+                }
+                NavigationLink(destination: NavigationCases) {
+                    Text("Navigation, modals & results")
+                }
+                NavigationLink(destination: LifecycleCases) {
+                    Text("Lifecycle focus and blur")
+                }
+                NavigationLink(destination: TitleCases) {
+                    Text("Navigation title system")
+                }
+                NavigationLink(destination: TitleLeadingCases) {
+                    Text("Title with leading toolbar")
+                }
+                NavigationLink(destination: TitleNoToolbarCases) {
+                    Text("Title without toolbar")
+                }
+                NavigationLink(destination: TitleLargeCases) {
+                    Text("Large centered title")
+                }
+                NavigationLink(destination: TitleCustomCases) {
+                    Text("Custom title content and hidden back")
+                }
+                NavigationLink(destination: BottomBarCases) {
+                    Text("App bottom bar")
+                }
+                NavigationLink(destination: BottomBarAutoCases) {
+                    Text("Automatic app bottom bar parameters")
+                }
+                NavigationLink(destination: BottomBarCustomCases) {
+                    Text("Custom app bottom bar")
                 }
             }
             Section(title: "Layout") {
@@ -135,6 +194,9 @@ app ComponentParity {
                 NavigationLink(destination: ToolbarCases) {
                     Text("Toolbar placement")
                 }
+                NavigationLink(destination: NavigationCases) {
+                    Text("Navigation, modals & results")
+                }
                 NavigationLink(destination: PagerCases) {
                     Text("Page pager")
                 }
@@ -164,23 +226,21 @@ app ComponentParity {
                 NavigationLink(destination: AccessibilityCases) {
                     Text("Accessibility semantics")
                 }
-                NavigationLink(destination: LifecycleCases) {
-                    Text("Screen lifecycle")
-                }
             }
         }
-        .safeAreaInset(edge: Bottom) {
-              Column(padding: 0, background: "#ff0303") {
+          .safeAreaInset(edge: Bottom) {
+            Column(padding: 0, background: "#ff0303") {
                 Button("Write a note") {
                 }
             }
+          }
         }
     }
 
     screen ColumnCases {
         state columnTestPage: Int32 = 0
         state columnAnimationExpanded: Bool = false
-        Column(gap: 10, padding: 16) {
+        Column(gap: 10, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Column", fontSize: 28, fontWeight: Bold)
             Row(gap: 6) {
                 Pressable(accessibilityLabel: "Flow and alignment tests", accessibilityRole: Button) {
@@ -213,24 +273,24 @@ app ComponentParity {
             if columnTestPage == 0 {
                 ParityCard(title: "Gap, nesting, and alignment") {
                     Column(gap: 0, alignment: Start, width: 280, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Start · gap 0")
-                        Text("Second child")
+                        Text("Start · gap 0", color: "#16161A")
+                        Text("Second child", color: "#16161A")
                     }
                     Column(gap: 8, alignment: Center, width: 280, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Center · gap 8")
-                        Text("Second child")
+                        Text("Center · gap 8", color: "#16161A")
+                        Text("Second child", color: "#16161A")
                     }
                     Column(gap: 20, alignment: End, width: 280, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("End · gap 20")
-                        Text("Second child")
+                        Text("End · gap 20", color: "#16161A")
+                        Text("Second child", color: "#16161A")
                     }
                     Column(gap: 4, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Outer margin: 4")
+                        Text("Outer margin: 4", color: "#16161A")
                         Column(gap: 18) {
-                            Text("Inner gap: 18")
-                            Text("Inner gap stays local")
+                            Text("Inner gap: 18", color: "#16161A")
+                            Text("Inner gap stays local", color: "#16161A")
                         }
-                        Text("Outer margin resumes")
+                        Text("Outer margin resumes", color: "#16161A")
                     }
                 }
             }
@@ -238,28 +298,28 @@ app ComponentParity {
             if columnTestPage == 1 {
                 ParityCard(title: "Fixed size and independent bounds") {
                     Column(width: screenWidthFraction(0.9), height: screenHeightFraction(0.12), cornerRadiusBottom: 20, offsetY: SystemInsets.top / 2.0, background: "#E8F0FF") {
-                        Text("Fractional viewport height with bottom-only corners")
+                        Text("Fractional viewport height with bottom-only corners", color: "#16161A")
                     }
                     Column(width: 220, background: "#E8F0FF", cornerRadius: 8) {
-                        Text("Fixed width: 220")
+                        Text("Fixed width: 220", color: "#16161A")
                     }
                     Column(height: 56, background: "#E8F0FF", cornerRadius: 8) {
-                        Text("Fixed height: 56")
+                        Text("Fixed height: 56", color: "#16161A")
                     }
                     Column(width: 240, height: 72, minWidth: 220, maxWidth: 260, minHeight: 64, maxHeight: 80, background: "#FFFFFF", cornerRadius: 8, borderColor: "#2563EB", borderWidth: 1) {
-                        Text("Fixed 240 × 72 inside 220–260 × 64–80")
+                        Text("Fixed 240 × 72 inside 220–260 × 64–80", color: "#16161A")
                     }
                     Column(minWidth: 210, maxWidth: 260, minHeight: 64, maxHeight: 84, padding: 8, background: "#E8F0FF", cornerRadius: 8) {
-                        Text("Minimum expands this short content")
+                        Text("Minimum expands this short content", color: "#16161A")
                     }
                     Column(maxWidth: 170, padding: 8, background: "#FFF1E8", cornerRadius: 8) {
-                        Text("Maximum width wraps this longer label onto multiple lines")
+                        Text("Maximum width wraps this longer label onto multiple lines", color: "#16161A")
                     }
                     Column(width: 200, maxHeight: 68, gap: 6, padding: 6, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Maximum height: 68")
-                        Text("Second line")
-                        Text("Third line")
-                        Text("Fourth line")
+                        Text("Maximum height: 68", color: "#16161A")
+                        Text("Second line", color: "#16161A")
+                        Text("Third line", color: "#16161A")
+                        Text("Fourth line", color: "#16161A")
                     }
                 }
             }
@@ -267,8 +327,8 @@ app ComponentParity {
             if columnTestPage == 2 {
                 ParityCard(title: "Padding, background, border, and opacity") {
                     Column(gap: 6, width: 280, height: 76, padding: 12, background: "#DDEBFF", cornerRadius: 14, borderColor: "#2563EB", borderWidth: 2) {
-                        Text("12 dp padding")
-                        Text("Blue fill · 14 dp corners · 2 dp border")
+                        Text("12 dp padding", color: "#16161A")
+                        Text("Blue fill · 14 dp corners · 2 dp border", color: "#16161A")
                     }
                     Column(width: 240, height: 52, padding: 8, background: "#E11D48", cornerRadius: 8, opacity: 0.45) {
                         Text("Opacity 0.45", color: "#FFFFFF")
@@ -280,8 +340,8 @@ app ComponentParity {
                         Text("Opacity 1.0", color: "#FFFFFF")
                     }
                     Column(gap: 4, padding: 0, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Explicit zero padding")
-                        Text("Compare with the padded card above")
+                        Text("Explicit zero padding", color: "#16161A")
+                        Text("Compare with the padded card above", color: "#16161A")
                     }
                 }
             }
@@ -297,10 +357,10 @@ app ComponentParity {
                         }
                     }
                     Column(width: 240, height: 64, background: "#FFFFFF", cornerRadius: 12, shadow: Shadow(8, 4, 6, "#00000070")) {
-                        Text("Shadow radius 8, offset 4 × 6")
+                        Text("Shadow radius 8, offset 4 × 6", color: "#16161A")
                     }
                     Column(width: 240, height: 42, padding: 6, background: "#E8F0FF", cornerRadius: 8, blur: 2) {
-                        Text("Blur radius 2")
+                        Text("Blur radius 2", color: "#16161A")
                     }
                     Column(width: 180, height: 64, background: "#DDEBFF", clip: Rounded(14)) {
                         Column(width: 112, height: 84, background: "#E11D48", rotation: 28, cornerRadius: 4) {
@@ -337,55 +397,55 @@ app ComponentParity {
             if columnTestPage == 4 {
                 ParityCard(title: "Animation variants and accessibility") {
                     Column(width: 260, minHeight: 56, padding: 10, background: "#E8F0FF", cornerRadius: 10, animation: EaseInOut) {
-                        Text("EaseInOut · expanded: $columnAnimationExpanded")
+                        Text("EaseInOut · expanded: $columnAnimationExpanded", color: "#16161A")
                         if columnAnimationExpanded {
-                            Text("This changes the Column size")
+                            Text("This changes the Column size", color: "#16161A")
                         }
                     }
                     Column(minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: EaseIn) {
-                        Text("EaseIn")
+                        Text("EaseIn", color: "#16161A")
                         if columnAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Column(minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: EaseOut) {
-                        Text("EaseOut")
+                        Text("EaseOut", color: "#16161A")
                         if columnAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Column(minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: Linear) {
-                        Text("Linear")
+                        Text("Linear", color: "#16161A")
                         if columnAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Column(minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: Spring(response: 0.35, damping: 0.8)) {
-                        Text("Spring")
+                        Text("Spring", color: "#16161A")
                         if columnAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Button("Toggle animated content") {
                         columnAnimationExpanded =!columnAnimationExpanded
                     }
                     Column(padding: 8, background: "#F2F2F7", cornerRadius: 8, accessibilityLabel: "Column accessibility sample", accessibilityHint: "Demonstrates Column semantics", accessibilityValue: "Ready", accessibilityRole: Header) {
-                        Text("Accessible Column")
+                        Text("Accessible Column", color: "#16161A")
                     }
                     Row(gap: 6, alignment: Center) {
                         Column(padding: 6, background: "#F2F2F7", cornerRadius: 8, accessibilityLabel: "Button role sample", accessibilityRole: Button) {
-                            Text("Button role")
+                            Text("Button role", color: "#16161A")
                         }
                         Column(padding: 6, background: "#F2F2F7", cornerRadius: 8, accessibilityLabel: "Link role sample", accessibilityRole: Link) {
-                            Text("Link role")
+                            Text("Link role", color: "#16161A")
                         }
                     }
                     Row(gap: 6, alignment: Center) {
                         Column(padding: 6, background: "#F2F2F7", cornerRadius: 8, accessibilityLabel: "Image role sample", accessibilityRole: Image) {
-                            Text("Image role")
+                            Text("Image role", color: "#16161A")
                         }
                         Column(padding: 6, background: "#F2F2F7", cornerRadius: 8, accessibilityLabel: "None role sample", accessibilityRole: None) {
-                            Text("None role")
+                            Text("None role", color: "#16161A")
                         }
                     }
                 }
@@ -396,7 +456,7 @@ app ComponentParity {
     screen RowCases {
         state rowTestPage: Int32 = 0
         state rowAnimationExpanded: Bool = false
-        Column(gap: 10, padding: 16, margin: Insets(top: 0)) {
+        Column(gap: 10, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16), margin: Insets(top: 0)) {
             Text("Row", fontSize: 28, fontWeight: Bold)
             Row(gap: 12, margin: Insets(top: 0)) {
                 Pressable(accessibilityLabel: "Row flow parameter tests", accessibilityRole: Button) {
@@ -436,19 +496,19 @@ app ComponentParity {
             if rowTestPage == 0 {
                 ParityCard(title: "Spacing and vertical alignment") {
                     Row(gap: 0, width: 280, height: 36, background: "#F2F2F7") {
-                        Text("0 dp")
-                        Text("A")
-                        Text("B")
+                        Text("0 dp", color: "#16161A")
+                        Text("A", color: "#16161A")
+                        Text("B", color: "#16161A")
                     }
                     Row(gap: 8, width: 280, height: 36, background: "#F2F2F7") {
-                        Text("8 dp")
-                        Text("A")
-                        Text("B")
+                        Text("8 dp", color: "#16161A")
+                        Text("A", color: "#16161A")
+                        Text("B", color: "#16161A")
                     }
                     Row(gap: 24, width: 280, height: 36, background: "#F2F2F7") {
-                        Text("24 dp")
-                        Text("A")
-                        Text("B")
+                        Text("24 dp", color: "#16161A")
+                        Text("A", color: "#16161A")
+                        Text("B", color: "#16161A")
                     }
                     Row(width: 280, height: 52, background: "#F2F2F7") {
                         Column(width: 42, height: 16, background: "#2563EB", cornerRadius: 4) {
@@ -488,40 +548,40 @@ app ComponentParity {
             if rowTestPage == 1 {
                 ParityCard(title: "Horizontal arrangement") {
                     Row(gap: 8, width: 280, height: 42, background: "#F2F2F7") {
-                        Text("Default start")
-                        Text("Second")
+                        Text("Default start", color: "#16161A")
+                        Text("Second", color: "#16161A")
                     }
                     Row(gap: 8, width: 280, height: 42, horizontalArrangement: Start, background: "#F2F2F7") {
-                        Text("Explicit start")
-                        Text("Second")
+                        Text("Explicit start", color: "#16161A")
+                        Text("Second", color: "#16161A")
                     }
                     Row(gap: 8, width: 280, height: 42, horizontalArrangement: Center, background: "#F2F2F7") {
-                        Text("Center")
-                        Text("Second")
+                        Text("Center", color: "#16161A")
+                        Text("Second", color: "#16161A")
                     }
                     Row(gap: 8, width: 280, height: 42, horizontalArrangement: End, background: "#F2F2F7") {
-                        Text("End")
-                        Text("Second")
+                        Text("End", color: "#16161A")
+                        Text("Second", color: "#16161A")
                     }
                     Row(gap: 8, height: 42, horizontalArrangement: Center, background: "#DDEBFF", cornerRadius: 8) {
-                        Text("Arrangement fills available width")
+                        Text("Arrangement fills available width", color: "#16161A")
                     }
                     Row(gap: 4, width: 280, padding: 6, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Outer 4")
+                        Text("Outer 4", color: "#16161A")
                         Row(gap: 16, background: "#DDEBFF", cornerRadius: 6) {
-                            Text("A")
-                            Text("B")
+                            Text("A", color: "#16161A")
+                            Text("B", color: "#16161A")
                         }
-                        Text("Outer 4")
+                        Text("Outer 4", color: "#16161A")
                     }
                     Row(width: 280, height: 64, background: "#F2F2F7") {
-                        Text("Default arrangement remains start aligned")
+                        Text("Default arrangement remains start aligned", color: "#16161A")
                     }
                     Row(width: 280, height: 64, background: "#F2F2F7", margin: Insets(top: 10)) {
-                        Text("Margin test 10")
+                        Text("Margin test 10", color: "#16161A")
                     }
                     Row(width: 280, height: 64, background: "#F2F2F7", margin: Insets(top: 1000)) {
-                        Text("Margin test 1000")
+                        Text("Margin test 1000", color: "#16161A")
                     }
                 }
             }
@@ -529,22 +589,22 @@ app ComponentParity {
             if rowTestPage == 2 {
                 ParityCard(title: "Fixed size and independent bounds") {
                     Row(width: screenWidthFraction(0.9), height: screenHeightFraction(0.12), cornerRadiusBottom: 20, background: "#E8F0FF") {
-                        Text("Fractional viewport height with bottom-only corners")
+                        Text("Fractional viewport height with bottom-only corners", color: "#16161A")
                     }
                     Row(width: 220, background: "#E8F0FF", cornerRadius: 8) {
-                        Text("Fixed width: 220")
+                        Text("Fixed width: 220", color: "#16161A")
                     }
                     Row(height: 56, background: "#E8F0FF", cornerRadius: 8) {
-                        Text("Fixed height: 56")
+                        Text("Fixed height: 56", color: "#16161A")
                     }
                     Row(width: 240, height: 72, minWidth: 220, maxWidth: 260, minHeight: 64, maxHeight: 80, offsetY: Layout.screenHeight * 0.01, background: "#FFFFFF", cornerRadius: 8, borderColor: "#2563EB", borderWidth: 1) {
-                        Text("Fixed 240 × 72 inside 220–260 × 64–80")
+                        Text("Fixed 240 × 72 inside 220–260 × 64–80", color: "#16161A")
                     }
                     Row(minWidth: 210, maxWidth: 260, minHeight: 64, maxHeight: 84, padding: 8, background: "#E8F0FF", cornerRadius: 8) {
-                        Text("Minimum expands this short content")
+                        Text("Minimum expands this short content", color: "#16161A")
                     }
                     Row(maxWidth: 170, padding: 8, background: "#FFF1E8", cornerRadius: 8) {
-                        Text("Maximum width wraps this longer label onto multiple lines")
+                        Text("Maximum width wraps this longer label onto multiple lines", color: "#16161A")
                     }
                     Row(width: 200, maxHeight: 68, gap: 6, padding: 6, background: "#F2F2F7", cornerRadius: 8) {
                         Column(width: 72, height: 88, background: "#E11D48", cornerRadius: 4) {
@@ -556,8 +616,8 @@ app ComponentParity {
             if rowTestPage == 3 {
                 ParityCard(title: "Padding, background, border, and opacity") {
                     Row(gap: 8, width: 280, height: 76, padding: 12, background: "#DDEBFF", cornerRadius: 14, borderColor: "#2563EB", borderWidth: 2) {
-                        Text("12 dp padding")
-                        Text("Blue fill · 14 dp corners · 2 dp border")
+                        Text("12 dp padding", color: "#16161A")
+                        Text("Blue fill · 14 dp corners · 2 dp border", color: "#16161A")
                     }
                     Row(width: 240, height: 52, padding: 8, background: "#E11D48", cornerRadius: 8, opacity: 0.45) {
                         Text("Opacity 0.45", color: "#FFFFFF")
@@ -569,8 +629,8 @@ app ComponentParity {
                         Text("Opacity 1.0", color: "#FFFFFF")
                     }
                     Row(gap: 8, width: 280, height: 40, padding: 0, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("No inset")
-                        Text("12 dp above")
+                        Text("No inset", color: "#16161A")
+                        Text("12 dp above", color: "#16161A")
                     }
                 }
             }
@@ -586,10 +646,10 @@ app ComponentParity {
                         }
                     }
                     Row(width: 240, height: 64, background: "#FFFFFF", cornerRadius: 12, shadow: Shadow(8, 4, 6, "#00000070")) {
-                        Text("Shadow radius 8, offset 4 × 6")
+                        Text("Shadow radius 8, offset 4 × 6", color: "#16161A")
                     }
                     Row(width: 240, height: 42, padding: 6, background: "#E8F0FF", cornerRadius: 8, blur: 2) {
-                        Text("Blur radius 2")
+                        Text("Blur radius 2", color: "#16161A")
                     }
                     Row(width: 180, height: 64, background: "#DDEBFF", clip: Rounded(14)) {
                         Row(width: 220, height: 84, background: "#E11D48", rotation: 12, cornerRadius: 4) {
@@ -613,33 +673,33 @@ app ComponentParity {
             if rowTestPage == 5 {
                 ParityCard(title: "Animation variants and accessibility") {
                     Row(gap: 6, minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: EaseInOut) {
-                        Text("EaseInOut")
+                        Text("EaseInOut", color: "#16161A")
                         if rowAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Row(gap: 6, minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: EaseIn) {
-                        Text("EaseIn")
+                        Text("EaseIn", color: "#16161A")
                         if rowAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Row(gap: 6, minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: EaseOut) {
-                        Text("EaseOut")
+                        Text("EaseOut", color: "#16161A")
                         if rowAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Row(gap: 6, minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: Linear) {
-                        Text("Linear")
+                        Text("Linear", color: "#16161A")
                         if rowAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Row(gap: 6, minHeight: 36, padding: 6, background: "#F2F2F7", cornerRadius: 8, animation: Spring(response: 0.35, damping: 0.8)) {
-                        Text("Spring")
+                        Text("Spring", color: "#16161A")
                         if rowAnimationExpanded {
-                            Text("Expanded")
+                            Text("Expanded", color: "#16161A")
                         }
                     }
                     Button("Toggle animated row content") {
@@ -668,7 +728,7 @@ app ComponentParity {
     screen StackCases {
         state stackTestPage: Int32 = 0
         state stackAnimationExpanded: Bool = false
-        Column(gap: 10, padding: 16, margin: Insets(top: 0)) {
+        Column(gap: 10, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16), margin: Insets(top: 0)) {
             Text("Stack", fontSize: 28, fontWeight: Bold)
             Row(gap: 12) {
                 Pressable(accessibilityLabel: "Stack alignment tests", accessibilityRole: Button) {
@@ -711,16 +771,16 @@ app ComponentParity {
                         Text("No fill · transparent")
                     }
                     Stack(width: 220, height: 64, background: "#DDEBFF", cornerRadius: 8) {
-                        Text("Default center")
+                        Text("Default center", color: "#16161A")
                     }
                     Stack(alignment: Start, width: 220, height: 64, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Top leading")
+                        Text("Top leading", color: "#16161A")
                     }
                     Stack(alignment: Center, width: 220, height: 64, background: "#DDEBFF", cornerRadius: 8) {
-                        Text("Explicit center")
+                        Text("Explicit center", color: "#16161A")
                     }
                     Stack(alignment: End, width: 220, height: 64, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Bottom trailing")
+                        Text("Bottom trailing", color: "#16161A")
                     }
                     Stack(width: 220, height: 64, background: "#F2F2F7", cornerRadius: 8) {
                         Stack(alignment: Start, width: 220, height: 56, padding: 4, background: "#2563EB", cornerRadius: 6) {
@@ -736,29 +796,29 @@ app ComponentParity {
             if stackTestPage == 1 {
                 ParityCard(title: "Fixed size and independent bounds") {
                     Stack(width: screenWidthFraction(0.9), height: screenHeightFraction(0.12), cornerRadiusBottom: 20, background: "#DDEBFF") {
-                        Text("Fractional viewport height with bottom-only corners")
+                        Text("Fractional viewport height with bottom-only corners", color: "#16161A")
                     }
                     Stack(width: 180, height: 56, background: "#DDEBFF", cornerRadius: 8) {
-                        Text("Fixed 180 × 56")
+                        Text("Fixed 180 × 56", color: "#16161A")
                     }
                     Stack(minWidth: 180, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Minimum width: 180")
+                        Text("Minimum width: 180", color: "#16161A")
                     }
                     Stack(maxWidth: 150, padding: 8, background: "#FFF1E8", cornerRadius: 8) {
-                        Text("Maximum width wraps this longer Stack label onto several lines")
+                        Text("Maximum width wraps this longer Stack label onto several lines", color: "#16161A")
                     }
                     Stack(minHeight: 72, padding: 8, background: "#E8F0FF", cornerRadius: 8) {
-                        Text("Minimum height: 72")
+                        Text("Minimum height: 72", color: "#16161A")
                     }
                     Stack(maxHeight: 64, background: "#F2F2F7", cornerRadius: 8) {
                         Column(gap: 4) {
-                            Text("Maximum height: 64")
-                            Text("Second line")
-                            Text("Third line")
+                            Text("Maximum height: 64", color: "#16161A")
+                            Text("Second line", color: "#16161A")
+                            Text("Third line", color: "#16161A")
                         }
                     }
                     Stack(width: 240, height: 72, minWidth: 220, maxWidth: 260, minHeight: 64, maxHeight: 80, offsetY: Layout.screenWidth * 0.01, background: "#FFFFFF", cornerRadius: 8, borderColor: "#34C759", borderWidth: 1) {
-                        Text("Fixed size within 220–260 × 64–80 bounds")
+                        Text("Fixed size within 220–260 × 64–80 bounds", color: "#16161A")
                     }
                 }
             }
@@ -766,16 +826,16 @@ app ComponentParity {
             if stackTestPage == 2 {
                 ParityCard(title: "Padding, fill, corners, and border") {
                     Stack(width: 240, height: 64, padding: 0, background: "#DDEBFF", cornerRadius: 18) {
-                        Text("Zero padding")
+                        Text("Zero padding", color: "#16161A")
                     }
                     Stack(width: 240, height: 72, padding: 16, background: "#DDEBFF", cornerRadius: 18) {
-                        Text("16 dp padding · blue fill")
+                        Text("16 dp padding · blue fill", color: "#16161A")
                     }
                     Stack(width: 240, height: 64, padding: 8, background: "#FFFFFF", cornerRadius: 12, borderColor: "#E11D48", borderWidth: 1) {
-                        Text("1 dp red border")
+                        Text("1 dp red border", color: "#16161A")
                     }
                     Stack(width: 240, height: 64, padding: 8, background: "#FFFFFF", cornerRadius: 12, borderColor: "#2563EB", borderWidth: 3) {
-                        Text("3 dp blue border")
+                        Text("3 dp blue border", color: "#16161A")
                     }
                 }
             }
@@ -817,10 +877,10 @@ app ComponentParity {
                         }
                     }
                     Stack(width: 240, height: 64, background: "#FFFFFF", cornerRadius: 12, shadow: Shadow(8, 4, 6, "#00000070")) {
-                        Text("Shadow radius 8, offset 4 × 6")
+                        Text("Shadow radius 8, offset 4 × 6", color: "#16161A")
                     }
                     Stack(width: 240, height: 48, padding: 6, background: "#E8F0FF", cornerRadius: 8, blur: 2) {
-                        Text("Blur radius 2")
+                        Text("Blur radius 2", color: "#16161A")
                     }
                     Stack(width: 180, height: 64, background: "#DDEBFF", clip: Rounded(14)) {
                         Stack(width: 240, height: 88, background: "#E11D48") {
@@ -842,41 +902,41 @@ app ComponentParity {
                     }
                     Stack(width: 240, minHeight: 36, padding: 4, background: "#F2F2F7", cornerRadius: 8, animation: EaseInOut) {
                         Column(width: 220, padding: 4, background: "#DDEBFF", cornerRadius: 6) {
-                            Text("EaseInOut content")
+                            Text("EaseInOut content", color: "#16161A")
                             if stackAnimationExpanded {
-                                Text("Extra content")
+                                Text("Extra content", color: "#16161A")
                             }
                         }
                     }
                     Stack(width: 240, minHeight: 36, padding: 4, background: "#F2F2F7", cornerRadius: 8, animation: EaseIn) {
                         Column(width: 220, padding: 4, background: "#E8F0FF", cornerRadius: 6) {
-                            Text("EaseIn content")
+                            Text("EaseIn content", color: "#16161A")
                             if stackAnimationExpanded {
-                                Text("Extra content")
+                                Text("Extra content", color: "#16161A")
                             }
                         }
                     }
                     Stack(width: 240, minHeight: 36, padding: 4, background: "#F2F2F7", cornerRadius: 8, animation: EaseOut) {
                         Column(width: 220, padding: 4, background: "#DDEBFF", cornerRadius: 6) {
-                            Text("EaseOut content")
+                            Text("EaseOut content", color: "#16161A")
                             if stackAnimationExpanded {
-                                Text("Extra content")
+                                Text("Extra content", color: "#16161A")
                             }
                         }
                     }
                     Stack(width: 240, minHeight: 36, padding: 4, background: "#F2F2F7", cornerRadius: 8, animation: Linear) {
                         Column(width: 220, padding: 4, background: "#E8F0FF", cornerRadius: 6) {
-                            Text("Linear content")
+                            Text("Linear content", color: "#16161A")
                             if stackAnimationExpanded {
-                                Text("Extra content")
+                                Text("Extra content", color: "#16161A")
                             }
                         }
                     }
                     Stack(width: 240, minHeight: 36, padding: 4, background: "#F2F2F7", cornerRadius: 8, animation: Spring(response: 0.35, damping: 0.8)) {
                         Column(width: 220, padding: 4, background: "#DDEBFF", cornerRadius: 6) {
-                            Text("Spring content")
+                            Text("Spring content", color: "#16161A")
                             if stackAnimationExpanded {
-                                Text("Extra content")
+                                Text("Extra content", color: "#16161A")
                             }
                         }
                     }
@@ -884,7 +944,7 @@ app ComponentParity {
                         stackAnimationExpanded =!stackAnimationExpanded
                     }
                     Stack(accessibilityLabel: "Accessible Stack sample", accessibilityHint: "Demonstrates Stack semantics", accessibilityValue: "Ready", accessibilityRole: Image, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Accessible Stack")
+                        Text("Accessible Stack", color: "#16161A")
                     }
                 }
             }
@@ -896,21 +956,21 @@ app ComponentParity {
             Text("Spacersdffsdfsd", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Flexible space on both axes") {
                 Row(height: 56, padding: 8, background: "#F2F2F7") {
-                    Text("Leading")
+                    Text("Leading", color: "#16161A")
                     Spacer()
-                    Text("Trailing")
+                    Text("Trailing", color: "#16161A")
                 }
                 Row(height: 80, padding: 8, background: "#F2F2F7") {
-                    Text("Two spacers")
+                    Text("Two spacers", color: "#16161A")
                     Spacer()
-                    Text("Center")
+                    Text("Center", color: "#16161A")
                     Spacer()
-                    Text("End")
+                    Text("End", color: "#16161A")
                 }
                 Column(width: 180, height: 120, padding: 8, background: "#F2F2F7", alignment: Start) {
-                    Text("Top")
+                    Text("Top", color: "#16161A")
                     Spacer()
-                    Text("Bottom")
+                    Text("Bottom", color: "#16161A")
                 }
             }
         }
@@ -918,7 +978,28 @@ app ComponentParity {
 
     screen TitleCases {
         state titleActions: Int32 = 0
-        Column(gap: 0) {
+        state titleSearch: String = ""
+        state inlineSheetOpen: Bool = false
+        state inlineSheetDismissCount: Int32 = 0
+        OnFocus {
+            titleActions = titleActions
+        }
+        OnBlur {
+            titleActions = titleActions
+        }
+        NavigationTitle(
+            "TitleCases",
+            comment: "Title cases screen heading",
+            subtitle: "Native header",
+            mode: Inline,
+            alignment: Automatic,
+            searchable: titleSearch,
+            searchPrompt: "Search items",
+            hideBackButton: false,
+            backTitle: "Back",
+            background: "#FFFFFF",
+            tint: "#111111"
+        ) {
             Toolbar(placement: Trailing) {
                 Button("Save $titleActions", style: Plain) {
                     titleActions = titleActions + 1
@@ -936,6 +1017,8 @@ app ComponentParity {
                     }
                 }
             }
+        }
+        Column(gap: 0) {
             Form {
                 Section(title: "Native title behavior") {
                     Text("The inline title uses the platform's native centered placement beside a trailing button and menu. Long press More actions for its menu.", comment: "Native title, toolbar action, and context menu behavior")
@@ -943,8 +1026,22 @@ app ComponentParity {
                     NavigationLink(destination: TitleLeadingCases) {
                         Text("Title with a leading toolbar item")
                     }
-                    NavigationLink(destination: TitleNoToolbarCases) {
+                    NavigationLink(destination: TitleNoToolbarCases, presentation: Sheet, detents: [0.5, 0.9]) {
                         Text("Title without toolbar items")
+                    }
+                    Button("Open inline sheet") {
+                        inlineSheetOpen = true
+                    }
+                    Text("Binding sheet dismiss callbacks: \(inlineSheetDismissCount)")
+                    BottomSheet(isPresented: inlineSheetOpen) {
+                        Column(gap: 8, padding: 16) {
+                            Text("Binding sheet with default detents")
+                            Button("Close inline sheet") {
+                                inlineSheetOpen = false
+                            }
+                        }
+                    }.onDismiss {
+                        inlineSheetDismissCount = inlineSheetDismissCount + 1
                     }
                 }
                 Section(title: "Scroll to collapse") {
@@ -975,18 +1072,32 @@ app ComponentParity {
 
     screen TitleLeadingCases {
         state leadingTitleActions: Int32 = 0
-        Column(gap: 0) {
+        state leadingInlineSheetOpen: Bool = false
+        NavigationTitle("TitleLeadingCases", alignment: Leading) {
             Toolbar(placement: Leading) {
                 Button("Tool", style: Plain) {
                     leadingTitleActions = leadingTitleActions + 1
                 }
             }
+        }
+        Column(gap: 0) {
             Form {
                 Section(title: "Leading toolbar item") {
                     Text("The title follows the Back control and leading toolbar item.")
                     Text("Action count: $leadingTitleActions")
-                    NavigationLink(destination: TitleNoToolbarCases) {
+                    NavigationLink(destination: TitleNoToolbarCases, presentation: Sheet, detents: [0.5, 0.9]) {
                         Text("Title without toolbar items")
+                    }
+                    Button("Open inline sheet") {
+                        leadingInlineSheetOpen = true
+                    }
+                    BottomSheet(isPresented: leadingInlineSheetOpen, contentSized: true) {
+                        Column(gap: 8, padding: 16) {
+                            Text("Inline sheet")
+                            Button("Close inline sheet") {
+                                leadingInlineSheetOpen = false
+                            }
+                        }
                     }
                 }
             }
@@ -994,6 +1105,7 @@ app ComponentParity {
     }
 
     screen TitleNoToolbarCases {
+        NavigationTitle("Title without toolbar")
         Form {
             Section(title: "No toolbar actions") {
                 Text("The title centers when no toolbar actions are present.")
@@ -1004,8 +1116,59 @@ app ComponentParity {
         }
     }
 
-    screen DividerCases {
+    screen TitleLargeCases {
+        state titleLargeActionCount: Int32 = 0
+        NavigationTitle("Large centered title", mode: Large, alignment: Center) {
+            Toolbar() {
+                Button("Action $titleLargeActionCount", style: Plain) {
+                    titleLargeActionCount = titleLargeActionCount + 1
+                }
+            }
+        }
+        Form {
+            Section(title: "Large title and default toolbar placement") {
+                Text("The expanded title stays leading; after collapsing, it follows the Center alignment.")
+                Text("The toolbar omits placement, so the platform default is exercised.")
+                Text("Toolbar actions: $titleLargeActionCount")
+            }
+            Section(title: "Scroll content") {
+                Text("Large title row 1")
+                Text("Large title row 2")
+                Text("Large title row 3")
+                Text("Large title row 4")
+                Text("Large title row 5")
+                Text("Large title row 6")
+                Text("Large title row 7")
+                Text("Large title row 8")
+                Text("Large title row 9")
+                Text("Large title row 10")
+                Text("Large title row 11")
+                Text("Large title row 12")
+            }
+        }
+    }
+
+    screen TitleCustomCases {
+        state titleCustomActionCount: Int32 = 0
+        NavigationTitle(mode: Inline, alignment: Center, hideBackButton: true) {
+            Text("Custom route title", fontSize: 17, fontWeight: Semibold)
+            Toolbar() {
+                Button("Action $titleCustomActionCount", style: Plain) {
+                    titleCustomActionCount = titleCustomActionCount + 1
+                }
+            }
+        }
         Column(gap: 12, padding: 16) {
+            Text("The native back button is hidden. Use the app action below to leave this route.")
+            Text("The centered title view is supplied as custom NavigationTitle content.")
+            Button("Navigate back") {
+                Navigation.back()
+            }
+        }
+    }
+
+    screen DividerCases {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Divider", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Color and thickness") {
                 Text("Gray · 1 dp")
@@ -1064,7 +1227,7 @@ app ComponentParity {
                 }
                 if textTestPage == 0 {
                     ParityCard(title: "Rolling number formatting") {
-                        Text("Each changed digit rolls independently using the device locale.", fontSize: 13, color: "#777780")
+                        Text("Each changed digit rolls independently using the device locale.", fontSize: 13, color: Theme.ParityCardCaption)
                         NumberFlow(
                             value: rollingTotal,
                             format: Currency,
@@ -1124,7 +1287,7 @@ app ComponentParity {
                         Text("Gilroy Bold request · Semibold fallback", fontFamily: "Gilroy", fontWeight: Bold)
                     }
                     ParityCard(title: "Timed karaoke and transcript highlighting") {
-                        Text("TextReveal highlights words as the playback position advances. The app supplies word timings; this preview does not play audio.", fontSize: 13, color: "#777780")
+                        Text("TextReveal highlights words as the playback position advances. The app supplies word timings; this preview does not play audio.", fontSize: 13, color: Theme.ParityCardCaption)
                         TextReveal(
                             "When the music starts tonight",
                             segments: revealSegments,
@@ -1161,7 +1324,7 @@ app ComponentParity {
                             italic: false,
                             underline: false,
                         )
-                        Text("Playback position: \(revealPosition) s", fontSize: 13, color: "#777780")
+                        Text("Playback position: \(revealPosition) s", fontSize: 13, color: Theme.ParityCardCaption)
                         Row(gap: 8) {
                             Button("0.0 s") {
                                 revealPosition = 0.0
@@ -1201,7 +1364,7 @@ app ComponentParity {
                         Text("Explicit line height\nkeeps both lines readable", fontSize: 16, lineHeight: 22, lineLimit: 2)
                         Text("Line limit\nhides the next line", lineLimit: 1)
                         Stack(alignment: Start, width: 220, height: 32, background: "#F2F2F7", cornerRadius: 4) {
-                            Text("This fixed-width text must truncate with an ellipsis", fontSize: 14, lineLimit: 1)
+                            Text("This fixed-width text must truncate with an ellipsis", fontSize: 14, lineLimit: 1, color: "#16161A")
                         }
                         Text("Letter spacing", letterSpacing: 0.8)
                         Row(gap: 12) {
@@ -1219,9 +1382,9 @@ app ComponentParity {
                             Text("Below", color: "#007AFF", fontSize: 12, zIndex: 1)
                         }
                         Column(gap: 0, padding: 8, background: "#F2F2F7", cornerRadius: 8) {
-                            Text("Default text padding")
-                            Text("Explicit zero padding", padding: 0)
-                            Text("Explicit 12 dp padding", padding: 12)
+                            Text("Default text padding", color: "#16161A")
+                            Text("Explicit zero padding", padding: 0, color: "#16161A")
+                            Text("Explicit 12 dp padding", padding: 12, color: "#16161A")
                         }
                         Text("Selectable text", selectable: true)
                     }
@@ -1252,7 +1415,7 @@ app ComponentParity {
         state taps: Int32 = 0
         state actionDisabled: Bool = false
         state actionLoading: Bool = false
-        Column(gap: 0, padding: 16) {
+        Column(gap: 0, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Button", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Button styles, dimensions, and states") {
                 Column(gap: 0, alignment: Center) {
@@ -1342,7 +1505,7 @@ app ComponentParity {
         state contextActions: Int32 = 0
         state dragUpdated: Bool = false
         state pinchUpdated: Bool = false
-        Column(gap: 0, padding: 16) {
+        Column(gap: 0, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Pressable", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Tap, press, and custom actions") {
                 Text("Tap events: $pressableTaps")
@@ -1403,7 +1566,7 @@ app ComponentParity {
             ParityCard(title: "Fill available parent size") {
                 Stack(width: Fill, height: 64, background: "#F2F2F7", cornerRadius: 8) {
                     Pressable(fillMaxSize: true) {
-                        Text("Full-size pressable")
+                        Text("Full-size pressable", color: "#16161A")
                     }.onTap {
                         pressableTaps = pressableTaps + 1
                     }
@@ -1435,7 +1598,7 @@ app ComponentParity {
         KeyboardAware(dismiss: Interactive, behavior: Stay, hideHorizontalScrollbar: false, hideVerticalScrollbar: false) {
         Column(gap: 12, padding: Insets(bottom: 300, top: SystemInsets.top + 16)) {
                 Text("TextInput", fontSize: 28, fontWeight: Bold)
-                Text("No field is focused when this screen opens.", fontSize: 13, color: "#777780")
+                Text("No field is focused when this screen opens.", fontSize: 13, color: Theme.ParityCardCaption)
                 Button("Reset inputs") {
                     shortText = ""
                     email = ""
@@ -1512,7 +1675,7 @@ app ComponentParity {
     screen SwitchCases {
         state off: Bool = false
         state on: Bool = true
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Switch", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Off and on states with labels") {
                 Switch(value: off, label: "Notifications")
@@ -1526,7 +1689,7 @@ app ComponentParity {
         state sliderMiddle: Float64 = 0.5
         state sliderHigh: Float64 = 1.0
         state sliderHiddenSteps: Float64 = 0.4
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Slider", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Minimum, middle, maximum, and stepped values") {
                 Text("Min: $sliderLow")
@@ -1560,7 +1723,7 @@ app ComponentParity {
             Column(gap: 8, padding: 12) {
                 Text("SegmentedControl", fontSize: 28, fontWeight: Bold)
                 ParityCard(title: "Native segmented-control default style") {
-                    Text("No visual overrides · native platform styling", fontSize: 12, color: "#777780")
+                    Text("No visual overrides · native platform styling", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(
                     items: choices,
                     selected: defaultSegment,
@@ -1569,7 +1732,7 @@ app ComponentParity {
                     Text("Selected: $defaultSegment")
                 }
                 ParityCard(title: "Selected pill tint only") {
-                    Text("Selected pill #2563EB · no other overrides", fontSize: 12, color: "#777780")
+                    Text("Selected pill #2563EB · no other overrides", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(
                     items: choices,
                     selected: tintOnlySegment,
@@ -1579,7 +1742,7 @@ app ComponentParity {
                     Text("Selected: $tintOnlySegment")
                 }
                 ParityCard(title: "Track background only") {
-                    Text("Track color #E8EDF5", fontSize: 12, color: "#777780")
+                    Text("Track color #E8EDF5", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(
                     items: choices,
                     selected: trackBackgroundSegment,
@@ -1589,9 +1752,9 @@ app ComponentParity {
                     Text("Selected: $trackBackgroundSegment")
                 }
                 ParityCard(title: "Color parameters") {
-                    Text("Track #E8EDF5 · selected #2563EB", fontSize: 12, color: "#777780")
-                    Text("Selected text #FFFFFF · other text #475569", fontSize: 12, color: "#777780")
-                    Text("Border #93C5FD · width 1", fontSize: 12, color: "#777780")
+                    Text("Track #E8EDF5 · selected #2563EB", fontSize: 12, color: Theme.ParityCardCaption)
+                    Text("Selected text #FFFFFF · other text #475569", fontSize: 12, color: Theme.ParityCardCaption)
+                    Text("Border #93C5FD · width 1", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(
                     items: choices,
                     selected: paletteSegment,
@@ -1606,9 +1769,9 @@ app ComponentParity {
                     Text("Selected: $paletteSegment")
                 }
                 ParityCard(title: "Typography, height, shape, and border") {
-                    Text("Font 13 · Semibold · height 34 · radius 10 · border 2", fontSize: 12, color: "#777780")
-                    Text("Track #F2F4F7 · selected #FDE68A · border #CBD5E1", fontSize: 12, color: "#777780")
-                    Text("Selected text #111827 · other text #475569", fontSize: 12, color: "#777780")
+                    Text("Font 13 · Semibold · height 34 · radius 10 · border 2", fontSize: 12, color: Theme.ParityCardCaption)
+                    Text("Track #F2F4F7 · selected #FDE68A · border #CBD5E1", fontSize: 12, color: Theme.ParityCardCaption)
+                    Text("Selected text #111827 · other text #475569", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(
                     items: choices,
                     selected: compactSegment,
@@ -1627,13 +1790,13 @@ app ComponentParity {
                     Text("Selected: $compactSegment")
                 }
                 ParityCard(title: "Default, spring, and tween motion") {
-                    Text("Default platform motion", fontSize: 12, color: "#777780")
+                    Text("Default platform motion", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(items: ["Day", "Week", "Month"], selected: defaultSegment, comment: "Switch the visible date range", accessibilityLabel: "Default time range")
                     Text("Default: $defaultSegment")
-                    Text("Custom spring motion", fontSize: 12, color: "#777780")
+                    Text("Custom spring motion", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(items: choices, selected: springSegment, animation: Spring(response: 0.35, damping: 0.82), accessibilityLabel: "Spring time range")
                     Text("Spring: $springSegment")
-                    Text("Custom tween motion", fontSize: 12, color: "#777780")
+                    Text("Custom tween motion", fontSize: 12, color: Theme.ParityCardCaption)
                     SegmentedControl(items: choices, selected: tweenSegment, animation: Tween(duration: 0.24, easing: EaseOut), accessibilityLabel: "Tween time range")
                     Text("Tween: $tweenSegment")
                 }
@@ -1663,7 +1826,7 @@ app ComponentParity {
         state iconOnlySort: String = Locale.localized("Title")
         state defaultSort: String = Locale.localized("Due date")
         state rowIconSort: String = Locale.localized("Priority")
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Picker", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Selected value and custom label") {
                 Picker(items: sortOptions, selected: sort, icon: Icons.system.sort, label: "Sort tasks", tint: "#E11D48", comment: "Choose the task sort order")
@@ -1699,7 +1862,7 @@ app ComponentParity {
         state latestDate: Int64 = 1792454400000
         state rangeEarliestDate: Int64 = 1788220800000
         state rangeLatestDate: Int64 = 1795996800000
-        Form(showDividers: false, hideHorizontalScrollbar: false, hideVerticalScrollbar: false, background: "#FFFFFF") {
+        Form(showDividers: false, hideHorizontalScrollbar: false, hideVerticalScrollbar: false, background: Theme.ParityCardSurface) {
             Section(title: "Date styles") {
                 Text("Range selection · one native calendar")
                 PickerDate(type: Date, style: Compact, selection: Range, startTimestamp: rangeStart, endTimestamp: rangeEnd, minimum: rangeEarliestDate, maximum: rangeLatestDate, tint: "#2563EB", locale: "en-GB", timeZone: "Europe/Paris", accessibilityLabel: "Compact travel dates")
@@ -1742,10 +1905,10 @@ app ComponentParity {
     }
 
     screen FormCases {
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Form and Section", fontSize: 28, fontWeight: Bold)
-            Form(showDividers: false, background: "#FFFFFF") {
-                Section(title: "First group", footer: "First section footer", comment: "Grouped rows with explanatory footer", showDividers: true, background: "#FFFFFF") {
+            Form(showDividers: false, background: Theme.ParityCardSurface) {
+                Section(title: "First group", footer: "First section footer", comment: "Grouped rows with explanatory footer", showDividers: true, background: Theme.ParityCardSurface) {
                     Text("First row")
                     Text("Second row")
                 }
@@ -1760,7 +1923,7 @@ app ComponentParity {
     screen EmptyCases {
         state searchTitle: String = "No search results"
         state inboxDescription: String = "Saved tasks will appear here."
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("ContentUnavailable", fontSize: 28, fontWeight: Bold)
             ContentUnavailable(title: "No saved tasks", icon: Icons.system.inbox, description: inboxDescription, titleColor: "#111111", descriptionColor: "#666666", iconTint: "#007AFF", background: "#F2F2F7", comment: "Custom empty-state colors")
             ContentUnavailable(title: searchTitle, icon: Icons.system.search)
@@ -1793,7 +1956,7 @@ app ComponentParity {
         state barMiddle: Float64 = 0.45
         state barFull: Float64 = 1.0
         state barOverflow: Float64 = 1.25
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("ProgressBar", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Omitted progress uses the native indeterminate animation") {
                 Column(gap: 12) {
@@ -1829,13 +1992,13 @@ app ComponentParity {
                 accessibilityRole: None,
                 androidWave: barAndroidWave
                 )
-                Text("Progress value: $barAccessibleValue", fontSize: 12, color: "#777780")
-                Text("Tint: $barTint · trackColor: $barTrack", fontSize: 12, color: "#777780")
-                Text("Thickness: 12 · cornerRadius: 6", fontSize: 12, color: "#777780")
-                Text("Label: $barAccessibleLabel", fontSize: 12, color: "#777780")
-                Text("Hint: $barAccessibleHint", fontSize: 12, color: "#777780")
-                Text("Role: None (native progress role)", fontSize: 12, color: "#777780")
-                Text("Android wave: $barAndroidWave (iOS ignores this parameter)", fontSize: 12, color: "#777780")
+                Text("Progress value: $barAccessibleValue", fontSize: 12, color: Theme.ParityCardCaption)
+                Text("Tint: $barTint · trackColor: $barTrack", fontSize: 12, color: Theme.ParityCardCaption)
+                Text("Thickness: 12 · cornerRadius: 6", fontSize: 12, color: Theme.ParityCardCaption)
+                Text("Label: $barAccessibleLabel", fontSize: 12, color: Theme.ParityCardCaption)
+                Text("Hint: $barAccessibleHint", fontSize: 12, color: Theme.ParityCardCaption)
+                Text("Role: None (native progress role)", fontSize: 12, color: Theme.ParityCardCaption)
+                Text("Android wave: $barAndroidWave (iOS ignores this parameter)", fontSize: 12, color: Theme.ParityCardCaption)
                 Row(gap: 8) {
                     Button("45%", accessibilityLabel: "Set upload progress to 45 percent") {
                         barCustomProgress = 0.45
@@ -1870,7 +2033,7 @@ app ComponentParity {
         state ringOverflow: Float64 = 1.25
         state ringTint: String = "#2563EB"
         state ringAndroidWave: Bool = false
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("ProgressRing parameters", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Clamp below zero, partial, complete, and above one") {
                 Row(alignment: Center) {
@@ -1960,7 +2123,7 @@ app ComponentParity {
                         index in
                         Row(gap: 12, padding: 8, background: "#FFFFFF", cornerRadius: 12) {
                             Icon(Icons.system.check_circle, size: 20, color: "#E11D48", description: "Task")
-                            Text("Parity row \(index)")
+                            Text("Parity row \(index)", color: "#16161A")
                         }
                     }
                 }
@@ -2005,7 +2168,7 @@ app ComponentParity {
                         FastList(count: 4, axis: Horizontal, rowHeight: 96, gap: 12, scrollPosition: horizontalListPosition, ref: horizontalListRef, accessibilityLabel: "Horizontal rows") {
                             index in
                             Column(width: 140, height: 80, padding: 8, background: "#FFFFFF", cornerRadius: 12) {
-                                Text("Horizontal row \(index)")
+                                Text("Horizontal row \(index)", color: "#16161A")
                             }
                         }
                     }
@@ -2030,7 +2193,7 @@ app ComponentParity {
                     FastList(count: 12, axis: Grid(2), rowHeight: 92, gap: 4, scrollPosition: fixedGridPosition, ref: fixedGridRef, accessibilityLabel: "Fixed two-column grid") {
                         index in
                         Column(padding: 8, background: "#FFFFFF", cornerRadius: 8) {
-                            Text("Fixed grid \(index)")
+                            Text("Fixed grid \(index)", color: "#16161A")
                         }
                     }
                 }
@@ -2043,7 +2206,7 @@ app ComponentParity {
                     FastList(count: 24, axis: AutoGrid(160), rowHeight: 92, gap: 4, scrollEnabled: allowGridScroll, accessibilityLabel: "Adaptive grid") {
                         index in
                         Column(padding: 8, background: "#FFFFFF", cornerRadius: 8) {
-                            Text("Adaptive grid \(index)")
+                            Text("Adaptive grid \(index)", color: "#16161A")
                         }
                     }
                 }
@@ -2055,7 +2218,7 @@ app ComponentParity {
                     FastList(count: 3, pageSnap: true, accessibilityLabel: "Paged vertical rows") {
                         index in
                         Column(padding: 24, background: "#E8F0FF", cornerRadius: 16) {
-                            Text("Page \(index)", fontSize: 28, fontWeight: Bold)
+                            Text("Page \(index)", fontSize: 28, fontWeight: Bold, color: "#16161A")
                         }
                     }
                 }
@@ -2085,7 +2248,7 @@ app ComponentParity {
                     FastList(count: 24, rowHeight: 48, gap: 8, scrollPosition: listPosition, scrollEnabled: listScrollEnabled, ref: callbackListRef, showDividers: true, accessibilityLabel: "FastList callback rows") {
                         index in
                         Row(gap: 8, padding: 8, alignment: Center, background: "#FFFFFF") {
-                            Text("Scroll row \(index)")
+                            Text("Scroll row \(index)", color: "#16161A")
                             Spacer()
                         }
                     }.onScroll {
@@ -2094,7 +2257,7 @@ app ComponentParity {
                         listEndReachedCount += 1
                     }.stickyHeader {
                         Column(padding: 8, background: "#E8F0FF") {
-                            Text("Pinned list header")
+                            Text("Pinned list header", color: "#16161A")
                         }
                     }
                 }
@@ -2103,14 +2266,14 @@ app ComponentParity {
                 Column(gap: 12, padding: 16) {
                     Text("FastList · sections and headers", fontSize: 24, fontWeight: Bold)
                     Text("Section source · sectionHeader · dividers")
-                    FastList(sections: listSectionItems, rowHeight: 48, gap: 4, showDividers: true, accessibilityLabel: "FastList section rows") {
+                    FastList(sections: listSectionItems, key: .self, rowHeight: 48, gap: 4, showDividers: true, accessibilityLabel: "FastList section rows") {
                         item, index, section in
                         Row(padding: 8, background: "#FFFFFF") {
-                            Text("Section \(section) · row \(index): \(item)")
+                            Text("Section \(section) · row \(index): \(item)", color: "#16161A")
                         }
                     }.sectionHeader {
                         Column(padding: 8, background: "#E8F0FF") {
-                            Text("Section header", fontWeight: Semibold)
+                            Text("Section header", fontWeight: Semibold, color: "#16161A")
                         }
                     }
                 }
@@ -2130,7 +2293,7 @@ app ComponentParity {
                     FastList(listMovableItems, key:.id, showDividers: true, accessibilityLabel: "FastList keyed movable tasks") {
                         item, index in
                         Row(gap: 8, padding: 8, alignment: Center, background: "#FFFFFF") {
-                            Text("\(index + 1). \(item.title)")
+                            Text("\(index + 1). \(item.title)", color: "#16161A")
                             Spacer()
                         }
                     }.onMove(enabled: listMoveEnabled) {
@@ -2159,12 +2322,12 @@ app ComponentParity {
                     FastList(masonryMovableItems, key: .id, axis: Masonry(2), gap: 12, accessibilityLabel: "Reorderable masonry cards") {
                         item, index in
                         Column(gap: 8, padding: 12, background: "#E8F0FF", cornerRadius: 12) {
-                            Text("\(index + 1). \(item.title)", fontWeight: Semibold)
+                            Text("\(index + 1). \(item.title)", fontWeight: Semibold, color: "#16161A")
                             if item.id % 3 == 0 {
-                                Text("This card has extra project details for a taller masonry tile.")
+                                Text("This card has extra project details for a taller masonry tile.", color: "#16161A")
                             }
                             if item.id % 4 == 0 {
-                                Text("Updated for this week's review.")
+                                Text("Updated for this week's review.", color: "#16161A")
                             }
                         }
                     }.onMove(enabled: masonryMoveEnabled) {
@@ -2181,7 +2344,7 @@ app ComponentParity {
         let articleScroll = ComponentRef<ScrollView>()
         state scrollTarget: Float64 = 120
 
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("ScrollView", fontSize: 28, fontWeight: Bold)
             Text("Finite vertical and horizontal viewports; child margin extends the scroll range.")
             Row(gap: 8) {
@@ -2232,13 +2395,13 @@ app ComponentParity {
             ScrollView(axis: Horizontal, width: Fill, height: 96, padding: Insets(horizontal: 8)) {
                 Row(gap: 8) {
                     Column(width: 140, height: 72, padding: 12, background: "#E8F0FF") {
-                        Text("Card one")
+                        Text("Card one", color: "#16161A")
                     }
                     Column(width: 140, height: 72, padding: 12, background: "#E8F0FF") {
-                        Text("Card two")
+                        Text("Card two", color: "#16161A")
                     }
                     Column(width: 140, height: 72, padding: 12, background: "#E8F0FF") {
-                        Text("Card three")
+                        Text("Card three", color: "#16161A")
                     }
                 }
             }
@@ -2265,16 +2428,16 @@ app ComponentParity {
             Button("Change headline", accessibilityLabel: "Change headline") { headline = "Independent artists, live performances, and new releases from around the world" }
             Text("Horizontal media title")
             Row(width: Fill, height: 40, gap: 12, background: "#E8F0FF", animation: Marquee(speed: 32, gap: 24, delay: 1, edgeFade: 16, playing: marqueePlaying)) {
-                Text(headline, lineLimit: 1)
+                Text(headline, lineLimit: 1, color: "#16161A")
                 Icon(Icons.system.music, description: "Music", size: 20, color: "#047DF6")
             }
             Text("Vertical announcements")
             Column(width: Fill, height: 64, gap: 12, background: "#E8F0FF", animation: Marquee(speed: 24, edgeFade: 12, playing: marqueePlaying)) {
                 MarqueeMountProbe()
-                Text("Discover independent artists")
-                Text("Listen to this week's new releases")
+                Text("Discover independent artists", color: "#16161A")
+                Text("Listen to this week's new releases", color: "#16161A")
                 Stack { Text("Save your favorite albums") }
-                Text("Explore live performances")
+                Text("Explore live performances", color: "#16161A")
             }
             Text("Content that fits stays still")
             Row(width: Fill, height: 40, animation: Marquee(edgeFade: 16)) { Text("Music news") }
@@ -2284,7 +2447,7 @@ app ComponentParity {
     screen RefreshCases {
         state refreshing: Bool = false
         state refreshCount: Int32 = 0
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("RefreshControl", fontSize: 28, fontWeight: Bold)
             Text("Refreshes: $refreshCount")
             Text("Refresh state: $refreshing")
@@ -2298,8 +2461,8 @@ app ComponentParity {
             }
             RefreshControl(isRefreshing: refreshing) {
                 Column(gap: 16, padding: 20, minHeight: 320, background: "#FFFFFF", cornerRadius: 16) {
-                    Text("Pull down to refresh")
-                    Text("Keep scrolling content stable while refreshing.")
+                    Text("Pull down to refresh", color: "#16161A")
+                    Text("Keep scrolling content stable while refreshing.", color: "#16161A")
                 }
             }.onRefresh {
                 refreshing = true
@@ -2320,11 +2483,11 @@ app ComponentParity {
         state keyboardShowEvents: Int32 = 0
         state keyboardHideEvents: Int32 = 0
         let recipientInputRef = ComponentRef<TextInput>()
-        Column(gap: 12, padding: 0, background: "#777780") {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top)) {
             Text("KeyboardAware", fontSize: 28, fontWeight: Bold)
-            Text("Focus the final field. It starts below the keyboard-safe area and should scroll into view.", fontSize: 13, color: "#777780")
-            Text("IME transitions: show $keyboardShowEvents · hide $keyboardHideEvents", fontSize: 13, color: "#777780")
-            Text("Last target: $keyboardEventHeight dp · duration $keyboardEventDuration s", fontSize: 13, color: "#777780")
+            Text("Focus the final field. It starts below the keyboard-safe area and should scroll into view.", fontSize: 13)
+            Text("IME transitions: show $keyboardShowEvents · hide $keyboardHideEvents", fontSize: 13)
+            Text("Last target: $keyboardEventHeight dp · duration $keyboardEventDuration s", fontSize: 13)
             Button("Focus final field", accessibilityLabel: "Focus final keyboard test field") {
                 recipientInputRef.focus()
             }
@@ -2364,7 +2527,7 @@ app ComponentParity {
 
     screen IconCases {
         state iconSortOrder: String = "Newest"
-        Column(gap: 8, padding: 16) {
+        Column(gap: 8, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Icon", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "System and native platform symbols") {
                 Row(gap: 24, alignment: Center) {
@@ -2419,13 +2582,13 @@ app ComponentParity {
             Column(gap: 12, padding: 16) {
                 Text("Image", fontSize: 28, fontWeight: Bold)
                 ParityCard(title: "Asset, fit, and crop") {
-                    Text("Asset · Fit (maxHeight: 120)", fontSize: 12, color: "#666670")
+                    Text("Asset · Fit (maxHeight: 120)", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(asset: "parity_sample.png", description: "Parity sample", fit: Fit, maxHeight: 120)
-                    Text("Asset · Fill cropped (maxHeight: 80)", fontSize: 12, color: "#666670")
+                    Text("Asset · Fill cropped (maxHeight: 80)", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(asset: "parity_sample.png", description: "Parity sample cropped", fit: Fill, maxHeight: 80)
-                    Text("Asset · Fill width & height (maxHeight: 80)", fontSize: 12, color: "#666670")
+                    Text("Asset · Fill width & height (maxHeight: 80)", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(asset: "parity_sample.png", description: "Fill the available size", fit: Fill, width: Fill, height: 80)
-                    Text("Direct styling · 100×100, cornerRadius: 20", fontSize: 12, color: "#666670")
+                    Text("Direct styling · 100×100, cornerRadius: 20", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(asset: "parity_sample.png", description: "Styled square image", fit: Fill, width: 100, height: 100, background: "#384470", cornerRadius: 20)
                     Image(
                         asset: "parity_sample.png",
@@ -2458,19 +2621,19 @@ app ComponentParity {
                     )
                 }
                 ParityCard(title: "Animated GIF and replay") {
-                    Text("GIF · autoReplay: true (default)", fontSize: 12, color: "#666670")
+                    Text("GIF · autoReplay: true (default)", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(asset: "parity_anim.gif", description: "Looping GIF animation", fit: Fit, autoReplay: true, maxHeight: 80)
-                    Text("GIF · autoReplay: false (play once)", fontSize: 12, color: "#666670")
+                    Text("GIF · autoReplay: false (play once)", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(asset: "parity_anim.gif", description: "Single-play GIF animation", fit: Fit, autoReplay: false, maxHeight: 80)
                 }
                 ParityCard(title: "Remote and local fallbacks") {
-                    Text("Remote error · placeholder fallback", fontSize: 12, color: "#666670")
+                    Text("Remote error · placeholder fallback", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(url: "https://parity.invalid/image.png", description: "Remote image fallback", fit: Fit, placeholder: "parity_sample.png", maxHeight: 80)
-                    Text("Remote error · blank by default", fontSize: 12, color: "#666670")
+                    Text("Remote error · blank by default", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(url: "https://127.0.0.1:1/image.png", description: "Remote image blank by default", maxHeight: 80)
-                    Text("Remote error · showLoadingIndicator: true", fontSize: 12, color: "#666670")
+                    Text("Remote error · showLoadingIndicator: true", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(url: "https://127.0.0.1:1/image.png", description: "Opt-in remote loading indicator", showLoadingIndicator: true, maxHeight: 80)
-                    Text("Missing local file · blank by default", fontSize: 12, color: "#666670")
+                    Text("Missing local file · blank by default", fontSize: 12, color: Theme.ParityCardCaption)
                     Image(file: "/tmp/nexa-parity-missing-image.png", description: "Local file fallback", fit: Fit, maxHeight: 80)
                 }
             }
@@ -2478,7 +2641,7 @@ app ComponentParity {
     }
 
     screen GradientCases {
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("LinearGradient", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Direction and fixed height") {
                 LinearGradient(startColor: "#E11D48", endColor: "#2563EB", direction: LeadingToTrailing, height: 64)
@@ -2490,7 +2653,7 @@ app ComponentParity {
     }
 
     screen LinkCases {
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Link", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Inline link sizing and accessibility") {
                 Link(url: "https://example.com", accessibilityLabel: "Open example website") {
@@ -2502,7 +2665,7 @@ app ComponentParity {
 
     screen ToolbarCases {
         state actions: Int32 = 0
-        Column(gap: 12, padding: 16) {
+        NavigationTitle("ToolbarCases") {
             Toolbar(placement: Leading) {
                 Button("Leading action", accessibilityLabel: "Leading toolbar action") {
                     actions = actions + 1
@@ -2513,14 +2676,231 @@ app ComponentParity {
                     actions = actions + 1
                 }
             }
+        }
+        Column(gap: 12, padding: 16) {
             Text("Toolbar", fontSize: 28, fontWeight: Bold)
             Text("Tap the trailing action and compare title placement.")
         }
     }
 
+    screen NavigationCases {
+        state filterQuery: String = ""
+        state items = ["Apple", "Banana", "Cherry", "Date", "Elderberry"]
+        derived filteredItems = items.filter { item ->
+            filterQuery == "" || item.startsWith(filterQuery)
+        }
+        derived itemSummary: String = "\(filteredItems.count) of \(items.count) items"
+        state pickedContact: String = "None"
+        state resultStatus: String = "Idle"
+        state enableConditionalLink: Bool = true
+        state progressPercent: Int32 = 72
+        state appearCount: Int32 = 0
+        state disappearCount: Int32 = 0
+        state focusCount: Int32 = 0
+        state blurCount: Int32 = 0
+
+        OnAppear {
+            appearCount = appearCount + 1
+        }
+        OnDisappear {
+            disappearCount = disappearCount + 1
+        }
+        OnFocus {
+            focusCount = focusCount + 1
+        }
+        OnBlur {
+            blurCount = blurCount + 1
+        }
+
+        NavigationTitle(
+            "NavigationCases",
+            subtitle: "Phases 1-4",
+            mode: Inline,
+            alignment: Automatic
+        ) {
+            Toolbar(placement: Trailing) {
+                Button("Pick", style: Plain) {
+                    Task.launch(executor: TaskExecutor.Main) {
+                        let picked = await Navigation.pushForResult(NavigationPickerCases)
+                        if picked != null {
+                            pickedContact = picked ?? "None"
+                            resultStatus = "Returned"
+                        } else {
+                            resultStatus = "Cancelled (null)"
+                        }
+                    }
+                }
+            }
+        }
+
+        Form {
+            Section(title: "Derived memoized state") {
+                TextInput(value: filterQuery, placeholder: "Filter fruits (derived)")
+                Text(itemSummary)
+                Text("Matches: \(filteredItems.count)")
+                Text("Progress: \(progressPercent)% complete")
+                Button("Increase formatted percentage") {
+                    progressPercent = (progressPercent + 1) % 101
+                }
+            }
+            Section(title: "Non-scalar route arguments") {
+                NavigationLink(destination: NavigationPayloadCases(SheetAuditItem(7, "Route payload"))) {
+                    Text("Open detail with a struct argument")
+                }
+            }
+            Section(title: "Awaited screen result (pushForResult)") {
+                Text("Picked: \(pickedContact)")
+                Text("Status: \(resultStatus)")
+                Button("Pick Contact (pushForResult)") {
+                    Task.launch(executor: TaskExecutor.Main) {
+                        let picked = await Navigation.pushForResult(NavigationPickerCases)
+                        if picked != null {
+                            pickedContact = picked ?? "None"
+                            resultStatus = "Returned"
+                        } else {
+                            resultStatus = "Cancelled (null)"
+                        }
+                    }
+                }
+            }
+            Section(title: "Presentations & detents") {
+                NavigationLink(
+                    destination: NavigationDetailCases("42", "Card Push"),
+                    presentation: Card,
+                    when: enableConditionalLink
+                ) {
+                    Text("Push Card (NavigationLink)")
+                }
+                NavigationLink(
+                    destination: NavigationDetailCases("99", "Sheet Push"),
+                    presentation: Sheet,
+                    detents: [0.35, 0.75]
+                ) {
+                    Text("Present Sheet [0.35, 0.75]")
+                }
+                NavigationLink(
+                    destination: NavigationDetailCases("98", "Default Sheet"),
+                    presentation: Sheet
+                ) {
+                    Text("Present Sheet with default detents")
+                }
+                NavigationLink(
+                    destination: NavigationDetailCases("100", "FullScreen Push"),
+                    presentation: FullScreen
+                ) {
+                    Text("Present FullScreen")
+                }
+                Switch(value: enableConditionalLink, label: "Enable conditional Card link")
+            }
+            Section(title: "Imperative navigation & lifecycle") {
+                Text("OnAppear: \(appearCount) | OnDisappear: \(disappearCount)")
+                Text("OnFocus: \(focusCount) | OnBlur: \(blurCount)")
+                Text("Can go back: \(Navigation.canGoBack())")
+                Button("Imperative push (Card)") {
+                    Navigation.push(NavigationDetailCases("7", "Imperative Card"))
+                }
+                Button("Imperative push (Sheet)") {
+                    Navigation.push(
+                        NavigationDetailCases("8", "Imperative Sheet"),
+                        presentation: Sheet,
+                        detents: [0.5]
+                    )
+                }
+                Button("Imperative push (FullScreen)") {
+                    Navigation.push(
+                        NavigationDetailCases("9", "Imperative FullScreen"),
+                        presentation: FullScreen
+                    )
+                }
+                Button("Replace with Detail") {
+                    Navigation.replace(NavigationDetailCases("10", "Replaced"))
+                }
+            }
+        }
+    }
+
+    screen NavigationDetailCases(itemId: String, title: String) {
+        state detailAppearCount: Int32 = 0
+        state detailDisappearCount: Int32 = 0
+        state detailFocusCount: Int32 = 0
+        state detailBlurCount: Int32 = 0
+        OnAppear {
+            detailAppearCount = detailAppearCount + 1
+        }
+        OnDisappear {
+            detailDisappearCount = detailDisappearCount + 1
+        }
+        OnFocus {
+            detailFocusCount = detailFocusCount + 1
+        }
+        OnBlur {
+            detailBlurCount = detailBlurCount + 1
+        }
+        NavigationTitle(title, subtitle: "Item #\(itemId)", mode: Inline)
+        Form {
+            Section(title: "Route parameters & lifecycle") {
+                Text("Item ID: \(itemId)")
+                Text("Can go back: \(Navigation.canGoBack())")
+                Text("OnAppear: \(detailAppearCount) | OnDisappear: \(detailDisappearCount)")
+                Text("Detail OnFocus: \(detailFocusCount) | OnBlur: \(detailBlurCount)")
+            }
+            Section(title: "Imperative stack actions") {
+                Button("Navigation.back()") {
+                    Navigation.back()
+                }
+                Button("Navigation.pop(1)") {
+                    Navigation.pop(1)
+                }
+                Button("Push nested detail, then pop two") {
+                    Navigation.push(NavigationDetailCases("11", "Nested detail"))
+                }
+                Button("Navigation.pop(2)") {
+                    Navigation.pop(2)
+                }
+                Button("Navigation.popTo(Catalog)") {
+                    Navigation.popTo(Catalog)
+                }
+                Button("Navigation.popToRoot()") {
+                    Navigation.popToRoot()
+                }
+                Button("Navigation.reset(Catalog)") {
+                    Navigation.reset(Catalog)
+                }
+            }
+        }
+    }
+
+    screen NavigationPayloadCases(payload: SheetAuditItem) {
+        NavigationTitle("Struct route argument", subtitle: payload.title, mode: Inline)
+        Column(gap: 12, padding: 16) {
+            Text("Payload ID: \(payload.id)")
+            Text("Payload title: \(payload.title)")
+            Button("Return to navigation cases") {
+                Navigation.back()
+            }
+        }
+    }
+
+    screen NavigationPickerCases -> String {
+        NavigationTitle("Pick a Contact", subtitle: "Returns String?", mode: Inline)
+        Form {
+            Section(title: "Select a result") {
+                Button("Return Alice") {
+                    Navigation.back(result: "Alice")
+                }
+                Button("Return Bob") {
+                    Navigation.back(result: "Bob")
+                }
+                Button("Cancel (returns null)") {
+                    Navigation.back()
+                }
+            }
+        }
+    }
+
     screen PagerCases {
         state page: Int32 = 0
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("PagePager", fontSize: 28, fontWeight: Bold)
             PagePager(selected: page, accessibilityLabel: "Parity pages") {
                 Tab(index: 0) {
@@ -2545,20 +2925,191 @@ app ComponentParity {
 
     screen BottomBarCases {
         state selectedTab: Int32 = 0
-        AppBottomBar(selected: selectedTab, tint: "#E11D48") {
-            Tab(index: 0, label: "Inbox", icon: Icons.system.inbox, title: "Inbox") {
-                Column(gap: 12, padding: 16) {
-                    Text("Inbox tab content")
+        state barAppearance: String = "system"
+        Column(gap: 8, padding: Insets(top: SystemInsets.top, horizontal: 8)) {
+            Text("Compare the bar in system, light, and dark appearance.")
+            Row(gap: 8) {
+                Button("System") { barAppearance = "system" }
+                Button("Light") { barAppearance = "light" }
+                Button("Dark") { barAppearance = "dark" }
+            }
+            Appearance(mode: barAppearance) {
+                AppBottomBar(selected: selectedTab, tint: "#E11D48", hideWhenPushed: false, reselectToRoot: true, minimizeOnScroll: false) {
+                    Tab(index: 0, label: "Inbox", icon: Icons.system.inbox) {
+                        NavigationTitle("Inbox", mode: Inline)
+                        Column(gap: 12, padding: 16) {
+                            Text("Inbox tab content")
+                            NavigationLink(destination: BottomBarDetailCases) {
+                                Text("Push a route, then reselect Inbox")
+                            }
+                            NavigationLink(destination: BottomBarAutoCases) {
+                                Text("Automatic selection and native bar parameters")
+                            }
+                            NavigationLink(destination: BottomBarCustomCases) {
+                                Text("Custom TabBar content")
+                            }
+                        }
+                    }
+                    Tab(index: 1, label: "Today", icon: Icons.system.sun) {
+                        NavigationTitle("Today", mode: Inline)
+                        Column(gap: 12, padding: 16) {
+                            Text("Today tab content")
+                        }
+                    }
+                    Tab(index: 2, label: "Search", icon: Icons.system.search) {
+                        NavigationTitle("Search", mode: Inline)
+                        Column(gap: 12, padding: 16) {
+                            Text("Search tab content")
+                        }
+                    }
                 }
             }
-            Tab(index: 1, label: "Today", icon: Icons.system.sun, title: "Today") {
-                Column(gap: 12, padding: 16) {
-                    Text("Today tab content")
+        }
+    }
+
+    screen BottomBarAutoCases {
+        state inboxLabel: String = "Inbox"
+        state inboxBadge: String? = "2"
+        state searchText: String = ""
+        state selectedDescription: String = "The first tab is selected automatically."
+        AppBottomBar(
+            hideWhenPushed: false,
+            reselectToRoot: true,
+            minimizeOnScroll: true,
+            padding: Insets(horizontal: 4, bottom: 4),
+            margin: Insets(horizontal: 4),
+            accessibilityLabel: "Parity app sections",
+            accessibilityHint: "Select a tab to switch sections",
+            accessibilityValue: selectedDescription,
+            accessibilityRole: Button
+        ) {
+            Tab(label: inboxLabel, icon: Icons.mazicon.play, badge: inboxBadge) {
+                NavigationTitle("Inbox", mode: Large) {
+                    Toolbar() {
+                        Button("Toolbar action") {
+                            selectedDescription = "Toolbar action selected."
+                        }
+                    }
+                }
+                ScrollView(axis: Vertical) {
+                    Column(gap: 8, padding: 16) {
+                        Text("Custom font-glyph tab icon, dynamic label and optional badge.")
+                        Text("Scroll this list to exercise minimizeOnScroll.")
+                        Text("This pushed route keeps the bar visible; the app-root audit checks hideWhenPushed.")
+                        Button("Change tab label") {
+                            inboxLabel = if inboxLabel == "Inbox" { "Messages" } else { "Inbox" }
+                        }
+                        Button("Toggle dynamic badge") {
+                            inboxBadge = if inboxBadge == null { "2" } else { null }
+                        }
+                        NavigationLink(destination: BottomBarDetailCases) {
+                            Text("Push detail route (bar remains visible)")
+                        }
+                        Text("Scrollable inbox row 1")
+                        Text("Scrollable inbox row 2")
+                        Text("Scrollable inbox row 3")
+                        Text("Scrollable inbox row 4")
+                        Text("Scrollable inbox row 5")
+                        Text("Scrollable inbox row 6")
+                        Text("Scrollable inbox row 7")
+                        Text("Scrollable inbox row 8")
+                        Text("Scrollable inbox row 9")
+                        Text("Scrollable inbox row 10")
+                        Text("Scrollable inbox row 11")
+                        Text("Scrollable inbox row 12")
+                        Text("Scrollable inbox row 13")
+                        Text("Scrollable inbox row 14")
+                        Text("Scrollable inbox row 15")
+                        Text("Scrollable inbox row 16")
+                        Text("Scrollable inbox row 17")
+                        Text("Scrollable inbox row 18")
+                        Text("Scrollable inbox row 19")
+                        Text("Scrollable inbox row 20")
+                        Text("Scrollable inbox row 21")
+                        Text("Scrollable inbox row 22")
+                        Text("Scrollable inbox row 23")
+                        Text("Scrollable inbox row 24")
+                        Text("Scrollable inbox row 25")
+                        Text("Scrollable inbox row 26")
+                        Text("Scrollable inbox row 27")
+                        Text("Scrollable inbox row 28")
+                        Text("Scrollable inbox row 29")
+                        Text("Scrollable inbox row 30")
+                        Text("Scrollable inbox row 31")
+                        Text("Scrollable inbox row 32")
+                        Text("Scrollable inbox row 33")
+                        Text("Scrollable inbox row 34")
+                        Text("Scrollable inbox row 35")
+                        Text("Scrollable inbox row 36")
+                        Text("Scrollable inbox row 37")
+                        Text("Scrollable inbox row 38")
+                        Text("Scrollable inbox row 39")
+                        Text("Scrollable inbox row 40")
+                    }
                 }
             }
-            Tab(index: 2, label: "Search", icon: Icons.system.search, title: "Search") {
+            Tab(label: "Today", icon: Icons.system.sun, badge: "New") {
+                NavigationTitle("Today", mode: Large)
                 Column(gap: 12, padding: 16) {
-                    Text("Search tab content")
+                    Text("A literal badge and a system icon tab.")
+                    Text("This tab omits its index to exercise automatic index assignment.")
+                }
+            }
+            Tab(label: "Search", icon: Icons.system.search, role: "search") {
+                NavigationTitle("Search", mode: Large, searchable: searchText, searchPrompt: "Search parity rows")
+                Column(gap: 12, padding: 16) {
+                    Text("Tab search state: \(searchText)")
+                }
+            }
+            Tab(label: "No icon") {
+                NavigationTitle("No icon tab", mode: Inline)
+                Column(gap: 12, padding: 16) {
+                    Text("This tab omits its optional icon.")
+                }
+            }
+        }
+    }
+
+    screen BottomBarDetailCases {
+        NavigationTitle("Pushed tab route", subtitle: "Bottom bar coverage", mode: Inline)
+        Column(gap: 12, padding: 16) {
+            Text("The bar hides here when hideWhenPushed is enabled.")
+            Text("In BottomBarCases the bar stays visible; tap Inbox to test reselect-to-root.")
+            Button("Select Inbox tab") {
+                Navigation.selectTab(0)
+            }
+            Button("Return with Navigation.back()") {
+                Navigation.back()
+            }
+        }
+    }
+
+    screen BottomBarCustomCases {
+        state customBarSelected: Int32 = 0
+        AppBottomBar(selected: customBarSelected, tint: "#E11D48", reselectToRoot: true) {
+            Tab(index: 0, label: "Home", icon: Icons.system.home) {
+                NavigationTitle("Custom tab bar", mode: Inline)
+                Text("Home tab content")
+            }
+            Tab(index: 1, label: "Saved", icon: Icons.system.bookmark) {
+                NavigationTitle("Custom tab bar", mode: Inline)
+                Text("Saved tab content")
+            }
+            TabBar {
+                Row(gap: 8, padding: 12, background: "#242428") {
+                    Pressable(accessibilityLabel: "Select Home tab", accessibilityRole: Button) {
+                        Column(gap: 4, alignment: Center) {
+                            Icon(Icons.system.home, description: "Home", size: 20, color: "#FFFFFF")
+                            Text("Home", color: "#FFFFFF")
+                        }
+                    }.onTap { customBarSelected = 0 }
+                    Spacer()
+                    Pressable(accessibilityLabel: "Select Saved tab", accessibilityRole: Button) {
+                        Column(gap: 4, alignment: Center) {
+                            Icon(Icons.system.bookmark, description: "Saved", size: 20, color: "#FFFFFF")
+                            Text("Saved", color: "#FFFFFF")
+                        }
+                    }.onTap { customBarSelected = 1 }
                 }
             }
         }
@@ -2618,7 +3169,7 @@ app ComponentParity {
         state sheetListDeleteCount: Int32 = 0
         state sheetRefreshing: Bool = false
         state sheetRefreshCount: Int32 = 0
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("BottomSheet", fontSize: 28, fontWeight: Bold)
             Button("Open medium and expanded sheet") {
                 sheetRef.present()
@@ -2729,7 +3280,7 @@ app ComponentParity {
                 Column(gap: 12) {
                     Text("Content-sized sheet · compact default inset", fontSize: 20, fontWeight: Semibold)
                     Row(gap: 8, padding: 8, horizontalArrangement: Start, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Default: 8 pt/dp")
+                        Text("Default: 8 pt/dp", color: "#16161A")
                         Spacer()
                     }
                     Button("Close") {
@@ -2745,7 +3296,7 @@ app ComponentParity {
                 Column(gap: 12) {
                     Text("More content padding", fontSize: 20, fontWeight: Semibold)
                     Row(gap: 8, padding: 8, horizontalArrangement: Start, background: "#F2F2F7", cornerRadius: 8) {
-                        Text("Override: 24 pt/dp")
+                        Text("Override: 24 pt/dp", color: "#16161A")
                         Spacer()
                     }
                     Button("Close") {
@@ -2768,26 +3319,26 @@ app ComponentParity {
                             Column(width: 280, gap: 8, padding: 8, background: "#F2F2F7", cornerRadius: 12) {
                                 Row(gap: 8, alignment: Center) {
                                     Column(width: 74, height: 76, gap: 6, padding: 6, alignment: Start, background: "#DDEBFF", cornerRadius: 8) {
-                                        Text("Start", fontSize: 12, fontWeight: Semibold)
-                                        Text("left", alignment: Leading)
+                                        Text("Start", fontSize: 12, fontWeight: Semibold, color: "#16161A")
+                                        Text("left", alignment: Leading, color: "#16161A")
                                     }
                                     Column(width: 74, height: 76, gap: 6, padding: 6, alignment: Center, background: "#E8F0FF", cornerRadius: 8) {
-                                        Text("Center", fontSize: 12, fontWeight: Semibold)
-                                        Text("middle", alignment: Center)
+                                        Text("Center", fontSize: 12, fontWeight: Semibold, color: "#16161A")
+                                        Text("middle", alignment: Center, color: "#16161A")
                                     }
                                     Column(width: 74, height: 76, gap: 6, padding: 6, alignment: End, background: "#DDEBFF", cornerRadius: 8) {
-                                        Text("End", fontSize: 12, fontWeight: Semibold)
-                                        Text("right", alignment: Trailing)
+                                        Text("End", fontSize: 12, fontWeight: Semibold, color: "#16161A")
+                                        Text("right", alignment: Trailing, color: "#16161A")
                                     }
                                 }
                             }
                             Column(width: 280, gap: 0, padding: 0, alignment: Start, background: "#FFF1E8", cornerRadius: 8) {
-                                Text("gap 0 · padding 0", padding: 0)
-                                Text("second child starts below first", padding: 0)
+                                Text("gap 0 · padding 0", padding: 0, color: "#16161A")
+                                Text("second child starts below first", padding: 0, color: "#16161A")
                             }
                             Column(width: 280, gap: 12, padding: 16, alignment: Start, background: "#E8F0FF", cornerRadius: 8) {
-                                Text("gap 12 · padding 16", padding: 8)
-                                Text("nested padding 8", padding: 8)
+                                Text("gap 12 · padding 16", padding: 8, color: "#16161A")
+                                Text("nested padding 8", padding: 8, color: "#16161A")
                             }
                             Text("Text padding 16", padding: 16)
                             TextInput(value: sheetLayoutNote, placeholder: "TextInput fills its sheet column", accessibilityLabel: "Sheet parity sheetLayoutNote")
@@ -2802,60 +3353,60 @@ app ComponentParity {
                             Text("Horizontal: Start / Center / End")
                             Row(width: 280, height: 54, gap: 8, padding: 6, alignment: Center, horizontalArrangement: Start, background: "#F2F2F7", cornerRadius: 8) {
                                 Column(width: 48, height: 28, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("A", alignment: Center)
+                                    Text("A", alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 28, background: "#E8F0FF", cornerRadius: 4) {
-                                    Text("B", alignment: Center)
+                                    Text("B", alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 28, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("C", alignment: Center)
+                                    Text("C", alignment: Center, color: "#16161A")
                                 }
                             }
                             Row(width: 280, height: 54, gap: 8, padding: 6, alignment: Center, horizontalArrangement: Center, background: "#F2F2F7", cornerRadius: 8) {
                                 Column(width: 48, height: 28, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("A", alignment: Center)
+                                    Text("A", alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 28, background: "#E8F0FF", cornerRadius: 4) {
-                                    Text("B", alignment: Center)
+                                    Text("B", alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 28, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("C", alignment: Center)
+                                    Text("C", alignment: Center, color: "#16161A")
                                 }
                             }
                             Row(width: 280, height: 54, gap: 8, padding: 6, alignment: Center, horizontalArrangement: End, background: "#F2F2F7", cornerRadius: 8) {
                                 Column(width: 48, height: 28, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("A", alignment: Center)
+                                    Text("A", alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 28, background: "#E8F0FF", cornerRadius: 4) {
-                                    Text("B", alignment: Center)
+                                    Text("B", alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 28, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("C", alignment: Center)
+                                    Text("C", alignment: Center, color: "#16161A")
                                 }
                             }
                             Text("Vertical alignment: Start / Center / End")
                             Row(width: 280, height: 60, gap: 8, padding: 6, alignment: Start, background: "#F2F2F7", cornerRadius: 8) {
                                 Column(width: 48, height: 20, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("Top", fontSize: 11, alignment: Center)
+                                    Text("Top", fontSize: 11, alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 40, background: "#E8F0FF", cornerRadius: 4) {
-                                    Text("Tall", fontSize: 11, alignment: Center)
+                                    Text("Tall", fontSize: 11, alignment: Center, color: "#16161A")
                                 }
                             }
                             Row(width: 280, height: 60, gap: 8, padding: 6, alignment: Center, horizontalArrangement: Start, background: "#F2F2F7", cornerRadius: 8) {
                                 Column(width: 48, height: 20, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("Top", fontSize: 11, alignment: Center)
+                                    Text("Top", fontSize: 11, alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 40, background: "#E8F0FF", cornerRadius: 4) {
-                                    Text("Tall", fontSize: 11, alignment: Center)
+                                    Text("Tall", fontSize: 11, alignment: Center, color: "#16161A")
                                 }
                             }
                             Row(width: 280, height: 60, gap: 8, padding: 6, alignment: End, horizontalArrangement: Start, background: "#F2F2F7", cornerRadius: 8) {
                                 Column(width: 48, height: 20, background: "#DDEBFF", cornerRadius: 4) {
-                                    Text("Top", fontSize: 11, alignment: Center)
+                                    Text("Top", fontSize: 11, alignment: Center, color: "#16161A")
                                 }
                                 Column(width: 48, height: 40, background: "#E8F0FF", cornerRadius: 4) {
-                                    Text("Tall", fontSize: 11, alignment: Center)
+                                    Text("Tall", fontSize: 11, alignment: Center, color: "#16161A")
                                 }
                             }
                             Switch(value: sheetLayoutEnabled, label: "Switch remains interactive")
@@ -2867,22 +3418,22 @@ app ComponentParity {
                             Text("Stack · overlay and Spacer", fontSize: 20, fontWeight: Semibold)
                             Row(width: 280, height: 92, gap: 8, padding: 4, alignment: Center, background: "#F2F2F7", cornerRadius: 8) {
                                 Stack(width: 78, height: 76, padding: 4, alignment: Start, background: "#DDEBFF", cornerRadius: 8) {
-                                    Text("Top start", fontSize: 11)
+                                    Text("Top start", fontSize: 11, color: "#16161A")
                                 }
                                 Stack(width: 78, height: 76, padding: 4, alignment: Center, background: "#E8F0FF", cornerRadius: 8) {
-                                    Text("Center", fontSize: 11)
+                                    Text("Center", fontSize: 11, color: "#16161A")
                                 }
                                 Stack(width: 78, height: 76, padding: 4, alignment: End, background: "#DDEBFF", cornerRadius: 8) {
-                                    Text("Bottom end", fontSize: 11)
+                                    Text("Bottom end", fontSize: 11, color: "#16161A")
                                 }
                             }
                             Row(width: 280, height: 56, gap: 8, padding: 8, horizontalArrangement: Start, background: "#F2F2F7", cornerRadius: 8) {
-                                Text("Leading", padding: 4)
+                                Text("Leading", padding: 4, color: "#16161A")
                                 Spacer()
-                                Text("Trailing", padding: 4)
+                                Text("Trailing", padding: 4, color: "#16161A")
                             }
                             Column(width: 280, minHeight: 56, maxHeight: 96, gap: 8, padding: 8, alignment: Start, background: "#F2F2F7", cornerRadius: 8) {
-                                Text("Width + min/max height constraints", fontSize: 12)
+                                Text("Width + min/max height constraints", fontSize: 12, color: "#16161A")
                                 ProgressBar(progress: sheetLayoutSlider, thickness: 8, cornerRadius: 4)
                                 ProgressRing(progress: sheetLayoutSlider, size: 32, thickness: 4)
                             }
@@ -2906,7 +3457,7 @@ app ComponentParity {
                                 index in
                                 Row(gap: 12, padding: 8, background: "#FFFFFF", cornerRadius: 12) {
                                     Icon(Icons.system.check_circle, size: 20, color: "#E11D48", description: "Task")
-                                    Text("Parity row \(index)")
+                                    Text("Parity row \(index)", color: "#16161A")
                                 }
                             }
                         }
@@ -2939,7 +3490,7 @@ app ComponentParity {
                                 FastList(count: 4, axis: Horizontal, rowHeight: 96, gap: 12, accessibilityLabel: "Horizontal rows") {
                                     index in
                                     Column(width: 140, height: 80, padding: 8, background: "#FFFFFF", cornerRadius: 12) {
-                                        Text("Horizontal row \(index)")
+                                        Text("Horizontal row \(index)", color: "#16161A")
                                     }
                                 }
                             }
@@ -2952,7 +3503,7 @@ app ComponentParity {
                             FastList(count: 12, axis: Grid(2), rowHeight: 92, gap: 4, accessibilityLabel: "Fixed two-column grid") {
                                 index in
                                 Column(padding: 8, background: "#FFFFFF", cornerRadius: 8) {
-                                    Text("Fixed grid \(index)")
+                                    Text("Fixed grid \(index)", color: "#16161A")
                                 }
                             }
                         }
@@ -2965,7 +3516,7 @@ app ComponentParity {
                             FastList(count: 24, axis: AutoGrid(160), rowHeight: 92, gap: 4, scrollEnabled: sheetAllowGridScroll, accessibilityLabel: "Adaptive grid") {
                                 index in
                                 Column(padding: 8, background: "#FFFFFF", cornerRadius: 8) {
-                                    Text("Adaptive grid \(index)")
+                                    Text("Adaptive grid \(index)", color: "#16161A")
                                 }
                             }
                         }
@@ -2977,7 +3528,7 @@ app ComponentParity {
                             FastList(count: 3, pageSnap: true, accessibilityLabel: "Paged vertical rows") {
                                 index in
                                 Column(padding: 24, background: "#E8F0FF", cornerRadius: 16) {
-                                    Text("Page \(index)", fontSize: 28, fontWeight: Bold)
+                                    Text("Page \(index)", fontSize: 28, fontWeight: Bold, color: "#16161A")
                                 }
                             }
                         }
@@ -2986,14 +3537,14 @@ app ComponentParity {
                         Column(gap: 12, padding: 16) {
                             Text("FastList · sections and headers", fontSize: 24, fontWeight: Bold)
                             Text("Section source · sectionHeader · dividers")
-                            FastList(sections: sheetSectionItems, rowHeight: 48, gap: 4, showDividers: true, accessibilityLabel: "Sheet sectioned rows") {
+                            FastList(sections: sheetSectionItems, key: .self, rowHeight: 48, gap: 4, showDividers: true, accessibilityLabel: "Sheet sectioned rows") {
                                 item, index, section in
                                 Row(padding: 8, background: "#FFFFFF") {
-                                    Text("Section \(section) · row \(index): \(item)")
+                                    Text("Section \(section) · row \(index): \(item)", color: "#16161A")
                                 }
                             }.sectionHeader {
                                 Column(padding: 8, background: "#E8F0FF") {
-                                    Text("Section header", fontWeight: Semibold)
+                                    Text("Section header", fontWeight: Semibold, color: "#16161A")
                                 }
                             }
                         }
@@ -3009,7 +3560,7 @@ app ComponentParity {
                             FastList(sheetMovableItems, key:.id, showDividers: true, accessibilityLabel: "Keyed movable tasks") {
                                 item, index in
                                 Row(gap: 8, padding: 8, alignment: Center, background: "#FFFFFF") {
-                                    Text("\(index + 1). \(item.title)")
+                                    Text("\(index + 1). \(item.title)", color: "#16161A")
                                     Spacer()
                                 }
                             }.onMove(enabled: sheetMoveEnabled) {
@@ -3036,7 +3587,7 @@ app ComponentParity {
                             FastList(count: 24, scrollPosition: sheetListPosition, rowHeight: 48, gap: 8, scrollEnabled: sheetListScrollEnabled, showDividers: true, accessibilityLabel: "Sheet scroll callback rows") {
                                 index in
                                 Row(gap: 8, padding: 8, alignment: Center, background: "#FFFFFF") {
-                                    Text("Scroll row \(index)")
+                                    Text("Scroll row \(index)", color: "#16161A")
                                     Spacer()
                                 }
                             }.onScroll {
@@ -3045,7 +3596,7 @@ app ComponentParity {
                                 sheetListEndCount += 1
                             }.stickyHeader {
                                 Column(padding: 8, background: "#E8F0FF") {
-                                    Text("Pinned list header")
+                                    Text("Pinned list header", color: "#16161A")
                                 }
                             }
                         }
@@ -3096,7 +3647,7 @@ app ComponentParity {
 
     screen DialogCases {
         state dialogPresented: Bool = false
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Dialog", fontSize: 28, fontWeight: Bold)
             Button("Open dialog") {
                 dialogPresented = true
@@ -3114,7 +3665,7 @@ app ComponentParity {
 
     screen ConfirmationCases {
         state confirmationPresented: Bool = false
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("ConfirmationDialog", fontSize: 28, fontWeight: Bold)
             Button("Open actions") {
                 confirmationPresented = true
@@ -3131,11 +3682,11 @@ app ComponentParity {
     }
 
     screen AppearanceCases {
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Appearance", fontSize: 28, fontWeight: Bold)
             Appearance(mode: "system") {
                 Column(gap: 8, padding: 12, cornerRadius: 16, background: "#E8E8ED") {
-                    Text("System appearance surface")
+                    Text("System appearance surface", color: "#16161A")
                 }
             }
             Appearance(mode: "light") {
@@ -3153,7 +3704,7 @@ app ComponentParity {
 
     screen StatusBarCases {
         StatusBar(style: Default, hidden: false, background: "#F2F2F7", navigationBarBackground: "#000000")
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("StatusBar", fontSize: 28, fontWeight: Bold)
             Text("Compare status-bar foreground, background, and safe-area handling.")
         }
@@ -3161,7 +3712,7 @@ app ComponentParity {
 
     screen AccessibilityCases {
         state selected: Bool = false
-        Column(gap: 12, padding: 16) {
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Accessibility", fontSize: 28, fontWeight: Bold)
             ParityCard(title: "Role, label, value, and action") {
                 Text("Section title", accessibilityLabel: "Parity section heading", accessibilityHint: "Introduces the controls below", accessibilityRole: Header)
@@ -3176,33 +3727,53 @@ app ComponentParity {
     screen LifecycleCases {
         state appearances: Int32 = 0
         state departures: Int32 = 0
+        state focusEvents: Int32 = 0
+        state blurEvents: Int32 = 0
         OnAppear {
             appearances = appearances + 1
         }
         OnDisappear {
             departures = departures + 1
         }
-        Column(gap: 12, padding: 16) {
+        OnFocus {
+            focusEvents = focusEvents + 1
+        }
+        OnBlur {
+            blurEvents = blurEvents + 1
+        }
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Screen lifecycle", fontSize: 28, fontWeight: Bold)
             Text("Appearances: $appearances")
             Text("Departures: $departures")
+            Text("Focus events: $focusEvents")
+            Text("Blur events: $blurEvents")
             Text("App active events: $appActivations")
             Text("App inactive events: $appDeactivations")
             Text("App background events: $appBackgroundEntries")
-            Text("Navigate away and back to compare lifecycle delivery.")
+            NavigationLink(destination: NavigationDetailCases("lifecycle", "Lifecycle detail")) {
+                Text("Push detail to test focus and blur")
+            }
+            Text("Pushing detail blurs this route; returning focuses it again. Appearance counters track view lifecycle separately.")
         }
     }
 
     screen DirectionCases {
         state canOpenToolbar: Bool = true
-        Column(gap: 12, padding: 16) {
+        state repeatedItems: Array<String> = ["SwiftUI", "Compose"]
+        Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("Direction", fontSize: 28, fontWeight: Bold)
+            ParityCard(title: "Repeated native views") {
+                ForEach(repeatedItems) { item, index in
+                    Text(item)
+                }
+                Shape(shape: Circle, width: 16, height: 16, fill: "#E11D48", offsetX: 24, offsetY: 48)
+            }
             ParityCard(title: "Layout follows the app direction") {
                 Text("Leading and trailing adapt to the app's layout direction.")
                 Row(gap: 12, padding: 12, background: "#F2F2F7", cornerRadius: 12) {
-                    Text("Leading")
+                    Text("Leading", color: "#16161A")
                     Spacer()
-                    Text("Trailing")
+                    Text("Trailing", color: "#16161A")
                 }
             }
             Button("Toggle conditional navigation") {

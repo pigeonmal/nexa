@@ -764,7 +764,8 @@ fn is_pure_expression(expression: &Expr) -> bool {
         | Expr::FileWriteText { .. }
         | Expr::FileWriteBytes { .. }
         | Expr::FileDelete { .. }
-        | Expr::PermissionOp { .. } => false,
+        | Expr::PermissionOp { .. }
+        | Expr::NavigationCanGoBack => false,
         Expr::Await(_) | Expr::TryAwait(_) | Expr::Try { .. } => false,
         Expr::Add(left, right, _)
         | Expr::Concat(left, right)
@@ -835,7 +836,7 @@ fn is_pure_expression(expression: &Expr) -> bool {
                     )
                 })
         }
-        | Expr::TimeCall {
+        Expr::TimeCall {
             method:
                 nexa_ir::TimeMethod::Now
                 | nexa_ir::TimeMethod::Monotonic
@@ -845,7 +846,9 @@ fn is_pure_expression(expression: &Expr) -> bool {
         } => true,
         // Suspending changes when the rest of the action runs, so it is not
         // folded away.
-        Expr::TimeCall { .. } | Expr::LogCall { .. } => false,
+        Expr::TimeCall { .. } | Expr::LogCall { .. } | Expr::NavigationPushForResult { .. } => {
+            false
+        }
     }
 }
 
@@ -1068,6 +1071,15 @@ fn prune_unused_states(module: &mut Module) {
         }
         if let Some(actions) = &screen.on_disappear {
             collect_action_state_references(actions, &mut used);
+        }
+        if let Some(actions) = &screen.on_focus {
+            collect_action_state_references(actions, &mut used);
+        }
+        if let Some(actions) = &screen.on_blur {
+            collect_action_state_references(actions, &mut used);
+        }
+        if let Some(nav_title) = &screen.navigation_title {
+            collect_navigation_title_state_references(nav_title, &mut used);
         }
     }
     loop {
@@ -1561,7 +1573,10 @@ fn collect_expression_type_struct_names(expression: &Expr, used: &mut HashSet<St
             collect_type_struct_names(value_type, used);
             collect_type_struct_names(error_type, used);
         }
-        Expr::Icon(_) | Expr::IconWith { .. } => {}
+        Expr::NavigationPushForResult { result_type, .. } => {
+            collect_type_struct_names(result_type, used);
+        }
+        Expr::Icon(_) | Expr::IconWith { .. } | Expr::NavigationCanGoBack => {}
     }
 }
 
@@ -1589,6 +1604,36 @@ fn retain_referenced_states(states: &mut Vec<nexa_ir::State>, mut used: HashSet<
         }
     }
     states.retain(|state| used.contains(&state.name));
+}
+
+fn collect_navigation_title_state_references(
+    nav_title: &nexa_ir::NavigationTitleConfig,
+    used: &mut HashSet<String>,
+) {
+    for expression in [
+        &nav_title.title,
+        &nav_title.subtitle,
+        &nav_title.search_prompt,
+        &nav_title.back_title,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_expression_state_references(expression, used);
+    }
+    for color in [&nav_title.background, &nav_title.tint]
+        .into_iter()
+        .flatten()
+    {
+        if let nexa_ir::ColorExpression::Dynamic(expression) = color {
+            collect_expression_state_references(expression, used);
+        }
+    }
+    if let Some(searchable) = &nav_title.searchable {
+        used.insert(searchable.clone());
+    }
+    collect_node_state_references(&nav_title.custom_content, used);
+    collect_node_state_references(&nav_title.toolbars, used);
 }
 
 fn collect_node_state_references(nodes: &[Node], used: &mut HashSet<String>) {
@@ -1641,12 +1686,23 @@ fn collect_node_state_references(nodes: &[Node], used: &mut HashSet<String>) {
                 }
                 bindings.push(state.clone());
             }
+            Node::AppBottomBar { state, tabs, .. } => {
+                bindings.push(state.clone());
+                for tab in tabs {
+                    if let Some(searchable) = tab
+                        .navigation_title
+                        .as_ref()
+                        .and_then(|nav| nav.searchable.as_ref())
+                    {
+                        bindings.push(searchable.clone());
+                    }
+                }
+            }
             Node::Slider { state, .. }
             | Node::SegmentedControl { state, .. }
             | Node::Picker { state, .. }
             | Node::Dialog { state, .. }
             | Node::ConfirmationDialog { state, .. }
-            | Node::AppBottomBar { state, .. }
             | Node::PagePager { state, .. } => {
                 bindings.push(state.clone());
             }
@@ -1657,6 +1713,21 @@ fn collect_node_state_references(nodes: &[Node], used: &mut HashSet<String>) {
             }
             Node::NavigationSplitView { detail_visible, .. } => {
                 bindings.push(detail_visible.clone());
+            }
+            Node::BottomSheet {
+                is_presented,
+                on_dismiss,
+                ..
+            } => {
+                bindings.extend(is_presented.iter().cloned());
+                collect_action_bindings(on_dismiss, &mut bindings);
+            }
+            Node::KeyboardAware {
+                on_show, on_hide, ..
+            } => {
+                for handler in [on_show, on_hide].into_iter().flatten() {
+                    collect_action_bindings(&handler.actions, &mut bindings);
+                }
             }
             Node::FastList { plan } => {
                 if let Some(scroll_position) = plan.scroll_position() {
@@ -1880,6 +1951,8 @@ impl IrFolder for IrOptimizer<'_> {
                 destination,
                 arguments,
                 guard,
+                presentation,
+                detents,
                 children,
             } => Some(Node::NavigationLink {
                 destination,
@@ -1891,6 +1964,8 @@ impl IrFolder for IrOptimizer<'_> {
                     Expr::Bool(true) => None,
                     guard => Some(guard),
                 }),
+                presentation,
+                detents,
                 children: self.fold_nodes(children),
             }),
             Node::NavigationSplitView {

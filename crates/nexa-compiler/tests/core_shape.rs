@@ -14,11 +14,13 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
     fs::write(
         &entry,
         r##"app ShapeParity {
+    state horizontal: Float64 = 10.0
+    state vertical: Float64 = 20.0
     body {
         Row(gap: 4) {
             Shape(shape: Capsule, width: 29.25, height: 3.51, fill: "#FFFFFF")
             Shape(shape: Rounded(2), width: 16, height: 4, fill: "#CA2828")
-            Shape(shape: Circle, width: 40, height: 16, fill: "#356EAF")
+            Shape(shape: Circle, width: 40, height: 16, fill: "#356EAF", offsetX: horizontal, offsetY: vertical)
         }
     }
 }
@@ -62,6 +64,10 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
         "SwiftUI should draw the active pill as a concrete shape: {swift}"
     );
     assert!(
+        swift.contains(".offset(x: CGFloat(nexa_horizontal), y: CGFloat(nexa_vertical))"),
+        "SwiftUI should position a Shape without a layout wrapper: {swift}"
+    );
+    assert!(
         swift.contains("RoundedRectangle(cornerRadius: 2).fill(Color("),
         "SwiftUI should preserve the requested rounded radius: {swift}"
     );
@@ -78,6 +84,18 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
         "Compose should draw the active pill using the shared native shape primitive: {kotlin}"
     );
     assert!(
+        kotlin.contains(
+            "Spacer(modifier = Modifier.absoluteOffset(x = (nexa_horizontal).dp, y = (nexa_vertical).dp).size(width = 40.dp, height = 16.dp).background(Color("
+        ),
+        "Compose should apply the position outside the sized and painted shape: {kotlin}"
+    );
+    assert!(
+        !kotlin.contains(
+            ".size(width = 40.dp, height = 16.dp).background(Color(0xFF356EAF), shape = NexaCenteredCircleShape).absoluteOffset("
+        ),
+        "Compose should not offset only the empty Spacer child: {kotlin}"
+    );
+    assert!(
         kotlin.contains("RoundedCornerShape(2.dp)"),
         "Compose should preserve the requested rounded radius: {kotlin}"
     );
@@ -88,6 +106,8 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
 
     let kotlin_dev = include_str!("../../../runtime/android/NexaDevRenderer.kt");
     assert!(kotlin_dev.contains("encodedShape == \"Circle\" -> NexaCenteredCircleShape"));
+    assert!(kotlin_dev.contains("fields.opt(\"offset_x_expression\")"));
+    assert!(kotlin_dev.contains("modifier.absoluteOffset("));
 
     let swift_dev = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
     let shape = swift_dev
@@ -97,7 +117,9 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
         .split_once("case \"Content\":")
         .expect("end of Swift shape renderer")
         .0;
-    assert!(shape.contains("guard let animation else { return AnyView(framed) }"));
+    assert!(shape.contains("guard let animation else { return positioned }"));
+    assert!(shape.contains("fields[\"offset_x_expression\"]"));
+    assert!(shape.contains("framed.offset(x: offsetX, y: offsetY)"));
     assert_eq!(shape.matches(".animation(animation, value:").count(), 1);
 }
 

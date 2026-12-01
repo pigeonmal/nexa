@@ -82,7 +82,9 @@ pub(crate) fn render_image(
     let mod_indent = "    ".repeat(depth + 2);
     let mut modifier_writer = SourceWriter::new();
     match shared_element {
-        Some(id) => modifier_writer.push_str(&format!("nexaSharedElementModifier({})", expression(id))),
+        Some(id) => {
+            modifier_writer.push_str(&format!("nexaSharedElementModifier({})", expression(id)))
+        }
         None => modifier_writer.push_str("Modifier"),
     }
     if fit == ImageScale::Fill && style.width.is_none() && style.max_width.is_none() {

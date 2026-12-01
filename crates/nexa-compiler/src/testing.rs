@@ -1242,6 +1242,7 @@ fn node_name(node: &Node) -> &'static str {
         Node::PagePager { .. } => "PagePager",
         Node::Toolbar { .. } => "Toolbar",
         Node::FastList { .. } => "FastList",
+        Node::ForEach { .. } => "ForEach",
         Node::StatusBar { .. } => "StatusBar",
         Node::Direction { .. } => "Direction",
         Node::Appearance { .. } => "Appearance",
@@ -1249,9 +1250,12 @@ fn node_name(node: &Node) -> &'static str {
         Node::FormSection { .. } => "Section",
         Node::OnAppear { .. } => "OnAppear",
         Node::OnDisappear { .. } => "OnDisappear",
+        Node::OnFocus { .. } => "OnFocus",
+        Node::OnBlur { .. } => "OnBlur",
         Node::OnActive { .. } => "OnActive",
         Node::OnInactive { .. } => "OnInactive",
         Node::OnBackground { .. } => "OnBackground",
+        Node::NavigationTitle(_) => "NavigationTitle",
         Node::Layout { .. }
         | Node::ScrollView { .. }
         | Node::ViewInsets { .. }
@@ -1467,7 +1471,8 @@ fn run_action_sequence(
             | Action::NativeEventSubscribe { .. }
             | Action::NetworkStatusSubscribe { .. }
             | Action::TaskLaunch { .. }
-            | Action::TaskCancel { .. } => {
+            | Action::TaskCancel { .. }
+            | Action::NavigationBackWithResult { .. } => {
                 return Err(
                     "headless tests cannot execute this platform or async action".to_owned(),
                 );

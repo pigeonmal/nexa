@@ -123,7 +123,10 @@ pub(crate) fn render_image(
         );
         out.push(')');
         out.push_str(&format!("\n{}.clipped()", "    ".repeat(depth + 1)));
-        out.push_str(&format!("\n{}.contentShape(Rectangle())", "    ".repeat(depth + 1)));
+        out.push_str(&format!(
+            "\n{}.contentShape(Rectangle())",
+            "    ".repeat(depth + 1)
+        ));
         layout::append_surface_and_effect_modifiers(out, depth, style);
     } else {
         emit_image_primitive(
@@ -531,10 +534,6 @@ mod tests {
             0,
             &mut output,
         );
-        assert!(
-            output
-                .finish()
-                .contains("usesSharedElement: true")
-        );
+        assert!(output.finish().contains("usesSharedElement: true"));
     }
 }

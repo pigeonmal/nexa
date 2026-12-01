@@ -76,6 +76,26 @@ pub(super) fn lower_shape_component(
     let (height, height_expression) = lower_size("height")?;
     let fill = optional_color(args.remove("fill"), "Shape fill", themes)?
         .ok_or_else(|| CompileError::new(span, "Shape requires a `fill` value"))?;
+    let offset_x_expression = args
+        .remove("offsetX")
+        .map(|expression| {
+            lower_expr(
+                &expression,
+                Some(&Type::Numeric(NumericType::Float64)),
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
+    let offset_y_expression = args
+        .remove("offsetY")
+        .map(|expression| {
+            lower_expr(
+                &expression,
+                Some(&Type::Numeric(NumericType::Float64)),
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     let animation = args.remove("animation").map(parse_animation).transpose()?;
     let measurement = if animation.is_none() {
         let reads_state = |expression: Option<&Expr>| match expression {
@@ -102,6 +122,8 @@ pub(super) fn lower_shape_component(
         fill,
         width_expression,
         height_expression,
+        offset_x_expression,
+        offset_y_expression,
         measurement,
         animation,
     })

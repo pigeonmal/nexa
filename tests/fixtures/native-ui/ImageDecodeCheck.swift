@@ -78,6 +78,13 @@ private actor ImageDecodeGate {
     }
 }
 
+private func staticImage(_ loaded: NexaLoadedImage) throws -> UIImage {
+    guard case .staticImage(let image) = loaded else {
+        throw NSError(domain: "Expected a static image", code: 1)
+    }
+    return image
+}
+
 @MainActor
 private func expectCancellation(_ task: Task<UIImage, any Error>) async throws {
     task.cancel()
@@ -97,7 +104,7 @@ private func verifySharedLoads(at url: URL) async throws {
     func request(height: Int = 72) -> Task<UIImage, any Error> {
         Task { @MainActor in
             started += 1
-            return try await loader.image(for: url, height: height)
+            return try staticImage(await loader.image(for: url, height: height))
         }
     }
     let first = request(height: 2048)
@@ -147,7 +154,7 @@ private func verifyFileLoadScheduling(data: Data, baseURL: URL) async throws {
         let expected = registered + 1
         let waiter = Task { @MainActor in
             registered += 1
-            return try await loader.image(for: url, height: 32)
+            return try staticImage(await loader.image(for: url, height: 32))
         }
         while registered < expected { await Task.yield() }
         return waiter
@@ -213,16 +220,17 @@ private func verifyFileLoadScheduling(data: Data, baseURL: URL) async throws {
         else { throw NSError(domain: "Image quality did not map to display pixels", code: 1) }
         var cases = 0
         for (width, height, png, orientation) in [(96, 64, true, 1), (3072, 2048, true, 1), (4096, 2048, false, 6)] {
+            let fixture = path.appendingPathExtension(String(width))
             let data = try encodedImage(width: width, height: height, png: png, orientation: orientation)
-            try data.write(to: path, options: .atomic)
-            guard let actual = try await loader.image(for: path).cgImage, let reference = referenceDecode(data) else {
+            try data.write(to: fixture, options: .atomic)
+            guard let actual = try staticImage(await loader.image(for: fixture)).cgImage, let reference = referenceDecode(data) else {
                 throw NSError(domain: "Valid image decoding", code: 1)
             }
             guard actual.width == reference.width, actual.height == reference.height,
                   max(actual.width, actual.height) <= 2048,
                   try pixels(actual) == pixels(reference) else { throw NSError(domain: "Image geometry or pixels changed", code: 1) }
             let expectedEdge = orientation == 6 ? 40 : 60
-            guard let thumbnail = try await loader.image(for: path, height: 40).cgImage,
+            guard let thumbnail = try staticImage(await loader.image(for: fixture, height: 40)).cgImage,
                   let thumbnailReference = referenceDecode(data, limit: expectedEdge),
                   thumbnail.width == (orientation == 6 ? 20 : 60), thumbnail.height == 40,
                   try pixels(thumbnail) == pixels(thumbnailReference)

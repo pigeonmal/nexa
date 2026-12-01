@@ -14,6 +14,7 @@ import java.net.Socket
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -27,6 +28,9 @@ internal class NexaDevSocketClient(
     private val started = AtomicBoolean(false)
     private val connectionLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val socketWriter = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "nexa-dev-socket-writer").apply { isDaemon = true }
+    }
     @Volatile private var currentRevision: String? = null
     private var workerThread: Thread? = null
     private var connectionSocket: Socket? = null
@@ -52,6 +56,7 @@ internal class NexaDevSocketClient(
         }
         runCatching { socket?.close() }
         worker?.interrupt()
+        socketWriter.shutdownNow()
     }
 
     private fun runConnection() {
@@ -127,26 +132,22 @@ internal class NexaDevSocketClient(
                     .put(NexaDevKeys.TARGET, NexaDevSchema.TARGET_PLATFORM))
                 .toString())
             val editorHandler: (NexaDevDiagnostic) -> Unit = { diagnostic ->
-                runCatching {
-                    sendFrame(output, 0x1, JSONObject()
+                sendFrameAsync(output, JSONObject()
                         .put(NexaDevKeys.TYPE, NexaDevKeys.MSG_OPEN_IN_EDITOR)
                         .put(NexaDevKeys.PAYLOAD, JSONObject()
                             .put(NexaDevKeys.FILE, diagnostic.file)
                             .put(NexaDevKeys.LINE, diagnostic.line)
                             .put(NexaDevKeys.COLUMN, diagnostic.column))
-                        .toString())
-                }
+                        .toString(), "open-in-editor")
             }
             store.openEditorHandler = editorHandler
             val frameHandler: (String, Long) -> Unit = { revision, frameId ->
-                runCatching {
-                    sendFrame(output, 0x1, JSONObject()
+                sendFrameAsync(output, JSONObject()
                         .put(NexaDevKeys.TYPE, NexaDevKeys.MSG_FRAME_PRESENTED)
                         .put(NexaDevKeys.PAYLOAD, JSONObject()
                             .put(NexaDevKeys.REVISION, revision)
                             .put(NexaDevKeys.FRAME_ID, frameId))
-                        .toString())
-                }
+                        .toString(), "frame-presented")
             }
             store.frameFence.onPresented = frameHandler
             try {
@@ -187,8 +188,11 @@ internal class NexaDevSocketClient(
                     store.install(module)
                     store.publishDiagnostics(emptyList())
                     committedGeneration = store.moduleRevision
+                    // Arm before returning to the UI loop. Compose can draw
+                    // the installed revision immediately after this callback,
+                    // so arming on the websocket thread would miss its frame.
+                    store.frameFence.arm(revision, committedGeneration)
                 }
-                store.frameFence.arm(revision, committedGeneration)
                 acknowledge(output, revision)
                 android.util.Log.i("NexaDevRuntime", "Applied module $revision")
             }
@@ -222,6 +226,7 @@ internal class NexaDevSocketClient(
                 onMainAndWait {
                     if (store.commitPreparedPatch(prepared, translations)) {
                         committedGeneration = store.moduleRevision
+                        store.frameFence.arm(revision, committedGeneration)
                         committed.set(true)
                     }
                 }
@@ -229,7 +234,6 @@ internal class NexaDevSocketClient(
                     sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
                     return
                 }
-                store.frameFence.arm(revision, committedGeneration)
                 currentRevision = revision
                 acknowledge(output, revision)
                 val patchNanos = SystemClock.elapsedRealtimeNanos() - patchStarted
@@ -351,6 +355,20 @@ internal class NexaDevSocketClient(
             output.write(mask)
             payload.indices.forEach { index -> output.write(payload[index].toInt() xor mask[index % 4].toInt()) }
             output.flush()
+        }
+    }
+
+    private fun sendFrameAsync(output: BufferedOutputStream, text: String, messageName: String) {
+        runCatching {
+            socketWriter.execute {
+                if (!active.get()) return@execute
+                runCatching { sendFrame(output, 0x1, text) }
+                    .onFailure { error ->
+                        android.util.Log.e("NexaDevRuntime", "Could not send $messageName", error)
+                    }
+            }
+        }.onFailure { error ->
+            android.util.Log.e("NexaDevRuntime", "Could not queue $messageName", error)
         }
     }
 

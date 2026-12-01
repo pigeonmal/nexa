@@ -127,6 +127,7 @@ impl Catalog {
                     "values",
                     comment.as_deref(),
                     &resource,
+                    !entry.arguments.is_empty(),
                     AndroidValue::Plural(source_forms),
                 );
             } else {
@@ -135,6 +136,7 @@ impl Catalog {
                     "values",
                     comment.as_deref(),
                     &resource,
+                    !entry.arguments.is_empty(),
                     AndroidValue::String(entry.android_value.clone()),
                 );
             }
@@ -142,7 +144,14 @@ impl Catalog {
                 let language = canonical_language_tag(language)?;
                 let directory = format!("values-b+{}", language.replace('-', "+"));
                 let value = android_translation(entry, translation)?;
-                push_android_value(&mut files, &directory, comment.as_deref(), &resource, value);
+                push_android_value(
+                    &mut files,
+                    &directory,
+                    comment.as_deref(),
+                    &resource,
+                    !entry.arguments.is_empty(),
+                    value,
+                );
             }
         }
         Ok(files
@@ -393,6 +402,7 @@ fn push_android_value(
     directory: &str,
     comment: Option<&str>,
     resource: &str,
+    formatted: bool,
     value: AndroidValue,
 ) {
     let rows = files.entry(directory.to_owned()).or_default();
@@ -402,7 +412,7 @@ fn push_android_value(
     match value {
         AndroidValue::String(value) => rows.push(format!(
             "<string name=\"{resource}\" formatted=\"{}\">{}</string>",
-            value.contains('%'),
+            formatted,
             xml_escape(&value)
         )),
         AndroidValue::Plural(forms) => {
@@ -419,7 +429,11 @@ fn push_android_value(
 }
 
 fn format_translation(entry: &CatalogEntry, template: &str, apple: bool) -> String {
-    let mut output = template.to_owned();
+    let mut output = if entry.arguments.is_empty() {
+        template.to_owned()
+    } else {
+        template.replace('%', "%%")
+    };
     for (index, name) in entry.arguments.iter().enumerate() {
         let kind = entry
             .argument_types
@@ -561,6 +575,74 @@ mod tests {
 
         assert!(source_strings.contains(">Leading alignment\\nshort</string>"));
         assert!(!source_strings.contains(">Leading alignment\nshort</string>"));
+    }
+
+    #[test]
+    fn android_literal_percent_text_is_not_treated_as_a_format_string() {
+        let entry = CatalogEntry {
+            source: "Drag to choose 25%, 50%, or 85% height".to_owned(),
+            comment: None,
+            arguments: Vec::new(),
+            argument_types: Vec::new(),
+            apple_key: "Drag to choose 25%, 50%, or 85% height".to_owned(),
+            translations: BTreeMap::new(),
+            apple_value: "Drag to choose 25%, 50%, or 85% height".to_owned(),
+            android_value: "Drag to choose 25%, 50%, or 85% height".to_owned(),
+        };
+        let catalog = Catalog {
+            format: FORMAT_VERSION,
+            source_language: "en".to_owned(),
+            strings: BTreeMap::from([(entry.source.clone(), entry)]),
+        };
+
+        let android = catalog.android_string_files().expect("Android resources");
+        let source_strings = android
+            .iter()
+            .find(|(path, _)| path == "values/strings.xml")
+            .map(|(_, contents)| contents)
+            .expect("source strings resource file");
+
+        assert!(
+            source_strings
+                .contains("formatted=\"false\">Drag to choose 25%, 50%, or 85% height</string>")
+        );
+    }
+
+    #[test]
+    fn parameterized_percent_text_escapes_literal_percent_signs() {
+        let entry = CatalogEntry {
+            source: "{amount}% complete".to_owned(),
+            comment: None,
+            arguments: vec!["amount".to_owned()],
+            argument_types: vec!["Int32".to_owned()],
+            apple_key: "%d% complete".to_owned(),
+            translations: BTreeMap::from([("fr".to_owned(), json!("{amount}% terminé"))]),
+            apple_value: "%1$d%% complete".to_owned(),
+            android_value: "%1$d%% complete".to_owned(),
+        };
+        let catalog = Catalog {
+            format: FORMAT_VERSION,
+            source_language: "en".to_owned(),
+            strings: BTreeMap::from([(entry.source.clone(), entry)]),
+        };
+
+        let android = catalog.android_string_files().expect("Android resources");
+        let source_strings = android
+            .iter()
+            .find(|(path, _)| path == "values/strings.xml")
+            .map(|(_, contents)| contents)
+            .expect("source strings resource file");
+        let french_strings = android
+            .iter()
+            .find(|(path, _)| path == "values-b+fr/strings.xml")
+            .map(|(_, contents)| contents)
+            .expect("French strings resource file");
+
+        assert!(source_strings.contains("formatted=\"true\">%1$d%% complete</string>"));
+        assert!(french_strings.contains("formatted=\"true\">%1$d%% terminé</string>"));
+        let apple = catalog.apple_string_catalog().expect("Apple catalog");
+        assert!(apple.contains("%1$d%% complete"));
+        assert!(apple.contains("%1$d%% terminé"));
     }
 
     #[test]

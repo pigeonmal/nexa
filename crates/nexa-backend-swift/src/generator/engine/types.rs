@@ -421,14 +421,85 @@ pub(crate) fn render_navigation_routes(module: &Module, out: &mut SourceWriter) 
     }
     out.push_str("        }\n");
     out.push_str("    }\n");
+    out.push_str("\n    var routeKey: String {\n");
+    out.push_str("        switch self {\n");
+    for screen in &module.screens {
+        let case_name = nexa_codegen::names::navigation_case_name(screen.id);
+        let name_lit = crate::generator::utils::swift_string(&screen.name);
+        if screen.parameters.is_empty() {
+            out.push_str(&format!("        case .{case_name}: return {name_lit}\n"));
+        } else {
+            let wildcards = vec!["_"; screen.parameters.len() + 1].join(", ");
+            out.push_str(&format!(
+                "        case .{case_name}({wildcards}): return {name_lit}\n"
+            ));
+        }
+    }
+    out.push_str("        }\n");
+    out.push_str("    }\n");
     out.push_str("}\n\n");
     render_navigation_path_helpers(out);
 }
 
 fn render_navigation_path_helpers(out: &mut SourceWriter) {
     out.push_str(
-        r#"private struct NexaNavigationPathEnvironmentKey: EnvironmentKey {
+        r#"private struct NexaPresentedRoute: Identifiable {
+    let id = UUID()
+    let route: NexaNavigationRoute
+    let detents: [Double]
+}
+
+private struct NexaNavigationPathEnvironmentKey: EnvironmentKey {
     static let defaultValue: Binding<[NexaNavigationRoute]> = .constant([])
+}
+
+private struct NexaPresentSheetEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Binding<NexaPresentedRoute?> = .constant(nil)
+}
+
+private struct NexaPresentFullScreenEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Binding<NexaPresentedRoute?> = .constant(nil)
+}
+
+@MainActor
+private struct NexaModalDismissEnvironmentKey: @preconcurrency EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+private struct NexaRouteIdentityEnvironmentKey: EnvironmentKey {
+    static let defaultValue: UUID = UUID()
+}
+
+@MainActor
+private final class NexaNavigationActivity: ObservableObject {
+    @Published private(set) var activeRouteIdentity: UUID?
+
+    func setActiveRouteIdentity(_ identity: UUID?) {
+        guard activeRouteIdentity != identity else { return }
+        activeRouteIdentity = identity
+    }
+}
+
+private struct NexaNavigationResultBox: @unchecked Sendable {
+    let value: Any?
+}
+
+@MainActor
+private final class NexaNavigationResultRegistry {
+    static let shared = NexaNavigationResultRegistry()
+    private var continuations: [UUID: CheckedContinuation<NexaNavigationResultBox, Never>] = [:]
+
+    func register(id: UUID, continuation: CheckedContinuation<NexaNavigationResultBox, Never>) {
+        continuations[id] = continuation
+    }
+
+    func complete(id: UUID, value: Any?) {
+        continuations.removeValue(forKey: id)?.resume(returning: NexaNavigationResultBox(value: value))
+    }
+
+    func cancelIfPending(id: UUID) {
+        continuations.removeValue(forKey: id)?.resume(returning: NexaNavigationResultBox(value: nil))
+    }
 }
 
 private extension EnvironmentValues {
@@ -436,32 +507,127 @@ private extension EnvironmentValues {
         get { self[NexaNavigationPathEnvironmentKey.self] }
         set { self[NexaNavigationPathEnvironmentKey.self] = newValue }
     }
+
+    var nexaPresentSheet: Binding<NexaPresentedRoute?> {
+        get { self[NexaPresentSheetEnvironmentKey.self] }
+        set { self[NexaPresentSheetEnvironmentKey.self] = newValue }
+    }
+
+    var nexaPresentFullScreen: Binding<NexaPresentedRoute?> {
+        get { self[NexaPresentFullScreenEnvironmentKey.self] }
+        set { self[NexaPresentFullScreenEnvironmentKey.self] = newValue }
+    }
+
+    var nexaModalDismiss: (() -> Void)? {
+        get { self[NexaModalDismissEnvironmentKey.self] }
+        set { self[NexaModalDismissEnvironmentKey.self] = newValue }
+    }
+
+    var nexaRouteIdentity: UUID {
+        get { self[NexaRouteIdentityEnvironmentKey.self] }
+        set { self[NexaRouteIdentityEnvironmentKey.self] = newValue }
+    }
+
 }
 
 private struct NexaNavigationPathHost<Content: View>: View {
     @State private var path: [NexaNavigationRoute] = []
-    @State private var rootIdentity = UUID()
+    @State private var rootIdentity: UUID
+    @State private var presentedSheet: NexaPresentedRoute?
+    @State private var presentedFullScreen: NexaPresentedRoute?
+    @StateObject private var navigationActivity = NexaNavigationActivity()
+    @Environment(\.nexaTabIndex) private var tabIndex
+    @Environment(\.nexaSelectedTabIndex) private var selectedTabIndex
+    @Environment(\.nexaTabReselectToRoot) private var reselectToRoot
+    @Environment(\.nexaHideTabBarWhenPushed) private var hideTabBarWhenPushed
     private let content: (Binding<[NexaNavigationRoute]>, UUID) -> Content
 
-    init(@ViewBuilder content: @escaping (Binding<[NexaNavigationRoute]>, UUID) -> Content) {
+    init(
+        rootIdentity: UUID = UUID(),
+        @ViewBuilder content: @escaping (Binding<[NexaNavigationRoute]>, UUID) -> Content
+    ) {
+        _rootIdentity = State(initialValue: rootIdentity)
         self.content = content
     }
 
+    @ViewBuilder
     var body: some View {
-        content($path, rootIdentity)
+        let isSelectedTab = selectedTabIndex == tabIndex
+        let activeRouteIdentity = isSelectedTab
+            ? (presentedFullScreen?.route.identity ?? presentedSheet?.route.identity ?? path.last?.identity ?? rootIdentity)
+            : nil
+        let host = content($path, rootIdentity)
+            .environment(\.nexaHideTabBarWhenPushed, hideTabBarWhenPushed)
+            .environment(\.nexaNavigationCanGoBack, !path.isEmpty)
+            .environment(\.nexaPresentSheet, $presentedSheet)
+            .environment(\.nexaPresentFullScreen, $presentedFullScreen)
+            .environmentObject(navigationActivity)
+            .onAppear {
+                navigationActivity.setActiveRouteIdentity(activeRouteIdentity)
+            }
+            .onChange(of: activeRouteIdentity) { updatedIdentity in
+                navigationActivity.setActiveRouteIdentity(updatedIdentity)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("NexaTabReselect"))) { note in
+                guard reselectToRoot,
+                      (note.object as? NSNumber)?.int32Value == tabIndex,
+                      !path.isEmpty else { return }
+                path.removeAll()
+            }
+        let hideTabBar = hideTabBarWhenPushed && !path.isEmpty
+        if #available(iOS 18.0, *) {
+            host
+                .toolbarVisibility(hideTabBar ? .hidden : .visible, for: .tabBar)
+                .toolbar(hideTabBar ? .hidden : .visible, for: .tabBar)
+        } else {
+            host.toolbar(hideTabBar ? .hidden : .visible, for: .tabBar)
+        }
+    }
+}
+
+private struct NexaModalPresentationModifier<Destination: View>: ViewModifier {
+    @Environment(\.nexaPresentSheet) private var nexaPresentSheet
+    @Environment(\.nexaPresentFullScreen) private var nexaPresentFullScreen
+    private let destination: (NexaNavigationRoute) -> Destination
+
+    init(@ViewBuilder destination: @escaping (NexaNavigationRoute) -> Destination) {
+        self.destination = destination
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: nexaPresentSheet) { item in
+                navigationContent(item.route)
+                .modifier(NexaModalDetentsModifier(detents: item.detents))
+                .environment(\.nexaModalDismiss, { nexaPresentSheet.wrappedValue = nil })
+            }
+            .fullScreenCover(item: nexaPresentFullScreen) { item in
+                navigationContent(item.route)
+                .environment(\.nexaModalDismiss, { nexaPresentFullScreen.wrappedValue = nil })
+            }
+    }
+
+    private func navigationContent(_ route: NexaNavigationRoute) -> some View {
+        NexaNavigationPathHost(rootIdentity: route.identity) { path, _ in
+            NavigationStack(path: path) {
+                destination(route)
+                    .navigationDestination(for: NexaNavigationRoute.self, destination: destination)
+            }
+            .environment(\.nexaNavigationPath, path)
+        }
     }
 }
 
 @MainActor
-private struct NexaHideTabBarModifier: ViewModifier {
+private struct NexaModalDetentsModifier: ViewModifier {
+    let detents: [Double]
+
+    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
+        if detents.isEmpty {
             content
-                .toolbarVisibility(.hidden, for: .tabBar)
-                .toolbar(.hidden, for: .tabBar)
         } else {
-            content
-                .toolbar(.hidden, for: .tabBar)
+            content.presentationDetents(Set(detents.map { .fraction($0) }))
         }
     }
 }
@@ -574,7 +740,8 @@ private struct NexaNavigationBackGestureProbe: UIViewRepresentable {
 
 #[cfg(test)]
 mod component_ref_type_tests {
-    use super::swift_type;
+    use super::{render_navigation_path_helpers, swift_type};
+    use nexa_codegen::SourceWriter;
     use nexa_ir::Type;
 
     #[test]
@@ -593,5 +760,21 @@ mod component_ref_type_tests {
             }),
             "VideoViewRef"
         );
+    }
+
+    #[test]
+    fn navigation_activity_observes_route_changes_after_navigation_stack_updates() {
+        let mut output = SourceWriter::new();
+        render_navigation_path_helpers(&mut output);
+        let output = output.finish();
+
+        assert!(output.contains("@Published private(set) var activeRouteIdentity: UUID?"));
+        assert!(
+            output
+                .contains("@StateObject private var navigationActivity = NexaNavigationActivity()")
+        );
+        assert!(output.contains(".environmentObject(navigationActivity)"));
+        assert!(output.contains(".onChange(of: activeRouteIdentity) { updatedIdentity in"));
+        assert!(output.contains("navigationActivity.setActiveRouteIdentity(updatedIdentity)"));
     }
 }

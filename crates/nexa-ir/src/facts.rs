@@ -149,6 +149,9 @@ pub struct ScopeUi {
     pub navigation_back: bool,
     pub navigation_actions: bool,
     pub keyboard_interactive: bool,
+    /// State names (including app-level `module.states`) referenced or mutated
+    /// anywhere in this scope.
+    pub referenced_states: BTreeSet<String>,
 }
 
 /// Target-neutral UI observations shared by every backend.
@@ -560,7 +563,13 @@ impl ModuleFacts {
             });
         }
         for screen in &module.screens {
-            for actions in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+            for actions in screen
+                .on_appear
+                .iter()
+                .chain(screen.on_disappear.iter())
+                .chain(screen.on_focus.iter())
+                .chain(screen.on_blur.iter())
+            {
                 facts.capabilities.uses_network_connectivity |=
                     actions_contain_network_status_subscription(actions);
                 let launches_task = actions_contain_task_launch(actions);
@@ -695,7 +704,112 @@ impl ModuleFacts {
             let mut window_metrics_hit = false;
             let mut style_geometry_hit = false;
             let mut remote_hit = false;
+            let mut referenced_states = BTreeSet::new();
+            for state in &screen.states {
+                walk_expression(&state.initial, &mut |expression| {
+                    if let Expr::State(name, _) = expression {
+                        referenced_states.insert(name.clone());
+                    }
+                });
+            }
+            for actions in screen
+                .on_appear
+                .iter()
+                .chain(screen.on_disappear.iter())
+                .chain(screen.on_focus.iter())
+                .chain(screen.on_blur.iter())
+            {
+                collect_action_state_refs(actions, &mut referenced_states);
+            }
+            if let Some(nav_title) = &screen.navigation_title {
+                if let Some(searchable) = &nav_title.searchable {
+                    referenced_states.insert(searchable.clone());
+                    facts.ui.text_input.present = true;
+                    facts.ui.text_input.searchable = true;
+                }
+                for expr in [
+                    nav_title.title.as_ref(),
+                    nav_title.subtitle.as_ref(),
+                    nav_title.search_prompt.as_ref(),
+                    nav_title.back_title.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    walk_expression(expr, &mut |expression| {
+                        if let Expr::State(name, _) = expression {
+                            referenced_states.insert(name.clone());
+                        }
+                        observe_expr(
+                            expression,
+                            &mut facts.capabilities,
+                            &mut facts.permissions,
+                            &mut size_hit,
+                        );
+                    });
+                }
+                for color in [nav_title.background.as_ref(), nav_title.tint.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let crate::ColorExpression::Dynamic(expr) = color {
+                        walk_expression(expr, &mut |expression| {
+                            if let Expr::State(name, _) = expression {
+                                referenced_states.insert(name.clone());
+                            }
+                        });
+                    }
+                }
+                for nodes in [&nav_title.custom_content, &nav_title.toolbars] {
+                    walk_callback_actions(nodes, &mut |actions| {
+                        collect_action_state_refs(actions, &mut referenced_states);
+                        facts.capabilities.uses_network_connectivity |=
+                            actions_contain_network_status_subscription(actions);
+                        let launches_task = actions_contain_task_launch(actions);
+                        if actions_contain_untracked_task_launch(actions) {
+                            facts
+                                .untracked_task_launch_scopes
+                                .screens
+                                .insert(screen.name.clone());
+                        }
+                        facts.uses_task_launch |= launches_task;
+                        facts.uses_with_animation |= actions_contain_with_animation(actions);
+                        if launches_task {
+                            facts.task_launch_scopes.screens.insert(screen.name.clone());
+                        }
+                    });
+                    let mut nav_expr_states = BTreeSet::new();
+                    walk_ir(
+                        nodes,
+                        &mut |node| {
+                            collect_node_state_refs(node, &mut referenced_states);
+                            observe_node(
+                                node,
+                                &mut facts.ui,
+                                Scope::App,
+                                None,
+                                &mut remote_hit,
+                                &mut style_geometry_hit,
+                            );
+                        },
+                        &mut |expression| {
+                            if let Expr::State(name, _) = expression {
+                                nav_expr_states.insert(name.clone());
+                            }
+                            observe_geometry_expr(expression, &mut window_metrics_hit);
+                            observe_expr(
+                                expression,
+                                &mut facts.capabilities,
+                                &mut facts.permissions,
+                                &mut size_hit,
+                            );
+                        },
+                    );
+                    referenced_states.extend(nav_expr_states);
+                }
+            }
             walk_callback_actions(&screen.body, &mut |actions| {
+                collect_action_state_refs(actions, &mut referenced_states);
                 facts.capabilities.uses_network_connectivity |=
                     actions_contain_network_status_subscription(actions);
                 let launches_task = actions_contain_task_launch(actions);
@@ -711,9 +825,11 @@ impl ModuleFacts {
                     facts.task_launch_scopes.screens.insert(screen.name.clone());
                 }
             });
+            let mut expr_states = BTreeSet::new();
             walk_ir(
                 &screen.body,
                 &mut |node| {
+                    collect_node_state_refs(node, &mut referenced_states);
                     observe_node(
                         node,
                         &mut facts.ui,
@@ -724,6 +840,9 @@ impl ModuleFacts {
                     );
                 },
                 &mut |expression| {
+                    if let Expr::State(name, _) = expression {
+                        expr_states.insert(name.clone());
+                    }
                     observe_geometry_expr(expression, &mut window_metrics_hit);
                     observe_expr(
                         expression,
@@ -733,10 +852,32 @@ impl ModuleFacts {
                     );
                 },
             );
+            referenced_states.extend(expr_states);
             facts.ui.app.size_class |= size_hit;
+            // Propagate references from module-level computed `let` bindings so
+            // any mutable app state read by a referenced `let` is also retained.
+            loop {
+                let mut added = false;
+                for state in &module.states {
+                    if !referenced_states.contains(&state.name) {
+                        continue;
+                    }
+                    walk_expression(&state.initial, &mut |expression| {
+                        if let Expr::State(dep, _) = expression
+                            && referenced_states.insert(dep.clone())
+                        {
+                            added = true;
+                        }
+                    });
+                }
+                if !added {
+                    break;
+                }
+            }
             let screen_ui = facts.ui.screens.entry(screen.name.clone()).or_default();
             screen_ui.size_class |= size_hit;
             screen_ui.window_metrics |= window_metrics_hit || style_geometry_hit;
+            screen_ui.referenced_states = referenced_states;
             facts.capabilities.uses_remote_image |= remote_hit;
         }
         for component in &module.components {
@@ -1011,7 +1152,10 @@ fn observe_node(
         | Node::Direction { .. }
         | Node::OnAppear { .. }
         | Node::OnDisappear { .. }
+        | Node::OnFocus { .. }
+        | Node::OnBlur { .. }
         | Node::OnActive { .. }
+        | Node::NavigationTitle(_)
         | Node::OnInactive { .. }
         | Node::OnBackground { .. } => {}
         Node::Layout {
@@ -1405,12 +1549,16 @@ fn observe_node(
                 matches!(dismiss, KeyboardDismissMode::Interactive);
         }
         Node::BottomSheet {
+            is_presented,
             background_color,
             scrim_color,
             children,
             ..
         } => {
             ui.bottom_sheet.present = true;
+            if let Some(state) = is_presented {
+                scope_of(ui, scope).referenced_states.insert(state.clone());
+            }
             ui.style.dynamic_color |=
                 matches!(background_color, Some(crate::ColorExpression::Dynamic(_)))
                     || matches!(scrim_color, Some(crate::ColorExpression::Dynamic(_)));
@@ -1435,9 +1583,13 @@ fn observe_node(
             ui.style.dynamic_color |= matches!(tint, Some(crate::ColorExpression::Dynamic(_)));
             for tab in tabs {
                 ui.bottom_bar.search_role |= tab.role.as_deref() == Some("search");
-                ui.bottom_bar.searchable |= tab.search_state.is_some();
+                let has_searchable = tab
+                    .navigation_title
+                    .as_ref()
+                    .is_some_and(|nav| nav.searchable.is_some());
+                ui.bottom_bar.searchable |= has_searchable;
                 ui.bottom_bar.navigation_title |= tab.navigation_title.is_some();
-                if tab.search_state.is_some() {
+                if has_searchable {
                     ui.text_input.present = true;
                     ui.text_input.searchable = true;
                     ui.text_input.submit = true;
@@ -1448,7 +1600,7 @@ fn observe_node(
                 if let Some(icon) = &tab.icon {
                     observe_icon_expr(icon, ui);
                 }
-                ui.bottom_bar.tab_badge |= tab.badge.is_some();
+                ui.bottom_bar.tab_badge |= tab.badge.is_some() || tab.badge_expr.is_some();
                 record_child_layout(&tab.children, ui);
             }
             if let Some(custom_bar) = custom_bar {
@@ -1466,6 +1618,9 @@ fn observe_node(
             if !contains_scrollable(children) {
                 ui.refresh.scroll_variant = true;
             }
+            record_child_layout(children, ui);
+        }
+        Node::ForEach { children, .. } => {
             record_child_layout(children, ui);
         }
         Node::FastList { plan } => {
@@ -1672,6 +1827,7 @@ fn actions_use_navigation(actions: &[crate::Action]) -> bool {
             action,
             crate::Action::NavigationPush { .. }
                 | crate::Action::NavigationBack
+                | crate::Action::NavigationBackWithResult { .. }
                 | crate::Action::NavigationCommand(_)
         );
     });
@@ -1910,6 +2066,88 @@ fn observe_geometry_expr(expression: &Expr, window_metrics: &mut bool) {
         Expr::ScreenWidth | Expr::ScreenHeight | Expr::SystemInset(_) => *window_metrics = true,
         _ => {}
     }
+}
+
+fn collect_node_state_refs(node: &Node, out: &mut BTreeSet<String>) {
+    match node {
+        Node::TextInput { state, .. }
+        | Node::Switch { state, .. }
+        | Node::Slider { state, .. }
+        | Node::SegmentedControl { state, .. }
+        | Node::Picker { state, .. }
+        | Node::PagePager { state, .. } => {
+            out.insert(state.clone());
+        }
+        Node::PickerDate { props } => {
+            for extra in [
+                props.timestamp_state.as_ref(),
+                props.start_timestamp_state.as_ref(),
+                props.end_timestamp_state.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.insert(extra.clone());
+            }
+        }
+        Node::AppBottomBar { state, tabs, .. } => {
+            if !state.is_empty() {
+                out.insert(state.clone());
+            }
+            for tab in tabs {
+                if let Some(search_state) = tab
+                    .navigation_title
+                    .as_ref()
+                    .and_then(|nav| nav.searchable.as_ref())
+                {
+                    out.insert(search_state.clone());
+                }
+            }
+        }
+        Node::NavigationSplitView { detail_visible, .. } => {
+            out.insert(detail_visible.clone());
+        }
+        Node::BottomSheet {
+            is_presented: Some(state),
+            ..
+        } => {
+            out.insert(state.clone());
+        }
+        Node::FastList { plan } => {
+            if let Some(scroll_position) = plan.scroll_position() {
+                out.insert(scroll_position.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_action_state_refs(actions: &[crate::Action], out: &mut BTreeSet<String>) {
+    walk_action_tree(actions, &mut |action| match action {
+        crate::Action::Assign { name, .. } | crate::Action::CollectionMutation { name, .. } => {
+            out.insert(name.clone());
+        }
+        crate::Action::TaskLaunch {
+            handle: Some(handle),
+            ..
+        } => {
+            out.insert(handle.clone());
+        }
+        crate::Action::TaskCancel { handle } => {
+            out.insert(handle.clone());
+        }
+        crate::Action::WithAnimation {
+            animated_states, ..
+        } => {
+            out.extend(animated_states.iter().cloned());
+        }
+        _ => {}
+    });
+    walk_actions(actions, &mut |expression| {
+        if let Expr::State(name, _) = expression {
+            out.insert(name.clone());
+        }
+    });
 }
 
 fn observe_expr(
@@ -2304,20 +2542,22 @@ mod tests {
         let module = empty_module(vec![Node::AppBottomBar {
             state: "selectedTab".to_owned(),
             tint: None,
+            hide_when_pushed: false,
+            reselect_to_root: true,
+            minimize_on_scroll: false,
             custom_bar: None,
             tabs: vec![BottomBarTab {
                 index: 0,
                 label: "Primary".to_owned(),
+                label_expr: None,
                 comment: None,
                 icon: Some(Expr::Icon(Box::new(crate::IconSpec::system(
                     SystemIcon::Shared("inbox".to_owned()),
                 )))),
                 badge: None,
+                badge_expr: None,
                 role: None,
                 navigation_title: None,
-                large_title: false,
-                search_state: None,
-                search_prompt: None,
                 children: Vec::new(),
             }],
         }]);
@@ -2337,18 +2577,33 @@ mod tests {
         let module = empty_module(vec![Node::AppBottomBar {
             state: "selectedTab".to_owned(),
             tint: None,
+            hide_when_pushed: false,
+            reselect_to_root: true,
+            minimize_on_scroll: false,
             custom_bar: None,
             tabs: vec![BottomBarTab {
                 index: 4,
                 label: "Search".to_owned(),
+                label_expr: None,
                 comment: None,
                 icon: None,
                 badge: None,
+                badge_expr: None,
                 role: Some("search".to_owned()),
-                navigation_title: Some("Search".to_owned()),
-                large_title: true,
-                search_state: Some("searchQuery".to_owned()),
-                search_prompt: Some("Search tasks...".to_owned()),
+                navigation_title: Some(crate::NavigationTitleConfig {
+                    title: Some(Expr::String("Search".to_owned())),
+                    subtitle: None,
+                    mode: Some(crate::NavigationTitleMode::Large),
+                    alignment: None,
+                    searchable: Some("searchQuery".to_owned()),
+                    search_prompt: Some(Expr::String("Search tasks...".to_owned())),
+                    hide_back_button: false,
+                    back_title: None,
+                    background: None,
+                    tint: None,
+                    custom_content: Vec::new(),
+                    toolbars: Vec::new(),
+                }),
                 children: Vec::new(),
             }],
         }]);
@@ -2452,18 +2707,21 @@ mod tests {
             ty: Type::Numeric(crate::NumericType::Int32),
             initial: Expr::Bool(true),
             mutable: true,
+            derived: false,
         });
         module.states.push(crate::State {
             name: "tags".to_owned(),
             ty: Type::Array(Box::new(Type::String)),
             initial: Expr::Bool(true),
             mutable: true,
+            derived: false,
         });
         module.states.push(crate::State {
             name: "fixed".to_owned(),
             ty: Type::Numeric(crate::NumericType::Int64),
             initial: Expr::Bool(true),
             mutable: false,
+            derived: false,
         });
         let facts = ModuleFacts::analyze(&module);
         assert!(facts.used_types.mutable_int32);

@@ -351,6 +351,9 @@ fn validate_widget_body(nodes: &[Node], span: nexa_diagnostics::Span) -> Result<
                     }
                     visit(&common.children, span)?;
                 }
+                Node::ForEach { .. } => {
+                    return Err(unsupported("dynamic native child iteration", span));
+                }
                 Node::ComponentCall { name, .. } => {
                     return Err(unsupported(&format!("custom component `{name}`"), span));
                 }
@@ -362,9 +365,12 @@ fn validate_widget_body(nodes: &[Node], span: nexa_diagnostics::Span) -> Result<
                 }
                 Node::NavigationStack { .. }
                 | Node::NavigationSplitView { .. }
-                | Node::NavigationLink { .. } => return Err(unsupported("navigation", span)),
+                | Node::NavigationLink { .. }
+                | Node::NavigationTitle(_) => return Err(unsupported("navigation", span)),
                 Node::OnAppear { .. }
                 | Node::OnDisappear { .. }
+                | Node::OnFocus { .. }
+                | Node::OnBlur { .. }
                 | Node::OnActive { .. }
                 | Node::OnInactive { .. }
                 | Node::OnBackground { .. } => {
@@ -1092,6 +1098,7 @@ fn lower_with_warnings_in_mode(
                         nullable_generic_plugin_reads: allow_nullable_generic_plugin_reads,
                         screen_ids: None,
                         allow_navigation_actions: false,
+                        screen_return_type: None,
                         source_file: task.source_file.as_deref(),
                         custom_icons,
                         themes: None,
@@ -1166,6 +1173,7 @@ fn lower_with_warnings_in_mode(
                 ty,
                 initial,
                 mutable,
+                derived: declaration.derived,
             });
         }
         for class in &app.classes {
@@ -1216,6 +1224,7 @@ fn lower_with_warnings_in_mode(
                     ty,
                     initial,
                     mutable: false,
+                    derived: false,
                 });
             }
         }
@@ -1519,8 +1528,10 @@ fn lower_with_warnings_in_mode(
                 ty,
                 initial,
                 mutable,
+                derived: declaration.derived,
             });
         }
+        let screen_signature = screen_signatures.get(&screen.name);
         let cx = SemanticContext::new(
             &screen_symbols,
             screen_signatures,
@@ -1534,6 +1545,7 @@ fn lower_with_warnings_in_mode(
             allow_nullable_generic_plugin_reads,
         )
         .with_navigation(false, true)
+        .with_screen_return_type(screen_signature.and_then(|sig| sig.return_type.as_ref()))
         .with_optional_custom_icons(custom_icons)
         .with_source_file(screen_source_file);
         let screen_body = screen_try!(lower_nodes(screen.body, &cx));
@@ -1573,6 +1585,10 @@ fn lower_with_warnings_in_mode(
             screen_try!(extract_on_appear(screen_body, screen.span, "screen"));
         let (on_disappear, screen_body) =
             screen_try!(extract_on_disappear(screen_body, screen.span, "screen"));
+        let (on_focus, screen_body) = screen_try!(extract_on_focus(screen_body, screen.span));
+        let (on_blur, screen_body) = screen_try!(extract_on_blur(screen_body, screen.span));
+        let (navigation_title, screen_body) =
+            screen_try!(extract_navigation_title(screen_body, screen.span, "screen"));
         let screen_name = screen.name;
         let lowered_screen = Screen {
             id: ScreenId(index),
@@ -1581,12 +1597,18 @@ fn lower_with_warnings_in_mode(
                 .get(&screen_name)
                 .map(|signature| signature.parameters.clone())
                 .unwrap_or_default(),
+            return_type: screen_signatures
+                .get(&screen_name)
+                .and_then(|signature| signature.return_type.clone()),
             states: screen_states,
             body: screen_body,
             status_bar,
             on_appear,
             on_appear_async,
             on_disappear,
+            on_focus,
+            on_blur,
+            navigation_title,
         };
         let mut struct_names = HashSet::new();
         crate::optimize::collect_screen_struct_names(&lowered_screen, &mut struct_names);
@@ -2030,6 +2052,7 @@ fn lower_with_warnings_in_mode(
             extract_lifecycle_event(body, app.span, "app", LifecycleEvent::Inactive)?;
         let (on_background, body) =
             extract_lifecycle_event(body, app.span, "app", LifecycleEvent::Background)?;
+        reject_screen_only_nodes(&body, app.span, "app")?;
         if let Some(cache) = dev_function_cache.as_mut()
             && let Some(current_source) = app_source
         {
@@ -4175,6 +4198,7 @@ pub(in crate::semantic) fn lower_function_statements(
                         nullable_generic_plugin_reads: allow_nullable_generic_plugin_reads,
                         screen_ids: None,
                         allow_navigation_actions: false,
+                        screen_return_type: None,
                         source_file,
                         custom_icons: None,
                         themes: None,
@@ -4229,6 +4253,7 @@ pub(in crate::semantic) fn lower_function_statements(
                         nullable_generic_plugin_reads: allow_nullable_generic_plugin_reads,
                         screen_ids: None,
                         allow_navigation_actions: false,
+                        screen_return_type: None,
                         source_file,
                         custom_icons: None,
                         themes: None,
@@ -4542,7 +4567,7 @@ fn collect_screen_signatures(
                 if !is_route_parameter_type(&ty) {
                     return Err(CompileError::new(
                         parameter.span,
-                        "screen route parameters must be String, Bool, or a numeric type",
+                        "screen route parameters must be value types (String, Bool, numbers, enums, structs, or Optionals/collections of them)",
                     ));
                 }
                 Ok(nexa_ir::FunctionParameter {
@@ -4551,11 +4576,26 @@ fn collect_screen_signatures(
                 })
             })
             .collect::<Result<Vec<_>, CompileError>>()?;
+        let return_type = screen
+            .return_type
+            .as_ref()
+            .map(|ty| {
+                let resolved = resolve_struct_type(&parse_type(ty)?, structs);
+                if matches!(resolved, Type::Void) {
+                    return Err(CompileError::new(
+                        ty.span(),
+                        "screen return type cannot be `Void`",
+                    ));
+                }
+                Ok(resolved)
+            })
+            .transpose()?;
         signatures.insert(
             screen.name.clone(),
             ScreenSignature {
                 id: ScreenId(index),
                 parameters,
+                return_type,
             },
         );
     }
@@ -4563,7 +4603,25 @@ fn collect_screen_signatures(
 }
 
 fn is_route_parameter_type(ty: &Type) -> bool {
-    matches!(ty, Type::String | Type::Bool | Type::Numeric(_))
+    match ty {
+        Type::String | Type::Bool | Type::Numeric(_) | Type::Enum(_) => true,
+        Type::Optional(inner) | Type::Array(inner) | Type::Set(inner) => {
+            is_route_parameter_type(inner)
+        }
+        Type::Map(key, value) => is_route_parameter_type(key) && is_route_parameter_type(value),
+        Type::Pair(first, second) => {
+            is_route_parameter_type(first) && is_route_parameter_type(second)
+        }
+        Type::Triple(first, second, third) => {
+            is_route_parameter_type(first)
+                && is_route_parameter_type(second)
+                && is_route_parameter_type(third)
+        }
+        Type::Struct { fields, .. } => fields
+            .iter()
+            .all(|(_, field_ty)| is_route_parameter_type(field_ty)),
+        _ => false,
+    }
 }
 
 fn collect_active_nodes<'a>(
@@ -4834,6 +4892,126 @@ pub(super) fn contains_on_disappear(node: &Node) -> bool {
     })
 }
 
+pub(super) fn reject_screen_only_nodes(
+    nodes: &[Node],
+    span: nexa_diagnostics::Span,
+    scope: &str,
+) -> Result<(), CompileError> {
+    if any_node(nodes, |n| matches!(n, Node::NavigationTitle(_))) {
+        return Err(CompileError::new(
+            span,
+            format!("NavigationTitle is only allowed in a screen body, not in a {scope} body"),
+        ));
+    }
+    if any_node(nodes, |n| matches!(n, Node::OnFocus { .. })) {
+        return Err(CompileError::new(
+            span,
+            format!("OnFocus is only allowed in a screen body, not in a {scope} body"),
+        ));
+    }
+    if any_node(nodes, |n| matches!(n, Node::OnBlur { .. })) {
+        return Err(CompileError::new(
+            span,
+            format!("OnBlur is only allowed in a screen body, not in a {scope} body"),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_on_focus(
+    nodes: Vec<Node>,
+    span: nexa_diagnostics::Span,
+) -> Result<(Option<Vec<Action>>, Vec<Node>), CompileError> {
+    let mut actions = None;
+    let mut body = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            Node::OnFocus { actions: value } => {
+                if actions.replace(value).is_some() {
+                    return Err(CompileError::new(
+                        span,
+                        "a screen can declare only one top-level OnFocus",
+                    ));
+                }
+            }
+            node if any_node(std::slice::from_ref(&node), |n| {
+                matches!(n, Node::OnFocus { .. })
+            }) =>
+            {
+                return Err(CompileError::new(
+                    span,
+                    "OnFocus is only allowed at the screen body's top level",
+                ));
+            }
+            node => body.push(node),
+        }
+    }
+    Ok((actions, body))
+}
+
+fn extract_on_blur(
+    nodes: Vec<Node>,
+    span: nexa_diagnostics::Span,
+) -> Result<(Option<Vec<Action>>, Vec<Node>), CompileError> {
+    let mut actions = None;
+    let mut body = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            Node::OnBlur { actions: value } => {
+                if actions.replace(value).is_some() {
+                    return Err(CompileError::new(
+                        span,
+                        "a screen can declare only one top-level OnBlur",
+                    ));
+                }
+            }
+            node if any_node(std::slice::from_ref(&node), |n| {
+                matches!(n, Node::OnBlur { .. })
+            }) =>
+            {
+                return Err(CompileError::new(
+                    span,
+                    "OnBlur is only allowed at the screen body's top level",
+                ));
+            }
+            node => body.push(node),
+        }
+    }
+    Ok((actions, body))
+}
+
+pub(super) fn extract_navigation_title(
+    nodes: Vec<Node>,
+    span: nexa_diagnostics::Span,
+    owner: &str,
+) -> Result<(Option<nexa_ir::NavigationTitleConfig>, Vec<Node>), CompileError> {
+    let mut config = None;
+    let mut body = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            Node::NavigationTitle(value) => {
+                if config.replace(*value).is_some() {
+                    return Err(CompileError::new(
+                        span,
+                        format!("a {owner} can declare only one top-level NavigationTitle"),
+                    ));
+                }
+            }
+            node if any_node(std::slice::from_ref(&node), |n| {
+                matches!(n, Node::NavigationTitle(_))
+            }) =>
+            {
+                return Err(CompileError::new(
+                    span,
+                    format!("NavigationTitle is only allowed at the {owner} body's top level"),
+                ));
+            }
+            node => body.push(node),
+        }
+    }
+    Ok((config, body))
+}
+
 #[cfg(test)]
 mod callback_disposal_tests {
     use std::collections::HashMap;
@@ -4910,6 +5088,7 @@ mod callback_disposal_tests {
             ty: player_type(),
             initial,
             mutable: false,
+            derived: false,
         }
     }
 
@@ -4924,12 +5103,16 @@ mod callback_disposal_tests {
             id: ScreenId(id),
             name: name.to_owned(),
             parameters: Vec::new(),
+            return_type: None,
             states,
             body,
             status_bar: None,
             on_appear: None,
             on_appear_async: false,
             on_disappear,
+            on_focus: None,
+            on_blur: None,
+            navigation_title: None,
         }
     }
 

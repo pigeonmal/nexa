@@ -80,13 +80,15 @@ app ShopTabs {
 
     body {
         AppBottomBar(selected: selectedTab) {
-            Tab(index: 0, label: "Home", icon: Icons.system.home, title: "Home") {
+            Tab(index: 0, label: "Home", icon: Icons.system.home) {
+                NavigationTitle("Home", mode: Inline)
                 Column(gap: 8, padding: 16) {
                     Text("New this week", fontSize: 22, fontWeight: Bold)
                     Text("Browse the latest products.")
                 }
             }
-            Tab(index: 1, label: "Cart", icon: Icons.system.shopping_cart, badge: "2", title: "Your cart") {
+            Tab(index: 1, label: "Cart", icon: Icons.system.shopping_cart, badge: "2") {
+                NavigationTitle("Your cart", mode: Inline)
                 Text("Your cart contains \(cartCount) items.")
             }
         }
@@ -213,7 +215,16 @@ app AccountHelp {
 
 ## Lifecycle actions
 
-Use `OnAppear` and `OnDisappear` in an app body or screen. The app body may also declare `OnActive`, `OnInactive`, or `OnBackground`. An asynchronous `OnAppear async` can call an app-local `async fn` or an asynchronous typed plugin/API call with `await`.
+Screen lifecycle actions describe two different things:
+
+| Action | Runs when | Typical use |
+|---|---|---|
+| `OnAppear` | The screen enters the platform's visible/composed view lifecycle. It runs again if the screen leaves and later reappears. | Start a screen-specific load or reset transient view state. |
+| `OnDisappear` | The screen leaves that view lifecycle, including when another screen covers it or it is popped. This does not promise the route or its state was destroyed. | Stop view-scoped work or record that the view was left. |
+| `OnFocus` | The route becomes the active route: on initial activation, push, pop back to it, or tab/presentation changes. | Start work only while the user is on this route, such as polling or active-route tracking. |
+| `OnBlur` | The route stops being the active route, such as when another route is pushed or presented. It can blur while the route remains on the back stack. | Pause active-route work and save route-specific progress. |
+
+For example, pushing a detail route blurs the previous route. The previous screen may also receive `OnDisappear` while covered. Popping the detail route blurs it and focuses the revealed route; that route's `OnAppear`/`OnDisappear` depend on the platform's view lifecycle and are independent of the focus transition. `OnFocus` and `OnBlur` track route navigation, not app foreground/background; use the app-level `OnActive`, `OnInactive`, or `OnBackground` actions for those events. An asynchronous `OnAppear async` can call an app-local `async fn` or an asynchronous typed plugin/API call with `await`.
 
 ```nx
 app Welcome {

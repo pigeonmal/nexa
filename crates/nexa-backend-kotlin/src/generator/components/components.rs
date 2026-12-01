@@ -125,9 +125,12 @@ pub(crate) fn render_node_with_linear_parent(
         | Node::Direction { .. }
         | Node::OnAppear { .. }
         | Node::OnDisappear { .. }
+        | Node::OnFocus { .. }
+        | Node::OnBlur { .. }
         | Node::OnActive { .. }
         | Node::OnInactive { .. }
-        | Node::OnBackground { .. } => {}
+        | Node::OnBackground { .. }
+        | Node::NavigationTitle(_) => {}
         Node::Layout {
             kind,
             gap,
@@ -214,7 +217,9 @@ pub(crate) fn render_node_with_linear_parent(
                             let mut chars = part.chars();
                             chars
                                 .next()
-                                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                                .map(|first| {
+                                    first.to_uppercase().collect::<String>() + chars.as_str()
+                                })
                                 .unwrap_or_default()
                         })
                         .collect::<Vec<_>>()
@@ -331,6 +336,8 @@ pub(crate) fn render_node_with_linear_parent(
             fill,
             width_expression,
             height_expression,
+            offset_x_expression,
+            offset_y_expression,
             measurement,
             animation,
         } => super::shapes::render(
@@ -341,6 +348,8 @@ pub(crate) fn render_node_with_linear_parent(
                 height: *height,
                 width_expression: width_expression.as_ref(),
                 height_expression: height_expression.as_ref(),
+                offset_x_expression: offset_x_expression.as_ref(),
+                offset_y_expression: offset_y_expression.as_ref(),
                 measurement: *measurement,
             },
             *animation,
@@ -371,7 +380,6 @@ pub(crate) fn render_node_with_linear_parent(
                 *shape,
                 tint.as_ref(),
                 actions,
-                false,
                 false,
                 depth,
                 out,
@@ -584,11 +592,15 @@ pub(crate) fn render_node_with_linear_parent(
             destination,
             arguments,
             guard,
+            presentation,
+            detents,
             children,
         } => navigation::render_link(
             *destination,
             arguments,
             guard.as_ref(),
+            *presentation,
+            detents,
             children,
             &scope,
             depth,
@@ -639,6 +651,7 @@ pub(crate) fn render_node_with_linear_parent(
         ),
         Node::BottomSheet {
             component_ref,
+            is_presented,
             content_sized,
             content_padding,
             corner_radius,
@@ -654,7 +667,8 @@ pub(crate) fn render_node_with_linear_parent(
             children,
         } => bottom_sheet::render_bottom_sheet(
             bottom_sheet::BottomSheetRenderArgs {
-                component_ref,
+                component_ref: component_ref.as_ref(),
+                is_presented: is_presented.as_deref(),
                 content_sized: *content_sized,
                 content_padding: *content_padding,
                 corner_radius: *corner_radius,
@@ -696,11 +710,17 @@ pub(crate) fn render_node_with_linear_parent(
         Node::AppBottomBar {
             state,
             tint,
+            hide_when_pushed,
+            reselect_to_root,
+            minimize_on_scroll,
             tabs,
             custom_bar,
         } => bottom_bar::render_app_bottom_bar(
             state,
             tint.as_ref(),
+            *hide_when_pushed,
+            *reselect_to_root,
+            *minimize_on_scroll,
             tabs,
             custom_bar.as_deref(),
             module,
@@ -713,6 +733,46 @@ pub(crate) fn render_node_with_linear_parent(
         }
         Node::FastList { plan } => {
             lists::render_virtualized_list(plan, module, features, depth, out);
+        }
+        Node::ForEach {
+            collection,
+            item,
+            index,
+            children,
+        } => {
+            let id = out.next_id();
+            let items_name = format!("nexaForEachItems{id}");
+            let item_name = nexa_codegen::names::state_name(item);
+            let index_name = nexa_codegen::names::state_name(index);
+            out.line_at(
+                depth,
+                format_args!(
+                    "val {items_name} = {}",
+                    crate::generator::engine::expressions::expression(collection)
+                ),
+            );
+            out.line_at(
+                depth,
+                format_args!("for ({index_name} in {items_name}.indices) {{"),
+            );
+            out.line_at(
+                depth + 1,
+                format_args!("val {item_name} = {items_name}[{index_name}]"),
+            );
+            out.line_at(
+                depth + 1,
+                format_args!("androidx.compose.runtime.key({index_name}) {{"),
+            );
+            render_children_with_linear_parent(
+                children,
+                module,
+                features,
+                depth + 2,
+                out,
+                linear_parent,
+            );
+            out.line_at(depth + 1, format_args!("}}"));
+            out.line_at(depth, format_args!("}}"));
         }
         Node::If {
             condition,
@@ -937,8 +997,7 @@ pub(crate) fn render_node_in_form_row(
             *shape,
             tint.as_ref(),
             actions,
-            true,
-            true,
+            false,
             depth,
             out,
         ),

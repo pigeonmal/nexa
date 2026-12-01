@@ -1292,6 +1292,7 @@ fn navigation_push_and_back_lower_to_typed_screen_actions() {
         [Action::NavigationPush {
             destination: nexa_ir::ScreenId(1),
             arguments,
+            ..
         }] if matches!(arguments.as_slice(), [Expr::State(name, Type::Numeric(NumericType::Int32))] if name == "selectedOrderID")
     ));
     let Some(Node::Pressable { actions, .. }) = module.screens[1]
@@ -1380,7 +1381,7 @@ fn component_refs_infer_fast_list_methods_and_attach_to_the_matching_component()
                     ListPlan::Count { common, .. }
                         if matches!(common.component_ref.as_ref(), Some(Expr::State(name, Type::ComponentRef { .. })) if name == "listRef")
                 );
-        }
+            }
         },
         &mut |_| {},
     );
@@ -1572,16 +1573,16 @@ fn scroll_view_has_explicit_axis_content_extent_and_typed_scroll_refs() {
                 axis: nexa_ir::adaptive_layout::ScrollAxis::Vertical,
                 component_ref: Some(Expr::State(name, Type::ComponentRef { name: target, .. })),
                 ..
-        } if name == "scrollRef" && target == "ScrollView" => scroll_owner = true,
+            } if name == "scrollRef" && target == "ScrollView" => scroll_owner = true,
             Node::ViewInsets {
                 margin: Some(insets),
                 ..
-        } if insets.top.as_ref().is_some_and(
+            } if insets.top.as_ref().is_some_and(
                 |value| matches!(value.as_ref(), Expr::Number { raw, .. } if raw == "1000"),
             ) =>
             {
                 large_margin_is_in_content = true;
-        }
+            }
             _ => {}
         },
         &mut |expression| {
@@ -1590,11 +1591,11 @@ fn scroll_view_has_explicit_axis_content_extent_and_typed_scroll_refs() {
                 name,
                 return_type,
                 ..
-        } = expression
+            } = expression
                 && namespace == "NexaScrollViewRef"
             {
                 ref_calls.push((name.clone(), return_type.clone()));
-        }
+            }
         },
     );
     assert!(
@@ -1736,10 +1737,10 @@ fn reusable_components_expose_typed_ref_methods_on_both_backends() {
                 name,
                 component_ref: Some(Expr::State(state, Type::ComponentRef { .. })),
                 ..
-        } = node
+            } = node
             {
                 attached |= name == "QuantityStepper" && state == "stepperRef";
-        }
+            }
         },
         &mut |expression| {
             if let Expr::NativeCall {
@@ -1748,7 +1749,7 @@ fn reusable_components_expose_typed_ref_methods_on_both_backends() {
                 name,
                 return_type,
                 ..
-        } = expression
+            } = expression
             {
                 typed_call |= namespace == "Nexa"
                     && name == "add"
@@ -1758,7 +1759,7 @@ fn reusable_components_expose_typed_ref_methods_on_both_backends() {
                             Box::new(Type::Numeric(NumericType::Int32)),
                             Box::new(Type::ComponentRefError(Box::new(Type::Void))),
                         );
-        }
+            }
         },
     );
     assert!(attached, "the component call should retain its typed ref");
@@ -2246,7 +2247,7 @@ fn plugin_component_refs_validate_and_lower_typed_sync_async_methods() {
         let module = compile_file_with_warnings_for_target(&entry, target)
             .unwrap_or_else(|error| {
                 panic!("plugin component refs should compile for {target:?}: {error}")
-        })
+            })
             .module;
         assert!(matches!(
             module.states.iter().find(|state| state.name == "videoRef"),
@@ -2266,12 +2267,12 @@ fn plugin_component_refs_validate_and_lower_typed_sync_async_methods() {
                 is_async,
                 is_throwing,
                 ..
-        } = expression
+            } = expression
                 && namespace == "Video"
                 && matches!(receiver.as_ref(), Expr::State(state, Type::ComponentRef { .. }) if state == "videoRef")
             {
                 methods.push((name.clone(), return_type.clone(), *is_async, *is_throwing));
-        }
+            }
         };
         walk_ir(&module.body, &mut |_| {}, &mut collect_method);
         if let Some(actions) = module.on_appear.as_deref() {
@@ -2285,7 +2286,7 @@ fn plugin_component_refs_validate_and_lower_typed_sync_async_methods() {
                         Box::new(Type::ComponentRefError(Box::new(Type::Plugin {
                             namespace: "Video".to_owned(),
                             name: "PlayerFailure".to_owned(),
-        }))),
+                        }))),
                     )
                 && !is_async
                 && !is_throwing
@@ -2293,11 +2294,11 @@ fn plugin_component_refs_validate_and_lower_typed_sync_async_methods() {
         assert!(methods.iter().any(|(name, ty, is_async, is_throwing)| {
             name == "currentSource"
                 && matches!(ty, Type::Result(success, failure)
-                if **success == Type::String
-                    && **failure == Type::ComponentRefError(Box::new(Type::Plugin {
-                        namespace: "Video".to_owned(),
-                        name: "PlayerFailure".to_owned(),
-        })))
+                        if **success == Type::String
+                            && **failure == Type::ComponentRefError(Box::new(Type::Plugin {
+                                namespace: "Video".to_owned(),
+                                name: "PlayerFailure".to_owned(),
+                })))
                 && *is_async
                 && !is_throwing
         }));
@@ -2360,7 +2361,7 @@ fn reusable_component_ref_methods_support_async_and_typed_plugin_failures() {
         let module = compile_file_with_warnings_for_target(&entry, target)
             .unwrap_or_else(|error| {
                 panic!("async and throwing component refs should compile for {target:?}: {error}")
-        })
+            })
             .module;
         let component = module
             .components
@@ -2385,14 +2386,14 @@ fn reusable_component_ref_methods_support_async_and_typed_plugin_failures() {
             Some(Type::Plugin {
                 namespace: "Video".to_owned(),
                 name: "PlayerFailure".to_owned(),
-        })
+            })
         );
         let expected_ref_result = Type::Result(
             Box::new(Type::String),
             Box::new(Type::ComponentRefError(Box::new(Type::Plugin {
                 namespace: "Video".to_owned(),
                 name: "PlayerFailure".to_owned(),
-        }))),
+            }))),
         );
         let mut typed_ref_call = None;
         let mut inspect_call = |expression: &Expr| {
@@ -2401,12 +2402,12 @@ fn reusable_component_ref_methods_support_async_and_typed_plugin_failures() {
                 name,
                 return_type,
                 ..
-        } = expression
+            } = expression
                 && namespace == "Nexa"
                 && name == "currentSource"
             {
                 typed_ref_call = Some(return_type.clone());
-        }
+            }
         };
         walk_ir(&module.body, &mut |_| {}, &mut inspect_call);
         if let Some(actions) = &module.on_appear {
@@ -2478,7 +2479,10 @@ fn custom_navigation_headers_can_disable_the_native_navigation_bar_on_both_targe
         r#"
         app CustomNavigationHeader {
             screen Home { Text("Home") }
-            screen Details { Text("Custom header content") }
+            screen Details {
+                NavigationTitle("Details")
+                Text("Custom header content")
+            }
             body { NavigationStack(root: Home, showNavigationBar: false) }
         }
         "#,
@@ -2503,7 +2507,7 @@ fn custom_navigation_headers_can_disable_the_native_navigation_bar_on_both_targe
 
     let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
     assert!(kotlin.contains("nexaShowNavigationBar = false"));
-    assert!(kotlin.contains("if (nexaIsRoot || !nexaShowNavigationBar)"));
+    assert!(kotlin.contains("if (!nexaShowNavigationBar)"));
 }
 
 #[test]
@@ -2631,7 +2635,7 @@ fn arithmetic_lowers_with_numeric_types_and_folds_constants() {
                     ty: NumericType::Int32,
                     left,
                     ..
-        },
+                },
             ..
         },
         Action::Assign {
@@ -2641,7 +2645,7 @@ fn arithmetic_lowers_with_numeric_types_and_folds_constants() {
                     ty: NumericType::Int32,
                     left: compound_left,
                     right: call,
-        },
+                },
             ..
         },
     ] = actions.as_slice()
@@ -2695,7 +2699,7 @@ fn awaited_numeric_calls_lower_inside_arithmetic_expressions() {
             Action::Assign {
                 value: Expr::Add(left, right, NumericType::Int32),
                 ..
-        },
+            },
         ],
     ) = module.on_appear.as_deref()
     else {
@@ -3314,19 +3318,19 @@ fn crypto_calls_lower_to_typed_core_calls() {
     ]) {
         assert!(
             matches!(
-                expression,
-                Expr::NativeCall {
-                    namespace,
-                    name: actual_name,
-                    arguments,
-                    return_type: Type::String,
-                    is_async: false,
-                    is_throwing: false,
-                    ..
-        } if namespace == "Crypto"
-                    && actual_name == expected_name
-                    && arguments.iter().map(|(argument, _)| argument.as_str()).collect::<Vec<_>>() == expected_arguments
-            ),
+                    expression,
+                    Expr::NativeCall {
+                        namespace,
+                        name: actual_name,
+                        arguments,
+                        return_type: Type::String,
+                        is_async: false,
+                        is_throwing: false,
+                        ..
+            } if namespace == "Crypto"
+                        && actual_name == expected_name
+                        && arguments.iter().map(|(argument, _)| argument.as_str()).collect::<Vec<_>>() == expected_arguments
+                ),
             "expected Crypto.{expected_name} with {expected_arguments:?}, got {expression:?}"
         );
     }
@@ -3640,15 +3644,12 @@ fn icon_component_supports_shared_symbols_and_rejects_removed_inline_selectors()
         ] if name == "favorite_filled"
     ));
 
-    let _sf_err = compile(
-        r##"app OldSf { body { Icon(sfsymbol: "person.crop.circle.fill") } }"##,
-    )
-    .expect_err("sfsymbol selector was removed");
+    let _sf_err = compile(r##"app OldSf { body { Icon(sfsymbol: "person.crop.circle.fill") } }"##)
+        .expect_err("sfsymbol selector was removed");
 
-    let _mat_err = compile(
-        r##"app OldMat { body { Icon(materialsymbol: "outlined:account_circle") } }"##,
-    )
-    .expect_err("materialsymbol selector was removed");
+    let _mat_err =
+        compile(r##"app OldMat { body { Icon(materialsymbol: "outlined:account_circle") } }"##)
+            .expect_err("materialsymbol selector was removed");
 }
 
 #[test]
@@ -3715,8 +3716,7 @@ fn content_unavailable_lowers_localized_text_and_a_shared_icon() {
 
     let Some(Node::ContentUnavailable {
         title,
-        icon:
-            nexa_ir::Expr::Icon(icon_spec),
+        icon: nexa_ir::Expr::Icon(icon_spec),
         description: Some(description),
         title_color:
             Some(nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(title_color))),
@@ -3883,15 +3883,25 @@ fn typed_icon_values_arrays_and_component_slots_compile_for_both_targets() {
             Target::Swift => {
                 let swift = nexa_backend_swift::SwiftBackend.generate(&module);
                 assert!(swift.contains("var nexa_icons: [NexaIconSpec]"));
-                assert!(swift.contains("NexaIconView(icon: (") && swift.contains(").withOverrides(size: 20)"));
-                assert!(swift.contains("Label(\"Search catalog\", systemImage: \"magnifyingglass\")"));
-                assert!(swift.contains("NexaIconSpec(symbol: \"magnifyingglass\", size: 20, preservesColor: false)"));
+                assert!(
+                    swift.contains("NexaIconView(icon: (")
+                        && swift.contains(").withOverrides(size: 20)")
+                );
+                assert!(
+                    swift.contains("Label(\"Search catalog\", systemImage: \"magnifyingglass\")")
+                );
+                assert!(swift.contains(
+                    "NexaIconSpec(symbol: \"magnifyingglass\", size: 20, preservesColor: false)"
+                ));
                 assert!(swift.contains("itemIcons: nexa_icons"));
-        }
+            }
             Target::Kotlin => {
                 let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
                 assert!(kotlin.contains("mutableStateListOf<NexaIconSpec>("));
-                assert!(kotlin.contains("NexaIconContent(icon = (") && kotlin.contains(").copy(size = 20.dp)"));
+                assert!(
+                    kotlin.contains("NexaIconContent(icon = (")
+                        && kotlin.contains(").copy(size = 20.dp)")
+                );
                 assert!(kotlin.contains("NexaIconSpec(vector = Icons.Filled.Search"));
                 assert!(kotlin.contains("itemIcons = nexa_icons"));
             }
@@ -3899,11 +3909,14 @@ fn typed_icon_values_arrays_and_component_slots_compile_for_both_targets() {
         }
     }
 
-    let string_slot_err = compile(
-        r#"app StringIconSlot { body { Button("Search", icon: "search") { } } }"#,
-    )
-    .expect_err("raw string should not be accepted as Icon");
-    assert!(string_slot_err.to_string().contains("expected Icon, found String"));
+    let string_slot_err =
+        compile(r#"app StringIconSlot { body { Button("Search", icon: "search") { } } }"#)
+            .expect_err("raw string should not be accepted as Icon");
+    assert!(
+        string_slot_err
+            .to_string()
+            .contains("expected Icon, found String")
+    );
 }
 
 #[test]
@@ -3942,18 +3955,28 @@ fn toolbar_lowers_placement_and_native_action_content() {
     let module = compile(
         r#"
         app ToolbarExample {
+            screen Home {
+                NavigationTitle("Example") {
+                    Toolbar(placement: Trailing) {
+                        Button("Add", icon: Icons.system.add) { }
+                    }
+                }
+                Text("Content")
+            }
             body {
-                Toolbar(placement: Trailing) {
-                    Button("Add", icon: Icons.system.add) { }
-        }
-        }
+                NavigationStack(root: Home)
+            }
         }
         "#,
     )
-    .expect("toolbar actions lower to a typed native toolbar node");
+    .expect("toolbar actions inside NavigationTitle lower to a typed native toolbar node");
 
+    let nav_title = module.screens[0]
+        .navigation_title
+        .as_ref()
+        .expect("screen should have NavigationTitle");
     assert!(matches!(
-        module.body.first(),
+        nav_title.toolbars.first(),
         Some(Node::Toolbar {
             placement: nexa_ir::ToolbarPlacement::Trailing,
             children,
@@ -4389,7 +4412,7 @@ fn nested_bottom_sheets_keep_the_parent_presented_on_both_platforms() {
         .find("componentRef: nexa_childSheetRef")
         .expect("emit the nested native SwiftUI sheet");
     assert!(swift_parent < swift_child);
-    assert!(swift.contains(".sheet(isPresented: $isPresented, onDismiss: {"));
+    assert!(swift.contains(".sheet(isPresented: presentation, onDismiss: {"));
 
     let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
     let kotlin_parent = kotlin
@@ -4557,7 +4580,6 @@ fn bottom_sheet_rejects_invalid_detents_and_removed_legacy_parameters() {
         r#"app OldSnapPoints { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, snapPoints: [0.5]) { Text("x") } } }"#,
         r#"app OldInitialSnapPoint { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, initialSnapPoint: 0.5) { Text("x") } } }"#,
         r#"app OldSelectedSnapPoint { let sheetRef = ComponentRef<BottomSheet>() state point: Float64 = 0.5 body { BottomSheet(ref: sheetRef, selectedSnapPoint: point) { Text("x") } } }"#,
-        r#"app RemovedStateBinding { state shown: Bool = false body { BottomSheet(isPresented: shown) { Text("x") } } }"#,
         r#"app RemovedPresentHelper { state shown: Bool = false body { Button("Open") { BottomSheet.present(shown) } } }"#,
         r#"app RemovedDismissHelper { state shown: Bool = true body { Button("Close") { BottomSheet.dismiss(shown) } } }"#,
         r#"app RemovedSnapHelper { state point: Float64 = 0.5 body { Button("Expand") { BottomSheet.snapTo(point, 0.85) } } }"#,
@@ -4811,7 +4833,7 @@ fn string_add_concatenates_and_folds_literals() {
                 kind: MemberKind::CollectionCount,
                 field_type: Type::Numeric(NumericType::Int32),
                 ..
-        },
+            },
             ..
         }
     )));
@@ -4822,7 +4844,7 @@ fn string_add_concatenates_and_folds_literals() {
                 kind: MemberKind::CollectionIsEmpty,
                 field_type: Type::Bool,
                 ..
-        },
+            },
             ..
         }
     )));
@@ -4974,7 +4996,7 @@ fn conditional_expressions_infer_shared_and_optional_branch_types() {
             value: Expr::Conditional {
                 value_type: Type::String,
                 ..
-        },
+            },
             ..
         }
     ));
@@ -4985,9 +5007,9 @@ fn conditional_expressions_infer_shared_and_optional_branch_types() {
                 value: Expr::Conditional {
                     value_type: Type::String,
                     ..
-        },
+                },
                 ..
-        }
+            }
         ),
         "unexpected lowered ring: {:?}",
         module.body[1]
@@ -7374,7 +7396,7 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                         Type::Plugin { namespace, name }
                             if namespace == "VideoPlayer" && name == "VideoPlayer"
                     )
-        })
+            })
         }));
         let player_surface = module
             .components
@@ -7384,7 +7406,7 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
         let [
             Node::ComponentCall {
                 name, arguments, ..
-        },
+            },
         ] = player_surface.body.as_slice()
         else {
             panic!("the outer wrapper should pass its native object to the nested component");
@@ -7407,7 +7429,7 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                     Type::Plugin { namespace, name }
                         if namespace == "VideoPlayer" && name == "VideoPlayer"
                 )
-        })
+            })
             .count();
         assert_eq!(player_instances, 2);
         assert!(
@@ -7441,7 +7463,7 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                         && !actions.is_empty()
                     {
                         generic_pressable_tap_handlers += 1;
-        }
+                    }
                     if let nexa_ir::Node::NativeComponentCall {
                         namespace,
                         name,
@@ -7449,16 +7471,16 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                         children,
                         event_handlers,
                         ..
-        } = node
+                    } = node
                     {
                         found_components.push((namespace.clone(), name.clone()));
                         component_controls.push(arguments.iter().find_map(|(name, value)| {
                             if name == "controls" {
                                 Some(matches!(value, Expr::Bool(true)))
-        } else {
+                            } else {
                                 None
-        }
-        }));
+                            }
+                        }));
                         component_children.push(children.is_some());
                         component_event_handlers.push(
                             event_handlers
@@ -7471,14 +7493,14 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                                             [nexa_ir::Action::Assign {
                                                 value: Expr::Bool(true),
                                                 ..
-        }]
+                                            }]
                                         ),
                                     )
-        })
+                                })
                                 .collect::<Vec<_>>(),
                         );
-        }
-        },
+                    }
+                },
                 &mut |_| {},
             );
         }
@@ -7508,9 +7530,9 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                     body,
                     error_catches,
                     catch_body,
-        } => Some((body, error_catches, catch_body)),
+                } => Some((body, error_catches, catch_body)),
                 _ => None,
-        })
+            })
             .expect("the example explicitly recovers from native preparation errors");
         assert_eq!(
                 handled_prepares
@@ -7548,20 +7570,20 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                 receiver: None,
                 name,
                 ..
-        } = &state.initial
+            } = &state.initial
             {
                 assert_eq!(name, "VideoPlayer");
-        }
+            }
         }
         walk_ir(&module.body, &mut |_| {}, &mut |expression| {
             if let Expr::NativeCall {
                 receiver: Some(_),
                 name,
                 ..
-        } = expression
+            } = expression
             {
                 instance_calls.push(name.clone());
-        }
+            }
         });
         if let Some(actions) = &module.on_appear {
             walk_actions(actions, &mut |expression| {
@@ -7569,11 +7591,11 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                     receiver: Some(_),
                     name,
                     ..
-        } = expression
+                } = expression
                 {
                     instance_calls.push(name.clone());
-        }
-        });
+                }
+            });
         }
         assert!(instance_calls.iter().any(|name| name == "play"));
         assert!(instance_calls.iter().any(|name| name == "pause"));
@@ -7590,9 +7612,9 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                     property,
                     actions,
                     ..
-        } => Some((receiver.as_str(), property.as_str(), actions.as_slice())),
+                } => Some((receiver.as_str(), property.as_str(), actions.as_slice())),
                 _ => None,
-        })
+            })
             .collect::<Vec<_>>();
         assert_eq!(event_subscriptions.len(), 2);
         assert_eq!(event_subscriptions[0].0, "player1");
@@ -7604,7 +7626,7 @@ fn plugin_package_calls_lower_to_typed_instances_and_qualified_components_inner(
                     [nexa_ir::Action::Assign {
                         value: Expr::Bool(true),
                         ..
-        }]
+                    }]
                 )
         }));
     }

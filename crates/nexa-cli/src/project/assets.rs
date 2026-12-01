@@ -35,10 +35,7 @@ pub(super) fn copy_ios_project_images(
         .flat_map(|image| {
             if image.extension == "gif" {
                 let asset_set = format!("{}_gif.dataset", image.name);
-                [
-                    asset_set.clone(),
-                    format!("{asset_set}/{}.gif", image.name),
-                ]
+                [asset_set.clone(), format!("{asset_set}/{}.gif", image.name)]
             } else {
                 let extension = ios_asset_extension(image);
                 [
@@ -644,10 +641,7 @@ pub(super) fn project_images(root: &Path) -> Result<Vec<ProjectImage>, String> {
                     path.display()
                 )
             })?;
-        if !matches!(
-            extension.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif"
-        ) {
+        if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
             return Err(format!(
                 "unsupported app image asset format `{extension}`: {} (use png, jpg, jpeg, webp, or gif)",
                 path.display()

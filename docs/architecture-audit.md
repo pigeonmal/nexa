@@ -23,6 +23,8 @@ CARGO_TARGET_DIR=/tmp/nexa-verification-target cargo test -p nexa-cli --test dep
 
 | Generator Schema | Architectural Change / IR Lowering |
 |---|---|
+| `build-v566` | Applies native Shape offsets outside Compose size and background modifiers so the rendered shape moves with its layout node. |
+| `build-v565` | Adds typed Shape offsets in both AOT backends and DevRuntimes, enabling one positioned native shape per repeated item. |
 | `build-v564` | Subsets AOT icon font resources and lowers one-layer SVG icons to a single native glyph. |
 | `build-v563` | Cancels deferred iOS FastList scroll restoration on teardown and validates native row targets. |
 | `build-v562` | Defers iOS horizontal FastList positioning until its viewport is attached and sized. |

@@ -6,6 +6,7 @@ use nexa_ir::{Module, Permission};
 pub(crate) struct Features {
     pub(crate) uses_status_bar: bool,
     pub(crate) uses_bottom_sheet: bool,
+    pub(crate) uses_modal_navigation: bool,
     pub(crate) uses_dialog: bool,
     pub(crate) uses_content_unavailable: bool,
     pub(crate) uses_refresh_control: bool,
@@ -185,6 +186,9 @@ impl Features {
             ..Self::default()
         };
         features.derive_from_facts(&facts);
+        features.uses_modal_navigation =
+            super::super::components::navigation::module_uses_modal_presentation(module);
+        features.uses_bottom_sheet |= features.uses_modal_navigation;
         features.facts = facts;
         features
     }

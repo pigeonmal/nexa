@@ -455,7 +455,7 @@ app MasonryReorderExample {
                 let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
                 assert!(kotlin.contains("NexaFastStaggeredGridReorderableItem("));
                 assert!(kotlin.contains("targetUnderDraggedItem(visible, dragged)"));
-                assert!(kotlin.contains("currentOnMove.value(from, target)"));
+                assert!(kotlin.contains("currentOnMove.value(initialSource, source)"));
                 assert!(kotlin.contains("reorderState.activeIndex.intValue = target"));
                 assert!(!kotlin.contains("masonryPreview"));
                 assert!(!kotlin.contains("masonryReorderPreview"));

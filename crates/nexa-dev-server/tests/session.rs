@@ -155,6 +155,27 @@ fn authenticated_client_receives_full_module_and_compiler_diagnostics_keep_last_
 }
 
 #[test]
+fn initial_frame_fence_precedes_the_module_it_guards() {
+    let server = DevServer::bind([(TargetPlatform::Ios, module("ios-1", "first ios"))])
+        .expect("bind dev server");
+    server.set_frame_fence(true);
+    let mut client = connect(&server, server.session_token(), TargetPlatform::Ios);
+
+    assert!(matches!(
+        read_server_message(&mut client),
+        ServerMessage::Welcome { revision, .. } if revision == "ios-1"
+    ));
+    assert!(matches!(
+        read_server_message(&mut client),
+        ServerMessage::FrameFence { enabled: true }
+    ));
+    assert!(matches!(
+        read_server_message(&mut client),
+        ServerMessage::FullModule { revision, .. } if revision == "ios-1"
+    ));
+}
+
+#[test]
 fn unchanged_revisions_skip_empty_patches_and_keep_runtime_base_revision() {
     let server = DevServer::bind([(TargetPlatform::Android, module("android-1", "same"))])
         .expect("bind dev server");

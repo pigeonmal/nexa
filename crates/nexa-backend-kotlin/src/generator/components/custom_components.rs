@@ -337,7 +337,12 @@ fn render_component_states(states: &[nexa_ir::State], depth: usize, out: &mut So
     for state in states {
         indent(out, depth);
         let name = nexa_codegen::names::state_name(&state.name);
-        if state.mutable {
+        if state.derived {
+            out.push_str(&format!(
+                "val {name} by androidx.compose.runtime.remember {{ androidx.compose.runtime.derivedStateOf {{ {} }} }}\n",
+                crate::generator::expressions::expression(&state.initial)
+            ));
+        } else if state.mutable {
             if state::is_mutable_collection(state) {
                 out.push_str(&format!(
                     "val {name} = remember {{ {} }}\n",

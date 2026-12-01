@@ -61,7 +61,7 @@ component CommentPanel(taskID: Int32) {
                                 }
                             }
                         }
-                    }.swipeActions {
+                    }.swipeActions { comment in
                         Button("Delete", icon: Icons.system.delete, style: Borderless) {
                             comments = deleteComment(comments, comment.id)
                             Task.launch(executor: TaskExecutor.Main) {

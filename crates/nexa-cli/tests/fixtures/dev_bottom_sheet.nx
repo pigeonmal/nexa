@@ -26,10 +26,10 @@ app BottomSheetSmoke {
                     Row {
                         Text("Edit task")
                         Spacer()
-                        Button("Save", icon: "save", style: Borderless) {
+                        Button("Save", icon: Icons.system.save, style: Borderless) {
                             didSave = true
                         }
-                        Button("Close", icon: "close", style: Plain) {
+                        Button("Close", icon: Icons.system.close, style: Plain) {
                             sheetRef.dismiss()
                         }
                     }

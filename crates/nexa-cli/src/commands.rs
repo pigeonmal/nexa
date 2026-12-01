@@ -736,7 +736,7 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
         )?;
         let mut background_tasks = background_task_fingerprint(&modules)?;
         let server = nexa_dev_server::DevServer::bind(modules)?;
-        if std::env::var_os("NEXA_DEV_FRAME_FENCE").is_some() {
+        if std::env::var("NEXA_DEV_FRAME_FENCE").as_deref() == Ok("1") {
             server.set_frame_fence(true);
         }
         let server_url = format!("ws://{}", server.address());

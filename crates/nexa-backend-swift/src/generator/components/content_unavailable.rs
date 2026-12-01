@@ -48,7 +48,9 @@ mod tests {
         let mut out = SourceWriter::new();
         render(
             &Expr::String("Nothing here".to_owned()),
-            &Expr::Icon(Box::new(IconSpec::system(SystemIcon::shared("inbox").expect("catalog icon")))),
+            &Expr::Icon(Box::new(IconSpec::system(
+                SystemIcon::shared("inbox").expect("catalog icon"),
+            ))),
             Some(&Expr::String("Add an item to begin.".to_owned())),
             ColorOverrides::default(),
             0,
@@ -64,7 +66,9 @@ mod tests {
         let mut out = SourceWriter::new();
         render(
             &Expr::String("Nothing here".to_owned()),
-            &Expr::Icon(Box::new(IconSpec::system(SystemIcon::shared("inbox").expect("catalog icon")))),
+            &Expr::Icon(Box::new(IconSpec::system(
+                SystemIcon::shared("inbox").expect("catalog icon"),
+            ))),
             None,
             ColorOverrides::default(),
             0,

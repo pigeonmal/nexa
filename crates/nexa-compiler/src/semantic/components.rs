@@ -1038,6 +1038,12 @@ fn lower_node_raw(node: ast::Node, cx: &SemanticContext) -> Result<Node, Compile
         ast::Node::ComponentInvocation(inv) if inv.name == "Toolbar" => {
             navigation::lower_toolbar_component(inv, cx)
         }
+        ast::Node::ComponentInvocation(inv) if inv.name == "ForEach" => {
+            lower_for_each_component(inv, cx)
+        }
+        ast::Node::ComponentInvocation(inv) if inv.name == "NavigationTitle" => {
+            navigation::lower_navigation_title_component(inv, cx)
+        }
         ast::Node::ComponentInvocation(inv) if inv.name == "StatusBar" => {
             appearance::lower_status_bar_component(inv, cx)
         }
@@ -1052,6 +1058,12 @@ fn lower_node_raw(node: ast::Node, cx: &SemanticContext) -> Result<Node, Compile
         }
         ast::Node::ComponentInvocation(inv) if inv.name == "OnDisappear" => {
             lifecycle::lower_on_disappear_component(inv, cx)
+        }
+        ast::Node::ComponentInvocation(inv) if inv.name == "OnFocus" => {
+            lifecycle::lower_on_focus_component(inv, cx)
+        }
+        ast::Node::ComponentInvocation(inv) if inv.name == "OnBlur" => {
+            lifecycle::lower_on_blur_component(inv, cx)
         }
         ast::Node::ComponentInvocation(inv) if inv.name == "OnActive" => {
             lifecycle::lower_on_active_component(inv, cx)
@@ -1540,6 +1552,69 @@ fn lower_node_raw(node: ast::Node, cx: &SemanticContext) -> Result<Node, Compile
             })
         }
     }
+}
+
+fn lower_for_each_component(
+    inv: ast::ComponentInvocation,
+    cx: &SemanticContext<'_>,
+) -> Result<Node, CompileError> {
+    let span = inv.span;
+    let collection = inv
+        .positional
+        .into_iter()
+        .next()
+        .ok_or_else(|| CompileError::new(span, "ForEach requires an array collection"))?;
+    let rows = match inv.children {
+        ast::ChildBody::ForEachRows(rows) => rows,
+        _ => return Err(child_mismatch(span)),
+    };
+    let ast::ListSource::Items(source) = rows.source else {
+        return Err(CompileError::new(span, "ForEach requires an array collection"));
+    };
+    if source.span() != collection.span() {
+        return Err(CompileError::new(span, "ForEach collection binding is invalid"));
+    }
+    let collection_type = infer_expr_type(&collection, cx.symbols, cx.functions)
+        .ok_or_else(|| CompileError::new(collection.span(), "ForEach requires a typed Array<T>"))?;
+    let Type::Array(element_type) = &collection_type else {
+        return Err(CompileError::new(
+            collection.span(),
+            "ForEach collection must have type Array<T>",
+        ));
+    };
+    let binding_name = |binding: Option<ast::Expr>, fallback: &str| match binding {
+        Some(ast::Expr::Name(name, _)) => Ok(name),
+        Some(expr) => Err(CompileError::new(
+            expr.span(),
+            format!("ForEach {fallback} binding must be a name"),
+        )),
+        None => Err(CompileError::new(
+            span,
+            format!("ForEach requires an {fallback} binding"),
+        )),
+    };
+    let item = binding_name(rows.item, "item")?;
+    let index = binding_name(rows.index, "index")?;
+    if item == index {
+        return Err(CompileError::new(
+            span,
+            "ForEach item and index bindings must have different names",
+        ));
+    }
+    let mut row_symbols = cx.symbols.clone();
+    row_symbols.insert(item.clone(), ((**element_type).clone(), false));
+    row_symbols.insert(
+        index.clone(),
+        (Type::Numeric(NumericType::Int32), false),
+    );
+    let children = lower_nodes(rows.children, &cx.with_symbols(&row_symbols))?;
+    let collection = lower_expr(&collection, Some(&collection_type), &cx.exprs(false))?;
+    Ok(Node::ForEach {
+        collection,
+        item,
+        index,
+        children,
+    })
 }
 
 /// A missing `else` is valid only for closed value sets whose complete case
@@ -2154,19 +2229,40 @@ fn lower_actions_with_disposal_state(
                         format!("local constant `{name}` shadows an existing value"),
                     ));
                 }
-                let local_type = resolve_value_type(
-                    &name,
-                    ty.as_ref(),
-                    &initial,
-                    symbols,
-                    functions,
-                    registries.structs,
-                )?;
-                let value = lower_expr(
-                    &initial,
-                    Some(&local_type),
-                    &registries.expr_context(symbols, functions, allow_await),
-                )?;
+                let expr_ctx = registries.expr_context(symbols, functions, allow_await);
+                let (local_type, value) = if ty.is_none()
+                    && matches!(
+                        &initial,
+                        ast::Expr::Await(inner, _)
+                            if matches!(
+                                inner.as_ref(),
+                                ast::Expr::QualifiedCall {
+                                    namespace,
+                                    name,
+                                    ..
+                                } if namespace == "Navigation" && name == "pushForResult"
+                            )
+                    ) {
+                    let value = lower_expr(&initial, None, &expr_ctx)?;
+                    let local_type = super::expressions::lowered_type(&value).ok_or_else(|| {
+                        CompileError::new(
+                            initial.span(),
+                            format!("cannot infer the type of `{name}`; add an explicit `: Type` annotation"),
+                        )
+                    })?;
+                    (local_type, value)
+                } else {
+                    let local_type = resolve_value_type(
+                        &name,
+                        ty.as_ref(),
+                        &initial,
+                        symbols,
+                        functions,
+                        registries.structs,
+                    )?;
+                    let value = lower_expr(&initial, Some(&local_type), &expr_ctx)?;
+                    (local_type, value)
+                };
                 symbols.insert(name.clone(), (local_type.clone(), false));
                 lowered.push(Action::Let {
                     name,
@@ -3036,48 +3132,159 @@ fn lower_navigation_action(
     else {
         return Ok(None);
     };
-    if namespace != "Navigation" || !matches!(name.as_str(), "push" | "back") {
-        return Ok(None);
-    }
-    if !registries.allow_navigation_actions {
+    if namespace == "Navigation" && name == "pushForResult" {
         return Err(CompileError::new(
             *call_span,
-            "Navigation.push and Navigation.back are only allowed inside a declared screen",
+            "Navigation.pushForResult must be awaited with `await Navigation.pushForResult(...)`",
         ));
     }
-    if !named_arguments.is_empty() {
+    if namespace != "Navigation"
+        || !matches!(
+            name.as_str(),
+            "push" | "back" | "pop" | "popToRoot" | "popTo" | "replace" | "reset" | "selectTab"
+        )
+    {
+        return Ok(None);
+    }
+    if !registries.allow_navigation_actions && name != "selectTab" {
+        return Err(CompileError::new(
+            *call_span,
+            format!("Navigation.{name} is only allowed inside a declared screen"),
+        ));
+    }
+    if !named_arguments.is_empty() && name != "push" && name != "back" {
         return Err(CompileError::new(
             *call_span,
             format!("Navigation.{name} does not accept named arguments"),
         ));
     }
+    let expr_ctx = registries.expr_context(symbols, functions, false);
     match name.as_str() {
         "back" => {
             if !arguments.is_empty() {
                 return Err(CompileError::new(
                     *call_span,
-                    "Navigation.back() does not accept arguments",
+                    "Navigation.back() does not accept positional arguments",
                 ));
             }
-            Ok(Some(Action::NavigationBack))
+            if named_arguments.is_empty() {
+                return Ok(Some(Action::NavigationBack));
+            }
+            let Some(result_expr) = (if named_arguments.len() == 1 {
+                named_arguments.get("result")
+            } else {
+                None
+            }) else {
+                return Err(CompileError::new(
+                    *call_span,
+                    "Navigation.back only accepts an optional `result:` named argument",
+                ));
+            };
+            let Some(expected_return) = registries.screen_return_type else {
+                return Err(CompileError::new(
+                    *call_span,
+                    "Navigation.back(result: ...) requires the enclosing screen to declare a return type (`-> Type`)",
+                ));
+            };
+            let value = lower_expr(result_expr, Some(expected_return), &expr_ctx)?;
+            Ok(Some(Action::NavigationBackWithResult { value }))
         }
-        "push" => {
+        "pop" => {
+            if arguments.is_empty() {
+                return Ok(Some(Action::NavigationBack));
+            }
             if arguments.len() != 1 {
                 return Err(CompileError::new(
                     *call_span,
-                    "Navigation.push expects one screen target, such as `OrderDetail(orderID)`",
+                    "Navigation.pop expects zero or one `Int32` count argument",
+                ));
+            }
+            let count = lower_expr(
+                &arguments[0],
+                Some(&Type::Numeric(NumericType::Int32)),
+                &expr_ctx,
+            )?;
+            Ok(Some(Action::NavigationCommand(Box::new(
+                nexa_ir::NavigationCommand::PopCount {
+                    navigator: nexa_ir::NavigatorId::root(),
+                    count,
+                },
+            ))))
+        }
+        "popToRoot" => {
+            if !arguments.is_empty() {
+                return Err(CompileError::new(
+                    *call_span,
+                    "Navigation.popToRoot() does not accept arguments",
+                ));
+            }
+            Ok(Some(Action::NavigationCommand(Box::new(
+                nexa_ir::NavigationCommand::PopToRoot {
+                    navigator: nexa_ir::NavigatorId::root(),
+                },
+            ))))
+        }
+        "popTo" => {
+            if arguments.len() != 1 {
+                return Err(CompileError::new(
+                    *call_span,
+                    "Navigation.popTo expects one screen name, such as `Navigation.popTo(Home)`",
                 ));
             }
             let Some(screen_ids) = registries.screen_ids else {
                 return Err(CompileError::new(
                     *call_span,
-                    "Navigation.push requires declared app screens",
+                    "Navigation.popTo requires declared app screens",
+                ));
+            };
+            let target = &arguments[0];
+            let screen_id = resolve_screen(target, screen_ids, "Navigation.popTo target")?;
+            let route_name = screen_ids
+                .iter()
+                .find_map(|(name, sig)| (sig.id == screen_id).then(|| name.clone()))
+                .unwrap_or_default();
+            Ok(Some(Action::NavigationCommand(Box::new(
+                nexa_ir::NavigationCommand::PopToRoute {
+                    navigator: nexa_ir::NavigatorId::root(),
+                    route: nexa_ir::RouteKey::new(route_name),
+                },
+            ))))
+        }
+        "selectTab" => {
+            if arguments.len() != 1 {
+                return Err(CompileError::new(
+                    *call_span,
+                    "Navigation.selectTab expects one `Int32` tab index",
+                ));
+            }
+            let index = lower_expr(
+                &arguments[0],
+                Some(&Type::Numeric(NumericType::Int32)),
+                &expr_ctx,
+            )?;
+            Ok(Some(Action::NavigationCommand(Box::new(
+                nexa_ir::NavigationCommand::SelectTabIndex { index },
+            ))))
+        }
+        "push" | "replace" | "reset" => {
+            if arguments.len() != 1 {
+                return Err(CompileError::new(
+                    *call_span,
+                    format!(
+                        "Navigation.{name} expects one screen target, such as `OrderDetail(orderID)`"
+                    ),
+                ));
+            }
+            let Some(screen_ids) = registries.screen_ids else {
+                return Err(CompileError::new(
+                    *call_span,
+                    format!("Navigation.{name} requires declared app screens"),
                 ));
             };
             let Some(target) = arguments.first() else {
                 return Err(CompileError::new(
                     *call_span,
-                    "Navigation.push expects one screen target",
+                    format!("Navigation.{name} expects one screen target"),
                 ));
             };
             let (screen, route_arguments) = ast::split_navigation_target(target.clone());
@@ -3088,12 +3295,65 @@ fn lower_navigation_action(
                 symbols,
                 functions,
                 registries,
-                "Navigation.push destination",
+                &format!("Navigation.{name} destination"),
             )?;
-            Ok(Some(Action::NavigationPush {
-                destination,
-                arguments,
-            }))
+            if name == "push" {
+                let mut presentation_arg = None;
+                let mut detents_arg = None;
+                for (arg_name, arg_value) in named_arguments {
+                    match arg_name.as_str() {
+                        "presentation" if presentation_arg.is_none() => {
+                            presentation_arg = Some(arg_value.clone());
+                        }
+                        "detents" if detents_arg.is_none() => {
+                            detents_arg = Some(arg_value.clone());
+                        }
+                        "presentation" | "detents" => {
+                            return Err(CompileError::new(
+                                *call_span,
+                                format!("duplicate `{arg_name}` argument on Navigation.push"),
+                            ));
+                        }
+                        other => {
+                            return Err(CompileError::new(
+                                *call_span,
+                                format!("Navigation.push does not accept named argument `{other}`"),
+                            ));
+                        }
+                    }
+                }
+                let (presentation, detents) = navigation::lower_navigation_presentation(
+                    presentation_arg,
+                    detents_arg,
+                    *call_span,
+                    "Navigation.push",
+                )?;
+                Ok(Some(Action::NavigationPush {
+                    destination,
+                    arguments,
+                    presentation,
+                    detents,
+                }))
+            } else {
+                let route_name = screen_ids
+                    .iter()
+                    .find_map(|(n, sig)| (sig.id == destination).then(|| n.clone()))
+                    .unwrap_or_default();
+                let cmd = if name == "replace" {
+                    nexa_ir::NavigationCommand::ReplaceTop {
+                        navigator: nexa_ir::NavigatorId::root(),
+                        route: nexa_ir::RouteKey::new(route_name),
+                        arguments,
+                    }
+                } else {
+                    nexa_ir::NavigationCommand::Reset {
+                        navigator: nexa_ir::NavigatorId::root(),
+                        route: nexa_ir::RouteKey::new(route_name),
+                        arguments,
+                    }
+                };
+                Ok(Some(Action::NavigationCommand(Box::new(cmd))))
+            }
         }
         _ => Ok(None),
     }
@@ -3228,6 +3488,7 @@ fn collect_animation_targets(
                 Action::Expression(_)
                 | Action::Let { .. }
                 | Action::Return { .. }
+                | Action::NavigationBackWithResult { .. }
                 | Action::NativePropertyAssign { .. } => {
                     return Err(CompileError::new(
                         span,
@@ -3414,6 +3675,7 @@ fn actions_mutate_or_subscribe(actions: &[Action]) -> bool {
         Action::Expression(_)
         | Action::Let { .. }
         | Action::Return { .. }
+        | Action::NavigationBackWithResult { .. }
         | Action::Break
         | Action::Continue => false,
     })
@@ -3445,6 +3707,12 @@ fn visit_action_expressions(actions: &[Action], visit: &mut impl FnMut(&Expr)) {
                     for argument in arguments {
                         nexa_ir::walk::walk_expression(argument, visit);
                     }
+                }
+                nexa_ir::NavigationCommand::PopCount { count, .. } => {
+                    nexa_ir::walk::walk_expression(count, visit);
+                }
+                nexa_ir::NavigationCommand::SelectTabIndex { index } => {
+                    nexa_ir::walk::walk_expression(index, visit);
                 }
                 _ => {}
             },
@@ -3485,6 +3753,9 @@ fn visit_action_expressions(actions: &[Action], visit: &mut impl FnMut(&Expr)) {
             Action::While { condition, body } => {
                 nexa_ir::walk::walk_expression(condition, visit);
                 visit_action_expressions(body, visit);
+            }
+            Action::NavigationBackWithResult { value } => {
+                nexa_ir::walk::walk_expression(value, visit);
             }
             // Nested try/catch actions own their own error handling scope.
             Action::TryCatch { .. } | Action::Break | Action::Continue => {}

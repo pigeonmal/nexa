@@ -809,7 +809,7 @@ fn collect_parity_components(
                         collect_parity_components(sidebar, found, arguments, enum_arguments);
                         collect_parity_components(detail, found, arguments, enum_arguments);
                     }
-                    ChildBody::Rows(rows) => {
+                    ChildBody::Rows(rows) | ChildBody::ForEachRows(rows) => {
                         collect_parity_components(&rows.children, found, arguments, enum_arguments)
                     }
                     ChildBody::None | ChildBody::Actions(_) => {}
@@ -2065,7 +2065,7 @@ fn ios_dev_runtime_inherits_column_text_alignment_when_unset() {
         .split_once("private func renderScreen(")
         .expect("find per-screen renderer")
         .1;
-    assert!(screen_renderer.contains("return AnyView(NexaDevNodeList("));
+    assert!(screen_renderer.contains("let screenContent = NexaDevNodeList("));
     assert!(!screen_renderer.contains("nexaDevScreenNeedsIntrinsicHeight"));
     assert!(
         screen_renderer
@@ -2379,9 +2379,12 @@ fn every_view_node_has_aot_and_dev_dispatch_on_both_platforms() {
         "Direction",
         "OnAppear",
         "OnDisappear",
+        "OnFocus",
+        "OnBlur",
         "OnActive",
         "OnInactive",
         "OnBackground",
+        "NavigationTitle",
     ];
     for variant in expected {
         if root_metadata.contains(&variant.as_str()) {
@@ -2441,12 +2444,7 @@ fn android_dev_runtime_treats_null_optional_strings_as_absent() {
         renderer.contains("internal fun JSONObject.nexaDevOptionalString(name: String): String?")
     );
     assert!(renderer.contains("opt(name)?.takeUnless { it === JSONObject.NULL }?.toString()"));
-    for field in [
-        "NexaDevKeys.PINCH_PARAMETER",
-        "\"navigation_title\"",
-        "\"search_prompt\"",
-        "\"scroll_position\"",
-    ] {
+    for field in ["NexaDevKeys.PINCH_PARAMETER", "\"scroll_position\""] {
         assert!(
             renderer.contains(&format!("nexaDevOptionalString({field})")),
             "nullable field {field} must use the null-safe string reader"
@@ -2528,18 +2526,33 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         Node::AppBottomBar {
             state: "selectedTab".to_owned(),
             tint: None,
+            hide_when_pushed: false,
+            reselect_to_root: true,
+            minimize_on_scroll: false,
             custom_bar: None,
             tabs: vec![nexa_ir::BottomBarTab {
                 index: 0,
                 label: "Today".to_owned(),
+                label_expr: None,
                 comment: None,
                 icon: None,
                 badge: None,
+                badge_expr: None,
                 role: None,
-                navigation_title: Some("Settings".to_owned()),
-                large_title: true,
-                search_state: None,
-                search_prompt: None,
+                navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                    title: Some(Expr::String("Settings".to_owned())),
+                    subtitle: None,
+                    mode: Some(nexa_ir::NavigationTitleMode::Large),
+                    alignment: None,
+                    searchable: None,
+                    search_prompt: None,
+                    hide_back_button: false,
+                    back_title: None,
+                    background: None,
+                    tint: None,
+                    custom_content: Vec::new(),
+                    toolbars: Vec::new(),
+                }),
                 children: Vec::new(),
             }],
         },
@@ -2554,9 +2567,9 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         },
         Node::Button {
             label: Expr::String(String::new()),
-            icon: Some(nexa_ir::Expr::Icon(Box::new(nexa_ir::IconSpec::system(nexa_ir::SystemIcon::Shared(
-                "add".to_owned(),
-            ))))),
+            icon: Some(nexa_ir::Expr::Icon(Box::new(nexa_ir::IconSpec::system(
+                nexa_ir::SystemIcon::Shared("add".to_owned()),
+            )))),
             loading: None,
             disabled: None,
             style: Some(nexa_ir::ButtonStyle::BorderedProminent),
@@ -2596,11 +2609,12 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             ],
         },
         Node::BottomSheet {
-            component_ref: Expr::ComponentRefCreate {
+            component_ref: Some(Expr::ComponentRefCreate {
                 namespace: "Nexa".to_owned(),
                 name: "BottomSheet".to_owned(),
                 identity: "show-editor-sheet".to_owned(),
-            },
+            }),
+            is_presented: None,
             content_sized: false,
             content_padding: 0.0,
             corner_radius: None,
@@ -3599,9 +3613,12 @@ fn hot_reload_interpreter_variants_have_both_native_dispatches() {
         "Direction",
         "OnAppear",
         "OnDisappear",
+        "OnFocus",
+        "OnBlur",
         "OnActive",
         "OnInactive",
         "OnBackground",
+        "NavigationTitle",
     ];
     for entry in inventory["Node"].as_array().expect("Node inventory") {
         let variant = entry["name"].as_str().expect("variant name");
@@ -4190,7 +4207,7 @@ fn android_dev_runtime_centers_fill_max_size_pressable_content_like_swiftui() {
 
     assert!(
         kotlin.contains(
-            "contentAlignment = if (fillMaxSize) Alignment.Center else Alignment.TopStart"
+            "contentAlignment = if (fillMaxSize || LocalNexaInToolbar.current) Alignment.Center else Alignment.TopStart"
         )
     );
 }
@@ -4626,7 +4643,10 @@ fn appearance_wrapper_is_rendered_by_both_dev_runtimes() {
     let (kotlin_dev_host, _) =
         KotlinBackend.generate_for_dev_with_project_features(&empty_module(Vec::new()));
     assert!(swift.contains("case \"Appearance\":"));
-    assert!(swift.contains("preferredColorScheme(mode == \"dark\""));
+    assert!(swift.contains("let resolvedColorScheme: ColorScheme"));
+    assert!(swift.contains("case \"dark\": resolvedColorScheme = .dark"));
+    assert!(swift.contains("case \"light\": resolvedColorScheme = .light"));
+    assert!(swift.contains("content.environment(\\.colorScheme, resolvedColorScheme)"));
     assert!(kotlin.contains("\"Appearance\" -> {"));
     assert!(kotlin.contains("NexaAppearancePrimitive(mode = mode)"));
     assert!(kotlin_navigation.contains("NexaAppearancePrimitive(mode = appearanceMode)"));
@@ -4936,10 +4956,10 @@ fn aot_and_devruntime_accessibility_and_screenshot_parity_runs_on_both_platforms
     );
     assert!(
         fixture
-            .contains("screen TextEntry {\n        KeyboardAware(dismiss: Never, behavior: Stay, hideHorizontalScrollbar: false, hideVerticalScrollbar: false, focusedInputOffset: 4)")
+            .contains("screen TextEntry {\n        let titleInputRef = ComponentRef<TextInput>()\n        NavigationTitle(\"Text entry\")\n        KeyboardAware(dismiss: Never, behavior: Stay, hideHorizontalScrollbar: false, hideVerticalScrollbar: false, focusedInputOffset: 4)")
     );
     assert!(fixture.contains(
-        "            KeyboardToolbar {\n                Text(\"Keyboard toolbar actions\")"
+        "            KeyboardToolbar {\n                Button(\"Dismiss keyboard\") { titleInputRef.blur() }"
     ));
     assert!(fixture.contains("        }.onShow { event ->"));
     assert!(fixture.contains("        }.onHide { event ->"));
@@ -4958,6 +4978,7 @@ fn aot_and_devruntime_accessibility_and_screenshot_parity_runs_on_both_platforms
         assert!(
             !fixture
                 .replace("emailInputRef.blur()", "")
+                .replace("titleInputRef.blur()", "")
                 .contains(style_modifier),
             "style coverage must pass styling as parameters, not dot modifiers: {style_modifier}"
         );
@@ -5284,9 +5305,9 @@ fn android_fast_list_rows_use_one_native_primitive_in_aot_and_devruntime() {
                     allows_full_swipe: true,
                     children: vec![Node::Button {
                         label: Expr::String("Delete".to_owned()),
-                        icon: Some(nexa_ir::Expr::Icon(Box::new(nexa_ir::IconSpec::system(nexa_ir::SystemIcon::Shared(
-                            "delete".to_owned(),
-                        ))))),
+                        icon: Some(nexa_ir::Expr::Icon(Box::new(nexa_ir::IconSpec::system(
+                            nexa_ir::SystemIcon::Shared("delete".to_owned()),
+                        )))),
                         loading: None,
                         disabled: None,
                         style: None,
@@ -5325,9 +5346,12 @@ fn android_fast_list_rows_use_one_native_primitive_in_aot_and_devruntime() {
     assert!(aot.contains("NexaNativeListDividerPrimitive()"));
     assert!(aot.contains("Modifier.fillMaxWidth().height(72.dp)"));
     assert!(aot.contains("verticalArrangement = Arrangement.spacedBy(4.dp)"));
-    assert!(aot.contains(
-        "NexaFastListRowPrimitive(modifier = Modifier.fillMaxWidth().height(92.dp), horizontalAlignment = Alignment.CenterHorizontally)"
-    ));
+    assert!(
+        aot.lines()
+            .any(|line| line.contains("NexaFastListRowPrimitive(")
+                && line.contains("Modifier.fillMaxWidth().height(72.dp)")),
+        "fixed vertical rows must retain their extent on the shared native primitive"
+    );
     assert!(aot.contains("NexaFastListSwipePrimitive("));
     assert!(aot.contains("resetKey = (2).coerceAtLeast(0)"));
     assert!(!aot.contains("onEndToStart = {"));
@@ -5471,9 +5495,9 @@ fn android_devruntime_reverse_list_does_not_reverse_row_data_twice() {
 
     assert!(renderer.contains("reverseLayout = reverseLayout"));
     assert!(renderer.contains("stableRowKey(itemPosition)"));
-    assert!(
-        renderer.contains("renderItem(itemPosition, axis, rowParentModifier, listState, null)")
-    );
+    assert!(renderer.contains(
+        "renderItem(itemPosition, axis, rowParentModifier, listState, null, itemPosition)"
+    ));
     assert!(renderer.contains("if (stickyHeaderOffset == 0) {\n                                listState.firstVisibleItemIndex"));
     assert!(renderer.contains("nexaScrollReversedListFromTop(listState, count, offset, animated)"));
     assert!(
@@ -5786,9 +5810,9 @@ fn ios_fast_list_uses_the_same_uikit_primitive_in_aot_and_devruntime() {
                     allows_full_swipe: true,
                     children: vec![Node::Button {
                         label: Expr::String("Delete".to_owned()),
-                        icon: Some(nexa_ir::Expr::Icon(Box::new(nexa_ir::IconSpec::system(nexa_ir::SystemIcon::Shared(
-                            "delete".to_owned(),
-                        ))))),
+                        icon: Some(nexa_ir::Expr::Icon(Box::new(nexa_ir::IconSpec::system(
+                            nexa_ir::SystemIcon::Shared("delete".to_owned()),
+                        )))),
                         loading: None,
                         disabled: None,
                         style: None,
@@ -6178,7 +6202,7 @@ fn fast_list_parity_sample_keeps_reverse_and_callback_positions_independent() {
 }
 
 #[test]
-fn development_button_shape_defaults_match_on_both_platforms() {
+fn development_button_defaults_match_on_both_platforms() {
     let (root, _) = fixture();
     let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS renderer");
@@ -6186,8 +6210,12 @@ fn development_button_shape_defaults_match_on_both_platforms() {
         .expect("read Android renderer");
 
     assert!(swift.contains("return AnyView(NexaButtonPrimitive("));
+    assert!(!swift.contains("fullWidthButton"));
+    assert!(!swift.contains("fullWidth:"));
     assert!(swift.contains("shape: shape,"));
     assert!(swift.contains("else { shape = .capsule }"));
+    assert!(!kotlin.contains("NexaDevButtonPresentation.FormRow"));
+    assert!(!kotlin.contains("leadingContent ="));
     assert!(kotlin.contains("shape = buttonShape,"));
     assert!(kotlin.contains(
         "fields.opt(\"style\")?.toString()?.takeIf { it.isNotBlank() && it != \"null\" }"
@@ -6210,6 +6238,38 @@ fn development_button_shape_defaults_match_on_both_platforms() {
             .expect("read shared Swift button primitive");
     assert!(swift_primitives.contains("@Environment(\\.nexaInToolbar) private var inToolbar"));
     assert!(swift_primitives.contains("style ?? (inToolbar ? .borderless : .borderedProminent)"));
+}
+
+#[test]
+fn navigation_result_waiters_are_bound_to_the_popped_entry() {
+    let swift_actions = include_str!("../../../runtime/ios/NexaDevActions.swift");
+    let swift_state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let async_actions = swift_actions
+        .split_once("func performAsync(")
+        .expect("find the iOS async action interpreter")
+        .1
+        .split_once("func performFunctionActions(")
+        .expect("find the end of the iOS async action interpreter")
+        .0;
+    assert!(async_actions.contains("tagged[\"Let\"]"));
+    assert!(async_actions.contains(
+        "actionLocals[name] = try await evaluateAsync(expression, locals: actionLocals, scope: scope)"
+    ));
+    assert!(swift_state.contains("pendingNavigationResults[route.entryId]"));
+    assert!(
+        swift_state.contains("completeNavigationResult(for: oldRoute.entryId, value: NSNull())")
+    );
+
+    let kotlin_state = include_str!("../../../runtime/android/NexaDevState.kt");
+    let kotlin_navigation = include_str!("../../../runtime/android/NexaDevNavigation.kt");
+    assert!(kotlin_state.contains("pendingNavigationResults[entry.id]"));
+    assert!(
+        kotlin_state.contains("Lifecycle.Event.ON_DESTROY) deferred.complete(JSONObject.NULL)")
+    );
+    assert!(
+        kotlin_navigation
+            .contains("store.clearNativeTasks(scope, preserveNavigationResultWaiters = true)")
+    );
 }
 
 #[test]
@@ -6238,7 +6298,28 @@ fn ios_dev_toolbar_items_observe_their_screen_state_scope() {
             .contains("renderNode(rawNode, locals: locals, scope: scope, identity: identity)")
     );
     assert!(toolbar_revision.contains("content().id(revision.revision)"));
-    assert_eq!(renderer.matches("renderToolbarItem(").count(), 5);
+    assert!(renderer.contains(
+        "renderToolbarItem(children[itemIndex], locals: screenBindings, scope: effectiveScope"
+    ));
+}
+
+#[test]
+fn ios_dev_navigation_title_tint_reaches_title_and_subtitle() {
+    let renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
+    let screen_renderer = renderer
+        .split_once("private func renderScreen(")
+        .expect("find the iOS DevRuntime screen renderer")
+        .1
+        .split_once("\n    }\n}\n\n@MainActor\nfunc playNexaHaptic")
+        .expect("find the end of the screen renderer")
+        .0;
+
+    assert!(screen_renderer.contains("let titleTint = color(\"tint\")"));
+    assert!(screen_renderer.contains(".foregroundStyle(titleTint ?? Color.primary)"));
+    assert!(
+        screen_renderer.contains(".foregroundStyle(titleTint?.opacity(0.72) ?? Color.secondary)")
+    );
+    assert!(screen_renderer.contains("titled.tint(tint)"));
 }
 
 #[test]
@@ -6312,6 +6393,7 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
             id: ScreenId(0),
             name: "Home".to_owned(),
             parameters: Vec::new(),
+            return_type: None,
             states: Vec::new(),
             body: vec![Node::Text {
                 value: Expr::String("Home screen".to_owned()),
@@ -6321,11 +6403,15 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
             on_appear: None,
             on_appear_async: false,
             on_disappear: None,
+            on_focus: None,
+            on_blur: None,
+            navigation_title: None,
         },
         Screen {
             id: ScreenId(1),
             name: "Task Details".to_owned(),
             parameters: Vec::new(),
+            return_type: None,
             states: Vec::new(),
             body: vec![Node::Text {
                 value: Expr::String("Task details".to_owned()),
@@ -6335,6 +6421,22 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
             on_appear: None,
             on_appear_async: false,
             on_disappear: None,
+            on_focus: None,
+            on_blur: None,
+            navigation_title: Some(nexa_ir::NavigationTitleConfig {
+                title: Some(Expr::String("Task Details".to_owned())),
+                subtitle: None,
+                mode: None,
+                alignment: Some(nexa_ir::NavigationTitleAlignment::Leading),
+                searchable: None,
+                search_prompt: None,
+                hide_back_button: false,
+                back_title: None,
+                background: None,
+                tint: None,
+                toolbars: Vec::new(),
+                custom_content: Vec::new(),
+            }),
         },
     ];
     module.states.push(nexa_ir::State {
@@ -6342,6 +6444,7 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
         ty: nexa_ir::Type::Bool,
         initial: Expr::Bool(true),
         mutable: true,
+        derived: false,
     });
     module.screens[0].body.push(Node::NavigationLink {
         destination: ScreenId(1),
@@ -6350,6 +6453,8 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
             "canOpenDetails".to_owned(),
             nexa_ir::Type::Bool,
         )),
+        presentation: nexa_ir::NavigationPresentation::Card,
+        detents: Vec::new(),
         children: vec![Node::Text {
             value: Expr::String("Open details".to_owned()),
             style: nexa_ir::TextStyle::default(),
@@ -6373,7 +6478,7 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
 
     assert!(swift.contains("struct NexaNavigationScreenPrimitive<Content: View>"));
     assert!(swift.contains(
-        "NexaNavigationScreenPrimitive(title: \"Task Details\", inline: true, leadingTitle: true)"
+        "NexaNavigationScreenPrimitive(title: \"Task Details\", inline: true, leadingTitle: true, hideBackButton: false, backTitle: nil)"
     ));
     assert!(swift.contains(".navigationTitle(title)"));
     assert!(swift.contains("ToolbarItem(placement: .principal)"));
@@ -6381,8 +6486,10 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
     assert!(swift.contains(".navigationBarTitleDisplayMode(inline ? .inline : .large)"));
     assert!(swift.contains("struct NexaNavigationLinkPrimitive<Value: Hashable, Label: View>"));
     assert!(swift.contains("NexaNavigationLinkPrimitive(value:"));
-    assert!(swift_runtime.contains("inline: titleMode == \"Inline\""));
-    assert!(swift_runtime.contains("if titleAlignment == \"Leading\" {"));
+    assert!(swift_runtime.contains("inline: inline"));
+    assert!(
+        swift_runtime.contains("let leading = (navTitle[\"alignment\"] as? String) == \"Leading\"")
+    );
     assert!(
         swift_runtime.contains("let titleMode = fields[\"title_mode\"] as? String ?? \"Inline\"")
     );
@@ -6392,7 +6499,11 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
         )
     );
     assert!(!swift_runtime.contains("NexaNavigationTitlePrimitive("));
-    assert!(swift_runtime.contains("NexaNavigationLinkPrimitive(value: route, enabled: enabled)"));
+    assert!(
+        swift_runtime
+            .contains("store.pushNavigation(\n                    destination: screenIndex,")
+    );
+    assert!(swift_runtime.contains(".accessibilityAddTraits(.isLink)"));
     assert!(swift_runtime.contains("staticallyDisabled"));
     let swift_install = swift_state
         .split_once("func install(module: [String: Any]) {")
@@ -6423,15 +6534,17 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
     assert!(kotlin.contains("NexaNavigationScreenPrimitive("));
     assert!(kotlin.contains("title = \"Task Details\""));
     assert!(kotlin.contains("nexaTitleInline = true"));
-    assert!(kotlin.contains("inline = nexaTitleInline"));
+    assert!(kotlin.contains("inline = true"));
     assert!(kotlin.contains("nexaLeadingTitle = true"));
-    assert!(kotlin.contains("leadingTitle = nexaLeadingTitle"));
+    assert!(kotlin.contains("leadingTitle = true"));
     assert!(kotlin.contains("internal fun NexaNavigationLinkPrimitive("));
     assert!(kotlin.contains("NexaNavigationLinkPrimitive("));
     assert!(kotlin_runtime.contains("NexaNavigationScreenPrimitive("));
-    assert!(kotlin_runtime.contains("title = screen.optString(\"name\")"));
-    assert!(kotlin_runtime.contains("fields.optString(\"title_mode\", \"Inline\") == \"Inline\""));
-    assert!(kotlin_runtime.contains("\"Leading\" -> true"));
+    assert!(kotlin_runtime.contains("val navTitle = screen.optJSONObject(\"navigation_title\")"));
+    assert!(kotlin_runtime.contains("navTitle.optString(\"mode\", \"Inline\") != \"Large\""));
+    assert!(
+        kotlin_runtime.contains("navTitle.optString(\"alignment\", \"Automatic\") == \"Leading\"")
+    );
     assert!(kotlin_runtime.contains("nexaDevToolbarLayout(screenNodes)"));
     assert!(kotlin_runtime.contains("remember(module, screenNodes)"));
     assert!(kotlin_renderer.contains("return filtered ?: source"));

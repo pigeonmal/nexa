@@ -292,6 +292,7 @@ mod tests {
                 ty: crate::NumericType::Int32,
             },
             mutable: true,
+            derived: false,
         }
     }
 
@@ -300,12 +301,16 @@ mod tests {
             id: crate::ScreenId(0),
             name: name.to_owned(),
             parameters: Vec::new(),
+            return_type: None,
             states: Vec::new(),
             body: Vec::new(),
             status_bar: None,
             on_appear: None,
             on_appear_async: false,
             on_disappear: None,
+            on_focus: None,
+            on_blur: None,
+            navigation_title: None,
         }
     }
 

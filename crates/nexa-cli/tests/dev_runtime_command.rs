@@ -144,7 +144,8 @@ fn android_dev_virtualized_grids_do_not_materialize_all_row_indices() {
     assert_eq!(
         runtime
             .matches("items(count = count, key = { itemIndex -> stableRowKey(itemIndex) })")
-            .count(),
+            .count()
+            + runtime.matches("count = count,\n                                    key = { itemPosition ->\n                                        stableRowKey(itemPosition)").count(),
         3,
         "flat lists, masonry, and grids should use the count-based lazy API"
     );
@@ -261,9 +262,7 @@ fn android_dev_navigation_keeps_root_route_stable_across_recomposition() {
         !navigation.contains("navController.previousBackStackEntry == null"),
         "root identity must not depend on the active back stack during transitions"
     );
-    assert!(
-        navigation.contains("entryId = \"root_${java.util.UUID.randomUUID().toString().take(8)}\"")
-    );
+    assert!(navigation.contains("entryId = \"root_${java.util.UUID.randomUUID()}\""));
     assert!(navigation.contains(
         "val id = entryId ?: (\"entry_\" + java.util.UUID.randomUUID().toString().take(8))"
     ));
@@ -1805,8 +1804,14 @@ fn development_navigation_host_keeps_platform_navigation_state_outside_the_tree(
     let swift = read_ios_dev_runtime(&output);
     assert!(swift.contains("let path = Binding("));
     assert!(swift.contains("NavigationStack(path: path)"));
-    assert!(swift.contains("store.invalidateScope(scope)"));
-    assert!(swift.contains("routeDestination(route)"));
+    assert!(swift.contains("store.setNavigationPath(updatedPath, for: stackIdentity)"));
+    assert!(swift.contains("revisionObserver(for: \"navigation/\\(stackIdentity)\")"));
+    assert!(swift.contains(".onChange(of: store.navigationPath(for: stackIdentity))"));
+    assert!(
+        swift.contains(
+            "renderScreen(screen, route.values, scope, route.entryId, route.navigatorId)"
+        )
+    );
     assert!(swift.contains("screen/\\(name)"));
 
     let kotlin = read_android_dev_runtime(&output);
@@ -1980,7 +1985,7 @@ fn development_runtime_renders_bottom_sheets_on_both_platforms_inner() {
     ));
     assert!(swift_primitives.contains("NexaColumnPrimitive("));
     assert!(swift_primitives.contains("alignment: .top"));
-    assert!(swift_primitives.contains(".sheet(isPresented: $isPresented, onDismiss: {"));
+    assert!(swift_primitives.contains(".sheet(isPresented: presentation, onDismiss: {"));
     assert!(swift_primitives.contains("allowsBackgroundInteraction: allowsBackgroundInteraction"));
     assert!(swift_primitives.contains("presentationBackgroundInteraction(.enabled)"));
     assert!(!swift_primitives.contains("fullScreenCover"));
@@ -2176,6 +2181,12 @@ fn development_runtime_renders_bottom_tabs_on_both_platforms() {
     let swift = read_ios_dev_runtime(&output);
     assert!(swift.contains("case \"AppBottomBar\":"));
     assert!(swift.contains("TabView(selection: Binding("));
+    assert!(swift.contains("private func nexaDevTabBadge("));
+    assert!(
+        swift
+            .contains("guard let expression = tab[\"badge_expr\"], !(expression is NSNull) else {")
+    );
+    assert!(swift.contains("return tab[\"badge\"] as? String ?? \"\""));
 
     let kotlin = read_android_dev_runtime(&output);
     assert!(kotlin.contains("\"AppBottomBar\" ->"));

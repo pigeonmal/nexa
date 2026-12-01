@@ -1019,6 +1019,13 @@ All callable built-in APIs below execute at runtime. Compile-time values come fr
 | `Locale.setLanguageOverride` | `(languageCode: String?) -> Void` | Persists an app language override; null returns localization to the device language. |
 | `Navigation.push` | `(ScreenName(arguments...)) -> Void` | Pushes a declared screen using its statically checked route parameters. |
 | `Navigation.back` | `() -> Void` | Pops one route; does nothing at the navigation root. |
+| `Navigation.pop` | `(count: Int32 = 1) -> Void` | Pops `count` routes from the current navigation stack. |
+| `Navigation.popToRoot` | `() -> Void` | Clears the current navigation stack back to its root screen. |
+| `Navigation.popTo` | `(ScreenName) -> Void` | Pops back to the most recent instance of the target screen in the stack. |
+| `Navigation.replace` | `(ScreenName(arguments...)) -> Void` | Replaces the top route on the current stack with a new screen. |
+| `Navigation.reset` | `(ScreenName(arguments...)) -> Void` | Clears the stack and sets a new route as the active screen. |
+| `Navigation.selectTab` | `(index: Int32) -> Void` | Selects the tab at `index` in the active `AppBottomBar`. |
+| `Navigation.canGoBack` | `() -> Bool` | Returns `true` when the current navigation stack can pop. |
 | `ComponentRef<T>` | `ComponentRef<T>() -> ComponentRef<T>` | Creates an identity-stable handle for a built-in or native plugin component, or a reusable `.nx` component that declares ref methods. |
 | `ComponentRef<FastList>.scrollToIndex` | `(index: Int32, animated: Bool = true, viewPosition: Float64 = 0.0) -> Result<Void, ComponentRefError<Void>>` | Scrolls to an item; `viewPosition` is clamped from viewport start (`0`) through center (`0.5`) to end (`1`). |
 | `ComponentRef<FastList>.scrollToTop` | `(animated: Bool = true) -> Result<Void, ComponentRefError<Void>>` | Scrolls to the first row when the list is attached. |

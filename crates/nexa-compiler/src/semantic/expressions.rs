@@ -2045,6 +2045,82 @@ fn lower_expr_inner(
                     arguments,
                     named_arguments,
                     span: call_span,
+                } if namespace == "Navigation" && name == "pushForResult" => {
+                    if !ctx.allow_navigation_actions {
+                        return Err(CompileError::new(
+                            *call_span,
+                            "Navigation.pushForResult is only allowed inside a declared screen",
+                        ));
+                    }
+                    if !type_arguments.is_empty() {
+                        return Err(CompileError::new(
+                            *call_span,
+                            "Navigation.pushForResult does not accept type arguments",
+                        ));
+                    }
+                    if !named_arguments.is_empty() {
+                        return Err(CompileError::new(
+                            *call_span,
+                            "Navigation.pushForResult does not accept named arguments",
+                        ));
+                    }
+                    if arguments.len() != 1 {
+                        return Err(CompileError::new(
+                            *call_span,
+                            "Navigation.pushForResult expects one screen target, such as `ContactPicker`",
+                        ));
+                    }
+                    let Some(screen_ids) = ctx.screen_ids else {
+                        return Err(CompileError::new(
+                            *call_span,
+                            "Navigation.pushForResult requires declared app screens",
+                        ));
+                    };
+                    let registries = TypeRegistries {
+                        structs: ctx.structs,
+                        enums: ctx.enums,
+                        nullable_generic_plugin_reads: ctx.nullable_generic_plugin_reads,
+                        screen_ids: ctx.screen_ids,
+                        allow_navigation_actions: ctx.allow_navigation_actions,
+                        screen_return_type: None,
+                        source_file: ctx.source_file,
+                        custom_icons: ctx.custom_icons,
+                        themes: ctx.themes,
+                    };
+                    let (screen, route_arguments) =
+                        ast::split_navigation_target(arguments[0].clone());
+                    let (destination, lowered_args) = super::components::lower_screen_target(
+                        &screen,
+                        route_arguments,
+                        screen_ids,
+                        ctx.symbols,
+                        ctx.functions,
+                        registries,
+                        "Navigation.pushForResult destination",
+                    )?;
+                    let result_type = screen_ids
+                        .values()
+                        .find(|sig| sig.id == destination)
+                        .and_then(|sig| sig.return_type.clone())
+                        .ok_or_else(|| {
+                            CompileError::new(
+                                *call_span,
+                                "Navigation.pushForResult requires the target screen to declare a return type (`-> Type`)",
+                            )
+                        })?;
+                    Expr::NavigationPushForResult {
+                        destination,
+                        arguments: lowered_args,
+                        result_type,
+                    }
+                }
+                ast::Expr::QualifiedCall {
+                    namespace,
+                    name,
+                    type_arguments,
+                    arguments,
+                    named_arguments,
+                    span: call_span,
                 } => lower_native_call(
                     namespace,
                     name,
@@ -3281,10 +3357,7 @@ pub(super) fn lower_icon_constructor(
         ));
     }
     if !type_arguments.is_empty() {
-        return Err(CompileError::new(
-            span,
-            "Icon does not take type arguments",
-        ));
+        return Err(CompileError::new(span, "Icon does not take type arguments"));
     }
     if positional.is_empty() {
         return Err(CompileError::new(
@@ -3730,6 +3803,28 @@ fn lower_native_call(
     }
     if namespace == "Locale" && matches!(name, "displayName" | "localized") {
         return lower_locale_call(name, call);
+    }
+    if namespace == "Navigation" && name == "canGoBack" {
+        if awaited {
+            return Err(CompileError::new(
+                span,
+                "`Navigation.canGoBack()` is synchronous and cannot be awaited",
+            ));
+        }
+        if !arguments.is_empty() || !named_arguments.is_empty() {
+            return Err(CompileError::new(
+                span,
+                "`Navigation.canGoBack()` does not accept arguments",
+            ));
+        }
+        if !ctx.allow_navigation_actions {
+            return Err(CompileError::new(
+                span,
+                "Navigation.canGoBack() is only allowed inside a declared screen",
+            ));
+        }
+        require_expected(expected, &Type::Bool, span)?;
+        return Ok(Expr::NavigationCanGoBack);
     }
     // The catalog is the source of truth for the built-in signature. This
     // also makes a newly documented API compile only after it has a typed IR
@@ -4578,7 +4673,9 @@ fn validate_json_value_type(
         Type::ComponentRef { .. } | Type::ComponentRefError(_) => Err(unsupported(
             "component references and their errors cannot be represented as JSON values",
         )),
-        Type::Icon => Err(unsupported("`Icon` values cannot be represented as JSON values")),
+        Type::Icon => Err(unsupported(
+            "`Icon` values cannot be represented as JSON values",
+        )),
         Type::Signal(_) => Err(unsupported("signals cannot be represented as JSON values")),
     }
 }
@@ -4678,6 +4775,7 @@ fn lower_plugin_call(
             nullable_generic_plugin_reads: ctx.nullable_generic_plugin_reads,
             screen_ids: ctx.screen_ids,
             allow_navigation_actions: ctx.allow_navigation_actions,
+            screen_return_type: ctx.screen_return_type,
             source_file: ctx.source_file,
             custom_icons: ctx.custom_icons,
             themes: ctx.themes,
@@ -4878,6 +4976,7 @@ fn lower_plugin_method_call(
             nullable_generic_plugin_reads: ctx.nullable_generic_plugin_reads,
             screen_ids: ctx.screen_ids,
             allow_navigation_actions: ctx.allow_navigation_actions,
+            screen_return_type: ctx.screen_return_type,
             source_file: ctx.source_file,
             custom_icons: ctx.custom_icons,
             themes: ctx.themes,
@@ -5345,6 +5444,7 @@ pub(super) fn infer_expr_type(
                 match (namespace.as_str(), name.as_str()) {
                     ("Locale", "displayName") => Some(Type::Optional(Box::new(Type::String))),
                     ("Locale", "localized") => Some(Type::String),
+                    ("Navigation", "canGoBack") => Some(Type::Bool),
                     ("Regex", "isMatch") => Some(Type::Bool),
                     ("Regex", "matches") => Some(Type::Array(Box::new(Type::String))),
                     ("Regex", "replace") => Some(Type::String),
@@ -6377,6 +6477,9 @@ pub(super) fn lowered_type(expr: &Expr) -> Option<Type> {
         | Expr::NativeCall { return_type, .. }
         | Expr::TimeCall { return_type, .. }
         | Expr::PluginEnumOptionalConstructor { return_type, .. } => Some(return_type.clone()),
+        Expr::NavigationPushForResult { result_type, .. } => {
+            Some(Type::Optional(Box::new(result_type.clone())))
+        }
         Expr::Await(value) | Expr::TryAwait(value) => lowered_type(value),
         Expr::Icon(_) | Expr::IconWith { .. } => Some(Type::Icon),
         Expr::State(_, ty) => Some(ty.clone()),

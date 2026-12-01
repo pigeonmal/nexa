@@ -116,9 +116,12 @@ pub(crate) fn render_node(
         | Node::Direction { .. }
         | Node::OnAppear { .. }
         | Node::OnDisappear { .. }
+        | Node::OnFocus { .. }
+        | Node::OnBlur { .. }
         | Node::OnActive { .. }
         | Node::OnInactive { .. }
-        | Node::OnBackground { .. } => {}
+        | Node::OnBackground { .. }
+        | Node::NavigationTitle(_) => {}
         Node::Layout {
             kind,
             gap,
@@ -202,7 +205,10 @@ pub(crate) fn render_node(
                 out.line_at(depth + 2, format_args!("Group {{"));
                 render_node(child, module, features, depth + 3, out);
                 out.push('\n');
-                out.line_at(depth + 2, format_args!("}}.environment(\\.nexaInToolbar, true)"));
+                out.line_at(
+                    depth + 2,
+                    format_args!("}}.environment(\\.nexaInToolbar, true)"),
+                );
                 out.line_at(depth + 1, format_args!("}}"));
             }
             out.line_at(depth, format_args!("}}"));
@@ -319,6 +325,8 @@ pub(crate) fn render_node(
             fill,
             width_expression,
             height_expression,
+            offset_x_expression,
+            offset_y_expression,
             animation,
             ..
         } => {
@@ -347,10 +355,30 @@ pub(crate) fn render_node(
                     )
                 },
             );
+            let offset = if offset_x_expression.is_some() || offset_y_expression.is_some() {
+                let offset_value = |expression: Option<&nexa_ir::Expr>| {
+                    expression.map_or_else(
+                        || "CGFloat(0)".to_owned(),
+                        |expression| {
+                            format!(
+                                "CGFloat({})",
+                                crate::generator::engine::expressions::expression(expression)
+                            )
+                        },
+                    )
+                };
+                format!(
+                    ".offset(x: {}, y: {})",
+                    offset_value(offset_x_expression.as_ref()),
+                    offset_value(offset_y_expression.as_ref()),
+                )
+            } else {
+                String::new()
+            };
             out.line_at(
                 depth,
                 format_args!(
-                    "{}.fill({}).frame(width: {}, height: {}){}",
+                    "{}.fill({}).frame(width: {}, height: {}){}{}",
                     shape,
                     colors::expression(*fill),
                     width_value,
@@ -381,6 +409,7 @@ pub(crate) fn render_node(
                                 });
                         format!("{width_animation}{height_animation}")
                     }),
+                    offset,
                 ),
             );
         }
@@ -691,11 +720,15 @@ pub(crate) fn render_node(
             destination,
             arguments,
             guard,
+            presentation,
+            detents,
             children,
         } => navigation::render_link(
             *destination,
             arguments,
             guard.as_ref(),
+            *presentation,
+            detents,
             children,
             &scope,
             depth,
@@ -748,6 +781,7 @@ pub(crate) fn render_node(
         ),
         Node::BottomSheet {
             component_ref,
+            is_presented,
             content_sized,
             content_padding,
             corner_radius,
@@ -763,7 +797,8 @@ pub(crate) fn render_node(
             children,
         } => bottom_sheet::render_bottom_sheet(
             bottom_sheet::BottomSheetRenderArgs {
-                component_ref,
+                component_ref: component_ref.as_ref(),
+                is_presented: is_presented.as_deref(),
                 content_sized: *content_sized,
                 content_padding: *content_padding,
                 corner_radius: *corner_radius,
@@ -804,11 +839,17 @@ pub(crate) fn render_node(
         Node::AppBottomBar {
             state,
             tint,
+            hide_when_pushed,
+            reselect_to_root,
+            minimize_on_scroll,
             tabs,
             custom_bar,
         } => bottom_bar::render_app_bottom_bar(
             state,
             tint.as_ref(),
+            *hide_when_pushed,
+            *reselect_to_root,
+            *minimize_on_scroll,
             tabs,
             custom_bar.as_deref(),
             module,
@@ -830,6 +871,39 @@ pub(crate) fn render_node(
             } else {
                 lists::render_virtualized_list(plan, module, features, depth, out);
             }
+        }
+        Node::ForEach {
+            collection,
+            item,
+            index,
+            children,
+        } => {
+            let id = out.next_id();
+            let items_name = format!("nexaForEachItems{id}");
+            let position_name = format!("nexaForEachPosition{id}");
+            let item_name = nexa_codegen::names::state_name(item);
+            let index_name = nexa_codegen::names::state_name(index);
+            out.line_at(
+                depth,
+                format_args!(
+                    "let {items_name} = {}",
+                    crate::generator::engine::expressions::expression(collection)
+                ),
+            );
+            out.line_at(
+                depth,
+                format_args!("ForEach({items_name}.indices, id: \\.self) {{ {position_name} in"),
+            );
+            out.line_at(
+                depth + 1,
+                format_args!("let {item_name} = {items_name}[{position_name}]"),
+            );
+            out.line_at(
+                depth + 1,
+                format_args!("let {index_name}: Int32 = Int32(clamping: {position_name})"),
+            );
+            render_children(children, module, features, depth + 1, out);
+            out.line_at(depth, format_args!("}}"));
         }
         Node::If {
             condition,

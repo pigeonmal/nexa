@@ -308,6 +308,7 @@ mod tests {
                     is_constructor: true,
                 },
                 mutable: false,
+                derived: false,
             }],
             screens: Vec::new(),
             components: Vec::new(),

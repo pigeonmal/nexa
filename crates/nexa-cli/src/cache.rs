@@ -19,7 +19,7 @@ use nexa_syntax::ast::Program;
 //
 // Published as the newest row of `docs/architecture-audit.md`; the
 // `cache_audit_documents_current_version` test fails when the two disagree.
-pub(super) const CACHE_VERSION: &str = "build-v564";
+pub(super) const CACHE_VERSION: &str = "build-v566";
 
 pub(super) fn restore_warnings(entry: &Path, key: &str) -> Result<Option<Vec<String>>, String> {
     let path = cache_directory(entry).join(format!("{key}.warnings"));
@@ -485,11 +485,8 @@ mod tests {
         let icons = project.path().join("assets/icons");
         fs::create_dir_all(icons.join("Brand"))
             .expect("custom icon asset directory should be created");
-        fs::write(
-            &entry,
-            "app Demo { body { Icon(Icons.Brand.heart) } }\n",
-        )
-        .expect("entry source should be written");
+        fs::write(&entry, "app Demo { body { Icon(Icons.Brand.heart) } }\n")
+            .expect("entry source should be written");
         let icon = icons.join("Brand/heart.svg");
         fs::write(
             &icon,

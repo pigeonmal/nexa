@@ -138,6 +138,8 @@ app WelcomeIndicator {
 | `width` | `Float64` | Yes | — | Frame width in logical units. Accepts a numeric expression. |
 | `height` | `Float64` | Yes | — | Frame height in logical units. Accepts a numeric expression. |
 | `fill` | `Color` | Yes | — | Static or adaptive fill color. |
+| `offsetX` | `Float64` | No | `0` | Physical horizontal displacement from the parent's start edge. Affects placement without changing the shape's layout size. |
+| `offsetY` | `Float64` | No | `0` | Vertical displacement from the parent's top edge. Affects placement without changing the shape's layout size. |
 | `animation` | Animation specification | No | No Shape animation | Animates changes to expression-driven dimensions with the authored timing. |
 
 `Shape` has no child block or component-specific dot modifiers. SwiftUI receives a concrete `Capsule`, `Circle`, or `RoundedRectangle`. Compose paints the matching outline inside the measured frame. Without a Shape animation, parent animation behavior follows the native platform.
@@ -850,6 +852,27 @@ app UploadStatus {
 }
 ```
 
+## Native child iteration
+
+`ForEach` creates one native child view for every item in a typed array. Use it
+when each item needs its own layout position or view identity, including
+renderer benchmarks. It eagerly mounts every item; it does not virtualize or
+draw into a canvas.
+
+```nx
+ForEach(orders) { order, index in
+    Text("\(index + 1). \(order.title)")
+}
+```
+
+| Part | Type | Required/default | Behavior |
+|---|---|---|---|
+| Collection | `Array<T>` | Required | The current array determines how many native children are mounted. |
+| `item` binding | `T` | Required | Exposes the current element to the child block. |
+| `index` binding | `Int32` | Required | Exposes the element's current array index. Native identity follows this index; append and remove from the end when existing view identity must remain stable. |
+| Child block | One or more Nexa nodes | Required | Each item renders its own child views. iOS uses SwiftUI `ForEach`; Android uses individual Compose children. |
+| Modifiers | None | — | `ForEach` has no event modifiers. |
+
 ## Repeated data
 
 `FastList` is the virtualized list component. Pass exactly one data source
@@ -1211,7 +1234,8 @@ sheet only when its root is active.
 <!-- nexadoc:begin BOTTOM_SHEET_PARAMETERS -->
 | Parameter | Type | Default | Behavior |
 |---|---|---|---|
-| `ref` | `ComponentRef<BottomSheet>` | Required | Controls presentation through the typed `present()` and `dismiss()` methods |
+| `ref` | `ComponentRef<BottomSheet>` | Omitted | Controls presentation through the typed `present()` and `dismiss()` methods |
+| `isPresented` | mutable `Bool` binding | Omitted | Binds sheet visibility directly to a mutable boolean state without requiring a `ComponentRef` |
 | `contentSized` | `Bool` | `false` | Fits the sheet to its laid-out content; cannot be combined with `detents` or `initialDetent` |
 | `contentPadding` | non-negative `Dp` number | 0 dp | Uniform inset around sheet content; explicit child padding adds to it |
 | `cornerRadius` | non-negative `Dp` number | Platform sheet shape | Sets the top radius on Android and on all supported iOS versions through SwiftUI or UIKit |

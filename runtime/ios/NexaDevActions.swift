@@ -4,6 +4,7 @@ import SwiftUI
 // Internal action-local metadata lets nested task launches inherit the native
 // view that owns them without changing the app or component state scope.
 let nexaDevTaskOwnerLocal = "__nexa_task_owner"
+let nexaDevTaskIDLocal = "__nexa_task_id"
 
 /// Flow control signal for synchronous Nexa dev action execution loops.
 enum NexaDevActionFlow: Equatable {
@@ -29,10 +30,25 @@ private struct NexaDevTaskPayload: @unchecked Sendable {
 
 @MainActor
 extension NexaDevStateStore {
+    private func resolveCommandStackIdentity(
+        _ requested: String?,
+        locals: [String: Any],
+        scope: String
+    ) -> String? {
+        let current = resolveNavigatorId(
+            stackIdentity: locals["__nexa_navigation_stack_identity"] as? String,
+            locals: locals,
+            scope: scope
+        )
+        guard requested == nil || requested?.isEmpty == true || requested == "app/root" else {
+            return requested
+        }
+        return current.isEmpty ? nil : current
+    }
+
     func executeNavigationCommand(_ command: [String: Any], locals: [String: Any], scope: String) {
         if let push = command["Push"] as? [String: Any] {
-            let stackIdentity = (push["navigator"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? locals["__nexa_navigation_stack_identity"] as? String
+            let stackIdentity = resolveCommandStackIdentity(push["navigator"] as? String, locals: locals, scope: scope)
             let route = push["route"] as? String ?? ""
             let arguments = push["arguments"] as? [Any] ?? []
             pushNavigation(
@@ -40,19 +56,19 @@ extension NexaDevStateStore {
                 expressions: arguments,
                 locals: locals,
                 scope: scope,
-                stackIdentity: stackIdentity
+                stackIdentity: stackIdentity,
+                presentation: push["presentation"] as? String ?? "Card",
+                detents: (push["detents"] as? [NSNumber] ?? []).map(\.doubleValue)
             )
         } else if let pop = command["Pop"] as? [String: Any] ?? (command["Pop"] != nil ? [:] : nil) {
-            let stackIdentity = (pop["navigator"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? locals["__nexa_navigation_stack_identity"] as? String
+            let stackIdentity = resolveCommandStackIdentity(pop["navigator"] as? String, locals: locals, scope: scope)
             popNavigation(
                 stackIdentity: stackIdentity,
                 scope: scope,
                 locals: locals
             )
         } else if let popTo = command["PopTo"] as? [String: Any] {
-            let stackIdentity = (popTo["navigator"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? locals["__nexa_navigation_stack_identity"] as? String
+            let stackIdentity = resolveCommandStackIdentity(popTo["navigator"] as? String, locals: locals, scope: scope)
             let entry = popTo["entry"] as? String ?? ""
             let inclusive = popTo["inclusive"] as? Bool ?? false
             popToNavigation(
@@ -63,8 +79,7 @@ extension NexaDevStateStore {
                 locals: locals
             )
         } else if let reset = command["Reset"] as? [String: Any] {
-            let stackIdentity = (reset["navigator"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? locals["__nexa_navigation_stack_identity"] as? String
+            let stackIdentity = resolveCommandStackIdentity(reset["navigator"] as? String, locals: locals, scope: scope)
             let route = reset["route"] as? String ?? ""
             let arguments = reset["arguments"] as? [Any] ?? []
             resetNavigation(
@@ -75,8 +90,7 @@ extension NexaDevStateStore {
                 stackIdentity: stackIdentity
             )
         } else if let replaceTop = command["ReplaceTop"] as? [String: Any] {
-            let stackIdentity = (replaceTop["navigator"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? locals["__nexa_navigation_stack_identity"] as? String
+            let stackIdentity = resolveCommandStackIdentity(replaceTop["navigator"] as? String, locals: locals, scope: scope)
             let route = replaceTop["route"] as? String ?? ""
             let arguments = replaceTop["arguments"] as? [Any] ?? []
             popNavigation(
@@ -91,9 +105,25 @@ extension NexaDevStateStore {
                 scope: scope,
                 stackIdentity: stackIdentity
             )
+        } else if let popCount = command["PopCount"] as? [String: Any] {
+            let stackIdentity = resolveCommandStackIdentity(popCount["navigator"] as? String, locals: locals, scope: scope)
+            let countValue = popCount["count"].map { evaluate($0, locals: locals, scope: scope) }
+            let count = (countValue as? NSNumber)?.intValue ?? 1
+            popNavigation(stackIdentity: stackIdentity, scope: scope, locals: locals, count: count)
+        } else if let popToRoot = command["PopToRoot"] as? [String: Any] ?? (command["PopToRoot"] != nil ? [:] : nil) {
+            let stackIdentity = resolveCommandStackIdentity(popToRoot["navigator"] as? String, locals: locals, scope: scope)
+            popToRootNavigation(stackIdentity: stackIdentity, scope: scope, locals: locals)
+        } else if let popToRoute = command["PopToRoute"] as? [String: Any] {
+            let stackIdentity = resolveCommandStackIdentity(popToRoute["navigator"] as? String, locals: locals, scope: scope)
+            let route = popToRoute["route"] as? String ?? ""
+            popToRouteNavigation(route: route, stackIdentity: stackIdentity, scope: scope, locals: locals)
         } else if let selectTab = command["SelectTab"] as? [String: Any] {
             let tab = selectTab["navigator"] as? String ?? ""
             NotificationCenter.default.post(name: NSNotification.Name("NexaSelectTab"), object: tab)
+        } else if let selectTabIndex = command["SelectTabIndex"] as? [String: Any] {
+            let idxValue = selectTabIndex["index"].map { evaluate($0, locals: locals, scope: scope) }
+            let idx = (idxValue as? NSNumber)?.intValue ?? 0
+            NotificationCenter.default.post(name: NSNotification.Name("NexaSelectTab"), object: String(idx))
         } else if let openExternal = command["OpenExternalRoute"] as? [String: Any] {
             if let uriString = openExternal["uri"] as? String, let url = URL(string: uriString) {
                 UIApplication.shared.open(url)
@@ -125,7 +155,9 @@ extension NexaDevStateStore {
             key = "\(scope)/task/fire-and-forget/\(UUID().uuidString)"
         }
         runtimeTrace("task_start executor=\(executor.lowercased()) scope=\(runtimeTraceScope(scope))")
-        let payload = NexaDevTaskPayload(actions: actions, scope: scope, locals: locals)
+        var taskLocals = locals
+        taskLocals[nexaDevTaskIDLocal] = taskID
+        let payload = NexaDevTaskPayload(actions: actions, scope: scope, locals: taskLocals)
         let task: Task<Void, Never>
         if executor == "Background" {
             task = Task.detached { [weak self, payload] in
@@ -192,11 +224,14 @@ extension NexaDevStateStore {
         }
     }
 
-    func clearNativeTasks(scope: String? = nil) {
+    func clearNativeTasks(scope: String? = nil, preserveNavigationResultWaiters: Bool = false) {
         let prefix = scope.map { "\($0)/task/" }
-        let selected = foregroundTasks.keys.filter { key in
-            guard let prefix else { return true }
-            return key.hasPrefix(prefix)
+        let waitingTaskIDs = preserveNavigationResultWaiters ? navigationResultTaskIDs : []
+        let selected: [String] = foregroundTasks.compactMap { key, task in
+            guard prefix.map({ key.hasPrefix($0) }) ?? true,
+                  !waitingTaskIDs.contains(task.id)
+            else { return nil }
+            return key
         }
         if !selected.isEmpty {
             runtimeTrace("task_cancel scope=\(scope.map { runtimeTraceScope($0) } ?? "all") count=\(selected.count)")
@@ -233,7 +268,9 @@ extension NexaDevStateStore {
                     destination: destination,
                     expressions: navigation["arguments"] as? [Any] ?? [],
                     locals: actionLocals,
-                    scope: scope
+                    scope: scope,
+                    presentation: navigation["presentation"] as? String ?? "Card",
+                    detents: (navigation["detents"] as? [NSNumber] ?? []).map(\.doubleValue)
                 )
                 continue
             }
@@ -246,6 +283,16 @@ extension NexaDevStateStore {
                     stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
                     scope: scope,
                     locals: actionLocals
+                )
+                continue
+            }
+            if let backResult = tagged["NavigationBackWithResult"] as? [String: Any] {
+                let value = backResult["value"].map { evaluate($0, locals: actionLocals, scope: scope) } ?? NSNull()
+                popNavigation(
+                    stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
+                    scope: scope,
+                    locals: actionLocals,
+                    result: value
                 )
                 continue
             }
@@ -794,44 +841,60 @@ extension NexaDevStateStore {
         scope: String,
         locals: [String: Any]
     ) async throws -> NexaDevActionFlow {
+        var actionLocals = locals
         for action in actions {
+            try Task.checkCancellation()
             if let flow = action as? String {
                 if flow == "Break" { return .break }
                 if flow == "Continue" { return .continue }
                 if flow == "NavigationBack" {
                     popNavigation(
-                        stackIdentity: locals["__nexa_navigation_stack_identity"] as? String,
+                        stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
                         scope: scope,
-                        locals: locals
+                        locals: actionLocals
                     )
                 }
                 continue
             }
             guard let tagged = action as? [String: Any] else { continue }
-            if let navigation = tagged["NavigationPush"] as? [String: Any] {
+            if let binding = tagged["Let"] as? [String: Any],
+               let name = binding["name"] as? String,
+               let expression = binding["value"] {
+                actionLocals[name] = try await evaluateAsync(expression, locals: actionLocals, scope: scope)
+            } else if let navigation = tagged["NavigationPush"] as? [String: Any] {
                 let destination = (navigation["destination"] as? NSNumber)?.intValue
                     ?? (navigation["destination"] as? Int)
                     ?? -1
                 pushNavigation(
                     destination: destination,
                     expressions: navigation["arguments"] as? [Any] ?? [],
-                    locals: locals,
-                    scope: scope
+                    locals: actionLocals,
+                    scope: scope,
+                    presentation: navigation["presentation"] as? String ?? "Card",
+                    detents: (navigation["detents"] as? [NSNumber] ?? []).map(\.doubleValue)
                 )
             } else if tagged["NavigationBack"] != nil {
                 popNavigation(
-                    stackIdentity: locals["__nexa_navigation_stack_identity"] as? String,
+                    stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
                     scope: scope,
-                    locals: locals
+                    locals: actionLocals
+                )
+            } else if let backResult = tagged["NavigationBackWithResult"] as? [String: Any] {
+                let value = backResult["value"].map { evaluate($0, locals: actionLocals, scope: scope) } ?? NSNull()
+                popNavigation(
+                    stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
+                    scope: scope,
+                    locals: actionLocals,
+                    result: value
                 )
             } else if let command = tagged["NavigationCommand"] as? [String: Any] {
-                executeNavigationCommand(command, locals: locals, scope: scope)
+                executeNavigationCommand(command, locals: actionLocals, scope: scope)
             } else if let tryCatch = tagged["TryCatch"] as? [String: Any] {
                 do {
                     let flow = try await performAsync(
                         tryCatch["body"] as? [Any] ?? [],
                         scope: scope,
-                        locals: locals
+                        locals: actionLocals
                     )
                     if flow != .normal { return flow }
                 } catch is CancellationError {
@@ -842,11 +905,11 @@ extension NexaDevStateStore {
                            failure,
                            arms: tryCatch["error_catches"] as? [Any] ?? [],
                            scope: scope,
-                           locals: locals
+                           locals: actionLocals
                        ) {
                         if flow != .normal { return flow }
                     } else if let catchBody = tryCatch["catch_body"] as? [Any] {
-                        let flow = try await performAsync(catchBody, scope: scope, locals: locals)
+                        let flow = try await performAsync(catchBody, scope: scope, locals: actionLocals)
                         if flow != .normal { return flow }
                     } else {
                         NSLog("NexaDevRuntime async dev action failed: %@", String(describing: error))
@@ -856,28 +919,28 @@ extension NexaDevStateStore {
             } else if let assignment = tagged["Assign"] as? [String: Any],
                let name = assignment["name"] as? String,
                let expression = assignment["value"] {
-                let value = try await evaluateAsync(expression, locals: locals, scope: scope)
+                let value = try await evaluateAsync(expression, locals: actionLocals, scope: scope)
                 setValue(name, value: value, scope: scope)
             } else if let assignment = tagged["NativePropertyAssign"] as? [String: Any],
                       let receiverExpression = assignment["receiver"],
                       let property = assignment["property"] as? String,
                       let valueExpression = assignment["value"] {
-                let receiver = try await evaluateAsync(receiverExpression, locals: locals, scope: scope)
-                let value = try await evaluateAsync(valueExpression, locals: locals, scope: scope)
+                let receiver = try await evaluateAsync(receiverExpression, locals: actionLocals, scope: scope)
+                let value = try await evaluateAsync(valueExpression, locals: actionLocals, scope: scope)
                 if !NexaDevPluginBridge.writeInstanceProperty(receiver: receiver, property: property, value: value) {
                     NSLog("NexaDevRuntime: native property write is unsupported: %@", property)
                 }
             } else if let subscription = tagged["NativeEventSubscribe"] as? [String: Any],
                       let receiverExpression = subscription["receiver"],
                       let property = subscription["property"] as? String {
-                let receiver = try await evaluateAsync(receiverExpression, locals: locals, scope: scope)
+                let receiver = try await evaluateAsync(receiverExpression, locals: actionLocals, scope: scope)
                 if !subscribeNativeEvent(
                     receiver: receiver,
                     property: property,
                     subscription["actions"] as? [Any] ?? [],
                     parameters: subscription["parameters"] as? [String] ?? [],
                     scope: scope,
-                    locals: locals
+                    locals: actionLocals
                 ) {
                     NSLog("NexaDevRuntime: native event subscription is unsupported: %@", property)
                 }
@@ -887,7 +950,7 @@ extension NexaDevStateStore {
                     parameter: parameter,
                     actions: subscription["actions"] as? [Any] ?? [],
                     scope: scope,
-                    locals: locals
+                    locals: actionLocals
                 )
             } else if let task = tagged["TaskLaunch"] as? [String: Any] {
                 launchNativeTask(
@@ -895,8 +958,8 @@ extension NexaDevStateStore {
                     executor: task["executor"] as? String ?? "Main",
                     actions: task["actions"] as? [Any] ?? [],
                     scope: scope,
-                    locals: locals,
-                    owner: locals[nexaDevTaskOwnerLocal] as? String
+                    locals: actionLocals,
+                    owner: actionLocals[nexaDevTaskOwnerLocal] as? String
                 )
             } else if let task = tagged["TaskCancel"] as? [String: Any],
                       let handle = task["handle"] as? String {
@@ -906,27 +969,27 @@ extension NexaDevStateStore {
                 let targets = animated["animated_states"] as? [String] ?? []
                 let flow: NexaDevActionFlow
                 if targets.isEmpty {
-                    flow = performActions(actions, scope: scope, locals: locals)
+                    flow = performActions(actions, scope: scope, locals: actionLocals)
                 } else {
                     flow = withAnimation(nexaDevAnimation(animated["animation"])) {
-                        performActions(actions, scope: scope, locals: locals)
+                        performActions(actions, scope: scope, locals: actionLocals)
                     }
                 }
                 if flow != .normal { return flow }
             } else if let branch = tagged["If"] as? [String: Any],
                       let condition = branch["condition"] {
-                let value = try await evaluateAsync(condition, locals: locals, scope: scope)
+                let value = try await evaluateAsync(condition, locals: actionLocals, scope: scope)
                 let selected = truthy(value)
                     ? branch["then_branch"] as? [Any]
                     : branch["else_branch"] as? [Any]
-                let flow = try await performAsync(selected ?? [], scope: scope, locals: locals)
+                let flow = try await performAsync(selected ?? [], scope: scope, locals: actionLocals)
                 if flow != .normal { return flow }
             } else if let expression = tagged["Expression"] {
-                _ = try await evaluateAsync(expression, locals: locals, scope: scope)
+                _ = try await evaluateAsync(expression, locals: actionLocals, scope: scope)
             } else if let loop = tagged["For"] as? [String: Any],
                       let name = loop["name"] as? String,
                       let iterableExpression = loop["iterable"] {
-                let evaluated = try await evaluateAsync(iterableExpression, locals: locals, scope: scope)
+                let evaluated = try await evaluateAsync(iterableExpression, locals: actionLocals, scope: scope)
                 let items: [Any]
                 if let array = evaluated as? [Any] {
                     items = array
@@ -936,7 +999,7 @@ extension NexaDevStateStore {
                     items = []
                 }
                 iterationLoop: for item in items {
-                    var iterationLocals = locals
+                    var iterationLocals = actionLocals
                     iterationLocals[name] = item
                     switch try await performAsync(
                         loop["body"] as? [Any] ?? [],
@@ -951,9 +1014,9 @@ extension NexaDevStateStore {
                       let keyName = loop["key_name"] as? String,
                       let valueName = loop["value_name"] as? String,
                       let iterableExpression = loop["iterable"],
-                      let map = try await evaluateAsync(iterableExpression, locals: locals, scope: scope) as? [String: Any] {
+                      let map = try await evaluateAsync(iterableExpression, locals: actionLocals, scope: scope) as? [String: Any] {
                 iterationLoop: for key in map.keys.sorted() {
-                    var iterationLocals = locals
+                    var iterationLocals = actionLocals
                     iterationLocals[keyName] = key
                     iterationLocals[valueName] = map[key] ?? NSNull()
                     switch try await performAsync(
@@ -967,11 +1030,11 @@ extension NexaDevStateStore {
                 }
             } else if let loop = tagged["While"] as? [String: Any], let condition = loop["condition"] {
                 iterationLoop: for _ in 0..<10_000 {
-                    guard truthy(try await evaluateAsync(condition, locals: locals, scope: scope)) else { break }
+                    guard truthy(try await evaluateAsync(condition, locals: actionLocals, scope: scope)) else { break }
                     switch try await performAsync(
                         loop["body"] as? [Any] ?? [],
                         scope: scope,
-                        locals: locals
+                        locals: actionLocals
                     ) {
                     case .break: break iterationLoop
                     case .continue, .normal: continue
@@ -981,7 +1044,7 @@ extension NexaDevStateStore {
                       let name = mutation["name"] as? String {
                 var arguments: [Any] = []
                 for argument in mutation["arguments"] as? [Any] ?? [] {
-                    arguments.append(try await evaluateAsync(argument, locals: locals, scope: scope))
+                    arguments.append(try await evaluateAsync(argument, locals: actionLocals, scope: scope))
                 }
                 applyCollectionMutation(mutation, name: name, scope: scope, arguments: arguments)
             } else if tagged["Break"] != nil {

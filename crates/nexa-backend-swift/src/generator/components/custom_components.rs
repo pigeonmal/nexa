@@ -235,6 +235,11 @@ fn render_component(
     }
     if features.component_uses_navigation(&component.name) {
         out.push_str("    @Environment(\\.nexaNavigationPath) private var nexaNavigationPath\n");
+        out.push_str("    @Environment(\\.nexaPresentSheet) private var nexaPresentSheet\n");
+        out.push_str(
+            "    @Environment(\\.nexaPresentFullScreen) private var nexaPresentFullScreen\n",
+        );
+        out.push_str("    @Environment(\\.nexaModalDismiss) private var nexaModalDismiss\n");
     }
 
     if !component.parameters.is_empty()

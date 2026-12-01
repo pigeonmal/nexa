@@ -561,21 +561,30 @@ fn serve_client(
     };
 
     let revision = module.revision.clone();
-    let initial = [
-        ServerMessage::Welcome {
-            protocol_version: PROTOCOL_VERSION,
-            revision: revision.clone(),
-        },
-        ServerMessage::FullModule {
-            revision,
-            module: Box::new(module),
-        },
-    ];
-    for message in initial {
-        if send(&mut websocket, &message).is_err() {
-            unregister(&state, client_id);
-            return;
-        }
+    let welcome = ServerMessage::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        revision: revision.clone(),
+    };
+    if send(&mut websocket, &welcome).is_err() {
+        unregister(&state, client_id);
+        return;
+    }
+    // The runtime arms a frame fence only after receiving this message. Send
+    // it before the initial module so the first rendered revision can release
+    // the fence just like subsequent hot-reload updates do.
+    if frame_fence_enabled
+        && send(&mut websocket, &ServerMessage::FrameFence { enabled: true }).is_err()
+    {
+        unregister(&state, client_id);
+        return;
+    }
+    let initial = ServerMessage::FullModule {
+        revision,
+        module: Box::new(module),
+    };
+    if send(&mut websocket, &initial).is_err() {
+        unregister(&state, client_id);
+        return;
     }
     if performance_overlay_enabled
         && send(
@@ -593,12 +602,6 @@ fn serve_client(
             &ServerMessage::RuntimeTrace { enabled: true },
         )
         .is_err()
-    {
-        unregister(&state, client_id);
-        return;
-    }
-    if frame_fence_enabled
-        && send(&mut websocket, &ServerMessage::FrameFence { enabled: true }).is_err()
     {
         unregister(&state, client_id);
         return;

@@ -31,6 +31,57 @@ class NexaDevPatchTest {
         assertEquals("Gilroy", JSONObject().put("font_family", "Gilroy").nexaDevOptionalString("font_family"))
     }
 
+    @Test
+    fun navigationScreenScopesFallBackToAppStateUnlessTheyOwnTheName() {
+        val routeScope = "navigator/root/entry/route-1/screen/LifecycleCases"
+
+        assertEquals("app/state/appActivations", nexaDevStateStorageKey("appActivations", routeScope, false))
+        assertEquals("$routeScope/state/appearances", nexaDevStateStorageKey("appearances", routeScope, true))
+        assertEquals("app/state/appActivations", nexaDevStateStorageKey("appActivations", "screen/LifecycleCases", false))
+        assertEquals("component/LifecycleCases/state/local", nexaDevStateStorageKey("local", "component/LifecycleCases", false))
+    }
+
+    @Test
+    fun rootNavigationCommandsResolveToTheActiveNativeStack() {
+        val locals = mapOf("__nexa_navigation_stack_identity" to "app/root/Catalog")
+
+        assertEquals(
+            "app/root/Catalog",
+            resolveNavigationCommandNavigatorId("app/root", locals, "screen/Catalog"),
+        )
+        assertEquals(
+            "app/root/Catalog",
+            resolveNavigationCommandNavigatorId(null, locals, "screen/Catalog"),
+        )
+        assertEquals(
+            "tab/Orders",
+            resolveNavigationCommandNavigatorId("tab/Orders", locals, "screen/Catalog"),
+        )
+    }
+
+    @Test
+    fun navigationRouteObjectsRestoreStructFieldsAndNestedCollections() {
+        val encoded = JSONObject().put(
+            "payload",
+            nexaDevRouteJsonValue(
+                mapOf(
+                    "id" to 7,
+                    "title" to "Route payload",
+                    "items" to listOf(mapOf("name" to "Nested")),
+                    "optional" to JSONObject.NULL,
+                ),
+            ),
+        ).toString()
+        val serializedPayload = JSONObject(encoded).opt("payload")
+        assertTrue(serializedPayload is JSONObject)
+        val routeValue = nexaDevRouteValue(serializedPayload) as Map<*, *>
+
+        assertEquals(7, routeValue["id"])
+        assertEquals("Route payload", routeValue["title"])
+        assertEquals("Nested", (routeValue["items"] as List<*>).single().let { it as Map<*, *> }["name"])
+        assertSame(JSONObject.NULL, routeValue["optional"])
+    }
+
     private fun module(
         body: String = "[]",
         screens: String = "[]",
@@ -159,7 +210,17 @@ class NexaDevPatchTest {
         val base = module(body = """[{"Text":{"text":"x"}}]""")
         assertNull(NexaDevJsonPatch.prepare(base, operations("""{"op":"remove","path":"/missing"}""")))
         assertNull(NexaDevJsonPatch.prepare(base, operations("""{"op":"set","path":"/body/4/Text/text","value":"a"}""")))
-        assertNull(NexaDevJsonPatch.prepare(base, operations("""{"op":"remove","path":"/body/0"}""")))
+    }
+
+    @Test
+    fun validArrayRemovalProducesAnEmptyBody() {
+        val base = module(body = """[{"Text":{"text":"x"}}]""")
+        val prepared = NexaDevJsonPatch.prepare(
+            base,
+            operations("""{"op":"remove","path":"/body/0"}"""),
+        )
+
+        assertEquals(0, prepared?.candidate?.getJSONArray("body")?.length())
     }
 
     @Test

@@ -66,6 +66,11 @@
         "android": "covered"
       },
       {
+        "name": "NavigationBackWithResult",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
         "name": "NavigationCommand",
         "ios": "covered",
         "android": "covered"
@@ -807,6 +812,16 @@
         "android": "covered"
       },
       {
+        "name": "NavigationCanGoBack",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "NavigationPushForResult",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
         "name": "NetworkFetch",
         "ios": "covered",
         "android": "covered"
@@ -1219,6 +1234,23 @@
         "android": "covered"
       }
     ],
+    "NavigationPresentation": [
+      {
+        "name": "Card",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Sheet",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "FullScreen",
+        "ios": "covered",
+        "android": "covered"
+      }
+    ],
     "NavigationTitleMode": [
       {
         "name": "Inline",
@@ -1259,6 +1291,21 @@
       },
       {
         "name": "OnDisappear",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "OnFocus",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "OnBlur",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "NavigationTitle",
         "ios": "covered",
         "android": "covered"
       },
@@ -1454,6 +1501,11 @@
       },
       {
         "name": "FastList",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "ForEach",
         "ios": "covered",
         "android": "covered"
       },

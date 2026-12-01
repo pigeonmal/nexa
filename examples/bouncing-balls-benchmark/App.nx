@@ -1,0 +1,167 @@
+import "components/BallField.nx"
+
+struct Ball {
+    x: Float64,
+    y: Float64,
+    velocityX: Float64,
+    velocityY: Float64,
+    diameter: Float64,
+    colorIndex: Int32,
+}
+
+fn makeBall(index: Int32, x: Float64, y: Float64) -> Ball {
+    let colorIndex = index % 6
+    let diameter = colorIndex == 2 ? 18.0 : colorIndex == 5 ? 30.0 : 25.0
+    let velocityX = colorIndex % 2 == 0 ? 1.4 : -1.25
+    let velocityY = colorIndex % 3 == 0 ? 1.6 : -1.15
+    return Ball(x, y, velocityX, velocityY, diameter, colorIndex)
+}
+
+fn nextSpawnX(x: Float64, arenaWidth: Float64, index: Int32) -> Float64 {
+    let spacing = index % 6 == 0 ? 31.0 : index % 6 == 1 ? 47.0 : index % 6 == 2 ? 38.0 : index % 6 == 3 ? 53.0 : index % 6 == 4 ? 34.0 : 43.0
+    let next = x + spacing
+    return next >= arenaWidth - 28.0 ? 12.0 : next
+}
+
+fn nextSpawnY(y: Float64, arenaHeight: Float64, topInset: Float64, index: Int32) -> Float64 {
+    let spacing = index % 5 == 0 ? 17.0 : index % 5 == 1 ? 39.0 : index % 5 == 2 ? 28.0 : index % 5 == 3 ? 46.0 : 23.0
+    let next = y + spacing
+    return next >= arenaHeight - 80.0 ? topInset + 52.0 : next
+}
+
+fn advanceBall(ball: Ball, arenaWidth: Float64, arenaHeight: Float64, speed: Float64) -> Ball {
+    let reachesLeftOrRight = ball.x + ball.velocityX * speed <= 0.0 || ball.x + ball.velocityX * speed >= arenaWidth - ball.diameter
+    let reachesTopOrBottom = ball.y + ball.velocityY * speed <= 0.0 || ball.y + ball.velocityY * speed >= arenaHeight - ball.diameter
+    let velocityX = reachesLeftOrRight ? 0.0 - ball.velocityX : ball.velocityX
+    let velocityY = reachesTopOrBottom ? 0.0 - ball.velocityY : ball.velocityY
+    let nextX = ball.x + velocityX * speed
+    let nextY = ball.y + velocityY * speed
+    let x = nextX < 0.0 ? 0.0 : nextX > arenaWidth - ball.diameter ? arenaWidth - ball.diameter : nextX
+    let y = nextY < 0.0 ? 0.0 : nextY > arenaHeight - ball.diameter ? arenaHeight - ball.diameter : nextY
+    return Ball(x, y, velocityX, velocityY, ball.diameter, ball.colorIndex)
+}
+
+component BenchmarkScreen(arenaWidth: Float64, arenaHeight: Float64, topInset: Float64) {
+    state balls: Array<Ball> = []
+    state spawnX: Float64 = 12.0
+    state spawnY: Float64 = 108.0
+    state speedPreset: String = "1×"
+    state speedOptions: Array<String> = ["0.75×", "1×", "1.5×"]
+    state isRunning: Bool = true
+    state motionTask: TaskHandle? = null
+    state isMounted: Bool = true
+    derived speedMultiplier: Float64 = speedPreset == "0.75×" ? 0.75 : speedPreset == "1.5×" ? 1.5 : 1.0
+
+    body {
+        OnAppear {
+            isMounted = true
+            if balls.count == 0 {
+                for index in 0..<100 {
+                    balls.append(makeBall(index, spawnX, spawnY))
+                    spawnX = nextSpawnX(spawnX, arenaWidth, index)
+                    spawnY = nextSpawnY(spawnY, arenaHeight, topInset, index)
+                }
+            }
+            Task.launch(handle: motionTask, executor: TaskExecutor.Main) {
+                while isMounted {
+                    try {
+                        await Time.sleep(milliseconds: 16)
+                    } catch {
+                        isMounted = false
+                    }
+                    if isMounted && isRunning {
+                        balls = balls.map { ball -> advanceBall(ball, arenaWidth, arenaHeight, speedMultiplier) }
+                    }
+                }
+            }
+        }
+
+        OnDisappear {
+            isMounted = false
+            Task.cancel(handle: motionTask)
+        }
+
+        Stack(width: Fill, height: Fill, alignment: Start, background: "#F2F4F7") {
+            BallField(balls: balls)
+
+            Column(
+                width: Fill,
+                height: Fill,
+                gap: 12,
+                padding: Insets(top: topInset + 12, leading: 18, trailing: 18, bottom: SystemInsets.bottom + 12),
+                zIndex: 10
+            ) {
+                Row(width: Fill, alignment: Center, background: "#F2F4F7") {
+                    Column(gap: 3) {
+                        Text("NEXA · NATIVE RENDERING", fontSize: 10, fontWeight: Semibold, letterSpacing: 1.3, color: "#81796F")
+                        Text("Bouncing Balls", fontSize: 28, fontWeight: Bold, color: "#20242E")
+                    }
+                    Spacer()
+                    Button(isRunning ? "Pause" : "Resume", style: BorderedProminent, tint: "#6750A4") {
+                        isRunning = !isRunning
+                    }
+                }
+
+                Spacer()
+
+                Column(width: Fill, gap: 10, background: "#F2F4F7") {
+                    Row(alignment: Center) {
+                        Column(gap: 2) {
+                            Text("\(balls.count)", fontSize: 24, fontWeight: Bold, color: "#20242E")
+                            Text("LIVE CIRCLE VIEWS", fontSize: 10, fontWeight: Semibold, letterSpacing: 1.1, color: "#81796F")
+                        }
+                        Spacer()
+                    }
+
+                    Row(gap: 6, alignment: Center) {
+                        Button("−100", style: Bordered, size: Small, accessibilityLabel: "Remove 100 balls") {
+                            let originalCount = balls.count
+                            let removeCount = originalCount < 100 ? originalCount : 100
+                            for removalIndex in 0..<removeCount {
+                                balls.remove(originalCount - removalIndex - 1)
+                            }
+                        }
+                        Button("−50", style: Bordered, size: Small, accessibilityLabel: "Remove 50 balls") {
+                            let originalCount = balls.count
+                            let removeCount = originalCount < 50 ? originalCount : 50
+                            for removalIndex in 0..<removeCount {
+                                balls.remove(originalCount - removalIndex - 1)
+                            }
+                        }
+                        Spacer()
+                        Button("+50", style: Bordered, size: Small, accessibilityLabel: "Add 50 balls") {
+                            let firstIndex = balls.count
+                            for step in 0..<50 {
+                                let index = firstIndex + step
+                                balls.append(makeBall(index, spawnX, spawnY))
+                                spawnX = nextSpawnX(spawnX, arenaWidth, index)
+                                spawnY = nextSpawnY(spawnY, arenaHeight, topInset, index)
+                            }
+                        }
+                        Button("+100", style: Bordered, size: Small, accessibilityLabel: "Add 100 balls") {
+                            let firstIndex = balls.count
+                            for step in 0..<100 {
+                                let index = firstIndex + step
+                                balls.append(makeBall(index, spawnX, spawnY))
+                                spawnX = nextSpawnX(spawnX, arenaWidth, index)
+                                spawnY = nextSpawnY(spawnY, arenaHeight, topInset, index)
+                            }
+                        }
+                    }
+
+                    SegmentedControl(items: speedOptions, selected: speedPreset)
+                }
+            }
+        }
+    }
+}
+
+app BouncingBallsBenchmark {
+    body {
+        BenchmarkScreen(
+            arenaWidth: Layout.screenWidth,
+            arenaHeight: Layout.screenHeight,
+            topInset: SystemInsets.top,
+        )
+    }
+}

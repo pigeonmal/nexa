@@ -1303,7 +1303,10 @@ mod tests {
             .nth(1)
             .and_then(|source| source.split("\n@Composable\n").next())
             .expect("find DevRuntime view style modifier helper");
-        assert!(renderer.contains("nexaDevApplyViewStyleModifier(modifier, style, store, locals, scope)"));
+        assert!(
+            renderer
+                .contains("nexaDevApplyViewStyleModifier(modifier, style, store, locals, scope)")
+        );
 
         assert!(layout.contains(
             ".wrapContentHeight(LocalNexaLayoutOverflowAlignment.current, unbounded = true)"
@@ -1869,8 +1872,8 @@ mod tests {
         assert!(output.contains("title = null,"));
         assert!(output.contains("footer = \"ToDoList v1.0.0 (1)\","));
         assert!(output.contains("NexaFormRowPrimitive(minHeight = 50f, horizontalInset = 16f) {"));
-        assert!(output.contains("fullWidth = true,"));
-        assert!(output.contains("leadingContent = true,"));
+        assert!(output.contains("fullWidth = false,"));
+        assert!(!output.contains("leadingContent ="));
         assert_eq!(
             output
                 .as_str()

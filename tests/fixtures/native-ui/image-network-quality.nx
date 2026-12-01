@@ -14,7 +14,7 @@ app ImageNetworkQuality {
             }.sectionHeader {
                 Text(sectionItems[0])
                 Text("Library group $section")
-            }.swipeActions {
+            }.swipeActions { item in
                 Button("Select") { selected = item }
             }
             Text(selected)
