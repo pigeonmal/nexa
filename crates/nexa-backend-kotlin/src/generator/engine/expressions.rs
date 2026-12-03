@@ -1,8 +1,9 @@
 use nexa_codegen::names::{function_name, state_name};
 use nexa_ir::{
-    ArithmeticOp, BinaryOp, CollectionTransform, CollectionUtilityKind, Expr, InterpolatedPart,
-    LogMethod, MemberKind, NetworkRequest, NumericType, PermissionOpKind, PluginCodec, TimeMethod,
-    TuplePosition, Type, adaptive_layout::LayoutEdge,
+    ArithmeticOp, BinaryOp, BoolExpression, CollectionTransform, CollectionUtilityKind, Expr,
+    Float64Expression, Int64Expression, IntExpression, InterpolatedPart, LogMethod, MemberKind,
+    NetworkRequest, NumberExpression, NumericType, PermissionOpKind, PluginCodec, StringExpression,
+    TimeMethod, TuplePosition, Type, adaptive_layout::LayoutEdge,
 };
 
 use super::utils::{kotlin_string, kotlin_string_content};
@@ -26,6 +27,63 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
 
 pub(crate) fn expression(expr: &Expr) -> String {
     expression_with_locals(expr, &[])
+}
+
+pub(crate) fn property_number_expression(value: &NumberExpression) -> String {
+    match value {
+        NumberExpression::Static(value) => crate::generator::utils::number(*value),
+        NumberExpression::Dynamic(value_expr) => {
+            format!("({}).toFloat()", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_f64_expression(value: &Float64Expression) -> String {
+    match value {
+        Float64Expression::Static(value) => {
+            let formatted = value.to_string();
+            if formatted.contains(['.', 'e', 'E']) {
+                formatted
+            } else {
+                format!("{formatted}.0")
+            }
+        }
+        Float64Expression::Dynamic(value_expr) => {
+            format!("({}).toDouble()", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_int_expression(value: &IntExpression) -> String {
+    match value {
+        IntExpression::Static(value) => value.to_string(),
+        IntExpression::Dynamic(value_expr) => {
+            format!("({}).toInt()", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_int64_expression(value: &Int64Expression) -> String {
+    match value {
+        Int64Expression::Static(value) => format!("{value}L"),
+        Int64Expression::Dynamic(value_expr) => {
+            format!("({}).toLong()", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_bool_expression(value: &BoolExpression) -> String {
+    match value {
+        BoolExpression::Static(value) => value.to_string(),
+        BoolExpression::Dynamic(value_expr) => expression(value_expr),
+    }
+}
+
+pub(crate) fn property_string_expression(value: &StringExpression) -> String {
+    match value {
+        StringExpression::Static(value) => kotlin_string(value),
+        StringExpression::Dynamic(value_expr) => expression(value_expr),
+    }
 }
 
 fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
@@ -104,6 +162,7 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             }
         ),
         Expr::Number { raw, ty } => kotlin_number(raw, *ty),
+        Expr::Local(name, _) => name.clone(),
         Expr::State(name, _) if locals.iter().any(|local| local == name) => name.clone(),
         Expr::State(name, _) => match name.split_once("::") {
             Some((class, property)) => format!(
@@ -342,6 +401,26 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             render(then_value),
             render(else_value)
         ),
+        Expr::Selection {
+            value,
+            cases,
+            else_value,
+            ..
+        } => {
+            let mut output = format!("(when ({}) {{", render(value));
+            for case in cases {
+                output.push_str(&format!(
+                    " {} -> {}",
+                    render(&case.value),
+                    render(&case.result)
+                ));
+            }
+            if let Some(else_value) = else_value {
+                output.push_str(&format!(" else -> {}", render(else_value)));
+            }
+            output.push_str(" })");
+            output
+        }
         Expr::TimeCall {
             method, arguments, ..
         } => time_call(*method, arguments, locals),
@@ -493,10 +572,7 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
                 args.push(format!("description = {}", kotlin_string(description)));
             }
             if let Some(size) = size {
-                args.push(format!(
-                    "size = {}.dp",
-                    crate::generator::engine::utils::number(*size)
-                ));
+                args.push(format!("size = {}.dp", property_number_expression(size)));
             }
             if let Some(color) = color {
                 args.push(format!(

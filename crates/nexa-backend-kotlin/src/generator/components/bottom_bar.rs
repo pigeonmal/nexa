@@ -372,8 +372,10 @@ pub(crate) fn render_app_bottom_bar(
             format!("\"tab_{i}\""),
             format!("\"tab{i}\""),
         ];
-        if !tab.label.is_empty() {
-            let clean_label = tab.label.to_lowercase().replace(' ', "_");
+        if let Some(static_label) = tab.label.as_static()
+            && !static_label.is_empty()
+        {
+            let clean_label = static_label.to_lowercase().replace(' ', "_");
             patterns.push(format!("\"{clean_label}\""));
             patterns.push(format!("\"tab_{clean_label}\""));
         }
@@ -429,7 +431,7 @@ pub(crate) fn render_app_bottom_bar(
                 format!("{selected} = {}", tab.index)
             };
             let badge_name = format!("nexaTabBadge{}", tab.index);
-            if let Some(badge_expr) = &tab.badge_expr {
+            if let Some(badge_expr) = tab.badge.as_ref().and_then(nexa_ir::StringExpression::dynamic_expr) {
                 let expr_str = crate::generator::expressions::expression(badge_expr);
                 out.line_at(
                     content_depth + 2,
@@ -454,30 +456,35 @@ pub(crate) fn render_app_bottom_bar(
             } else {
                 out.line_at(depth + 3, format_args!("Spacer(Modifier.size(24.dp))"));
             }
-            let label_expr_code = if let Some(expr) = &tab.label_expr {
-                crate::generator::expressions::expression(expr)
-            } else {
-                format!(
+            let label_expr_code = match &tab.label {
+                nexa_ir::StringExpression::Static(label) => format!(
                     "stringResource(R.string.{})",
-                    nexa_codegen::names::localization_resource_name(&tab.label)
-                )
+                    nexa_codegen::names::localization_resource_name(label)
+                ),
+                nexa_ir::StringExpression::Dynamic(expr) => {
+                    crate::generator::expressions::expression(expr)
+                }
             };
             out.line_at(
                 content_depth + 2,
                 format_args!("}}, label = {{ Text({label_expr_code}) }},"),
             );
-            if tab.badge_expr.is_some() {
-                out.line_at(
-                    content_depth + 2,
-                    format_args!(
-                        "badge = if ({badge_name}.isNullOrEmpty()) null else ({{ androidx.compose.material3.Badge {{ Text({badge_name}) }} }}),"
-                    ),
-                );
-            } else if let Some(badge) = &tab.badge {
-                out.line_at(
-                    content_depth + 2,
-                    format_args!("badge = {{ Badge {{ Text({}) }} }},", kotlin_string(badge)),
-                );
+            match &tab.badge {
+                Some(nexa_ir::StringExpression::Dynamic(_)) => {
+                    out.line_at(
+                        content_depth + 2,
+                        format_args!(
+                            "badge = if ({badge_name}.isNullOrEmpty()) null else ({{ androidx.compose.material3.Badge {{ Text({badge_name}) }} }}),"
+                        ),
+                    );
+                }
+                Some(nexa_ir::StringExpression::Static(badge)) => {
+                    out.line_at(
+                        content_depth + 2,
+                        format_args!("badge = {{ Badge {{ Text({}) }} }},", kotlin_string(badge)),
+                    );
+                }
+                None => {}
             }
             out.line_at(content_depth + 2, format_args!("alwaysShowLabel = true,"));
             out.line_at(content_depth + 2, format_args!("colors = {item_colors},"));
@@ -1059,12 +1066,10 @@ mod tests {
     fn large_navigation_title_collapses_and_centers_as_content_scrolls() {
         let tab = BottomBarTab {
             index: 0,
-            label: "Today".to_owned(),
-            label_expr: None,
+            label: "Today".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: None,
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::LocalizedText {
@@ -1077,7 +1082,7 @@ mod tests {
                 alignment: None,
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -1131,12 +1136,10 @@ mod tests {
     fn inline_navigation_title_uses_the_shared_material_title_system() {
         let tab = BottomBarTab {
             index: 2,
-            label: "Inbox".to_owned(),
-            label_expr: None,
+            label: "Inbox".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: None,
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::LocalizedText {
@@ -1149,7 +1152,7 @@ mod tests {
                 alignment: None,
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -1185,12 +1188,10 @@ mod tests {
     fn trailing_tab_actions_keep_the_native_centered_title_alignment() {
         let tab = BottomBarTab {
             index: 0,
-            label: "Inbox".to_owned(),
-            label_expr: None,
+            label: "Inbox".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: None,
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::LocalizedText {
@@ -1203,7 +1204,7 @@ mod tests {
                 alignment: None,
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -1256,12 +1257,10 @@ mod tests {
         });
         let tab = BottomBarTab {
             index: 0,
-            label: "Inbox".to_owned(),
-            label_expr: None,
+            label: "Inbox".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: None,
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::LocalizedText {
@@ -1274,7 +1273,7 @@ mod tests {
                 alignment: None,
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -1320,12 +1319,10 @@ mod tests {
     fn toolbar_picker_wraps_content_instead_of_consuming_the_actions_slot() {
         let tab = BottomBarTab {
             index: 0,
-            label: "Today".to_owned(),
-            label_expr: None,
+            label: "Today".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: None,
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::LocalizedText {
@@ -1338,7 +1335,7 @@ mod tests {
                 alignment: None,
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -1393,12 +1390,10 @@ mod tests {
     fn form_tab_extends_grouped_surface_behind_navigation_title() {
         let tab = BottomBarTab {
             index: 3,
-            label: "Settings".to_owned(),
-            label_expr: None,
+            label: "Settings".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: None,
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::String("Settings".to_owned().to_owned())),
@@ -1407,7 +1402,7 @@ mod tests {
                 alignment: None,
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -1456,12 +1451,10 @@ mod tests {
     fn searchable_tab_uses_the_shared_text_input_renderer() {
         let tab = BottomBarTab {
             index: 4,
-            label: "Search".to_owned(),
-            label_expr: None,
+            label: "Search".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: Some("search".to_owned()),
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::String("Search".to_owned().to_owned())),
@@ -1472,7 +1465,7 @@ mod tests {
                 search_prompt: Some(nexa_ir::Expr::String(
                     "Search tasks...".to_owned().to_owned(),
                 )),
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -1566,12 +1559,10 @@ mod tests {
     fn custom_tab_bar_keeps_real_destinations_and_omits_adaptive_chrome() {
         let tab = BottomBarTab {
             index: 0,
-            label: "Home".to_owned(),
-            label_expr: None,
+            label: "Home".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: None,
             navigation_title: None,
             children: vec![Node::Text {
@@ -1639,15 +1630,13 @@ mod tests {
     fn dynamic_tab_badges_emit_a_composable_badge_slot() {
         let tab = BottomBarTab {
             index: 2,
-            label: "Inbox".to_owned(),
-            label_expr: None,
+            label: "Inbox".to_owned().into(),
             comment: None,
             icon: None,
-            badge: None,
-            badge_expr: Some(Expr::State(
+            badge: Some(nexa_ir::StringExpression::Dynamic(Box::new(Expr::State(
                 "inboxBadge".to_owned(),
                 Type::Optional(Box::new(Type::String)),
-            )),
+            )))),
             role: None,
             navigation_title: None,
             children: Vec::new(),

@@ -462,8 +462,10 @@ fn render_app_tab_navigation_modifiers(
             format!("\"tab_{i}\""),
             format!("\"tab{i}\""),
         ];
-        if !tab.label.is_empty() {
-            let clean_label = tab.label.to_lowercase().replace(' ', "_");
+        if let Some(static_label) = tab.label.as_static()
+            && !static_label.is_empty()
+        {
+            let clean_label = static_label.to_lowercase().replace(' ', "_");
             patterns.push(format!("\"{clean_label}\""));
             patterns.push(format!("\"tab_{clean_label}\""));
         }
@@ -564,13 +566,17 @@ fn render_modern_tab_ref(
         swift_tab_label(tab),
         "    ".repeat(depth)
     ));
-    if let Some(badge_expr) = &tab.badge_expr {
-        let expr_str = crate::generator::engine::expressions::expression(badge_expr);
-        out.push_str(&format!(
-            ".badge(({expr_str}).flatMap {{ $0.isEmpty ? nil : Text($0) }})"
-        ));
-    } else if let Some(badge) = &tab.badge {
-        out.push_str(&format!(".badge({})", swift_string(badge)));
+    match &tab.badge {
+        Some(nexa_ir::StringExpression::Static(badge)) => {
+            out.push_str(&format!(".badge({})", swift_string(badge)));
+        }
+        Some(nexa_ir::StringExpression::Dynamic(badge_expr)) => {
+            let expr_str = crate::generator::engine::expressions::expression(badge_expr);
+            out.push_str(&format!(
+                ".badge(({expr_str}).flatMap {{ $0.isEmpty ? nil : Text($0) }})"
+            ));
+        }
+        None => {}
     }
     out.push('\n');
 }
@@ -604,36 +610,41 @@ fn render_legacy_tab_ref(
         "    ".repeat(depth),
         tab.index
     ));
-    if let Some(badge_expr) = &tab.badge_expr {
-        let expr_str = crate::generator::engine::expressions::expression(badge_expr);
-        out.push_str(&format!(
-            "\n{}.badge(({expr_str}).flatMap {{ $0.isEmpty ? nil : $0 }})",
-            "    ".repeat(depth)
-        ));
-    } else if let Some(badge) = &tab.badge {
-        out.push_str(&format!(
-            "\n{}.badge({})",
-            "    ".repeat(depth),
-            swift_string(badge)
-        ));
+    match &tab.badge {
+        Some(nexa_ir::StringExpression::Static(badge)) => {
+            out.push_str(&format!(
+                "\n{}.badge({})",
+                "    ".repeat(depth),
+                swift_string(badge)
+            ));
+        }
+        Some(nexa_ir::StringExpression::Dynamic(badge_expr)) => {
+            let expr_str = crate::generator::engine::expressions::expression(badge_expr);
+            out.push_str(&format!(
+                "\n{}.badge(({expr_str}).flatMap {{ $0.isEmpty ? nil : $0 }})",
+                "    ".repeat(depth)
+            ));
+        }
+        None => {}
     }
     out.push('\n');
 }
 
 fn swift_tab_label(tab: &BottomBarTab) -> String {
-    let text = if let Some(label_expr) = &tab.label_expr {
-        format!(
+    let text = match &tab.label {
+        nexa_ir::StringExpression::Static(label) => {
+            let source = nexa_ir::Expr::String(label.clone());
+            match tab.comment.as_deref() {
+                Some(comment) => {
+                    crate::generator::expressions::localized_text_view(&source, Some(comment))
+                }
+                None => crate::generator::expressions::localized_text_view(&source, None),
+            }
+        }
+        nexa_ir::StringExpression::Dynamic(label_expr) => format!(
             "Text({})",
             crate::generator::engine::expressions::expression(label_expr)
-        )
-    } else {
-        let source = nexa_ir::Expr::String(tab.label.clone());
-        match tab.comment.as_deref() {
-            Some(comment) => {
-                crate::generator::expressions::localized_text_view(&source, Some(comment))
-            }
-            None => crate::generator::expressions::localized_text_view(&source, None),
-        }
+        ),
     };
     tab.icon.as_ref().map_or(text.clone(), |icon| {
         format!(
@@ -655,12 +666,10 @@ mod tests {
     fn empty_module_with_search_tab() -> Module {
         let tab = BottomBarTab {
             index: 4,
-            label: "Search".to_owned(),
-            label_expr: None,
+            label: "Search".to_owned().into(),
             comment: None,
             icon: None,
             badge: None,
-            badge_expr: None,
             role: Some("search".to_owned()),
             navigation_title: Some(nexa_ir::NavigationTitleConfig {
                 title: Some(nexa_ir::Expr::String("Search".to_owned())),
@@ -669,7 +678,7 @@ mod tests {
                 alignment: None,
                 searchable: Some("query".to_owned()),
                 search_prompt: Some(nexa_ir::Expr::String("Search tasks...".to_owned())),
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -868,10 +877,10 @@ mod tests {
         let Node::AppBottomBar { tabs, .. } = &mut module.body[0] else {
             unreachable!("test module contains an app bottom bar")
         };
-        tabs[0].badge_expr = Some(nexa_ir::Expr::State(
+        tabs[0].badge = Some(nexa_ir::StringExpression::Dynamic(Box::new(nexa_ir::Expr::State(
             "badge".to_owned(),
             nexa_ir::Type::Optional(Box::new(nexa_ir::Type::String)),
-        ));
+        ))));
 
         let Node::AppBottomBar {
             state,
@@ -911,7 +920,7 @@ mod tests {
             unreachable!("test module contains an app bottom bar")
         };
         tabs[0].index = 0;
-        tabs[0].label = "Inbox".to_owned();
+        tabs[0].label = "Inbox".to_owned().into();
         tabs[0].role = Some("inbox".to_owned());
 
         let Node::AppBottomBar {

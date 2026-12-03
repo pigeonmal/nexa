@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Dimension, ImageScale, ImageSource, ViewStyle};
+use nexa_ir::{Dimension, DimensionExpression, ImageScale, ImageSource, ViewStyle};
 
 use crate::generator::{
     expressions::expression,
@@ -9,15 +9,19 @@ use crate::generator::{
 use super::layout;
 
 fn image_decode_height(style: &ViewStyle) -> Option<f32> {
-    let height = match style.height {
-        Some(Dimension::Fixed(h)) => Some(h),
-        _ => match style.max_height {
-            Some(Dimension::Fixed(h)) => Some(h),
+    let height = match style.height.as_ref().and_then(DimensionExpression::as_static) {
+        Some(Dimension::Fixed(h)) => Some(*h),
+        _ => match style
+            .max_height
+            .as_ref()
+            .and_then(DimensionExpression::as_static)
+        {
+            Some(Dimension::Fixed(h)) => Some(*h),
             _ => None,
         },
     };
-    let width = match style.width {
-        Some(Dimension::Fixed(w)) => Some(w),
+    let width = match style.width.as_ref().and_then(DimensionExpression::as_static) {
+        Some(Dimension::Fixed(w)) => Some(*w),
         _ => None,
     };
     match (width, height) {
@@ -94,19 +98,19 @@ pub(crate) fn render_image(
         // `.aspectRatio(contentMode: .fill)` cannot expand layout or accessibility bounds.
         out.push_str("Color.clear");
         let mut size_style = ViewStyle {
-            width: style.width,
-            height: style.height,
-            min_width: style.min_width,
-            max_width: style.max_width,
-            min_height: style.min_height,
-            max_height: style.max_height,
+            width: style.width.clone(),
+            height: style.height.clone(),
+            min_width: style.min_width.clone(),
+            max_width: style.max_width.clone(),
+            min_height: style.min_height.clone(),
+            max_height: style.max_height.clone(),
             ..ViewStyle::default()
         };
         if size_style.width.is_none() && size_style.max_width.is_none() {
-            size_style.width = Some(Dimension::Fill);
+            size_style.width = Some(Dimension::Fill.into());
         }
         if size_style.height.is_none() {
-            size_style.height = size_style.max_height;
+            size_style.height = size_style.max_height.clone();
         }
         layout::append_size_modifiers(out, depth, &size_style, ".center");
         out.push_str(&format!("\n{}.overlay(", "    ".repeat(depth + 1)));
@@ -459,7 +463,7 @@ mod tests {
             ImageSource::RemoteUrl(Expr::String("https://example.test/image.png".to_owned()));
         let mut output = SourceWriter::new();
         let style = ViewStyle {
-            max_height: Some(Dimension::Fixed(80.0)),
+            max_height: Some(Dimension::Fixed(80.0).into()),
             ..ViewStyle::default()
         };
 
@@ -487,9 +491,9 @@ mod tests {
         let source = ImageSource::Asset("hero.png".to_owned());
         let mut output = SourceWriter::new();
         let style = ViewStyle {
-            width: Some(Dimension::Fixed(100.0)),
-            height: Some(Dimension::Fixed(100.0)),
-            corner_radius: Some(20.0),
+            width: Some(Dimension::Fixed(100.0).into()),
+            height: Some(Dimension::Fixed(100.0).into()),
+            corner_radius: Some(20.0.into()),
             ..ViewStyle::default()
         };
 
@@ -519,7 +523,7 @@ mod tests {
         let key = Expr::String("album-cover".to_owned());
         let mut output = SourceWriter::new();
         let style = ViewStyle {
-            max_height: Some(Dimension::Fixed(64.0)),
+            max_height: Some(Dimension::Fixed(64.0).into()),
             ..ViewStyle::default()
         };
         render_image(

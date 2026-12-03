@@ -1,8 +1,12 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{KeyboardDismissMode, KeyboardEventHandler, Node, adaptive_layout::KeyboardBehavior};
+use nexa_ir::{
+    KeyboardDismissMode, KeyboardEventHandler, Node, NumberExpression,
+    adaptive_layout::KeyboardBehavior,
+};
 
 use crate::generator::{
-    components::render_children, engine::features::Features, engine::utils::indent,
+    components::render_children,
+    engine::{expressions::property_number_expression, features::Features, utils::indent},
 };
 
 use crate::generator::engine::imports::ImportSet;
@@ -10,7 +14,7 @@ use crate::generator::engine::imports::ImportSet;
 pub(crate) struct KeyboardAwareOptions<'a> {
     pub dismiss: KeyboardDismissMode,
     pub behavior: KeyboardBehavior,
-    pub focused_input_offset: f32,
+    pub focused_input_offset: &'a NumberExpression,
     pub toolbar: Option<&'a [Node]>,
     pub on_show: Option<&'a KeyboardEventHandler>,
     pub on_hide: Option<&'a KeyboardEventHandler>,
@@ -95,8 +99,12 @@ pub(crate) fn render_keyboard_aware(
     } else {
         "false"
     });
+    let offset_str = match focused_input_offset {
+        NumberExpression::Static(v) => format!("{v}f"),
+        NumberExpression::Dynamic(_) => property_number_expression(focused_input_offset),
+    };
     out.push_str(&format!(
-        ", focusedInputOffset = {focused_input_offset}f, hasToolbar = {}, onShow = ",
+        ", focusedInputOffset = {offset_str}, hasToolbar = {}, onShow = ",
         toolbar.is_some()
     ));
     render_event_handler(on_show, depth + 1, out);

@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -18,6 +19,43 @@ import org.junit.Test
  * commit paths are exercised without an emulator.
  */
 class NexaDevPatchTest {
+    @Test
+    fun compiledDevExpressionsCoverArithmeticClosuresAndFixedFunctionSlots() {
+        val arithmetic = JSONObject(
+            """{"Arithmetic":{"op":"Subtract","left":{"Number":{"raw":"4","ty":"Int32"}},"right":{"Number":{"raw":"2","ty":"Int32"}},"ty":"Int32"}}""",
+        )
+        assertNotNull(compileNexaDevExpression(arithmetic))
+
+        val map = JSONObject(
+            """{"CollectionTransform":{"operation":"Map","collection":{"State":["balls",{"Array":{"Numeric":"Float64"}}]},"closure":{"Closure":{"parameters":["ball"],"body":{"State":["ball",{"Struct":{"name":"Ball"}}]}}}}}""",
+        )
+        assertNotNull(compileNexaDevExpression(map))
+
+        val function = JSONObject(
+            """{"parameters":[{"name":"ball"},{"name":"width"}],"locals":[{"name":"nextX","initial":{"Member":{"base":{"State":["ball",{"Struct":{"name":"Ball"}}]},"name":"x","kind":{"StructField":null}}}}],"body":{"State":["nextX",{"Numeric":"Float64"}]}}""",
+        )
+        val program = NexaDevFunctionProgram.compile(function)
+        assertNotNull(program)
+        assertEquals(3, program?.slotCount)
+        assertEquals(0, program?.slots?.get("ball"))
+        assertEquals(1, program?.slots?.get("width"))
+        assertEquals(2, program?.slots?.get("nextX"))
+    }
+
+    @Test
+    fun synchronousStatementFunctionsCompileLetAndReturnIntoFixedSlots() {
+        val function = JSONObject(
+            """{"is_async":false,"parameters":[{"name":"x"}],"locals":[],"body_actions":[{"Let":{"name":"nextX","value":{"Add":[{"State":["x",{"Numeric":"Float64"}]},{"Number":{"raw":"1.0","ty":"Float64"}}]}}},{"Return":{"value":{"State":["nextX",{"Numeric":"Float64"}]}}}]}""",
+        )
+
+        val program = NexaDevFunctionProgram.compile(function)
+
+        assertNotNull(program)
+        assertEquals(2, program?.slotCount)
+        assertEquals(0, program?.slots?.get("x"))
+        assertEquals(1, program?.slots?.get("nextX"))
+    }
+
     @Test
     fun optionalStringTreatsJsonNullAsAbsent() {
         val fields = JSONObject()

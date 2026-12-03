@@ -28,17 +28,30 @@ pub(super) fn lower_fast_list_component(
     } = rows;
     let axis = args.remove("axis");
     let item_extent = args.remove("rowHeight");
-    let gap = optional_dimension(
-        args.remove("gap"),
-        "FastList gap",
-        Some(ast::ThemeTokenKind::Spacing),
-        themes,
-    )?
-    .unwrap_or(0.0);
+    let gap = args
+        .remove("gap")
+        .map(|value| {
+            super::super::properties::lower_theme_or_number_property(
+                value,
+                "FastList gap",
+                Some(ast::ThemeTokenKind::Spacing),
+                None,
+                themes,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?
+        .unwrap_or(NumberExpression::Static(0.0));
     let scroll_position = args.remove("scrollPosition");
     let scroll_enabled = args
         .remove("scrollEnabled")
-        .map(|enabled| lower_expr(&enabled, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|enabled| {
+            super::super::properties::lower_bool_property(
+                enabled,
+                "FastList scrollEnabled",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let reverse_layout = optional_bool(
         args.remove("reverseLayout"),
@@ -77,8 +90,12 @@ pub(super) fn lower_fast_list_component(
     let on_move = match take_modifier_decl(&mut modifiers, "onMove") {
         Some(mut modifier) => {
             let enabled = match modifier.arguments.remove("enabled") {
-                Some(expression) => lower_expr(&expression, Some(&Type::Bool), &cx.exprs(false))?,
-                None => Expr::Bool(true),
+                Some(expression) => super::super::properties::lower_bool_property(
+                    expression,
+                    ".onMove enabled",
+                    &cx.exprs(false),
+                )?,
+                None => nexa_ir::BoolExpression::Static(true),
             };
             if let Some(unknown) = modifier.arguments.keys().next() {
                 return Err(CompileError::new(
@@ -410,13 +427,13 @@ pub(super) fn lower_fast_list_component(
             "FastList `rowHeight` must be greater than zero",
         ));
     }
-    if gap < 0.0 {
+    if gap.as_static().is_some_and(|gap| *gap < 0.0) {
         return Err(CompileError::new(
             span,
             "FastList `gap` must be zero or greater",
         ));
     }
-    if page_snap && gap > 0.0 {
+    if page_snap && !matches!(gap, NumberExpression::Static(v) if v == 0.0) {
         return Err(CompileError::new(
             span,
             "FastList `pageSnap` fills the viewport; `gap` must be zero",
@@ -727,8 +744,8 @@ pub(super) fn lower_fast_list_component(
                     reverse_layout,
                     page_snap,
                     item_extent,
-                    gap,
-                    scroll_enabled,
+                    gap: gap.clone(),
+                    scroll_enabled: scroll_enabled.clone(),
                     index,
                     key,
                     scroll_position: scroll_position.clone(),
@@ -759,8 +776,8 @@ pub(super) fn lower_fast_list_component(
                     reverse_layout,
                     page_snap,
                     item_extent,
-                    gap,
-                    scroll_enabled,
+                    gap: gap.clone(),
+                    scroll_enabled: scroll_enabled.clone(),
                     index,
                     key,
                     scroll_position: scroll_position.clone(),

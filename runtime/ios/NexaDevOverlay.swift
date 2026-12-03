@@ -2,29 +2,50 @@ import Foundation
 import QuartzCore
 import SwiftUI
 import UIKit
+import Darwin
+import MachO
 
 /// Performance metrics monitor tracking display link frames and FPS.
 @MainActor
 final class NexaDevPerformanceMonitor: NSObject, ObservableObject {
     @Published private(set) var fps = 0
     @Published private(set) var frameTimeMs = 0.0
+    @Published private(set) var frameP50Ms = 0.0
+    @Published private(set) var frameP95Ms = 0.0
+    @Published private(set) var cpuPercent = 0.0
+    @Published private(set) var residentMemoryMb = 0.0
+    @Published private(set) var liveMallocDeltaMbPerSecond = 0.0
 
     private var displayLink: CADisplayLink?
     private var frameCount = 0
+    private var frameDurationTotalMs = 0.0
     private var lastSampleTime = 0.0
     private var previousTimestamp = 0.0
+    private var frameDurationsMs: [Double] = []
+    private var previousCpuSeconds: Double?
+    private var previousMallocBytes: Int64?
 
     func setEnabled(_ enabled: Bool) {
         displayLink?.invalidate()
         displayLink = nil
         frameCount = 0
+        frameDurationTotalMs = 0.0
         lastSampleTime = 0.0
         previousTimestamp = 0.0
+        frameDurationsMs.removeAll(keepingCapacity: true)
+        previousCpuSeconds = nil
+        previousMallocBytes = nil
         guard enabled else {
             fps = 0
             frameTimeMs = 0.0
+            frameP50Ms = 0.0
+            frameP95Ms = 0.0
+            cpuPercent = 0.0
+            residentMemoryMb = 0.0
+            liveMallocDeltaMbPerSecond = 0.0
             return
         }
+        frameDurationsMs.reserveCapacity(120)
         let link = CADisplayLink(target: self, selector: #selector(handleFrame(_:)))
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -34,7 +55,9 @@ final class NexaDevPerformanceMonitor: NSObject, ObservableObject {
         let timestamp = link.timestamp
         if previousTimestamp != 0.0 {
             frameCount += 1
-            frameTimeMs = (timestamp - previousTimestamp) * 1000.0
+            let duration = (timestamp - previousTimestamp) * 1000.0
+            frameDurationTotalMs += duration
+            frameDurationsMs.append(duration)
         }
         if lastSampleTime == 0.0 {
             lastSampleTime = timestamp
@@ -42,28 +65,101 @@ final class NexaDevPerformanceMonitor: NSObject, ObservableObject {
         let elapsed = timestamp - lastSampleTime
         if elapsed >= 1.0 {
             fps = Int(Double(frameCount) / elapsed)
-            frameTimeMs = frameCount > 0 ? (elapsed * 1000.0) / Double(frameCount) : 0.0
+            frameTimeMs = frameCount > 0 ? frameDurationTotalMs / Double(frameCount) : 0.0
+            frameP50Ms = Self.percentile(frameDurationsMs, fraction: 0.50)
+            frameP95Ms = Self.percentile(frameDurationsMs, fraction: 0.95)
+            sampleProcessMetrics(elapsed: elapsed)
+            NSLog(
+                "NexaDevPerformance fps=%d avgMs=%.2f p50Ms=%.2f p95Ms=%.2f cpuPercent=%.1f rssMb=%.1f mallocLiveDeltaMbPerSecond=%.2f",
+                fps,
+                frameTimeMs,
+                frameP50Ms,
+                frameP95Ms,
+                cpuPercent,
+                residentMemoryMb,
+                liveMallocDeltaMbPerSecond
+            )
             frameCount = 0
+            frameDurationTotalMs = 0.0
+            frameDurationsMs.removeAll(keepingCapacity: true)
             lastSampleTime = timestamp
         }
         previousTimestamp = timestamp
     }
+
+    private func sampleProcessMetrics(elapsed: Double) {
+        var usage = rusage()
+        if getrusage(RUSAGE_SELF, &usage) == 0 {
+            let cpuSeconds = Self.cpuSeconds(usage)
+            if let previousCpuSeconds {
+                cpuPercent = max(0.0, (cpuSeconds - previousCpuSeconds) / elapsed * 100.0)
+            }
+            previousCpuSeconds = cpuSeconds
+        }
+
+        var taskInfo = mach_task_basic_info()
+        var taskInfoCount = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size
+        )
+        let taskResult = withUnsafeMutablePointer(to: &taskInfo) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(taskInfoCount)) { info in
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), info, &taskInfoCount)
+            }
+        }
+        if taskResult == KERN_SUCCESS {
+            residentMemoryMb = Double(taskInfo.resident_size) / 1_000_000.0
+        }
+
+        var mallocStats = malloc_statistics_t()
+        malloc_zone_statistics(nil, &mallocStats)
+        let liveBytes = Int64(mallocStats.size_in_use)
+        if let previousMallocBytes {
+            liveMallocDeltaMbPerSecond = Double(liveBytes - previousMallocBytes) / elapsed / 1_000_000.0
+        }
+        previousMallocBytes = liveBytes
+    }
+
+    private static func cpuSeconds(_ usage: rusage) -> Double {
+        let user = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000.0
+        let system = Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000.0
+        return user + system
+    }
+
+    private static func percentile(_ values: [Double], fraction: Double) -> Double {
+        guard !values.isEmpty else { return 0.0 }
+        let sorted = values.sorted()
+        let index = min(sorted.count - 1, Int((Double(sorted.count) * fraction).rounded(.up)) - 1)
+        return sorted[max(0, index)]
+    }
 }
 
-/// Floating HUD overlay displaying live FPS and frame duration.
+/// Floating HUD overlay displaying frame pacing and sampled process metrics.
 struct NexaDevPerformanceOverlay: View {
     let fps: Int
     let frameTimeMs: Double
+    let frameP50Ms: Double
+    let frameP95Ms: Double
+    let cpuPercent: Double
+    let residentMemoryMb: Double
+    let liveMallocDeltaMbPerSecond: Double
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text("\(fps) FPS")
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-            Text(String(format: "%.1f ms", frameTimeMs))
-                .font(.system(size: 11, weight: .regular, design: .monospaced))
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text("\(fps) FPS")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                Text(String(format: "%.1f ms", frameTimeMs))
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+            }
+            Text(String(format: "p50 %.1f / p95 %.1f ms", frameP50Ms, frameP95Ms))
+                .font(.system(size: 10, weight: .regular, design: .monospaced))
+            Text(String(format: "CPU %.0f%% · RSS %.0f MB", cpuPercent, residentMemoryMb))
+                .font(.system(size: 10, weight: .regular, design: .monospaced))
+            Text(String(format: "malloc live Δ %+.2f MB/s", liveMallocDeltaMbPerSecond))
+                .font(.system(size: 10, weight: .regular, design: .monospaced))
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
         .background(Color.black.opacity(0.75))
         .foregroundStyle(.white)
         .clipShape(Capsule())

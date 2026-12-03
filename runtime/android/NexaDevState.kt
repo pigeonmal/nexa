@@ -14,6 +14,7 @@ import androidx.navigation.NavBackStackEntry
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.IdentityHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -56,7 +57,9 @@ private data class NexaDevSourceLocation(val file: String, val line: Int, val co
  * only then does the fence emit.
  */
 internal class NexaDevFrameFence {
-    @Volatile var enabled = false
+    // Report one rendered frame for each installed revision so `nexa dev`
+    // can measure commit-to-present latency without a test harness.
+    @Volatile var enabled = true
 
     private val lock = Any()
     private var pendingRevision: String? = null
@@ -97,14 +100,26 @@ internal class NexaDevFrameFence {
 
 internal val NEXA_DEV_PRESENTATION_PATCH_FIELDS = setOf(
     "text", "label", "placeholder", "icon", "icon_spec", "source", "tint",
-    "color", "background", "border_color", "border_width", "corner_radius",
-    "padding", "padding_horizontal", "padding_vertical", "width", "height",
+    "color", "background", "background_color", "picker_background_color",
+    "border_color", "border_width", "corner_radius", "corner_radius_bottom",
+    "padding", "padding_horizontal", "padding_vertical", "margin", "width", "height",
     "min_width", "max_width", "min_height", "max_height", "opacity", "alignment",
     "horizontal_arrangement", "vertical_arrangement", "font_size", "font_weight",
     "font_family", "font_style", "font_design", "line_limit", "line_height",
     "letter_spacing", "strikethrough", "italic", "underline", "text_alignment",
-    "scale", "scale_y", "rotation",
-    "offset_y", "accessibility_label", "style", "value",
+    "scale", "scale_y", "rotation", "blur", "z_index", "shadow", "effects",
+    "offset_x", "offset_y", "accessibility_label", "style", "value",
+    "loading", "disabled", "gap", "scroll_enabled", "progress", "size", "thickness",
+    "min", "max", "step", "show_step_indicators", "track_color", "thumb_color",
+    "track_height", "thumb_size", "hit_slop", "fill", "max_length",
+    "text_color", "placeholder_color", "selected_text_color",
+    "start_color", "end_color", "hide_back_button", "back_title", "title",
+    "subtitle", "badge", "minimum", "maximum", "locale", "time_zone",
+    "is_24_hour", "enabled", "content_padding", "show_drag_indicator",
+    "allows_dismissal", "allows_background_interaction",
+    "should_dismiss_on_back_press", "scrim_color", "focused_input_offset",
+    "guard", "long_press_duration_ms", "layer_colors", "props",
+    "top", "bottom", "leading", "trailing", "x", "y", "radius", "selector",
 )
 
 private fun sourceLocation(fields: JSONObject): NexaDevSourceLocation? {
@@ -186,6 +201,39 @@ internal data class NexaDevUserClassInstance(val className: String, val fields: 
 /** Type-erased SQL row used only by the debug interpreter. */
 internal data class NexaDevDynamicRow(val fields: Map<String, Any>)
 
+/**
+ * Lexical scope used by the DevRuntime evaluator. Function calls and closure
+ * iterations usually bind only a handful of names; copying every outer local
+ * for each binding made collection transforms allocate in proportion to the
+ * number of rows. This overlay keeps reads O(scope depth) and writes local.
+ */
+internal class NexaDevScopedLocals(
+    private val parent: Map<String, Any>,
+) : AbstractMutableMap<String, Any>() {
+    private val bindings = HashMap<String, Any>(4)
+
+    override fun get(key: String): Any? = bindings[key] ?: parent[key]
+
+    override fun containsKey(key: String): Boolean = bindings.containsKey(key) || parent.containsKey(key)
+
+    override fun put(key: String, value: Any): Any? = bindings.put(key, value)
+
+    override fun remove(key: String): Any? = bindings.remove(key)
+
+    override fun clear() = bindings.clear()
+
+    override val entries: MutableSet<MutableMap.MutableEntry<String, Any>>
+        get() {
+            val merged = LinkedHashMap(parent)
+            merged.putAll(bindings)
+            return merged.entries
+        }
+
+    fun bind(key: String, value: Any) {
+        bindings[key] = value
+    }
+}
+
 internal data class NexaDevForegroundTask(
     val id: String,
     val job: Job,
@@ -209,6 +257,12 @@ internal class NexaDevStateStore(internal val context: Context) {
     internal val animationSpecs = mutableStateMapOf<String, androidx.compose.animation.core.FiniteAnimationSpec<Float>>()
     internal var typeSignatures = mutableMapOf<String, String>()
     internal var functions = mutableMapOf<String, JSONObject>()
+    private val expressionPrograms = ConcurrentHashMap<JSONObject, NexaDevExpressionProgram>()
+    private val uncompiledExpressions = ConcurrentHashMap.newKeySet<JSONObject>()
+    private val functionPrograms = ConcurrentHashMap<String, NexaDevFunctionProgram>()
+    private val uncompiledFunctions = ConcurrentHashMap.newKeySet<String>()
+    private var stableIdentities: JSONArray? = null
+    private var nodeIdentityByObject = IdentityHashMap<JSONObject, String>()
     internal var classTypes = mutableMapOf<String, JSONObject>()
     internal var moduleValues = mutableMapOf<String, Any>()
     private var moduleValueSignatures = mutableMapOf<String, String>()
@@ -218,6 +272,50 @@ internal class NexaDevStateStore(internal val context: Context) {
     var module by mutableStateOf<JSONObject?>(null)
         private set
     @Volatile private var currentModule: JSONObject? = null
+
+    fun stableNodeIdentity(node: JSONObject): String? = nodeIdentityByObject[node]
+
+    private fun nodeIdentityIndex(module: JSONObject, identities: JSONArray): IdentityHashMap<JSONObject, String>? {
+        val result = IdentityHashMap<JSONObject, String>(identities.length())
+        var expectedCount = 0
+        for (index in 0 until identities.length()) {
+            val identity = identities.optJSONObject(index) ?: continue
+            if (identity.optString(NexaDevKeys.KIND) != "node") continue
+            expectedCount++
+            val stableId = identity.optString(NexaDevKeys.ID).takeIf(String::isNotEmpty) ?: return null
+            val path = identity.optJSONArray(NexaDevKeys.PATH) ?: return null
+            var value: Any? = module
+            for (pathIndex in 0 until path.length()) {
+                val segment = path.optString(pathIndex)
+                value = when (val current = value) {
+                    is JSONObject -> current.opt(segment).takeUnless { it === JSONObject.NULL }
+                    is JSONArray -> segment.toIntOrNull()?.let { current.opt(it) }
+                    else -> null
+                } ?: return null
+            }
+            val node = value as? JSONObject ?: return null
+            result[node] = stableId
+        }
+        return result.takeIf { it.size == expectedCount }
+    }
+
+    private fun installNodeIdentityIndex(module: JSONObject, identities: JSONArray) {
+        stableIdentities = identities
+        val index = nodeIdentityIndex(module, identities)
+        if (index != null) {
+            nodeIdentityByObject = index
+        } else {
+            nodeIdentityByObject = IdentityHashMap()
+            if ((0 until identities.length()).any {
+                    identities.optJSONObject(it)?.optString(NexaDevKeys.KIND) == "node"
+                }) {
+                android.util.Log.w(
+                    "NexaDevRuntime",
+                    "Could not resolve stable node paths; using positional identities",
+                )
+            }
+        }
+    }
     var appLifecycleEpoch by mutableIntStateOf(0)
         private set
     var diagnostics by mutableStateOf<List<NexaDevDiagnostic>>(emptyList())
@@ -419,6 +517,9 @@ internal class NexaDevStateStore(internal val context: Context) {
         private set
     var moduleRevision by mutableIntStateOf(0)
         internal set
+    /** Advances only for a newly installed module or committed source patch. */
+    var moduleGeneration by mutableIntStateOf(0)
+        internal set
 
     fun updateLanguageOverride(code: String?) {
         val preferences = context.getSharedPreferences("dev.nexa.locale.v1", Context.MODE_PRIVATE)
@@ -493,7 +594,7 @@ internal class NexaDevStateStore(internal val context: Context) {
     ): String {
         val expression = sourceExpression as? JSONObject
             ?: return stringify(evaluate(sourceExpression, locals, scope))
-        val parts = expression.optJSONArray("Interpolation")
+        val parts = expression.optJSONArray(NexaDevExprKind.INTERPOLATION)
             ?: return stringify(evaluate(sourceExpression, locals, scope))
         return buildString {
             for (index in 0 until parts.length()) {
@@ -516,7 +617,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         scope: String,
     ): List<Triple<String, Any, String>> {
         val expression = sourceExpression as? JSONObject ?: return emptyList()
-        val parts = expression.optJSONArray("Interpolation") ?: return emptyList()
+        val parts = expression.optJSONArray(NexaDevExprKind.INTERPOLATION) ?: return emptyList()
         return buildList {
             for (index in 0 until parts.length()) {
                 val raw = parts.optJSONObject(index)?.opt("Value") ?: continue
@@ -539,17 +640,18 @@ internal class NexaDevStateStore(internal val context: Context) {
         val kind = iterator.next()
         val payload = expression.opt(kind)
         return when (kind) {
-            "Number" -> (payload as? JSONObject)?.optString("ty")
-            "State", "AnimatedState" -> {
+            NexaDevExprKind.NUMBER -> (payload as? JSONObject)?.optString("ty")
+            NexaDevExprKind.STATE, NexaDevExprKind.ANIMATED_STATE, NexaDevExprKind.LOCAL -> {
                 val fields = payload as? JSONArray ?: return null
                 localizedNumericTypeName(fields.opt(1))
             }
-            "Member" -> localizedNumericTypeName((payload as? JSONObject)?.opt("field_type"))
-            "Index" -> localizedNumericTypeName((payload as? JSONObject)?.opt("element_type"))
-            "Call", "NativeCall", "TimeCall" -> localizedNumericTypeName((payload as? JSONObject)?.opt("return_type"))
-            "Conditional" -> localizedNumericTypeName((payload as? JSONObject)?.opt("value_type"))
-            "Add" -> (payload as? JSONArray)?.optString(2)
-            "Arithmetic", "Negate" -> (payload as? JSONObject)?.optString("ty")
+            NexaDevExprKind.MEMBER -> localizedNumericTypeName((payload as? JSONObject)?.opt("field_type"))
+            NexaDevExprKind.INDEX -> localizedNumericTypeName((payload as? JSONObject)?.opt("element_type"))
+            NexaDevExprKind.CALL, NexaDevExprKind.NATIVE_CALL, NexaDevExprKind.TIME_CALL -> localizedNumericTypeName((payload as? JSONObject)?.opt("return_type"))
+            NexaDevExprKind.CONDITIONAL -> localizedNumericTypeName((payload as? JSONObject)?.opt("value_type"))
+            NexaDevExprKind.SELECTION -> localizedNumericTypeName((payload as? JSONObject)?.opt("value_type"))
+            NexaDevExprKind.ADD -> (payload as? JSONArray)?.optString(2)
+            NexaDevExprKind.ARITHMETIC, NexaDevExprKind.NEGATE -> (payload as? JSONObject)?.optString("ty")
             else -> null
         }?.takeIf { it == "Float32" || it == "Float64" }
     }
@@ -565,11 +667,11 @@ internal class NexaDevStateStore(internal val context: Context) {
         val iterator = expression.keys()
         if (!iterator.hasNext()) return "value${index + 1}"
         return when (val kind = iterator.next()) {
-            "State", "AnimatedState" -> {
+            NexaDevExprKind.STATE, NexaDevExprKind.ANIMATED_STATE -> {
                 val payload = expression.optJSONArray(kind) ?: return "value${index + 1}"
                 payload.optString(0).substringAfterLast("::")
             }
-            "Member" -> expression.optJSONObject(kind)?.optString("name")?.takeIf(String::isNotEmpty)
+            NexaDevExprKind.MEMBER -> expression.optJSONObject(kind)?.optString("name")?.takeIf(String::isNotEmpty)
                 ?: "value${index + 1}"
             else -> "value${index + 1}"
         }
@@ -662,11 +764,20 @@ internal class NexaDevStateStore(internal val context: Context) {
         val (installedFunctions, installedClassTypes) = buildFunctionRegistry(next)
         functions = installedFunctions
         classTypes = installedClassTypes
+        functionPrograms.clear()
+        uncompiledFunctions.clear()
     }
 
-    fun install(next: JSONObject) {
+    private fun invalidateExpressionPrograms() {
+        expressionPrograms.clear()
+        uncompiledExpressions.clear()
+        functionPrograms.clear()
+        uncompiledFunctions.clear()
+    }
+
+    fun install(next: JSONObject, identities: JSONArray? = null) {
         val prep = prepareFullInstall(next)
-        commitFullInstall(prep, null)
+        commitFullInstall(prep, null, identities ?: stableIdentities ?: JSONArray())
     }
 
     internal data class PreparedFullInstall(
@@ -834,7 +945,17 @@ internal class NexaDevStateStore(internal val context: Context) {
         )
     }
 
-    private fun commitFullInstall(prep: PreparedFullInstall, translations: JSONObject?) {
+    private fun commitFullInstall(
+        prep: PreparedFullInstall,
+        translations: JSONObject?,
+        identities: JSONArray,
+        nodeIndex: IdentityHashMap<JSONObject, String>? = null,
+    ) {
+        val preparedNodeIndex = nodeIndex ?: nodeIdentityIndex(prep.next, identities)
+        if (preparedNodeIndex == null) {
+            android.util.Log.w("NexaDevRuntime", "Could not resolve stable node paths; using positional identities")
+        }
+        invalidateExpressionPrograms()
         if (prep.isHotReplacement) {
             clearNativeTasks()
             animationSpecs.clear()
@@ -870,8 +991,11 @@ internal class NexaDevStateStore(internal val context: Context) {
         }
         currentModule = prep.next
         module = prep.next
+        stableIdentities = identities
+        nodeIdentityByObject = preparedNodeIndex ?: IdentityHashMap()
         if (prep.isHotReplacement) refreshNativeEventSubscriptions(prep.next)
         moduleRevision++
+        moduleGeneration++
         diagnostics = emptyList()
         if (!hasInstalledModule) {
             hasInstalledModule = true
@@ -929,6 +1053,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         }
         navigationEpoch++
         moduleRevision++
+        moduleGeneration++
         appLifecycleEpoch++
     }
 
@@ -952,6 +1077,7 @@ internal class NexaDevStateStore(internal val context: Context) {
     fun commitPreparedPatch(
         prepared: NexaDevPreparedPatch,
         translations: JSONObject?,
+        identities: JSONArray?,
     ): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper()) {
             "Nexa DevRuntime module commits must run on the main thread"
@@ -959,6 +1085,8 @@ internal class NexaDevStateStore(internal val context: Context) {
         val installed = currentModule ?: module ?: return false
         if (installed !== prepared.baseModule) return false
         val candidate = prepared.candidate
+        val nextIdentities = identities ?: stableIdentities ?: JSONArray()
+        val nextNodeIdentityIndex = nodeIdentityIndex(candidate, nextIdentities) ?: return false
 
         // Capture previous state snapshots for rollback on failure
         val prevTranslations = hotTranslations
@@ -976,7 +1104,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                 prepared.screenIndices != null -> installPatchedScreens(candidate, prepared.screenIndices)
                 else -> {
                     val fullPrep = prepareFullInstall(candidate)
-                    commitFullInstall(fullPrep, translations)
+                    commitFullInstall(fullPrep, translations, nextIdentities, nextNodeIdentityIndex)
                     return true
                 }
             }
@@ -1010,10 +1138,14 @@ internal class NexaDevStateStore(internal val context: Context) {
             return false
         }
 
+        invalidateExpressionPrograms()
         currentModule = candidate
         module = candidate
+        stableIdentities = nextIdentities
+        nodeIdentityByObject = nextNodeIdentityIndex
         diagnostics = emptyList()
         moduleRevision += 1
+        moduleGeneration += 1
         android.util.Log.i(
             "NexaDevRuntime",
             "Committed patch ops=${prepared.operationCount} presentation=${prepared.presentationOnly} functionBodies=${prepared.functionBodiesOnly}",
@@ -1108,6 +1240,106 @@ internal class NexaDevStateStore(internal val context: Context) {
 
     fun state(name: String, scope: String = "app"): Any =
         values[stateStorageKey(name, scope)] ?: moduleValues[name] ?: JSONObject.NULL
+
+    internal fun evaluateProgramState(
+        name: String,
+        animated: Boolean,
+        locals: Map<String, Any>,
+        scope: String,
+    ): Any {
+        if (animated) locals["__nexa_presented_animated:$name"]?.let { return it }
+        return locals[name] ?: moduleValues[name] ?: state(name, scope)
+    }
+
+    internal fun evaluateProgramLocated(
+        fields: JSONObject,
+        expression: NexaDevExpressionProgram,
+        locals: Map<String, Any>,
+        scope: String,
+    ): Any {
+        return try {
+            expression.evaluate(this, locals, scope).also {
+                attachPendingPluginFailureLocation(fields, pendingPluginFailure)
+            }
+        } catch (error: Throwable) {
+            throw locateExpressionFailure(fields, error)
+        }
+    }
+
+    internal fun evaluateProgramMember(base: Any, name: String, optional: Boolean): Any {
+        if (optional && (base == JSONObject.NULL)) return JSONObject.NULL
+        return when (base) {
+            is NexaDevUserClassInstance -> base.fields[name] ?: JSONObject.NULL
+            is NexaDevDynamicRow -> base.fields[name] ?: JSONObject.NULL
+            is Map<*, *> -> base[name] ?: JSONObject.NULL
+            else -> JSONObject.NULL
+        }
+    }
+
+    internal fun evaluateProgramArithmetic(operation: String, left: Any, right: Any, type: String): Any =
+        arithmetic(operation, left, right, type)
+
+    private fun programFunction(name: String): NexaDevFunctionProgram? {
+        functionPrograms[name]?.let { return it }
+        if (name in uncompiledFunctions) return null
+        val program = functions[name]?.let(NexaDevFunctionProgram::compile)
+        if (program == null) {
+            uncompiledFunctions.add(name)
+            return null
+        }
+        functionPrograms.putIfAbsent(name, program)
+        return functionPrograms[name]
+    }
+
+    internal fun invokeProgramFunction0(
+        name: String,
+        rawCall: JSONObject,
+        locals: Map<String, Any>,
+        scope: String,
+    ): Any {
+        val program = programFunction(name)
+        if (program == null) return invokeFunction(rawCall, locals, scope)
+        if (program.parameters.isNotEmpty() || !activeFunctions.add(name)) return JSONObject.NULL
+        return try {
+            program.invoke0(this, locals, scope)
+        } finally {
+            activeFunctions.remove(name)
+        }
+    }
+
+    internal fun invokeProgramFunction1(
+        name: String,
+        argument: Any,
+        rawCall: JSONObject,
+        locals: Map<String, Any>,
+        scope: String,
+    ): Any {
+        val program = programFunction(name)
+        if (program == null) return invokeFunction(rawCall, locals, scope)
+        if (program.parameters.size != 1 || !activeFunctions.add(name)) return JSONObject.NULL
+        return try {
+            program.invoke1(this, argument, locals, scope)
+        } finally {
+            activeFunctions.remove(name)
+        }
+    }
+
+    internal fun invokeProgramFunction(
+        name: String,
+        arguments: Array<Any>,
+        rawCall: JSONObject,
+        locals: Map<String, Any>,
+        scope: String,
+    ): Any {
+        val program = programFunction(name)
+        if (program == null) return invokeFunction(rawCall, locals, scope)
+        if (arguments.size != program.parameters.size || !activeFunctions.add(name)) return JSONObject.NULL
+        return try {
+            program.invoke(this, arguments, locals, scope)
+        } finally {
+            activeFunctions.remove(name)
+        }
+    }
 
     fun stateCommandRevision(name: String, scope: String = "app"): Int =
         stateCommandRevisions[stateStorageKey(name, scope)] ?: 0
@@ -1250,14 +1482,38 @@ internal class NexaDevStateStore(internal val context: Context) {
     }
 
     fun evaluate(raw: Any?, locals: Map<String, Any>, scope: String = "app"): Any {
+        // Compiled expressions and function frames retain thread-confined
+        // scratch buffers. Background tasks keep the stateless compatibility
+        // evaluator; UI expressions use the retained hot-path programs.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return evaluateLegacy(raw, locals, scope)
+        }
+        val expression = raw as? JSONObject
+        if (expression != null) expressionProgram(expression)?.let { return it.evaluate(this, locals, scope) }
+        return evaluateLegacy(raw, locals, scope)
+    }
+
+    internal fun expressionProgram(expression: JSONObject): NexaDevExpressionProgram? {
+        if (uncompiledExpressions.contains(expression)) return null
+        expressionPrograms[expression]?.let { return it }
+        val program = compileNexaDevExpression(expression)
+        if (program == null) {
+            uncompiledExpressions.add(expression)
+            return null
+        }
+        val installed = expressionPrograms.putIfAbsent(expression, program)
+        return installed ?: program
+    }
+
+    internal fun evaluateLegacy(raw: Any?, locals: Map<String, Any>, scope: String = "app"): Any {
         val expression = when (raw) {
             is JSONObject -> raw
             is String -> return when (raw) {
-                "ScreenWidth" -> locals["__nexa_screen_width"] ?: 0.0
-                "ScreenHeight" -> locals["__nexa_screen_height"] ?: 0.0
-                "IsRegularWidth", "IsRegularHeight" -> true
-                "IsCompactWidth", "IsCompactHeight" -> false
-                "NavigationCanGoBack" -> {
+                NexaDevExprKind.SCREEN_WIDTH -> locals["__nexa_screen_width"] ?: 0.0
+                NexaDevExprKind.SCREEN_HEIGHT -> locals["__nexa_screen_height"] ?: 0.0
+                NexaDevExprKind.IS_REGULAR_WIDTH, NexaDevExprKind.IS_REGULAR_HEIGHT -> true
+                NexaDevExprKind.IS_COMPACT_WIDTH, NexaDevExprKind.IS_COMPACT_HEIGHT -> false
+                NexaDevExprKind.NAVIGATION_CAN_GO_BACK -> {
                     val nav = resolveNavController(locals = locals, scope = scope)
                     nav?.previousBackStackEntry != null
                 }
@@ -1270,24 +1526,24 @@ internal class NexaDevStateStore(internal val context: Context) {
         val kind = iterator.next()
         val payload = expression.opt(kind)
         return when (kind) {
-            "Icon" -> expression
-            "NavigationPushForResult" -> JSONObject.NULL
-            "IconWith" -> {
+            NexaDevExprKind.ICON -> expression
+            NexaDevExprKind.NAVIGATION_PUSH_FOR_RESULT -> JSONObject.NULL
+            NexaDevExprKind.ICON_WITH -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val copy = JSONObject(fields.toString())
                 if (fields.has("base")) {
                     copy.put("base", evaluate(fields.opt("base"), locals, scope))
                 }
-                JSONObject().put("IconWith", copy)
+                JSONObject().put(NexaDevExprKind.ICON_WITH, copy)
             }
-            "SystemInset" -> when (payload as? String) {
+            NexaDevExprKind.SYSTEM_INSET -> when (payload as? String) {
                 "Top" -> locals["__nexa_system_inset_top"] ?: 0.0
                 "Bottom" -> locals["__nexa_system_inset_bottom"] ?: 0.0
                 "Leading" -> locals["__nexa_system_inset_leading"] ?: 0.0
                 "Trailing" -> locals["__nexa_system_inset_trailing"] ?: 0.0
                 else -> 0.0
             }
-            "ComponentRefCreate" -> {
+            NexaDevExprKind.COMPONENT_REF_CREATE -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val namespace = fields.optString("namespace", "Nexa")
                 val name = fields.optString("name")
@@ -1310,16 +1566,16 @@ internal class NexaDevStateStore(internal val context: Context) {
                     reference?.also { componentRefs[key] = it } ?: JSONObject.NULL
                 }
             }
-            "String" -> payload as? String ?: ""
-            "LocalizedText" -> {
+            NexaDevExprKind.STRING -> payload as? String ?: ""
+            NexaDevExprKind.LOCALIZED_TEXT -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val key = fields.optString("key")
                 val source = fields.opt("value")
                 val fallback = if (source == null || source === JSONObject.NULL) key else localizedInterpolationText(source, locals, scope)
                 localizedText(key, fallback, source, locals, scope)
             }
-            "Bool" -> payload as? Boolean ?: false
-            "Number" -> {
+            NexaDevExprKind.BOOL -> payload as? Boolean ?: false
+            NexaDevExprKind.NUMBER -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val rawValue = fields.optString("raw", payload?.toString() ?: "0")
                 when (fields.optString("ty")) {
@@ -1336,8 +1592,8 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> if (rawValue.contains('.')) rawValue.toDoubleOrNull() ?: 0.0 else rawValue.toLongOrNull() ?: 0L
                 }
             }
-            "EnumValue", "PluginEnumValue" -> (payload as? JSONObject)?.optString("case_name") ?: ""
-            "PluginEnumConstructor" -> {
+            NexaDevExprKind.ENUM_VALUE, NexaDevExprKind.PLUGIN_ENUM_VALUE -> (payload as? JSONObject)?.optString("case_name") ?: ""
+            NexaDevExprKind.PLUGIN_ENUM_CONSTRUCTOR -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val rawArguments = fields.optJSONArray("arguments") ?: JSONArray()
                 val arguments = (0 until rawArguments.length()).map { evaluate(rawArguments.opt(it), locals, scope) }
@@ -1347,7 +1603,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     "arguments" to arguments,
                 )
             }
-            "PluginEnumOptionalConstructor" -> {
+            NexaDevExprKind.PLUGIN_ENUM_OPTIONAL_CONSTRUCTOR -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val value = evaluate(fields.opt("value"), locals, scope)
                 val isNull = value === JSONObject.NULL
@@ -1357,15 +1613,15 @@ internal class NexaDevStateStore(internal val context: Context) {
                     "arguments" to if (isNull) emptyList<Any>() else listOf(value),
                 )
             }
-            "Array" -> {
+            NexaDevExprKind.ARRAY -> {
                 val array = payload as? JSONArray ?: JSONArray()
                 (0 until array.length()).map { evaluate(array.opt(it), locals, scope) }
             }
-            "Set" -> {
+            NexaDevExprKind.SET -> {
                 val array = payload as? JSONArray ?: JSONArray()
                 (0 until array.length()).map { evaluate(array.opt(it), locals, scope) }.toSet()
             }
-            "Map" -> {
+            NexaDevExprKind.MAP -> {
                 val array = payload as? JSONArray ?: JSONArray()
                 val result = mutableMapOf<String, Any>()
                 for (index in 0 until array.length()) {
@@ -1375,11 +1631,11 @@ internal class NexaDevStateStore(internal val context: Context) {
                 }
                 result
             }
-            "Pair" -> {
+            NexaDevExprKind.PAIR -> {
                 val array = payload as? JSONArray ?: JSONArray()
                 listOf(evaluate(array.opt(0), locals, scope), evaluate(array.opt(1), locals, scope))
             }
-            "Triple" -> {
+            NexaDevExprKind.TRIPLE -> {
                 val array = payload as? JSONArray ?: JSONArray()
                 listOf(
                     evaluate(array.opt(0), locals, scope),
@@ -1387,17 +1643,21 @@ internal class NexaDevStateStore(internal val context: Context) {
                     evaluate(array.opt(2), locals, scope),
                 )
             }
-            "State", "AnimatedState" -> {
+            NexaDevExprKind.STATE, NexaDevExprKind.ANIMATED_STATE -> {
                 val name = (payload as? JSONArray)?.optString(0) ?: payload?.toString() ?: ""
-                val presented = if (kind == "AnimatedState") {
+                val presented = if (kind == NexaDevExprKind.ANIMATED_STATE) {
                     locals["__nexa_presented_animated:$name"]
                 } else {
                     null
                 }
                 presented ?: locals[name] ?: moduleValues[name] ?: state(name, scope)
             }
-            "This" -> locals["this"] ?: JSONObject.NULL
-            "Interpolation" -> {
+            NexaDevExprKind.LOCAL -> {
+                val name = (payload as? JSONArray)?.optString(0) ?: payload?.toString() ?: ""
+                locals[name] ?: JSONObject.NULL
+            }
+            NexaDevExprKind.THIS -> locals["this"] ?: JSONObject.NULL
+            NexaDevExprKind.INTERPOLATION -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 buildString {
                     for (index in 0 until parts.length()) {
@@ -1409,7 +1669,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     }
                 }
             }
-            "Add" -> {
+            NexaDevExprKind.ADD -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 val left = evaluate(parts.opt(0), locals, scope)
                 val right = evaluate(parts.opt(1), locals, scope)
@@ -1420,12 +1680,12 @@ internal class NexaDevStateStore(internal val context: Context) {
                     if (sum == sum.toLong().toDouble()) sum.toLong() else sum
                 }
             }
-            "Concat" -> {
+            NexaDevExprKind.CONCAT -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 stringify(evaluate(parts.opt(0), locals, scope)) +
                     stringify(evaluate(parts.opt(1), locals, scope))
             }
-            "Arithmetic" -> {
+            NexaDevExprKind.ARITHMETIC -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 arithmetic(
                     fields.optString("op"),
@@ -1434,32 +1694,47 @@ internal class NexaDevStateStore(internal val context: Context) {
                     fields.optString("ty", "Int32"),
                 )
             }
-            "Negate" -> {
+            NexaDevExprKind.NEGATE -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val type = fields.optString("ty", "Int32")
                 arithmetic("Subtract", numericZero(type), evaluate(fields.opt("value"), locals, scope), type)
             }
-            "Not" -> !truthy(evaluate(payload, locals, scope))
-            "Binary" -> {
+            NexaDevExprKind.NOT -> !truthy(evaluate(payload, locals, scope))
+            NexaDevExprKind.BINARY -> {
                 val binary = payload as? JSONObject ?: JSONObject()
                 val op = binary.optString("op")
                 val left = evaluate(binary.opt("left"), locals, scope)
                 val right = evaluate(binary.opt("right"), locals, scope)
                 compare(op, left, right)
             }
-            "Conditional" -> {
+            NexaDevExprKind.CONDITIONAL -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val condition = evaluate(fields.opt("condition"), locals, scope)
                 val branch = if (truthy(condition)) fields.opt("then_value") else fields.opt("else_value")
                 evaluate(branch, locals, scope)
             }
-            "Contains" -> {
+            NexaDevExprKind.SELECTION -> {
+                val fields = payload as? JSONObject ?: JSONObject()
+                val selector = evaluate(fields.opt("value"), locals, scope)
+                val cases = fields.optJSONArray("cases") ?: JSONArray()
+                var result: Any? = null
+                for (index in 0 until cases.length()) {
+                    val case = cases.optJSONObject(index) ?: continue
+                    val caseValue = evaluate(case.opt("value"), locals, scope)
+                    if (compare("Equal", selector, caseValue)) {
+                        result = evaluate(case.opt("result"), locals, scope)
+                        break
+                    }
+                }
+                result ?: fields.opt("else_value")?.let { evaluate(it, locals, scope) } ?: JSONObject.NULL
+            }
+            NexaDevExprKind.CONTAINS -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val item = evaluate(fields.opt("value"), locals, scope)
                 val collection = evaluate(fields.opt("collection"), locals, scope)
                 contains(item, collection)
             }
-            "CollectionTransform" -> {
+            NexaDevExprKind.COLLECTION_TRANSFORM -> {
                 val transform = payload as? JSONObject ?: JSONObject()
                 val collection = evaluate(transform.opt("collection"), locals, scope)
                 val items = when (collection) {
@@ -1467,21 +1742,26 @@ internal class NexaDevStateStore(internal val context: Context) {
                     is Set<*> -> collection.toList()
                     else -> emptyList<Any?>()
                 }
-                val closure = transform.optJSONObject("closure")?.optJSONObject("Closure")
+                val closure = transform.optJSONObject("closure")?.optJSONObject(NexaDevExprKind.CLOSURE)
                 val params = closure?.optJSONArray("parameters") ?: JSONArray()
                 val body = closure?.opt("body")
+                // Rebind one lexical scope as the collection advances. The
+                // closure runs synchronously, so one overlay is safe to reuse
+                // and avoids allocating/copying a locals map per row.
+                val closureLocals = NexaDevScopedLocals(locals)
                 fun applyClosure(item: Any?, accumulator: Any? = null): Any {
-                    val closureLocals = locals.toMutableMap()
                     if (params.length() > 1 && accumulator != null) {
-                        params.optString(0)?.let { closureLocals[it] = accumulator }
-                        params.optString(1)?.let { closureLocals[it] = item ?: JSONObject.NULL }
+                        params.optString(0)?.let { closureLocals.bind(it, accumulator) }
+                        params.optString(1)?.let { closureLocals.bind(it, item ?: JSONObject.NULL) }
                     } else if (params.length() > 0) {
-                        params.optString(0)?.let { closureLocals[it] = item ?: JSONObject.NULL }
+                        params.optString(0)?.let { closureLocals.bind(it, item ?: JSONObject.NULL) }
                     }
                     return evaluate(body, closureLocals, scope)
                 }
                 when (transform.optString("operation")) {
-                    "Map" -> items.map { applyClosure(it) }
+                    NexaDevExprKind.MAP -> ArrayList<Any>(items.size).apply {
+                        for (item in items) add(applyClosure(item))
+                    }
                     "FlatMap" -> items.flatMap { applyClosure(it) as? List<*> ?: emptyList<Any?>() }
                     "Filter" -> items.filter { truthy(applyClosure(it)) }
                     "Reduce" -> {
@@ -1511,7 +1791,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> items
                 }
             }
-            "CollectionUtility" -> {
+            NexaDevExprKind.COLLECTION_UTILITY -> {
                 val utility = payload as? JSONObject ?: JSONObject()
                 val collection = evaluate(utility.opt("collection"), locals, scope)
                 val items = collection as? List<*> ?: emptyList<Any?>()
@@ -1530,8 +1810,8 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> emptyList<Any?>()
                 }
             }
-            "Closure" -> payload ?: JSONObject.NULL
-            "Index" -> {
+            NexaDevExprKind.CLOSURE -> payload ?: JSONObject.NULL
+            NexaDevExprKind.INDEX -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val collection = evaluate(fields.opt("collection"), locals, scope)
                 val indexValue = evaluate(fields.opt("index"), locals, scope)
@@ -1544,7 +1824,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> JSONObject.NULL
                 }
             }
-            "Member" -> {
+            NexaDevExprKind.MEMBER -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val base = evaluate(fields.opt("base"), locals, scope)
                 val name = fields.optString("name")
@@ -1611,7 +1891,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     }
                 }
             }
-            "Range" -> {
+            NexaDevExprKind.RANGE -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val start = number(evaluate(fields.opt("start"), locals, scope)).toLong()
                 val end = number(evaluate(fields.opt("end"), locals, scope)).toLong()
@@ -1620,27 +1900,27 @@ internal class NexaDevStateStore(internal val context: Context) {
                 val boundary = if (inclusive && end >= start) end + 1 else end
                 (start until boundary step step).map { it.toDouble() }
             }
-            "Null" -> JSONObject.NULL
+            NexaDevExprKind.NULL -> JSONObject.NULL
             // A byte buffer crosses the hot-reload boundary as base64 text,
             // which is the one representation both dev runtimes agree on.
-            "BytesFromText" -> {
+            NexaDevExprKind.BYTES_FROM_TEXT -> {
                 val text = evaluate((payload as? JSONObject)?.opt("text"), locals, scope)
                 (text as? String ?: "").toByteArray(Charsets.UTF_8).toBase64()
             }
-            "BytesFromArray" -> {
+            NexaDevExprKind.BYTES_FROM_ARRAY -> {
                 val values = evaluate((payload as? JSONObject)?.opt("values"), locals, scope) as? JSONArray ?: JSONArray()
                 val bytes = ByteArray(values.length()) { index ->
                     number(values.opt(index)).toInt().toByte()
                 }
                 bytes.toBase64()
             }
-            "BytesCount" -> {
+            NexaDevExprKind.BYTES_COUNT -> {
                 val bytes = evaluate((payload as? JSONObject)?.opt("bytes"), locals, scope)
                 val decoded = (bytes as? String ?: "").fromBase64()
                 decoded.size
             }
-            "TimeCall" -> evaluateTimeCall(payload as? JSONObject, locals, scope)
-            "LogCall" -> {
+            NexaDevExprKind.TIME_CALL -> evaluateTimeCall(payload as? JSONObject, locals, scope)
+            NexaDevExprKind.LOG_CALL -> {
                 val logCall = payload as? JSONObject ?: JSONObject()
                 val message = stringify(evaluate(logCall.opt("message"), locals, scope))
                 when (logCall.optString("method")) {
@@ -1650,18 +1930,18 @@ internal class NexaDevStateStore(internal val context: Context) {
                 }
                 JSONObject.NULL
             }
-            "Coalesce" -> {
+            NexaDevExprKind.COALESCE -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 val first = evaluate(parts.opt(0), locals, scope)
                 if (first === JSONObject.NULL) evaluate(parts.opt(1), locals, scope) else first
             }
-            "ResultOk" -> mapOf("Ok" to evaluate((payload as? JSONObject)?.opt("value"), locals, scope))
-            "ResultErr" -> mapOf("Err" to evaluate((payload as? JSONObject)?.opt("error"), locals, scope))
-            "Try" -> {
+            NexaDevExprKind.RESULT_OK -> mapOf("Ok" to evaluate((payload as? JSONObject)?.opt("value"), locals, scope))
+            NexaDevExprKind.RESULT_ERR -> mapOf("Err" to evaluate((payload as? JSONObject)?.opt("error"), locals, scope))
+            NexaDevExprKind.TRY -> {
                 val result = evaluate((payload as? JSONObject)?.opt("expr"), locals, scope)
                 (result as? Map<*, *>)?.get("Ok") ?: JSONObject.NULL
             }
-            "Located" -> {
+            NexaDevExprKind.LOCATED -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 try {
                     evaluate(fields.opt("expression"), locals, scope).also {
@@ -1671,9 +1951,9 @@ internal class NexaDevStateStore(internal val context: Context) {
                     throw locateExpressionFailure(fields, error)
                 }
             }
-            "Call" -> invokeFunction(payload as? JSONObject ?: JSONObject(), locals, scope)
-            "NativeCall" -> invokeNativeSync(payload as? JSONObject ?: JSONObject(), locals, scope)
-            "PathJoin" -> {
+            NexaDevExprKind.CALL -> invokeFunction(payload as? JSONObject ?: JSONObject(), locals, scope)
+            NexaDevExprKind.NATIVE_CALL -> invokeNativeSync(payload as? JSONObject ?: JSONObject(), locals, scope)
+            NexaDevExprKind.PATH_JOIN -> {
                 val join = payload as? JSONObject ?: JSONObject()
                 invokeNativeSync(
                     nativeCall(
@@ -1685,7 +1965,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     scope,
                 )
             }
-            "FileExists" -> {
+            NexaDevExprKind.FILE_EXISTS -> {
                 val file = payload as? JSONObject ?: JSONObject()
                 invokeNativeSync(
                     nativeCall("File", "exists", JSONArray().put(argument("path", file.opt("path")))),
@@ -1698,6 +1978,10 @@ internal class NexaDevStateStore(internal val context: Context) {
     }
 
     suspend fun evaluateAsync(raw: Any?, locals: Map<String, Any>, scope: String): Any {
+        val rawExpression = raw as? JSONObject
+        if (rawExpression != null) {
+            expressionProgram(rawExpression)?.let { return it.evaluate(this, locals, scope) }
+        }
         val expression = when (raw) {
             is JSONObject -> raw
             is String -> return evaluate(raw, locals, scope)
@@ -1708,8 +1992,8 @@ internal class NexaDevStateStore(internal val context: Context) {
         val kind = iterator.next()
         val payload = expression.opt(kind)
         return when (kind) {
-            "EnumValue", "PluginEnumValue" -> (payload as? JSONObject)?.optString("case_name") ?: ""
-            "PluginEnumConstructor" -> {
+            NexaDevExprKind.ENUM_VALUE, NexaDevExprKind.PLUGIN_ENUM_VALUE -> (payload as? JSONObject)?.optString("case_name") ?: ""
+            NexaDevExprKind.PLUGIN_ENUM_CONSTRUCTOR -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val rawArguments = fields.optJSONArray("arguments") ?: JSONArray()
                 val arguments = ArrayList<Any>(rawArguments.length())
@@ -1722,7 +2006,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     "arguments" to arguments,
                 )
             }
-            "PluginEnumOptionalConstructor" -> {
+            NexaDevExprKind.PLUGIN_ENUM_OPTIONAL_CONSTRUCTOR -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val value = evaluateAsync(fields.opt("value"), locals, scope)
                 val isNull = value === JSONObject.NULL
@@ -1732,14 +2016,14 @@ internal class NexaDevStateStore(internal val context: Context) {
                     "arguments" to if (isNull) emptyList<Any>() else listOf(value),
                 )
             }
-            "Await", "TryAwait" -> evaluateAsync(payload, locals, scope)
-            "NavigationPushForResult" -> {
+            NexaDevExprKind.AWAIT, NexaDevExprKind.TRY_AWAIT -> evaluateAsync(payload, locals, scope)
+            NexaDevExprKind.NAVIGATION_PUSH_FOR_RESULT -> {
                 val push = payload as? JSONObject ?: JSONObject()
                 val destination = push.optInt("destination", -1)
                 val rawArguments = push.optJSONArray("arguments") ?: JSONArray()
                 pushNavigationForResult(destination, rawArguments, locals, scope)
             }
-            "TimeCall" -> {
+            NexaDevExprKind.TIME_CALL -> {
                 val call = payload as? JSONObject ?: JSONObject()
                 val method = call.optString("method")
                 val rawArguments = call.optJSONArray("arguments") ?: JSONArray()
@@ -1784,8 +2068,8 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> JSONObject.NULL
                 }
             }
-            "Call" -> invokeFunctionAsync(payload as? JSONObject ?: JSONObject(), locals, scope)
-            "LogCall" -> {
+            NexaDevExprKind.CALL -> invokeFunctionAsync(payload as? JSONObject ?: JSONObject(), locals, scope)
+            NexaDevExprKind.LOG_CALL -> {
                 val call = payload as? JSONObject ?: JSONObject()
                 val message = stringify(evaluateAsync(call.opt("message"), locals, scope))
                 val severity = call.optString("method", "Info")
@@ -1797,7 +2081,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                 }
                 JSONObject.NULL
             }
-            "Located" -> {
+            NexaDevExprKind.LOCATED -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 try {
                     evaluateAsync(fields.opt("expression"), locals, scope).also {
@@ -1807,11 +2091,11 @@ internal class NexaDevStateStore(internal val context: Context) {
                     throw locateExpressionFailure(fields, error)
                 }
             }
-            "NativeCall" -> invokeNativeAsync(payload as? JSONObject ?: JSONObject(), locals, scope)
-            "NetworkFetch", "NetworkDownload" -> {
+            NexaDevExprKind.NATIVE_CALL -> invokeNativeAsync(payload as? JSONObject ?: JSONObject(), locals, scope)
+            NexaDevExprKind.NETWORK_FETCH, NexaDevExprKind.NETWORK_DOWNLOAD -> {
                 val fields = payload as? JSONObject ?: JSONObject()
-                val request = if (kind == "NetworkDownload") fields.optJSONObject("request") ?: JSONObject() else fields
-                val name = if (kind == "NetworkDownload") "download" else "fetch"
+                val request = if (kind == NexaDevExprKind.NETWORK_DOWNLOAD) fields.optJSONObject("request") ?: JSONObject() else fields
+                val name = if (kind == NexaDevExprKind.NETWORK_DOWNLOAD) "download" else "fetch"
                 val arguments = JSONArray()
                     .put(argument("url", request.opt("url")))
                     .put(argument("method", request.opt("method")))
@@ -1821,11 +2105,11 @@ internal class NexaDevStateStore(internal val context: Context) {
                     .put(argument("followRedirects", request.opt("follow_redirects")))
                     .put(argument("maxResponseBytes", request.opt("max_response_bytes")))
                     .put(argument("certificatePins", request.opt("certificate_pins")))
-                if (kind == "NetworkDownload") arguments.put(argument("destinationPath", fields.opt("destination")))
+                if (kind == NexaDevExprKind.NETWORK_DOWNLOAD) arguments.put(argument("destinationPath", fields.opt("destination")))
                 arguments.put(argument("body", request.opt("body")))
                 invokeNativeAsync(nativeCall("Network", name, arguments), locals, scope)
             }
-            "PathJoin" -> {
+            NexaDevExprKind.PATH_JOIN -> {
                 val join = payload as? JSONObject ?: JSONObject()
                 invokeNativeAsync(
                     nativeCall(
@@ -1837,23 +2121,23 @@ internal class NexaDevStateStore(internal val context: Context) {
                     scope,
                 )
             }
-            "FileExists", "FileReadText", "FileReadBytes", "FileWriteText", "FileWriteBytes", "FileDelete" -> {
+            NexaDevExprKind.FILE_EXISTS, NexaDevExprKind.FILE_READ_TEXT, NexaDevExprKind.FILE_READ_BYTES, NexaDevExprKind.FILE_WRITE_TEXT, NexaDevExprKind.FILE_WRITE_BYTES, NexaDevExprKind.FILE_DELETE -> {
                 val file = payload as? JSONObject ?: JSONObject()
                 val name = when (kind) {
-                    "FileExists" -> "exists"
-                    "FileReadText" -> "readText"
-                    "FileReadBytes" -> "readBytes"
-                    "FileWriteText" -> "writeText"
-                    "FileWriteBytes" -> "writeBytes"
+                    NexaDevExprKind.FILE_EXISTS -> "exists"
+                    NexaDevExprKind.FILE_READ_TEXT -> "readText"
+                    NexaDevExprKind.FILE_READ_BYTES -> "readBytes"
+                    NexaDevExprKind.FILE_WRITE_TEXT -> "writeText"
+                    NexaDevExprKind.FILE_WRITE_BYTES -> "writeBytes"
                     else -> "delete"
                 }
                 val arguments = JSONArray().put(argument("path", file.opt("path")))
-                if (kind == "FileWriteText" || kind == "FileWriteBytes") {
+                if (kind == NexaDevExprKind.FILE_WRITE_TEXT || kind == NexaDevExprKind.FILE_WRITE_BYTES) {
                     arguments.put(argument("contents", file.opt("contents")))
                 }
                 invokeNativeAsync(nativeCall("File", name, arguments), locals, scope)
             }
-            "PermissionOp" -> {
+            NexaDevExprKind.PERMISSION_OP -> {
                 val operation = payload as? JSONObject ?: JSONObject()
                 val name = when (operation.optString("op")) {
                     "Request" -> "request"
@@ -1866,7 +2150,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     scope,
                 )
             }
-            "Member" -> {
+            NexaDevExprKind.MEMBER -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val base = evaluateAsync(fields.opt("base"), locals, scope)
                 val memberName = fields.optString("name")
@@ -1933,21 +2217,21 @@ internal class NexaDevStateStore(internal val context: Context) {
                     }
                 }
             }
-            "Array", "Set" -> {
+            NexaDevExprKind.ARRAY, NexaDevExprKind.SET -> {
                 val array = payload as? JSONArray ?: JSONArray()
                 val list = (0 until array.length()).map { evaluateAsync(array.opt(it), locals, scope) }
-                if (kind == "Set") list.toSet() else list
+                if (kind == NexaDevExprKind.SET) list.toSet() else list
             }
-            "Pair", "Triple" -> {
+            NexaDevExprKind.PAIR, NexaDevExprKind.TRIPLE -> {
                 val array = payload as? JSONArray ?: JSONArray()
-                val required = if (kind == "Pair") 2 else 3
+                val required = if (kind == NexaDevExprKind.PAIR) 2 else 3
                 val values = ArrayList<Any>(required)
                 for (index in 0 until required) {
                     values += if (index < array.length()) evaluateAsync(array.opt(index), locals, scope) else JSONObject.NULL
                 }
                 values
             }
-            "Map" -> {
+            NexaDevExprKind.MAP -> {
                 val array = payload as? JSONArray ?: JSONArray()
                 val result = mutableMapOf<String, Any>()
                 for (index in 0 until array.length()) {
@@ -1957,7 +2241,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                 }
                 result
             }
-            "Add" -> {
+            NexaDevExprKind.ADD -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 val left = evaluateAsync(parts.opt(0), locals, scope)
                 val right = evaluateAsync(parts.opt(1), locals, scope)
@@ -1968,12 +2252,12 @@ internal class NexaDevStateStore(internal val context: Context) {
                     if (sum == sum.toLong().toDouble()) sum.toLong() else sum
                 }
             }
-            "Concat" -> {
+            NexaDevExprKind.CONCAT -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 stringify(evaluateAsync(parts.opt(0), locals, scope)) +
                     stringify(evaluateAsync(parts.opt(1), locals, scope))
             }
-            "Arithmetic" -> {
+            NexaDevExprKind.ARITHMETIC -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 arithmetic(
                     fields.optString("op"),
@@ -1982,13 +2266,13 @@ internal class NexaDevStateStore(internal val context: Context) {
                     fields.optString("ty", "Int32"),
                 )
             }
-            "Negate" -> {
+            NexaDevExprKind.NEGATE -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val type = fields.optString("ty", "Int32")
                 arithmetic("Subtract", numericZero(type), evaluateAsync(fields.opt("value"), locals, scope), type)
             }
-            "Not" -> !truthy(evaluateAsync(payload, locals, scope))
-            "Binary" -> {
+            NexaDevExprKind.NOT -> !truthy(evaluateAsync(payload, locals, scope))
+            NexaDevExprKind.BINARY -> {
                 val binary = payload as? JSONObject ?: JSONObject()
                 val op = binary.optString("op")
                 val left = evaluateAsync(binary.opt("left"), locals, scope)
@@ -1997,7 +2281,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                 val right = evaluateAsync(binary.opt("right"), locals, scope)
                 compare(op, left, right)
             }
-            "Interpolation" -> {
+            NexaDevExprKind.INTERPOLATION -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 buildString {
                     for (index in 0 until parts.length()) {
@@ -2009,7 +2293,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     }
                 }
             }
-            "Index" -> {
+            NexaDevExprKind.INDEX -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val collection = evaluateAsync(fields.opt("collection"), locals, scope)
                 val indexValue = evaluateAsync(fields.opt("index"), locals, scope)
@@ -2019,7 +2303,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> JSONObject.NULL
                 }
             }
-            "Range" -> {
+            NexaDevExprKind.RANGE -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val start = number(evaluateAsync(fields.opt("start"), locals, scope)).toInt()
                 val end = number(evaluateAsync(fields.opt("end"), locals, scope)).toInt()
@@ -2037,13 +2321,13 @@ internal class NexaDevStateStore(internal val context: Context) {
                 }
                 result
             }
-            "Contains" -> {
+            NexaDevExprKind.CONTAINS -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val value = evaluateAsync(fields.opt("value"), locals, scope)
                 val collection = evaluateAsync(fields.opt("collection"), locals, scope)
                 contains(value, collection)
             }
-            "CollectionTransform" -> {
+            NexaDevExprKind.COLLECTION_TRANSFORM -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val rawCollection = evaluateAsync(fields.opt("collection"), locals, scope)
                 val items = when (rawCollection) {
@@ -2051,7 +2335,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     is Set<*> -> rawCollection.toList()
                     else -> emptyList<Any?>()
                 }
-                val closure = fields.optJSONObject("closure")?.optJSONObject("Closure") ?: JSONObject()
+                val closure = fields.optJSONObject("closure")?.optJSONObject(NexaDevExprKind.CLOSURE) ?: JSONObject()
                 val parameters = closure.optJSONArray("parameters") ?: JSONArray()
                 val body = closure.opt("body")
                 suspend fun apply(item: Any?, accumulator: Any? = null): Any {
@@ -2065,7 +2349,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     return evaluateAsync(body, closureLocals, scope)
                 }
                 when (fields.optString("operation")) {
-                    "Map" -> items.map { apply(it) }
+                    NexaDevExprKind.MAP -> items.map { apply(it) }
                     "FlatMap" -> {
                         val flattened = ArrayList<Any?>()
                         for (item in items) flattened.addAll(apply(item) as? List<*> ?: emptyList<Any?>())
@@ -2107,7 +2391,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> items
                 }
             }
-            "CollectionUtility" -> {
+            NexaDevExprKind.COLLECTION_UTILITY -> {
                 val utility = payload as? JSONObject ?: JSONObject()
                 val values = evaluateAsync(utility.opt("collection"), locals, scope) as? List<*> ?: return emptyList<Any>()
                 when (utility.optString("operation")) {
@@ -2125,40 +2409,55 @@ internal class NexaDevStateStore(internal val context: Context) {
                     else -> emptyList<Any>()
                 }
             }
-            "BytesFromText" -> {
+            NexaDevExprKind.BYTES_FROM_TEXT -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 (evaluateAsync(fields.opt("text"), locals, scope) as? String ?: "").toByteArray().toBase64()
             }
-            "BytesFromArray" -> {
+            NexaDevExprKind.BYTES_FROM_ARRAY -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val values = evaluateAsync(fields.opt("values"), locals, scope) as? List<*> ?: emptyList<Any>()
                 values.map { stringify(it ?: JSONObject.NULL).toIntOrNull()?.toByte() ?: 0 }.toByteArray().toBase64()
             }
-            "BytesCount" -> {
+            NexaDevExprKind.BYTES_COUNT -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val rawBytes = evaluateAsync(fields.opt("bytes"), locals, scope) as? String
                 rawBytes?.let { android.util.Base64.decode(it, android.util.Base64.DEFAULT).size } ?: 0
             }
-            "Coalesce" -> {
+            NexaDevExprKind.COALESCE -> {
                 val parts = payload as? JSONArray ?: JSONArray()
                 val value = evaluateAsync(parts.opt(0), locals, scope)
                 if (value == JSONObject.NULL) evaluateAsync(parts.opt(1), locals, scope) else value
             }
-            "ResultOk", "ResultErr" -> {
+            NexaDevExprKind.RESULT_OK, NexaDevExprKind.RESULT_ERR -> {
                 val fields = payload as? JSONObject ?: JSONObject()
-                val key = if (kind == "ResultOk") "value" else "error"
-                mapOf((if (kind == "ResultOk") "Ok" else "Err") to evaluateAsync(fields.opt(key), locals, scope))
+                val key = if (kind == NexaDevExprKind.RESULT_OK) "value" else "error"
+                mapOf((if (kind == NexaDevExprKind.RESULT_OK) "Ok" else "Err") to evaluateAsync(fields.opt(key), locals, scope))
             }
-            "Try" -> {
+            NexaDevExprKind.TRY -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 (evaluateAsync(fields.opt("expr"), locals, scope) as? Map<*, *>)?.get("Ok") ?: JSONObject.NULL
             }
-            "IsRegularWidth", "IsCompactWidth", "IsRegularHeight", "IsCompactHeight" -> evaluate(raw, locals, scope)
-            "Conditional" -> {
+            NexaDevExprKind.IS_REGULAR_WIDTH, NexaDevExprKind.IS_COMPACT_WIDTH, NexaDevExprKind.IS_REGULAR_HEIGHT, NexaDevExprKind.IS_COMPACT_HEIGHT -> evaluate(raw, locals, scope)
+            NexaDevExprKind.CONDITIONAL -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val condition = evaluateAsync(fields.opt("condition"), locals, scope)
                 val branch = if (truthy(condition)) fields.opt("then_value") else fields.opt("else_value")
                 evaluateAsync(branch, locals, scope)
+            }
+            NexaDevExprKind.SELECTION -> {
+                val fields = payload as? JSONObject ?: JSONObject()
+                val selector = evaluateAsync(fields.opt("value"), locals, scope)
+                val cases = fields.optJSONArray("cases") ?: JSONArray()
+                var result: Any? = null
+                for (index in 0 until cases.length()) {
+                    val case = cases.optJSONObject(index) ?: continue
+                    val caseValue = evaluateAsync(case.opt("value"), locals, scope)
+                    if (compare("Equal", selector, caseValue)) {
+                        result = evaluateAsync(case.opt("result"), locals, scope)
+                        break
+                    }
+                }
+                result ?: fields.opt("else_value")?.let { evaluateAsync(it, locals, scope) } ?: JSONObject.NULL
             }
             else -> evaluate(raw, locals, scope)
         }
@@ -2204,7 +2503,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         return try {
             val parameters = declaration.optJSONArray("parameters") ?: JSONArray()
             val arguments = call.optJSONArray("arguments") ?: JSONArray()
-            val callLocals = locals.toMutableMap()
+            val callLocals = NexaDevScopedLocals(locals)
             for (index in 0 until parameters.length()) {
                 val parameterName = parameters.optJSONObject(index)?.optString("name") ?: continue
                 callLocals[parameterName] = evaluateAsync(arguments.opt(index), callLocals, scope)
@@ -2291,7 +2590,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         return try {
             val parameters = declaration.optJSONArray("parameters") ?: JSONArray()
             val arguments = call.optJSONArray("arguments") ?: JSONArray()
-            val callLocals = locals.toMutableMap()
+            val callLocals = NexaDevScopedLocals(locals)
             for (index in 0 until parameters.length()) {
                 val parameterName = parameters.optJSONObject(index)?.optString("name") ?: continue
                 callLocals[parameterName] = evaluate(arguments.opt(index), callLocals, scope)
@@ -2306,7 +2605,7 @@ internal class NexaDevStateStore(internal val context: Context) {
             }
             val actions = declaration.optJSONArray("body_actions")
             if (actions != null) {
-                when (val flow = performFunction(actions, scope, callLocals)) {
+                when (val flow = performFunction(actions, scope, callLocals, reuseLocals = true)) {
                     is NexaDevFunctionFlow.Returned -> flow.value
                     NexaDevFunctionFlow.Normal, NexaDevFunctionFlow.Break, NexaDevFunctionFlow.Continue -> JSONObject.NULL
                 }
@@ -2408,7 +2707,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         val declaration = functions[fullName] ?: return false to JSONObject.NULL
         if (!activeFunctions.add(fullName)) return true to JSONObject.NULL
         return try {
-            val callLocals = locals.toMutableMap()
+            val callLocals = NexaDevScopedLocals(locals)
             callLocals["this"] = instance
             callLocals.putAll(instance.fields)
             val parameters = declaration.optJSONArray("parameters") ?: JSONArray()
@@ -2460,7 +2759,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         "LessEqual" -> number(left) <= number(right)
         "Greater" -> number(left) > number(right)
         "GreaterEqual" -> number(left) >= number(right)
-        "Contains" -> contains(left, right)
+        NexaDevExprKind.CONTAINS -> contains(left, right)
         else -> false
     }
 

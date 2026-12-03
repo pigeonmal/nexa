@@ -118,6 +118,7 @@ struct PluginAnalysis {
 #[derive(Default)]
 pub struct IncrementalProjectCompiler {
     parsed_sources: HashMap<PathBuf, CachedProgram>,
+    forced_source_reads: HashSet<PathBuf>,
     analyzers: HashMap<String, AnalyzerProcess>,
     dev_function_caches: Mutex<HashMap<Target, semantic::DevFunctionLoweringCache>>,
     last_dev_change_hints: Mutex<HashMap<Target, crate::DevChangeHint>>,
@@ -131,6 +132,11 @@ pub struct IncrementalProjectCompiler {
 pub struct ProjectCompileStats {
     pub parsed_source_files: usize,
     pub reused_source_files: usize,
+    pub reused_program_environments: usize,
+    pub reused_functions: usize,
+    pub lowered_functions: usize,
+    pub reused_screens: usize,
+    pub lowered_screens: usize,
 }
 
 struct CachedProgram {
@@ -170,7 +176,39 @@ fn screen_source_snippets(
         .collect()
 }
 
+fn component_source_snippets(
+    components: &[nexa_syntax::ast::ComponentDecl],
+    parsed_sources: &HashMap<PathBuf, CachedProgram>,
+) -> HashMap<String, String> {
+    components
+        .iter()
+        .filter_map(|component| {
+            let source_file = component.source_file.as_deref()?;
+            let source = parsed_sources.get(Path::new(source_file))?;
+            let snippet = source
+                .source
+                .get(component.span.start..component.span.end)?;
+            Some((component.name.clone(), snippet.to_owned()))
+        })
+        .collect()
+}
+
 impl IncrementalProjectCompiler {
+    /// Marks a file reported by the native watcher as changed. Its source is
+    /// read on the next compile even when the filesystem timestamp and size
+    /// still match the cached metadata.
+    pub fn mark_source_changed(&mut self, path: impl AsRef<Path>) {
+        let path = path.as_ref();
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        self.forced_source_reads.insert(canonical);
+    }
+
+    /// Marks every currently cached source for the next explicit full reload.
+    pub fn mark_all_sources_changed(&mut self) {
+        self.forced_source_reads
+            .extend(self.parsed_sources.keys().cloned());
+    }
+
     /// Counts source files freshly parsed and reused by the last compilation
     /// attempt. Counts reset for every compile call.
     pub fn last_compile_stats(&self) -> ProjectCompileStats {
@@ -277,6 +315,7 @@ impl IncrementalProjectCompiler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         let entry_path = path.as_ref();
+        self.mark_source_changed(entry_path);
         let project_load_started = Instant::now();
         let custom_icons = project_icon_registry(entry_path)?;
         let mut context = ProjectLoadContext {
@@ -295,6 +334,8 @@ impl IncrementalProjectCompiler {
         } = context;
         self.parsed_sources
             .retain(|path, _| loaded_paths.contains(path));
+        self.forced_source_reads
+            .retain(|path| loaded_paths.contains(path));
 
         let t_after_load = Instant::now();
         let mut app = loaded.app.ok_or_else(|| {
@@ -317,12 +358,13 @@ impl IncrementalProjectCompiler {
         let t_after_assemble = Instant::now();
         let function_sources = function_source_snippets(&app.functions, &self.parsed_sources);
         let screen_sources = screen_source_snippets(&app.screens, &self.parsed_sources);
+        let component_sources = component_source_snippets(&app.components, &self.parsed_sources);
+        // `App::span` points at the app's name token, not its complete body.
+        // Use the source snapshot as the Dev body-cache key so body edits
+        // cannot accidentally reuse the previous lowered tree.
         let app_source = app.source_file.as_deref().and_then(|source_file| {
             let source = self.parsed_sources.get(Path::new(source_file))?;
-            source
-                .source
-                .get(app.span.start..app.span.end)
-                .map(|s| s.to_owned())
+            Some(source.source.clone())
         });
         let t_after_snippets = Instant::now();
         let project_load_elapsed = project_load_started.elapsed();
@@ -374,6 +416,7 @@ impl IncrementalProjectCompiler {
             }
         };
         let t_after_plugins = Instant::now();
+        let semantic_cache_stats = std::sync::Mutex::new(ProjectCompileStats::default());
         let lower_target = |target: Target, mut target_app: App| {
             let semantic_started = Instant::now();
             target_app.tests.retain(|test| {
@@ -407,8 +450,18 @@ impl IncrementalProjectCompiler {
                     &mut cache,
                     &function_sources,
                     &screen_sources,
+                    &component_sources,
                     app_source.as_deref(),
                 );
+                let cache_stats = cache.last_stats();
+                let mut totals = semantic_cache_stats
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                totals.reused_program_environments += cache_stats.reused_program_environments;
+                totals.reused_functions += cache_stats.reused_functions;
+                totals.lowered_functions += cache_stats.lowered_functions;
+                totals.reused_screens += cache_stats.reused_screens;
+                totals.lowered_screens += cache_stats.lowered_screens;
                 if let Ok((module, _, _)) = &lowered {
                     self.last_dev_change_hints
                         .lock()
@@ -475,6 +528,7 @@ impl IncrementalProjectCompiler {
         }
         if let [target] = targets {
             let res = lower_target(*target, app).map(|compilation| vec![compilation]);
+            merge_semantic_cache_stats(&mut self.last_stats, &semantic_cache_stats);
             eprintln!(
                 "Nexa compile mode total: {} ms",
                 t_mode_start.elapsed().as_millis()
@@ -482,7 +536,7 @@ impl IncrementalProjectCompiler {
             return res;
         }
 
-        std::thread::scope(|scope| {
+        let result = std::thread::scope(|scope| {
             const LOWERING_WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
             let mut handles = Vec::with_capacity(targets.len());
             let mut first_error = None;
@@ -543,7 +597,9 @@ impl IncrementalProjectCompiler {
                 Some(error) => Err(error),
                 None => Ok(compilations),
             }
-        })
+        });
+        merge_semantic_cache_stats(&mut self.last_stats, &semantic_cache_stats);
+        result
     }
 
     fn run_plugin_analyzers(
@@ -701,6 +757,7 @@ impl IncrementalProjectCompiler {
         mtime: Option<std::time::SystemTime>,
         file_size: u64,
     ) -> Result<nexa_syntax::ast::Program, CompileError> {
+        self.forced_source_reads.remove(path);
         if let Some(cached) = self.parsed_sources.get_mut(path)
             && cached.source == source
         {
@@ -724,6 +781,20 @@ impl IncrementalProjectCompiler {
         );
         Ok(program)
     }
+}
+
+fn merge_semantic_cache_stats(
+    total: &mut ProjectCompileStats,
+    semantic: &std::sync::Mutex<ProjectCompileStats>,
+) {
+    let semantic = semantic
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    total.reused_program_environments += semantic.reused_program_environments;
+    total.reused_functions += semantic.reused_functions;
+    total.lowered_functions += semantic.lowered_functions;
+    total.reused_screens += semantic.reused_screens;
+    total.lowered_screens += semantic.lowered_screens;
 }
 
 impl Target {
@@ -1080,7 +1151,11 @@ fn load_file(
             .compiler
             .parse_source(&canonical_path, source.clone(), None, 0)?,
         None => {
-            if let Some(cached) = context.compiler.parsed_sources.get(&canonical_path)
+            if !context
+                .compiler
+                .forced_source_reads
+                .contains(&canonical_path)
+                && let Some(cached) = context.compiler.parsed_sources.get(&canonical_path)
                 && let Ok(metadata) = fs::metadata(&canonical_path)
                 && let Ok(mtime) = metadata.modified()
                 && cached.mtime == Some(mtime)

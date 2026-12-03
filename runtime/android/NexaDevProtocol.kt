@@ -128,6 +128,7 @@ internal class NexaDevSocketClient(
                 .put(NexaDevKeys.TYPE, NexaDevKeys.MSG_HELLO)
                 .put(NexaDevKeys.PAYLOAD, JSONObject()
                     .put(NexaDevKeys.PROTOCOL_VERSION, NexaDevSchema.PROTOCOL_VERSION)
+                    .put(NexaDevKeys.DEV_IR_FORMAT_VERSION, NexaDevSchema.DEV_IR_FORMAT_VERSION)
                     .put(NexaDevKeys.SESSION_TOKEN, token)
                     .put(NexaDevKeys.TARGET, NexaDevSchema.TARGET_PLATFORM))
                 .toString())
@@ -175,8 +176,37 @@ internal class NexaDevSocketClient(
         val envelope = JSONObject(text)
         val payload = envelope.optJSONObject(NexaDevKeys.PAYLOAD) ?: return
         when (envelope.optString(NexaDevKeys.TYPE)) {
+            NexaDevKeys.MSG_WELCOME -> {
+                val serverProtocol = payload.optInt(NexaDevKeys.PROTOCOL_VERSION, -1)
+                val serverFormat = payload.optInt(NexaDevKeys.DEV_IR_FORMAT_VERSION, -1)
+                if (serverProtocol != NexaDevSchema.PROTOCOL_VERSION || serverFormat != NexaDevSchema.DEV_IR_FORMAT_VERSION) {
+                    val message = "Incompatible dev server (protocol v$serverProtocol, Dev IR v$serverFormat; host supports protocol v${NexaDevSchema.PROTOCOL_VERSION}, Dev IR v${NexaDevSchema.DEV_IR_FORMAT_VERSION}). Rebuild the dev host."
+                    android.util.Log.e("NexaDevRuntime", message)
+                    mainHandler.post {
+                        store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-protocol>", 1, 1, message)))
+                    }
+                    runCatching { connectionSocket?.close() }
+                    return
+                }
+            }
+            NexaDevKeys.MSG_REBUILD_REQUIRED -> {
+                val message = payload.optString(NexaDevKeys.REASON, "Dev host rebuild required.")
+                android.util.Log.e("NexaDevRuntime", message)
+                mainHandler.post {
+                    store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-protocol>", 1, 1, message)))
+                }
+            }
             NexaDevKeys.MSG_FULL_MODULE -> {
                 val devModule = payload.optJSONObject(NexaDevKeys.MODULE) ?: return
+                val payloadFormat = devModule.optInt(NexaDevKeys.PROTOCOL_VERSION, -1)
+                if (payloadFormat != NexaDevSchema.DEV_IR_FORMAT_VERSION) {
+                    val message = "Incompatible Dev IR module v$payloadFormat; host supports v${NexaDevSchema.DEV_IR_FORMAT_VERSION}. Rebuild the dev host."
+                    android.util.Log.e("NexaDevRuntime", message)
+                    mainHandler.post {
+                        store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-ir>", 1, 1, message)))
+                    }
+                    return
+                }
                 val module = devModule.optJSONObject(NexaDevKeys.MODULE) ?: return
                 currentRevision = devModule.optString(NexaDevKeys.REVISION).takeIf(String::isNotEmpty)
                 val revision = currentRevision ?: return
@@ -185,7 +215,7 @@ internal class NexaDevSocketClient(
                 var committedGeneration = 0
                 onMainAndWait {
                     store.installTranslations(translations)
-                    store.install(module)
+                    store.install(module, devModule.optJSONArray(NexaDevKeys.IDENTITIES))
                     store.publishDiagnostics(emptyList())
                     committedGeneration = store.moduleRevision
                     // Arm before returning to the UI loop. Compose can draw
@@ -198,6 +228,15 @@ internal class NexaDevSocketClient(
             }
             NexaDevKeys.MSG_PATCH -> {
                 val patch = payload.optJSONObject(NexaDevKeys.MSG_PATCH) ?: return
+                val payloadFormat = patch.optInt(NexaDevKeys.PROTOCOL_VERSION, -1)
+                if (payloadFormat != NexaDevSchema.DEV_IR_FORMAT_VERSION) {
+                    val message = "Incompatible Dev IR patch v$payloadFormat; host supports v${NexaDevSchema.DEV_IR_FORMAT_VERSION}. Rebuild the dev host."
+                    android.util.Log.e("NexaDevRuntime", message)
+                    mainHandler.post {
+                        store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-ir>", 1, 1, message)))
+                    }
+                    return
+                }
                 val baseRevision = patch.optString(NexaDevKeys.BASE_REVISION)
                 if (currentRevision != baseRevision) {
                     sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
@@ -224,7 +263,12 @@ internal class NexaDevSocketClient(
                 val committed = AtomicBoolean(false)
                 var committedGeneration = 0
                 onMainAndWait {
-                    if (store.commitPreparedPatch(prepared, translations)) {
+                    if (store.commitPreparedPatch(
+                            prepared,
+                            translations,
+                            patch.optJSONArray(NexaDevKeys.IDENTITIES),
+                        )
+                    ) {
                         committedGeneration = store.moduleRevision
                         store.frameFence.arm(revision, committedGeneration)
                         committed.set(true)

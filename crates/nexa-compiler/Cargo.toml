@@ -11,10 +11,11 @@ nexa-syntax = { path = "../nexa-syntax" }
 nexa-plugin-idl = { path = "../nexa-plugin-idl" }
 nexa-plugin-compiler-api = { path = "../nexa-plugin-compiler-api" }
 nexa-icon-font = { path = "../nexa-icon-font" }
+serde_json = "1"
 
 [dev-dependencies]
 nexa-codegen = { path = "../nexa-codegen" }
 nexa-testkit = { path = "../nexa-testkit" }
 nexa-backend-swift = { path = "../nexa-backend-swift" }
 nexa-backend-kotlin = { path = "../nexa-backend-kotlin" }
-serde_json = "1"
+nexa-dev-ir = { path = "../nexa-dev-ir" }

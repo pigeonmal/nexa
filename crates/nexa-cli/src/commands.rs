@@ -1088,8 +1088,16 @@ fn watch_sources(
             Some(DevConsoleCommand::HotReload) => {
                 dashboard.set_status("Reloading Nexa source".to_owned());
                 dashboard.info("Hot reloading Nexa source...");
+                let detected_at = Instant::now();
+                compiler.mark_all_sources_changed();
                 match dashboard.with_terminal_output(|| {
-                    reload_or_rebuild_dev_app(context, background_tasks, compiler, plugin_roots)
+                    reload_or_rebuild_dev_app(
+                        context,
+                        background_tasks,
+                        compiler,
+                        plugin_roots,
+                        detected_at,
+                    )
                 }) {
                     Ok(true) => {
                         translation_catalog_snapshot =
@@ -1119,8 +1127,16 @@ fn watch_sources(
             Some(DevConsoleCommand::HotRestart) => {
                 dashboard.set_status("Restarting app state".to_owned());
                 dashboard.info("Hot restarting Nexa app state...");
+                let detected_at = Instant::now();
+                compiler.mark_all_sources_changed();
                 match dashboard.with_terminal_output(|| {
-                    reload_or_rebuild_dev_app(context, background_tasks, compiler, plugin_roots)
+                    reload_or_rebuild_dev_app(
+                        context,
+                        background_tasks,
+                        compiler,
+                        plugin_roots,
+                        detected_at,
+                    )
                 }) {
                     Ok(rebuilt) => {
                         translation_catalog_snapshot =
@@ -1226,11 +1242,15 @@ fn watch_sources(
                 dashboard.finish("Stopping Nexa dev.");
                 return Ok(());
             }
-            Some(DevConsoleCommand::SourceChanges(paths)) => {
-                let changed =
-                    coalesce_source_changes(paths, &console_commands, &mut pending_commands);
+            Some(DevConsoleCommand::SourceChanges { paths, detected_at }) => {
+                let changes = coalesce_source_changes(
+                    paths,
+                    detected_at,
+                    &console_commands,
+                    &mut pending_commands,
+                );
                 let changed = discard_unchanged_translation_catalog_event(
-                    changed,
+                    changes.paths,
                     &translation_catalog_path,
                     translation_catalog_snapshot.as_deref(),
                 );
@@ -1251,9 +1271,18 @@ fn watch_sources(
                 } else if native_rebuild_pending {
                     continue;
                 } else {
+                    for path in &changed {
+                        compiler.mark_source_changed(path);
+                    }
                     dashboard.set_status("Reloading changed .nx files".to_owned());
                     match dashboard.with_terminal_output(|| {
-                        reload_or_rebuild_dev_app(context, background_tasks, compiler, plugin_roots)
+                        reload_or_rebuild_dev_app(
+                            context,
+                            background_tasks,
+                            compiler,
+                            plugin_roots,
+                            changes.detected_at,
+                        )
                     }) {
                         Ok(true) => {
                             translation_catalog_snapshot =
@@ -2103,13 +2132,16 @@ enum DevConsoleCommand {
     ToggleRuntimeTrace,
     ClearConsole,
     Stop,
-    SourceChanges(Vec<PathBuf>),
+    SourceChanges {
+        paths: Vec<PathBuf>,
+        detected_at: Instant,
+    },
     WatchError(String),
 }
 
 fn print_dev_welcome() {
     println!(
-        "\nWelcome to Nexa dev\n  r          Hot reload the current source\n  Shift+R    Hot restart and reset app state\n  b          Rebuild and relaunch the native app\n  d          Cycle to the next connected iOS or Android device\n  p          Toggle the performance overlay (FPS and frame time)\n  t          Toggle redacted runtime trace events\n  l          Clear the console\n  q          Stop the dev session\n  Ctrl-C     Stop the dev session\n\nBuild and device logs will appear below.\n"
+        "\nWelcome to Nexa dev\n  r          Hot reload the current source\n  Shift+R    Hot restart and reset app state\n  b          Rebuild and relaunch the native app\n  d          Cycle to the next connected iOS or Android device\n  p          Toggle live frame, CPU, memory, and allocation metrics\n  t          Toggle redacted runtime trace events\n  l          Clear the console\n  q          Stop the dev session\n  Ctrl-C     Stop the dev session\n\nBuild and device logs will appear below.\n"
     );
 }
 
@@ -2251,7 +2283,10 @@ fn start_dev_source_watcher(
                     })
                     .collect::<Vec<_>>();
                 if !paths.is_empty() {
-                    let _ = sender.send(DevConsoleCommand::SourceChanges(paths));
+                    let _ = sender.send(DevConsoleCommand::SourceChanges {
+                        paths,
+                        detected_at: Instant::now(),
+                    });
                 }
             }
             Ok(_) => {}
@@ -2272,16 +2307,23 @@ fn start_dev_source_watcher(
     Ok(watcher)
 }
 
+struct SourceChangeBatch {
+    paths: Vec<PathBuf>,
+    detected_at: Instant,
+}
+
 fn coalesce_source_changes(
     paths: Vec<PathBuf>,
+    detected_at: Instant,
     receiver: &Receiver<DevConsoleCommand>,
     pending: &mut VecDeque<DevConsoleCommand>,
-) -> Vec<PathBuf> {
+) -> SourceChangeBatch {
     // Editors often save one file through multiple writes or a temporary-file
     // rename. Wait for the complete save burst before compiling, even when the
     // first notification names only one path.
     let quiet_window = Duration::from_millis(40);
     let mut changed = paths.into_iter().collect::<BTreeSet<_>>();
+    let mut first_detected_at = detected_at;
     let mut deadline = Instant::now() + quiet_window;
     loop {
         let now = Instant::now();
@@ -2289,15 +2331,19 @@ fn coalesce_source_changes(
             break;
         }
         match receiver.recv_timeout(deadline - now) {
-            Ok(DevConsoleCommand::SourceChanges(paths)) => {
+            Ok(DevConsoleCommand::SourceChanges { paths, detected_at }) => {
                 changed.extend(paths);
+                first_detected_at = first_detected_at.min(detected_at);
                 deadline = Instant::now() + quiet_window;
             }
             Ok(command) => pending.push_back(command),
             Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    changed.into_iter().collect()
+    SourceChangeBatch {
+        paths: changed.into_iter().collect(),
+        detected_at: first_detected_at,
+    }
 }
 
 fn read_translation_catalog(path: &Path) -> Option<Vec<u8>> {
@@ -2327,6 +2373,7 @@ fn reload_or_rebuild_dev_app(
     background_tasks: &mut String,
     compiler: &mut nexa_compiler::IncrementalProjectCompiler,
     plugin_roots: &mut HashMap<String, PathBuf>,
+    detected_at: Instant,
 ) -> Result<bool, String> {
     let compile_started = Instant::now();
     let modules = super::project::compile_dev_modules_with_compiler(
@@ -2336,6 +2383,7 @@ fn reload_or_rebuild_dev_app(
         compiler,
     )?;
     let compile_elapsed = compile_started.elapsed();
+    let event_to_compile_elapsed = detected_at.elapsed();
     let next_fingerprint = background_task_fingerprint(&modules)?;
     if next_fingerprint != *background_tasks {
         println!(
@@ -2346,16 +2394,24 @@ fn reload_or_rebuild_dev_app(
     }
     let publish_started = Instant::now();
     for (target, module) in modules {
-        context.server.publish_module(target, module)?;
+        context
+            .server
+            .publish_module_with_timing(target, module, detected_at, compile_elapsed)?;
     }
     let publish_elapsed = publish_started.elapsed();
     let stats = compiler.last_compile_stats();
     println!(
-        "Nexa dev reload: compile/IR {} ms, publish {} ms ({} parsed, {} reused source files)",
+        "Nexa dev reload: file event->compile {} ms, compile/IR {} ms, publish {} ms ({} parsed, {} reused source files; semantic cache: {} env, {} functions reused / {} lowered, {} screens reused / {} lowered)",
+        event_to_compile_elapsed.as_millis(),
         compile_elapsed.as_millis(),
         publish_elapsed.as_millis(),
         stats.parsed_source_files,
         stats.reused_source_files,
+        stats.reused_program_environments,
+        stats.reused_functions,
+        stats.lowered_functions,
+        stats.reused_screens,
+        stats.lowered_screens,
     );
     Ok(false)
 }
@@ -2772,6 +2828,11 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
                 "iphonesimulator",
                 "build",
             ]);
+            // Dev hot reload runs the Swift interpreter and native renderer
+            // inside this host. Keep Debug symbols and runtime diagnostics,
+            // but optimize that always-on hot path so Dev animation does not
+            // inherit the cost of compiling the host with `-Onone`.
+            command.arg("SWIFT_OPTIMIZATION_LEVEL=-O");
             command
                 .arg("-derivedDataPath")
                 .arg(root.join("ios-derived"));
@@ -3990,7 +4051,7 @@ fn print_command_help(command: &str) {
         "build" => println!("`nexa build` is deprecated; use `nexa release`."),
         "dev" => {
             println!(
-                "Usage: nexa dev [--ios | --android | --all] [--arch <architecture>] [--once | --compile-only] [--flavor <name>] [--out <directory>] [--dry-run] [--locked]\n`--dry-run` prints the planned steps without running them.\nWhile running: `r` hot reloads, `Shift+R` hot restarts, `b` rebuilds and relaunches, `d` cycles connected devices, `p` toggles the performance overlay, `t` toggles redacted runtime trace events, `l` clears logs, and `q` stops the session."
+                "Usage: nexa dev [--ios | --android | --all] [--arch <architecture>] [--once | --compile-only] [--flavor <name>] [--out <directory>] [--dry-run] [--locked]\n`--dry-run` prints the planned steps without running them.\nWhile running: `r` hot reloads, `Shift+R` hot restarts, `b` rebuilds and relaunches, `d` cycles connected devices, `p` toggles live frame, CPU, memory, and allocation metrics, `t` toggles redacted runtime trace events, `l` clears logs, and `q` stops the session."
             )
         }
         "test" => {
@@ -4043,27 +4104,35 @@ mod tests {
     #[test]
     fn dev_watcher_coalesces_a_single_file_save_burst_for_40ms() {
         let (sender, receiver) = mpsc::channel();
+        let first_detected_at = Instant::now();
         let second_sender = sender.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(10));
             second_sender
-                .send(DevConsoleCommand::SourceChanges(vec![PathBuf::from(
-                    "src/Second.nx",
-                )]))
+                .send(DevConsoleCommand::SourceChanges {
+                    paths: vec![PathBuf::from("src/Second.nx")],
+                    detected_at: first_detected_at + Duration::from_millis(10),
+                })
                 .expect("the watcher is still coalescing the save");
         });
         let first_paths = vec![PathBuf::from("src/First.nx")];
         let start = Instant::now();
-        let changed = coalesce_source_changes(first_paths, &receiver, &mut VecDeque::new());
+        let changes = coalesce_source_changes(
+            first_paths,
+            first_detected_at,
+            &receiver,
+            &mut VecDeque::new(),
+        );
 
         assert!(start.elapsed() >= Duration::from_millis(40));
         assert_eq!(
-            changed,
+            changes.paths,
             [
                 PathBuf::from("src/First.nx"),
                 PathBuf::from("src/Second.nx")
             ]
         );
+        assert_eq!(changes.detected_at, first_detected_at);
     }
 
     #[test]
@@ -4081,7 +4150,7 @@ mod tests {
         fs::rename(&replacement, &app).expect("atomically replace the source file");
 
         let mut saw_replacement = false;
-        while let Ok(DevConsoleCommand::SourceChanges(paths)) =
+        while let Ok(DevConsoleCommand::SourceChanges { paths, .. }) =
             receiver.recv_timeout(Duration::from_secs(2))
         {
             saw_replacement |= paths.contains(&app);

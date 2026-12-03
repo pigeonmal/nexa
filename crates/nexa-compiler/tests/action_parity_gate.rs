@@ -60,11 +60,30 @@ fn enum_variants(source: &str, declaration: &str) -> BTreeSet<String> {
     variants
 }
 
+fn catalog_names(source: &str, catalog: &str, variant: &str) -> (String, String) {
+    let declaration = source
+        .find(&format!("{catalog} {{"))
+        .unwrap_or_else(|| panic!("UI semantics catalog defines {catalog}"));
+    let line = source[declaration..]
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{variant} =>")))
+        .unwrap_or_else(|| panic!("{catalog} defines {variant}"));
+    let values: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+    assert_eq!(
+        values.len(),
+        3,
+        "expected wire, Swift, and Kotlin names for {catalog}::{variant}"
+    );
+    (values[1].to_owned(), values[2].to_owned())
+}
+
 #[test]
 fn all_ir_action_tags_are_present_in_dev_dispatch_sources() {
     let root = workspace_root();
     let ir = fs::read_to_string(root.join("crates/nexa-ir/src/lib.rs")).expect("read IR source");
     let actions = enum_variants(&ir, "pub enum Action {");
+    let semantics = fs::read_to_string(root.join("crates/nexa-ir/src/ui_semantics.rs"))
+        .expect("read shared UI semantics catalog");
     assert!(
         actions.len() >= 18,
         "Action inventory parser found only {} variants: {actions:#?}",
@@ -82,13 +101,13 @@ fn all_ir_action_tags_are_present_in_dev_dispatch_sources() {
     let mut missing_ios = Vec::new();
     let mut missing_android = Vec::new();
     for action in &actions {
-        let ios_supported = ios_actions.contains(&format!("\"{action}\""))
-            || (action == "Return" && ios_actions.contains("returnFlow"));
+        let (swift_name, kotlin_name) = catalog_names(&semantics, "ActionKind", action);
+        let ios_supported = ios_actions.contains(&format!("NexaDevActionKind.{swift_name}"));
         if !ios_supported {
             missing_ios.push(action.clone());
         }
-        let android_supported = android_actions.contains(&format!("\"{action}\""))
-            || (action == "Return" && android_actions.contains("NexaDevFunctionFlow.Return"));
+        let android_supported =
+            android_actions.contains(&format!("NexaDevActionKind.{kotlin_name}"));
         if !android_supported {
             missing_android.push(action.clone());
         }

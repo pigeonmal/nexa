@@ -1,6 +1,9 @@
 use nexa_codegen::SourceWriter;
 use nexa_ir::adaptive_layout::LayoutEdge;
-use nexa_ir::{Dimension, EdgeInsets, Expr, LayoutKind, Module, Node, ToolbarPlacement, ViewStyle};
+use nexa_ir::{
+    Dimension, DimensionExpression, EdgeInsets, LayoutKind, Module, Node, NumberExpression,
+    ToolbarPlacement, ViewStyle,
+};
 
 use super::RenderScope;
 use super::{adaptive_layout, conditional, content_unavailable, dialogs};
@@ -40,7 +43,7 @@ pub(crate) fn render_node(
                         show_dividers: *show_dividers,
                         hide_horizontal_scrollbar: *hide_horizontal_scrollbar,
                         hide_vertical_scrollbar: *hide_vertical_scrollbar,
-                        background: *background,
+                        background: background.clone(),
                     },
                     children,
                     Some((padding, margin)),
@@ -101,7 +104,13 @@ pub(crate) fn render_node(
             header,
             children,
         } => adaptive_layout::render_scroll_header(
-            *plan, header, children, module, features, depth, out,
+            plan.clone(),
+            header,
+            children,
+            module,
+            features,
+            depth,
+            out,
         ),
         Node::Appearance { mode, children } => {
             let mode = crate::generator::engine::expressions::expression(mode);
@@ -127,7 +136,7 @@ pub(crate) fn render_node(
             gap,
             style,
             children,
-        } => layout::render_layout(*kind, *gap, style, children, &scope, depth, out),
+        } => layout::render_layout(*kind, gap, style, children, &scope, depth, out),
         Node::ScrollView {
             axis,
             hide_horizontal_scrollbar,
@@ -159,7 +168,7 @@ pub(crate) fn render_node(
                 show_dividers: *show_dividers,
                 hide_horizontal_scrollbar: *hide_horizontal_scrollbar,
                 hide_vertical_scrollbar: *hide_vertical_scrollbar,
-                background: *background,
+                background: background.clone(),
             },
             children,
             None,
@@ -180,7 +189,7 @@ pub(crate) fn render_node(
                 comment: None,
                 show_dividers: show_dividers.unwrap_or(true),
                 is_first_section: false,
-                background: *background,
+                background: background.clone(),
             },
             children,
             &scope,
@@ -216,7 +225,7 @@ pub(crate) fn render_node(
         Node::Text { value, style } => {
             render_text_with_catalog(value, style, &features.font_catalog, depth, out);
             append_text_scale_layout(out, depth, &style.effects);
-            layout::append_visual_effects(out, depth, style.opacity, &style.effects);
+            layout::append_visual_effects(out, depth, style.opacity.as_ref(), &style.effects);
         }
         Node::ContentUnavailable {
             title,
@@ -255,43 +264,64 @@ pub(crate) fn render_node(
             let mut frame_width = None;
             let mut frame_height = None;
             let mut relative = Vec::new();
-            for (axis, dimension) in [("width", *width), ("height", *height)] {
+            for (axis, dimension) in [("width", width.as_ref()), ("height", height.as_ref())] {
                 let Some(dimension) = dimension else { continue };
                 match dimension {
-                    Dimension::Fixed(value) => {
+                    DimensionExpression::Static(Dimension::Fixed(value)) => {
                         if axis == "width" {
-                            frame_width = Some(number(value));
+                            frame_width = Some(number(*value));
                         } else {
-                            frame_height = Some(number(value));
+                            frame_height = Some(number(*value));
                         }
                     }
-                    Dimension::ScreenWidthFraction(fraction) if axis == "width" => {
+                    DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction))
+                        if axis == "width" =>
+                    {
                         frame_width = Some(format!(
                             "nexaWindowMetrics.viewportSize.width * {}",
-                            number(fraction)
+                            number(*fraction)
                         ));
                     }
-                    Dimension::ScreenHeightFraction(fraction) if axis == "height" => {
+                    DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction))
+                        if axis == "height" =>
+                    {
                         frame_height = Some(format!(
                             "nexaWindowMetrics.viewportSize.height * {}",
-                            number(fraction)
+                            number(*fraction)
                         ));
                     }
-                    Dimension::ParentFraction(fraction) => {
-                        relative.push(format!("{axis}: {}", number(fraction)))
+                    DimensionExpression::Static(Dimension::ParentFraction(fraction)) => {
+                        relative.push(format!("{axis}: {}", number(*fraction)))
                     }
-                    _ => {}
+                    DimensionExpression::Static(_) => {}
+                    DimensionExpression::Dynamic(expr) => {
+                        let value = format!(
+                            "CGFloat({})",
+                            crate::generator::engine::expressions::expression(expr)
+                        );
+                        if axis == "width" {
+                            frame_width = Some(value);
+                        } else {
+                            frame_height = Some(value);
+                        }
+                    }
                 }
             }
             if let (Some(w), Some(h)) = (&frame_width, &frame_height) {
                 out.push_str(&format!(".frame(width: {w}, height: {h})"));
             } else {
-                if matches!(width, Some(Dimension::Fill)) {
+                if matches!(
+                    width.as_ref().and_then(DimensionExpression::as_static),
+                    Some(Dimension::Fill)
+                ) {
                     out.push_str(".frame(maxWidth: .infinity)");
                 } else if let Some(w) = frame_width {
                     out.push_str(&format!(".frame(width: {w})"));
                 }
-                if matches!(height, Some(Dimension::Fill)) {
+                if matches!(
+                    height.as_ref().and_then(DimensionExpression::as_static),
+                    Some(Dimension::Fill)
+                ) {
                     out.push_str(".frame(maxHeight: .infinity)");
                 } else if let Some(h) = frame_height {
                     out.push_str(&format!(".frame(height: {h})"));
@@ -305,17 +335,24 @@ pub(crate) fn render_node(
             }
         }
         Node::Divider { color, thickness } => {
-            if *thickness > 0.0 {
+            if matches!(thickness, nexa_ir::NumberExpression::Static(value) if *value <= 0.0) {
+                out.line_at(depth, format_args!("EmptyView()"));
+            } else {
+                let thickness = match thickness {
+                    nexa_ir::NumberExpression::Static(value) => number(*value),
+                    nexa_ir::NumberExpression::Dynamic(expression) => format!(
+                        "max(CGFloat({}), 0)",
+                        crate::generator::engine::expressions::expression(expression)
+                    ),
+                };
                 out.line_at(
                     depth,
                     format_args!(
                         "NexaDividerPrimitive(color: {}, thickness: {})",
-                        colors::expression(*color),
-                        number(*thickness),
+                        colors::expression_for_color(color),
+                        thickness,
                     ),
                 );
-            } else {
-                out.line_at(depth, format_args!("EmptyView()"));
             }
         }
         Node::Shape {
@@ -323,10 +360,8 @@ pub(crate) fn render_node(
             width,
             height,
             fill,
-            width_expression,
-            height_expression,
-            offset_x_expression,
-            offset_y_expression,
+            offset_x,
+            offset_y,
             animation,
             ..
         } => {
@@ -337,40 +372,31 @@ pub(crate) fn render_node(
                     format!("RoundedRectangle(cornerRadius: {})", number(*radius))
                 }
             };
-            let width_value = width_expression.as_ref().map_or_else(
-                || number(*width),
-                |expression| {
-                    format!(
-                        "max(0, CGFloat({}))",
+            let shape_size = |value: &NumberExpression| match value {
+                NumberExpression::Static(value) => number(*value),
+                NumberExpression::Dynamic(expression) => format!(
+                    "max(0, CGFloat({}))",
+                    crate::generator::engine::expressions::expression(expression)
+                ),
+            };
+            let width_value = shape_size(width);
+            let height_value = shape_size(height);
+            let has_offset = offset_x.is_dynamic()
+                || offset_y.is_dynamic()
+                || !matches!(offset_x, NumberExpression::Static(v) if *v == 0.0)
+                || !matches!(offset_y, NumberExpression::Static(v) if *v == 0.0);
+            let offset = if has_offset {
+                let offset_value = |value: &NumberExpression| match value {
+                    NumberExpression::Static(v) => format!("CGFloat({})", number(*v)),
+                    NumberExpression::Dynamic(expression) => format!(
+                        "CGFloat({})",
                         crate::generator::engine::expressions::expression(expression)
-                    )
-                },
-            );
-            let height_value = height_expression.as_ref().map_or_else(
-                || number(*height),
-                |expression| {
-                    format!(
-                        "max(0, CGFloat({}))",
-                        crate::generator::engine::expressions::expression(expression)
-                    )
-                },
-            );
-            let offset = if offset_x_expression.is_some() || offset_y_expression.is_some() {
-                let offset_value = |expression: Option<&nexa_ir::Expr>| {
-                    expression.map_or_else(
-                        || "CGFloat(0)".to_owned(),
-                        |expression| {
-                            format!(
-                                "CGFloat({})",
-                                crate::generator::engine::expressions::expression(expression)
-                            )
-                        },
-                    )
+                    ),
                 };
                 format!(
                     ".offset(x: {}, y: {})",
-                    offset_value(offset_x_expression.as_ref()),
-                    offset_value(offset_y_expression.as_ref()),
+                    offset_value(offset_x),
+                    offset_value(offset_y),
                 )
             } else {
                 String::new()
@@ -380,25 +406,21 @@ pub(crate) fn render_node(
                 format_args!(
                     "{}.fill({}).frame(width: {}, height: {}){}{}",
                     shape,
-                    colors::expression(*fill),
+                    colors::expression_for_color(fill),
                     width_value,
                     height_value,
                     animation.map_or_else(String::new, |animation| {
                         let spec = controls::swift_animation(animation);
                         let width_animation =
-                            width_expression
-                                .as_ref()
-                                .map_or_else(String::new, |expression| {
-                                    format!(
-                                        ".animation({spec}, value: {})",
-                                        crate::generator::engine::expressions::expression(
-                                            expression
-                                        )
-                                    )
-                                });
+                            width.dynamic_expr().map_or_else(String::new, |expression| {
+                                format!(
+                                    ".animation({spec}, value: {})",
+                                    crate::generator::engine::expressions::expression(expression)
+                                )
+                            });
                         let height_animation =
-                            height_expression
-                                .as_ref()
+                            height
+                                .dynamic_expr()
                                 .map_or_else(String::new, |expression| {
                                     format!(
                                         ".animation({spec}, value: {})",
@@ -485,9 +507,9 @@ pub(crate) fn render_node(
                 capitalization: *capitalization,
                 focused: focused.as_ref(),
                 component_ref: component_ref.as_ref(),
-                max_length: *max_length,
+                max_length: max_length.as_ref(),
                 font: *font,
-                font_size: *font_size,
+                font_size: font_size.as_ref(),
                 font_family: font_family.as_deref().map(|family| {
                     features
                         .font_catalog
@@ -495,8 +517,8 @@ pub(crate) fn render_node(
                         .map(|face| face.postscript_name.as_str())
                         .unwrap_or(family)
                 }),
-                text_color: *text_color,
-                placeholder_color: *placeholder_color,
+                text_color: text_color.clone(),
+                placeholder_color: placeholder_color.clone(),
                 clearable: *clearable,
                 min_lines: *min_lines,
                 max_lines: *max_lines,
@@ -533,14 +555,14 @@ pub(crate) fn render_node(
             state,
             min,
             max,
-            *step,
-            *show_step_indicators,
+            step,
+            show_step_indicators,
             tint.as_ref(),
             track_color.as_ref(),
             thumb_color.as_ref(),
-            *track_height,
-            *thumb_size,
-            *hit_slop,
+            track_height.as_ref(),
+            thumb_size.as_ref(),
+            hit_slop.as_ref(),
             on_change.as_ref(),
             on_editing_changed.as_ref(),
             depth,
@@ -575,12 +597,12 @@ pub(crate) fn render_node(
                 background: background.as_ref(),
                 text_color: text_color.as_ref(),
                 selected_text_color: selected_text_color.as_ref(),
-                font_size: *font_size,
+                font_size: font_size.as_ref(),
                 font_weight: *font_weight,
-                height: *height,
-                corner_radius: *corner_radius,
+                height: height.as_ref(),
+                corner_radius: corner_radius.as_ref(),
                 border_color: border_color.as_ref(),
-                border_width: *border_width,
+                border_width: border_width.as_ref(),
             },
             depth,
             out,
@@ -635,7 +657,7 @@ pub(crate) fn render_node(
         } => system_icons::render(
             icon,
             description.as_deref(),
-            *size,
+            size.as_ref(),
             tint.as_ref(),
             depth,
             out,
@@ -679,11 +701,11 @@ pub(crate) fn render_node(
                 depth,
                 format_args!(
                     "NexaLinearGradientPrimitive(colors: [{}, {}], startPoint: {}, endPoint: {}, height: {})",
-                    crate::generator::engine::colors::expression(*start_color),
-                    crate::generator::engine::colors::expression(*end_color),
+                    crate::generator::engine::colors::expression_for_color(start_color),
+                    crate::generator::engine::colors::expression_for_color(end_color),
                     start,
                     end,
-                    crate::generator::engine::utils::number(*height),
+                    crate::generator::engine::expressions::property_number_expression(height),
                 ),
             );
         }
@@ -769,7 +791,7 @@ pub(crate) fn render_node(
                 behavior: *behavior,
                 hide_horizontal_scrollbar: *hide_horizontal_scrollbar,
                 hide_vertical_scrollbar: *hide_vertical_scrollbar,
-                focused_input_offset: *focused_input_offset,
+                focused_input_offset,
                 on_show: on_show.as_ref(),
                 on_hide: on_hide.as_ref(),
             },
@@ -800,14 +822,14 @@ pub(crate) fn render_node(
                 component_ref: component_ref.as_ref(),
                 is_presented: is_presented.as_deref(),
                 content_sized: *content_sized,
-                content_padding: *content_padding,
-                corner_radius: *corner_radius,
+                content_padding,
+                corner_radius: corner_radius.as_ref(),
                 detents,
                 initial_detent: *initial_detent,
-                show_drag_indicator: *show_drag_indicator,
-                allows_dismissal: *allows_dismissal,
-                allows_background_interaction: *allows_background_interaction,
-                should_dismiss_on_back_press: *should_dismiss_on_back_press,
+                show_drag_indicator,
+                allows_dismissal,
+                allows_background_interaction,
+                should_dismiss_on_back_press,
                 background_color: background_color.as_ref(),
                 scrim_color: scrim_color.as_ref(),
                 on_dismiss,
@@ -947,6 +969,21 @@ pub(crate) fn render_node(
                 out,
             );
         }
+        Node::SelectionScope {
+            binding,
+            selector,
+            children,
+            ..
+        } => {
+            out.line_at(depth, format_args!("Group {{"));
+            let selector = crate::generator::engine::expressions::expression(selector);
+            let binding = binding.as_deref().unwrap_or("_");
+            out.line_at(depth + 1, format_args!("let {binding} = {selector}"));
+            render_children(children, module, features, depth + 1, out);
+            out.push('\n');
+            indent(out, depth);
+            out.push_str("}.transition(.identity)");
+        }
         Node::Content => {
             indent(out, depth);
             out.push_str("nexaContent()")
@@ -1020,15 +1057,13 @@ pub(crate) fn render_node(
 }
 
 fn swift_insets(insets: Option<&EdgeInsets>) -> String {
-    let value = |expression: Option<&Box<Expr>>| {
-        expression
-            .map(|expression| {
-                format!(
-                    "max(0, CGFloat({}))",
-                    crate::generator::engine::expressions::expression(expression)
-                )
-            })
-            .unwrap_or_else(|| "0".to_owned())
+    let value = |edge: Option<&NumberExpression>| match edge {
+        Some(NumberExpression::Static(v)) => number(v.max(0.0)),
+        Some(NumberExpression::Dynamic(expression)) => format!(
+            "max(0, CGFloat({}))",
+            crate::generator::engine::expressions::expression(expression)
+        ),
+        None => "0".to_owned(),
     };
     let insets = insets.cloned().unwrap_or_default();
     format!(
@@ -1044,7 +1079,7 @@ struct FormRenderOptions {
     show_dividers: bool,
     hide_horizontal_scrollbar: bool,
     hide_vertical_scrollbar: bool,
-    background: Option<nexa_ir::ColorValue>,
+    background: Option<nexa_ir::ColorExpression>,
 }
 
 fn render_form(
@@ -1062,7 +1097,8 @@ fn render_form(
         background,
     } = options;
     let background = background
-        .map(crate::generator::engine::colors::expression)
+        .as_ref()
+        .map(crate::generator::engine::colors::expression_for_color)
         .unwrap_or_else(|| "nil".to_owned());
     let form_insets = insets
         .map(|(padding, margin)| {
@@ -1099,7 +1135,7 @@ fn render_form(
                     comment: None,
                     show_dividers: section_show_dividers.unwrap_or(show_dividers),
                     is_first_section: index == 0,
-                    background: *background,
+                    background: background.clone(),
                 },
                 children,
                 scope,
@@ -1132,7 +1168,7 @@ fn render_text(
 }
 
 fn append_text_scale_layout(out: &mut SourceWriter, depth: usize, effects: &nexa_ir::ViewEffects) {
-    if effects.scale.is_some() || effects.scale_expression.is_some() {
+    if effects.scale.is_some() {
         // A scale transform does not participate in SwiftUI's HStack measurement.
         // Keep the Text at its ideal width before the transform so the stack cannot
         // compress and truncate its glyphs while allocating the unscaled width.
@@ -1140,6 +1176,33 @@ fn append_text_scale_layout(out: &mut SourceWriter, depth: usize, effects: &nexa
             depth,
             format_args!(".fixedSize(horizontal: true, vertical: false)"),
         );
+    }
+}
+
+fn swift_number_expression(value: &NumberExpression) -> String {
+    crate::generator::engine::expressions::property_number_expression(value)
+}
+
+fn swift_bool_expression(value: &nexa_ir::BoolExpression) -> String {
+    match value {
+        nexa_ir::BoolExpression::Static(value) => value.to_string(),
+        nexa_ir::BoolExpression::Dynamic(expression) => {
+            crate::generator::engine::expressions::expression(expression)
+        }
+    }
+}
+
+fn append_bool_text_modifier(
+    modifiers: &mut Vec<String>,
+    value: &nexa_ir::BoolExpression,
+    method: &str,
+) {
+    match value {
+        nexa_ir::BoolExpression::Static(true) => modifiers.push(format!(".{method}()")),
+        nexa_ir::BoolExpression::Static(false) => {}
+        nexa_ir::BoolExpression::Dynamic(_) => {
+            modifiers.push(format!(".{method}({})", swift_bool_expression(value)));
+        }
     }
 }
 
@@ -1160,20 +1223,20 @@ fn render_text_with_catalog(
                 .map(|metrics| metrics.weight)
         })
         .unwrap_or(nexa_ir::FontWeight::Normal);
+    let explicit_font_size = style.font_size.as_ref().map(swift_number_expression);
+    let default_font_size = || {
+        style
+            .font_style
+            .map(nexa_codegen::design_system::text_metrics)
+            .map(|metrics| number(metrics.size as f32))
+            .unwrap_or_else(|| number(nexa_codegen::design_system::DEFAULT_BODY_FONT_SIZE as f32))
+    };
     let font = if let Some(family) = style.font_family.as_deref() {
         let face = font_catalog
             .resolve(family, custom_font_weight)
             .map(|face| face.postscript_name.clone())
             .unwrap_or_else(|| nexa_codegen::names::font_face_name(family, custom_font_weight));
-        let size = style
-            .font_size
-            .or_else(|| {
-                style
-                    .font_style
-                    .map(nexa_codegen::design_system::text_metrics)
-                    .map(|metrics| metrics.size as f32)
-            })
-            .unwrap_or(nexa_codegen::design_system::DEFAULT_BODY_FONT_SIZE as f32);
+        let size = explicit_font_size.clone().unwrap_or_else(default_font_size);
         let relative_to = style
             .font_style
             .map(swift_text_font_style)
@@ -1181,31 +1244,37 @@ fn render_text_with_catalog(
         format!(
             ".custom({}, size: {}, relativeTo: {relative_to})",
             crate::generator::engine::utils::swift_string(&face),
-            number(size)
+            size
         )
+    } else if let Some(size) = explicit_font_size.as_deref() {
+        match font_design {
+            Some(design) => format!(".system(size: {size}, design: {design})"),
+            None => format!(".system(size: {size})"),
+        }
     } else {
-        match (style.font_size, style.font_style, font_design) {
-            (Some(size), _, Some(design)) => {
-                format!(".system(size: {}, design: {design})", number(size))
-            }
-            (Some(size), _, None) => format!(".system(size: {})", number(size)),
-            (None, Some(font_style), Some(design)) => {
+        match (style.font_style, font_design) {
+            (Some(font_style), Some(design)) => {
                 format!(
                     ".system({}, design: {design})",
                     swift_text_font_style(font_style)
                 )
             }
-            (None, Some(font_style), None) => swift_text_font_style(font_style).to_owned(),
-            (None, None, Some(design)) => format!(".system(.body, design: {design})"),
-            (None, None, None) => String::new(),
+            (Some(font_style), None) => swift_text_font_style(font_style).to_owned(),
+            (None, Some(design)) => format!(".system(.body, design: {design})"),
+            (None, None) => String::new(),
         }
     };
-    let base_font_size = style.font_size.unwrap_or_else(|| {
-        style
-            .font_style
-            .map(|font_style| nexa_codegen::design_system::text_metrics(font_style).size as f32)
-            .unwrap_or(nexa_codegen::design_system::DEFAULT_BODY_FONT_SIZE as f32)
-    });
+    let base_font_size = explicit_font_size.clone().unwrap_or_else(default_font_size);
+    let static_base_font_size = match style.font_size.as_ref() {
+        Some(NumberExpression::Static(size)) => Some(*size),
+        Some(NumberExpression::Dynamic(_)) => None,
+        None => Some(
+            style
+                .font_style
+                .map(|font_style| nexa_codegen::design_system::text_metrics(font_style).size as f32)
+                .unwrap_or(nexa_codegen::design_system::DEFAULT_BODY_FONT_SIZE as f32),
+        ),
+    };
     let text = if style.reveal.is_some() {
         crate::generator::engine::expressions::expression(value)
     } else {
@@ -1270,11 +1339,7 @@ fn render_text_with_catalog(
                 controls::swift_animation(number_flow.animation)
             ),
         );
-        append_text_argument(
-            out,
-            depth + 1,
-            format_args!("fontSize: {}", number(base_font_size)),
-        );
+        append_text_argument(out, depth + 1, format_args!("fontSize: {base_font_size}"));
     } else {
         append_text_argument(out, depth + 1, format_args!("text: {text}"));
     }
@@ -1345,15 +1410,17 @@ fn render_text_with_catalog(
                     .map(|metrics| metrics.weight)
             })
             .unwrap_or(nexa_ir::FontWeight::Normal);
-        let font_size = style
-            .font_size
-            .or_else(|| {
-                style
-                    .font_style
-                    .map(nexa_codegen::design_system::text_metrics)
-                    .map(|metrics| metrics.size as f32)
-            })
-            .unwrap_or(nexa_codegen::design_system::DEFAULT_BODY_FONT_SIZE as f32);
+        let font_size = explicit_font_size.clone().unwrap_or_else(default_font_size);
+        let line_height = style
+            .line_height
+            .as_ref()
+            .map(swift_number_expression)
+            .unwrap_or_else(|| "0".to_owned());
+        let letter_spacing = style
+            .letter_spacing
+            .as_ref()
+            .map(swift_number_expression)
+            .unwrap_or_else(|| "0".to_owned());
         let font_name = style
             .font_family
             .as_deref()
@@ -1382,9 +1449,14 @@ fn render_text_with_catalog(
         };
         let color = style
             .color
-            .map(colors::expression)
+            .as_ref()
+            .map(colors::expression_for_color)
             .unwrap_or_else(|| "Color.primary".to_owned());
-        let line_limit = style.line_limit.unwrap_or(0);
+        let line_limit = style
+            .line_limit
+            .as_ref()
+            .map(crate::generator::engine::expressions::property_int_expression)
+            .unwrap_or_else(|| "0".to_owned());
         append_text_argument(
             out,
             depth + 1,
@@ -1399,13 +1471,13 @@ fn render_text_with_catalog(
                 number(reveal.lead_time),
                 number(reveal.target_offset),
                 number(reveal.smoothing_duration),
-                number(font_size),
+                font_size,
                 swift_font_weight(font_weight),
-                number(style.line_height.unwrap_or(0.0)),
-                number(style.letter_spacing.unwrap_or(0.0)),
-                style.italic,
-                style.underline,
-                style.strikethrough,
+                line_height,
+                letter_spacing,
+                swift_bool_expression(&style.italic),
+                swift_bool_expression(&style.underline),
+                swift_bool_expression(&style.strikethrough),
             ),
         );
     }
@@ -1418,8 +1490,11 @@ fn render_text_with_catalog(
         };
         style_modifiers.push(format!(".withAlignment({alignment})"));
     }
-    if let Some(color) = style.color {
-        style_modifiers.push(format!(".withColor({})", colors::expression(color)));
+    if let Some(color) = &style.color {
+        style_modifiers.push(format!(
+            ".withColor({})",
+            colors::expression_for_color(color)
+        ));
     }
     let has_explicit_font = style.font_size.is_some()
         || style.font_style.is_some()
@@ -1449,28 +1524,42 @@ fn render_text_with_catalog(
     {
         style_modifiers.push(format!(".withWeight({})", swift_font_weight(weight)));
     }
-    if let Some(line_limit) = style.line_limit {
-        style_modifiers.push(format!(".withLineLimit({line_limit})"));
-    }
-    if let Some(line_height) = style.line_height {
-        let factor = number(line_height / base_font_size);
+    if let Some(line_limit) = style.line_limit.as_ref() {
         style_modifiers.push(format!(
-            ".withLineHeight(factor: {factor}, fontSize: {})",
-            number(base_font_size)
+            ".withLineLimit({})",
+            crate::generator::engine::expressions::property_int_expression(line_limit)
         ));
     }
-    if let Some(tracking) = style.letter_spacing.filter(|tracking| *tracking != 0.0) {
-        style_modifiers.push(format!(".withTracking({})", number(tracking)));
+    if let Some(line_height) = style.line_height.as_ref() {
+        let line_height = swift_number_expression(line_height);
+        let factor = match (style.line_height.as_ref(), static_base_font_size) {
+            (Some(NumberExpression::Static(line_height)), Some(base_font_size)) => {
+                number(*line_height / base_font_size)
+            }
+            _ => format!("({line_height} / {base_font_size})"),
+        };
+        style_modifiers.push(format!(
+            ".withLineHeight(factor: {factor}, fontSize: {})",
+            base_font_size
+        ));
     }
-    if style.strikethrough {
-        style_modifiers.push(".withStrikethrough()".to_owned());
+    if let Some(tracking) = style
+        .letter_spacing
+        .as_ref()
+        .filter(|tracking| !matches!(tracking, NumberExpression::Static(value) if *value == 0.0))
+    {
+        style_modifiers.push(format!(
+            ".withTracking({})",
+            swift_number_expression(tracking)
+        ));
     }
-    if style.italic {
-        style_modifiers.push(".withItalic()".to_owned());
-    }
-    if style.underline {
-        style_modifiers.push(".withUnderline()".to_owned());
-    }
+    append_bool_text_modifier(
+        &mut style_modifiers,
+        &style.strikethrough,
+        "withStrikethrough",
+    );
+    append_bool_text_modifier(&mut style_modifiers, &style.italic, "withItalic");
+    append_bool_text_modifier(&mut style_modifiers, &style.underline, "withUnderline");
     if style.selectable {
         style_modifiers.push(".withSelectable()".to_owned());
     }
@@ -1564,8 +1653,8 @@ mod text_tests {
         render_text(
             &Expr::String("Two lines".to_owned()),
             &TextStyle {
-                font_size: Some(16.0),
-                line_height: Some(22.0),
+                font_size: Some(nexa_ir::NumberExpression::Static(16.0)),
+                line_height: Some(nexa_ir::NumberExpression::Static(22.0)),
                 ..TextStyle::default()
             },
             0,
@@ -1584,7 +1673,7 @@ mod text_tests {
             &Expr::String("Body text".to_owned()),
             &TextStyle {
                 font_style: Some(TextFontStyle::Body),
-                line_height: Some(22.0),
+                line_height: Some(nexa_ir::NumberExpression::Static(22.0)),
                 ..TextStyle::default()
             },
             0,
@@ -1600,9 +1689,9 @@ mod text_tests {
         render_text(
             &Expr::String("Emphasis".to_owned()),
             &TextStyle {
-                strikethrough: true,
-                italic: true,
-                underline: true,
+                strikethrough: nexa_ir::BoolExpression::Static(true),
+                italic: nexa_ir::BoolExpression::Static(true),
+                underline: nexa_ir::BoolExpression::Static(true),
                 ..TextStyle::default()
             },
             0,
@@ -1619,8 +1708,8 @@ mod text_tests {
     fn horizontally_scaled_text_keeps_its_ideal_width_before_transform() {
         let mut output = SourceWriter::new();
         let effects = ViewEffects {
-            scale: Some(1.08),
-            scale_y: Some(0.82),
+            scale: Some(1.08.into()),
+            scale_y: Some(0.82.into()),
             ..ViewEffects::default()
         };
 
@@ -1663,12 +1752,12 @@ mod text_tests {
         render_text(
             &Expr::String("Title".to_owned()),
             &TextStyle {
-                font_size: Some(23.0),
+                font_size: Some(nexa_ir::NumberExpression::Static(23.0)),
                 font_weight: Some(nexa_ir::FontWeight::Bold),
-                line_limit: Some(2),
-                line_height: Some(30.0),
-                letter_spacing: Some(0.5),
-                strikethrough: true,
+                line_limit: Some(2.into()),
+                line_height: Some(nexa_ir::NumberExpression::Static(30.0)),
+                letter_spacing: Some(nexa_ir::NumberExpression::Static(0.5)),
+                strikethrough: nexa_ir::BoolExpression::Static(true),
                 ..TextStyle::default()
             },
             0,
@@ -1691,7 +1780,7 @@ mod text_tests {
         render_text(
             &Expr::String("Headline".to_owned()),
             &TextStyle {
-                font_size: Some(24.0),
+                font_size: Some(nexa_ir::NumberExpression::Static(24.0)),
                 font_style: Some(TextFontStyle::Headline),
                 ..TextStyle::default()
             },
@@ -1708,7 +1797,7 @@ mod text_tests {
         render_text(
             &Expr::String("Regular headline".to_owned()),
             &TextStyle {
-                font_size: Some(24.0),
+                font_size: Some(nexa_ir::NumberExpression::Static(24.0)),
                 font_style: Some(TextFontStyle::Headline),
                 font_weight: Some(nexa_ir::FontWeight::Normal),
                 ..TextStyle::default()

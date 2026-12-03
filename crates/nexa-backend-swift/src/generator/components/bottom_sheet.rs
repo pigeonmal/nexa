@@ -1,20 +1,24 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Action, ColorExpression, Expr, Module, Node};
+use nexa_ir::{Action, BoolExpression, ColorExpression, Expr, Module, Node, NumberExpression};
 
-use crate::generator::{components::render_children, features::Features};
+use crate::generator::{
+    components::render_children,
+    engine::expressions::{property_bool_expression, property_number_expression},
+    features::Features,
+};
 
 pub(crate) struct BottomSheetRenderArgs<'a> {
     pub(crate) component_ref: Option<&'a Expr>,
     pub(crate) is_presented: Option<&'a str>,
     pub(crate) content_sized: bool,
-    pub(crate) content_padding: f32,
-    pub(crate) corner_radius: Option<f32>,
+    pub(crate) content_padding: &'a NumberExpression,
+    pub(crate) corner_radius: Option<&'a NumberExpression>,
     pub(crate) detents: &'a [f32],
     pub(crate) initial_detent: Option<f32>,
-    pub(crate) show_drag_indicator: bool,
-    pub(crate) allows_dismissal: bool,
-    pub(crate) allows_background_interaction: bool,
-    pub(crate) should_dismiss_on_back_press: bool,
+    pub(crate) show_drag_indicator: &'a BoolExpression,
+    pub(crate) allows_dismissal: &'a BoolExpression,
+    pub(crate) allows_background_interaction: &'a BoolExpression,
+    pub(crate) should_dismiss_on_back_press: &'a BoolExpression,
     pub(crate) background_color: Option<&'a ColorExpression>,
     pub(crate) scrim_color: Option<&'a ColorExpression>,
     pub(crate) on_dismiss: &'a [Action],
@@ -88,32 +92,47 @@ pub(crate) fn render_bottom_sheet(args: BottomSheetRenderArgs<'_>, out: &mut Sou
     out.line_at(depth + 1, format_args!("contentSized: {content_sized},"));
     out.line_at(
         depth + 1,
-        format_args!("contentPadding: {content_padding},"),
+        format_args!(
+            "contentPadding: {},",
+            property_number_expression(content_padding)
+        ),
     );
     out.line_at(
         depth + 1,
         format_args!(
             "cornerRadius: {},",
-            corner_radius.map_or_else(|| "nil".to_owned(), |radius| radius.to_string())
+            corner_radius.map_or_else(|| "nil".to_owned(), property_number_expression)
         ),
     );
     out.line_at(depth + 1, format_args!("detents: [{detent_values}],"));
     out.line_at(depth + 1, format_args!("initialDetent: {initial_detent},"));
     out.line_at(
         depth + 1,
-        format_args!("showDragIndicator: {show_drag_indicator},"),
+        format_args!(
+            "showDragIndicator: {},",
+            property_bool_expression(show_drag_indicator)
+        ),
     );
     out.line_at(
         depth + 1,
-        format_args!("allowsDismissal: {allows_dismissal},"),
+        format_args!(
+            "allowsDismissal: {},",
+            property_bool_expression(allows_dismissal)
+        ),
     );
     out.line_at(
         depth + 1,
-        format_args!("allowsBackgroundInteraction: {allows_background_interaction},"),
+        format_args!(
+            "allowsBackgroundInteraction: {},",
+            property_bool_expression(allows_background_interaction)
+        ),
     );
     out.line_at(
         depth + 1,
-        format_args!("shouldDismissOnBackPress: {should_dismiss_on_back_press},"),
+        format_args!(
+            "shouldDismissOnBackPress: {},",
+            property_bool_expression(should_dismiss_on_back_press)
+        ),
     );
     out.line_at(
         depth + 1,
@@ -163,6 +182,11 @@ mod tests {
     #[test]
     fn emits_a_native_sheet_with_shared_detents_and_inline_children() {
         let mut out = SourceWriter::new();
+        let content_padding = nexa_ir::NumberExpression::Static(0.0);
+        let show_drag_indicator = nexa_ir::BoolExpression::Static(true);
+        let allows_dismissal = nexa_ir::BoolExpression::Static(true);
+        let allows_background_interaction = nexa_ir::BoolExpression::Static(false);
+        let should_dismiss_on_back_press = nexa_ir::BoolExpression::Static(true);
         render_bottom_sheet(
             super::BottomSheetRenderArgs {
                 component_ref: Some(&nexa_ir::Expr::ComponentRefCreate {
@@ -172,14 +196,14 @@ mod tests {
                 }),
                 is_presented: None,
                 content_sized: false,
-                content_padding: 0.0,
+                content_padding: &content_padding,
                 corner_radius: None,
                 detents: &[0.5, 1.0],
                 initial_detent: Some(0.5),
-                show_drag_indicator: true,
-                allows_dismissal: true,
-                allows_background_interaction: false,
-                should_dismiss_on_back_press: true,
+                show_drag_indicator: &show_drag_indicator,
+                allows_dismissal: &allows_dismissal,
+                allows_background_interaction: &allows_background_interaction,
+                should_dismiss_on_back_press: &should_dismiss_on_back_press,
                 background_color: None,
                 scrim_color: None,
                 on_dismiss: &[],

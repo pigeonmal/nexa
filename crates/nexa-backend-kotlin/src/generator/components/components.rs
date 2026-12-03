@@ -1,8 +1,8 @@
 use nexa_codegen::SourceWriter;
 use nexa_ir::adaptive_layout::{LayoutEdge, ScrollOwnerResolution};
 use nexa_ir::{
-    Dimension, EdgeInsets, Expr, IconSource, LayoutKind, Module, Node, SystemIcon,
-    ToolbarPlacement, ViewStyle,
+    Dimension, DimensionExpression, EdgeInsets, Expr, IconSource, LayoutKind, Module, Node,
+    NumberExpression, SystemIcon, ToolbarPlacement, ViewStyle,
 };
 
 use crate::generator::{
@@ -55,7 +55,7 @@ pub(crate) fn render_node_with_linear_parent(
                     .map(|values| format!("Modifier.padding({values})"));
                 layout::render_form(
                     *show_dividers,
-                    *background,
+                    background.clone(),
                     children,
                     Some(layout::FormInsets {
                         content_padding,
@@ -114,7 +114,13 @@ pub(crate) fn render_node_with_linear_parent(
             header,
             children,
         } => adaptive_layout::render_scroll_header(
-            *plan, header, children, module, features, depth, out,
+            plan.clone(),
+            header,
+            children,
+            module,
+            features,
+            depth,
+            out,
         ),
         Node::Appearance { mode, children } => {
             appearance::render_theme_start(mode, depth, out);
@@ -136,7 +142,7 @@ pub(crate) fn render_node_with_linear_parent(
             gap,
             style,
             children,
-        } => layout::render_layout(*kind, *gap, style, children, &scope, depth, out),
+        } => layout::render_layout(*kind, gap, style, children, &scope, depth, out),
         Node::ScrollView {
             axis,
             style,
@@ -159,7 +165,7 @@ pub(crate) fn render_node_with_linear_parent(
             ..
         } => layout::render_form(
             *show_dividers,
-            *background,
+            background.clone(),
             children,
             None,
             &scope,
@@ -177,7 +183,7 @@ pub(crate) fn render_node_with_linear_parent(
                 title: title.as_ref(),
                 footer: footer.as_ref(),
                 show_dividers: show_dividers.unwrap_or(true),
-                background: *background,
+                background: background.clone(),
             },
             children,
             &scope,
@@ -256,24 +262,33 @@ pub(crate) fn render_node_with_linear_parent(
                 out.line_at(depth, format_args!("Spacer(modifier = {modifier})"));
                 return;
             }
-            let exact_size = |axis, dimension| match dimension {
-                Some(Dimension::Fixed(value)) => {
-                    Some(format!("{}.dp", crate::generator::utils::number(value)))
-                }
-                Some(Dimension::ScreenWidthFraction(fraction)) if axis == "width" => Some(format!(
-                    "(LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp",
-                    crate::generator::utils::number(fraction)
-                )),
-                Some(Dimension::ScreenHeightFraction(fraction)) if axis == "height" => {
-                    Some(format!(
+            let exact_size =
+                |axis, dimension: Option<&DimensionExpression>| match dimension {
+                    Some(DimensionExpression::Static(Dimension::Fixed(value))) => {
+                        Some(format!("{}.dp", crate::generator::utils::number(*value)))
+                    }
+                    Some(DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)))
+                        if axis == "width" =>
+                    {
+                        Some(format!(
+                            "(LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp",
+                            crate::generator::utils::number(*fraction)
+                        ))
+                    }
+                    Some(DimensionExpression::Static(Dimension::ScreenHeightFraction(
+                        fraction,
+                    ))) if axis == "height" => Some(format!(
                         "(LocalNexaWindowMetrics.current.viewportHeightDp * {}f).dp",
-                        crate::generator::utils::number(fraction)
-                    ))
-                }
-                _ => None,
-            };
-            let resolved_width = exact_size("width", *width);
-            let resolved_height = exact_size("height", *height);
+                        crate::generator::utils::number(*fraction)
+                    )),
+                    Some(DimensionExpression::Dynamic(expr)) => Some(format!(
+                        "({}).toFloat().dp",
+                        crate::generator::engine::expressions::expression(expr)
+                    )),
+                    _ => None,
+                };
+            let resolved_width = exact_size("width", width.as_ref());
+            let resolved_height = exact_size("height", height.as_ref());
             if let (Some(w), Some(h)) = (&resolved_width, &resolved_height) {
                 out.line_at(
                     depth,
@@ -284,14 +299,16 @@ pub(crate) fn render_node_with_linear_parent(
             let mut modifiers = Vec::new();
             let mut relative = Vec::new();
             for (axis, dimension, exact) in [
-                ("width", *width, resolved_width),
-                ("height", *height, resolved_height),
+                ("width", width.as_ref(), resolved_width),
+                ("height", height.as_ref(), resolved_height),
             ] {
                 if let Some(value) = exact {
                     modifiers.push(format!(".{axis}({value})"));
                     continue;
                 }
-                let Some(dimension) = dimension else { continue };
+                let Some(dimension) = dimension.and_then(DimensionExpression::as_static) else {
+                    continue;
+                };
                 match dimension {
                     Dimension::Fill => modifiers.push(format!(
                         ".fillMax{}()",
@@ -299,7 +316,7 @@ pub(crate) fn render_node_with_linear_parent(
                     )),
                     Dimension::ParentFraction(fraction) => relative.push(format!(
                         "{axis} = {}f",
-                        crate::generator::utils::number(fraction)
+                        crate::generator::utils::number(*fraction)
                     )),
                     _ => {}
                 }
@@ -316,17 +333,24 @@ pub(crate) fn render_node_with_linear_parent(
             );
         }
         Node::Divider { color, thickness } => {
-            if *thickness > 0.0 {
+            if matches!(thickness, nexa_ir::NumberExpression::Static(value) if *value <= 0.0) {
+                out.line_at(depth, format_args!("Unit"));
+            } else {
+                let thickness = match thickness {
+                    nexa_ir::NumberExpression::Static(value) => format!("{value}.dp"),
+                    nexa_ir::NumberExpression::Dynamic(expression) => format!(
+                        "({}).toFloat().coerceAtLeast(0f).dp",
+                        crate::generator::engine::expressions::expression(expression)
+                    ),
+                };
                 out.line_at(
                     depth,
                     format_args!(
-                        "NexaDividerPrimitive(color = {}, thickness = {}.dp)",
-                        crate::generator::colors::expression(*color),
-                        super::super::engine::utils::number(*thickness)
+                        "NexaDividerPrimitive(color = {}, thickness = {})",
+                        crate::generator::engine::colors::expression_for_color(color),
+                        thickness
                     ),
                 );
-            } else {
-                out.line_at(depth, format_args!("Unit"));
             }
         }
         Node::Shape {
@@ -334,22 +358,18 @@ pub(crate) fn render_node_with_linear_parent(
             width,
             height,
             fill,
-            width_expression,
-            height_expression,
-            offset_x_expression,
-            offset_y_expression,
+            offset_x,
+            offset_y,
             measurement,
             animation,
         } => super::shapes::render(
             *shape,
-            *fill,
+            fill,
             super::shapes::ShapeDimensions {
-                width: *width,
-                height: *height,
-                width_expression: width_expression.as_ref(),
-                height_expression: height_expression.as_ref(),
-                offset_x_expression: offset_x_expression.as_ref(),
-                offset_y_expression: offset_y_expression.as_ref(),
+                width,
+                height,
+                offset_x,
+                offset_y,
                 measurement: *measurement,
             },
             *animation,
@@ -411,14 +431,14 @@ pub(crate) fn render_node_with_linear_parent(
             *animated,
             min,
             max,
-            *step,
-            *show_step_indicators,
+            step,
+            show_step_indicators,
             tint.as_ref(),
             track_color.as_ref(),
             thumb_color.as_ref(),
-            *track_height,
-            *thumb_size,
-            *hit_slop,
+            track_height.as_ref(),
+            thumb_size.as_ref(),
+            hit_slop.as_ref(),
             on_change.as_ref(),
             on_editing_changed.as_ref(),
             depth,
@@ -453,12 +473,12 @@ pub(crate) fn render_node_with_linear_parent(
                 background: background.as_ref(),
                 text_color: text_color.as_ref(),
                 selected_text_color: selected_text_color.as_ref(),
-                font_size: *font_size,
+                font_size: font_size.as_ref(),
                 font_weight: *font_weight,
-                height: *height,
-                corner_radius: *corner_radius,
+                height: height.as_ref(),
+                corner_radius: corner_radius.as_ref(),
                 border_color: border_color.as_ref(),
-                border_width: *border_width,
+                border_width: border_width.as_ref(),
             },
             depth,
             out,
@@ -513,7 +533,7 @@ pub(crate) fn render_node_with_linear_parent(
         } => system_icons::render(
             icon,
             description.as_deref(),
-            *size,
+            size.as_ref(),
             tint.as_ref(),
             depth,
             out,
@@ -547,15 +567,21 @@ pub(crate) fn render_node_with_linear_parent(
             direction,
             height,
         } => {
+            let gradient_height = match height {
+                NumberExpression::Static(v) => crate::generator::engine::utils::number(*v),
+                NumberExpression::Dynamic(_) => {
+                    crate::generator::engine::expressions::property_number_expression(height)
+                }
+            };
             out.line_at(
                 depth,
                 format_args!(
                     "NexaLinearGradientPrimitive(startColor = {}, endColor = {}, horizontal = {}, reversed = {}, height = {}.dp)",
-                    crate::generator::engine::colors::expression(*start_color),
-                    crate::generator::engine::colors::expression(*end_color),
+                    crate::generator::engine::colors::expression_for_color(start_color),
+                    crate::generator::engine::colors::expression_for_color(end_color),
                     matches!(direction, nexa_ir::GradientDirection::LeadingToTrailing | nexa_ir::GradientDirection::TrailingToLeading),
                     matches!(direction, nexa_ir::GradientDirection::BottomToTop | nexa_ir::GradientDirection::TrailingToLeading),
-                    crate::generator::engine::utils::number(*height),
+                    gradient_height,
                 ),
             );
         }
@@ -638,7 +664,7 @@ pub(crate) fn render_node_with_linear_parent(
             keyboard::KeyboardAwareOptions {
                 dismiss: *dismiss,
                 behavior: *behavior,
-                focused_input_offset: *focused_input_offset,
+                focused_input_offset,
                 toolbar: toolbar.as_deref(),
                 on_show: on_show.as_ref(),
                 on_hide: on_hide.as_ref(),
@@ -670,14 +696,14 @@ pub(crate) fn render_node_with_linear_parent(
                 component_ref: component_ref.as_ref(),
                 is_presented: is_presented.as_deref(),
                 content_sized: *content_sized,
-                content_padding: *content_padding,
-                corner_radius: *corner_radius,
+                content_padding,
+                corner_radius: corner_radius.as_ref(),
                 detents,
                 initial_detent: *initial_detent,
-                show_drag_indicator: *show_drag_indicator,
-                allows_dismissal: *allows_dismissal,
-                allows_background_interaction: *allows_background_interaction,
-                should_dismiss_on_back_press: *should_dismiss_on_back_press,
+                show_drag_indicator,
+                allows_dismissal,
+                allows_background_interaction,
+                should_dismiss_on_back_press,
                 background_color: background_color.as_ref(),
                 scrim_color: scrim_color.as_ref(),
                 on_dismiss,
@@ -818,6 +844,31 @@ pub(crate) fn render_node_with_linear_parent(
                 },
             );
         }
+        Node::SelectionScope {
+            binding,
+            selector,
+            children,
+            ..
+        } => {
+            out.line_at(depth, format_args!("run {{"));
+            let selector = crate::generator::engine::expressions::expression(selector);
+            if let Some(binding) = binding {
+                out.line_at(depth + 1, format_args!("val {binding} = {selector}"));
+            } else {
+                out.line_at(depth + 1, format_args!("{selector}"));
+            }
+            render_children_with_linear_parent(
+                children,
+                module,
+                features,
+                depth + 1,
+                out,
+                linear_parent,
+            );
+            out.push('\n');
+            indent(out, depth);
+            out.push('}');
+        }
         Node::Content => {
             indent(out, depth);
             out.push_str("nexaContent()")
@@ -895,15 +946,15 @@ pub(crate) fn render_node_with_linear_parent(
 
 fn kotlin_insets(prefix: &str, insets: Option<&EdgeInsets>) -> String {
     let insets = insets.cloned().unwrap_or_default();
-    let value = |expression: Option<&Box<Expr>>| {
-        expression
-            .map(|expression| {
-                format!(
-                    "({}).toFloat().coerceAtLeast(0f).dp",
-                    crate::generator::engine::expressions::expression(expression)
-                )
-            })
-            .unwrap_or_else(|| "0.dp".to_owned())
+    let value = |edge: Option<&NumberExpression>| match edge {
+        Some(NumberExpression::Static(v)) => {
+            format!("{}.dp", crate::generator::utils::number(v.max(0.0)))
+        }
+        Some(NumberExpression::Dynamic(expression)) => format!(
+            "({}).toFloat().coerceAtLeast(0f).dp",
+            crate::generator::engine::expressions::expression(expression)
+        ),
+        None => "0.dp".to_owned(),
     };
     [
         ("Top", insets.top.as_ref()),
@@ -918,15 +969,16 @@ fn kotlin_insets(prefix: &str, insets: Option<&EdgeInsets>) -> String {
 }
 
 fn kotlin_padding_values(insets: &EdgeInsets) -> String {
-    let value = |expression: Option<&Box<Expr>>| {
-        expression
-            .map(|expression| {
-                format!(
-                    "androidx.compose.ui.unit.Dp(({}).toFloat().coerceAtLeast(0f))",
-                    crate::generator::engine::expressions::expression(expression)
-                )
-            })
-            .unwrap_or_else(|| "androidx.compose.ui.unit.Dp(0f)".to_owned())
+    let value = |edge: Option<&NumberExpression>| match edge {
+        Some(NumberExpression::Static(v)) => format!(
+            "androidx.compose.ui.unit.Dp({}f)",
+            crate::generator::utils::number(v.max(0.0))
+        ),
+        Some(NumberExpression::Dynamic(expression)) => format!(
+            "androidx.compose.ui.unit.Dp(({}).toFloat().coerceAtLeast(0f))",
+            crate::generator::engine::expressions::expression(expression)
+        ),
+        None => "androidx.compose.ui.unit.Dp(0f)".to_owned(),
     };
     format!(
         "androidx.compose.foundation.layout.PaddingValues(start = {}, top = {}, end = {}, bottom = {})",
@@ -951,10 +1003,17 @@ pub(crate) fn render_node_in_row(
             gap,
             style,
             children,
-        } if matches!(style.width, Some(nexa_ir::Dimension::Fill)) => {
+        } if matches!(
+            style
+                .width
+                .as_ref()
+                .and_then(DimensionExpression::as_static),
+            Some(nexa_ir::Dimension::Fill)
+        ) =>
+        {
             layout::render_row_child_layout(
                 *kind,
-                *gap,
+                gap,
                 style,
                 children,
                 &RenderScope { module, features },
@@ -1067,12 +1126,12 @@ fn render_text_input_node(
             capitalization: *capitalization,
             focused: focused.as_ref(),
             component_ref: component_ref.as_ref(),
-            max_length: *max_length,
+            max_length: max_length.as_ref(),
             font: *font,
-            font_size: *font_size,
+            font_size: font_size.as_ref(),
             font_family: resolved_font_family.as_deref(),
-            text_color: *text_color,
-            placeholder_color: *placeholder_color,
+            text_color: text_color.clone(),
+            placeholder_color: placeholder_color.clone(),
             min_lines: *min_lines,
             max_lines: *max_lines,
             searchable: *searchable,

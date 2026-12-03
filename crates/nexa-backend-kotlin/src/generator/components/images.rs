@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Dimension, ImageScale, ImageSource, ViewStyle};
+use nexa_ir::{Dimension, DimensionExpression, ImageScale, ImageSource, ViewStyle};
 
 use crate::generator::{
     engine::{features::Features, imports::ImportSet},
@@ -43,12 +43,16 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
 }
 
 fn fixed_dp_pair(style: &ViewStyle) -> (Option<f32>, Option<f32>) {
-    let w = match style.width {
-        Some(Dimension::Fixed(v)) => Some(v),
+    let w = match style.width.as_ref().and_then(DimensionExpression::as_static) {
+        Some(Dimension::Fixed(v)) => Some(*v),
         _ => None,
     };
-    let h = match style.height {
-        Some(Dimension::Fixed(v)) => Some(v),
+    let h = match style
+        .height
+        .as_ref()
+        .and_then(DimensionExpression::as_static)
+    {
+        Some(Dimension::Fixed(v)) => Some(*v),
         _ => None,
     };
     (w, h)
@@ -351,9 +355,9 @@ mod tests {
         ));
         let mut output = SourceWriter::new();
         let style = ViewStyle {
-            width: Some(Dimension::Fixed(100.0)),
-            height: Some(Dimension::Fixed(100.0)),
-            corner_radius: Some(20.0),
+            width: Some(Dimension::Fixed(100.0).into()),
+            height: Some(Dimension::Fixed(100.0).into()),
+            corner_radius: Some(20.0.into()),
             ..ViewStyle::default()
         };
 

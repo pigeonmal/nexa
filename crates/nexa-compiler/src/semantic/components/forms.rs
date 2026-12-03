@@ -23,7 +23,7 @@ pub(super) fn lower_form_component(
     )?;
     let background = args
         .remove("background")
-        .map(|value| parse_color(value, cx.themes, "Form background"))
+        .map(|value| lower_color_expression(value, "Form background", cx))
         .transpose()?;
     let children = match inv.children {
         ast::ChildBody::Nodes(children) => children,
@@ -52,16 +52,32 @@ pub(super) fn lower_section_component(
         optional_bool_override(args.remove("showDividers"), "Section showDividers")?;
     let background = args
         .remove("background")
-        .map(|value| parse_color(value, cx.themes, "Section background"))
+        .map(|value| lower_color_expression(value, "Section background", cx))
         .transpose()?;
     let title = args
         .remove("title")
-        .map(|value| lower_expr(&value, Some(&Type::String), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_property_expr(
+                &value,
+                &Type::String,
+                "String",
+                "Section title",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?
         .map(|value| localize_ui_text(value, comment.clone()));
     let footer = args
         .remove("footer")
-        .map(|value| lower_expr(&value, Some(&Type::String), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_property_expr(
+                &value,
+                &Type::String,
+                "String",
+                "Section footer",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?
         .map(|value| localize_ui_text(value, comment.clone()));
     let children = match inv.children {

@@ -23,7 +23,7 @@ use super::RenderScope;
 pub(crate) fn render_link(
     destination: ScreenId,
     arguments: &[Expr],
-    guard: Option<&Expr>,
+    guard: Option<&nexa_ir::BoolExpression>,
     presentation: nexa_ir::NavigationPresentation,
     detents: &[f32],
     children: &[Node],
@@ -31,13 +31,13 @@ pub(crate) fn render_link(
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    if matches!(guard, Some(Expr::Bool(false))) {
+    if matches!(guard, Some(nexa_ir::BoolExpression::Static(false))) {
         render_children(children, scope.module, scope.features, depth, out);
         return;
     }
     let enabled = guard.map_or_else(
         || "true".to_owned(),
-        crate::generator::engine::expressions::expression,
+        crate::generator::engine::expressions::property_bool_expression,
     );
     let route = route_value(destination, arguments);
     match presentation {
@@ -612,7 +612,9 @@ pub(crate) fn render_screen_view(
             2,
             format_args!(
                 "NexaNavigationScreenPrimitive(title: {title_expr}, inline: {is_inline}, leadingTitle: {is_leading}, hideBackButton: {}, backTitle: {back_title}) {{",
-                nav_title.hide_back_button,
+                crate::generator::engine::expressions::property_bool_expression(
+                    &nav_title.hide_back_button
+                ),
             ),
         );
         out.push_str("            Group {\n");

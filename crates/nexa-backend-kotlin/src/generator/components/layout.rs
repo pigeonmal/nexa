@@ -1,7 +1,7 @@
 use nexa_codegen::SourceWriter;
 use nexa_ir::{
-    Alignment, AnimationEasing, AnimationSpec, Dimension, Expr, LayoutKind, Node, ToolbarPlacement,
-    ViewStyle,
+    Alignment, AnimationEasing, AnimationSpec, Dimension, Expr, LayoutKind, Node, NumberExpression,
+    ToolbarPlacement, ViewStyle,
 };
 
 use crate::generator::{
@@ -14,6 +14,16 @@ use crate::generator::{
 use crate::generator::engine::imports::ImportSet;
 
 use super::RenderScope;
+
+fn kotlin_spacing(value: &NumberExpression) -> String {
+    match value {
+        NumberExpression::Static(value) => format!("{}f", number(*value)),
+        NumberExpression::Dynamic(expression) => format!(
+            "({}).toFloat().coerceAtLeast(0f)",
+            crate::generator::engine::expressions::expression(expression)
+        ),
+    }
+}
 
 pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
     imports.add(true, "androidx.compose.ui.layout.layout");
@@ -259,16 +269,17 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
 
 pub(crate) fn render_layout(
     kind: LayoutKind,
-    spacing: f32,
+    spacing: impl Into<NumberExpression>,
     style: &ViewStyle,
     children: &[Node],
     scope: &RenderScope<'_>,
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let spacing = spacing.into();
     render_layout_inner(
         kind,
-        spacing,
+        &spacing,
         style,
         children,
         LayoutRenderContext { scope, depth, out },
@@ -278,20 +289,27 @@ pub(crate) fn render_layout(
 
 pub(crate) fn render_row_child_layout(
     kind: LayoutKind,
-    spacing: f32,
+    spacing: impl Into<NumberExpression>,
     style: &ViewStyle,
     children: &[Node],
     scope: &RenderScope<'_>,
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let spacing = spacing.into();
     render_layout_inner(
         kind,
-        spacing,
+        &spacing,
         style,
         children,
         LayoutRenderContext { scope, depth, out },
-        matches!(style.width, Some(Dimension::Fill)),
+        matches!(
+            style
+                .width
+                .as_ref()
+                .and_then(nexa_ir::DimensionExpression::as_static),
+            Some(Dimension::Fill)
+        ),
     );
 }
 
@@ -303,7 +321,7 @@ struct LayoutRenderContext<'scope, 'source, 'out> {
 
 fn render_layout_inner(
     kind: LayoutKind,
-    spacing: f32,
+    spacing: &NumberExpression,
     style: &ViewStyle,
     children: &[Node],
     context: LayoutRenderContext<'_, '_, '_>,
@@ -376,7 +394,7 @@ fn render_layout_inner(
     }
     if !matches!(kind, LayoutKind::Stack) {
         indent(out, depth + 1);
-        out.push_str(&format!("spacing = {}f,\n", number(spacing)));
+        out.push_str(&format!("spacing = {},\n", kotlin_spacing(spacing)));
     }
     if matches!(kind, LayoutKind::Row)
         && let Some(arrangement) = style.horizontal_arrangement
@@ -466,7 +484,9 @@ fn row_has_only_fixed_width_layout_children(kind: LayoutKind, children: &[Node])
                 child,
                 Node::Layout {
                     style: ViewStyle {
-                        width: Some(Dimension::Fixed(_) | Dimension::ScreenWidthFraction(_)),
+                        width: Some(nexa_ir::DimensionExpression::Static(
+                            Dimension::Fixed(_) | Dimension::ScreenWidthFraction(_)
+                        )),
                         ..
                     },
                     ..
@@ -553,7 +573,7 @@ pub(crate) struct FormSectionRenderOptions<'a> {
     pub(crate) title: Option<&'a Expr>,
     pub(crate) footer: Option<&'a Expr>,
     pub(crate) show_dividers: bool,
-    pub(crate) background: Option<nexa_ir::ColorValue>,
+    pub(crate) background: Option<nexa_ir::ColorExpression>,
 }
 
 pub(crate) fn render_form_section(
@@ -580,7 +600,8 @@ pub(crate) fn render_form_section(
             "background = {},",
             options
                 .background
-                .map(crate::generator::engine::colors::expression)
+                .as_ref()
+                .map(crate::generator::engine::colors::expression_for_color)
                 .unwrap_or_else(|| "null".to_owned())
         ),
     );
@@ -626,7 +647,7 @@ pub(crate) struct FormInsets {
 
 pub(crate) fn render_form(
     show_dividers: bool,
-    background: Option<nexa_ir::ColorValue>,
+    background: Option<nexa_ir::ColorExpression>,
     children: &[Node],
     insets: Option<FormInsets>,
     scope: &RenderScope<'_>,
@@ -634,7 +655,8 @@ pub(crate) fn render_form(
     out: &mut SourceWriter,
 ) {
     let background = background
-        .map(crate::generator::engine::colors::expression)
+        .as_ref()
+        .map(crate::generator::engine::colors::expression_for_color)
         .unwrap_or_else(|| "null".to_owned());
     let mut form_arguments = format!("background = {background}");
     if let Some(insets) = insets {
@@ -663,7 +685,7 @@ pub(crate) fn render_form(
                     title: title.as_ref(),
                     footer: footer.as_ref(),
                     show_dividers: section_show_dividers.unwrap_or(show_dividers),
-                    background: *section_background,
+                    background: section_background.clone(),
                 },
                 children,
                 scope,
@@ -693,20 +715,27 @@ pub(crate) fn render_form(
 }
 
 fn render_required_outer_width(style: &ViewStyle, depth: usize, out: &mut SourceWriter) {
-    match style.width {
-        Some(Dimension::Fixed(width)) => {
+    match style.width.as_ref() {
+        Some(nexa_ir::DimensionExpression::Static(Dimension::Fixed(width))) => {
             // Keep an explicit child width from being squeezed in a row.
             out.push_str(&format!(
                 "\n{}.requiredWidth({}.dp)",
                 spaces(depth),
-                number(width)
+                number(*width)
             ));
         }
-        Some(Dimension::ScreenWidthFraction(fraction)) => {
+        Some(nexa_ir::DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction))) => {
             out.push_str(&format!(
                 "\n{}.requiredWidth((LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp)",
                 spaces(depth),
-                number(fraction),
+                number(*fraction),
+            ));
+        }
+        Some(nexa_ir::DimensionExpression::Dynamic(expr)) => {
+            out.push_str(&format!(
+                "\n{}.requiredWidth(({}).toFloat().dp)",
+                spaces(depth),
+                crate::generator::engine::expressions::expression(expr),
             ));
         }
         _ => {}
@@ -714,50 +743,73 @@ fn render_required_outer_width(style: &ViewStyle, depth: usize, out: &mut Source
 }
 
 fn render_required_outer_height(style: &ViewStyle, depth: usize, out: &mut SourceWriter) {
-    match style.height {
-        Some(Dimension::Fixed(height)) => {
+    match style.height.as_ref() {
+        Some(nexa_ir::DimensionExpression::Static(Dimension::Fixed(height))) => {
             // Match SwiftUI's fixed frame when a parent offers less height: keep
             // the child's requested size and use its parent's overflow alignment.
             out.push_str(&format!(
                 "\n{}.wrapContentHeight(LocalNexaLayoutOverflowAlignment.current, unbounded = true).requiredHeight({}.dp)",
                 spaces(depth),
-                number(height)
+                number(*height)
             ));
         }
-        Some(Dimension::ScreenHeightFraction(fraction)) => {
+        Some(nexa_ir::DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction))) => {
             out.push_str(&format!(
                 "\n{}.wrapContentHeight(LocalNexaLayoutOverflowAlignment.current, unbounded = true).requiredHeight((LocalNexaWindowMetrics.current.viewportHeightDp * {}f).dp)",
                 spaces(depth),
-                number(fraction),
+                number(*fraction),
+            ));
+        }
+        Some(nexa_ir::DimensionExpression::Dynamic(expr)) => {
+            out.push_str(&format!(
+                "\n{}.wrapContentHeight(LocalNexaLayoutOverflowAlignment.current, unbounded = true).requiredHeight(({}).toFloat().dp)",
+                spaces(depth),
+                crate::generator::engine::expressions::expression(expr),
             ));
         }
         _ => {}
     }
 }
 
-fn kotlin_static_dimension_value(
-    dimension: Dimension,
+fn kotlin_dimension_value(
+    dimension: &nexa_ir::DimensionExpression,
     width_axis: bool,
     minimum: bool,
 ) -> Option<String> {
     match dimension {
-        Dimension::Fixed(value) => Some(format!("{}.dp", number(value))),
-        Dimension::Fill => Some(if minimum {
+        nexa_ir::DimensionExpression::Static(Dimension::Fixed(value)) => {
+            Some(format!("{}.dp", number(*value)))
+        }
+        nexa_ir::DimensionExpression::Static(Dimension::Fill) => Some(if minimum {
             "0.dp".to_owned()
         } else {
             "androidx.compose.ui.unit.Dp.Infinity".to_owned()
         }),
-        Dimension::ScreenWidthFraction(fraction) if width_axis => Some(format!(
-            "(LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp",
-            number(fraction)
+        nexa_ir::DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction))
+            if width_axis =>
+        {
+            Some(format!(
+                "(LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp",
+                number(*fraction)
+            ))
+        }
+        nexa_ir::DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction))
+            if !width_axis =>
+        {
+            Some(format!(
+                "(LocalNexaWindowMetrics.current.viewportHeightDp * {}f).dp",
+                number(*fraction)
+            ))
+        }
+        nexa_ir::DimensionExpression::Static(
+            Dimension::ParentFraction(_)
+            | Dimension::ScreenWidthFraction(_)
+            | Dimension::ScreenHeightFraction(_),
+        ) => None,
+        nexa_ir::DimensionExpression::Dynamic(expr) => Some(format!(
+            "({}).toFloat().dp",
+            crate::generator::engine::expressions::expression(expr)
         )),
-        Dimension::ScreenHeightFraction(fraction) if !width_axis => Some(format!(
-            "(LocalNexaWindowMetrics.current.viewportHeightDp * {}f).dp",
-            number(fraction)
-        )),
-        Dimension::ParentFraction(_)
-        | Dimension::ScreenWidthFraction(_)
-        | Dimension::ScreenHeightFraction(_) => None,
     }
 }
 
@@ -774,24 +826,48 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
     render_required_outer_width(style, depth, out);
     render_required_outer_height(style, depth, out);
     let effects = &style.effects;
-    if let Some(opacity) = style.opacity
-        && opacity < 1.0
-    {
-        out.push_str(&format!(
-            "\n{}.graphicsLayer(alpha = {}f, compositingStrategy = CompositingStrategy.Offscreen)",
-            spaces(depth),
-            number(opacity)
-        ));
+    if let Some(opacity) = &style.opacity {
+        match opacity {
+            NumberExpression::Static(v) if *v < 1.0 => {
+                out.push_str(&format!(
+                    "\n{}.graphicsLayer(alpha = {}f, compositingStrategy = CompositingStrategy.Offscreen)",
+                    spaces(depth),
+                    number(*v)
+                ));
+            }
+            NumberExpression::Static(_) => {}
+            NumberExpression::Dynamic(expr) => {
+                out.push_str(&format!(
+                    "\n{}.graphicsLayer(alpha = ({}).toFloat().coerceIn(0f, 1f), compositingStrategy = CompositingStrategy.Offscreen)",
+                    spaces(depth),
+                    crate::generator::engine::expressions::expression(expr)
+                ));
+            }
+        }
     }
     if super::graphics_layer::has_active_transform(effects) {
         super::graphics_layer::append_multiline(effects, depth, out);
     }
-    if let Some(blur) = effects.blur
-        && blur > 0.0
-    {
-        out.push_str(&format!("\n{}.blur({}.dp, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)", spaces(depth), number(blur)));
+    if let Some(blur) = &effects.blur {
+        match blur {
+            NumberExpression::Static(v) if *v > 0.0 => {
+                out.push_str(&format!(
+                    "\n{}.blur({}.dp, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)",
+                    spaces(depth),
+                    number(*v)
+                ));
+            }
+            NumberExpression::Static(_) => {}
+            NumberExpression::Dynamic(expr) => {
+                out.push_str(&format!(
+                    "\n{}.blur(({}).toFloat().coerceAtLeast(0f).dp, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)",
+                    spaces(depth),
+                    crate::generator::engine::expressions::expression(expr)
+                ));
+            }
+        }
     }
-    if let Some(shadow) = effects.shadow {
+    if let Some(shadow) = &effects.shadow {
         let shape = if let Some(radius) = effects.clip_rounded {
             format!("RoundedCornerShape({}.dp)", number(radius))
         } else {
@@ -801,36 +877,40 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
             "\n{}.dropShadow(shape = {}, shadow = Shadow(radius = {}.dp, color = {}, offset = DpOffset({}.dp, {}.dp)))",
             spaces(depth),
             shape,
-            number(shadow.radius),
-            colors::expression(shadow.color),
-            number(shadow.x),
-            number(shadow.y)
+            crate::generator::engine::expressions::property_number_expression(&shadow.radius),
+            colors::expression_for_color(&shadow.color),
+            crate::generator::engine::expressions::property_number_expression(&shadow.x),
+            crate::generator::engine::expressions::property_number_expression(&shadow.y)
         ));
     }
-    if style.corner_radius.is_some()
-        || style.corner_radius_expression.is_some()
-        || style.corner_radius_bottom.is_some()
-    {
+    if style.corner_radius.is_some() || style.corner_radius_bottom.is_some() {
         out.push_str(&format!(
             "\n{}.clip({})",
             spaces(depth),
             kotlin_corner_shape(style)
         ));
     }
-    if let Some(color) = style.background {
+    if let Some(color) = style.background.as_ref() {
         out.push_str(&format!(
             "\n{}.background({})",
             spaces(depth),
-            colors::expression(color)
+            colors::expression_for_color(color)
         ));
     }
-    if let (Some(color), Some(width)) = (style.border_color, style.border_width) {
+    if let (Some(color), Some(width)) = (style.border_color.as_ref(), style.border_width.as_ref()) {
         let shape = kotlin_corner_shape(style);
+        let width_dp = match width {
+            NumberExpression::Static(v) => format!("{}.dp", number(*v)),
+            NumberExpression::Dynamic(_) => format!(
+                "{}.dp",
+                crate::generator::engine::expressions::property_number_expression(width)
+            ),
+        };
         out.push_str(&format!(
-            "\n{}.border(width = {}.dp, color = {}, shape = {})",
+            "\n{}.border(width = {}, color = {}, shape = {})",
             spaces(depth),
-            number(width),
-            colors::expression(color),
+            width_dp,
+            colors::expression_for_color(color),
             shape
         ));
     }
@@ -846,9 +926,10 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
         };
         let tint = glass
             .tint
-            .map(colors::expression)
+            .as_ref()
+            .map(colors::expression_for_color)
             .map(|tint| format!("{tint}.copy(alpha = 1f)"))
-            .or_else(|| style.background.map(colors::expression))
+            .or_else(|| style.background.as_ref().map(colors::expression_for_color))
             .unwrap_or_else(|| "MaterialTheme.colorScheme.surface".to_owned());
         out.push_str(&format!(
             "\n{}.let {{ val surfaceShape: Shape = {shape}; val surfaceColor = {tint}; it.clip(surfaceShape).background(surfaceColor, surfaceShape) }}",
@@ -901,44 +982,66 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
             spaces(depth)
         ));
     }
-    if let Some(width) = style.width {
+    if let Some(width) = &style.width {
         match width {
-            Dimension::Fixed(width) => {
-                out.push_str(&format!("\n{}.width({}.dp)", spaces(depth), number(width)))
+            nexa_ir::DimensionExpression::Static(Dimension::Fixed(width)) => {
+                out.push_str(&format!("\n{}.width({}.dp)", spaces(depth), number(*width)))
             }
-            Dimension::ScreenWidthFraction(fraction) => out.push_str(&format!(
-                "\n{}.width((LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp)",
+            nexa_ir::DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) => {
+                out.push_str(&format!(
+                    "\n{}.width((LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp)",
+                    spaces(depth),
+                    number(*fraction)
+                ))
+            }
+            nexa_ir::DimensionExpression::Static(Dimension::Fill) => {
+                out.push_str(&format!("\n{}.fillMaxWidth()", spaces(depth)))
+            }
+            nexa_ir::DimensionExpression::Static(
+                Dimension::ParentFraction(_) | Dimension::ScreenHeightFraction(_),
+            ) => {}
+            nexa_ir::DimensionExpression::Dynamic(expr) => out.push_str(&format!(
+                "\n{}.width(({}).toFloat().dp)",
                 spaces(depth),
-                number(fraction)
+                crate::generator::engine::expressions::expression(expr)
             )),
-            Dimension::Fill => out.push_str(&format!("\n{}.fillMaxWidth()", spaces(depth))),
-            Dimension::ParentFraction(_) | Dimension::ScreenHeightFraction(_) => {}
         }
     }
-    if let Some(height) = style.height {
+    if let Some(height) = &style.height {
         match height {
-            Dimension::Fixed(height) => out.push_str(&format!(
+            nexa_ir::DimensionExpression::Static(Dimension::Fixed(height)) => out.push_str(&format!(
                 "\n{}.height({}.dp)",
                 spaces(depth),
-                number(height)
+                number(*height)
             )),
-            Dimension::ScreenHeightFraction(fraction) => out.push_str(&format!(
-                "\n{}.height((LocalNexaWindowMetrics.current.viewportHeightDp * {}f).dp)",
+            nexa_ir::DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) => {
+                out.push_str(&format!(
+                    "\n{}.height((LocalNexaWindowMetrics.current.viewportHeightDp * {}f).dp)",
+                    spaces(depth),
+                    number(*fraction)
+                ))
+            }
+            nexa_ir::DimensionExpression::Static(Dimension::Fill) => {
+                out.push_str(&format!("\n{}.fillMaxHeight()", spaces(depth)))
+            }
+            nexa_ir::DimensionExpression::Static(
+                Dimension::ParentFraction(_) | Dimension::ScreenWidthFraction(_),
+            ) => {}
+            nexa_ir::DimensionExpression::Dynamic(expr) => out.push_str(&format!(
+                "\n{}.height(({}).toFloat().dp)",
                 spaces(depth),
-                number(fraction)
+                crate::generator::engine::expressions::expression(expr)
             )),
-            Dimension::Fill => out.push_str(&format!("\n{}.fillMaxHeight()", spaces(depth))),
-            Dimension::ParentFraction(_) | Dimension::ScreenWidthFraction(_) => {}
         }
     }
     let mut width_bounds = Vec::with_capacity(2);
-    if let Some(min_width) = style.min_width
-        && let Some(value) = kotlin_static_dimension_value(min_width, true, true)
+    if let Some(min_width) = &style.min_width
+        && let Some(value) = kotlin_dimension_value(min_width, true, true)
     {
         width_bounds.push(format!("min = {value}"));
     }
-    if let Some(max_width) = style.max_width
-        && let Some(value) = kotlin_static_dimension_value(max_width, true, false)
+    if let Some(max_width) = &style.max_width
+        && let Some(value) = kotlin_dimension_value(max_width, true, false)
     {
         width_bounds.push(format!("max = {value}"));
     }
@@ -950,13 +1053,13 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
         ));
     }
     let mut height_bounds = Vec::with_capacity(2);
-    if let Some(min_height) = style.min_height
-        && let Some(value) = kotlin_static_dimension_value(min_height, false, true)
+    if let Some(min_height) = &style.min_height
+        && let Some(value) = kotlin_dimension_value(min_height, false, true)
     {
         height_bounds.push(format!("min = {value}"));
     }
-    if let Some(max_height) = style.max_height
-        && let Some(value) = kotlin_static_dimension_value(max_height, false, false)
+    if let Some(max_height) = &style.max_height
+        && let Some(value) = kotlin_dimension_value(max_height, false, false)
     {
         height_bounds.push(format!("max = {value}"));
     }
@@ -968,24 +1071,28 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
         ));
     }
     let parent_relative = [
-        ("width", style.width),
-        ("height", style.height),
-        ("minWidth", style.min_width),
-        ("maxWidth", style.max_width),
-        ("minHeight", style.min_height),
-        ("maxHeight", style.max_height),
+        ("width", style.width.as_ref()),
+        ("height", style.height.as_ref()),
+        ("minWidth", style.min_width.as_ref()),
+        ("maxWidth", style.max_width.as_ref()),
+        ("minHeight", style.min_height.as_ref()),
+        ("maxHeight", style.max_height.as_ref()),
     ];
-    if parent_relative
-        .iter()
-        .any(|(_, value)| matches!(value, Some(Dimension::ParentFraction(_))))
-    {
+    if parent_relative.iter().any(|(_, value)| {
+        matches!(
+            value.and_then(nexa_ir::DimensionExpression::as_static),
+            Some(Dimension::ParentFraction(_))
+        )
+    }) {
         let expression = parent_relative
             .iter()
-            .filter_map(|(name, value)| match value {
-                Some(Dimension::ParentFraction(fraction)) => {
-                    Some(format!("{} = {}f", name, number(*fraction)))
+            .filter_map(|(name, value)| {
+                match value.and_then(nexa_ir::DimensionExpression::as_static) {
+                    Some(Dimension::ParentFraction(fraction)) => {
+                        Some(format!("{} = {}f", name, number(*fraction)))
+                    }
+                    _ => None,
                 }
-                _ => None,
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -994,32 +1101,35 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
             spaces(depth)
         ));
     }
-    if let Some(z_index) = effects.z_index {
-        out.push_str(&format!("\n{}.zIndex({}f)", spaces(depth), z_index));
+    if let Some(z_index) = &effects.z_index {
+        let z_str = match z_index {
+            nexa_ir::IntExpression::Static(v) => format!("{v}f"),
+            nexa_ir::IntExpression::Dynamic(expr) => format!(
+                "({}).toFloat()",
+                crate::generator::engine::expressions::expression(expr)
+            ),
+        };
+        out.push_str(&format!("\n{}.zIndex({z_str})", spaces(depth)));
     }
 }
 
 fn kotlin_corner_shape(style: &ViewStyle) -> String {
+    let corner_dp = |value: &NumberExpression| match value {
+        NumberExpression::Static(v) => format!("{}.dp", number(*v)),
+        NumberExpression::Dynamic(_) => format!(
+            "{}.dp",
+            crate::generator::engine::expressions::property_number_expression(value)
+        ),
+    };
     let top = style
-        .corner_radius_expression
+        .corner_radius
         .as_ref()
-        .map(|expression| {
-            format!(
-                "({}).toFloat().dp",
-                crate::generator::engine::expressions::expression(expression)
-            )
-        })
-        .or_else(|| {
-            style
-                .corner_radius
-                .map(|value| format!("{}.dp", number(value)))
-        })
+        .map(corner_dp)
         .unwrap_or_else(|| "0.dp".to_owned());
-    if let Some(bottom) = style.corner_radius_bottom {
+    if let Some(bottom) = &style.corner_radius_bottom {
+        let bottom = corner_dp(bottom);
         return format!(
-            "RoundedCornerShape(topStart = {top}, topEnd = {top}, bottomEnd = {}.dp, bottomStart = {}.dp)",
-            number(bottom),
-            number(bottom),
+            "RoundedCornerShape(topStart = {top}, topEnd = {top}, bottomEnd = {bottom}, bottomStart = {bottom})",
         );
     }
     format!("RoundedCornerShape({top})")
@@ -1041,8 +1151,9 @@ fn easing_name(easing: AnimationEasing) -> String {
 mod tests {
     use nexa_codegen::SourceWriter;
     use nexa_ir::{
-        Alignment, Color, ColorValue, Dimension, Expr, GlassShape, IconSpec, KeyboardType,
-        LayoutKind, Module, Node, SystemIcon, TextStyle, ToolbarPlacement, ViewGlass, ViewStyle,
+        Alignment, Color, ColorExpression, ColorValue, Dimension, Expr, GlassShape, IconSpec,
+        KeyboardType, LayoutKind, Module, Node, SystemIcon, TextStyle, ToolbarPlacement, ViewGlass,
+        ViewStyle,
     };
 
     use crate::generator::features::Features;
@@ -1054,15 +1165,15 @@ mod tests {
     #[test]
     fn blur_wraps_rounded_background_without_clamping_its_edges() {
         let style = ViewStyle {
-            background: Some(ColorValue::Static(Color {
+            background: Some(ColorExpression::Static(ColorValue::Static(Color {
                 red: 232,
                 green: 240,
                 blue: 255,
                 alpha: 255,
-            })),
-            corner_radius: Some(8.0),
+            }))),
+            corner_radius: Some(8.0.into()),
             effects: nexa_ir::ViewEffects {
-                blur: Some(2.0),
+                blur: Some(2.0.into()),
                 ..Default::default()
             },
             ..Default::default()
@@ -1081,8 +1192,8 @@ mod tests {
     #[test]
     fn screen_fraction_dimensions_use_the_window_viewport() {
         let style = ViewStyle {
-            width: Some(Dimension::ScreenWidthFraction(0.9)),
-            height: Some(Dimension::ScreenHeightFraction(0.12)),
+            width: Some(Dimension::ScreenWidthFraction(0.9).into()),
+            height: Some(Dimension::ScreenHeightFraction(0.12).into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -1128,22 +1239,22 @@ mod tests {
     fn content_size_animation_keeps_surface_outside_and_constraints_inside() {
         let style = ViewStyle {
             animation: Some(nexa_ir::AnimationSpec::EaseInOut),
-            width: Some(Dimension::Fixed(200.0)),
-            min_height: Some(Dimension::Fixed(48.0)),
-            background: Some(ColorValue::Static(Color {
+            width: Some(Dimension::Fixed(200.0).into()),
+            min_height: Some(Dimension::Fixed(48.0).into()),
+            background: Some(ColorExpression::Static(ColorValue::Static(Color {
                 red: 232,
                 green: 240,
                 blue: 255,
                 alpha: 255,
-            })),
-            corner_radius: Some(8.0),
-            border_color: Some(ColorValue::Static(Color {
+            }))),
+            corner_radius: Some(8.0.into()),
+            border_color: Some(ColorExpression::Static(ColorValue::Static(Color {
                 red: 0,
                 green: 0,
                 blue: 0,
                 alpha: 255,
-            })),
-            border_width: Some(1.0),
+            }))),
+            border_width: Some(1.0.into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -1176,14 +1287,14 @@ mod tests {
     #[test]
     fn explicit_width_keeps_fixed_outer_bounds() {
         let style = ViewStyle {
-            width: Some(Dimension::Fixed(320.0)),
-            background: Some(ColorValue::Static(Color {
+            width: Some(Dimension::Fixed(320.0).into()),
+            background: Some(ColorExpression::Static(ColorValue::Static(Color {
                 red: 242,
                 green: 242,
                 blue: 247,
                 alpha: 255,
-            })),
-            corner_radius: Some(12.0),
+            }))),
+            corner_radius: Some(12.0.into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -1209,16 +1320,16 @@ mod tests {
     #[test]
     fn explicit_height_preserves_top_aligned_overflow_before_parent_clipping() {
         let style = ViewStyle {
-            height: Some(Dimension::Fixed(84.0)),
-            background: Some(ColorValue::Static(Color {
+            height: Some(Dimension::Fixed(84.0).into()),
+            background: Some(ColorExpression::Static(ColorValue::Static(Color {
                 red: 225,
                 green: 29,
                 blue: 72,
                 alpha: 255,
-            })),
-            corner_radius: Some(4.0),
+            }))),
+            corner_radius: Some(4.0.into()),
             effects: nexa_ir::ViewEffects {
-                rotation: Some(28.0),
+                rotation: Some(28.0.into()),
                 ..nexa_ir::ViewEffects::default()
             },
             ..ViewStyle::default()
@@ -1246,11 +1357,11 @@ mod tests {
     #[test]
     fn rounded_clip_effect_wraps_fixed_size_and_transformed_content() {
         let style = ViewStyle {
-            width: Some(Dimension::Fixed(180.0)),
-            height: Some(Dimension::Fixed(64.0)),
+            width: Some(Dimension::Fixed(180.0).into()),
+            height: Some(Dimension::Fixed(64.0).into()),
             effects: nexa_ir::ViewEffects {
                 clip_rounded: Some(14.0),
-                rotation: Some(28.0),
+                rotation: Some(28.0.into()),
                 ..nexa_ir::ViewEffects::default()
             },
             ..ViewStyle::default()
@@ -1278,7 +1389,7 @@ mod tests {
     #[test]
     fn screen_height_fraction_preserves_fixed_height_under_parent_constraints() {
         let style = ViewStyle {
-            height: Some(Dimension::ScreenHeightFraction(0.5)),
+            height: Some(Dimension::ScreenHeightFraction(0.5).into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -1348,8 +1459,8 @@ mod tests {
     fn vertical_scale_overrides_only_the_vertical_graphics_layer_axis() {
         let style = ViewStyle {
             effects: nexa_ir::ViewEffects {
-                scale: Some(0.8),
-                scale_y: Some(0.4),
+                scale: Some(0.8.into()),
+                scale_y: Some(0.4.into()),
                 ..nexa_ir::ViewEffects::default()
             },
             ..ViewStyle::default()
@@ -1367,9 +1478,11 @@ mod tests {
     fn animated_vertical_scale_reads_float_state_in_the_graphics_layer() {
         let style = ViewStyle {
             effects: nexa_ir::ViewEffects {
-                scale_y_expression: Some(Box::new(nexa_ir::Expr::AnimatedState(
-                    "squash".to_owned(),
-                    nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64),
+                scale_y: Some(nexa_ir::NumberExpression::Dynamic(Box::new(
+                    nexa_ir::Expr::AnimatedState(
+                        "squash".to_owned(),
+                        nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64),
+                    ),
                 ))),
                 ..nexa_ir::ViewEffects::default()
             },
@@ -1388,16 +1501,16 @@ mod tests {
     #[test]
     fn glass_maps_to_a_borderless_material_surface_on_android() {
         let style = ViewStyle {
-            width: Some(Dimension::Fixed(220.0)),
-            height: Some(Dimension::Fixed(48.0)),
+            width: Some(Dimension::Fixed(220.0).into()),
+            height: Some(Dimension::Fixed(48.0).into()),
             effects: nexa_ir::ViewEffects {
                 glass: Some(ViewGlass {
-                    tint: Some(ColorValue::Static(Color {
+                    tint: Some(ColorExpression::Static(ColorValue::Static(Color {
                         red: 221,
                         green: 235,
                         blue: 255,
                         alpha: 255,
-                    })),
+                    }))),
                     shape: GlassShape::Capsule,
                 }),
                 ..nexa_ir::ViewEffects::default()
@@ -1427,12 +1540,12 @@ mod tests {
     #[test]
     fn untinted_glass_preserves_an_explicit_android_background() {
         let style = ViewStyle {
-            background: Some(ColorValue::Static(Color {
+            background: Some(ColorExpression::Static(ColorValue::Static(Color {
                 red: 242,
                 green: 242,
                 blue: 247,
                 alpha: 255,
-            })),
+            }))),
             effects: nexa_ir::ViewEffects {
                 glass: Some(ViewGlass {
                     tint: None,
@@ -1486,8 +1599,8 @@ mod tests {
             style: TextStyle::default(),
         }];
         let style = ViewStyle {
-            min_width: Some(Dimension::Fixed(210.0)),
-            max_width: Some(Dimension::Fixed(260.0)),
+            min_width: Some(Dimension::Fixed(210.0).into()),
+            max_width: Some(Dimension::Fixed(260.0).into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -1510,7 +1623,7 @@ mod tests {
     #[test]
     fn opacity_uses_an_offscreen_group_for_consistent_compositing() {
         let style = ViewStyle {
-            opacity: Some(0.45),
+            opacity: Some(0.45.into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -1637,9 +1750,9 @@ mod tests {
         let children = (0..3)
             .map(|_| Node::Layout {
                 kind: LayoutKind::Column,
-                gap: 0.0,
+                gap: nexa_ir::NumberExpression::Static(0.0),
                 style: ViewStyle {
-                    width: Some(Dimension::Fixed(96.0)),
+                    width: Some(Dimension::Fixed(96.0).into()),
                     ..ViewStyle::default()
                 },
                 children: Vec::new(),
@@ -1651,8 +1764,8 @@ mod tests {
             LayoutKind::Row,
             8.0,
             &ViewStyle {
-                width: Some(Dimension::Fixed(320.0)),
-                height: Some(Dimension::Fixed(60.0)),
+                width: Some(Dimension::Fixed(320.0).into()),
+                height: Some(Dimension::Fixed(60.0).into()),
                 alignment: Some(Alignment::Start),
                 ..ViewStyle::default()
             },
@@ -1668,20 +1781,20 @@ mod tests {
         let flexible_children = [
             Node::Layout {
                 kind: LayoutKind::Column,
-                gap: 0.0,
+                gap: nexa_ir::NumberExpression::Static(0.0),
                 style: ViewStyle {
-                    height: Some(Dimension::Fixed(117.0)),
-                    width: Some(Dimension::Fill),
+                    height: Some(Dimension::Fixed(117.0).into()),
+                    width: Some(Dimension::Fill.into()),
                     ..ViewStyle::default()
                 },
                 children: Vec::new(),
             },
             Node::Layout {
                 kind: LayoutKind::Stack,
-                gap: 0.0,
+                gap: nexa_ir::NumberExpression::Static(0.0),
                 style: ViewStyle {
-                    width: Some(Dimension::Fixed(117.0)),
-                    height: Some(Dimension::Fixed(117.0)),
+                    width: Some(Dimension::Fixed(117.0).into()),
+                    height: Some(Dimension::Fixed(117.0).into()),
                     ..ViewStyle::default()
                 },
                 children: Vec::new(),
@@ -1693,7 +1806,7 @@ mod tests {
             LayoutKind::Row,
             5.85,
             &ViewStyle {
-                width: Some(Dimension::Fill),
+                width: Some(Dimension::Fill.into()),
                 ..ViewStyle::default()
             },
             &flexible_children,

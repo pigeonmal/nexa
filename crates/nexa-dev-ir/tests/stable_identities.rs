@@ -53,7 +53,7 @@ fn text(value: &str) -> Node {
 
 fn double_tap_pressable(value: &str) -> Node {
     Node::Pressable {
-        disabled: Expr::Bool(false),
+        disabled: nexa_ir::BoolExpression::Static(false),
         haptic: None,
         fill_max_size: true,
         children: vec![text("Double tap")],
@@ -65,10 +65,7 @@ fn double_tap_pressable(value: &str) -> Node {
                 ty: NumericType::Int32,
             },
         }],
-        long_press_duration_ms: Expr::Number {
-            raw: "500".to_owned(),
-            ty: NumericType::Int32,
-        },
+        long_press_duration_ms: nexa_ir::IntExpression::Static(500),
         long_press_actions: Vec::new(),
         context_menu: Vec::new(),
         drag_parameters: Vec::new(),
@@ -80,16 +77,13 @@ fn double_tap_pressable(value: &str) -> Node {
 
 fn pinch_pressable(value: &str) -> Node {
     Node::Pressable {
-        disabled: Expr::Bool(false),
+        disabled: nexa_ir::BoolExpression::Static(false),
         haptic: None,
         fill_max_size: false,
         children: vec![text("Pinch")],
         actions: Vec::new(),
         double_tap_actions: Vec::new(),
-        long_press_duration_ms: Expr::Number {
-            raw: "500".to_owned(),
-            ty: NumericType::Int32,
-        },
+        long_press_duration_ms: nexa_ir::IntExpression::Static(500),
         long_press_actions: Vec::new(),
         context_menu: Vec::new(),
         drag_parameters: Vec::new(),
@@ -105,18 +99,15 @@ fn pinch_pressable(value: &str) -> Node {
     }
 }
 
-fn long_pressable(duration_ms: &str) -> Node {
+fn long_pressable(duration_ms: i32) -> Node {
     Node::Pressable {
-        disabled: Expr::Bool(false),
+        disabled: nexa_ir::BoolExpression::Static(false),
         haptic: None,
         fill_max_size: false,
         children: vec![text("Long press")],
         actions: Vec::new(),
         double_tap_actions: Vec::new(),
-        long_press_duration_ms: Expr::Number {
-            raw: duration_ms.to_owned(),
-            ty: NumericType::Int32,
-        },
+        long_press_duration_ms: nexa_ir::IntExpression::Static(duration_ms),
         long_press_actions: vec![Action::Assign {
             name: "count".to_owned(),
             value: Expr::Number {
@@ -193,34 +184,27 @@ fn pinch_callback_changes_are_carried_by_a_hot_reload_patch() {
 #[test]
 fn long_press_duration_changes_are_carried_by_a_hot_reload_patch() {
     let original = lower(
-        &module(
-            vec![long_pressable("500")],
-            Type::Numeric(NumericType::Int32),
-        ),
+        &module(vec![long_pressable(500)], Type::Numeric(NumericType::Int32)),
         "revision-1",
     );
     let updated = lower(
-        &module(
-            vec![long_pressable("750")],
-            Type::Numeric(NumericType::Int32),
-        ),
+        &module(vec![long_pressable(750)], Type::Numeric(NumericType::Int32)),
         "revision-2",
     );
 
     let payload = serde_json::to_value(&updated.module).expect("Dev IR serializes");
     assert_eq!(
-        payload["body"][0]["Pressable"]["long_press_duration_ms"]["Number"]["raw"],
-        "750"
+        payload["body"][0]["Pressable"]["long_press_duration_ms"]["Static"],
+        750
     );
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("duration is patchable");
     assert_eq!(patch.operations.len(), 1);
-    assert!(
-        patch.operations[0]
-            .path
-            .contains("/long_press_duration_ms/")
+    assert_eq!(
+        patch.operations[0].path,
+        "/body/0/Pressable/long_press_duration_ms/Static"
     );
-    assert_eq!(patch.operations[0].value, Some(serde_json::json!("750")));
+    assert_eq!(patch.operations[0].value, Some(serde_json::json!(750)));
 }
 
 #[test]
@@ -332,7 +316,8 @@ fn inserting_a_different_sibling_kind_preserves_existing_node_identity() {
         .find(|identity| identity.id == "app/body/Text:0")
         .expect("text identity");
 
-    assert_eq!(original_text, updated_text);
+    assert_eq!(original_text.id, updated_text.id);
+    assert_ne!(original_text.path, updated_text.path);
 }
 
 #[test]
@@ -341,18 +326,18 @@ fn shape_primitive_has_a_stable_dev_identity_and_typed_payload() {
         &module(
             vec![Node::Shape {
                 shape: nexa_ir::ButtonShape::Capsule,
-                width: 29.25,
-                height: 3.51,
-                fill: nexa_ir::ColorValue::Static(nexa_ir::Color {
-                    red: 255,
-                    green: 255,
-                    blue: 255,
-                    alpha: 255,
-                }),
-                width_expression: None,
-                height_expression: None,
-                offset_x_expression: None,
-                offset_y_expression: None,
+                width: nexa_ir::NumberExpression::Static(29.25),
+                height: nexa_ir::NumberExpression::Static(3.51),
+                fill: nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(
+                    nexa_ir::Color {
+                        red: 255,
+                        green: 255,
+                        blue: 255,
+                        alpha: 255,
+                    },
+                )),
+                offset_x: nexa_ir::NumberExpression::Static(0.0),
+                offset_y: nexa_ir::NumberExpression::Static(0.0),
                 measurement: nexa_ir::ShapeMeasurement::None,
                 animation: None,
             }],
@@ -366,7 +351,10 @@ fn shape_primitive_has_a_stable_dev_identity_and_typed_payload() {
     }));
     let payload = serde_json::to_value(&dev.module).expect("shape payload serializes");
     assert_eq!(payload["body"][0]["Shape"]["shape"], "Capsule");
-    assert_eq!(payload["body"][0]["Shape"]["width"], 29.25);
+    assert_eq!(
+        payload["body"][0]["Shape"]["width"],
+        serde_json::json!({"Static": 29.25})
+    );
 }
 
 #[test]
@@ -505,6 +493,172 @@ fn dev_module_round_trips_as_a_typed_json_payload() {
 }
 
 #[test]
+fn stable_node_paths_resolve_to_serialized_nodes_across_module_scopes() {
+    let mut typed_module = module(
+        vec![
+            Node::Layout {
+                kind: nexa_ir::LayoutKind::Column,
+                gap: nexa_ir::NumberExpression::Static(0.0),
+                style: nexa_ir::ViewStyle::default(),
+                children: vec![text("Nested layout")],
+            },
+            Node::If {
+                condition: Expr::Bool(true),
+                then_body: vec![text("Then branch")],
+                else_body: Some(vec![text("Else branch")]),
+                transition: None,
+                transition_animation: None,
+            },
+            Node::ViewInsets {
+                padding: None,
+                margin: None,
+                child: Box::new(text("Single object child")),
+            },
+            Node::NavigationTitle(Box::new(nexa_ir::NavigationTitleConfig {
+                title: None,
+                subtitle: None,
+                mode: None,
+                alignment: None,
+                searchable: None,
+                search_prompt: None,
+                hide_back_button: nexa_ir::BoolExpression::Static(false),
+                back_title: None,
+                background: None,
+                tint: None,
+                custom_content: vec![text("Custom title content")],
+                toolbars: vec![text("Title toolbar")],
+            })),
+            Node::When {
+                value: Expr::String("active".to_owned()),
+                cases: vec![nexa_ir::WhenCase {
+                    value: Expr::String("active".to_owned()),
+                    body: vec![text("Case body")],
+                }],
+                else_body: Some(vec![text("When fallback")]),
+                transition: None,
+                transition_animation: None,
+            },
+            Node::PagePager {
+                state: "selectedPage".to_owned(),
+                pages: vec![vec![text("First page")], vec![text("Second page")]],
+            },
+            Node::FastList {
+                plan: Box::new(nexa_ir::ListPlan::Count {
+                    count: Expr::Number {
+                        raw: "1".to_owned(),
+                        ty: NumericType::Int32,
+                    },
+                    common: nexa_ir::ListCommon {
+                        axis: nexa_ir::ListAxis::Vertical,
+                        show_dividers: true,
+                        hide_horizontal_scrollbar: false,
+                        hide_vertical_scrollbar: false,
+                        reverse_layout: false,
+                        page_snap: false,
+                        item_extent: None,
+                        gap: nexa_ir::NumberExpression::Static(0.0),
+                        scroll_enabled: None,
+                        index: "index".to_owned(),
+                        key: None,
+                        scroll_position: None,
+                        component_ref: None,
+                        children: vec![text("FastList row")],
+                        on_end_reached: None,
+                        on_scroll: None,
+                        on_scroll_begin_drag: None,
+                        on_move: None,
+                        swipe_actions: Some(nexa_ir::FastListSwipeActions {
+                            edge: nexa_ir::FastListSwipeEdge::Trailing,
+                            allows_full_swipe: false,
+                            children: vec![text("Swipe action")],
+                        }),
+                        sticky_header: Some(vec![text("Sticky header")]),
+                        refresh: None,
+                    },
+                }),
+            },
+        ],
+        Type::Numeric(NumericType::Int32),
+    );
+    typed_module.screens.push(nexa_ir::Screen {
+        id: nexa_ir::ScreenId(0),
+        name: "Details".to_owned(),
+        parameters: Vec::new(),
+        return_type: None,
+        states: Vec::new(),
+        body: vec![text("Screen body")],
+        status_bar: None,
+        on_appear: None,
+        on_appear_async: false,
+        on_disappear: None,
+        on_focus: None,
+        on_blur: None,
+        navigation_title: None,
+    });
+    typed_module.components.push(nexa_ir::Component {
+        name: "Badge".to_owned(),
+        source_file: None,
+        parameters: Vec::new(),
+        states: Vec::new(),
+        body: vec![text("Component body")],
+        ref_methods: Vec::new(),
+        on_appear: None,
+        on_appear_async: false,
+        on_disappear: None,
+    });
+    typed_module.widgets.push(nexa_ir::Widget {
+        name: "SummaryWidget".to_owned(),
+        display_name: None,
+        description: None,
+        configuration_title: None,
+        configuration_description: None,
+        configuration: None,
+        entry_provider: Expr::Array(Vec::new()),
+        placeholder_provider: None,
+        entry_provider_async: false,
+        entry_provider_throws: false,
+        entry_type: Type::Numeric(NumericType::Int32),
+        families: vec![nexa_ir::WidgetFamily::Small],
+        refresh_seconds: 900,
+        body: vec![text("Widget body")],
+    });
+
+    let dev = lower(&typed_module, "paths");
+    let serialized = serde_json::to_value(&dev.module).expect("serialize module");
+    let node_identities = dev
+        .identities
+        .iter()
+        .filter(|identity| identity.kind == IdentityKind::Node)
+        .collect::<Vec<_>>();
+    assert!(!node_identities.is_empty());
+    assert!(
+        node_identities
+            .iter()
+            .any(|identity| { identity.id.starts_with("widget/SummaryWidget/body/") })
+    );
+
+    for identity in node_identities {
+        let mut current = &serialized;
+        for segment in identity.path.as_ref().expect("node has a wire path") {
+            current = if let Some(object) = current.as_object() {
+                object.get(segment).expect("object path segment resolves")
+            } else if let Some(array) = current.as_array() {
+                &array[segment
+                    .parse::<usize>()
+                    .expect("array path segment is an index")]
+            } else {
+                panic!("node path entered a scalar at {}", identity.id);
+            };
+        }
+        assert!(
+            current.is_object(),
+            "{} resolves to a node object",
+            identity.id
+        );
+    }
+}
+
+#[test]
 fn route_host_inset_serializes_as_a_dev_runtime_endpoint_reservation() {
     let route_inset = Node::SafeAreaInset {
         plan: SafeAreaInsetPlan {
@@ -620,4 +774,25 @@ fn screen_and_component_states_have_distinct_namespaced_identities() {
         IdentityKind::ComponentState,
         "component/CustomBadge/state/badgeColor".to_string()
     )));
+}
+
+#[test]
+fn projected_content_does_not_invalidate_sibling_node_identities() {
+    let dev = lower(
+        &module(vec![Node::Content, text("Adjacent content")], Type::Bool),
+        "projection",
+    );
+    let wire = serde_json::to_value(&dev.module).expect("serialize Dev IR");
+    assert_eq!(wire["body"][0], "Content");
+    let paths = dev
+        .identities
+        .iter()
+        .filter_map(|identity| identity.path.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0], &["body", "1"]);
+    assert!(
+        wire.pointer("/body/1")
+            .is_some_and(serde_json::Value::is_object)
+    );
 }

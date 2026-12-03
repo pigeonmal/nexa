@@ -508,7 +508,15 @@ internal fun RenderNavigationStack(
                                     ?.takeIf(String::isNotEmpty)
                                 val isInline = navTitle.optString("mode", "Inline") != "Large"
                                 val isLeading = navTitle.optString("alignment", "Automatic") == "Leading"
-                                val hideBackButton = navTitle.optBoolean("hide_back_button", false)
+                                val hideBackButton = when (val raw = navTitle.opt("hide_back_button")) {
+                                    is JSONObject -> when {
+                                        raw.has("Static") -> raw.optBoolean("Static")
+                                        raw.has("Dynamic") -> store.evaluate(raw.opt("Dynamic"), screenBindings, screenScope) as? Boolean ?: false
+                                        else -> false
+                                    }
+                                    is Boolean -> raw
+                                    else -> false
+                                }
                                 val searchableState = (navTitle.opt("searchable") as? String)?.takeIf { it.isNotEmpty() }
                                 val searchQuery = searchableState?.let {
                                     store.stringify(store.state(it, screenScope))

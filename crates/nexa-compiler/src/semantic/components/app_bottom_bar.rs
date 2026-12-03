@@ -89,12 +89,13 @@ pub(super) fn lower_app_bottom_bar_component(
                 "AppBottomBar tab indexes must be unique and non-negative",
             ));
         }
-        let (label, label_expr) = match &tab.label {
-            ast::Expr::String(value, _) => (value.clone(), None),
-            expr => (
-                String::new(),
-                Some(lower_expr(expr, Some(&Type::String), &cx.exprs(false))?),
-            ),
+        let label = match tab.label {
+            ast::Expr::String(value, _) => nexa_ir::StringExpression::Static(value),
+            expr => super::super::properties::lower_string_property(
+                expr,
+                "Tab label",
+                &cx.exprs(false),
+            )?,
         };
         let comment = tab.comment;
         let icon = tab
@@ -102,18 +103,29 @@ pub(super) fn lower_app_bottom_bar_component(
             .as_ref()
             .map(|icon| lower_expr(icon, Some(&Type::Icon), &cx.exprs(false)))
             .transpose()?;
-        let (badge, badge_expr) = match tab.badge.as_ref() {
-            None => (None, None),
-            Some(ast::Expr::String(value, _)) => (Some(value.clone()), None),
-            Some(expr) => (
-                None,
-                Some(lower_expr(
-                    expr,
-                    Some(&Type::Optional(Box::new(Type::String))),
-                    &cx.exprs(false),
-                )?),
-            ),
-        };
+        let badge = tab
+            .badge
+            .map(|expr| match expr {
+                ast::Expr::String(value, _) => Ok(nexa_ir::StringExpression::Static(value)),
+                other => {
+                    let expr = lower_expr(
+                        &other,
+                        Some(&Type::Optional(Box::new(Type::String))),
+                        &cx.exprs(false),
+                    )?;
+                    super::super::properties::validate_pure_sync_property_expr(
+                        &expr,
+                        "Tab badge",
+                        "Option<String>",
+                        &cx.exprs(false),
+                        other.span(),
+                    )?;
+                    Ok(nexa_ir::StringExpression::Dynamic(Box::new(
+                        crate::optimize::fold_constant_expression(expr),
+                    )))
+                }
+            })
+            .transpose()?;
         let role = tab
             .role
             .as_ref()
@@ -139,11 +151,9 @@ pub(super) fn lower_app_bottom_bar_component(
         lowered_tabs.push(BottomBarTab {
             index,
             label,
-            label_expr,
             comment,
             icon,
             badge,
-            badge_expr,
             role,
             navigation_title,
             children,

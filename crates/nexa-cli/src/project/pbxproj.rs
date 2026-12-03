@@ -343,6 +343,13 @@ pub(super) fn build_file_object(file_ref: &str) -> String {
     format!("isa = PBXBuildFile; fileRef = {file_ref};")
 }
 
+/// A build file with Swift compiler flags scoped to this source file.
+pub(super) fn build_file_object_with_compiler_flags(file_ref: &str, flags: &str) -> String {
+    format!(
+        "isa = PBXBuildFile; fileRef = {file_ref}; settings = {{ COMPILER_FLAGS = \"{flags}\"; }};"
+    )
+}
+
 /// A build file that embeds an XCFramework.
 ///
 /// The copy attributes are what keep a signed binary usable: `CodeSignOnCopy`

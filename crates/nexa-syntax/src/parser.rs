@@ -1383,7 +1383,7 @@ impl Parser {
                     .error_here("expected a component `state`, `let`, or `body` declaration");
             }
         }
-        self.expect(Kind::RBrace, "expected `}` to close component")?;
+        let closing = self.expect(Kind::RBrace, "expected `}` to close component")?;
         let body = body.ok_or_else(|| {
             CompileError::new(
                 keyword,
@@ -1396,7 +1396,10 @@ impl Parser {
             states,
             ref_methods,
             body,
-            span: keyword,
+            span: Span {
+                end: closing.span.end,
+                ..keyword
+            },
             source_file: None,
         })
     }
@@ -2079,23 +2082,18 @@ impl Parser {
                     "`TabBar` must follow all AppBottomBar `Tab` entries",
                 ));
             }
-            let allowed_args: &[&str] = if pager {
-                &["index"]
+            let mut args = if pager {
+                self.named_args(&["index"])?
             } else {
-                &[
-                    "index",
-                    "label",
-                    "comment",
-                    "icon",
-                    "badge",
-                    "role",
-                    "title",
-                    "largeTitle",
-                    "searchable",
-                    "searchPrompt",
+                // Keep parsing the removed options so the diagnostic can point to
+                // the replacement NavigationTitle block.
+                let allowed_args = [
+                    catalog::BOTTOM_BAR_TAB_ARGUMENTS,
+                    &["title", "largeTitle", "searchable", "searchPrompt"],
                 ]
+                .concat();
+                self.named_args(&allowed_args)?
             };
-            let mut args = self.named_args(allowed_args)?;
             let index = if pager {
                 self.required_arg(&mut args, "index", "Tab requires `index`")?
             } else {

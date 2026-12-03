@@ -41,7 +41,7 @@ fn dev_help_describes_debug_runtime_compile_mode() {
     assert!(help.contains("`Shift+R` hot restarts"), "{help}");
     assert!(help.contains("`b` rebuilds and relaunches"), "{help}");
     assert!(
-        help.contains("`p` toggles the performance overlay"),
+        help.contains("`p` toggles live frame, CPU, memory, and allocation metrics"),
         "{help}"
     );
     assert!(
@@ -1310,9 +1310,9 @@ fn development_async_network_calls_use_release_native_adapters() {
     .expect("generate cross-platform network dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case \"NativeCall\":"));
+    assert!(swift.contains("case NexaDevExprKind.nativeCall:"));
     assert!(swift.contains("NexaNetwork.fetch("));
-    assert!(swift.contains("tagged[\"TryCatch\"] as? [String: Any]"));
+    assert!(swift.contains("tagged[NexaDevActionKind.tryCatch] as? [String: Any]"));
     let generated_swift =
         fs::read_to_string(output.join("ios/RuntimeSmoke/NexaGenerated_native_library.swift"))
             .expect("read generated Swift networking adapter");
@@ -1347,9 +1347,9 @@ fn development_async_network_calls_use_release_native_adapters() {
     );
 
     let kotlin = read_android_dev_runtime(&output);
-    assert!(kotlin.contains("\"NativeCall\" -> invokeNativeAsync"));
+    assert!(kotlin.contains("NexaDevExprKind.NATIVE_CALL -> invokeNativeAsync"));
     assert!(kotlin.contains("NexaNetwork.fetch("));
-    assert!(kotlin.contains("action.optJSONObject(\"TryCatch\")"));
+    assert!(kotlin.contains("action.optJSONObject(NexaDevActionKind.TRY_CATCH)"));
     assert!(kotlin.contains(
         "internal fun NexaDevStateStore.nativeCall(namespace: String, name: String, arguments: JSONArray): JSONObject =\n    JSONObject()\n        .put(\"namespace\", namespace)\n        .put(\"name\", name)\n        .put(\"arguments\", arguments)"
     ));
@@ -1928,7 +1928,7 @@ fn development_runtime_renders_bottom_sheets_on_both_platforms_inner() {
         "the DevRuntime module should retain both the parent and nested sheet"
     );
     assert!(
-        dev_payload.contains("\"content_padding\":20.0"),
+        dev_payload.contains("\"content_padding\":{\"Static\":20.0}"),
         "the DevRuntime module should preserve the custom sheet content inset"
     );
     assert!(
@@ -1949,24 +1949,23 @@ fn development_runtime_renders_bottom_sheets_on_both_platforms_inner() {
     );
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case \"BottomSheet\":"));
+    assert!(swift.contains("case NexaDevNodeKind.bottomSheet:"));
     assert!(swift.contains("NexaBottomSheetPrimitive("));
     assert!(swift.contains("fields[\"component_ref\"]"));
     assert!(swift.contains("componentRef: componentRef"));
     assert!(swift.contains("fields[\"content_sized\"] as? Bool ?? false"));
-    assert!(swift.contains("fields[\"show_drag_indicator\"] as? Bool ?? true"));
-    assert!(swift.contains("fields[\"content_padding\"] as? NSNumber"));
-    assert!(swift.contains(".map { CGFloat(truncating: $0) } ?? 0"));
-    assert!(swift.contains("fields[\"corner_radius\"] as? NSNumber"));
+    assert!(swift.contains("nexaDevBoolProperty(fields[\"show_drag_indicator\"], store: store, locals: locals, scope: scope) ?? true"));
+    assert!(swift.contains("nexaDevNumberExpression(fields[\"content_padding\"], store: store, locals: locals, scope: scope)"));
+    assert!(swift.contains("nexaDevNumberExpression(fields[\"corner_radius\"], store: store, locals: locals, scope: scope)"));
     assert!(swift.contains("fields[\"detents\"] as? [NSNumber]"));
     assert!(swift.contains("fields[\"initial_detent\"] as? NSNumber"));
     assert!(!swift.contains("snap_points"));
     assert!(!swift.contains("selected_snap_point"));
     assert!(swift.contains("fields[\"scrim_color\"] as? [String: Any]"));
     assert!(swift.contains("fields[\"on_dismiss\"] as? [Any] ?? []"));
-    assert!(swift.contains("fields[\"allows_dismissal\"] as? Bool ?? true"));
-    assert!(swift.contains("fields[\"allows_background_interaction\"] as? Bool ?? false"));
-    assert!(swift.contains("fields[\"should_dismiss_on_back_press\"] as? Bool ?? true"));
+    assert!(swift.contains("nexaDevBoolProperty(fields[\"allows_dismissal\"], store: store, locals: locals, scope: scope) ?? true"));
+    assert!(swift.contains("nexaDevBoolProperty(fields[\"allows_background_interaction\"], store: store, locals: locals, scope: scope) ?? false"));
+    assert!(swift.contains("nexaDevBoolProperty(fields[\"should_dismiss_on_back_press\"], store: store, locals: locals, scope: scope) ?? true"));
     assert!(!swift.contains("devBottomSheet(in: module[\"body\"]"));
 
     let swift_primitives =
@@ -2001,23 +2000,31 @@ fn development_runtime_renders_bottom_sheets_on_both_platforms_inner() {
     assert!(!swift_primitives.contains("selectedSnapPoint"));
 
     let kotlin = read_android_dev_runtime(&output);
-    assert!(kotlin.contains("\"BottomSheet\" ->"));
+    assert!(kotlin.contains("NexaDevNodeKind.BOTTOM_SHEET ->"));
     assert!(kotlin.contains("NexaBottomSheetPrimitive("));
     assert!(kotlin.contains("\"component_ref\""));
     assert!(kotlin.contains("componentRef = componentRef"));
     assert!(kotlin.contains("fields.optBoolean(\"content_sized\", false)"));
-    assert!(kotlin.contains("fields.optBoolean(\"show_drag_indicator\", true)"));
-    assert!(kotlin.contains("fields.optDouble(\"content_padding\", 0.0).toFloat().dp"));
-    assert!(kotlin.contains("fields.opt(\"corner_radius\") as? Number"));
+    assert!(kotlin.contains(
+        "nexaDevBoolProperty(fields.opt(\"show_drag_indicator\"), store, locals, scope) ?: true"
+    ));
+    assert!(kotlin.contains(
+        "(nexaDevNumberExpression(fields.opt(\"content_padding\"), store, locals, scope) ?: 0f).dp"
+    ));
+    assert!(kotlin.contains(
+        "nexaDevNumberExpression(fields.opt(\"corner_radius\"), store, locals, scope)?.dp"
+    ));
     assert!(kotlin.contains("fields.optJSONArray(\"detents\")"));
     assert!(kotlin.contains("fields.optDouble(\"initial_detent\""));
     assert!(!kotlin.contains("snap_points"));
     assert!(!kotlin.contains("selected_snap_point"));
     assert!(kotlin.contains("fields.optJSONObject(\"scrim_color\")"));
     assert!(kotlin.contains("fields.optJSONArray(\"on_dismiss\") ?: JSONArray()"));
-    assert!(kotlin.contains("fields.optBoolean(\"allows_dismissal\", true)"));
-    assert!(kotlin.contains("fields.optBoolean(\"allows_background_interaction\", false)"));
-    assert!(kotlin.contains("fields.optBoolean(\"should_dismiss_on_back_press\", true)"));
+    assert!(kotlin.contains(
+        "nexaDevBoolProperty(fields.opt(\"allows_dismissal\"), store, locals, scope) ?: true"
+    ));
+    assert!(kotlin.contains("nexaDevBoolProperty(fields.opt(\"allows_background_interaction\"), store, locals, scope) ?: false"));
+    assert!(kotlin.contains("nexaDevBoolProperty(fields.opt(\"should_dismiss_on_back_press\"), store, locals, scope) ?: true"));
     let kotlin_primitives = fs::read_to_string(
         output.join("android/app/src/main/java/dev/nexa/runtimesmoke/NexaGenerated_types.kt"),
     )
@@ -2067,7 +2074,7 @@ fn development_runtime_renders_dialogs_on_both_platforms() {
     .expect("generate dialog dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case \"Dialog\":"));
+    assert!(swift.contains("case NexaDevNodeKind.dialog:"));
     assert!(swift.contains("NexaAlertDialogPrimitive("));
     let swift_primitives =
         fs::read_to_string(output.join("ios/RuntimeSmoke/NexaGenerated_types.swift"))
@@ -2076,7 +2083,7 @@ fn development_runtime_renders_dialogs_on_both_platforms() {
     assert!(swift_primitives.contains("host.alert(title, isPresented: $isPresented)"));
 
     let kotlin = read_android_dev_runtime(&output);
-    assert!(kotlin.contains("\"Dialog\" ->"));
+    assert!(kotlin.contains("NexaDevNodeKind.DIALOG ->"));
     assert!(kotlin.contains("NexaAlertDialogPrimitive("));
     let kotlin_primitives = fs::read_to_string(
         output.join("android/app/src/main/java/dev/nexa/runtimesmoke/NexaGenerated_types.kt"),
@@ -2108,14 +2115,14 @@ fn development_runtime_renders_segmented_controls_on_both_platforms() {
     .expect("generate segmented-control dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case \"SegmentedControl\":"));
+    assert!(swift.contains("case NexaDevNodeKind.segmentedControl:"));
     assert!(swift.contains("NexaSegmentedControlPrimitive(items: items, selection: Binding("));
     assert!(swift.contains("animation: nexaDevAnimation(fields[\"animation\"])"));
     assert!(swift.contains("tint: color(\"tint\")"));
     assert!(swift.contains("textColor: color(\"text_color\")"));
     assert!(swift.contains("selectedTextColor: color(\"selected_text_color\")"));
     assert!(swift.contains("fontWeight: fontWeight"));
-    assert!(swift.contains("borderWidth: fields[\"border_width\"] as? CGFloat"));
+    assert!(swift.contains("borderWidth: nexaDevNumberExpression(fields[\"border_width\"], store: store, locals: locals, scope: scope)"));
     assert!(swift.contains("fields[\"delay\"] as? Double ?? 0.0"));
     assert!(swift.contains("easing[\"CubicBezier\"] as? [String: Any]"));
     let swift_primitives =
@@ -2131,7 +2138,7 @@ fn development_runtime_renders_segmented_controls_on_both_platforms() {
     assert!(swift_primitives.contains("NexaNativeSegmentedControl("));
 
     let kotlin = read_android_dev_runtime(&output);
-    assert!(kotlin.contains("\"SegmentedControl\" ->"));
+    assert!(kotlin.contains("NexaDevNodeKind.SEGMENTED_CONTROL ->"));
     assert!(kotlin.contains("NexaSegmentedControlPrimitive("));
     assert!(kotlin.contains("animation = if (fields.isNull(\"animation\")) {"));
     assert!(kotlin.contains("store.devAnimationSpec(fields.opt(\"animation\"))"));
@@ -2139,7 +2146,7 @@ fn development_runtime_renders_segmented_controls_on_both_platforms() {
     assert!(kotlin.contains("textColor = color(\"text_color\")"));
     assert!(kotlin.contains("selectedTextColor = color(\"selected_text_color\")"));
     assert!(kotlin.contains("fontWeight = when (fields.optString(\"font_weight\"))"));
-    assert!(kotlin.contains("borderWidth = if (fields.isNull(\"border_width\")) null"));
+    assert!(kotlin.contains("borderWidth = nexaDevNumberExpression(fields.opt(\"border_width\"), store, locals, scope)?.dp"));
     assert!(kotlin.contains("fields.optDouble(\"delay\", 0.0)"));
     assert!(kotlin.contains("androidx.compose.animation.core.CubicBezierEasing("));
     let kotlin_primitives = fs::read_to_string(
@@ -2179,17 +2186,15 @@ fn development_runtime_renders_bottom_tabs_on_both_platforms() {
     .expect("generate bottom-bar dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case \"AppBottomBar\":"));
+    assert!(swift.contains("case NexaDevNodeKind.appBottomBar:"));
     assert!(swift.contains("TabView(selection: Binding("));
     assert!(swift.contains("private func nexaDevTabBadge("));
-    assert!(
-        swift
-            .contains("guard let expression = tab[\"badge_expr\"], !(expression is NSNull) else {")
-    );
-    assert!(swift.contains("return tab[\"badge\"] as? String ?? \"\""));
+    assert!(swift.contains(
+        "nexaDevStringProperty(tab[\"badge\"], store: store, locals: locals, scope: scope) ?? \"\""
+    ));
 
     let kotlin = read_android_dev_runtime(&output);
-    assert!(kotlin.contains("\"AppBottomBar\" ->"));
+    assert!(kotlin.contains("NexaDevNodeKind.APP_BOTTOM_BAR ->"));
     assert!(kotlin.contains("NexaAppBottomBarPrimitive("));
     let activity = fs::read_to_string(
         output.join("android/app/src/main/java/dev/nexa/runtimesmoke/MainActivity.kt"),

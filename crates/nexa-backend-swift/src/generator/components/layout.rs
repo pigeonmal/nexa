@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 
 use nexa_codegen::SourceWriter;
-use nexa_ir::Expr;
-use nexa_ir::{Alignment, Dimension, LayoutKind, Module, Node, ViewStyle};
+use nexa_ir::{
+    Alignment, Dimension, DimensionExpression, Expr, LayoutKind, Module, Node, NumberExpression,
+    ViewStyle,
+};
 use nexa_ir::{AnimationEasing, AnimationSpec};
 
 use crate::generator::{
@@ -13,15 +15,28 @@ use crate::generator::{
 
 use super::{RenderScope, controls};
 
+fn swift_spacing(value: &NumberExpression) -> String {
+    match value {
+        NumberExpression::Static(value) => number(*value),
+        NumberExpression::Dynamic(expression) => format!(
+            "max(0, {})",
+            crate::generator::engine::expressions::property_number_expression(
+                &NumberExpression::Dynamic(expression.clone())
+            )
+        ),
+    }
+}
+
 pub(crate) fn render_layout(
     kind: LayoutKind,
-    spacing: f32,
+    spacing: impl Into<NumberExpression>,
     style: &ViewStyle,
     children: &[Node],
     scope: &RenderScope<'_>,
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let spacing = spacing.into();
     if let Some(marquee) = &style.marquee {
         let horizontal = matches!(kind, LayoutKind::Row);
         let playing = crate::generator::engine::expressions::expression(&marquee.playing);
@@ -36,7 +51,7 @@ pub(crate) fn render_layout(
             horizontal_arrangement: style.horizontal_arrangement,
             ..ViewStyle::default()
         };
-        render_layout(kind, spacing, &inner, children, scope, depth + 1, out);
+        render_layout(kind, &spacing, &inner, children, scope, depth + 1, out);
         out.line_at(depth, format_args!("}}"));
         append_style(out, depth, style, ".topLeading");
         return;
@@ -95,7 +110,7 @@ pub(crate) fn render_layout(
     } else if matches!(kind, LayoutKind::Column) {
         out.push_str(&format!(
             "{layout}(alignment: {alignment}, textAlignment: {text_alignment}, spacing: {}) {{\n",
-            number(spacing)
+            swift_spacing(&spacing)
         ));
     } else if let Some(horizontal_arrangement) = style.horizontal_arrangement {
         let arrangement = match horizontal_arrangement {
@@ -105,12 +120,12 @@ pub(crate) fn render_layout(
         };
         out.push_str(&format!(
             "{layout}(alignment: {alignment}, spacing: {}, horizontalArrangement: {arrangement}) {{\n",
-            number(spacing)
+            swift_spacing(&spacing)
         ));
     } else {
         out.push_str(&format!(
             "{layout}(alignment: {alignment}, spacing: {}) {{\n",
-            number(spacing)
+            swift_spacing(&spacing)
         ));
     }
     let content_children = children
@@ -301,7 +316,7 @@ pub(crate) struct FormSectionRenderOptions<'a> {
     pub(crate) comment: Option<&'a str>,
     pub(crate) show_dividers: bool,
     pub(crate) is_first_section: bool,
-    pub(crate) background: Option<nexa_ir::ColorValue>,
+    pub(crate) background: Option<nexa_ir::ColorExpression>,
 }
 
 pub(crate) fn render_form_section(
@@ -318,7 +333,8 @@ pub(crate) fn render_form_section(
             "background: {},",
             options
                 .background
-                .map(crate::generator::engine::colors::expression)
+                .as_ref()
+                .map(crate::generator::engine::colors::expression_for_color)
                 .unwrap_or_else(|| "nil".to_owned())
         ),
     );
@@ -466,50 +482,45 @@ pub(crate) fn append_surface_and_effect_modifiers(
             &format!("modifier(NexaAnimateContentSizeModifier(animation: {value}))"),
         );
     }
-    if let Some(color) = style.background {
+    if let Some(color) = style.background.as_ref() {
         append_modifier(
             out,
             depth,
-            &format!("background({})", colors::expression(color)),
+            &format!("background({})", colors::expression_for_color(color)),
         );
     }
-    if style.corner_radius.is_some()
-        || style.corner_radius_expression.is_some()
-        || style.corner_radius_bottom.is_some()
-    {
+    if style.corner_radius.is_some() || style.corner_radius_bottom.is_some() {
         append_modifier(
             out,
             depth,
             &format!("clipShape({})", swift_corner_shape(style)),
         );
     }
-    if let (Some(color), Some(width)) = (style.border_color, style.border_width) {
+    if let (Some(color), Some(width)) = (style.border_color.as_ref(), style.border_width.as_ref()) {
         append_modifier(
             out,
             depth,
             &format!(
                 "overlay({}.stroke({}, lineWidth: {}))",
                 swift_corner_shape(style),
-                colors::expression(color),
-                number(width)
+                colors::expression_for_color(color),
+                crate::generator::engine::expressions::property_number_expression(width)
             ),
         );
     }
-    append_visual_effects(out, depth, style.opacity, &style.effects);
+    append_visual_effects(out, depth, style.opacity.as_ref(), &style.effects);
 }
 
 fn swift_corner_shape(style: &ViewStyle) -> String {
     let top = style
-        .corner_radius_expression
+        .corner_radius
         .as_ref()
-        .map(|expression| crate::generator::engine::expressions::expression(expression))
-        .or_else(|| style.corner_radius.map(number))
+        .map(crate::generator::engine::expressions::property_number_expression)
         .unwrap_or_else(|| "0".to_owned());
-    if let Some(bottom) = style.corner_radius_bottom {
+    if let Some(bottom) = style.corner_radius_bottom.as_ref() {
+        let bottom = crate::generator::engine::expressions::property_number_expression(bottom);
         return format!(
-            "UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(topLeading: {top}, bottomLeading: {}, bottomTrailing: {}, topTrailing: {top}))",
-            number(bottom),
-            number(bottom),
+            "UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(topLeading: {top}, bottomLeading: {bottom}, bottomTrailing: {bottom}, topTrailing: {top}))",
         );
     }
     format!("RoundedRectangle(cornerRadius: {top})")
@@ -546,20 +557,54 @@ pub(crate) fn append_size_modifiers(
     frame_alignment: &str,
 ) {
     let mut bounds = Vec::with_capacity(6);
-    append_swift_dimension_bound(&mut bounds, "minWidth", style.min_width, true, true);
-    append_swift_dimension_bound(&mut bounds, "maxWidth", style.max_width, true, false);
-    if matches!(style.width, Some(Dimension::Fill)) && style.min_width.is_none() {
+    append_swift_dimension_bound(&mut bounds, "minWidth", style.min_width.as_ref(), true, true);
+    append_swift_dimension_bound(
+        &mut bounds,
+        "maxWidth",
+        style.max_width.as_ref(),
+        true,
+        false,
+    );
+    if matches!(
+        style.width.as_ref().and_then(DimensionExpression::as_static),
+        Some(Dimension::Fill)
+    ) && style.min_width.is_none()
+    {
         bounds.push("minWidth: 0".to_owned());
     }
-    if matches!(style.width, Some(Dimension::Fill)) && style.max_width.is_none() {
+    if matches!(
+        style.width.as_ref().and_then(DimensionExpression::as_static),
+        Some(Dimension::Fill)
+    ) && style.max_width.is_none()
+    {
         bounds.push("maxWidth: .infinity".to_owned());
     }
-    append_swift_dimension_bound(&mut bounds, "minHeight", style.min_height, false, true);
-    append_swift_dimension_bound(&mut bounds, "maxHeight", style.max_height, false, false);
-    if matches!(style.height, Some(Dimension::Fill)) && style.min_height.is_none() {
+    append_swift_dimension_bound(
+        &mut bounds,
+        "minHeight",
+        style.min_height.as_ref(),
+        false,
+        true,
+    );
+    append_swift_dimension_bound(
+        &mut bounds,
+        "maxHeight",
+        style.max_height.as_ref(),
+        false,
+        false,
+    );
+    if matches!(
+        style.height.as_ref().and_then(DimensionExpression::as_static),
+        Some(Dimension::Fill)
+    ) && style.min_height.is_none()
+    {
         bounds.push("minHeight: 0".to_owned());
     }
-    if matches!(style.height, Some(Dimension::Fill)) && style.max_height.is_none() {
+    if matches!(
+        style.height.as_ref().and_then(DimensionExpression::as_static),
+        Some(Dimension::Fill)
+    ) && style.max_height.is_none()
+    {
         bounds.push("maxHeight: .infinity".to_owned());
     }
     if !bounds.is_empty() {
@@ -571,9 +616,11 @@ pub(crate) fn append_size_modifiers(
     }
     let frame_width = style
         .width
+        .as_ref()
         .and_then(|value| swift_dimension_value(value, true));
     let frame_height = style
         .height
+        .as_ref()
         .and_then(|value| swift_dimension_value(value, false));
     if let (Some(width), Some(height)) = (frame_width.as_deref(), frame_height.as_deref()) {
         append_modifier(
@@ -595,17 +642,21 @@ pub(crate) fn append_size_modifiers(
         );
     }
     let relative_args = [
-        ("width", style.width),
-        ("height", style.height),
-        ("minWidth", style.min_width),
-        ("maxWidth", style.max_width),
-        ("minHeight", style.min_height),
-        ("maxHeight", style.max_height),
+        ("width", style.width.as_ref()),
+        ("height", style.height.as_ref()),
+        ("minWidth", style.min_width.as_ref()),
+        ("maxWidth", style.max_width.as_ref()),
+        ("minHeight", style.min_height.as_ref()),
+        ("maxHeight", style.max_height.as_ref()),
     ]
     .into_iter()
-    .filter_map(|(name, dimension)| match dimension {
-        Some(Dimension::ParentFraction(fraction)) => Some(format!("{name}: {}", number(fraction))),
-        _ => None,
+    .filter_map(|(name, dimension)| {
+        match dimension.and_then(DimensionExpression::as_static) {
+            Some(Dimension::ParentFraction(fraction)) => {
+                Some(format!("{name}: {}", number(*fraction)))
+            }
+            _ => None,
+        }
     })
     .collect::<Vec<_>>();
     if !relative_args.is_empty() {
@@ -623,157 +674,169 @@ pub(crate) fn append_size_modifiers(
 fn append_swift_dimension_bound(
     bounds: &mut Vec<String>,
     name: &str,
-    dimension: Option<Dimension>,
+    dimension: Option<&DimensionExpression>,
     width_axis: bool,
     minimum: bool,
 ) {
     let Some(dimension) = dimension else { return };
-    if matches!(dimension, Dimension::ParentFraction(_)) {
-        return;
-    }
     let value = match dimension {
-        Dimension::Fixed(value) => number(value),
-        Dimension::Fill => {
+        DimensionExpression::Static(Dimension::ParentFraction(_)) => return,
+        DimensionExpression::Static(Dimension::Fixed(value)) => number(*value),
+        DimensionExpression::Static(Dimension::Fill) => {
             if minimum {
                 "0".to_owned()
             } else {
                 ".infinity".to_owned()
             }
         }
-        Dimension::ScreenWidthFraction(fraction) if width_axis => format!(
-            "nexaWindowMetrics.viewportSize.width * {}",
-            number(fraction)
-        ),
-        Dimension::ScreenHeightFraction(fraction) if !width_axis => format!(
-            "nexaWindowMetrics.viewportSize.height * {}",
-            number(fraction)
-        ),
-        _ => return,
+        DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) if width_axis => {
+            format!("nexaWindowMetrics.viewportSize.width * {}", number(*fraction))
+        }
+        DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) if !width_axis => {
+            format!(
+                "nexaWindowMetrics.viewportSize.height * {}",
+                number(*fraction)
+            )
+        }
+        DimensionExpression::Static(_) => return,
+        DimensionExpression::Dynamic(expr) => {
+            format!("CGFloat({})", crate::generator::engine::expressions::expression(expr))
+        }
     };
     bounds.push(format!("{name}: {value}"));
 }
 
-fn swift_dimension_value(dimension: Dimension, width_axis: bool) -> Option<String> {
+fn swift_dimension_value(dimension: &DimensionExpression, width_axis: bool) -> Option<String> {
     match dimension {
-        Dimension::Fixed(value) => Some(number(value)),
-        Dimension::ScreenWidthFraction(fraction) if width_axis => Some(format!(
-            "nexaWindowMetrics.viewportSize.width * {}",
-            number(fraction)
-        )),
-        Dimension::ScreenHeightFraction(fraction) if !width_axis => Some(format!(
-            "nexaWindowMetrics.viewportSize.height * {}",
-            number(fraction)
-        )),
-        Dimension::Fill | Dimension::ParentFraction(_) => None,
-        _ => None,
+        DimensionExpression::Static(Dimension::Fixed(value)) => Some(number(*value)),
+        DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) if width_axis => {
+            Some(format!(
+                "nexaWindowMetrics.viewportSize.width * {}",
+                number(*fraction)
+            ))
+        }
+        DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) if !width_axis => {
+            Some(format!(
+                "nexaWindowMetrics.viewportSize.height * {}",
+                number(*fraction)
+            ))
+        }
+        DimensionExpression::Static(Dimension::Fill | Dimension::ParentFraction(_)) => None,
+        DimensionExpression::Static(_) => None,
+        DimensionExpression::Dynamic(expr) => {
+            Some(format!("CGFloat({})", crate::generator::engine::expressions::expression(expr)))
+        }
     }
 }
 
 pub(crate) fn append_visual_effects(
     out: &mut SourceWriter,
     depth: usize,
-    opacity: Option<f32>,
+    opacity: Option<&NumberExpression>,
     effects: &nexa_ir::ViewEffects,
 ) {
-    if let Some(opacity) = opacity.filter(|opacity| *opacity != 1.0) {
-        append_modifier(
-            out,
-            depth,
-            &format!("compositingGroup().opacity({})", number(opacity)),
-        );
-    }
-    if let Some(opacity) = &effects.opacity_expression {
-        append_modifier(
-            out,
-            depth,
-            &format!(
-                "compositingGroup().opacity(min(1.0, max(0.0, {})))",
-                crate::generator::engine::expressions::expression(opacity)
+    if let Some(opacity) = opacity {
+        match opacity {
+            NumberExpression::Static(value) if *value == 1.0 => {}
+            NumberExpression::Static(value) => append_modifier(
+                out,
+                depth,
+                &format!("compositingGroup().opacity({})", number(*value)),
             ),
-        );
+            NumberExpression::Dynamic(expr) => append_modifier(
+                out,
+                depth,
+                &format!(
+                    "compositingGroup().opacity(min(1.0, max(0.0, Double({}))))",
+                    crate::generator::engine::expressions::expression(expr)
+                ),
+            ),
+        }
     }
-    if effects.scale_y.is_some() || effects.scale_y_expression.is_some() {
+    if effects.scale_y.is_some() {
         let scale_x = effects
-            .scale_expression
+            .scale
             .as_ref()
-            .map(|expression| crate::generator::engine::expressions::expression(expression))
-            .or_else(|| effects.scale.map(number))
+            .map(crate::generator::engine::expressions::property_number_expression)
             .unwrap_or_else(|| "1".to_owned());
         let scale_y = effects
-            .scale_y_expression
+            .scale_y
             .as_ref()
-            .map(|expression| crate::generator::engine::expressions::expression(expression))
-            .or_else(|| effects.scale_y.map(number))
-            .or_else(|| {
-                effects
-                    .scale_expression
-                    .as_ref()
-                    .map(|expression| crate::generator::engine::expressions::expression(expression))
-            })
-            .or_else(|| effects.scale.map(number))
+            .or(effects.scale.as_ref())
+            .map(crate::generator::engine::expressions::property_number_expression)
             .unwrap_or_else(|| "1".to_owned());
         append_modifier(
             out,
             depth,
             &format!("scaleEffect(x: {scale_x}, y: {scale_y})"),
         );
-    } else if let Some(scale) = &effects.scale_expression {
+    } else if let Some(scale) = &effects.scale {
         append_modifier(
             out,
             depth,
             &format!(
                 "scaleEffect({})",
-                crate::generator::engine::expressions::expression(scale)
+                crate::generator::engine::expressions::property_number_expression(scale)
             ),
         );
-    } else if let Some(scale) = effects.scale {
-        append_modifier(out, depth, &format!("scaleEffect({})", number(scale)));
     }
-    if let Some(offset_y) = &effects.offset_y_expression {
+    if let Some(offset_y) = &effects.offset_y {
         append_modifier(
             out,
             depth,
             &format!(
                 "offset(y: {})",
-                crate::generator::engine::expressions::expression(offset_y)
+                crate::generator::engine::expressions::property_number_expression(offset_y)
             ),
         );
     }
-    if let Some(rotation) = effects.rotation {
-        append_modifier(
-            out,
-            depth,
-            &format!("rotationEffect(.degrees({}))", number(rotation)),
-        );
+    if let Some(rotation) = &effects.rotation {
+        let degrees = match rotation {
+            NumberExpression::Static(value) => number(*value),
+            NumberExpression::Dynamic(expr) => {
+                format!("Double({})", crate::generator::engine::expressions::expression(expr))
+            }
+        };
+        append_modifier(out, depth, &format!("rotationEffect(.degrees({degrees}))"));
     }
-    if let Some(shadow) = effects.shadow {
+    if let Some(shadow) = &effects.shadow {
         append_modifier(
             out,
             depth,
             &format!(
                 "shadow(color: {}, radius: {}, x: {}, y: {})",
-                colors::expression(shadow.color),
-                number(shadow.radius),
-                number(shadow.x),
-                number(shadow.y)
+                colors::expression_for_color(&shadow.color),
+                crate::generator::engine::expressions::property_number_expression(&shadow.radius),
+                crate::generator::engine::expressions::property_number_expression(&shadow.x),
+                crate::generator::engine::expressions::property_number_expression(&shadow.y)
             ),
         );
     }
-    if let Some(blur) = effects.blur {
-        append_modifier(out, depth, &format!("blur(radius: {})", number(blur)));
+    if let Some(blur) = &effects.blur {
+        append_modifier(
+            out,
+            depth,
+            &format!(
+                "blur(radius: {})",
+                crate::generator::engine::expressions::property_number_expression(blur)
+            ),
+        );
     }
     if let Some(radius) = effects.clip_rounded {
         append_modifier(
             out,
             depth,
-            &format!(
-                "clipShape(RoundedRectangle(cornerRadius: {}))",
-                number(radius)
-            ),
+            &format!("clipShape(RoundedRectangle(cornerRadius: {}))", number(radius)),
         );
     }
-    if let Some(z_index) = effects.z_index {
-        append_modifier(out, depth, &format!("zIndex({z_index})"));
+    if let Some(z_index) = &effects.z_index {
+        let z_str = match z_index {
+            nexa_ir::IntExpression::Static(value) => value.to_string(),
+            nexa_ir::IntExpression::Dynamic(expr) => {
+                format!("Double({})", crate::generator::engine::expressions::expression(expr))
+            }
+        };
+        append_modifier(out, depth, &format!("zIndex({z_str})"));
     }
     if let Some(glass) = &effects.glass {
         let shape_str = match glass.shape {
@@ -787,7 +850,7 @@ pub(crate) fn append_visual_effects(
                 depth,
                 &format!(
                     "nexaGlass(tint: {}, shape: {})",
-                    colors::expression(*glass_tint),
+                    colors::expression_for_color(glass_tint),
                     shape_str
                 ),
             );
@@ -843,8 +906,8 @@ mod tests {
     #[test]
     fn screen_fraction_dimensions_use_the_edge_to_edge_viewport() {
         let style = ViewStyle {
-            width: Some(Dimension::ScreenWidthFraction(0.9)),
-            height: Some(Dimension::ScreenHeightFraction(0.12)),
+            width: Some(Dimension::ScreenWidthFraction(0.9).into()),
+            height: Some(Dimension::ScreenHeightFraction(0.12).into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -866,12 +929,12 @@ mod tests {
     #[test]
     fn fixed_dimensions_are_not_expanded_by_flexible_bounds() {
         let style = ViewStyle {
-            width: Some(Dimension::Fixed(240.0)),
-            height: Some(Dimension::Fixed(72.0)),
-            min_width: Some(Dimension::Fixed(220.0)),
-            max_width: Some(Dimension::Fixed(260.0)),
-            min_height: Some(Dimension::Fixed(64.0)),
-            max_height: Some(Dimension::Fixed(80.0)),
+            width: Some(Dimension::Fixed(240.0).into()),
+            height: Some(Dimension::Fixed(72.0).into()),
+            min_width: Some(Dimension::Fixed(220.0).into()),
+            max_width: Some(Dimension::Fixed(260.0).into()),
+            min_height: Some(Dimension::Fixed(64.0).into()),
+            max_height: Some(Dimension::Fixed(80.0).into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -893,8 +956,8 @@ mod tests {
     #[test]
     fn size_frames_preserve_layout_alignment_and_column_top_origin() {
         let style = ViewStyle {
-            width: Some(Dimension::Fixed(220.0)),
-            max_height: Some(Dimension::Fixed(68.0)),
+            width: Some(Dimension::Fixed(220.0).into()),
+            max_height: Some(Dimension::Fixed(68.0).into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -910,7 +973,7 @@ mod tests {
     #[test]
     fn bounded_layout_clips_children_after_sizing() {
         let style = ViewStyle {
-            max_height: Some(Dimension::Fixed(68.0)),
+            max_height: Some(Dimension::Fixed(68.0).into()),
             ..ViewStyle::default()
         };
         let mut output = SourceWriter::new();
@@ -930,13 +993,15 @@ mod tests {
     #[test]
     fn content_size_animation_wraps_size_before_background() {
         let style = ViewStyle {
-            min_height: Some(Dimension::Fixed(36.0)),
-            background: Some(nexa_ir::ColorValue::Static(nexa_ir::Color {
-                red: 242,
-                green: 242,
-                blue: 247,
-                alpha: 255,
-            })),
+            min_height: Some(Dimension::Fixed(36.0).into()),
+            background: Some(nexa_ir::ColorExpression::Static(
+                nexa_ir::ColorValue::Static(nexa_ir::Color {
+                    red: 242,
+                    green: 242,
+                    blue: 247,
+                    alpha: 255,
+                }),
+            )),
             animation: Some(nexa_ir::AnimationSpec::EaseInOut),
             ..ViewStyle::default()
         };
@@ -974,8 +1039,14 @@ mod tests {
     #[test]
     fn opacity_composites_the_complete_view_before_blending() {
         let mut output = SourceWriter::new();
+        let opacity = nexa_ir::NumberExpression::Static(0.45);
 
-        append_visual_effects(&mut output, 0, Some(0.45), &nexa_ir::ViewEffects::default());
+        append_visual_effects(
+            &mut output,
+            0,
+            Some(&opacity),
+            &nexa_ir::ViewEffects::default(),
+        );
 
         assert!(output.finish().contains("compositingGroup().opacity(0.45)"));
     }
@@ -983,8 +1054,8 @@ mod tests {
     #[test]
     fn vertical_scale_overrides_only_the_vertical_transform_axis() {
         let effects = nexa_ir::ViewEffects {
-            scale: Some(0.8),
-            scale_y: Some(0.4),
+            scale: Some(0.8.into()),
+            scale_y: Some(0.4.into()),
             ..nexa_ir::ViewEffects::default()
         };
         let mut output = SourceWriter::new();
@@ -997,9 +1068,11 @@ mod tests {
     #[test]
     fn animated_vertical_scale_reads_float_state_in_swiftui() {
         let effects = nexa_ir::ViewEffects {
-            scale_y_expression: Some(Box::new(nexa_ir::Expr::AnimatedState(
-                "squash".to_owned(),
-                nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64),
+            scale_y: Some(nexa_ir::NumberExpression::Dynamic(Box::new(
+                nexa_ir::Expr::AnimatedState(
+                    "squash".to_owned(),
+                    nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64),
+                ),
             ))),
             ..nexa_ir::ViewEffects::default()
         };
@@ -1009,7 +1082,7 @@ mod tests {
 
         let generated = output.finish();
         assert!(
-            generated.contains("scaleEffect(x: 1, y: nexa_squash)"),
+            generated.contains("scaleEffect(x: 1, y: CGFloat(nexa_squash))"),
             "{generated}"
         );
     }
@@ -1114,14 +1187,14 @@ mod tests {
                 }),
                 is_presented: None,
                 content_sized: false,
-                content_padding: 0.0,
+                content_padding: 0.0.into(),
                 corner_radius: None,
                 detents: Vec::new(),
                 initial_detent: None,
-                show_drag_indicator: true,
-                allows_dismissal: true,
-                allows_background_interaction: false,
-                should_dismiss_on_back_press: true,
+                show_drag_indicator: true.into(),
+                allows_dismissal: true.into(),
+                allows_background_interaction: false.into(),
+                should_dismiss_on_back_press: true.into(),
                 background_color: None,
                 scrim_color: None,
                 on_dismiss: Vec::new(),

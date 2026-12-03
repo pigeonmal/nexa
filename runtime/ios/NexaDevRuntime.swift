@@ -180,7 +180,10 @@ public struct NexaDevRuntimeRoot: View {
                     module: module,
                     store: runtime.store
                 )
-                appBody
+                // A hot restart resets interpreted state and cancels native
+                // tasks. Recreate the mounted tree so component OnAppear
+                // handlers can seed state and relaunch those tasks.
+                appBody.id(runtime.store.appLifecycleEpoch)
             } else {
                 ProgressView("Connecting to Nexa…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -199,7 +202,15 @@ public struct NexaDevRuntimeRoot: View {
         }
         .overlay(alignment: .topTrailing) {
             if runtime.performanceOverlayEnabled {
-                NexaDevPerformanceOverlay(fps: performance.fps, frameTimeMs: performance.frameTimeMs)
+                NexaDevPerformanceOverlay(
+                    fps: performance.fps,
+                    frameTimeMs: performance.frameTimeMs,
+                    frameP50Ms: performance.frameP50Ms,
+                    frameP95Ms: performance.frameP95Ms,
+                    cpuPercent: performance.cpuPercent,
+                    residentMemoryMb: performance.residentMemoryMb,
+                    liveMallocDeltaMbPerSecond: performance.liveMallocDeltaMbPerSecond
+                )
                     .padding(8)
             }
         }

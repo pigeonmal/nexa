@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Expr, TextStyle};
+use nexa_ir::{Expr, NumberExpression, TextStyle};
 
 use crate::generator::{
     colors,
@@ -98,15 +98,19 @@ pub(crate) fn render_with_catalog(
             format_args!("NexaTextPrimitive(text = {}", text_expression(value)),
         );
     }
-    if let Some(color) = style.color {
-        out.push_str(&format!(", color = {}", colors::expression(color)));
+    if let Some(color) = style.color.as_ref() {
+        out.push_str(&format!(
+            ", color = {}",
+            colors::expression_for_color(color)
+        ));
     }
     let semantic_metrics = style
         .font_style
         .map(nexa_codegen::design_system::text_metrics);
     let font_size = style
         .font_size
-        .map(number)
+        .as_ref()
+        .map(kotlin_number_expression)
         .or_else(|| semantic_metrics.map(|metrics| metrics.size.to_string()))
         .unwrap_or_else(|| nexa_codegen::design_system::DEFAULT_BODY_FONT_SIZE.to_string());
     if style.font_size.is_some() || style.font_style.is_some() {
@@ -158,34 +162,41 @@ pub(crate) fn render_with_catalog(
         };
         out.push_str(&format!(", textAlign = TextAlign.{alignment}"));
     }
-    if let Some(line_limit) = style.line_limit {
-        out.push_str(&format!(", maxLines = {line_limit}"));
+    if let Some(line_limit) = style.line_limit.as_ref() {
+        out.push_str(&format!(
+            ", maxLines = {}",
+            crate::generator::engine::expressions::property_int_expression(line_limit)
+        ));
     }
-    if let Some(line_height) = style.line_height {
-        out.push_str(&format!(", lineHeight = {}.sp", number(line_height)));
+    if let Some(line_height) = style.line_height.as_ref() {
+        out.push_str(&format!(
+            ", lineHeight = {}.sp",
+            kotlin_number_expression(line_height)
+        ));
     }
-    if let Some(letter_spacing) = style.letter_spacing.filter(|spacing| *spacing != 0.0) {
-        out.push_str(&format!(", letterSpacing = {}.sp", number(letter_spacing)));
+    if let Some(letter_spacing) = style
+        .letter_spacing
+        .as_ref()
+        .filter(|spacing| !matches!(spacing, NumberExpression::Static(value) if *value == 0.0))
+    {
+        out.push_str(&format!(
+            ", letterSpacing = {}.sp",
+            kotlin_number_expression(letter_spacing)
+        ));
     }
-    if style.strikethrough {
-        out.push_str(", strikethrough = true");
-    }
-    if style.italic {
-        out.push_str(", italic = true");
-    }
-    if style.underline {
-        out.push_str(", underline = true");
-    }
+    append_bool_text_parameter(out, &style.strikethrough, "strikethrough");
+    append_bool_text_parameter(out, &style.italic, "italic");
+    append_bool_text_parameter(out, &style.underline, "underline");
     if style.selectable {
         out.push_str(", selectable = true");
     }
-    if let Some(shadow) = style.effects.shadow {
+    if let Some(shadow) = style.effects.shadow.as_ref() {
         out.push_str(&format!(
             ", textShadow = NexaGlyphShadow(color = {}, radius = {}.dp, x = {}.dp, y = {}.dp)",
-            colors::expression(shadow.color),
-            number(shadow.radius),
-            number(shadow.x),
-            number(shadow.y)
+            colors::expression_for_color(&shadow.color),
+            kotlin_number_expression(&shadow.radius),
+            kotlin_number_expression(&shadow.x),
+            kotlin_number_expression(&shadow.y)
         ));
     }
     if let Some(reveal) = &style.reveal {
@@ -237,13 +248,27 @@ pub(crate) fn render_with_catalog(
     out.push(')');
 }
 
+fn kotlin_number_expression(value: &NumberExpression) -> String {
+    crate::generator::engine::expressions::property_number_expression(value)
+}
+
+fn append_bool_text_parameter(out: &mut SourceWriter, value: &nexa_ir::BoolExpression, name: &str) {
+    match value {
+        nexa_ir::BoolExpression::Static(true) => out.push_str(&format!(", {name} = true")),
+        nexa_ir::BoolExpression::Static(false) => {}
+        nexa_ir::BoolExpression::Dynamic(expression) => out.push_str(&format!(
+            ", {name} = {}",
+            crate::generator::engine::expressions::expression(expression)
+        )),
+    }
+}
+
 fn append_visual_modifier(style: &TextStyle, out: &mut SourceWriter) {
     let effects = &style.effects;
     let has_modifier = style.opacity.is_some()
         || effects.scale.is_some()
-        || effects.scale_expression.is_some()
         || effects.scale_y.is_some()
-        || effects.scale_y_expression.is_some()
+        || effects.offset_y.is_some()
         || effects.rotation.is_some()
         || effects.blur.is_some()
         || effects.clip_rounded.is_some()
@@ -252,27 +277,52 @@ fn append_visual_modifier(style: &TextStyle, out: &mut SourceWriter) {
         return;
     }
     out.push_str(", modifier = Modifier");
-    if let Some(opacity) = style.opacity
-        && opacity < 1.0
-    {
-        out.push_str(&format!(".alpha({}f)", number(opacity)));
+    if let Some(opacity) = &style.opacity {
+        match opacity {
+            NumberExpression::Static(v) if *v < 1.0 => {
+                out.push_str(&format!(".alpha({}f)", number(*v)));
+            }
+            NumberExpression::Static(_) => {}
+            NumberExpression::Dynamic(expr) => {
+                out.push_str(&format!(
+                    ".alpha(({}).toFloat().coerceIn(0f, 1f))",
+                    crate::generator::engine::expressions::expression(expr)
+                ));
+            }
+        }
     }
     if super::graphics_layer::has_active_transform(effects) {
         super::graphics_layer::append_inline(effects, out);
     }
-    if let Some(blur) = effects.blur
-        && blur > 0.0
-    {
-        out.push_str(&format!(
-            ".blur({}.dp, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)",
-            number(blur)
-        ));
+    if let Some(blur) = &effects.blur {
+        match blur {
+            NumberExpression::Static(v) if *v > 0.0 => {
+                out.push_str(&format!(
+                    ".blur({}.dp, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)",
+                    number(*v)
+                ));
+            }
+            NumberExpression::Static(_) => {}
+            NumberExpression::Dynamic(expr) => {
+                out.push_str(&format!(
+                    ".blur(({}).toFloat().coerceAtLeast(0f).dp, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)",
+                    crate::generator::engine::expressions::expression(expr)
+                ));
+            }
+        }
     }
     if let Some(radius) = effects.clip_rounded {
         out.push_str(&format!(".clip(RoundedCornerShape({}.dp))", number(radius)));
     }
-    if let Some(z_index) = effects.z_index {
-        out.push_str(&format!(".zIndex({}f)", z_index));
+    if let Some(z_index) = &effects.z_index {
+        let z_str = match z_index {
+            nexa_ir::IntExpression::Static(v) => format!("{v}f"),
+            nexa_ir::IntExpression::Dynamic(expr) => format!(
+                "({}).toFloat()",
+                crate::generator::engine::expressions::expression(expr)
+            ),
+        };
+        out.push_str(&format!(".zIndex({z_str})"));
     }
 }
 
@@ -297,9 +347,9 @@ mod tests {
         render(
             &Expr::String("Emphasis".to_owned()),
             &TextStyle {
-                strikethrough: true,
-                italic: true,
-                underline: true,
+                strikethrough: nexa_ir::BoolExpression::Static(true),
+                italic: nexa_ir::BoolExpression::Static(true),
+                underline: nexa_ir::BoolExpression::Static(true),
                 ..TextStyle::default()
             },
             0,
@@ -329,10 +379,10 @@ mod tests {
         render(
             &Expr::String("Title".to_owned()),
             &TextStyle {
-                font_size: Some(23.0),
+                font_size: Some(nexa_ir::NumberExpression::Static(23.0)),
                 font_weight: Some(nexa_ir::FontWeight::Bold),
-                line_height: Some(30.0),
-                letter_spacing: Some(0.5),
+                line_height: Some(nexa_ir::NumberExpression::Static(30.0)),
+                letter_spacing: Some(nexa_ir::NumberExpression::Static(0.5)),
                 ..TextStyle::default()
             },
             0,
@@ -353,7 +403,7 @@ mod tests {
         render(
             &Expr::String("This text should truncate at one line".to_owned()),
             &TextStyle {
-                line_limit: Some(1),
+                line_limit: Some(1.into()),
                 ..TextStyle::default()
             },
             0,
@@ -371,15 +421,15 @@ mod tests {
             &TextStyle {
                 effects: ViewEffects {
                     shadow: Some(ViewShadow {
-                        radius: 2.0,
-                        x: 4.0,
-                        y: 2.0,
-                        color: ColorValue::Static(Color {
+                        radius: nexa_ir::NumberExpression::Static(2.0),
+                        x: nexa_ir::NumberExpression::Static(4.0),
+                        y: nexa_ir::NumberExpression::Static(2.0),
+                        color: nexa_ir::ColorExpression::Static(ColorValue::Static(Color {
                             red: 0,
                             green: 0,
                             blue: 0,
                             alpha: 102,
-                        }),
+                        })),
                     }),
                     ..ViewEffects::default()
                 },

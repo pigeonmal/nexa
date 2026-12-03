@@ -9,7 +9,7 @@ use nexa_backend_swift::SwiftBackend;
 use nexa_codegen::Backend;
 use nexa_ir::{
     AccessibilityRole, Alignment, Dimension, Expr, LayoutKind, ListAxis, ListCommon, ListPlan,
-    Module, Node, NumericType, Screen, ScreenId, ViewStyle,
+    Module, Node, NumericType, PropertyValue, Screen, ScreenId, ViewStyle,
 };
 use nexa_syntax::catalog;
 use serde_json::Value;
@@ -330,36 +330,37 @@ fn scroll_view_dev_runtime_preserves_viewport_dimensions_and_typed_controls() {
     let kotlin_native = fs::read_to_string(root.join("../../runtime/android/NexaDevNativeApis.kt"))
         .expect("read Android DevRuntime native calls");
 
-    let swift_scroll = swift_renderer
-        .split_once("case \"ScrollView\":")
-        .expect("find iOS ScrollView renderer")
-        .1
-        .split_once("case \"Layout\":")
-        .expect("find end of iOS ScrollView renderer")
-        .0;
-    let kotlin_scroll = kotlin_renderer
-        .split_once("\"ScrollView\" -> {")
-        .expect("find Android ScrollView renderer")
-        .1
-        .split_once("\"Layout\" -> {")
-        .expect("find end of Android ScrollView renderer")
-        .0;
+    let swift_scroll = section(&swift_renderer, "case \"ScrollView\":", "case \"Layout\":");
+    let kotlin_scroll = section(&kotlin_renderer, "\"ScrollView\" -> {", "\"Layout\" -> {");
 
     for marker in [
         "NexaScrollViewPrimitive(",
         "hideHorizontalScrollbar: fields[NexaDevKeys.hideHorizontalScrollbar] as? Bool ?? true",
         "hideVerticalScrollbar: fields[NexaDevKeys.hideVerticalScrollbar] as? Bool ?? true",
-        "nexaDevDimension(style[\"width\"])",
+        "nexaDevDimension(style[\"width\"], store: store, locals: locals, scope: scope)",
         "NexaParentRelativeDimensionModifier",
         "NexaScrollContent",
-        "UnevenRoundedRectangle",
-        "scrollView.overlay(shape.stroke(border, lineWidth: borderWidth))",
-        "scrollView.scaleEffect",
-        "scrollView.nexaDevGlass",
+        "return applyViewSurfaceAndEffects(scrollView, style: style, locals: locals, scope: scope)",
     ] {
         assert!(
             swift_scroll.contains(marker),
             "iOS ScrollView is missing {marker}"
+        );
+    }
+    let swift_surface = section(
+        &swift_renderer,
+        "private func applyViewSurfaceAndEffects(",
+        "private func applyViewStyle(",
+    );
+    for marker in [
+        "UnevenRoundedRectangle",
+        "styled.overlay(shape.stroke(border, lineWidth: borderWidth))",
+        "styled.scaleEffect",
+        "styled.nexaDevGlass",
+    ] {
+        assert!(
+            swift_surface.contains(marker),
+            "iOS surface styling is missing {marker}"
         );
     }
     assert!(swift_scroll_helper.contains("attachedAxis != axis"));
@@ -476,7 +477,7 @@ fn dev_runtime_installs_declarations_without_temporary_pair_collections() {
         .expect("read Android DevRuntime state store");
 
     let swift_full_install = swift_state
-        .split_once("func install(module: [String: Any]) {")
+        .split_once("func install(module: [String: Any], identities: [[String: Any]]? = nil) {")
         .expect("find iOS module installation")
         .1
         .split_once("func pushNavigation(")
@@ -496,7 +497,7 @@ fn dev_runtime_installs_declarations_without_temporary_pair_collections() {
     );
 
     let kotlin_full_install = kotlin_state
-        .split_once("fun install(next: JSONObject) {")
+        .split_once("fun install(next: JSONObject, identities: JSONArray? = null) {")
         .expect("find Android module installation")
         .1
         .split_once("fun hotRestart() {")
@@ -587,6 +588,34 @@ fn android_dev_runtime_unboxes_primitive_state_and_closes_its_event_scope() {
         );
     }
     assert!(kotlin_runtime.contains("frameTimeMs by remember { mutableDoubleStateOf(0.0) }"));
+    for metric in [
+        "frameP50Ms by remember { mutableDoubleStateOf(0.0) }",
+        "frameP95Ms by remember { mutableDoubleStateOf(0.0) }",
+        "Process.getElapsedCpuTime()",
+        "Debug.getPss()",
+        "Debug.getThreadAllocSize()",
+        "Debug.startAllocCounting()",
+    ] {
+        assert!(
+            kotlin_runtime.contains(metric),
+            "Android DevRuntime performance HUD is missing {metric}"
+        );
+    }
+    let swift_overlay = fs::read_to_string(root.join("../../runtime/ios/NexaDevOverlay.swift"))
+        .expect("read iOS performance overlay");
+    for metric in [
+        "frameP50Ms",
+        "frameP95Ms",
+        "getrusage(RUSAGE_SELF",
+        "MACH_TASK_BASIC_INFO",
+        "malloc_zone_statistics(nil",
+        "RSS %.0f MB",
+    ] {
+        assert!(
+            swift_overlay.contains(metric),
+            "iOS DevRuntime performance HUD is missing {metric}"
+        );
+    }
     assert!(kotlin_state.contains("fun dispose()"));
     assert!(kotlin_state.contains("eventScope.cancel()"));
     assert!(kotlin_runtime.contains("store.dispose()"));
@@ -698,25 +727,26 @@ fn omitted_progress_survives_dev_ir_and_uses_native_indeterminate_primitives() {
         .expect("read iOS DevRuntime renderer");
     let kotlin_runtime = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android DevRuntime renderer");
-    let swift_progress = swift_runtime
-        .split_once("case \"ProgressBar\":")
-        .expect("find iOS DevRuntime ProgressBar dispatch")
-        .1
-        .split_once("case \"ProgressRing\":")
-        .expect("find end of iOS DevRuntime ProgressBar dispatch")
-        .0;
-    let kotlin_progress = kotlin_runtime
-        .split_once("\"ProgressBar\" -> {")
-        .expect("find Android DevRuntime ProgressBar dispatch")
-        .1
-        .split_once("\"ProgressRing\" -> {")
-        .expect("find end of Android DevRuntime ProgressBar dispatch")
-        .0;
+    let swift_progress = section(
+        &swift_runtime,
+        "case \"ProgressBar\":",
+        "case \"ProgressRing\":",
+    );
+    let kotlin_progress = section(
+        &kotlin_runtime,
+        "\"ProgressBar\" -> {",
+        "\"ProgressRing\" -> {",
+    );
 
-    assert!(swift_progress.contains("?.doubleValue"));
-    assert!(!swift_progress.contains("?.doubleValue ?? 0"));
-    assert!(kotlin_progress.contains("?.toFloat()"));
-    assert!(!kotlin_progress.contains("?.toFloat() ?: 0f"));
+    assert!(swift_progress.contains(
+        "nexaDevDoubleProperty(fields[\"progress\"], store: store, locals: locals, scope: scope)"
+    ));
+    assert!(!swift_progress.contains("scope: scope) ?? 0"));
+    assert!(
+        kotlin_progress
+            .contains("nexaDevNumberExpression(fields.opt(\"progress\"), store, locals, scope)")
+    );
+    assert!(!kotlin_progress.contains("store, locals, scope) ?: 0f"));
 }
 
 fn collect_parity_components(
@@ -1370,13 +1400,7 @@ fn ios_dev_runtime_runs_uncontrolled_next_actions_inside_the_focus_retaining_inp
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
-    let text_input = renderer
-        .split_once("case \"TextInput\":")
-        .expect("find iOS DevRuntime TextInput rendering")
-        .1
-        .split_once("case \"FastList\":")
-        .expect("find end of iOS DevRuntime TextInput rendering")
-        .0;
+    let text_input = section(&renderer, "case \"TextInput\":", "case \"FastList\":");
 
     assert!(text_input.contains("let returnKey: UIReturnKeyType"));
     assert!(text_input.contains("onSubmitAction: submitActions.isEmpty ? nil"));
@@ -1461,15 +1485,13 @@ fn picker_date_dev_runtimes_read_typed_props_from_the_ir_node() {
     assert!(kotlin_date_picker.contains("getBestDateTimePattern(locale, \"j\")"));
     assert!(ios.contains("let pickerFields = fields[\"props\"] as? [String: Any] ?? fields"));
     let android_picker = android
-        .split("\"PickerDate\" -> {")
-        .nth(1)
-        .and_then(|picker| picker.split("\n        \"").next())
-        .expect("find Android PickerDate renderer");
+        .split_once(&shared_semantic_marker(&android, "\"PickerDate\" -> {"))
+        .expect("find Android PickerDate renderer")
+        .1;
     let ios_picker = ios
-        .split("case \"PickerDate\":")
-        .nth(1)
-        .and_then(|picker| picker.split("\n        case \"").next())
-        .expect("find iOS PickerDate renderer");
+        .split_once(&shared_semantic_marker(&ios, "case \"PickerDate\":"))
+        .expect("find iOS PickerDate renderer")
+        .1;
     for field in [
         "picker_type",
         "style",
@@ -1502,9 +1524,9 @@ fn picker_date_dev_runtimes_read_typed_props_from_the_ir_node() {
         );
     }
     let android_form_section = android
-        .split("\"FormSection\" -> {")
-        .nth(1)
-        .and_then(|section| section.split("\n        \"").next())
+        .split_once(&shared_semantic_marker(&android, "\"FormSection\" -> {"))
+        .map(|(_, section)| section)
+        .and_then(|section| section.split("\n        NexaDevNodeKind.").next())
         .expect("find Android DevRuntime FormSection renderer");
     assert!(
         android_form_section.contains("horizontalInset = nexaDevFormRowHorizontalInset.toFloat()")
@@ -1628,7 +1650,7 @@ fn component_parity_app_generates_release_code_for_both_targets() {
         ),
         (
             "padding",
-            "NexaViewInsetsPrimitive(padding: EdgeInsets(top: max(0, CGFloat(Double(12)))",
+            "NexaViewInsetsPrimitive(padding: EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)",
             "NexaViewInsetsPrimitive(paddingTop = ",
         ),
         (
@@ -1806,10 +1828,10 @@ fn ios_dev_runtime_keeps_fixed_dimensions_outside_flexible_bounds() {
         .expect("find iOS style helper")
         .1;
     let size_styles = layout
-        .split_once("let widthDimension = nexaDevDimension(style[\"width\"])")
+        .split_once("let widthDimension = nexaDevDimension(style[\"width\"], store: store, locals: locals, scope: scope)")
         .expect("find iOS style sizing")
         .1
-        .split_once("if let background = devColor(style[\"background\"]")
+        .split_once("private func applyViewSurfaceAndEffects(")
         .expect("find end of iOS style sizing")
         .0;
     let bounds = size_styles
@@ -1829,18 +1851,16 @@ fn ios_dev_runtime_keeps_bottom_sheets_out_of_layout_spacing() {
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
-    let layout = renderer
-        .split_once("case \"Layout\":")
-        .expect("find iOS DevRuntime layout renderer")
-        .1
-        .split_once("case \"ContentUnavailable\":")
-        .expect("find end of iOS DevRuntime layout renderer")
-        .0;
+    let layout = section(
+        &renderer,
+        "case \"Layout\":",
+        "case \"ContentUnavailable\":",
+    );
 
     assert!(layout.contains("let bottomSheetNodes = children.filter"));
-    assert!(
-        layout.contains("node.keys.first != \"Toolbar\" && node.keys.first != \"BottomSheet\"")
-    );
+    assert!(layout.contains(
+        "node.keys.first != NexaDevNodeKind.toolbar && node.keys.first != NexaDevNodeKind.bottomSheet"
+    ));
     let sheet_background = layout
         .find("if !bottomSheetNodes.isEmpty")
         .expect("attach sheet presenters outside spaced content");
@@ -1856,7 +1876,7 @@ fn ios_dev_runtime_keeps_bottom_sheets_out_of_layout_spacing() {
 fn row_horizontal_arrangement_is_present_in_aot_and_both_dev_runtimes() {
     let module = empty_module(vec![Node::Layout {
         kind: LayoutKind::Row,
-        gap: 8.0,
+        gap: nexa_ir::NumberExpression::Static(8.0),
         style: ViewStyle {
             horizontal_arrangement: Some(nexa_ir::HorizontalArrangement::Center),
             ..ViewStyle::default()
@@ -1899,25 +1919,41 @@ fn row_horizontal_arrangement_is_present_in_aot_and_both_dev_runtimes() {
 }
 
 #[test]
+fn dynamic_layout_gap_is_evaluated_by_both_dev_runtimes() {
+    let (root, _) = fixture();
+    let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
+        .expect("read iOS renderer");
+    let kotlin = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
+        .expect("read Android renderer");
+
+    assert!(swift.contains(
+        "nexaDevNumberExpression(\n                fields[NexaDevLayoutProperty.gap],\n                store: store,\n                locals: locals,\n                scope: scope"
+    ));
+    assert!(kotlin.contains(
+        "nexaDevNumberExpression(\n                fields.opt(NexaDevLayoutProperty.GAP), store, locals, scope"
+    ));
+}
+
+#[test]
 fn fixed_width_rows_preserve_intrinsic_widths_in_aot_and_devruntime() {
     let module = empty_module(
         [Alignment::Start, Alignment::Center, Alignment::End]
             .into_iter()
             .map(|alignment| Node::Layout {
                 kind: LayoutKind::Row,
-                gap: 8.0,
+                gap: nexa_ir::NumberExpression::Static(8.0),
                 style: ViewStyle {
-                    width: Some(Dimension::Fixed(320.0)),
-                    height: Some(Dimension::Fixed(60.0)),
+                    width: Some(PropertyValue::Static(Dimension::Fixed(320.0))),
+                    height: Some(PropertyValue::Static(Dimension::Fixed(60.0))),
                     alignment: Some(alignment),
                     ..ViewStyle::default()
                 },
                 children: (0..3)
                     .map(|_| Node::Layout {
                         kind: LayoutKind::Column,
-                        gap: 0.0,
+                        gap: nexa_ir::NumberExpression::Static(0.0),
                         style: ViewStyle {
-                            width: Some(Dimension::Fixed(96.0)),
+                            width: Some(PropertyValue::Static(Dimension::Fixed(96.0))),
                             ..ViewStyle::default()
                         },
                         children: Vec::new(),
@@ -1950,9 +1986,9 @@ fn fixed_width_rows_preserve_intrinsic_widths_in_aot_and_devruntime() {
 fn explicit_width_and_insets_compile_in_aot_and_devruntime() {
     let module = empty_module(vec![Node::Layout {
         kind: LayoutKind::Column,
-        gap: 0.0,
+        gap: nexa_ir::NumberExpression::Static(0.0),
         style: ViewStyle {
-            width: Some(Dimension::Fixed(320.0)),
+            width: Some(PropertyValue::Static(Dimension::Fixed(320.0))),
             ..ViewStyle::default()
         },
         children: Vec::new(),
@@ -1963,7 +1999,10 @@ fn explicit_width_and_insets_compile_in_aot_and_devruntime() {
         .expect("read Android DevRuntime renderer");
 
     assert!(kotlin_aot.contains(".width(320.dp)"));
-    assert!(kotlin_runtime.contains("\"ViewInsets\" -> {"));
+    assert!(kotlin_runtime.contains(&shared_semantic_marker(
+        &kotlin_runtime,
+        "\"ViewInsets\" -> {"
+    )));
     assert!(!kotlin_runtime.contains("outerWidth"));
 }
 
@@ -1998,13 +2037,7 @@ fn android_dev_runtime_animates_content_before_size_modifiers() {
             "content-size animation must precede {sizing_modifier}"
         );
     }
-    let insets = renderer
-        .split_once("\"ViewInsets\" -> {")
-        .expect("find Android DevRuntime view inset rendering")
-        .1
-        .split_once("\"SafeAreaInset\" -> {")
-        .expect("find end of Android DevRuntime view inset rendering")
-        .0;
+    let insets = section(&renderer, "\"ViewInsets\" -> {", "\"SafeAreaInset\" -> {");
     assert!(insets.contains("fields.optJSONObject(\"padding\")"));
     assert!(insets.contains("fields.optJSONObject(\"margin\")"));
 }
@@ -2017,8 +2050,10 @@ fn dev_runtime_insets_clamp_negative_values_on_both_platforms() {
     let kotlin = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android DevRuntime renderer");
 
-    assert!(swift.contains("return max(0, CGFloat((store.evaluate(expression"));
-    assert!(kotlin.contains(".coerceAtLeast(0f)).dp"));
+    assert!(swift.contains("max(0, nexaDevNumberExpression(values[edge], store: store, locals: locals, scope: scope) ?? 0)"));
+    assert!(kotlin.contains(
+        "(nexaDevNumberExpression(raw, store, locals, scope) ?: 0f).coerceAtLeast(0f).dp"
+    ));
 }
 
 #[test]
@@ -2047,13 +2082,7 @@ fn ios_dev_runtime_inherits_column_text_alignment_when_unset() {
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
-    let text = renderer
-        .split_once("case \"Text\":")
-        .expect("find iOS DevRuntime Text rendering")
-        .1
-        .split_once("case \"TextInput\":")
-        .expect("find end of iOS DevRuntime Text rendering")
-        .0;
+    let text = section(&renderer, "case \"Text\":", "case \"TextInput\":");
 
     assert!(renderer.contains("let columnTextAlignment: TextAlignment"));
     assert!(renderer.contains("textAlignment: columnTextAlignment"));
@@ -2092,11 +2121,11 @@ fn android_dev_runtime_maps_glass_effect_to_material_surface() {
     assert!(layout.contains("shapeFields.has(\"Circle\") -> CircleShape"));
     assert!(layout.contains("shapeFields.has(\"Rounded\") -> RoundedCornerShape"));
     assert!(layout.contains("RoundedCornerShape(percent = 50)"));
-    assert!(layout.contains("glass.optJSONObject(\"tint\")"));
+    assert!(layout.contains("glass.opt(\"tint\")"));
     assert!(layout.contains("?.copy(alpha = 1f)"));
     assert!(
         layout.contains(
-            "?: nexaDevColor(style.optJSONObject(\"background\"), isSystemInDarkTheme())"
+            "?: nexaDevColorExpression(style.opt(\"background\"), isSystemInDarkTheme(), store, locals, scope)"
         )
     );
     assert!(layout.contains("?: MaterialTheme.colorScheme.surface"));
@@ -2104,13 +2133,7 @@ fn android_dev_runtime_maps_glass_effect_to_material_surface() {
     assert!(layout.contains(".background(surfaceColor, glassShape)"));
     assert!(layout.contains("effects.optJSONObject(\"glass\")"));
     assert!(!layout.contains("style.optDouble(\"padding\")"));
-    let insets = renderer
-        .split_once("\"ViewInsets\" -> {")
-        .expect("find Android DevRuntime view inset rendering")
-        .1
-        .split_once("\"SafeAreaInset\" -> {")
-        .expect("find end of Android DevRuntime view inset rendering")
-        .0;
+    let insets = section(&renderer, "\"ViewInsets\" -> {", "\"SafeAreaInset\" -> {");
     assert!(insets.contains("inset(padding, \"top\")"));
     assert!(
         !layout.contains(".border(1.dp, MaterialTheme.colorScheme.outlineVariant, glassShape)")
@@ -2173,13 +2196,7 @@ fn ios_dev_app_bottom_bar_pages_match_aot_top_leading_alignment() {
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
-    let tabs = renderer
-        .split_once("case \"AppBottomBar\":")
-        .expect("find iOS app bottom bar renderer")
-        .1
-        .split_once("case \"PagePager\":")
-        .expect("find end of iOS app bottom bar renderer")
-        .0;
+    let tabs = section(&renderer, "case \"AppBottomBar\":", "case \"PagePager\":");
 
     assert!(
         tabs.contains("tabContent.frame(\n                    maxWidth: .infinity,\n                    maxHeight: .infinity,\n                    alignment: .topLeading\n                )"),
@@ -2226,13 +2243,7 @@ fn android_dev_dialog_splits_two_actions_into_dismiss_and_confirm_slots() {
         .expect("read Android DevRuntime renderer");
     let fixture_source = fs::read_to_string(root.join("../../tests/fixtures/render_parity.nx"))
         .expect("read the native dialog parity fixture");
-    let dialog = renderer
-        .split_once("\"Dialog\" -> {")
-        .expect("find Android DevRuntime dialog renderer")
-        .1
-        .split_once("\"ConfirmationDialog\" -> {")
-        .expect("find end of Android DevRuntime dialog renderer")
-        .0;
+    let dialog = section(&renderer, "\"Dialog\" -> {", "\"ConfirmationDialog\" -> {");
 
     assert!(fixture_source.contains("Button(\"Dismiss dialog\")"));
     assert!(fixture_source.contains("Button(\"Confirm dialog\")"));
@@ -2273,7 +2284,10 @@ fn android_aot_and_dev_runtime_share_refresh_control_layout() {
         .expect("find end of Android DevRuntime column child renderer")
         .0;
     assert!(column_children.contains("nexaDevAcceptsSpacerWeight(child) -> Modifier.weight(1f)"));
-    assert!(column_children.contains("child.has(\"NavigationStack\") -> Modifier.fillMaxSize()"));
+    assert!(
+        column_children
+            .contains("child.has(NexaDevNodeKind.NAVIGATION_STACK) -> Modifier.fillMaxSize()")
+    );
     assert!(!column_children.contains("child.has(\"RefreshControl\")"));
     assert!(!column_children.contains("child.has(\"FastList\")"));
 }
@@ -2332,7 +2346,7 @@ fn keyed_fast_list_module(with_reordering: bool) -> Module {
                 on_move: with_reordering.then(|| nexa_ir::FastListMove {
                     from: "from".to_owned(),
                     to: "to".to_owned(),
-                    enabled: Expr::Bool(true),
+                    enabled: PropertyValue::Static(true),
                     actions: Vec::new(),
                 }),
                 swipe_actions: None,
@@ -2340,7 +2354,7 @@ fn keyed_fast_list_module(with_reordering: bool) -> Module {
                 refresh: None,
                 scroll_position: None,
                 component_ref: None,
-                gap: 0.0,
+                gap: PropertyValue::Static(0.0),
             },
         }),
     }])
@@ -2398,25 +2412,18 @@ fn every_view_node_has_aot_and_dev_dispatch_on_both_platforms() {
             kotlin_dispatch.contains(&format!("Node::{variant}")),
             "Kotlin AOT has no Node::{variant} mapping"
         );
-        if variant == "Shape" {
-            assert!(
-                swift_runtime.contains("NexaDevNodeKind.shape"),
-                "iOS DevRuntime has no Shape mapping"
-            );
-            assert!(
-                kotlin_runtime.contains("NexaDevNodeKind.SHAPE"),
-                "Android DevRuntime has no Shape mapping"
-            );
-        } else {
-            assert!(
-                swift_runtime.contains(&format!("\"{variant}\"")),
-                "iOS DevRuntime has no {variant} mapping"
-            );
-            assert!(
-                kotlin_runtime.contains(&format!("\"{variant}\"")),
-                "Android DevRuntime has no {variant} mapping"
-            );
-        }
+        let kind = nexa_ir::ui_semantics::NodeKind::ALL
+            .iter()
+            .find(|kind| kind.wire_name() == variant)
+            .unwrap_or_else(|| panic!("shared node catalog has no {variant} entry"));
+        assert!(
+            swift_runtime.contains(&format!("NexaDevNodeKind.{}", kind.swift_name())),
+            "iOS DevRuntime does not dispatch {variant} through the shared catalog"
+        );
+        assert!(
+            kotlin_runtime.contains(&format!("NexaDevNodeKind.{}", kind.kotlin_name())),
+            "Android DevRuntime does not dispatch {variant} through the shared catalog"
+        );
     }
 }
 
@@ -2467,7 +2474,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             show_loading_indicator: false,
             auto_replay: true,
             style: nexa_ir::ViewStyle {
-                max_height: Some(nexa_ir::Dimension::Fixed(96.0)),
+                max_height: Some(PropertyValue::Static(nexa_ir::Dimension::Fixed(96.0))),
                 ..nexa_ir::ViewStyle::default()
             },
             shared_element: None,
@@ -2482,7 +2489,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             show_loading_indicator: false,
             auto_replay: true,
             style: nexa_ir::ViewStyle {
-                max_height: Some(nexa_ir::Dimension::Fixed(144.0)),
+                max_height: Some(PropertyValue::Static(nexa_ir::Dimension::Fixed(144.0))),
                 ..nexa_ir::ViewStyle::default()
             },
             shared_element: None,
@@ -2532,12 +2539,10 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             custom_bar: None,
             tabs: vec![nexa_ir::BottomBarTab {
                 index: 0,
-                label: "Today".to_owned(),
-                label_expr: None,
+                label: PropertyValue::Static("Today".to_owned()),
                 comment: None,
                 icon: None,
                 badge: None,
-                badge_expr: None,
                 role: None,
                 navigation_title: Some(nexa_ir::NavigationTitleConfig {
                     title: Some(Expr::String("Settings".to_owned())),
@@ -2546,7 +2551,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
                     alignment: None,
                     searchable: None,
                     search_prompt: None,
-                    hide_back_button: false,
+                    hide_back_button: PropertyValue::Static(false),
                     back_title: None,
                     background: None,
                     tint: None,
@@ -2558,7 +2563,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         },
         Node::Layout {
             kind: LayoutKind::Column,
-            gap: 8.0,
+            gap: nexa_ir::NumberExpression::Static(8.0),
             style: ViewStyle::default(),
             children: vec![Node::Text {
                 value: Expr::String("Shared layout".to_owned()),
@@ -2616,14 +2621,14 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             }),
             is_presented: None,
             content_sized: false,
-            content_padding: 0.0,
+            content_padding: PropertyValue::Static(0.0),
             corner_radius: None,
             detents: vec![0.5, 1.0],
             initial_detent: None,
-            show_drag_indicator: true,
-            allows_dismissal: true,
-            allows_background_interaction: false,
-            should_dismiss_on_back_press: true,
+            show_drag_indicator: PropertyValue::Static(true),
+            allows_dismissal: PropertyValue::Static(true),
+            allows_background_interaction: PropertyValue::Static(false),
+            should_dismiss_on_back_press: PropertyValue::Static(true),
             background_color: None,
             scrim_color: None,
             on_dismiss: Vec::new(),
@@ -2690,17 +2695,11 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         Node::Slider {
             state: "amount".to_owned(),
             animated: false,
-            show_step_indicators: true,
+            show_step_indicators: PropertyValue::Static(true),
 
-            min: Expr::Number {
-                raw: "0.0".to_owned(),
-                ty: nexa_ir::NumericType::Float64,
-            },
-            max: Expr::Number {
-                raw: "1.0".to_owned(),
-                ty: nexa_ir::NumericType::Float64,
-            },
-            step: 0.1,
+            min: PropertyValue::Static(0.0),
+            max: PropertyValue::Static(1.0),
+            step: PropertyValue::Static(0.1),
             tint: None,
             track_color: None,
             thumb_color: None,
@@ -2711,23 +2710,17 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             on_editing_changed: None,
         },
         Node::ProgressBar {
-            progress: Some(Expr::Number {
-                raw: "0.5".to_owned(),
-                ty: nexa_ir::NumericType::Float64,
-            }),
+            progress: Some(PropertyValue::Static(0.5)),
             style: Some(Box::new(nexa_ir::ProgressBarStyle {
                 tint: None,
                 track_color: None,
                 thickness: None,
                 corner_radius: None,
-                android_wave: Some(Expr::Bool(true)),
+                android_wave: Some(PropertyValue::Static(true)),
             })),
         },
         Node::ProgressRing {
-            progress: Some(Expr::Number {
-                raw: "0.5".to_owned(),
-                ty: nexa_ir::NumericType::Float64,
-            }),
+            progress: Some(PropertyValue::Static(0.5)),
             style: Some(Box::new(nexa_ir::ProgressRingStyle {
                 tint: Some(nexa_ir::ColorExpression::Static(
                     nexa_ir::ColorValue::Static(nexa_ir::Color {
@@ -2745,9 +2738,9 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
                         alpha: 255,
                     }),
                 )),
-                size: Some(48.0),
-                thickness: Some(5.0),
-                android_wave: Some(Expr::Bool(true)),
+                size: Some(nexa_ir::NumberExpression::Static(48.0)),
+                thickness: Some(nexa_ir::NumberExpression::Static(5.0)),
+                android_wave: Some(PropertyValue::Static(true)),
             })),
         },
         Node::ProgressRing {
@@ -2755,13 +2748,13 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             style: None,
         },
         Node::Divider {
-            color: nexa_ir::ColorValue::Static(nexa_ir::Color {
+            color: nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(nexa_ir::Color {
                 red: 128,
                 green: 128,
                 blue: 128,
                 alpha: 255,
-            }),
-            thickness: 1.0,
+            })),
+            thickness: nexa_ir::NumberExpression::Static(1.0),
         },
         Node::SegmentedControl {
             items: Expr::Array(vec![
@@ -2819,7 +2812,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         Node::SystemIcon {
             icon: nexa_ir::SystemIcon::shared("star").expect("catalog icon"),
             description: Some("Priority".to_owned()),
-            size: Some(20.0),
+            size: Some(PropertyValue::Static(20.0)),
             tint: Some(nexa_ir::ColorExpression::Static(
                 nexa_ir::ColorValue::Static(nexa_ir::Color {
                     red: 255,
@@ -2830,20 +2823,24 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             )),
         },
         Node::LinearGradient {
-            start_color: nexa_ir::ColorValue::Static(nexa_ir::Color {
-                red: 0,
-                green: 0,
-                blue: 0,
-                alpha: 255,
-            }),
-            end_color: nexa_ir::ColorValue::Static(nexa_ir::Color {
-                red: 255,
-                green: 255,
-                blue: 255,
-                alpha: 255,
-            }),
+            start_color: nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(
+                nexa_ir::Color {
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                    alpha: 255,
+                },
+            )),
+            end_color: nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(
+                nexa_ir::Color {
+                    red: 255,
+                    green: 255,
+                    blue: 255,
+                    alpha: 255,
+                },
+            )),
             direction: nexa_ir::GradientDirection::LeadingToTrailing,
-            height: 100.0,
+            height: PropertyValue::Static(100.0),
         },
         Node::Accessibility {
             label: Expr::String("Task priority".to_owned()),
@@ -2871,11 +2868,17 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         .iter()
         .find_map(|node| node.get("ProgressRing"))
         .expect("ProgressRing node in Dev IR");
-    assert_eq!(progress_ring["style"]["size"], 48.0);
-    assert_eq!(progress_ring["style"]["thickness"], 5.0);
+    assert_eq!(
+        progress_ring["style"]["size"],
+        serde_json::json!({ "Static": 48.0 })
+    );
+    assert_eq!(
+        progress_ring["style"]["thickness"],
+        serde_json::json!({ "Static": 5.0 })
+    );
     assert_eq!(
         progress_ring["style"]["android_wave"],
-        serde_json::json!({ "Bool": true })
+        serde_json::json!({ "Static": true })
     );
     let indeterminate_ring = payload["body"]
         .as_array()
@@ -2901,7 +2904,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
     );
     assert!(
         swift_runtime.contains(
-            "if let expression = fields[\"accessibility_label\"], !(expression is NSNull)"
+            "if let expression = fields[NexaDevButtonProperty.accessibilityLabel], !(expression is NSNull)"
         )
     );
     assert!(swift_runtime.contains("accessibilityLabel = label"));
@@ -3124,8 +3127,8 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         "let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]",
         "tint: color(\"tint\")",
         "trackColor: color(\"track_color\")",
-        "thickness: style[\"thickness\"] as? CGFloat",
-        "cornerRadius: style[\"corner_radius\"] as? CGFloat",
+        "thickness: nexaDevNumberExpression(style[\"thickness\"], store: store, locals: locals, scope: scope)",
+        "cornerRadius: nexaDevNumberExpression(style[\"corner_radius\"], store: store, locals: locals, scope: scope)",
     ] {
         assert!(
             swift_runtime.contains(expression),
@@ -3135,8 +3138,8 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
     for expression in [
         "tint: color(\"tint\")",
         "trackColor: color(\"track_color\")",
-        "size: style[\"size\"] as? CGFloat",
-        "thickness: style[\"thickness\"] as? CGFloat",
+        "size: nexaDevNumberExpression(style[\"size\"], store: store, locals: locals, scope: scope)",
+        "thickness: nexaDevNumberExpression(style[\"thickness\"], store: store, locals: locals, scope: scope)",
     ] {
         assert!(
             swift_runtime.contains(expression),
@@ -3144,7 +3147,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         );
     }
     assert!(swift_runtime.contains(
-        "fields[\"progress\"] ?? NSNull(), locals: locals, scope: scope) as? NSNumber)?.doubleValue"
+        "nexaDevDoubleProperty(fields[\"progress\"], store: store, locals: locals, scope: scope)"
     ));
     for expression in [
         "val style = fields.optJSONObject(NexaDevKeys.STYLE)",
@@ -3152,7 +3155,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         "trackColor = color(\"track_color\")",
         "thickness = dimension(\"thickness\")",
         "cornerRadius = dimension(\"corner_radius\")",
-        "store.evaluatePresented(it, locals, scope) as? Boolean",
+        "nexaDevBoolProperty(style?.opt(\"android_wave\"), store, locals, scope)",
         "androidWave = androidWave",
     ] {
         assert!(
@@ -3174,7 +3177,7 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
     }
     assert!(kotlin_runtime.contains("progress = progress,"));
     assert!(kotlin_runtime.contains(
-        "store.evaluatePresented(fields.opt(\"progress\"), locals, scope) as? Number)?.toFloat()\n            val style = fields.optJSONObject(NexaDevKeys.STYLE)"
+        "nexaDevNumberExpression(fields.opt(\"progress\"), store, locals, scope)\n            val style = fields.optJSONObject(NexaDevKeys.STYLE)"
     ));
     assert!(kotlin.contains("androidWave = true"));
     assert!(kotlin.contains("androidx.compose.material3.LinearWavyProgressIndicator("));
@@ -3438,21 +3441,116 @@ fn aot_prunes_unreachable_shared_components_while_dev_hosts_preload_them() {
 }
 
 fn assert_runtime_dispatch(runtime: &str, enum_name: &str, variant: &str, platform: &str) {
-    let marker = format!("\"{variant}\"");
+    let names = match enum_name {
+        "Node" => nexa_ir::ui_semantics::NodeKind::ALL
+            .iter()
+            .find(|kind| kind.wire_name() == variant)
+            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
+        "Expr" => nexa_ir::ui_semantics::ExprKind::ALL
+            .iter()
+            .find(|kind| kind.wire_name() == variant)
+            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
+        "Action" => nexa_ir::ui_semantics::ActionKind::ALL
+            .iter()
+            .find(|kind| kind.wire_name() == variant)
+            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
+        "CollectionMutation" => nexa_ir::ui_semantics::CollectionMutationKind::ALL
+            .iter()
+            .find(|kind| kind.wire_name() == variant)
+            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
+        _ => None,
+    }
+    .unwrap_or_else(|| panic!("shared semantics catalog has no {enum_name}::{variant}"));
+    let symbol = if platform == "iOS" { names.0 } else { names.1 };
+    let marker = format!("NexaDev{enum_name}Kind.{symbol}");
     assert!(
         runtime.contains(&marker),
-        "{platform} dev runtime has no dispatch for {enum_name}::{variant}"
+        "{platform} dev runtime does not dispatch {enum_name}::{variant} through {marker}"
     );
 }
 
 fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let start = shared_semantic_marker(source, start);
+    let end = shared_semantic_marker(source, end);
     source
-        .split_once(start)
+        .split_once(&start)
         .unwrap_or_else(|| panic!("runtime section `{start}` was not found"))
         .1
-        .split_once(end)
+        .split_once(&end)
         .unwrap_or_else(|| panic!("runtime section `{end}` was not found"))
         .0
+}
+
+fn shared_semantic_marker(source: &str, marker: &str) -> String {
+    type KindNames = (&'static str, &'static str, &'static str);
+
+    if source.contains(marker) {
+        return marker.to_owned();
+    }
+    let swift = source.contains("import SwiftUI")
+        || source.contains("import Foundation")
+        || source.contains("NexaDevNodeKind.layout")
+        || source.contains("NexaDevExprKind.member")
+        || source.contains("NexaDevActionKind.let");
+    let node_renderer =
+        source.contains("private func renderNode(") || source.contains("internal fun NexaDevNode(");
+    let layouts = nexa_ir::ui_semantics::LayoutKind::ALL
+        .iter()
+        .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+        .collect::<Vec<_>>();
+    let nodes = nexa_ir::ui_semantics::NodeKind::ALL
+        .iter()
+        .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+        .collect::<Vec<_>>();
+    let expressions = nexa_ir::ui_semantics::ExprKind::ALL
+        .iter()
+        .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+        .collect::<Vec<_>>();
+    let actions = nexa_ir::ui_semantics::ActionKind::ALL
+        .iter()
+        .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+        .collect::<Vec<_>>();
+    let mutations = nexa_ir::ui_semantics::CollectionMutationKind::ALL
+        .iter()
+        .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+        .collect::<Vec<_>>();
+    let groups: Vec<(&str, Vec<KindNames>)> = if node_renderer {
+        vec![
+            ("NexaDevLayoutKind", layouts),
+            ("NexaDevNodeKind", nodes),
+            ("NexaDevExprKind", expressions),
+            ("NexaDevActionKind", actions),
+            ("NexaDevCollectionMutationKind", mutations),
+        ]
+    } else if source.contains("NexaDevActionKind") {
+        vec![
+            ("NexaDevActionKind", actions),
+            ("NexaDevExprKind", expressions),
+            ("NexaDevCollectionMutationKind", mutations),
+            ("NexaDevLayoutKind", layouts),
+            ("NexaDevNodeKind", nodes),
+        ]
+    } else {
+        vec![
+            ("NexaDevExprKind", expressions),
+            ("NexaDevCollectionMutationKind", mutations),
+            ("NexaDevActionKind", actions),
+            ("NexaDevLayoutKind", layouts),
+            ("NexaDevNodeKind", nodes),
+        ]
+    };
+    let mut resolved = marker.to_owned();
+    for (prefix, group) in &groups {
+        for (wire, swift_name, kotlin_name) in group {
+            let quoted = format!("\"{wire}\"");
+            if resolved.contains(&quoted) {
+                let name = if swift { swift_name } else { kotlin_name };
+                let constant = format!("{prefix}.{name}");
+                resolved = resolved.replace(&quoted, &constant);
+            }
+        }
+    }
+    resolved
 }
 
 #[test]
@@ -3576,6 +3674,7 @@ fn hot_reload_interpreter_variants_have_both_native_dispatches() {
         .expect("read iOS runtime directory")
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "swift"))
+        .filter(|entry| entry.file_name() != "NexaDevSchema.swift")
         .map(|entry| fs::read_to_string(entry.path()).expect("read swift runtime file"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -3584,6 +3683,7 @@ fn hot_reload_interpreter_variants_have_both_native_dispatches() {
         .expect("read Android runtime directory")
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "kt"))
+        .filter(|entry| entry.file_name() != "NexaDevSchema.kt")
         .map(|entry| fs::read_to_string(entry.path()).expect("read kotlin runtime file"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -3660,9 +3760,14 @@ fn system_icons_and_gradient_directions_have_both_native_renderers() {
         kotlin_icons.contains("system.has(\"shared\")"),
         "Android dev renderer has no shared system icon mapping"
     );
-    assert!(swift_font_icons.contains("guard let rawSize = fields[\"size\"]"));
+    assert!(swift_font_icons.contains(
+        "nexaDevDoubleProperty(fields[\"size\"], store: store, locals: locals, scope: scope)"
+    ));
     assert!(swift_font_icons.contains("NexaFontIconPrimitive("));
-    assert!(kotlin_font_icons.contains("store.evaluatePresented(fields.opt(\"size\")"));
+    assert!(
+        kotlin_font_icons
+            .contains("nexaDevDoubleProperty(fields.opt(\"size\"), store, locals, scope)")
+    );
     assert!(kotlin_font_icons.contains("NexaFontIconPrimitive("));
 
     let swift_gradients = section(&swift, "case \"LinearGradient\":", "case \"Image\":");
@@ -3733,7 +3838,7 @@ fn ios_dev_scaled_text_preserves_intrinsic_width_before_transform() {
         .find("fixedSize(horizontal: true, vertical: false)")
         .expect("scaled iOS DevRuntime Text keeps its ideal width");
     let scale = text
-        .find("scaleEffect(x: scaleX, y: scaleY)")
+        .find("scaleEffect(x: scaleXValue ?? 1, y: scaleYValue)")
         .expect("iOS DevRuntime applies the visual scale");
 
     assert!(intrinsic_width < scale, "{text}");
@@ -3881,13 +3986,7 @@ fn async_member_access_handles_tuple_positions_and_collection_size() {
         .split_once("func evaluateAsync(")
         .expect("iOS async evaluator")
         .1;
-    let swift_member = swift_async
-        .split_once("case \"Member\":")
-        .expect("iOS async Member evaluator")
-        .1
-        .split_once("case \"Array\", \"Set\":")
-        .expect("iOS async Array evaluator")
-        .0;
+    let swift_member = section(swift_async, "case \"Member\":", "case \"Array\", \"Set\":");
     for marker in [
         "case \"first\": 0",
         "case \"second\": 1",
@@ -3908,13 +4007,7 @@ fn async_member_access_handles_tuple_positions_and_collection_size() {
         .split_once("suspend fun evaluateAsync(")
         .expect("Android async evaluator")
         .1;
-    let kotlin_member = kotlin_async
-        .split_once("\"Member\" -> {")
-        .expect("Android async Member evaluator")
-        .1
-        .split_once("\"Array\", \"Set\" -> {")
-        .expect("Android async Array evaluator")
-        .0;
+    let kotlin_member = section(kotlin_async, "\"Member\" -> {", "\"Array\", \"Set\" -> {");
     for marker in [
         "\"first\" -> base.getOrNull(0)",
         "\"second\" -> base.getOrNull(1)",
@@ -4041,8 +4134,9 @@ fn async_expression_evaluator_recurses_through_nested_values() {
         ),
     ] {
         for marker in markers {
+            let marker = shared_semantic_marker(source, marker);
             assert!(
-                source.contains(marker),
+                source.contains(&marker),
                 "{platform} async expression evaluator is missing {marker}"
             );
         }
@@ -4131,12 +4225,21 @@ fn foreground_task_hot_reload_has_log_only_semantic_device_evidence() {
         );
     }
     for (platform, source) in [("iOS", swift.as_str()), ("Android", kotlin.as_str())] {
-        for marker in [
-            "TaskLaunch",
-            "TaskCancel",
-            "launchNativeTask",
-            "clearNativeTasks",
-        ] {
+        let task_tags = if platform == "iOS" {
+            [
+                "NexaDevActionKind.taskLaunch",
+                "NexaDevActionKind.taskCancel",
+            ]
+        } else {
+            [
+                "NexaDevActionKind.TASK_LAUNCH",
+                "NexaDevActionKind.TASK_CANCEL",
+            ]
+        };
+        for marker in task_tags
+            .into_iter()
+            .chain(["launchNativeTask", "clearNativeTasks"])
+        {
             assert!(
                 source.contains(marker),
                 "{platform} task runtime is missing {marker}"
@@ -4220,7 +4323,7 @@ fn pressable_long_press_duration_is_consumed_by_both_dev_renderers() {
     let kotlin = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android renderer");
 
-    assert!(swift.contains("if hasLongPress {\n                let durationMs = fields[NexaDevKeys.longPressDurationMs].flatMap"));
+    assert!(swift.contains("let durationMs = nexaDevIntProperty(fields[NexaDevKeys.longPressDurationMs], store: store, locals: locals, scope: scope)"));
     assert!(swift.contains("LongPressGesture(minimumDuration: longPressMinimumDuration)"));
     assert!(kotlin.contains("NexaDevKeys.LONG_PRESS_DURATION_MS"));
     assert!(kotlin.contains("override val longPressTimeoutMillis: Long = longPressDurationMs"));
@@ -4448,8 +4551,8 @@ fn android_dev_conditional_bodies_match_aot_child_grouping() {
 
     assert_eq!(
         kotlin.matches("RenderConditionalChildren(").count(),
-        4,
-        "the declaration plus both If branches and the When branch must use the helper"
+        5,
+        "the declaration, both If branches, When branch, and SelectionScope must use the helper"
     );
 }
 
@@ -4642,12 +4745,12 @@ fn appearance_wrapper_is_rendered_by_both_dev_runtimes() {
             .expect("read Android navigation renderer");
     let (kotlin_dev_host, _) =
         KotlinBackend.generate_for_dev_with_project_features(&empty_module(Vec::new()));
-    assert!(swift.contains("case \"Appearance\":"));
+    assert!(swift.contains("case NexaDevNodeKind.appearance:"));
     assert!(swift.contains("let resolvedColorScheme: ColorScheme"));
     assert!(swift.contains("case \"dark\": resolvedColorScheme = .dark"));
     assert!(swift.contains("case \"light\": resolvedColorScheme = .light"));
     assert!(swift.contains("content.environment(\\.colorScheme, resolvedColorScheme)"));
-    assert!(kotlin.contains("\"Appearance\" -> {"));
+    assert!(kotlin.contains("NexaDevNodeKind.APPEARANCE -> {"));
     assert!(kotlin.contains("NexaAppearancePrimitive(mode = mode)"));
     assert!(kotlin_navigation.contains("NexaAppearancePrimitive(mode = appearanceMode)"));
     assert!(kotlin_dev_host.contains("internal fun NexaAppearancePrimitive("));
@@ -4676,13 +4779,7 @@ fn ios_dev_page_pager_pages_match_aot_top_alignment() {
     let (root, _) = fixture();
     let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS renderer");
-    let pager = swift
-        .split_once("case \"PagePager\":")
-        .expect("find iOS page pager renderer")
-        .1
-        .split_once("case \"Toolbar\":")
-        .expect("find end of iOS page pager renderer")
-        .0;
+    let pager = section(&swift, "case \"PagePager\":", "case \"Toolbar\":");
 
     assert!(
         pager.contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)"),
@@ -4695,13 +4792,7 @@ fn android_dev_page_pager_commits_only_settled_swipe_pages() {
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android DevRuntime renderer");
-    let pager = renderer
-        .split_once("\"PagePager\" -> {")
-        .expect("find Android DevRuntime page pager renderer")
-        .1
-        .split_once("\"Toolbar\" -> {")
-        .expect("find end of Android DevRuntime page pager renderer")
-        .0;
+    let pager = section(&renderer, "\"PagePager\" -> {", "\"Toolbar\" -> {");
 
     assert!(pager.contains(
         "LaunchedEffect(pageState.settledPage) { store.setState(state, pageState.settledPage, scope) }"
@@ -5110,8 +5201,8 @@ fn dev_renderers_keep_release_native_structure_for_common_controls() {
         "nexaDevGlass(tint:",
         "NexaNavigationScreenPrimitive(",
         "NexaTabLabelPrimitive(title: Text(title), icon: icon)",
-        "if style[\"italic\"] as? Bool == true",
-        "if style[\"underline\"] as? Bool == true",
+        "if let active = nexaDevBoolProperty(style[\"italic\"]",
+        "if let active = nexaDevBoolProperty(style[\"underline\"]",
         "Font.system(textStyle, design: fontDesign)",
     ] {
         assert!(swift.contains(marker), "iOS DevRuntime is missing {marker}");
@@ -5127,9 +5218,9 @@ fn dev_renderers_keep_release_native_structure_for_common_controls() {
     for marker in [
         "1 -> NexaDevNode(nexaDevNodeObject(nodes.opt(0))",
         "NexaTextInputPrimitive(",
-        "strikethrough = style.optBoolean(\"strikethrough\")",
-        "italic = style.optBoolean(\"italic\")",
-        "underline = style.optBoolean(\"underline\")",
+        "strikethrough = nexaDevBoolProperty(style.opt(\"strikethrough\")",
+        "italic = nexaDevBoolProperty(style.opt(\"italic\")",
+        "underline = nexaDevBoolProperty(style.opt(\"underline\")",
         "fontFamily = fontFamily",
         "nexaDevSharedMaterialIcon",
     ] {
@@ -5208,7 +5299,7 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
         .find("val prepared = NexaDevJsonPatch.prepare(base, operations)")
         .expect("prepare the patch on the worker thread");
     let committed = patch_handler
-        .find("store.commitPreparedPatch(prepared, translations)")
+        .find("store.commitPreparedPatch(")
         .expect("commit the prepared patch on the main thread");
     let rejected_patch = patch_handler
         .find("if (!committed.get())")
@@ -5237,7 +5328,7 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
         .find("Self.apply(operations, to: &nextModule)")
         .expect("validate iOS patch operations");
     let ios_install = ios_patch_handler
-        .find("store.install(module: nextModule)")
+        .find("store.install(\n                    module: nextModule,")
         .expect("install iOS module only after applying patch");
     let ios_revision = ios_patch_handler
         .find("currentRevision = revision")
@@ -5323,7 +5414,7 @@ fn android_fast_list_rows_use_one_native_primitive_in_aot_and_devruntime() {
                 refresh: None,
                 scroll_position: None,
                 component_ref: None,
-                gap: 4.0,
+                gap: PropertyValue::Static(4.0),
             },
         }),
     }]);
@@ -5413,7 +5504,7 @@ fn android_fast_list_rows_use_one_native_primitive_in_aot_and_devruntime() {
     assert!(!reorder_helper.contains("awaitEachGesture"));
     assert!(!reorder_helper.contains("awaitFirstDown"));
     assert!(!renderer.contains("rowExtentPx"));
-    assert!(renderer.contains("options.optDouble(\"gap\", 0.0).coerceAtLeast(0.0).dp"));
+    assert!(renderer.contains("(nexaDevNumberExpression(options.opt(\"gap\"), store, locals, scope) ?: 0f).coerceAtLeast(0f).dp"));
     assert!(renderer.contains("options?.opt(\"scroll_enabled\")"));
     assert!(renderer.contains("userScrollEnabled = scrollEnabled &&"));
     assert!(renderer.contains("verticalArrangement = Arrangement.spacedBy(gap)"));
@@ -5473,7 +5564,7 @@ fn android_adaptive_grid_centers_single_child_rows_in_aot_and_devruntime() {
                 refresh: None,
                 scroll_position: None,
                 component_ref: None,
-                gap: 4.0,
+                gap: PropertyValue::Static(4.0),
             },
         }),
     }]);
@@ -5518,22 +5609,26 @@ fn divider_preferences_reach_dev_ir_and_both_runtime_renderers() {
             show_dividers: false,
             hide_horizontal_scrollbar: false,
             hide_vertical_scrollbar: false,
-            background: Some(nexa_ir::ColorValue::Static(nexa_ir::Color {
-                red: 250,
-                green: 250,
-                blue: 250,
-                alpha: 255,
-            })),
+            background: Some(nexa_ir::ColorExpression::Static(
+                nexa_ir::ColorValue::Static(nexa_ir::Color {
+                    red: 250,
+                    green: 250,
+                    blue: 250,
+                    alpha: 255,
+                }),
+            )),
             children: vec![Node::FormSection {
                 title: Some(Expr::String("Quiet settings".to_owned())),
                 footer: None,
                 show_dividers: None,
-                background: Some(nexa_ir::ColorValue::Static(nexa_ir::Color {
-                    red: 255,
-                    green: 255,
-                    blue: 255,
-                    alpha: 255,
-                })),
+                background: Some(nexa_ir::ColorExpression::Static(
+                    nexa_ir::ColorValue::Static(nexa_ir::Color {
+                        red: 255,
+                        green: 255,
+                        blue: 255,
+                        alpha: 255,
+                    }),
+                )),
                 children: vec![text("First row"), text("Second row")],
             }],
         },
@@ -5551,7 +5646,7 @@ fn divider_preferences_reach_dev_ir_and_both_runtime_renderers() {
                     reverse_layout: false,
                     page_snap: false,
                     item_extent: None,
-                    gap: 0.0,
+                    gap: PropertyValue::Static(0.0),
                     scroll_enabled: None,
                     index: "index".to_owned(),
                     key: None,
@@ -5573,7 +5668,7 @@ fn divider_preferences_reach_dev_ir_and_both_runtime_renderers() {
     let payload = serde_json::to_value(&dev_module.module).expect("Dev IR serializes");
     assert_eq!(payload["body"][0]["Form"]["show_dividers"], false);
     assert_eq!(
-        payload["body"][0]["Form"]["background"]["Static"]["red"],
+        payload["body"][0]["Form"]["background"]["Static"]["Static"]["red"],
         250
     );
     assert_eq!(
@@ -5581,7 +5676,8 @@ fn divider_preferences_reach_dev_ir_and_both_runtime_renderers() {
         serde_json::Value::Null,
     );
     assert_eq!(
-        payload["body"][0]["Form"]["children"][0]["FormSection"]["background"]["Static"]["red"],
+        payload["body"][0]["Form"]["children"][0]["FormSection"]["background"]["Static"]["Static"]
+            ["red"],
         255,
     );
     assert_eq!(
@@ -5597,7 +5693,7 @@ fn divider_preferences_reach_dev_ir_and_both_runtime_renderers() {
     for marker in [
         "fields[\"show_dividers\"] as? Bool ?? true",
         "fields[\"show_dividers\"] as? Bool ?? formShowDividers",
-        "devColor(fields[\"background\"], isDark: colorScheme == .dark)",
+        "nexaDevColorExpression(fields[\"background\"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope)",
         "showDividers: showDividers",
         "options[\"show_dividers\"] as? Bool ?? true",
     ] {
@@ -5606,7 +5702,7 @@ fn divider_preferences_reach_dev_ir_and_both_runtime_renderers() {
     for marker in [
         "fields.optBoolean(\"show_dividers\", true)",
         "rawShowDividers == null || rawShowDividers == JSONObject.NULL",
-        "nexaDevColor(fields.optJSONObject(\"background\"), isSystemInDarkTheme())",
+        "nexaDevColorExpression(fields.opt(\"background\"), isSystemInDarkTheme(), store, locals, scope)",
         "if (showDividers && index + 1 < children.length())",
         "options?.optBoolean(\"show_dividers\", true) ?: true",
         "if (showDividers && itemPosition + 1 < count)",
@@ -5650,7 +5746,7 @@ fn ios_fast_list_uses_the_same_uikit_primitive_in_aot_and_devruntime() {
                 refresh: None,
                 scroll_position: None,
                 component_ref: None,
-                gap: 4.0,
+                gap: PropertyValue::Static(4.0),
             },
         }),
     }]);
@@ -5690,7 +5786,9 @@ fn ios_fast_list_uses_the_same_uikit_primitive_in_aot_and_devruntime() {
     assert!(dev_host.contains("maxHeight: itemExtent"));
     assert!(dev_host.contains(".fixedSize(horizontal: true, vertical: false)"));
     assert!(renderer.contains("NexaFastListPrimitive("));
-    assert!(renderer.contains("options[\"gap\"] as? Double ?? 0"));
+    assert!(renderer.contains(
+        "nexaDevDoubleProperty(options[\"gap\"], store: store, locals: locals, scope: scope) ?? 0"
+    ));
     assert!(renderer.contains("options[\"scroll_enabled\"]"));
     assert!(renderer.contains("scrollEnabled: scrollEnabled"));
     assert!(renderer.contains("spacing: CGFloat(spacing)"));
@@ -5828,7 +5926,7 @@ fn ios_fast_list_uses_the_same_uikit_primitive_in_aot_and_devruntime() {
                 refresh: None,
                 scroll_position: None,
                 component_ref: None,
-                gap: 0.0,
+                gap: PropertyValue::Static(0.0),
             },
         }),
     }]));
@@ -5930,7 +6028,7 @@ fn horizontal_fast_list_row_height_does_not_constrain_width_in_android() {
                 refresh: None,
                 scroll_position: None,
                 component_ref: None,
-                gap: 12.0,
+                gap: PropertyValue::Static(12.0),
             },
         }),
     }]);
@@ -6218,9 +6316,11 @@ fn development_button_defaults_match_on_both_platforms() {
     assert!(!kotlin.contains("leadingContent ="));
     assert!(kotlin.contains("shape = buttonShape,"));
     assert!(kotlin.contains(
-        "fields.opt(\"style\")?.toString()?.takeIf { it.isNotBlank() && it != \"null\" }"
+        "fields.opt(NexaDevButtonProperty.STYLE)?.toString()?.takeIf { it.isNotBlank() && it != \"null\" }"
     ));
-    assert!(kotlin.contains("buttonPresentation == NexaDevButtonPresentation.ConfirmationAction && fields.isNull(\"style\")"));
+    assert!(kotlin.contains(
+        "buttonPresentation == NexaDevButtonPresentation.ConfirmationAction && fields.isNull(NexaDevButtonProperty.STYLE)"
+    ));
     let kotlin_primitives =
         fs::read_to_string(root.join("../../crates/nexa-backend-kotlin/src/generator/mod.rs"))
             .expect("read shared Kotlin button primitive");
@@ -6251,7 +6351,7 @@ fn navigation_result_waiters_are_bound_to_the_popped_entry() {
         .split_once("func performFunctionActions(")
         .expect("find the end of the iOS async action interpreter")
         .0;
-    assert!(async_actions.contains("tagged[\"Let\"]"));
+    assert!(async_actions.contains(&shared_semantic_marker(async_actions, "tagged[\"Let\"]")));
     assert!(async_actions.contains(
         "actionLocals[name] = try await evaluateAsync(expression, locals: actionLocals, scope: scope)"
     ));
@@ -6329,9 +6429,13 @@ fn android_dev_bottom_sheet_uses_shared_native_configuration_and_inline_content(
         .expect("read Android DevRuntime renderer");
 
     assert!(renderer.contains("fields.optJSONArray(\"detents\")"));
-    assert!(renderer.contains("fields.opt(\"corner_radius\") as? Number"));
+    assert!(renderer.contains(
+        "nexaDevNumberExpression(fields.opt(\"corner_radius\"), store, locals, scope)?.dp"
+    ));
     assert!(renderer.contains("fields.optDouble(\"initial_detent\", defaultDetent.toDouble())"));
-    assert!(renderer.contains("fields.optBoolean(\"allows_dismissal\", true)"));
+    assert!(renderer.contains(
+        "nexaDevBoolProperty(fields.opt(\"allows_dismissal\"), store, locals, scope) ?: true"
+    ));
     assert!(renderer.contains("fields.optJSONObject(\"background_color\")"));
     assert!(renderer.contains("NexaBottomSheetPrimitive("));
     assert!(renderer.contains("RenderChildren(children, module, store, locals, scope)"));
@@ -6351,11 +6455,11 @@ fn ios_dev_layout_uses_uniform_shapes_for_uniform_corner_radii() {
     );
     assert!(
         renderer.contains(
-            "let staticCornerRadius = (style[\"corner_radius\"] as? NSNumber)?.doubleValue"
+            "let cornerRadiusValue = nexaDevNumberExpression(style[\"corner_radius\"], store: store, locals: locals, scope: scope)"
         )
     );
     assert!(renderer.contains(
-        "(store.evaluate(value, locals: locals, scope: scope) as? NSNumber)?.doubleValue"
+        "let bottomCornerRadius = nexaDevNumberExpression(style[\"corner_radius_bottom\"], store: store, locals: locals, scope: scope)"
     ));
 }
 
@@ -6430,7 +6534,7 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
                 alignment: Some(nexa_ir::NavigationTitleAlignment::Leading),
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: PropertyValue::Static(false),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -6449,10 +6553,10 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
     module.screens[0].body.push(Node::NavigationLink {
         destination: ScreenId(1),
         arguments: Vec::new(),
-        guard: Some(Expr::State(
+        guard: Some(PropertyValue::Dynamic(Box::new(Expr::State(
             "canOpenDetails".to_owned(),
             nexa_ir::Type::Bool,
-        )),
+        )))),
         presentation: nexa_ir::NavigationPresentation::Card,
         detents: Vec::new(),
         children: vec![Node::Text {
@@ -6506,7 +6610,7 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
     assert!(swift_runtime.contains(".accessibilityAddTraits(.isLink)"));
     assert!(swift_runtime.contains("staticallyDisabled"));
     let swift_install = swift_state
-        .split_once("func install(module: [String: Any]) {")
+        .split_once("func install(module: [String: Any], identities: [[String: Any]]? = nil) {")
         .expect("find iOS DevRuntime module installation")
         .1
         .split_once("func hotRestart(module: [String: Any]) {")
@@ -6548,7 +6652,9 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
     assert!(kotlin_runtime.contains("nexaDevToolbarLayout(screenNodes)"));
     assert!(kotlin_runtime.contains("remember(module, screenNodes)"));
     assert!(kotlin_renderer.contains("return filtered ?: source"));
-    assert!(kotlin_renderer.contains("\"Column\", \"Row\", \"Stack\", \"Layout\","));
+    for kind in ["COLUMN", "ROW", "STACK", "LAYOUT"] {
+        assert!(kotlin_renderer.contains(&format!("NexaDevNodeKind.{kind}")));
+    }
     assert!(kotlin_renderer.contains("NexaNavigationLinkPrimitive("));
     assert!(kotlin_renderer.contains("staticallyDisabled"));
 }
@@ -6568,9 +6674,9 @@ fn android_dev_root_columns_share_aot_text_alignment_propagation() {
 fn android_dev_content_size_animation_wraps_content_but_not_surface_styling() {
     let renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
     let layout = renderer
-        .split("        \"Layout\" -> {")
-        .nth(1)
-        .expect("layout renderer");
+        .split_once(&shared_semantic_marker(renderer, "\"Layout\" -> {"))
+        .expect("layout renderer")
+        .1;
     let animation = layout
         .find("modifier = modifier.animateContentSize(")
         .expect("size animation");
@@ -6584,4 +6690,364 @@ fn android_dev_content_size_animation_wraps_content_but_not_surface_styling() {
         .find("modifier = modifier.width(it)")
         .expect("content constraints");
     assert!(background < animation && border < animation && animation < width);
+}
+
+#[test]
+fn ios_hot_module_replacement_preserves_tasks_and_hot_restart_remounts() {
+    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let runtime = include_str!("../../../runtime/ios/NexaDevRuntime.swift");
+    let install = state
+        .split_once("func install(module: [String: Any], identities: [[String: Any]]? = nil) {")
+        .expect("module install")
+        .1
+        .split_once("func navigationPath(for stackIdentity: String)")
+        .expect("end of module install")
+        .0;
+    let hot_restart = state
+        .split_once("func hotRestart(module: [String: Any]) {")
+        .expect("hot restart")
+        .1
+        .split_once("func value(_ name: String, scope: String = \"app\")")
+        .expect("end of hot restart")
+        .0;
+
+    assert!(
+        !install.contains("clearNativeTasks"),
+        "ordinary module replacement must keep mounted animation tasks alive"
+    );
+    assert!(hot_restart.contains("clearNativeTasks()"));
+    assert!(hot_restart.contains("appLifecycleEpoch += 1"));
+    assert!(runtime.contains("appBody.id(runtime.store.appLifecycleEpoch)"));
+}
+
+#[test]
+fn mounted_component_task_lifecycles_restart_after_module_updates() {
+    let ios_renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
+    let android_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
+    let android_state = include_str!("../../../runtime/android/NexaDevState.kt");
+
+    assert!(
+        ios_renderer.contains("private func nexaDevContainsTaskLaunch(_ actions: [Any]) -> Bool")
+    );
+    assert!(ios_renderer.contains(".task(id: onAppearLifecycleRevision)"));
+    assert!(ios_renderer.contains(".onChange(of: store.moduleGeneration) { _ in"));
+    assert!(ios_renderer.contains("relaunchesTasksOnModuleUpdate else { return }"));
+
+    assert!(
+        android_renderer.contains("private fun nexaDevContainsTaskLaunch(value: Any?): Boolean")
+    );
+    assert!(android_renderer.contains("remember(componentScope, store.moduleGeneration)"));
+    assert!(
+        android_renderer.contains("LaunchedEffect(componentScope, onAppearLifecycleGeneration)")
+    );
+    assert!(android_state.contains("var moduleGeneration by mutableIntStateOf(0)"));
+    assert!(android_state.contains("moduleGeneration++"));
+    assert!(android_state.contains("moduleGeneration += 1"));
+}
+
+#[test]
+fn dev_async_while_loops_continue_and_cooperatively_yield() {
+    let ios_actions = include_str!("../../../runtime/ios/NexaDevActions.swift");
+    let android_actions = include_str!("../../../runtime/android/NexaDevActions.kt");
+
+    let ios_action_interpreter = ios_actions
+        .split_once("func performAsync(")
+        .expect("iOS async action interpreter")
+        .1
+        .split_once("func performFunctionActions(")
+        .expect("end of iOS async action interpreter")
+        .0;
+    let ios_function_interpreter = ios_actions
+        .split_once("func performFunctionAsync(")
+        .expect("iOS async function interpreter")
+        .1;
+    for interpreter in [ios_action_interpreter, ios_function_interpreter] {
+        assert!(interpreter.contains("while true"));
+        assert!(interpreter.contains("await Task.yield()"));
+        assert!(
+            !interpreter.contains("0..<10_000"),
+            "an async loop must not stop after a fixed iteration count"
+        );
+    }
+
+    let android_action_interpreter = android_actions
+        .split_once("internal suspend fun NexaDevStateStore.performAsync(")
+        .expect("Android async action interpreter")
+        .1
+        .split_once("private fun NexaDevStateStore.performWithAnimation(")
+        .expect("end of Android async action interpreter")
+        .0;
+    let android_function_interpreter = android_actions
+        .split_once("internal suspend fun NexaDevStateStore.performFunctionAsync(")
+        .expect("Android async function interpreter")
+        .1
+        .split_once("private suspend fun NexaDevStateStore.performFunctionPluginFailureCatchAsync(")
+        .expect("end of Android async function interpreter")
+        .0;
+    for interpreter in [android_action_interpreter, android_function_interpreter] {
+        assert!(interpreter.contains("while (true)"));
+        assert!(interpreter.contains("yield()"));
+        assert!(
+            !interpreter.contains("iterations++ < 10_000"),
+            "an async loop must not stop after a fixed iteration count"
+        );
+    }
+}
+
+#[test]
+fn ios_async_interpreter_runs_pure_expressions_through_compiled_programs() {
+    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let program = include_str!("../../../runtime/ios/NexaDevProgram.swift");
+    let evaluator = state
+        .split_once("func evaluateAsync(")
+        .expect("iOS async expression evaluator")
+        .1
+        .split_once("private func sourceExpressionProgramKey(")
+        .expect("end of iOS async expression evaluator")
+        .0;
+
+    assert!(evaluator.contains("NexaDevExpressionProgram.compile(expression)"));
+    assert!(evaluator.contains("program.canEvaluateSynchronously(store: self"));
+    assert!(evaluator.contains("program.evaluateSynchronously("));
+    assert!(state.contains("__nexa_source_expr:\\(sourceFile):\\(start):\\(end)"));
+    let function_dispatch = state
+        .split_once("func invokeFunctionAsync(")
+        .expect("iOS async function dispatcher")
+        .1;
+    assert!(function_dispatch.contains("program.canInvokeSynchronously("));
+    assert!(function_dispatch.contains("invokeProgramFunctionSynchronously("));
+    assert!(program.contains("invokeProgramFunctionSynchronously("));
+    let synchronous_call = program
+        .split_once("case .call(let name, let fields, let arguments, _, let layout, let buffer):")
+        .expect("compiled expression call evaluator")
+        .1
+        .split_once("case .map(")
+        .expect("end of compiled expression call evaluator")
+        .0;
+    assert!(
+        synchronous_call.find("if !fields.isEmpty").unwrap()
+            < synchronous_call
+                .find("invokeProgramFunctionSynchronously(")
+                .unwrap()
+    );
+}
+
+#[test]
+fn ios_sync_function_statements_compile_to_fixed_slot_instructions() {
+    let program = include_str!("../../../runtime/ios/NexaDevProgram.swift");
+    let functions = program
+        .split_once("struct NexaDevFunctionProgram {")
+        .expect("compiled iOS function program")
+        .1
+        .split_once("private indirect enum NexaDevFunctionInstruction")
+        .expect("end of compiled iOS function program")
+        .0;
+    let instructions = program
+        .split_once("private indirect enum NexaDevFunctionInstruction")
+        .expect("compiled iOS function instructions")
+        .1
+        .split_once("private func collectFunctionActionSlots")
+        .expect("end of compiled iOS function instructions")
+        .0;
+
+    assert!(functions.contains("let actionBody: NexaDevFunctionActionBody?"));
+    assert!(functions.contains("actionBody?.canEvaluateSynchronously("));
+    assert!(functions.contains("actionBody.executeSynchronously("));
+    assert!(functions.contains("NexaDevFunctionActionBody.compile($0, slots: slots)"));
+    assert!(functions.contains("if bodyActions == nil {"));
+    for instruction in [
+        "case bind(",
+        "case returned(",
+        "case assign(",
+        "case expression(",
+        "case branch(",
+    ] {
+        assert!(
+            instructions.contains(instruction),
+            "missing compiled instruction {instruction}"
+        );
+    }
+    assert!(instructions.contains("locals.bind(slot, value)"));
+    assert!(instructions.contains("store.setValue(name, value: value, scope: scope)"));
+    assert!(instructions.contains("expression.canEvaluateSynchronously("));
+}
+
+#[test]
+fn android_hot_function_calls_reuse_buffers_and_inline_small_structs() {
+    let program = include_str!("../../../runtime/android/NexaDevProgram.kt");
+    let call = program
+        .split_once("private class NexaDevCallExpression(")
+        .expect("compiled Android function call")
+        .1
+        .split_once("private data class NexaDevMapExpression(")
+        .expect("end of compiled Android function call")
+        .0;
+    let structs = program
+        .split_once("private class NexaDevStructExpression(")
+        .expect("compiled Android struct constructor")
+        .1
+        .split_once("private class NexaDevCallExpression(")
+        .expect("end of compiled Android struct constructor")
+        .0;
+    let struct_value = program
+        .split_once("private class NexaDevStructValue(")
+        .expect("indexed Android struct value")
+        .1
+        .split_once("/** Compiles the stable subset")
+        .expect("end of indexed Android struct value")
+        .0;
+
+    assert!(call.contains("private val argumentBuffer = Array(arguments.size)"));
+    assert!(
+        call.contains("store.invokeProgramFunction(name, argumentBuffer, rawCall, locals, scope)")
+    );
+    assert!(structs.contains("return NexaDevStructValue(shape, argumentBuffer)"));
+    for field in ["first", "second", "third", "fourth", "fifth", "sixth"] {
+        assert!(
+            struct_value.contains(&format!("private val {field} = fieldValues.getOrNull(")),
+            "missing inline struct field {field}"
+        );
+    }
+    assert!(struct_value.contains("fieldValues.copyOf()"));
+}
+
+#[test]
+fn android_compiled_expression_scratch_is_confined_to_the_ui_thread() {
+    let state = include_str!("../../../runtime/android/NexaDevState.kt");
+    let evaluator = state
+        .split_once(
+            "fun evaluate(raw: Any?, locals: Map<String, Any>, scope: String = \"app\"): Any {",
+        )
+        .expect("Android expression evaluator")
+        .1
+        .split_once("internal fun expressionProgram(")
+        .expect("end of Android expression evaluator")
+        .0;
+
+    assert!(evaluator.contains("Looper.myLooper() != Looper.getMainLooper()"));
+    assert!(evaluator.contains("return evaluateLegacy(raw, locals, scope)"));
+    assert!(
+        evaluator.find("Looper.myLooper() != Looper.getMainLooper()")
+            < evaluator.find("expressionProgram(expression)")
+    );
+}
+
+#[test]
+fn ios_synchronous_function_frames_are_reused_and_invalidated_on_reload() {
+    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let locals = include_str!("../../../runtime/ios/NexaDevProgram.swift");
+    let dispatcher = state
+        .split_once("func invokeProgramFunctionSynchronously(")
+        .expect("synchronous function dispatcher")
+        .1
+        .split_once("func screen(named name: String)")
+        .expect("end of synchronous function dispatcher")
+        .0;
+    let registry_install = state
+        .split_once("private func installFunctionRegistry(")
+        .expect("function registry installation")
+        .1
+        .split_once("private func clearExpressionPrograms(")
+        .expect("end of function registry installation")
+        .0;
+
+    assert!(
+        state.contains("private var synchronousFunctionFrames: [String: NexaDevProgramLocals]")
+    );
+    assert!(dispatcher.contains("if let cached = synchronousFunctionFrames[name]"));
+    assert!(dispatcher.contains("frame: frame"));
+    assert!(registry_install.contains("synchronousFunctionFrames.removeAll("));
+    assert!(state.contains("synchronousFunctionFrames.removeValue(forKey: name)"));
+    assert!(locals.contains("func rebind(parent: NexaDevProgramLocals)"));
+}
+
+#[test]
+fn ios_state_updates_skip_deep_collection_equality() {
+    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let set_value = state
+        .split_once("func setValue(_ name: String, value: Any, scope: String)")
+        .expect("state setter")
+        .1
+        .split_once("func runtimeTrace(_ event: String)")
+        .expect("end of state setter")
+        .0;
+
+    assert!(set_value.contains("valuesAreEqualWithoutTraversingCollections(current, value)"));
+    assert!(set_value.contains("!(current is NSArray)"));
+    assert!(set_value.contains("!(current is NSDictionary)"));
+    assert!(set_value.contains("current.isEqual(next)"));
+}
+
+#[test]
+fn ios_dev_struct_values_use_indexed_layouts_and_keep_dictionary_bridges() {
+    let program = include_str!("../../../runtime/ios/NexaDevProgram.swift");
+    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let codec = include_str!("../../../runtime/ios/NexaDevValueCodec.swift");
+
+    assert!(program.contains("final class NexaDevStructLayout"));
+    assert!(program.contains("struct NexaDevStructRecord: CustomStringConvertible"));
+    assert!(program.contains("return NexaDevStructRecord(layout: layout, values: values)"));
+    assert!(program.contains("record.value(at: cachedIndex)"));
+    assert!(program.contains("cachedLayout === record.layout"));
+    assert!(program.contains("if let slot = slots[name] { return .local(slot) }"));
+    assert!(program.contains("NexaDevProgramArgumentBuffer(capacity: arguments.count)"));
+    assert!(state.contains("if let record = base as? NexaDevStructRecord"));
+    assert!(codec.contains("static func structField(_ name: String, in value: Any)"));
+    assert!(codec.contains("structField(name, in: value)"));
+    assert!(codec.contains("structField(name, in: raw)"));
+}
+
+#[test]
+fn ios_collection_transforms_do_not_hash_arrays_as_sets() {
+    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let marker = shared_semantic_marker(state, "case \"CollectionTransform\":");
+    let transforms = state
+        .match_indices(&marker)
+        .map(|(index, _)| &state[index..])
+        .collect::<Vec<_>>();
+    assert_eq!(transforms.len(), 2, "sync and async collection evaluators");
+
+    for transform in transforms {
+        let array_check = transform
+            .find("if let arrayItems = collectionValue as? [Any]")
+            .expect("take the native array path first");
+        let set_conversion = transform
+            .find("NexaDevValueCodec.asSet(collectionValue)")
+            .expect("retain set support as a fallback");
+        assert!(
+            array_check < set_conversion,
+            "arrays must bypass set hashing"
+        );
+    }
+}
+
+#[test]
+fn ios_collection_transform_compiles_closure_once_before_iteration() {
+    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
+    let transform = state
+        .rsplit_once(&shared_semantic_marker(
+            state,
+            "case \"CollectionTransform\":",
+        ))
+        .expect("async collection transform evaluator")
+        .1;
+
+    let compile = transform
+        .find("NexaDevExpressionProgram.compile(body, slots: closureSlots)")
+        .expect("compile the closure once per collection update");
+    let apply = transform
+        .find("func apply(")
+        .expect("closure application loop");
+    let evaluate = transform
+        .find("bodyProgram.evaluateSynchronously(")
+        .expect("execute supported closures synchronously");
+    assert!(
+        compile < apply,
+        "closure compilation must be outside item iteration"
+    );
+    assert!(
+        apply < evaluate,
+        "compiled program must be reused by item application"
+    );
+    assert!(transform.contains("bodyProgram?.canEvaluateSynchronously("));
 }

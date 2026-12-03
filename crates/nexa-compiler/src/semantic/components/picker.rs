@@ -39,7 +39,15 @@ pub(super) fn lower_picker_component(
     );
     let label = args
         .remove("label")
-        .map(|value| lower_expr(&value, Some(&Type::String), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_property_expr(
+                &value,
+                &Type::String,
+                "String",
+                "Picker label",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?
         .map(|value| localize_ui_text(value, comment.clone()));
     let tint = args

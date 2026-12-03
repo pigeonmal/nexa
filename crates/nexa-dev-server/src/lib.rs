@@ -1,7 +1,7 @@
 //! Authenticated loopback WebSocket server for Nexa development sessions.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -10,10 +10,10 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use nexa_dev_ir::{DevModule, JsonPatchKind, JsonPatchOperation};
+use nexa_dev_ir::{DevDeltaOperation, DevProgram, JsonPatchKind};
 use nexa_dev_protocol::{
     ClientMessage, Diagnostic, EditorRequest, PROTOCOL_VERSION, ServerMessage, TargetPlatform,
     decode_client, encode_server,
@@ -43,14 +43,36 @@ struct ClientUpdate {
 /// previous full module again. The JSON and full-frame size are lazy because
 /// a disconnected dev session only needs to retain its latest typed module.
 struct PublishedModule {
-    module: DevModule,
+    module: DevProgram,
     json: Option<serde_json::Value>,
     full_frame_len: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct ReloadTiming {
+    detected_at: Instant,
+    compile_elapsed: Duration,
+}
+
+fn duration_percentile_ms(samples: &VecDeque<Duration>, fraction: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples
+        .iter()
+        .map(|sample| sample.as_secs_f64() * 1_000.0)
+        .collect::<Vec<_>>();
+    sorted.sort_by(f64::total_cmp);
+    let index = ((sorted.len() as f64 * fraction).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[index]
 }
 
 #[derive(Default)]
 struct SharedState {
     modules: HashMap<TargetPlatform, PublishedModule>,
+    reload_timings: HashMap<(TargetPlatform, String), ReloadTiming>,
     diagnostics: HashMap<TargetPlatform, Vec<Diagnostic>>,
     clients: HashMap<u64, Client>,
     performance_overlay_enabled: bool,
@@ -73,7 +95,7 @@ impl DevServer {
     /// Bind an ephemeral TCP port on IPv4 loopback and start serving the given
     /// platform-specific, last-known-good modules.
     pub fn bind(
-        modules: impl IntoIterator<Item = (TargetPlatform, DevModule)>,
+        modules: impl IntoIterator<Item = (TargetPlatform, DevProgram)>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .map_err(|error| format!("cannot bind Nexa dev server to loopback: {error}"))?;
@@ -193,7 +215,35 @@ impl DevServer {
 
     /// Publish a newly compiled module. The update is routed only to clients
     /// connected to the matching platform; this becomes the last-good module.
-    pub fn publish_module(&self, target: TargetPlatform, module: DevModule) -> Result<(), String> {
+    pub fn publish_module(&self, target: TargetPlatform, module: DevProgram) -> Result<(), String> {
+        self.publish_module_inner(target, module, None)
+    }
+
+    /// Publish an update with the file-event and compilation timestamps used
+    /// to correlate native acknowledgement and first-presented-frame metrics.
+    pub fn publish_module_with_timing(
+        &self,
+        target: TargetPlatform,
+        module: DevProgram,
+        detected_at: Instant,
+        compile_elapsed: Duration,
+    ) -> Result<(), String> {
+        self.publish_module_inner(
+            target,
+            module,
+            Some(ReloadTiming {
+                detected_at,
+                compile_elapsed,
+            }),
+        )
+    }
+
+    fn publish_module_inner(
+        &self,
+        target: TargetPlatform,
+        module: DevProgram,
+        reload_timing: Option<ReloadTiming>,
+    ) -> Result<(), String> {
         if module.protocol_version != nexa_dev_ir::DEV_IR_FORMAT_VERSION {
             return Err(format!(
                 "unsupported Dev IR format {}; this server supports {}",
@@ -244,6 +294,16 @@ impl DevServer {
                 && patch.font_assets.is_none()
         }) {
             return Ok(());
+        }
+        if let Some(reload_timing) = reload_timing {
+            state
+                .reload_timings
+                .insert((target, revision.clone()), reload_timing);
+            if state.reload_timings.len() > 128
+                && let Some(oldest_revision) = state.reload_timings.keys().next().cloned()
+            {
+                state.reload_timings.remove(&oldest_revision);
+            }
         }
         let patch_message = patch
             .as_ref()
@@ -455,18 +515,32 @@ fn serve_client(
             Ok(Message::Text(text)) => match decode_client(text.as_str()) {
                 Ok(ClientMessage::Hello {
                     protocol_version,
+                    dev_ir_format_version,
                     session_token: supplied_token,
                     target,
                     ..
                 }) => {
-                    let version_ok = protocol_version == PROTOCOL_VERSION;
                     let token_ok = token_matches(&session_token, &supplied_token);
-                    if version_ok && token_ok {
+                    if !token_ok {
+                        eprintln!("Nexa dev client hello rejected (token_match=false)");
+                        let _ = websocket.close(None);
+                        return;
+                    }
+                    let protocol_ok = protocol_version == PROTOCOL_VERSION;
+                    let format_ok = dev_ir_format_version
+                        == Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION);
+                    if protocol_ok && format_ok {
                         break target;
                     }
-                    eprintln!(
-                        "Nexa dev client hello rejected (protocol_match={version_ok}, token_match={token_ok})"
+                    let reason = format!(
+                        "Incompatible {target:?} dev runtime host (client protocol v{protocol_version}, Dev IR v{}; server requires protocol v{PROTOCOL_VERSION}, Dev IR v{}). Rebuild the dev host.",
+                        dev_ir_format_version
+                            .map_or_else(|| "missing".to_owned(), |v| v.to_string()),
+                        nexa_dev_ir::DEV_IR_FORMAT_VERSION
                     );
+                    eprintln!("Nexa dev client hello rejected: {reason}");
+                    let _ = send(&mut websocket, &ServerMessage::RebuildRequired { reason });
+                    let _ = websocket.flush();
                     let _ = websocket.close(None);
                     return;
                 }
@@ -563,6 +637,7 @@ fn serve_client(
     let revision = module.revision.clone();
     let welcome = ServerMessage::Welcome {
         protocol_version: PROTOCOL_VERSION,
+        dev_ir_format_version: Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION),
         revision: revision.clone(),
     };
     if send(&mut websocket, &welcome).is_err() {
@@ -579,9 +654,10 @@ fn serve_client(
         return;
     }
     let initial = ServerMessage::FullModule {
-        revision,
+        revision: revision.clone(),
         module: Box::new(module),
     };
+    let initial_sent_at = std::time::Instant::now();
     if send(&mut websocket, &initial).is_err() {
         unregister(&state, client_id);
         return;
@@ -618,6 +694,10 @@ fn serve_client(
 
     let mut pending_patch_revisions = std::collections::HashSet::new();
     let mut pending_apply_times = HashMap::new();
+    let mut pending_frame_times = HashMap::new();
+    let mut recent_reload_frames = VecDeque::with_capacity(64);
+    pending_apply_times.insert(revision.clone(), initial_sent_at);
+    pending_frame_times.insert(revision, initial_sent_at);
     while !stopping.load(Ordering::Acquire) {
         match updates_rx.recv_timeout(READ_TIMEOUT) {
             Ok(update) => {
@@ -633,6 +713,7 @@ fn serve_client(
                         pending_patch_revisions.remove(revision);
                     }
                     pending_apply_times.insert(revision.clone(), sent_at);
+                    pending_frame_times.insert(revision.clone(), sent_at);
                     println!(
                         "Nexa {} dev runtime received module {revision}.",
                         target_name(target)
@@ -664,10 +745,49 @@ fn serve_client(
                     }
                 }
                 Ok(ClientMessage::FramePresented { revision, frame_id }) => {
-                    println!(
-                        "Nexa {} dev runtime presented frame {frame_id} for {revision}.",
-                        target_name(target)
+                    let elapsed = pending_frame_times
+                        .remove(&revision)
+                        .map(|sent_at| sent_at.elapsed());
+                    let reload_timing = state.lock().ok().and_then(|shared| {
+                        shared
+                            .reload_timings
+                            .get(&(target, revision.clone()))
+                            .copied()
+                    });
+                    let delivery = elapsed.map_or_else(
+                        || "unknown".to_owned(),
+                        |duration| format!("{:.1} ms", duration.as_secs_f64() * 1_000.0),
                     );
+                    if let Some(reload_timing) = reload_timing {
+                        let event_to_frame = reload_timing.detected_at.elapsed();
+                        if elapsed.is_some() {
+                            recent_reload_frames.push_back(event_to_frame);
+                            if recent_reload_frames.len() > 64 {
+                                recent_reload_frames.pop_front();
+                            }
+                        }
+                        let rolling_percentiles = if recent_reload_frames.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " rolling-save-to-frame p50 {:.1} ms / p95 {:.1} ms over {} reloads",
+                                duration_percentile_ms(&recent_reload_frames, 0.50),
+                                duration_percentile_ms(&recent_reload_frames, 0.95),
+                                recent_reload_frames.len(),
+                            )
+                        };
+                        println!(
+                            "Nexa {} reload {revision}: first frame {frame_id}, file-event->frame {:.1} ms, compile {:.1} ms, delivery->frame {delivery}.{rolling_percentiles}",
+                            target_name(target),
+                            event_to_frame.as_secs_f64() * 1_000.0,
+                            reload_timing.compile_elapsed.as_secs_f64() * 1_000.0,
+                        );
+                    } else {
+                        println!(
+                            "Nexa {} dev runtime presented frame {frame_id} for {revision} in {delivery} after delivery.",
+                            target_name(target),
+                        );
+                    }
                 }
                 Ok(ClientMessage::RequestFullModule) => {
                     let module = state.lock().ok().and_then(|shared| {
@@ -689,7 +809,8 @@ fn serve_client(
                     if send(&mut websocket, &message).is_err() {
                         break;
                     }
-                    pending_apply_times.insert(revision, sent_at);
+                    pending_apply_times.insert(revision.clone(), sent_at);
+                    pending_frame_times.insert(revision.clone(), sent_at);
                 }
                 Ok(ClientMessage::OpenInEditor { file, line, column }) => {
                     if !file.is_empty() && line > 0 && column > 0 {
@@ -754,7 +875,7 @@ fn send<S: io::Read + io::Write>(
 
 fn apply_json_patch(
     root: &mut serde_json::Value,
-    operations: &[JsonPatchOperation],
+    operations: &[DevDeltaOperation],
 ) -> Result<(), String> {
     for operation in operations {
         let value = match operation.op {
@@ -854,4 +975,25 @@ fn token_matches(expected: &str, supplied: &str) -> bool {
         .zip(supplied.bytes())
         .fold(0u8, |difference, (left, right)| difference | (left ^ right))
         == 0
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::duration_percentile_ms;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    #[test]
+    fn reload_latency_percentiles_use_nearest_rank_samples() {
+        let samples = VecDeque::from([
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            Duration::from_millis(40),
+        ]);
+
+        assert_eq!(duration_percentile_ms(&samples, 0.50), 20.0);
+        assert_eq!(duration_percentile_ms(&samples, 0.95), 40.0);
+        assert_eq!(duration_percentile_ms(&VecDeque::new(), 0.95), 0.0);
+    }
 }

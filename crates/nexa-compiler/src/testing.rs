@@ -862,12 +862,22 @@ impl<'a> HeadlessRuntime<'a> {
                     snapshot.texts.push(label.clone());
                     let is_loading = loading
                         .as_ref()
-                        .map(|value| eval_bool(value, environment, self.functions))
+                        .map(|value| match value {
+                            nexa_ir::BoolExpression::Static(value) => Ok(*value),
+                            nexa_ir::BoolExpression::Dynamic(expr) => {
+                                eval_bool(expr, environment, self.functions)
+                            }
+                        })
                         .transpose()?
                         .unwrap_or(false);
                     let is_disabled = disabled
                         .as_ref()
-                        .map(|value| eval_bool(value, environment, self.functions))
+                        .map(|value| match value {
+                            nexa_ir::BoolExpression::Static(value) => Ok(*value),
+                            nexa_ir::BoolExpression::Dynamic(expr) => {
+                                eval_bool(expr, environment, self.functions)
+                            }
+                        })
                         .transpose()?
                         .unwrap_or(false);
                     if !is_loading && !is_disabled {
@@ -935,13 +945,32 @@ impl<'a> HeadlessRuntime<'a> {
                     if !matches!(environment.get(state), Some(Value::Float(_))) {
                         return Err(format!("Slider state `{state}` is not a Float64"));
                     }
-                    let min = match eval_expr(min, environment, self.functions, 0)? {
-                        Value::Float(value) => value,
-                        _ => return Err("Slider min is not a Float64".to_owned()),
+                    let min = match min {
+                        nexa_ir::Float64Expression::Static(value) => *value,
+                        nexa_ir::Float64Expression::Dynamic(expr) => {
+                            match eval_expr(expr, environment, self.functions, 0)? {
+                                Value::Float(value) => value,
+                                _ => return Err("Slider min is not a Float64".to_owned()),
+                            }
+                        }
                     };
-                    let max = match eval_expr(max, environment, self.functions, 0)? {
-                        Value::Float(value) => value,
-                        _ => return Err("Slider max is not a Float64".to_owned()),
+                    let max = match max {
+                        nexa_ir::Float64Expression::Static(value) => *value,
+                        nexa_ir::Float64Expression::Dynamic(expr) => {
+                            match eval_expr(expr, environment, self.functions, 0)? {
+                                Value::Float(value) => value,
+                                _ => return Err("Slider max is not a Float64".to_owned()),
+                            }
+                        }
+                    };
+                    let step = match step {
+                        nexa_ir::Float64Expression::Static(value) => *value,
+                        nexa_ir::Float64Expression::Dynamic(expr) => {
+                            match eval_expr(expr, environment, self.functions, 0)? {
+                                Value::Float(value) => value,
+                                _ => return Err("Slider step is not a Float64".to_owned()),
+                            }
+                        }
                     };
                     snapshot.controls.push((
                         instance_path.to_owned(),
@@ -949,7 +978,7 @@ impl<'a> HeadlessRuntime<'a> {
                             state: state.clone(),
                             min,
                             max,
-                            step: *step,
+                            step,
                             on_change: on_change.clone(),
                             on_editing_changed: on_editing_changed.clone(),
                         },
@@ -987,7 +1016,12 @@ impl<'a> HeadlessRuntime<'a> {
                     actions,
                     ..
                 } => {
-                    let is_disabled = eval_bool(disabled, environment, self.functions)?;
+                    let is_disabled = match disabled {
+                        nexa_ir::BoolExpression::Static(value) => *value,
+                        nexa_ir::BoolExpression::Dynamic(expr) => {
+                            eval_bool(expr, environment, self.functions)?
+                        }
+                    };
                     let text_start = snapshot.texts.len();
                     let button_start = snapshot.buttons.len();
                     self.render_nodes(
@@ -1261,6 +1295,7 @@ fn node_name(node: &Node) -> &'static str {
         | Node::ViewInsets { .. }
         | Node::SafeAreaInset { .. }
         | Node::ScrollHeader { .. }
+        | Node::SelectionScope { .. }
         | Node::Text { .. }
         | Node::ContentUnavailable { .. }
         | Node::Spacer { .. }

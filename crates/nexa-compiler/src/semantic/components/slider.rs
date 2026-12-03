@@ -24,32 +24,47 @@ pub(super) fn lower_slider_component(
     )?;
     let min_ast = take_required_arg(&mut args, &inv.name, "min", span)?;
     let max_ast = take_required_arg(&mut args, &inv.name, "max", span)?;
-    let min_literal = matches!(min_ast, ast::Expr::Number(_, _))
-        .then(|| require_f64_literal(&min_ast, "Slider min"))
-        .transpose()?;
-    let max_literal = matches!(max_ast, ast::Expr::Number(_, _))
-        .then(|| require_f64_literal(&max_ast, "Slider max"))
-        .transpose()?;
-    let min = lower_expr(
-        &min_ast,
-        Some(&Type::Numeric(NumericType::Float64)),
+    let min = super::super::properties::lower_f64_property(
+        min_ast,
+        "Slider min",
+        true,
+        false,
         &cx.exprs(false),
     )?;
-    let max = lower_expr(
-        &max_ast,
-        Some(&Type::Numeric(NumericType::Float64)),
+    let max = super::super::properties::lower_f64_property(
+        max_ast,
+        "Slider max",
+        true,
+        false,
         &cx.exprs(false),
     )?;
     let step = args
         .remove("step")
-        .map(|step| require_f64_literal(&step, "Slider step"))
+        .map(|step| {
+            super::super::properties::lower_f64_property(
+                step,
+                "Slider step",
+                false,
+                false,
+                &cx.exprs(false),
+            )
+        })
         .transpose()?
-        .unwrap_or(0.0);
-    let show_step_indicators = optional_bool(
-        args.remove("showStepIndicators"),
-        true,
-        "Slider showStepIndicators",
-    )?;
+        .unwrap_or(nexa_ir::Float64Expression::Static(0.0));
+    let min_literal = min.as_static().copied();
+    let max_literal = max.as_static().copied();
+    let step_literal = step.as_static().copied();
+    let show_step_indicators = args
+        .remove("showStepIndicators")
+        .map(|expr| {
+            super::super::properties::lower_bool_property(
+                expr,
+                "Slider showStepIndicators",
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?
+        .unwrap_or(nexa_ir::BoolExpression::Static(true));
     let tint = args
         .remove("tint")
         .map(|value| lower_color_expression(value, "Slider tint", cx))
@@ -62,32 +77,63 @@ pub(super) fn lower_slider_component(
         .remove("thumbColor")
         .map(|value| lower_color_expression(value, "Slider thumbColor", cx))
         .transpose()?;
-    let track_height = optional_dimension(
-        args.remove("trackHeight"),
-        "Slider trackHeight",
-        None,
-        cx.themes,
-    )?;
-    let thumb_size = optional_dimension(
-        args.remove("thumbSize"),
-        "Slider thumbSize",
-        None,
-        cx.themes,
-    )?;
-    let hit_slop = optional_dimension(args.remove("hitSlop"), "Slider hitSlop", None, cx.themes)?;
+    let track_height = args
+        .remove("trackHeight")
+        .map(|expr| {
+            super::super::properties::lower_number_property(
+                expr,
+                "Slider trackHeight",
+                false,
+                Some((
+                    0.0001,
+                    f32::INFINITY,
+                    "Slider trackHeight and thumbSize must be positive, and hitSlop cannot be negative",
+                )),
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
+    let thumb_size = args
+        .remove("thumbSize")
+        .map(|expr| {
+            super::super::properties::lower_number_property(
+                expr,
+                "Slider thumbSize",
+                false,
+                Some((
+                    0.0001,
+                    f32::INFINITY,
+                    "Slider trackHeight and thumbSize must be positive, and hitSlop cannot be negative",
+                )),
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
+    let hit_slop = args
+        .remove("hitSlop")
+        .map(|expr| {
+            super::super::properties::lower_number_property(
+                expr,
+                "Slider hitSlop",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     if min_literal
         .zip(max_literal)
         .is_some_and(|(min, max)| min >= max)
     {
         return Err(CompileError::new(span, "Slider min must be less than max"));
     }
-    if step < 0.0 {
+    if step_literal.is_some_and(|s| s < 0.0) {
         return Err(CompileError::new(
             span,
             "Slider step cannot be negative; use 0.0 for continuous values",
         ));
     }
-    if let Some((min, max)) = min_literal.zip(max_literal)
+    if let (Some((min, max)), Some(step)) = (min_literal.zip(max_literal), step_literal)
         && step > 0.0
     {
         let intervals = (max - min) / step;
@@ -112,15 +158,6 @@ pub(super) fn lower_slider_component(
         return Err(CompileError::new(
             span,
             "Slider min and max must fit the native Android Float range",
-        ));
-    }
-    if track_height.is_some_and(|value| value <= 0.0)
-        || thumb_size.is_some_and(|value| value <= 0.0)
-        || hit_slop.is_some_and(|value| value < 0.0)
-    {
-        return Err(CompileError::new(
-            span,
-            "Slider trackHeight and thumbSize must be positive, and hitSlop cannot be negative",
         ));
     }
     let on_change = lower_slider_event(

@@ -1758,6 +1758,10 @@ const STACK_ARGUMENTS: &[ArgSchema] = &[
 pub const FASTLIST_SOURCE_KEYS: &[&str] = &["count", "sections"];
 /// FastList row-key option, consumed by the same dedicated source reader.
 pub const FASTLIST_KEY_OPTION: &str = "key";
+/// Current named options for AppBottomBar tab entries.
+pub const BOTTOM_BAR_TAB_ARGUMENTS: &[&str] =
+    &["index", "label", "comment", "icon", "badge", "role"];
+
 /// Accessibility options shared by visual built-ins, custom component calls,
 /// and qualified native plugin components.
 pub const ACCESSIBILITY_ARGUMENTS: &[&str] = &[

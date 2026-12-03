@@ -189,7 +189,7 @@ fn form_padding_and_margin_keep_their_authored_values_on_both_targets() {
         "{swift}"
     );
     assert!(
-        swift.contains("margin: EdgeInsets(top: max(0, CGFloat(Double(4)))"),
+        swift.contains("margin: EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0)"),
         "{swift}"
     );
     assert!(swift.contains("firstChildIsSection: true"), "{swift}");

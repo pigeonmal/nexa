@@ -129,10 +129,10 @@ fn animated_layout_geometry_is_lowered_for_both_native_backends() {
     let json = serde_json::to_value(dev_module).expect("serialize geometry Dev IR");
     let style = &json["module"]["body"][1]["Layout"]["style"];
     assert_eq!(
-        style["corner_radius_expression"]["Arithmetic"]["op"],
+        style["corner_radius"]["Dynamic"]["Arithmetic"]["op"],
         "Multiply"
     );
-    assert!(style["effects"]["offset_y_expression"].is_object());
+    assert!(style["effects"]["offset_y"]["Dynamic"].is_object());
 }
 
 #[test]
@@ -316,12 +316,12 @@ fn segmented_control_visual_parameters_survive_dev_ir_serialization() {
     assert_eq!(node["background"]["Static"]["Static"]["red"], 233);
     assert_eq!(node["selected_text_color"]["Static"]["Static"]["red"], 23);
     assert_eq!(node["text_color"]["Static"]["Static"]["red"], 104);
-    assert_eq!(node["font_size"], 14.0);
+    assert_eq!(node["font_size"]["Static"], 14.0);
     assert_eq!(node["font_weight"], "Bold");
-    assert_eq!(node["height"], 36.0);
-    assert_eq!(node["corner_radius"], 18.0);
+    assert_eq!(node["height"]["Static"], 36.0);
+    assert_eq!(node["corner_radius"]["Static"], 18.0);
     assert_eq!(node["border_color"]["Static"]["Static"]["red"], 210);
-    assert_eq!(node["border_width"], 1.0);
+    assert_eq!(node["border_width"]["Static"], 1.0);
 }
 
 #[test]

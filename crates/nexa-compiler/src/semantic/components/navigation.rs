@@ -64,7 +64,13 @@ pub(super) fn lower_navigation_title_component(
     let subtitle = args
         .remove("subtitle")
         .map(|expr| {
-            let lowered = lower_expr(&expr, Some(&Type::String), &cx.exprs(false))?;
+            let lowered = super::super::properties::lower_property_expr(
+                &expr,
+                &Type::String,
+                "String",
+                "NavigationTitle subtitle",
+                &cx.exprs(false),
+            )?;
             Ok(localize_ui_text(lowered, None))
         })
         .transpose()?;
@@ -116,7 +122,13 @@ pub(super) fn lower_navigation_title_component(
     let search_prompt = args
         .remove("searchPrompt")
         .map(|expr| {
-            let lowered = lower_expr(&expr, Some(&Type::String), &cx.exprs(false))?;
+            let lowered = super::super::properties::lower_property_expr(
+                &expr,
+                &Type::String,
+                "String",
+                "NavigationTitle searchPrompt",
+                &cx.exprs(false),
+            )?;
             Ok(localize_ui_text(lowered, None))
         })
         .transpose()?;
@@ -126,15 +138,27 @@ pub(super) fn lower_navigation_title_component(
             "NavigationTitle `searchPrompt` requires `searchable` text state",
         ));
     }
-    let hide_back_button = optional_bool(
-        args.remove("hideBackButton"),
-        false,
-        "NavigationTitle hideBackButton",
-    )?;
+    let hide_back_button = args
+        .remove("hideBackButton")
+        .map(|expr| {
+            super::super::properties::lower_bool_property(
+                expr,
+                "NavigationTitle hideBackButton",
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?
+        .unwrap_or(nexa_ir::BoolExpression::Static(false));
     let back_title = args
         .remove("backTitle")
         .map(|expr| {
-            let lowered = lower_expr(&expr, Some(&Type::String), &cx.exprs(false))?;
+            let lowered = super::super::properties::lower_property_expr(
+                &expr,
+                &Type::String,
+                "String",
+                "NavigationTitle backTitle",
+                &cx.exprs(false),
+            )?;
             Ok(localize_ui_text(lowered, None))
         })
         .transpose()?;
@@ -356,7 +380,13 @@ pub(super) fn lower_navigation_link_component(
         }
     })?;
     let guard = guard
-        .map(|guard| lower_expr(&guard, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|guard| {
+            super::super::properties::lower_bool_property(
+                guard,
+                "NavigationLink when",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let lowered_children = lower_nodes(children, &child_cx)?;
     Ok(Node::NavigationLink {
@@ -383,7 +413,13 @@ pub(super) fn lower_link_component(
         ast::ChildBody::Nodes(children) => children,
         _ => return Err(child_mismatch(span)),
     };
-    let lowered_url = lower_expr(&url, Some(&Type::String), &cx.exprs(false))?;
+    let lowered_url = super::super::properties::lower_property_expr(
+        &url,
+        &Type::String,
+        "String",
+        "Link url",
+        &cx.exprs(false),
+    )?;
     if let ast::Expr::String(value, _) = &url
         && !is_link_url(value)
     {

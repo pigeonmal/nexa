@@ -1028,21 +1028,21 @@ struct NexaTextStyle {
         return style
     }
 
-    func withStrikethrough() -> Self {
+    func withStrikethrough(_ active: Bool = true) -> Self {
         var style = self
-        style.strikethrough = true
+        style.strikethrough = active
         return style
     }
 
-    func withItalic() -> Self {
+    func withItalic(_ active: Bool = true) -> Self {
         var style = self
-        style.italic = true
+        style.italic = active
         return style
     }
 
-    func withUnderline() -> Self {
+    func withUnderline(_ active: Bool = true) -> Self {
         var style = self
-        style.underline = true
+        style.underline = active
         return style
     }
 
@@ -6049,7 +6049,7 @@ mod tests {
         assert!(!dev_runtime.contains("NexaDevSafeAreaEdgePadding"));
         assert!(!dev_runtime.contains("NexaDevSafeAreaPaddingPrimitive"));
         let dev_renderer = include_str!("../../../../runtime/ios/NexaDevRenderer.swift");
-        assert!(dev_renderer.contains("case \"ViewInsets\":"));
+        assert!(dev_renderer.contains("case NexaDevNodeKind.viewInsets:"));
         assert!(dev_renderer.contains(".environment(\\.nexaEdgeToEdgeRoot, true)"));
 
         let dev_safe_area_inset = dev_runtime
@@ -6193,11 +6193,11 @@ mod tests {
             ".scrollDisabled(!scrollEnabled)\n        .ignoresSafeArea(.container, edges: .all)"
         ));
         let form_insets_dispatch = dev_renderer
-            .split("case \"ViewInsets\":")
+            .split("case NexaDevNodeKind.viewInsets:")
             .nth(1)
-            .and_then(|source| source.split("case \"SafeAreaInset\":").next())
+            .and_then(|source| source.split("case NexaDevNodeKind.safeAreaInset:").next())
             .unwrap_or_default();
-        assert!(form_insets_dispatch.contains("taggedChild[\"Form\"] != nil"));
+        assert!(form_insets_dispatch.contains("taggedChild[NexaDevNodeKind.form] != nil"));
         assert!(form_insets_dispatch.contains("formContentPadding: padding"));
         assert!(form_insets_dispatch.contains("formMargin: margin"));
         assert!(dev_renderer.contains("firstFormSection: firstChildIsSection"));
@@ -6511,8 +6511,8 @@ mod tests {
                 background_color: customized.then(|| color(0, 0, 255)),
                 picker_background_color: customized.then(|| color(0, 0, 0)),
                 border_color: customized.then(|| color(255, 255, 255)),
-                border_width: customized.then_some(2.0),
-                corner_radius: customized.then_some(16.0),
+                border_width: customized.then_some(nexa_ir::NumberExpression::Static(2.0)),
+                corner_radius: customized.then_some(nexa_ir::NumberExpression::Static(16.0)),
                 locale: None,
                 time_zone: None,
                 is_24_hour: None,
@@ -7171,7 +7171,7 @@ mod tests {
             body: vec![Node::Toolbar {
                 placement: nexa_ir::ToolbarPlacement::Trailing,
                 children: vec![Node::Pressable {
-                    disabled: Expr::Bool(true),
+                    disabled: nexa_ir::BoolExpression::Static(true),
                     haptic: None,
                     fill_max_size: false,
                     children: vec![Node::Text {
@@ -7180,10 +7180,7 @@ mod tests {
                     }],
                     actions: Vec::new(),
                     double_tap_actions: Vec::new(),
-                    long_press_duration_ms: Expr::Number {
-                        raw: "500".to_owned(),
-                        ty: NumericType::Int32,
-                    },
+                    long_press_duration_ms: nexa_ir::IntExpression::Static(500),
                     long_press_actions: Vec::new(),
                     context_menu: vec![
                         Node::Button {
@@ -7403,7 +7400,7 @@ mod tests {
                         swipe_actions: None,
                         sticky_header: None,
                         refresh: None,
-                        gap: 0.0,
+                        gap: 0.0.into(),
                         scroll_enabled: None,
                     },
                 }),
@@ -7591,7 +7588,10 @@ mod tests {
                         on_move: Some(FastListMove {
                             from: "from".to_owned(),
                             to: "to".to_owned(),
-                            enabled: Expr::State("moveEnabled".to_owned(), Type::Bool),
+                            enabled: nexa_ir::BoolExpression::Dynamic(Box::new(Expr::State(
+                                "moveEnabled".to_owned(),
+                                Type::Bool,
+                            ))),
                             actions: Vec::new(),
                         }),
                         swipe_actions: Some(FastListSwipeActions {
@@ -7612,7 +7612,7 @@ mod tests {
                         }),
                         sticky_header: None,
                         refresh: None,
-                        gap: 0.0,
+                        gap: 0.0.into(),
                         scroll_enabled: None,
                     },
                 }),
@@ -7687,7 +7687,7 @@ mod tests {
         let ListPlan::Items { common, .. } = plan.as_mut() else {
             panic!("expected the items-backed FastList plan");
         };
-        common.scroll_enabled = Some(Expr::Bool(false));
+        common.scroll_enabled = Some(nexa_ir::BoolExpression::Static(false));
         let disabled_swift = generate(&disabled_module);
         assert!(disabled_swift.contains("scrollEnabled: false"));
         assert!(disabled_swift.contains(".scrollDisabled(!scrollEnabled)"));
@@ -7723,7 +7723,7 @@ mod tests {
             hide_horizontal_scrollbar: common.hide_horizontal_scrollbar,
             hide_vertical_scrollbar: common.hide_vertical_scrollbar,
             item_extent: common.item_extent,
-            gap: common.gap,
+            gap: common.gap.clone(),
             scroll_enabled: common.scroll_enabled.clone(),
             index: common.index.clone(),
             component_ref: common.component_ref.clone(),
@@ -7817,7 +7817,7 @@ mod tests {
                         alignment: None,
                         searchable: None,
                         search_prompt: None,
-                        hide_back_button: false,
+                        hide_back_button: false.into(),
                         back_title: None,
                         background: None,
                         tint: None,
@@ -7979,12 +7979,10 @@ mod tests {
             minimize_on_scroll: false,
             tabs: vec![BottomBarTab {
                 index: 0,
-                label: "Home".to_owned(),
-                label_expr: None,
+                label: "Home".to_owned().into(),
                 comment: None,
                 icon: None,
                 badge: None,
-                badge_expr: None,
                 role: None,
                 navigation_title: Some(nexa_ir::NavigationTitleConfig {
                     title: Some(Expr::String("Home".to_owned())),
@@ -7993,7 +7991,7 @@ mod tests {
                     alignment: None,
                     searchable: None,
                     search_prompt: None,
-                    hide_back_button: false,
+                    hide_back_button: false.into(),
                     back_title: None,
                     background: None,
                     tint: None,
@@ -8122,7 +8120,7 @@ mod tests {
                 alignment: None,
                 searchable: None,
                 search_prompt: None,
-                hide_back_button: false,
+                hide_back_button: false.into(),
                 back_title: None,
                 background: None,
                 tint: None,
@@ -8162,7 +8160,7 @@ mod tests {
             components: Vec::new(),
             body: vec![Node::Layout {
                 kind: LayoutKind::Column,
-                gap: 0.0,
+                gap: nexa_ir::NumberExpression::Static(0.0),
                 style: ViewStyle {
                     animation: Some(AnimationSpec::Spring {
                         response: 0.35,
@@ -8428,7 +8426,7 @@ mod tests {
             screens: Vec::new(),
             components: Vec::new(),
             body: vec![Node::Pressable {
-                disabled: Expr::Bool(false),
+                disabled: nexa_ir::BoolExpression::Static(false),
                 haptic: None,
                 fill_max_size: true,
                 children: vec![Node::Text {
@@ -8443,10 +8441,7 @@ mod tests {
                         ty: NumericType::Int32,
                     },
                 }],
-                long_press_duration_ms: Expr::Number {
-                    raw: "500".to_owned(),
-                    ty: NumericType::Int32,
-                },
+                long_press_duration_ms: nexa_ir::IntExpression::Static(500),
                 long_press_actions: Vec::new(),
                 context_menu: Vec::new(),
                 drag_parameters: Vec::new(),
@@ -8570,7 +8565,7 @@ mod tests {
             screens: Vec::new(),
             components: Vec::new(),
             body: vec![Node::Pressable {
-                disabled: Expr::Bool(false),
+                disabled: nexa_ir::BoolExpression::Static(false),
                 haptic: None,
                 fill_max_size: false,
                 children: vec![Node::Text {
@@ -8579,10 +8574,7 @@ mod tests {
                 }],
                 actions: Vec::new(),
                 double_tap_actions: Vec::new(),
-                long_press_duration_ms: Expr::Number {
-                    raw: "500".to_owned(),
-                    ty: NumericType::Int32,
-                },
+                long_press_duration_ms: nexa_ir::IntExpression::Static(500),
                 long_press_actions: Vec::new(),
                 context_menu: Vec::new(),
                 drag_parameters: vec![
@@ -8658,7 +8650,7 @@ mod tests {
             screens: Vec::new(),
             components: Vec::new(),
             body: vec![Node::Pressable {
-                disabled: Expr::Bool(false),
+                disabled: nexa_ir::BoolExpression::Static(false),
                 haptic: None,
                 fill_max_size: false,
                 children: vec![Node::Text {
@@ -8667,10 +8659,7 @@ mod tests {
                 }],
                 actions: Vec::new(),
                 double_tap_actions: Vec::new(),
-                long_press_duration_ms: Expr::Number {
-                    raw: "500".to_owned(),
-                    ty: NumericType::Int32,
-                },
+                long_press_duration_ms: nexa_ir::IntExpression::Static(500),
                 long_press_actions: Vec::new(),
                 context_menu: Vec::new(),
                 drag_parameters: Vec::new(),
@@ -8921,7 +8910,7 @@ mod tests {
                         alignment: None,
                         searchable: None,
                         search_prompt: None,
-                        hide_back_button: false,
+                        hide_back_button: false.into(),
                         back_title: None,
                         background: None,
                         tint: None,
@@ -8974,7 +8963,7 @@ mod tests {
                         alignment: None,
                         searchable: None,
                         search_prompt: None,
-                        hide_back_button: false,
+                        hide_back_button: false.into(),
                         back_title: None,
                         background: None,
                         tint: None,

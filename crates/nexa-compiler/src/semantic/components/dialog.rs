@@ -17,11 +17,23 @@ pub(super) fn lower_dialog_component(
     let message = take_required_arg(&mut args, &inv.name, "message", span)?;
     let state = require_mutable_binding(&is_presented, &Type::Bool, symbols, span, "Dialog")?;
     let title = localize_ui_text(
-        lower_expr(&title, Some(&Type::String), &cx.exprs(false))?,
+        super::super::properties::lower_property_expr(
+            &title,
+            &Type::String,
+            "String",
+            "Dialog title",
+            &cx.exprs(false),
+        )?,
         comment.clone(),
     );
     let message = localize_ui_text(
-        lower_expr(&message, Some(&Type::String), &cx.exprs(false))?,
+        super::super::properties::lower_property_expr(
+            &message,
+            &Type::String,
+            "String",
+            "Dialog message",
+            &cx.exprs(false),
+        )?,
         comment.clone(),
     );
     let children = match inv.children {

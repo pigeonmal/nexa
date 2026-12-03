@@ -42,33 +42,25 @@ pub(super) fn lower_pressable_component(
     let (long_press_duration_ms, long_press_actions) =
         match take_modifier_decl(&mut modifiers, "onLongPress") {
             Some(modifier) => {
-                let duration = modifier.arguments.get("durationMs");
+                let duration = modifier.arguments.get("durationMs").cloned();
                 let duration = duration
                     .map(|value| {
-                        lower_expr(
+                        super::super::properties::lower_int_property(
                             value,
-                            Some(&Type::Numeric(NumericType::Int32)),
+                            ".onLongPress durationMs",
+                            Some((1, "`.onLongPress` durationMs must be a positive integer")),
                             &cx.exprs(false),
                         )
                     })
                     .transpose()?
-                    .unwrap_or(Expr::Number {
-                        raw: "500".to_owned(),
-                        ty: NumericType::Int32,
-                    });
+                    .unwrap_or(nexa_ir::IntExpression::Static(500));
                 let actions = match modifier.body {
                     ast::ModifierBody::Actions(actions) => actions,
                     _ => return Err(child_mismatch(span)),
                 };
                 (duration, actions)
             }
-            None => (
-                Expr::Number {
-                    raw: "500".to_owned(),
-                    ty: NumericType::Int32,
-                },
-                Vec::new(),
-            ),
+            None => (nexa_ir::IntExpression::Static(500), Vec::new()),
         };
     let context_menu = take_modifier_nodes(&mut modifiers, span, "contextMenu")?;
     let double_tap_actions = match take_modifier(&mut modifiers, "onDoubleTap") {
@@ -148,9 +140,15 @@ pub(super) fn lower_pressable_component(
         );
     }
     let disabled = disabled
-        .map(|value| lower_expr(&value, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_bool_property(
+                value,
+                "Pressable disabled",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?
-        .unwrap_or(Expr::Bool(false));
+        .unwrap_or(nexa_ir::BoolExpression::Static(false));
     let haptic = lower_haptic(haptic)?;
     let lowered_children = lower_nodes(children, &child_cx)?;
     let context_menu = context_menu

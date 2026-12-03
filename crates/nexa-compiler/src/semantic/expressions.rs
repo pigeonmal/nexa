@@ -3399,22 +3399,17 @@ pub(super) fn lower_icon_constructor(
                     description = Some(text.clone());
                 }
                 "size" => {
-                    let ast::Expr::Number(raw, number_span) = value else {
-                        return Err(CompileError::new(
-                            value.span(),
-                            "Icon size must be a numeric literal",
-                        ));
-                    };
-                    let parsed = raw
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|number| number.is_finite() && *number > 0.0 && *number <= 512.0)
-                        .ok_or_else(|| {
-                            CompileError::new(
-                                *number_span,
-                                "Icon size must be positive and no greater than 512",
-                            )
-                        })?;
+                    let parsed = super::properties::lower_number_property(
+                        value.clone(),
+                        "Icon size",
+                        false,
+                        Some((
+                            0.0001,
+                            512.0,
+                            "Icon size must be positive and no greater than 512",
+                        )),
+                        ctx,
+                    )?;
                     size = Some(parsed);
                 }
                 "color" => {
@@ -3447,15 +3442,28 @@ pub(super) fn lower_icon_constructor(
         if let Some(description) = description {
             spec.description = Some(description);
         }
-        if let Some(size) = size {
-            spec.size = Some(size);
-        }
+        let dynamic_size = match size {
+            Some(nexa_ir::NumberExpression::Static(fixed)) => {
+                spec.size = Some(fixed);
+                None
+            }
+            dynamic => dynamic,
+        };
         if let Some(color) = color {
             spec.color = Some(color);
             spec.layer_colors.clear();
         } else if !layer_colors.is_empty() {
             spec.layer_colors = layer_colors;
             spec.color = None;
+        }
+        if let Some(dynamic_size) = dynamic_size {
+            return Ok(Expr::IconWith {
+                base: Box::new(Expr::Icon(spec)),
+                description: None,
+                size: Some(dynamic_size),
+                color: None,
+                layer_colors: Vec::new(),
+            });
         }
         return Ok(Expr::Icon(spec));
     }

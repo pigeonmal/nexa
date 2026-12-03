@@ -21,13 +21,19 @@ pub(super) fn lower_keyboard_aware_component(
         false,
         "KeyboardAware hideVerticalScrollbar",
     )?;
-    let focused_input_offset = optional_dimension(
-        args.remove("focusedInputOffset"),
-        "KeyboardAware focusedInputOffset",
-        None,
-        cx.themes,
-    )?
-    .unwrap_or(0.0);
+    let focused_input_offset = args
+        .remove("focusedInputOffset")
+        .map(|expr| {
+            super::super::properties::lower_number_property(
+                expr,
+                "KeyboardAware focusedInputOffset",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?
+        .unwrap_or(NumberExpression::Static(0.0));
     let mut modifiers = inv.modifiers;
     let on_show = lower_keyboard_event_handler(
         take_modifier(&mut modifiers, "onShow"),

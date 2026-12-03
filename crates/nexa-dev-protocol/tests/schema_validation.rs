@@ -31,6 +31,10 @@ fn dev_ir_schema_fixture_matches_rust_protocol_and_native_runtimes() {
         nexa_dev_ir::DEV_IR_FORMAT_VERSION,
         "schema dev_ir_format_version matches Rust DEV_IR_FORMAT_VERSION"
     );
+    assert_eq!(
+        schema["keys"]["identity"]["path"],
+        nexa_dev_ir::STABLE_IDENTITY_PATH_KEY
+    );
     for key in ["focused_input_offset", "toolbar", "on_show", "on_hide"] {
         assert_eq!(
             schema["keys"]["keyboard_aware"][key], key,
@@ -88,7 +92,20 @@ fn dev_ir_schema_fixture_matches_rust_protocol_and_native_runtimes() {
     let swift_template = fs::read_to_string(&swift_schema_path).expect("read NexaDevSchema.swift");
     assert!(swift_template.contains(nexa_dev_protocol::PROTOCOL_VERSION_TOKEN));
     assert!(swift_template.contains(nexa_dev_ir::DEV_IR_FORMAT_VERSION_TOKEN));
+    assert!(swift_template.contains(nexa_dev_ir::STABLE_IDENTITY_PATH_TOKEN));
     let swift_code = nexa_dev_protocol::render_runtime_schema(&swift_template);
+    assert!(swift_code.contains("static let path = \"path\""));
+    for group in nexa_ir::ChildGroupKind::ALL {
+        assert!(
+            swift_code.contains(&format!(
+                "static let {} = \"{}\"",
+                group.swift_name(),
+                group.wire_name()
+            )),
+            "Swift schema contains child group {}",
+            group.wire_name()
+        );
+    }
 
     assert!(
         swift_code.contains(&format!("protocolVersion: Int = {protocol_version}")),
@@ -118,7 +135,20 @@ fn dev_ir_schema_fixture_matches_rust_protocol_and_native_runtimes() {
     let kotlin_template = fs::read_to_string(&kotlin_schema_path).expect("read NexaDevSchema.kt");
     assert!(kotlin_template.contains(nexa_dev_protocol::PROTOCOL_VERSION_TOKEN));
     assert!(kotlin_template.contains(nexa_dev_ir::DEV_IR_FORMAT_VERSION_TOKEN));
+    assert!(kotlin_template.contains(nexa_dev_ir::STABLE_IDENTITY_PATH_TOKEN));
     let kotlin_code = nexa_dev_protocol::render_runtime_schema(&kotlin_template);
+    assert!(kotlin_code.contains("const val PATH = \"path\""));
+    for group in nexa_ir::ChildGroupKind::ALL {
+        assert!(
+            kotlin_code.contains(&format!(
+                "const val {} = \"{}\"",
+                group.kotlin_name(),
+                group.wire_name()
+            )),
+            "Kotlin schema contains child group {}",
+            group.wire_name()
+        );
+    }
 
     assert!(
         kotlin_code.contains(&format!("PROTOCOL_VERSION: Int = {protocol_version}")),
@@ -159,6 +189,45 @@ fn dev_ir_schema_fixture_matches_rust_protocol_and_native_runtimes() {
             kotlin_code.contains(kind),
             "Kotlin schema defines node kind {kind}"
         );
+    }
+
+    // The Rust IR catalog is exhaustive and generates the native kind tables.
+    // This catches newly added IR variants before either DevRuntime can decode
+    // them, even when the compatibility fixture only lists its older subset.
+    for kind in nexa_ir::ui_semantics::NodeKind::ALL {
+        let wire_name = kind.wire_name();
+        assert!(swift_code.contains(&format!("= \"{wire_name}\"")));
+        assert!(kotlin_code.contains(&format!("= \"{wire_name}\"")));
+    }
+    for kind in nexa_ir::ui_semantics::ActionKind::ALL {
+        let wire_name = kind.wire_name();
+        assert!(swift_code.contains(&format!("= \"{wire_name}\"")));
+        assert!(kotlin_code.contains(&format!("= \"{wire_name}\"")));
+    }
+    for kind in nexa_ir::ui_semantics::ExprKind::ALL {
+        let wire_name = kind.wire_name();
+        assert!(swift_code.contains(&format!("= \"{wire_name}\"")));
+        assert!(kotlin_code.contains(&format!("= \"{wire_name}\"")));
+    }
+    for kind in nexa_ir::ui_semantics::CollectionMutationKind::ALL {
+        let wire_name = kind.wire_name();
+        assert!(swift_code.contains(&format!("= \"{wire_name}\"")));
+        assert!(kotlin_code.contains(&format!("= \"{wire_name}\"")));
+    }
+    for kind in nexa_ir::ui_semantics::CollectionTransformKind::ALL {
+        let wire_name = kind.wire_name();
+        assert!(swift_code.contains(&format!("= \"{wire_name}\"")));
+        assert!(kotlin_code.contains(&format!("= \"{wire_name}\"")));
+    }
+    for kind in nexa_ir::ui_semantics::ArithmeticOperationKind::ALL {
+        let wire_name = kind.wire_name();
+        assert!(swift_code.contains(&format!("= \"{wire_name}\"")));
+        assert!(kotlin_code.contains(&format!("= \"{wire_name}\"")));
+    }
+    for kind in nexa_ir::ui_semantics::BinaryOperationKind::ALL {
+        let wire_name = kind.wire_name();
+        assert!(swift_code.contains(&format!("= \"{wire_name}\"")));
+        assert!(kotlin_code.contains(&format!("= \"{wire_name}\"")));
     }
 
     let action_kinds = schema["action_kinds"]

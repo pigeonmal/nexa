@@ -11,9 +11,11 @@ pub(super) fn lower_progress_bar_component(
         let progress = args
             .remove("progress")
             .map(|progress| {
-                lower_expr(
-                    &progress,
-                    Some(&Type::Numeric(NumericType::Float64)),
+                super::super::properties::lower_number_property(
+                    progress,
+                    "ProgressBar progress",
+                    false,
+                    None,
                     &cx.exprs(false),
                 )
             })
@@ -23,9 +25,11 @@ pub(super) fn lower_progress_bar_component(
         let progress = args
             .remove("progress")
             .map(|progress| {
-                lower_expr(
-                    &progress,
-                    Some(&Type::Numeric(NumericType::Float64)),
+                super::super::properties::lower_number_property(
+                    progress,
+                    "ProgressRing progress",
+                    false,
+                    None,
                     &cx.exprs(false),
                 )
             })
@@ -38,16 +42,39 @@ pub(super) fn lower_progress_bar_component(
             .remove("trackColor")
             .map(|value| lower_color_expression(value, "ProgressRing trackColor", cx))
             .transpose()?;
-        let size = optional_dimension(args.remove("size"), "ProgressRing size", None, cx.themes)?;
-        let thickness = optional_dimension(
-            args.remove("thickness"),
-            "ProgressRing thickness",
-            None,
-            cx.themes,
-        )?;
+        let size = args
+            .remove("size")
+            .map(|value| {
+                super::super::properties::lower_number_property(
+                    value,
+                    "ProgressRing size",
+                    false,
+                    None,
+                    &cx.exprs(false),
+                )
+            })
+            .transpose()?;
+        let thickness = args
+            .remove("thickness")
+            .map(|value| {
+                super::super::properties::lower_number_property(
+                    value,
+                    "ProgressRing thickness",
+                    false,
+                    None,
+                    &cx.exprs(false),
+                )
+            })
+            .transpose()?;
         let android_wave = args
             .remove("androidWave")
-            .map(|value| lower_expr(&value, Some(&Type::Bool), &cx.exprs(false)))
+            .map(|value| {
+                super::super::properties::lower_bool_property(
+                    value,
+                    "ProgressRing androidWave",
+                    &cx.exprs(false),
+                )
+            })
             .transpose()?;
         let style = if tint.is_some()
             || track_color.is_some()

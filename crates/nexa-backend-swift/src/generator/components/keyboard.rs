@@ -1,15 +1,22 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{KeyboardDismissMode, KeyboardEventHandler, Node, adaptive_layout::KeyboardBehavior};
+use nexa_ir::{
+    KeyboardDismissMode, KeyboardEventHandler, Node, NumberExpression,
+    adaptive_layout::KeyboardBehavior,
+};
 
 use super::RenderScope;
-use crate::generator::{components::render_children, utils::indent};
+use crate::generator::{
+    components::render_children,
+    engine::expressions::property_number_expression,
+    utils::indent,
+};
 
 pub(crate) struct KeyboardAwareOptions<'a> {
     pub dismiss: KeyboardDismissMode,
     pub behavior: KeyboardBehavior,
     pub hide_horizontal_scrollbar: bool,
     pub hide_vertical_scrollbar: bool,
-    pub focused_input_offset: f32,
+    pub focused_input_offset: &'a NumberExpression,
     pub on_show: Option<&'a KeyboardEventHandler>,
     pub on_hide: Option<&'a KeyboardEventHandler>,
 }
@@ -50,7 +57,8 @@ pub(crate) fn render_keyboard_aware(
         KeyboardDismissMode::Never => "never",
     });
     out.push_str(&format!(
-        ", hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}, focusedInputOffset: {focused_input_offset}, hasToolbar: {}, onShow: ",
+        ", hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}, focusedInputOffset: {}, hasToolbar: {}, onShow: ",
+        property_number_expression(focused_input_offset),
         toolbar.is_some()
     ));
     render_event_handler(on_show, depth + 1, out);

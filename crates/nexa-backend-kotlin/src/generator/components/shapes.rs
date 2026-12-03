@@ -1,21 +1,21 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{AnimationSpec, ButtonShape, ColorValue, Expr, ShapeMeasurement};
+use nexa_ir::{
+    AnimationSpec, ButtonShape, ColorExpression, NumberExpression, ShapeMeasurement,
+};
 
 use crate::generator::{colors, engine::expressions::expression, utils::number};
 
 pub(super) struct ShapeDimensions<'a> {
-    pub(super) width: f32,
-    pub(super) height: f32,
-    pub(super) width_expression: Option<&'a Expr>,
-    pub(super) height_expression: Option<&'a Expr>,
-    pub(super) offset_x_expression: Option<&'a Expr>,
-    pub(super) offset_y_expression: Option<&'a Expr>,
+    pub(super) width: &'a NumberExpression,
+    pub(super) height: &'a NumberExpression,
+    pub(super) offset_x: &'a NumberExpression,
+    pub(super) offset_y: &'a NumberExpression,
     pub(super) measurement: ShapeMeasurement,
 }
 
 pub(super) fn render(
     shape: ButtonShape,
-    fill: ColorValue,
+    fill: &ColorExpression,
     dimensions: ShapeDimensions<'_>,
     animation: Option<AnimationSpec>,
     depth: usize,
@@ -29,15 +29,15 @@ pub(super) fn render(
             number(radius)
         ),
     };
-    let fill = colors::expression(fill);
-    let has_animation = animation.is_some()
-        && (dimensions.width_expression.is_some() || dimensions.height_expression.is_some());
+    let fill = colors::expression_for_color(fill);
+    let has_animation =
+        animation.is_some() && (dimensions.width.is_dynamic() || dimensions.height.is_dynamic());
     let use_measurement = has_animation || !dimensions.measurement.is_none();
-    let mut dimension = |axis: &str, points: f32, dynamic: Option<&Expr>, measure: bool| {
-        let Some(dynamic) = dynamic else {
-            return format!("{axis} = {}.dp", number(points));
+    let mut dimension = |axis: &str, expr: &NumberExpression, measure: bool| {
+        let NumberExpression::Dynamic(dynamic) = expr else {
+            return format!("{axis} = {}.dp", number(*expr.as_static().unwrap_or(&0.0)));
         };
-        let value = format!("({}).dp.coerceAtLeast(0.dp)", expression(dynamic));
+        let value = format!("({}).toFloat().dp.coerceAtLeast(0.dp)", expression(dynamic));
         if let Some(animation) = animation {
             let state = format!("nexaShapeSize{}", out.next_id());
             let spec = super::controls::kotlin_animation(animation);
@@ -54,7 +54,6 @@ pub(super) fn render(
     let width = dimension(
         "width",
         dimensions.width,
-        dimensions.width_expression,
         matches!(
             dimensions.measurement,
             ShapeMeasurement::Width | ShapeMeasurement::Both
@@ -63,28 +62,28 @@ pub(super) fn render(
     let height = dimension(
         "height",
         dimensions.height,
-        dimensions.height_expression,
         matches!(
             dimensions.measurement,
             ShapeMeasurement::Height | ShapeMeasurement::Both
         ),
     );
-    let offset =
-        if dimensions.offset_x_expression.is_some() || dimensions.offset_y_expression.is_some() {
-            let offset_value = |value: Option<&Expr>| {
-                value.map_or_else(
-                    || "0.0".to_owned(),
-                    |value| format!("({})", expression(value)),
-                )
-            };
-            format!(
-                ".absoluteOffset(x = {}.dp, y = {}.dp)",
-                offset_value(dimensions.offset_x_expression),
-                offset_value(dimensions.offset_y_expression),
-            )
-        } else {
-            String::new()
+    let has_offset = dimensions.offset_x.is_dynamic()
+        || dimensions.offset_y.is_dynamic()
+        || !matches!(dimensions.offset_x, NumberExpression::Static(v) if *v == 0.0)
+        || !matches!(dimensions.offset_y, NumberExpression::Static(v) if *v == 0.0);
+    let offset = if has_offset {
+        let offset_value = |value: &NumberExpression| match value {
+            NumberExpression::Static(v) => number(*v),
+            NumberExpression::Dynamic(expr) => format!("({}).toFloat()", expression(expr)),
         };
+        format!(
+            ".absoluteOffset(x = {}.dp, y = {}.dp)",
+            offset_value(dimensions.offset_x),
+            offset_value(dimensions.offset_y),
+        )
+    } else {
+        String::new()
+    };
     if use_measurement {
         out.line_at(
             depth,

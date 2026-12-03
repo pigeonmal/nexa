@@ -41,6 +41,7 @@ mod custom_components;
 mod expressions;
 mod generics;
 mod marquee;
+mod properties;
 mod styles;
 mod tests;
 mod themes;
@@ -106,9 +107,9 @@ mod widget_capability_tests {
         let emphasized_text = Node::Text {
             value: Expr::String("Emphasis".to_owned()),
             style: TextStyle {
-                strikethrough: true,
-                italic: true,
-                underline: true,
+                strikethrough: nexa_ir::BoolExpression::Static(true),
+                italic: nexa_ir::BoolExpression::Static(true),
+                underline: nexa_ir::BoolExpression::Static(true),
                 font_design: Some(nexa_ir::TextFontDesign::Rounded),
                 ..TextStyle::default()
             },
@@ -151,7 +152,7 @@ mod widget_capability_tests {
         let styled_text = Node::Text {
             value: Expr::String("Task".to_owned()),
             style: TextStyle {
-                opacity: Some(0.8),
+                opacity: Some(nexa_ir::NumberExpression::Static(0.8)),
                 ..TextStyle::default()
             },
         };
@@ -205,6 +206,7 @@ fn validate_widget_body(nodes: &[Node], span: nexa_diagnostics::Span) -> Result<
                     }
                 }
                 Node::Spacer { .. } | Node::Divider { .. } | Node::Shape { .. } => {}
+                Node::SelectionScope { children, .. } => visit(children, span)?,
                 Node::SystemIcon { icon, .. } => {
                     if icon.android_widget_drawable().is_none() {
                         return Err(CompileError::new(
@@ -256,6 +258,7 @@ fn validate_widget_body(nodes: &[Node], span: nexa_diagnostics::Span) -> Result<
                             ]
                         })
                         .flatten()
+                        .filter_map(|value| value.dynamic_expr())
                         .any(|expression| {
                             let mut found = false;
                             nexa_ir::walk::walk_expression(expression, &mut |nested| {
@@ -451,8 +454,9 @@ pub fn lower_with_warnings(
     app: ast::App,
     target: Target,
 ) -> Result<(Module, Vec<CompileWarning>, crate::testing::TestSuite), CompileError> {
-    let (module, warnings, tests, _) =
-        lower_with_warnings_in_mode(app, target, false, false, None, None, None, None, None)?;
+    let (module, warnings, tests, _) = lower_with_warnings_in_mode(
+        app, target, false, false, None, None, None, None, None, None,
+    )?;
     Ok((module, warnings, tests))
 }
 
@@ -472,10 +476,12 @@ pub(super) fn lower_with_project_targets(
         None,
         None,
         None,
+        None,
     )?;
     Ok((module, warnings, tests))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_with_project_targets_and_dev_cache(
     app: ast::App,
     target: Target,
@@ -483,6 +489,7 @@ pub(crate) fn lower_with_project_targets_and_dev_cache(
     cache: &mut DevFunctionLoweringCache,
     function_sources: &HashMap<String, String>,
     screen_sources: &HashMap<String, String>,
+    component_sources: &HashMap<String, String>,
     app_source: Option<&str>,
 ) -> Result<(Module, Vec<CompileWarning>, crate::testing::TestSuite), CompileError> {
     let (module, warnings, tests, _) = lower_with_warnings_in_mode(
@@ -494,6 +501,7 @@ pub(crate) fn lower_with_project_targets_and_dev_cache(
         Some(cache),
         Some(function_sources),
         Some(screen_sources),
+        Some(component_sources),
         app_source,
     )?;
     Ok((module, warnings, tests))
@@ -523,6 +531,7 @@ pub(super) fn lower_with_project_targets_and_optimization_report(
         None,
         None,
         None,
+        None,
     )?;
     Ok((module, warnings, tests, report.unwrap_or_default()))
 }
@@ -537,6 +546,7 @@ fn lower_with_warnings_in_mode(
     mut dev_function_cache: Option<&mut DevFunctionLoweringCache>,
     function_sources: Option<&HashMap<String, String>>,
     screen_sources: Option<&HashMap<String, String>>,
+    component_sources: Option<&HashMap<String, String>>,
     app_source: Option<&str>,
 ) -> Result<
     (
@@ -557,6 +567,20 @@ fn lower_with_warnings_in_mode(
             custom_icons,
         )
     });
+    let program_environment_key = screen_environment.as_ref().map(|screen_key| {
+        let component_sources = component_sources.map(|sources| {
+            let mut declarations = sources.iter().collect::<Vec<_>>();
+            declarations.sort_unstable_by_key(|(name, _)| *name);
+            declarations
+        });
+        let state_initials = app
+            .states
+            .iter()
+            .chain(&app.globals)
+            .map(|state| (state.name.as_str(), format!("{:?}", state.initial)))
+            .collect::<Vec<_>>();
+        format!("{screen_key}\n{component_sources:?}\n{state_initials:?}")
+    });
     let app_source_file = app.source_file.clone();
     let warnings_started = Instant::now();
     let warnings = if let Some(cache) = dev_function_cache.as_mut() {
@@ -576,25 +600,30 @@ fn lower_with_warnings_in_mode(
             warnings_started.elapsed().as_millis()
         );
     }
-    let screen_env_matches = dev_function_cache
+    let program_env_matches = dev_function_cache
         .as_ref()
-        .zip(screen_environment.as_ref())
-        .is_some_and(|(cache, environment)| cache.screen_environment.as_ref() == Some(environment));
-    let is_warm_decl = screen_env_matches
-        && dev_function_cache
-            .as_ref()
-            .and_then(|c| c.program_env.as_ref())
-            .is_some();
-    let decl_started = Instant::now();
-
-    let env = if is_warm_decl {
+        .zip(program_environment_key.as_ref())
+        .is_some_and(|(cache, environment)| {
+            cache.program_environment_key.as_ref() == Some(environment)
+        });
+    let cached_program_env = if program_env_matches {
         dev_function_cache
             .as_ref()
-            .unwrap()
-            .program_env
-            .as_ref()
-            .unwrap()
-            .clone()
+            .and_then(|cache| cache.program_env.clone())
+    } else {
+        None
+    };
+    let is_warm_decl = cached_program_env.is_some();
+    if let Some(cache) = dev_function_cache.as_mut() {
+        cache.last_stats = DevLoweringStats {
+            reused_program_environments: usize::from(is_warm_decl),
+            ..DevLoweringStats::default()
+        };
+    }
+    let decl_started = Instant::now();
+
+    let env = if let Some(program_env) = cached_program_env.as_ref() {
+        program_env.clone()
     } else {
         let themes = lower_theme(app.theme.as_ref())?;
         let enum_declarations = lower_enum_declarations(&app.enums)?;
@@ -1038,12 +1067,18 @@ fn lower_with_warnings_in_mode(
             component_global_symbols.insert(global.name.clone(), (ty, false));
         }
         let component_lowering_started = Instant::now();
+        let component_pure_functions = properties::compute_pure_sync_user_functions(
+            &app.functions,
+            &class_method_declarations,
+            &function_signatures,
+        );
         let (components, component_signatures) = lower_components(
             std::mem::take(&mut app.components),
             custom_components::ComponentLoweringContext {
                 screen_ids: &screen_signatures,
                 themes: &themes,
                 functions: &function_signatures,
+                pure_functions: &component_pure_functions,
                 structs: &struct_types,
                 enums: &owned_enum_names,
                 enum_symbols: &enum_symbols,
@@ -1301,6 +1336,7 @@ fn lower_with_warnings_in_mode(
         let env_arc = Arc::new(new_env);
         if let Some(cache) = dev_function_cache.as_mut() {
             cache.program_env = Some(env_arc.clone());
+            cache.program_environment_key = program_environment_key.clone();
         }
         env_arc
     };
@@ -1352,6 +1388,11 @@ fn lower_with_warnings_in_mode(
     }
     let mut function_declarations = std::mem::take(&mut app.functions);
     function_declarations.extend(class_method_declarations);
+    let pure_functions = properties::compute_pure_sync_user_functions(
+        &function_declarations,
+        &[],
+        function_signatures,
+    );
     let function_lowering_started = Instant::now();
     let mut functions = lower_functions(
         function_declarations,
@@ -1390,10 +1431,16 @@ fn lower_with_warnings_in_mode(
         .map(|state| state.name.clone())
         .collect::<HashSet<_>>();
     let screen_widget_app_lowering_started = Instant::now();
-    let screen_env_matches = dev_function_cache
+    let purity_matches = dev_function_cache
         .as_ref()
-        .zip(screen_environment.as_ref())
-        .is_some_and(|(cache, environment)| cache.screen_environment.as_ref() == Some(environment));
+        .is_some_and(|cache| cache.pure_functions == pure_functions);
+    let screen_env_matches = purity_matches
+        && dev_function_cache
+            .as_ref()
+            .zip(screen_environment.as_ref())
+            .is_some_and(|(cache, environment)| {
+                cache.screen_environment.as_ref() == Some(environment)
+            });
 
     let mut cached_screens = if screen_env_matches {
         dev_function_cache
@@ -1544,6 +1591,7 @@ fn lower_with_warnings_in_mode(
             target,
             allow_nullable_generic_plugin_reads,
         )
+        .with_pure_functions(&pure_functions)
         .with_navigation(false, true)
         .with_screen_return_type(screen_signature.and_then(|sig| sig.return_type.as_ref()))
         .with_optional_custom_icons(custom_icons)
@@ -1627,12 +1675,15 @@ fn lower_with_warnings_in_mode(
 
     if let Some(cache) = dev_function_cache.as_mut() {
         cache.screen_environment = screen_environment;
+        cache.pure_functions.clone_from(&pure_functions);
         cache.screen_struct_facts = next_cached_screens
             .iter()
             .map(|(name, cached)| (name.clone(), cached.struct_names.clone()))
             .collect();
         cache.screens = next_cached_screens;
         cache.unchanged_screen_indices = unchanged_screen_indices.clone();
+        cache.last_stats.reused_screens = unchanged_screen_indices.len();
+        cache.last_stats.lowered_screens = screens.len() - unchanged_screen_indices.len();
     }
 
     if allow_nullable_generic_plugin_reads {
@@ -1861,6 +1912,7 @@ fn lower_with_warnings_in_mode(
             target,
             allow_nullable_generic_plugin_reads,
         )
+        .with_pure_functions(&pure_functions)
         .with_navigation(false, false)
         .with_optional_custom_icons(custom_icons)
         .with_source_file(source_file);
@@ -1987,6 +2039,7 @@ fn lower_with_warnings_in_mode(
     }
 
     let app_body_cached = if is_warm_decl
+        && purity_matches
         && let Some(cache) = dev_function_cache.as_ref()
         && let Some(cached_app) = cache.cached_app_body.as_ref()
         && let Some(current_source) = app_source
@@ -2032,6 +2085,7 @@ fn lower_with_warnings_in_mode(
             target,
             allow_nullable_generic_plugin_reads,
         )
+        .with_pure_functions(&pure_functions)
         .with_navigation(true, false)
         .with_optional_custom_icons(custom_icons)
         .with_source_file(app_source_file.as_deref());
@@ -3354,12 +3408,24 @@ pub(crate) struct DevFunctionLoweringCache {
     unchanged_function_names: HashSet<String>,
     cached_function_sources: Option<HashMap<String, String>>,
     screen_environment: Option<String>,
+    pure_functions: HashSet<String>,
+    program_environment_key: Option<String>,
     screens: HashMap<String, CachedScreen>,
     unchanged_screen_indices: Vec<usize>,
     screen_struct_facts: HashMap<String, HashSet<String>>,
     cached_warnings: Option<Vec<CompileWarning>>,
     program_env: Option<Arc<ProgramEnvironment>>,
     cached_app_body: Option<CachedAppBody>,
+    last_stats: DevLoweringStats,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DevLoweringStats {
+    pub(crate) reused_program_environments: usize,
+    pub(crate) reused_functions: usize,
+    pub(crate) lowered_functions: usize,
+    pub(crate) reused_screens: usize,
+    pub(crate) lowered_screens: usize,
 }
 
 #[derive(Clone)]
@@ -3412,6 +3478,7 @@ struct FunctionLoweringEnvironment {
 
 struct CachedFunction {
     source: String,
+    dependency_fingerprint: String,
     function: Option<Function>,
 }
 
@@ -3423,6 +3490,10 @@ struct CachedScreen {
 }
 
 impl DevFunctionLoweringCache {
+    pub(crate) fn last_stats(&self) -> DevLoweringStats {
+        self.last_stats
+    }
+
     pub(crate) fn change_hint(&self, module: &Module) -> crate::DevChangeHint {
         crate::DevChangeHint {
             unchanged_function_indices: module
@@ -3497,26 +3568,7 @@ fn screen_lowering_environment_key(
     let function_signatures = app
         .functions
         .iter()
-        .map(|function| {
-            let parameters = function
-                .parameters
-                .iter()
-                .map(|parameter| {
-                    (
-                        parameter.name.as_str(),
-                        type_syntax_cache_key(&parameter.ty),
-                    )
-                })
-                .collect::<Vec<_>>();
-            (
-                function.name.as_str(),
-                function.is_async,
-                function.is_throwing,
-                function.failure_type.as_ref().map(type_syntax_cache_key),
-                parameters,
-                type_syntax_cache_key(&function.return_type),
-            )
-        })
+        .map(function_signature_cache_key)
         .collect::<Vec<_>>();
     let screen_signatures = app
         .screens
@@ -3532,9 +3584,51 @@ fn screen_lowering_environment_key(
                     )
                 })
                 .collect::<Vec<_>>();
-            (screen.name.as_str(), parameters)
+            (
+                screen.name.as_str(),
+                parameters,
+                screen.return_type.as_ref().map(type_syntax_cache_key),
+            )
         })
         .collect::<Vec<_>>();
+    let component_signatures = app
+        .components
+        .iter()
+        .map(|component| {
+            let parameters = component
+                .parameters
+                .iter()
+                .map(|parameter| {
+                    (
+                        parameter.name.as_str(),
+                        type_syntax_cache_key(&parameter.ty),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let ref_methods = component
+                .ref_methods
+                .iter()
+                .map(function_signature_cache_key)
+                .collect::<Vec<_>>();
+            (component.name.as_str(), parameters, ref_methods)
+        })
+        .collect::<Vec<_>>();
+    let state_signatures = |states: &[ast::StateDecl]| {
+        states
+            .iter()
+            .map(|state| {
+                (
+                    state.name.clone(),
+                    state.ty.as_ref().map(type_syntax_cache_key),
+                    state.ty.is_none().then(|| format!("{:?}", state.initial)),
+                    state.mutable,
+                    state.derived,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let states = state_signatures(&app.states);
+    let globals = state_signatures(&app.globals);
     let custom_icons = custom_icons
         .map(|icons| format!("{:?}", icons.sets))
         .unwrap_or_default();
@@ -3544,22 +3638,44 @@ fn screen_lowering_environment_key(
             (
                 target,
                 allow_nullable_generic_plugin_reads,
-                &app.name,
                 &app.plugins,
                 &app.enums,
                 &app.structs,
                 &app.classes,
-                &app.states,
-                &app.globals,
+                states,
+                globals,
                 function_signatures,
             ),
             (
                 screen_signatures,
-                &app.components,
+                component_signatures,
                 &app.theme,
-                &app.body,
                 custom_icons,
             ),
+        )
+    )
+}
+
+fn function_signature_cache_key(function: &ast::FunctionDecl) -> String {
+    let parameters: Vec<(&str, String)> = function
+        .parameters
+        .iter()
+        .map(|parameter| {
+            (
+                parameter.name.as_str(),
+                type_syntax_cache_key(&parameter.ty),
+            )
+        })
+        .collect();
+    format!(
+        "{:?}",
+        (
+            function.name.as_str(),
+            function.is_async,
+            function.is_throwing,
+            function.failure_type.as_ref().map(type_syntax_cache_key),
+            parameters,
+            type_syntax_cache_key(&function.return_type),
         )
     )
 }
@@ -3591,6 +3707,8 @@ fn lower_functions(
         && let Some(all_funcs) = &cache.all_functions
     {
         cache.unchanged_function_names = all_funcs.iter().map(|f| f.name.clone()).collect();
+        cache.last_stats.reused_functions = all_funcs.len();
+        cache.last_stats.lowered_functions = 0;
         eprintln!(
             "Nexa semantic function cache: fast batch hit ({} functions)",
             all_funcs.len()
@@ -3598,7 +3716,7 @@ fn lower_functions(
         return Ok(all_funcs.clone());
     }
 
-    let (environment, can_reuse) = if let Some((cache, _)) = dev_cache.as_ref() {
+    let (environment, _can_reuse_whole_environment) = if let Some((cache, _)) = dev_cache.as_ref() {
         if is_warm_decl {
             (cache.environment.clone(), true)
         } else {
@@ -3616,12 +3734,9 @@ fn lower_functions(
     } else {
         (None, false)
     };
-    if !can_reuse && let Some((cache, _)) = dev_cache.as_mut() {
-        cache.functions.clear();
-        cache.optimization_facts.clear();
-        cache.all_functions = None;
-    }
-
+    let dependency_index = dev_cache
+        .as_ref()
+        .map(|_| function_dependency_index(context));
     let mut lowered = Vec::with_capacity(declarations.len());
     let mut cache_hit_names = HashSet::new();
     let mut cache_hits = 0usize;
@@ -3633,18 +3748,20 @@ fn lower_functions(
                 .get(&name)
                 .cloned()
                 .unwrap_or_else(|| format!("{declaration:?}"));
+            let dependency_fingerprint =
+                dependency_index.as_ref().map_or_else(String::new, |index| {
+                    function_dependency_fingerprint(
+                        &source,
+                        index,
+                        context.allow_nullable_generic_plugin_reads,
+                    )
+                });
 
-            let hit = if can_reuse {
-                cache.functions.get(&name).and_then(|c| {
-                    if c.source == source {
-                        c.function.clone()
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
+            let hit = cache.functions.get(&name).and_then(|cached| {
+                (cached.source == source && cached.dependency_fingerprint == dependency_fingerprint)
+                    .then(|| cached.function.clone())
+                    .flatten()
+            });
 
             let function = match hit {
                 Some(func) => {
@@ -3658,6 +3775,7 @@ fn lower_functions(
                         name.clone(),
                         CachedFunction {
                             source,
+                            dependency_fingerprint,
                             function: Some(func.clone()),
                         },
                     );
@@ -3675,6 +3793,8 @@ fn lower_functions(
         cache.cached_function_sources = Some((*sources).clone());
         cache.environment = environment;
         cache.unchanged_function_names = cache_hit_names;
+        cache.last_stats.reused_functions = cache_hits;
+        cache.last_stats.lowered_functions = lowered.len().saturating_sub(cache_hits);
         eprintln!(
             "Nexa semantic function cache: {cache_hits} reused, {} lowered",
             lowered.len().saturating_sub(cache_hits)
@@ -3685,6 +3805,65 @@ fn lower_functions(
         }
     }
     Ok(lowered)
+}
+
+/// Builds the declaration lookup once per incremental lowering pass so each
+/// function only fingerprints declarations whose identifiers occur in its
+/// source. This avoids scanning and formatting the whole program environment
+/// for every cached function.
+fn function_dependency_index(context: FunctionLoweringContext<'_>) -> HashMap<String, Vec<String>> {
+    let mut index = HashMap::<String, Vec<String>>::new();
+    let mut add = |kind: &str, name: &str, descriptor: String| {
+        index
+            .entry(name.to_owned())
+            .or_default()
+            .push(format!("{kind}:{descriptor}"));
+    };
+
+    for (name, signature) in context.signatures {
+        add("function", name, format!("{name}:{signature:?}"));
+    }
+    for (name, ty) in context.structs {
+        add("struct", name, format!("{name}:{ty:?}"));
+    }
+    for name in context.enums {
+        add("enum", name, name.clone());
+    }
+    for (name, symbol) in context.enum_symbols {
+        add("enum-symbol", name, format!("{name}:{symbol:?}"));
+    }
+    for (name, symbol) in context.global_symbols {
+        add("global", name, format!("{name}:{symbol:?}"));
+    }
+    for (name, initializers) in context.class_initializers {
+        add(
+            "class-initializers",
+            name,
+            format!("{name}:{initializers:?}"),
+        );
+    }
+    index
+}
+
+/// Produces a conservative dependency key using identifier boundaries. The
+/// declaration source is an AST debug form, so words inside string literals
+/// can still add harmless false-positive dependencies; matching a substring
+/// of another identifier can no longer invalidate an unrelated function.
+fn function_dependency_fingerprint(
+    source: &str,
+    dependency_index: &HashMap<String, Vec<String>>,
+    allow_nullable_generic_plugin_reads: bool,
+) -> String {
+    let mut dependencies = source
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .filter(|identifier| !identifier.is_empty())
+        .filter_map(|identifier| dependency_index.get(identifier))
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    dependencies.sort_unstable();
+    dependencies.dedup();
+    format!("nullable-generic-plugin-reads={allow_nullable_generic_plugin_reads};{dependencies:?}")
 }
 
 fn lower_function(

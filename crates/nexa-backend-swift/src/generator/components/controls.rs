@@ -1,8 +1,9 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    Action, AnimationEasing, AnimationSpec, CollectionMutation, ErrorCatchArm, Expr, HapticStyle,
-    Module, Node, ScreenId, TaskExecutor, Type,
+    Action, AnimationEasing, AnimationSpec, BoolExpression, CollectionMutation, ErrorCatchArm, Expr,
+    Float64Expression, HapticStyle, Int64Expression, IntExpression, Module, Node, NumberExpression,
+    ScreenId, StringExpression, TaskExecutor, Type,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -38,6 +39,10 @@ pub(crate) fn resolve_screen_id(key: &str) -> Option<ScreenId> {
 
 use crate::generator::{
     components::{render_children, render_node},
+    engine::expressions::{
+        property_bool_expression, property_f64_expression, property_int_expression,
+        property_int64_expression, property_number_expression, property_string_expression,
+    },
     expressions::expression,
     utils::{indent, swift_string},
 };
@@ -57,8 +62,8 @@ pub(crate) fn render_button(
     comment: Option<&str>,
     accessibility_label: Option<&nexa_ir::Expr>,
     icon: Option<&nexa_ir::Expr>,
-    loading: Option<&nexa_ir::Expr>,
-    disabled: Option<&nexa_ir::Expr>,
+    loading: Option<&BoolExpression>,
+    disabled: Option<&BoolExpression>,
     style: Option<nexa_ir::ButtonStyle>,
     size: Option<nexa_ir::ButtonSize>,
     shape: Option<nexa_ir::ButtonShape>,
@@ -92,8 +97,8 @@ pub(crate) fn render_button_node(
     comment: Option<&str>,
     accessibility_label: Option<&nexa_ir::Expr>,
     icon: Option<&nexa_ir::Expr>,
-    loading: Option<&nexa_ir::Expr>,
-    disabled: Option<&nexa_ir::Expr>,
+    loading: Option<&BoolExpression>,
+    disabled: Option<&BoolExpression>,
     style: Option<nexa_ir::ButtonStyle>,
     size: Option<nexa_ir::ButtonSize>,
     shape: Option<nexa_ir::ButtonShape>,
@@ -129,8 +134,8 @@ pub(crate) fn render_button_node(
         || "nil".to_owned(),
         crate::generator::colors::expression_for_color,
     );
-    let loading = loading.map_or_else(|| "false".to_owned(), expression);
-    let disabled = disabled.map_or_else(|| "false".to_owned(), expression);
+    let loading = loading.map_or_else(|| "false".to_owned(), property_bool_expression);
+    let disabled = disabled.map_or_else(|| "false".to_owned(), property_bool_expression);
     let accessibility_label = accessibility_label.map_or_else(|| expression(label), expression);
 
     out.line_at(depth, format_args!("NexaButtonPrimitive("));
@@ -188,7 +193,10 @@ pub(crate) fn render_confirmation_action_button(
     }
     out.push('\n');
     if let Some(loading) = loading {
-        out.line_at(depth + 1, format_args!("if {} {{", expression(loading)));
+        out.line_at(
+            depth + 1,
+            format_args!("if {} {{", property_bool_expression(loading)),
+        );
         indent(out, depth + 2);
         out.push_str("ProgressView()\n");
         indent(out, depth + 1);
@@ -200,10 +208,10 @@ pub(crate) fn render_confirmation_action_button(
         indent(out, depth);
         out.push('}');
         out.push_str(".disabled(");
-        out.push_str(&expression(loading));
+        out.push_str(&property_bool_expression(loading));
         if let Some(disabled) = disabled {
             out.push_str(" || ");
-            out.push_str(&expression(disabled));
+            out.push_str(&property_bool_expression(disabled));
         }
         out.push(')');
         if let Some(accessibility_label) = accessibility_label {
@@ -218,7 +226,7 @@ pub(crate) fn render_confirmation_action_button(
     indent(out, depth);
     out.push('}');
     if let Some(disabled) = disabled {
-        out.push_str(&format!(".disabled({})", expression(disabled)));
+        out.push_str(&format!(".disabled({})", property_bool_expression(disabled)));
     }
     if let Some(accessibility_label) = accessibility_label {
         out.push_str(&format!(
@@ -247,7 +255,10 @@ pub(crate) fn render_native_action_button(button: &Node, depth: usize, out: &mut
     render_actions(actions, depth + 1, out);
     out.line_at(depth, format_args!("}}) {{"));
     if let Some(loading) = loading {
-        out.line_at(depth + 1, format_args!("if {} {{", expression(loading)));
+        out.line_at(
+            depth + 1,
+            format_args!("if {} {{", property_bool_expression(loading)),
+        );
         out.line_at(depth + 2, format_args!("ProgressView()"));
         out.line_at(depth + 1, format_args!("}} else {{"));
         render_button_label(label, None, icon.as_ref(), depth + 2, out);
@@ -261,10 +272,10 @@ pub(crate) fn render_native_action_button(button: &Node, depth: usize, out: &mut
     if disabled.is_some() || loading.is_some() {
         let disabled = disabled
             .as_ref()
-            .map_or_else(|| "false".to_owned(), expression);
+            .map_or_else(|| "false".to_owned(), property_bool_expression);
         let loading = loading
             .as_ref()
-            .map_or_else(|| "false".to_owned(), expression);
+            .map_or_else(|| "false".to_owned(), property_bool_expression);
         out.push_str(&format!(".disabled(({disabled}) || ({loading}))"));
     }
     if let Some(tint) = tint {
@@ -396,16 +407,16 @@ pub(crate) fn render_switch(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_slider(
     state: &str,
-    min: &nexa_ir::Expr,
-    max: &nexa_ir::Expr,
-    step: f64,
-    show_step_indicators: bool,
+    min: &Float64Expression,
+    max: &Float64Expression,
+    step: &Float64Expression,
+    show_step_indicators: &BoolExpression,
     tint: Option<&nexa_ir::ColorExpression>,
     track_color: Option<&nexa_ir::ColorExpression>,
     thumb_color: Option<&nexa_ir::ColorExpression>,
-    track_height: Option<f32>,
-    thumb_size: Option<f32>,
-    hit_slop: Option<f32>,
+    track_height: Option<&NumberExpression>,
+    thumb_size: Option<&NumberExpression>,
+    hit_slop: Option<&NumberExpression>,
     on_change: Option<&nexa_ir::SliderChange>,
     on_editing_changed: Option<&nexa_ir::SliderEditingChanged>,
     depth: usize,
@@ -417,18 +428,19 @@ pub(crate) fn render_slider(
             crate::generator::colors::expression_for_color,
         )
     };
-    let optional_number =
-        |value: Option<f32>| value.map_or_else(|| "nil".to_owned(), |number| number.to_string());
+    let optional_number = |value: Option<&NumberExpression>| {
+        value.map_or_else(|| "nil".to_owned(), property_number_expression)
+    };
     out.line_at(depth, format_args!("NexaSliderPrimitive("));
     out.line_at(
         depth + 1,
         format_args!(
             "value: ${}, minValue: {}, maxValue: {}, step: {}, showStepIndicators: {},",
             state_name(state),
-            expression(min),
-            expression(max),
-            step,
-            show_step_indicators
+            property_f64_expression(min),
+            property_f64_expression(max),
+            property_f64_expression(step),
+            property_bool_expression(show_step_indicators)
         ),
     );
     out.line_at(
@@ -475,15 +487,19 @@ pub(crate) fn render_slider(
 }
 
 pub(crate) fn render_progress_bar(
-    progress: Option<&nexa_ir::Expr>,
+    progress: Option<&NumberExpression>,
     style: Option<&nexa_ir::ProgressBarStyle>,
     depth: usize,
     out: &mut SourceWriter,
 ) {
     let tint = style.and_then(|style| style.tint.as_ref());
     let track_color = style.and_then(|style| style.track_color.as_ref());
-    let thickness = style.and_then(|style| style.thickness);
-    let corner_radius = style.and_then(|style| style.corner_radius);
+    let thickness = style
+        .and_then(|style| style.thickness.as_ref())
+        .map(progress_number_expression);
+    let corner_radius = style
+        .and_then(|style| style.corner_radius.as_ref())
+        .map(progress_number_expression);
     let tint = tint.map_or_else(
         || "nil".to_owned(),
         crate::generator::colors::expression_for_color,
@@ -492,19 +508,23 @@ pub(crate) fn render_progress_bar(
         || "nil".to_owned(),
         crate::generator::colors::expression_for_color,
     );
-    let thickness = thickness.map_or_else(|| "nil".to_owned(), |value| value.to_string());
-    let corner_radius = corner_radius.map_or_else(|| "nil".to_owned(), |value| value.to_string());
+    let thickness = thickness.unwrap_or_else(|| "nil".to_owned());
+    let corner_radius = corner_radius.unwrap_or_else(|| "nil".to_owned());
     out.line_at(
         depth,
         format_args!(
             "NexaProgressBarPrimitive(progress: {}, tint: {}, trackColor: {}, thickness: {}, cornerRadius: {})",
-            progress.map_or_else(|| "nil".to_owned(), expression), tint, track_color, thickness, corner_radius
+            progress.map_or_else(|| "nil".to_owned(), progress_double_expression),
+            tint,
+            track_color,
+            thickness,
+            corner_radius
         ),
     );
 }
 
 pub(crate) fn render_progress_ring(
-    progress: Option<&nexa_ir::Expr>,
+    progress: Option<&NumberExpression>,
     style: Option<&nexa_ir::ProgressRingStyle>,
     depth: usize,
     out: &mut SourceWriter,
@@ -520,18 +540,43 @@ pub(crate) fn render_progress_ring(
             crate::generator::colors::expression_for_color,
         );
     let size = style
-        .and_then(|style| style.size)
-        .map_or_else(|| "nil".to_owned(), |value| value.to_string());
+        .and_then(|style| style.size.as_ref())
+        .map(progress_number_expression)
+        .unwrap_or_else(|| "nil".to_owned());
     let thickness = style
-        .and_then(|style| style.thickness)
-        .map_or_else(|| "nil".to_owned(), |value| value.to_string());
+        .and_then(|style| style.thickness.as_ref())
+        .map(progress_number_expression)
+        .unwrap_or_else(|| "nil".to_owned());
     out.line_at(
         depth,
         format_args!(
             "NexaProgressRingPrimitive(progress: {}, tint: {}, trackColor: {}, size: {}, thickness: {})",
-            progress.map_or_else(|| "nil".to_owned(), expression), tint, track_color, size, thickness
+            progress.map_or_else(|| "nil".to_owned(), progress_double_expression),
+            tint,
+            track_color,
+            size,
+            thickness
         ),
     );
+}
+
+fn progress_double_expression(value: &NumberExpression) -> String {
+    match value {
+        NumberExpression::Static(value) => value.to_string(),
+        NumberExpression::Dynamic(expr) => format!("Double({})", expression(expr)),
+    }
+}
+
+fn progress_number_expression(value: &nexa_ir::NumberExpression) -> String {
+    match value {
+        nexa_ir::NumberExpression::Static(value) => value.to_string(),
+        nexa_ir::NumberExpression::Dynamic(expression) => {
+            format!(
+                "max(CGFloat({}), 0)",
+                crate::generator::engine::expressions::expression(expression)
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -540,12 +585,12 @@ pub(crate) struct SegmentedControlStyle<'a> {
     pub background: Option<&'a nexa_ir::ColorExpression>,
     pub text_color: Option<&'a nexa_ir::ColorExpression>,
     pub selected_text_color: Option<&'a nexa_ir::ColorExpression>,
-    pub font_size: Option<f32>,
+    pub font_size: Option<&'a NumberExpression>,
     pub font_weight: Option<nexa_ir::FontWeight>,
-    pub height: Option<f32>,
-    pub corner_radius: Option<f32>,
+    pub height: Option<&'a NumberExpression>,
+    pub corner_radius: Option<&'a NumberExpression>,
     pub border_color: Option<&'a nexa_ir::ColorExpression>,
-    pub border_width: Option<f32>,
+    pub border_width: Option<&'a NumberExpression>,
 }
 
 pub(crate) fn render_segmented_control(
@@ -563,13 +608,14 @@ pub(crate) fn render_segmented_control(
             crate::generator::colors::expression_for_color,
         )
     };
+    let optional_number = |value: Option<&NumberExpression>| {
+        value.map_or_else(|| "nil".to_owned(), property_number_expression)
+    };
     let tint = color(style.tint);
     let background = color(style.background);
     let text_color = color(style.text_color);
     let selected_text_color = color(style.selected_text_color);
-    let font_size = style
-        .font_size
-        .map_or_else(|| "nil".to_owned(), |value| format!("{value}"));
+    let font_size = optional_number(style.font_size);
     let font_weight = style.font_weight.map_or_else(
         || "nil".to_owned(),
         |weight| {
@@ -582,16 +628,10 @@ pub(crate) fn render_segmented_control(
             .to_owned()
         },
     );
-    let height = style
-        .height
-        .map_or_else(|| "nil".to_owned(), |value| format!("{value}"));
-    let corner_radius = style
-        .corner_radius
-        .map_or_else(|| "nil".to_owned(), |value| format!("{value}"));
+    let height = optional_number(style.height);
+    let corner_radius = optional_number(style.corner_radius);
     let border_color = color(style.border_color);
-    let border_width = style
-        .border_width
-        .map_or_else(|| "nil".to_owned(), |value| format!("{value}"));
+    let border_width = optional_number(style.border_width);
     out.line_at(
         depth,
         format_args!(
@@ -724,15 +764,24 @@ pub(crate) fn render_picker_date(node: &Node, depth: usize, out: &mut SourceWrit
             .as_deref()
             .map_or_else(|| "nil".to_owned(), |name| format!("${}", state_name(name)))
     };
-    let optional_expr = |value: Option<&Expr>| value.map_or_else(|| "nil".to_owned(), expression);
+    let optional_int64 = |value: Option<&Int64Expression>| {
+        value.map_or_else(|| "nil".to_owned(), property_int64_expression)
+    };
+    let optional_bool = |value: Option<&BoolExpression>| {
+        value.map_or_else(|| "nil".to_owned(), property_bool_expression)
+    };
+    let optional_string = |value: Option<&StringExpression>| {
+        value.map_or_else(|| "nil".to_owned(), property_string_expression)
+    };
     let color = |value: Option<&nexa_ir::ColorExpression>| {
         value.map_or_else(
             || "nil".to_owned(),
             crate::generator::colors::expression_for_color,
         )
     };
-    let optional_float =
-        |value: Option<f32>| value.map_or_else(|| "nil".to_owned(), |v| format!("{v}"));
+    let optional_number = |value: Option<&NumberExpression>| {
+        value.map_or_else(|| "nil".to_owned(), property_number_expression)
+    };
 
     out.line_at(depth, format_args!("NexaDatePickerPrimitive("));
     out.line_at(
@@ -770,11 +819,11 @@ pub(crate) fn render_picker_date(node: &Node, depth: usize, out: &mut SourceWrit
     );
     out.line_at(
         depth + 1,
-        format_args!("minimum: {},", optional_expr(minimum.as_ref())),
+        format_args!("minimum: {},", optional_int64(minimum.as_ref())),
     );
     out.line_at(
         depth + 1,
-        format_args!("maximum: {},", optional_expr(maximum.as_ref())),
+        format_args!("maximum: {},", optional_int64(maximum.as_ref())),
     );
     out.line_at(depth + 1, format_args!("tint: {},", color(tint.as_ref())));
     out.line_at(
@@ -798,33 +847,33 @@ pub(crate) fn render_picker_date(node: &Node, depth: usize, out: &mut SourceWrit
     );
     out.line_at(
         depth + 1,
-        format_args!("borderWidth: {},", optional_float(*border_width)),
+        format_args!("borderWidth: {},", optional_number(border_width.as_ref())),
     );
     out.line_at(
         depth + 1,
-        format_args!("cornerRadius: {},", optional_float(*corner_radius)),
+        format_args!("cornerRadius: {},", optional_number(corner_radius.as_ref())),
     );
     out.line_at(
         depth + 1,
-        format_args!("localeIdentifier: {},", optional_expr(locale.as_ref())),
+        format_args!("localeIdentifier: {},", optional_string(locale.as_ref())),
     );
     out.line_at(
         depth + 1,
-        format_args!("timeZoneIdentifier: {},", optional_expr(time_zone.as_ref())),
+        format_args!("timeZoneIdentifier: {},", optional_string(time_zone.as_ref())),
     );
     out.line_at(
         depth + 1,
-        format_args!("is24Hour: {},", optional_expr(is_24_hour.as_ref())),
+        format_args!("is24Hour: {},", optional_bool(is_24_hour.as_ref())),
     );
     out.line_at(
         depth + 1,
-        format_args!("enabled: {},", optional_expr(enabled.as_ref())),
+        format_args!("enabled: {},", optional_bool(enabled.as_ref())),
     );
     out.line_at(
         depth + 1,
         format_args!(
             "accessibilityLabel: {},",
-            optional_expr(accessibility_label.as_ref())
+            optional_string(accessibility_label.as_ref())
         ),
     );
     out.line_at(depth, format_args!(")"));
@@ -869,7 +918,7 @@ pub(crate) fn render_pressable(
     if has_drag || has_pinch {
         indent(out, root_depth);
         out.push_str("NexaDragGestureView(enabled: !( ");
-        out.push_str(&expression(disabled));
+        out.push_str(&property_bool_expression(disabled));
         out.push_str("), trackVelocity: ");
         out.push_str(if has_drag_velocity { "true" } else { "false" });
         out.push_str(", onDrag: ");
@@ -913,7 +962,7 @@ pub(crate) fn render_pressable(
         indent(out, root_depth);
         out.push_str("NexaPressableContextMenuWrapper(\n");
         indent(out, root_depth + 1);
-        out.push_str(&format!("disabled: {},\n", expression(disabled)));
+        out.push_str(&format!("disabled: {},\n", property_bool_expression(disabled)));
         indent(out, root_depth + 1);
         out.push_str(&format!("hasTapAction: {has_tap},\n"));
         indent(out, root_depth + 1);
@@ -933,12 +982,12 @@ pub(crate) fn render_pressable(
         out.push_str(&format!(
             ".modifier(NexaPressableFrameModifier(fillMaxSize: {fill_max_size}))"
         ));
-        if !matches!(disabled, nexa_ir::Expr::Bool(false)) {
+        if !matches!(disabled, BoolExpression::Static(false)) {
             out.push_str(".disabled(");
-            out.push_str(&expression(disabled));
+            out.push_str(&property_bool_expression(disabled));
             out.push(')');
             out.push_str(".opacity((");
-            out.push_str(&expression(disabled));
+            out.push_str(&property_bool_expression(disabled));
             out.push_str(") ? 0.5 : 1.0)");
         }
         out.push_str(".overlay {\n");
@@ -997,12 +1046,12 @@ pub(crate) fn render_pressable(
     out.push_str(&format!(
         ".modifier(NexaPressableFrameModifier(fillMaxSize: {fill_max_size}))"
     ));
-    if !matches!(disabled, nexa_ir::Expr::Bool(false)) {
+    if !matches!(disabled, BoolExpression::Static(false)) {
         out.push_str(".disabled(");
-        out.push_str(&expression(disabled));
+        out.push_str(&property_bool_expression(disabled));
         out.push(')');
         out.push_str(".opacity((");
-        out.push_str(&expression(disabled));
+        out.push_str(&property_bool_expression(disabled));
         out.push_str(") ? 0.5 : 1.0)");
     }
 
@@ -1138,24 +1187,30 @@ fn render_menu_children(
     out.line_at(depth, format_args!("}}"));
 }
 
-fn long_press_duration_seconds(duration_ms: &Expr) -> String {
-    format!("(Double(max(1, {})) / 1000.0)", expression(duration_ms))
+fn long_press_duration_seconds(duration_ms: &IntExpression) -> String {
+    format!(
+        "(Double(max(1, {})) / 1000.0)",
+        property_int_expression(duration_ms)
+    )
 }
 
 fn render_pressable_gesture_actions(
-    disabled: &Expr,
+    disabled: &BoolExpression,
     haptic: Option<HapticStyle>,
     actions: &[Action],
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    if matches!(disabled, Expr::Bool(true)) {
+    if matches!(disabled, BoolExpression::Static(true)) {
         return;
     }
 
-    let needs_disabled_guard = !matches!(disabled, Expr::Bool(false));
+    let needs_disabled_guard = !matches!(disabled, BoolExpression::Static(false));
     if needs_disabled_guard {
-        out.line_at(depth, format_args!("if !({}) {{", expression(disabled)));
+        out.line_at(
+            depth,
+            format_args!("if !({}) {{", property_bool_expression(disabled)),
+        );
     }
     let action_depth = depth + usize::from(needs_disabled_guard);
     if let Some(haptic) = haptic {
@@ -2230,13 +2285,6 @@ mod tests {
         render_progress_bar, render_progress_ring, render_slider, render_task_body,
     };
 
-    fn float_expr(raw: &str) -> Expr {
-        Expr::Number {
-            raw: raw.to_owned(),
-            ty: NumericType::Float64,
-        }
-    }
-
     #[test]
     fn icon_picker_uses_the_selected_dynamic_tint() {
         let items = Expr::Array(vec![Expr::String("High".to_owned())]);
@@ -2499,16 +2547,16 @@ mod tests {
 
     #[test]
     fn renders_native_progress_indicators_with_bounded_values() {
-        let progress = nexa_ir::Expr::State(
+        let progress = nexa_ir::NumberExpression::Dynamic(Box::new(nexa_ir::Expr::State(
             "progress".to_owned(),
             nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64),
-        );
+        )));
         let mut output = SourceWriter::new();
         render_progress_bar(Some(&progress), None, 0, &mut output);
         render_progress_ring(Some(&progress), None, 0, &mut output);
         assert_eq!(
             output.as_str(),
-            "NexaProgressBarPrimitive(progress: nexa_progress, tint: nil, trackColor: nil, thickness: nil, cornerRadius: nil)\nNexaProgressRingPrimitive(progress: nexa_progress, tint: nil, trackColor: nil, size: nil, thickness: nil)\n"
+            "NexaProgressBarPrimitive(progress: Double(nexa_progress), tint: nil, trackColor: nil, thickness: nil, cornerRadius: nil)\nNexaProgressRingPrimitive(progress: Double(nexa_progress), tint: nil, trackColor: nil, size: nil, thickness: nil)\n"
         );
     }
 
@@ -2537,14 +2585,16 @@ mod tests {
     #[test]
     fn renders_slider_as_a_native_double_binding() {
         let mut output = SourceWriter::new();
-        let min = float_expr("0.0");
-        let max = float_expr("1.0");
+        let min = nexa_ir::Float64Expression::Static(0.0);
+        let max = nexa_ir::Float64Expression::Static(1.0);
+        let step = nexa_ir::Float64Expression::Static(0.1);
+        let show_step_indicators = nexa_ir::BoolExpression::Static(true);
         render_slider(
             "volume",
             &min,
             &max,
-            0.1,
-            true,
+            &step,
+            &show_step_indicators,
             None,
             None,
             None,
@@ -2558,7 +2608,7 @@ mod tests {
         );
         assert_eq!(
             output.as_str(),
-            "NexaSliderPrimitive(\n    value: $nexa_volume, minValue: Double(0.0), maxValue: Double(1.0), step: 0.1, showStepIndicators: true,\n    tint: nil, trackColor: nil, thumbColor: nil,\n    trackHeight: nil, thumbSize: nil, hitSlop: nil,\n    onChange: \n    nil,\n    onEditingChanged: \n    nil,\n)\n"
+            "NexaSliderPrimitive(\n    value: $nexa_volume, minValue: 0, maxValue: 1, step: 0.1, showStepIndicators: true,\n    tint: nil, trackColor: nil, thumbColor: nil,\n    trackHeight: nil, thumbSize: nil, hitSlop: nil,\n    onChange: \n    nil,\n    onEditingChanged: \n    nil,\n)\n"
         );
     }
 

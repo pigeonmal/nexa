@@ -732,6 +732,7 @@ impl ModuleFacts {
                     nav_title.subtitle.as_ref(),
                     nav_title.search_prompt.as_ref(),
                     nav_title.back_title.as_ref(),
+                    nav_title.hide_back_button.dynamic_expr(),
                 ]
                 .into_iter()
                 .flatten()
@@ -1166,21 +1167,32 @@ fn observe_node(
                 crate::LayoutKind::Row => ui.layout.row = true,
                 crate::LayoutKind::Stack => ui.layout.box_ = true,
             }
-            if *gap > 0.0 {
+            if match gap {
+                crate::NumberExpression::Dynamic(_) => true,
+                crate::NumberExpression::Static(value) => *value > 0.0,
+            } {
                 ui.layout.spacing = true;
             }
             {
                 let scope = scope_of(ui, scope);
-                scope.adaptive_background |= style
-                    .background
-                    .is_some_and(|color| matches!(color, ColorValue::Adaptive { .. }));
-                scope.adaptive_border |= style
-                    .border_color
-                    .is_some_and(|color| matches!(color, ColorValue::Adaptive { .. }));
-                scope.adaptive_background |= style
-                    .effects
-                    .shadow
-                    .is_some_and(|shadow| matches!(shadow.color, ColorValue::Adaptive { .. }));
+                scope.adaptive_background |= style.background.as_ref().is_some_and(|color| {
+                    matches!(
+                        color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
+                scope.adaptive_border |= style.border_color.as_ref().is_some_and(|color| {
+                    matches!(
+                        color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
+                scope.adaptive_background |= style.effects.shadow.as_ref().is_some_and(|shadow| {
+                    matches!(
+                        &shadow.color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
             }
             *style_geometry_hit |= style_uses_screen_fraction(style);
             observe_style(style, &mut ui.style);
@@ -1194,16 +1206,24 @@ fn observe_node(
             ui.layout.scroll_view_ref |= component_ref.is_some();
             {
                 let scope = scope_of(ui, scope);
-                scope.adaptive_background |= style
-                    .background
-                    .is_some_and(|color| matches!(color, ColorValue::Adaptive { .. }));
-                scope.adaptive_border |= style
-                    .border_color
-                    .is_some_and(|color| matches!(color, ColorValue::Adaptive { .. }));
-                scope.adaptive_background |= style
-                    .effects
-                    .shadow
-                    .is_some_and(|shadow| matches!(shadow.color, ColorValue::Adaptive { .. }));
+                scope.adaptive_background |= style.background.as_ref().is_some_and(|color| {
+                    matches!(
+                        color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
+                scope.adaptive_border |= style.border_color.as_ref().is_some_and(|color| {
+                    matches!(
+                        color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
+                scope.adaptive_background |= style.effects.shadow.as_ref().is_some_and(|shadow| {
+                    matches!(
+                        &shadow.color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
             }
             *style_geometry_hit |= style_uses_screen_fraction(style);
             observe_style(style, &mut ui.style);
@@ -1218,16 +1238,22 @@ fn observe_node(
                 || style.letter_spacing.is_some();
             ui.text.selectable |= style.selectable;
             ui.text.color |= style.color.is_some();
+            ui.style.dynamic_color |= style.color.as_ref().is_some_and(color_is_dynamic);
             ui.style.opacity |= style.opacity.is_some();
             observe_effects(&style.effects, &mut ui.style);
             ui.style.modifier |= style.opacity.is_some() || style.effects.has_modifiers();
-            scope_of(ui, scope).adaptive_text |= style
-                .color
-                .is_some_and(|color| matches!(color, ColorValue::Adaptive { .. }))
-                || style
-                    .effects
-                    .shadow
-                    .is_some_and(|shadow| matches!(shadow.color, ColorValue::Adaptive { .. }));
+            scope_of(ui, scope).adaptive_text |=
+                style.color.as_ref().is_some_and(|color| {
+                    matches!(
+                        color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                }) || style.effects.shadow.as_ref().is_some_and(|shadow| {
+                    matches!(
+                        &shadow.color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
         }
         Node::ContentUnavailable {
             icon,
@@ -1266,7 +1292,10 @@ fn observe_node(
             });
         }
         Node::Spacer { .. } => ui.layout.spacer = true,
-        Node::Divider { .. } => ui.layout.divider = true,
+        Node::Divider { color, .. } => {
+            ui.layout.divider = true;
+            ui.style.dynamic_color |= color_is_dynamic(color);
+        }
         Node::Shape {
             fill, animation, ..
         } => {
@@ -1277,7 +1306,11 @@ fn observe_node(
             ui.style.color = true;
             ui.style.dp = true;
             ui.style.modifier = true;
-            scope_of(ui, scope).adaptive_background |= matches!(fill, ColorValue::Adaptive { .. });
+            scope_of(ui, scope).adaptive_background |= matches!(
+                fill,
+                crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+            );
+            ui.style.dynamic_color |= matches!(fill, crate::ColorExpression::Dynamic(_));
             if let Some(animation) = animation {
                 observe_animation(*animation, &mut ui.style);
             }
@@ -1301,16 +1334,30 @@ fn observe_node(
                 observe_icon_expr(icon, ui);
             }
         }
-        Node::Form { children, .. } => {
+        Node::Form {
+            background,
+            children,
+            ..
+        } => {
             ui.layout.form = true;
+            ui.style.dynamic_color |= background.as_ref().is_some_and(color_is_dynamic);
             record_child_layout(children, ui);
         }
-        Node::FormSection { children, .. } => record_child_layout(children, ui),
+        Node::FormSection {
+            background,
+            children,
+            ..
+        } => {
+            ui.style.dynamic_color |= background.as_ref().is_some_and(color_is_dynamic);
+            record_child_layout(children, ui);
+        }
         Node::TextInput {
             secure,
             capitalization,
             autofill,
             return_key,
+            text_color,
+            placeholder_color,
             focused,
             component_ref,
             searchable,
@@ -1329,6 +1376,9 @@ fn observe_node(
             ui.text_input.capitalization |= capitalization.is_some();
             ui.text_input.autofill |= autofill.is_some();
             ui.text_input.return_key |= return_key.is_some();
+            ui.style.dynamic_color |= [text_color, placeholder_color]
+                .into_iter()
+                .any(|color| color.as_ref().is_some_and(color_is_dynamic));
         }
         Node::Toolbar { children, .. } => {
             ui.layout.row = true;
@@ -1476,7 +1526,14 @@ fn observe_node(
         Node::Icon { icon } => {
             observe_icon_expr(icon, ui);
         }
-        Node::LinearGradient { .. } => ui.linear_gradient = true,
+        Node::LinearGradient {
+            start_color,
+            end_color,
+            ..
+        } => {
+            ui.linear_gradient = true;
+            ui.style.dynamic_color |= color_is_dynamic(start_color) || color_is_dynamic(end_color);
+        }
         Node::Pressable {
             children,
             haptic,
@@ -1600,7 +1657,7 @@ fn observe_node(
                 if let Some(icon) = &tab.icon {
                     observe_icon_expr(icon, ui);
                 }
-                ui.bottom_bar.tab_badge |= tab.badge.is_some() || tab.badge_expr.is_some();
+                ui.bottom_bar.tab_badge |= tab.badge.is_some();
                 record_child_layout(&tab.children, ui);
             }
             if let Some(custom_bar) = custom_bar {
@@ -1685,6 +1742,9 @@ fn observe_node(
         }
         Node::When { transition, .. } => {
             ui.conditional_transition |= transition.is_some();
+        }
+        Node::SelectionScope { children, .. } => {
+            record_child_layout(children, ui);
         }
         Node::Content | Node::NavigationStack { .. } | Node::NativeComponentCall { .. } => {}
         Node::ComponentCall { name, .. } => {
@@ -1897,32 +1957,39 @@ fn record_child_layout(children: &[Node], ui: &mut UiFacts) {
 }
 
 /// View-style observations shared by every layout node.
+fn is_screen_width_fraction(dim: Option<&crate::DimensionExpression>) -> bool {
+    matches!(
+        dim.and_then(|d| d.as_static()),
+        Some(crate::Dimension::ScreenWidthFraction(_))
+    )
+}
+
+fn is_screen_height_fraction(dim: Option<&crate::DimensionExpression>) -> bool {
+    matches!(
+        dim.and_then(|d| d.as_static()),
+        Some(crate::Dimension::ScreenHeightFraction(_))
+    )
+}
+
+fn is_fill_dimension(dim: Option<&crate::DimensionExpression>) -> bool {
+    matches!(
+        dim.and_then(|d| d.as_static()),
+        Some(crate::Dimension::Fill)
+    )
+}
+
 fn observe_style(style: &ViewStyle, facts: &mut StyleFacts) {
     facts.alignment |= style.alignment.is_some();
     facts.width |= style.width.is_some();
     facts.height |= style.height.is_some();
-    facts.screen_width_fraction |=
-        matches!(style.width, Some(crate::Dimension::ScreenWidthFraction(_)))
-            || matches!(
-                style.min_width,
-                Some(crate::Dimension::ScreenWidthFraction(_))
-            )
-            || matches!(
-                style.max_width,
-                Some(crate::Dimension::ScreenWidthFraction(_))
-            );
-    facts.screen_height_fraction |= matches!(
-        style.height,
-        Some(crate::Dimension::ScreenHeightFraction(_))
-    ) || matches!(
-        style.min_height,
-        Some(crate::Dimension::ScreenHeightFraction(_))
-    ) || matches!(
-        style.max_height,
-        Some(crate::Dimension::ScreenHeightFraction(_))
-    );
-    facts.fill_max_width |= matches!(style.width, Some(crate::Dimension::Fill));
-    facts.fill_max_height |= matches!(style.height, Some(crate::Dimension::Fill));
+    facts.screen_width_fraction |= is_screen_width_fraction(style.width.as_ref())
+        || is_screen_width_fraction(style.min_width.as_ref())
+        || is_screen_width_fraction(style.max_width.as_ref());
+    facts.screen_height_fraction |= is_screen_height_fraction(style.height.as_ref())
+        || is_screen_height_fraction(style.min_height.as_ref())
+        || is_screen_height_fraction(style.max_height.as_ref());
+    facts.fill_max_width |= is_fill_dimension(style.width.as_ref());
+    facts.fill_max_height |= is_fill_dimension(style.height.as_ref());
     facts.width_in |= style.min_width.is_some() || style.max_width.is_some();
     facts.height_in |= style.min_height.is_some() || style.max_height.is_some();
     facts.background |= style.background.is_some();
@@ -1937,6 +2004,8 @@ fn observe_style(style: &ViewStyle, facts: &mut StyleFacts) {
     }
     facts.modifier |= style.has_modifiers();
     facts.color |= style.background.is_some() || style.border_color.is_some();
+    facts.dynamic_color |= style.background.as_ref().is_some_and(color_is_dynamic)
+        || style.border_color.as_ref().is_some_and(color_is_dynamic);
     facts.glass |= style.effects.glass.is_some();
     facts.dp |= style.width.is_some()
         || style.height.is_some()
@@ -1953,27 +2022,12 @@ fn observe_style(style: &ViewStyle, facts: &mut StyleFacts) {
 }
 
 fn style_uses_screen_fraction(style: &ViewStyle) -> bool {
-    matches!(style.width, Some(crate::Dimension::ScreenWidthFraction(_)))
-        || matches!(
-            style.min_width,
-            Some(crate::Dimension::ScreenWidthFraction(_))
-        )
-        || matches!(
-            style.max_width,
-            Some(crate::Dimension::ScreenWidthFraction(_))
-        )
-        || matches!(
-            style.height,
-            Some(crate::Dimension::ScreenHeightFraction(_))
-        )
-        || matches!(
-            style.min_height,
-            Some(crate::Dimension::ScreenHeightFraction(_))
-        )
-        || matches!(
-            style.max_height,
-            Some(crate::Dimension::ScreenHeightFraction(_))
-        )
+    is_screen_width_fraction(style.width.as_ref())
+        || is_screen_width_fraction(style.min_width.as_ref())
+        || is_screen_width_fraction(style.max_width.as_ref())
+        || is_screen_height_fraction(style.height.as_ref())
+        || is_screen_height_fraction(style.min_height.as_ref())
+        || is_screen_height_fraction(style.max_height.as_ref())
 }
 
 fn observe_animation(animation: AnimationSpec, facts: &mut StyleFacts) {
@@ -1995,12 +2049,8 @@ fn observe_animation(animation: AnimationSpec, facts: &mut StyleFacts) {
 }
 
 fn observe_effects(effects: &crate::ViewEffects, facts: &mut StyleFacts) {
-    facts.scale |= effects.scale.is_some()
-        || effects.scale_expression.is_some()
-        || effects.scale_y.is_some()
-        || effects.scale_y_expression.is_some();
-    facts.opacity |= effects.opacity_expression.is_some();
-    facts.translation |= effects.offset_y_expression.is_some();
+    facts.scale |= effects.scale.is_some() || effects.scale_y.is_some();
+    facts.translation |= effects.offset_y.is_some();
     facts.rotation |= effects.rotation.is_some();
     facts.shadow |= effects.shadow.is_some();
     facts.blur |= effects.blur.is_some();
@@ -2008,11 +2058,24 @@ fn observe_effects(effects: &crate::ViewEffects, facts: &mut StyleFacts) {
     facts.z_index |= effects.z_index.is_some();
     facts.corner_radius |= effects.clip_rounded.is_some();
     facts.color |= effects.shadow.is_some();
+    facts.dynamic_color |= effects
+        .shadow
+        .as_ref()
+        .is_some_and(|shadow| color_is_dynamic(&shadow.color))
+        || effects
+            .glass
+            .as_ref()
+            .and_then(|glass| glass.tint.as_ref())
+            .is_some_and(color_is_dynamic);
     facts.glass |= effects.glass.is_some();
-    facts.dp |= effects.offset_y_expression.is_some()
+    facts.dp |= effects.offset_y.is_some()
         || effects.shadow.is_some()
         || effects.blur.is_some()
         || effects.clip_rounded.is_some();
+}
+
+fn color_is_dynamic(color: &crate::ColorExpression) -> bool {
+    matches!(color, crate::ColorExpression::Dynamic(_))
 }
 
 /// Expression observations: capability signals, permission signals, and
@@ -2407,7 +2470,7 @@ mod tests {
         let module = empty_module(vec![Node::Text {
             value: Expr::String("Two lines".to_owned()),
             style: TextStyle {
-                line_height: Some(22.0),
+                line_height: Some(crate::NumberExpression::Static(22.0)),
                 ..TextStyle::default()
             },
         }]);
@@ -2430,7 +2493,7 @@ mod tests {
         };
         let module = empty_module(vec![Node::Layout {
             kind: LayoutKind::Column,
-            gap: 0.0,
+            gap: crate::NumberExpression::Static(0.0),
             style: ViewStyle::default(),
             children: vec![Node::Button {
                 label: Expr::String("Load".to_owned()),
@@ -2548,14 +2611,12 @@ mod tests {
             custom_bar: None,
             tabs: vec![BottomBarTab {
                 index: 0,
-                label: "Primary".to_owned(),
-                label_expr: None,
+                label: "Primary".into(),
                 comment: None,
                 icon: Some(Expr::Icon(Box::new(crate::IconSpec::system(
                     SystemIcon::Shared("inbox".to_owned()),
                 )))),
                 badge: None,
-                badge_expr: None,
                 role: None,
                 navigation_title: None,
                 children: Vec::new(),
@@ -2583,12 +2644,10 @@ mod tests {
             custom_bar: None,
             tabs: vec![BottomBarTab {
                 index: 4,
-                label: "Search".to_owned(),
-                label_expr: None,
+                label: "Search".into(),
                 comment: None,
                 icon: None,
                 badge: None,
-                badge_expr: None,
                 role: Some("search".to_owned()),
                 navigation_title: Some(crate::NavigationTitleConfig {
                     title: Some(Expr::String("Search".to_owned())),
@@ -2597,7 +2656,7 @@ mod tests {
                     alignment: None,
                     searchable: Some("searchQuery".to_owned()),
                     search_prompt: Some(Expr::String("Search tasks...".to_owned())),
-                    hide_back_button: false,
+                    hide_back_button: false.into(),
                     back_title: None,
                     background: None,
                     tint: None,
@@ -2619,16 +2678,13 @@ mod tests {
     #[test]
     fn scope_atoms_split_app_from_components() {
         let module = empty_module(vec![Node::Pressable {
-            disabled: Expr::Bool(false),
+            disabled: false.into(),
             haptic: Some(crate::HapticStyle::Heavy),
             fill_max_size: false,
             children: Vec::new(),
             actions: Vec::new(),
             double_tap_actions: Vec::new(),
-            long_press_duration_ms: crate::Expr::Number {
-                raw: "500".to_owned(),
-                ty: crate::NumericType::Int32,
-            },
+            long_press_duration_ms: 500.into(),
             long_press_actions: Vec::new(),
             context_menu: Vec::new(),
             drag_parameters: Vec::new(),
@@ -2663,7 +2719,7 @@ mod tests {
                 section_header: None,
                 swipe_actions: None,
                 refresh: None,
-                gap: 0.0,
+                gap: 0.0.into(),
                 scroll_enabled: None,
             },
         };

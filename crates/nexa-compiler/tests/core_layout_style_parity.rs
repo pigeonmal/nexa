@@ -4,7 +4,7 @@ use nexa_compiler::{
     Target, compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots,
     compile_file_with_warnings_for_target,
 };
-use nexa_ir::{Expr, HorizontalArrangement, LayoutKind, Node};
+use nexa_ir::{Expr, HorizontalArrangement, LayoutKind, Node, PropertyValue};
 use nexa_testkit::TestProject;
 
 #[test]
@@ -43,11 +43,10 @@ fn explicit_layout_spacing_and_padding_are_preserved_once_on_both_targets() {
     assert!(swift.contains("spacing: 7)"), "{swift}");
     assert!(swift.contains("spacing: 11)"), "{swift}");
     assert_eq!(swift.matches("NexaViewInsetsPrimitive(padding:").count(), 3);
-    for padding in ["13", "5", "3"] {
-        assert!(
-            swift.contains(&format!("max(0, CGFloat(Double({padding})))")),
-            "{swift}"
-        );
+    for padding in [13, 5, 3] {
+        assert!(swift.contains(&format!(
+            "padding: EdgeInsets(top: {padding}, leading: {padding}, bottom: {padding}, trailing: {padding})"
+        )), "{swift}");
     }
 
     let kotlin_module = compile_file_with_warnings_for_target(&entry, Target::Kotlin)
@@ -319,19 +318,15 @@ fn style_lowering_preserves_native_layer_topology_for_aot_and_dev() {
             &mut |node| {
                 match node {
                     Node::Layout { style, .. } if style.width.is_some() => {
-                        assert_eq!(style.opacity, None);
+                        assert_eq!(style.opacity, Some(PropertyValue::Static(1.0)));
                         let effects = &style.effects;
                         if swift {
                             assert!(!effects.has_modifiers());
                         } else {
-                            assert!(matches!(
-                                effects.opacity_expression.as_deref(),
-                                Some(Expr::Number { raw, .. }) if raw.parse::<f64>() == Ok(1.0)
-                            ));
-                            assert_eq!(effects.scale, Some(1.0));
-                            assert_eq!(effects.rotation, Some(0.0));
-                            assert_eq!(effects.blur, Some(0.0));
-                            assert!(effects.offset_y_expression.is_some());
+                            assert_eq!(effects.scale, Some(PropertyValue::Static(1.0)));
+                            assert_eq!(effects.rotation, Some(PropertyValue::Static(0.0)));
+                            assert_eq!(effects.blur, Some(PropertyValue::Static(0.0)));
+                            assert_eq!(effects.offset_y, Some(PropertyValue::Static(0.0)));
                         }
                     }
                     Node::Layout {
@@ -345,24 +340,39 @@ fn style_lowering_preserves_native_layer_topology_for_aot_and_dev() {
                         );
                     }
                     Node::ScrollView { style, .. } => {
-                        assert_eq!(style.opacity, Some(1.0));
-                        assert_eq!(style.effects.rotation, (!swift).then_some(0.0));
+                        assert_eq!(style.opacity, Some(PropertyValue::Static(1.0)));
+                        assert_eq!(
+                            style.effects.rotation,
+                            (!swift).then_some(PropertyValue::Static(0.0))
+                        );
                     }
                     Node::Text {
                         value: Expr::LocalizedText { key, .. },
                         style,
                     } if key == "Identity" => {
-                        assert_eq!(style.opacity, Some(1.0));
-                        assert_eq!(style.effects.scale, (!swift).then_some(1.0));
-                        assert_eq!(style.effects.scale_y, (!swift).then_some(1.0));
+                        assert_eq!(style.opacity, Some(PropertyValue::Static(1.0)));
+                        assert_eq!(
+                            style.effects.scale,
+                            (!swift).then_some(PropertyValue::Static(1.0))
+                        );
+                        assert_eq!(
+                            style.effects.scale_y,
+                            (!swift).then_some(PropertyValue::Static(1.0))
+                        );
                     }
                     Node::Text {
                         value: Expr::LocalizedText { key, .. },
                         style,
                     } if key == "Transform" => {
-                        assert_eq!(style.opacity, Some(0.5));
-                        assert!(style.effects.scale_expression.is_some());
-                        assert_eq!(style.effects.scale_y, Some(1.0));
+                        assert_eq!(style.opacity, Some(PropertyValue::Static(0.5)));
+                        assert!(
+                            style
+                                .effects
+                                .scale
+                                .as_ref()
+                                .is_some_and(PropertyValue::is_dynamic)
+                        );
+                        assert_eq!(style.effects.scale_y, Some(PropertyValue::Static(1.0)));
                     }
                     _ => return,
                 }

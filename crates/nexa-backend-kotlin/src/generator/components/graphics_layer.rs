@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Expr, ViewEffects};
+use nexa_ir::{Expr, NumberExpression, ViewEffects};
 
 use crate::generator::utils::{number, spaces};
 
@@ -16,10 +16,10 @@ impl CompositionValues {
     fn from_effects(effects: &ViewEffects) -> Self {
         let mut values = Self::default();
         for expression in [
-            effects.scale_expression.as_deref(),
-            effects.scale_y_expression.as_deref(),
-            effects.opacity_expression.as_deref(),
-            effects.offset_y_expression.as_deref(),
+            effects.scale.as_ref().and_then(NumberExpression::dynamic_expr),
+            effects.scale_y.as_ref().and_then(NumberExpression::dynamic_expr),
+            effects.offset_y.as_ref().and_then(NumberExpression::dynamic_expr),
+            effects.rotation.as_ref().and_then(NumberExpression::dynamic_expr),
         ]
         .into_iter()
         .flatten()
@@ -131,13 +131,19 @@ const SCREEN_WIDTH_EXPRESSION: &str = "LocalNexaWindowMetrics.current.viewportWi
 const SCREEN_HEIGHT_EXPRESSION: &str = "LocalNexaWindowMetrics.current.viewportHeightDp.toDouble()";
 
 pub(crate) fn has_active_transform(effects: &ViewEffects) -> bool {
-    effects.scale_expression.is_some()
-        || effects.scale_y_expression.is_some()
-        || effects.opacity_expression.is_some()
-        || effects.offset_y_expression.is_some()
-        || effects.scale.is_some_and(|v| v != 1.0)
-        || effects.scale_y.is_some_and(|v| v != 1.0)
-        || effects.rotation.is_some_and(|v| v != 0.0)
+    effects
+        .scale
+        .as_ref()
+        .is_some_and(|v| !matches!(v, NumberExpression::Static(s) if *s == 1.0))
+        || effects
+            .scale_y
+            .as_ref()
+            .is_some_and(|v| !matches!(v, NumberExpression::Static(s) if *s == 1.0))
+        || effects.offset_y.is_some()
+        || effects
+            .rotation
+            .as_ref()
+            .is_some_and(|v| !matches!(v, NumberExpression::Static(s) if *s == 0.0))
 }
 
 pub(crate) fn append_multiline(effects: &ViewEffects, depth: usize, out: &mut SourceWriter) {
@@ -163,20 +169,8 @@ fn append_multiline_layer(
 ) {
     let scale_x = scale_x(effects, values);
     let scale_y = scale_y(effects, values, &scale_x);
-    let alpha = effects
-        .opacity_expression
-        .as_deref()
-        .map(|value| format!("({}).toFloat().coerceIn(0f, 1f)", values.capture(value)))
-        .unwrap_or_else(|| "1f".to_owned());
-    let translation_y = effects
-        .offset_y_expression
-        .as_deref()
-        .map(|value| format!("({}).toFloat().dp.toPx()", values.capture(value),))
-        .unwrap_or_else(|| "0f".to_owned());
-    let rotation = effects
-        .rotation
-        .map(number)
-        .unwrap_or_else(|| "0.0".to_owned());
+    let translation_y = offset_y(effects, values);
+    let rotation = rotation_z(effects, values);
     let indent = spaces(depth);
     let modifier = if nested_modifier {
         "Modifier.graphicsLayer"
@@ -184,7 +178,7 @@ fn append_multiline_layer(
         ".graphicsLayer"
     };
     out.push_str(&format!(
-        "\n{indent}{modifier} {{\n{indent}    scaleX = {scale_x}\n{indent}    scaleY = {scale_y}\n{indent}    alpha = {alpha}\n{indent}    translationY = {translation_y}\n{indent}    rotationZ = {rotation}f\n{indent}}}"
+        "\n{indent}{modifier} {{\n{indent}    scaleX = {scale_x}\n{indent}    scaleY = {scale_y}\n{indent}    alpha = 1f\n{indent}    translationY = {translation_y}\n{indent}    rotationZ = {rotation}\n{indent}}}"
     ));
 }
 
@@ -192,61 +186,65 @@ pub(crate) fn append_inline(effects: &ViewEffects, out: &mut SourceWriter) {
     let values = CompositionValues::from_effects(effects);
     let scale_x = scale_x(effects, &values);
     let scale_y = scale_y(effects, &values, &scale_x);
-    let alpha = effects
-        .opacity_expression
-        .as_deref()
-        .map(|value| format!("({}).toFloat().coerceIn(0f, 1f)", values.capture(value)))
-        .unwrap_or_else(|| "1f".to_owned());
-    let translation_y = effects
-        .offset_y_expression
-        .as_deref()
-        .map(|value| format!("({}).toFloat().dp.toPx()", values.capture(value),))
-        .unwrap_or_else(|| "0f".to_owned());
-    let rotation = effects
-        .rotation
-        .map(number)
-        .unwrap_or_else(|| "0.0".to_owned());
+    let translation_y = offset_y(effects, &values);
+    let rotation = rotation_z(effects, &values);
     if values.is_empty() {
         out.push_str(&format!(
-            ".graphicsLayer {{ scaleX = {scale_x}; scaleY = {scale_y}; alpha = {alpha}; translationY = {translation_y}; rotationZ = {rotation}f }}"
+            ".graphicsLayer {{ scaleX = {scale_x}; scaleY = {scale_y}; alpha = 1f; translationY = {translation_y}; rotationZ = {rotation} }}"
         ));
     } else {
         out.push_str(".then(Modifier.composed { ");
         values.write_bindings(0, out, false);
         out.push_str(&format!(
-            "Modifier.graphicsLayer {{ scaleX = {scale_x}; scaleY = {scale_y}; alpha = {alpha}; translationY = {translation_y}; rotationZ = {rotation}f }} }})"
+            "Modifier.graphicsLayer {{ scaleX = {scale_x}; scaleY = {scale_y}; alpha = 1f; translationY = {translation_y}; rotationZ = {rotation} }} }})"
         ));
     }
 }
 
 fn scale_x(effects: &ViewEffects, values: &CompositionValues) -> String {
-    effects
-        .scale_expression
-        .as_deref()
-        .map(|value| format!("({}).toFloat()", values.capture(value)))
-        .or_else(|| effects.scale.map(|value| format!("{}f", number(value))))
-        .unwrap_or_else(|| "1.0f".to_owned())
+    match effects.scale.as_ref() {
+        Some(NumberExpression::Static(value)) => format!("{}f", number(*value)),
+        Some(NumberExpression::Dynamic(expr)) => format!("({}).toFloat()", values.capture(expr)),
+        None => "1.0f".to_owned(),
+    }
 }
 
 fn scale_y(effects: &ViewEffects, values: &CompositionValues, scale_x: &str) -> String {
-    effects
-        .scale_y_expression
-        .as_deref()
-        .map(|value| format!("({}).toFloat()", values.capture(value)))
-        .or_else(|| effects.scale_y.map(|value| format!("{}f", number(value))))
-        .unwrap_or_else(|| scale_x.to_owned())
+    match effects.scale_y.as_ref() {
+        Some(NumberExpression::Static(value)) => format!("{}f", number(*value)),
+        Some(NumberExpression::Dynamic(expr)) => format!("({}).toFloat()", values.capture(expr)),
+        None => scale_x.to_owned(),
+    }
+}
+
+fn offset_y(effects: &ViewEffects, values: &CompositionValues) -> String {
+    match effects.offset_y.as_ref() {
+        Some(NumberExpression::Static(value)) => format!("{}f.dp.toPx()", number(*value)),
+        Some(NumberExpression::Dynamic(expr)) => {
+            format!("({}).toFloat().dp.toPx()", values.capture(expr))
+        }
+        None => "0f".to_owned(),
+    }
+}
+
+fn rotation_z(effects: &ViewEffects, values: &CompositionValues) -> String {
+    match effects.rotation.as_ref() {
+        Some(NumberExpression::Static(value)) => format!("{}f", number(*value)),
+        Some(NumberExpression::Dynamic(expr)) => format!("({}).toFloat()", values.capture(expr)),
+        None => "0.0f".to_owned(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{append_inline, append_multiline};
     use nexa_codegen::SourceWriter;
-    use nexa_ir::{Expr, NumericType, Type, ViewEffects};
+    use nexa_ir::{Expr, NumberExpression, NumericType, Type, ViewEffects};
 
     #[test]
     fn composable_screen_dimensions_are_captured_outside_the_layer_block() {
         let effects = ViewEffects {
-            scale_y_expression: Some(Box::new(Expr::ScreenHeight)),
+            scale_y: Some(NumberExpression::Dynamic(Box::new(Expr::ScreenHeight))),
             ..ViewEffects::default()
         };
         let mut output = SourceWriter::new();
@@ -263,7 +261,7 @@ mod tests {
     #[test]
     fn animation_state_stays_in_the_layer_block_when_context_is_captured() {
         let effects = ViewEffects {
-            scale_y_expression: Some(Box::new(Expr::Arithmetic {
+            scale_y: Some(NumberExpression::Dynamic(Box::new(Expr::Arithmetic {
                 op: nexa_ir::ArithmeticOp::Multiply,
                 left: Box::new(Expr::AnimatedState(
                     "progress".to_owned(),
@@ -271,7 +269,7 @@ mod tests {
                 )),
                 right: Box::new(Expr::ScreenHeight),
                 ty: NumericType::Float64,
-            })),
+            }))),
             ..ViewEffects::default()
         };
         let mut output = SourceWriter::new();

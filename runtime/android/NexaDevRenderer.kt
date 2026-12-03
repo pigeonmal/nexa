@@ -110,16 +110,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.flow.collect
 import androidx.compose.runtime.snapshotFlow
@@ -188,13 +192,56 @@ import kotlinx.coroutines.launch
 
 private data class NexaDevDimension(val kind: String, val value: Float = 0f)
 
-private fun nexaDevDimension(raw: Any?): NexaDevDimension? = when (raw) {
+/**
+ * Read-only lexical bindings for interpreted collection rows.
+ *
+ * A native ForEach node is recomposed for every state-driven frame. Copying
+ * the whole parent map once per row adds a hash table allocation per native
+ * child, so this overlay resolves the two loop bindings directly and only
+ * materializes a merged entry set if a slower path explicitly iterates it.
+ */
+private class NexaDevForEachLocals(
+    private val parent: Map<String, Any>,
+    private val itemName: String,
+    private val itemValue: Any,
+    private val indexName: String,
+    private val indexValue: Any,
+) : AbstractMap<String, Any>() {
+    override fun get(key: String): Any? = when (key) {
+        indexName -> indexValue
+        itemName -> itemValue
+        else -> parent[key]
+    }
+
+    override fun containsKey(key: String): Boolean =
+        key == itemName || key == indexName || parent.containsKey(key)
+
+    override val entries: Set<Map.Entry<String, Any>>
+        get() {
+            val merged = LinkedHashMap(parent)
+            merged[itemName] = itemValue
+            merged[indexName] = indexValue
+            return merged.entries
+        }
+}
+
+private fun nexaDevDimension(
+    raw: Any?,
+    store: NexaDevStateStore? = null,
+    locals: Map<String, Any> = emptyMap(),
+    scope: String = "app",
+): NexaDevDimension? = when (raw) {
     is Number -> NexaDevDimension("fixed", raw.toFloat())
     is String -> if (raw == "Fill") NexaDevDimension("fill") else null
     is JSONObject -> {
         val key = raw.keys().asSequence().firstOrNull() ?: return null
         val value = raw.opt(key)
         when (key) {
+            NexaDevKeys.PROPERTY_STATIC -> nexaDevDimension(value, store, locals, scope)
+            NexaDevKeys.PROPERTY_DYNAMIC -> {
+                val number = (store?.evaluate(value, locals, scope) as? Number)?.toFloat()
+                number?.let { NexaDevDimension("fixed", it) }
+            }
             "Fixed" -> NexaDevDimension("fixed", (value as? Number)?.toFloat() ?: 0f)
             "ParentFraction" -> NexaDevDimension("parent", (value as? Number)?.toFloat() ?: 0f)
             "ScreenWidthFraction" -> NexaDevDimension("screen_width", (value as? Number)?.toFloat() ?: 0f)
@@ -203,6 +250,110 @@ private fun nexaDevDimension(raw: Any?): NexaDevDimension? = when (raw) {
         }
     }
     else -> null
+}
+
+private fun nexaDevColorExpression(
+    raw: Any?,
+    isDark: Boolean,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+): Color? {
+    val tagged = raw as? JSONObject ?: return nexaDevColor(raw as? JSONObject, isDark)
+    val expression = tagged.opt(NexaDevKeys.PROPERTY_DYNAMIC)
+    if (expression == null || expression == JSONObject.NULL) {
+        return nexaDevColor(tagged, isDark)
+    }
+    return nexaDevHexColor(store.stringify(store.evaluate(expression, locals, scope)))
+}
+
+@Composable
+private fun nexaDevDoubleProperty(
+    raw: Any?,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+): Double? {
+    val tagged = raw as? JSONObject ?: return (raw as? Number)?.toDouble()
+    if (tagged.has(NexaDevKeys.PROPERTY_STATIC)) return (tagged.opt(NexaDevKeys.PROPERTY_STATIC) as? Number)?.toDouble()
+    if (tagged.has(NexaDevKeys.PROPERTY_DYNAMIC)) {
+        val evaluated = store.evaluatePresented(tagged.opt(NexaDevKeys.PROPERTY_DYNAMIC), locals, scope)
+        return (evaluated as? Number)?.toDouble()
+    }
+    return null
+}
+
+@Composable
+private fun nexaDevNumberExpression(
+    raw: Any?,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+): Float? = nexaDevDoubleProperty(raw, store, locals, scope)?.toFloat()
+
+@Composable
+private fun nexaDevIntProperty(
+    raw: Any?,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+): Int? {
+    val tagged = raw as? JSONObject ?: return (raw as? Number)?.toInt()
+    if (tagged.has(NexaDevKeys.PROPERTY_STATIC)) return (tagged.opt(NexaDevKeys.PROPERTY_STATIC) as? Number)?.toInt()
+    if (tagged.has(NexaDevKeys.PROPERTY_DYNAMIC)) {
+        val evaluated = store.evaluatePresented(tagged.opt(NexaDevKeys.PROPERTY_DYNAMIC), locals, scope)
+        return (evaluated as? Number)?.toInt()
+    }
+    return null
+}
+
+@Composable
+private fun nexaDevLongProperty(
+    raw: Any?,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+): Long? {
+    val tagged = raw as? JSONObject ?: return (raw as? Number)?.toLong()
+    if (tagged.has(NexaDevKeys.PROPERTY_STATIC)) return (tagged.opt(NexaDevKeys.PROPERTY_STATIC) as? Number)?.toLong()
+    if (tagged.has(NexaDevKeys.PROPERTY_DYNAMIC)) {
+        val evaluated = store.evaluatePresented(tagged.opt(NexaDevKeys.PROPERTY_DYNAMIC), locals, scope)
+        return (evaluated as? Number)?.toLong()
+    }
+    return null
+}
+
+@Composable
+private fun nexaDevStringProperty(
+    raw: Any?,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+): String? {
+    if (raw is String) return raw
+    val tagged = raw as? JSONObject ?: return null
+    if (tagged.has(NexaDevKeys.PROPERTY_STATIC)) return tagged.opt(NexaDevKeys.PROPERTY_STATIC) as? String
+    if (tagged.has(NexaDevKeys.PROPERTY_DYNAMIC)) {
+        val evaluated = store.evaluatePresented(tagged.opt(NexaDevKeys.PROPERTY_DYNAMIC), locals, scope)
+        return if (evaluated == JSONObject.NULL) null else store.stringify(evaluated)
+    }
+    return null
+}
+
+@Composable
+private fun nexaDevBoolProperty(
+    raw: Any?,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+): Boolean? {
+    val tagged = raw as? JSONObject ?: return raw as? Boolean
+    if (tagged.has(NexaDevKeys.PROPERTY_STATIC)) return tagged.opt(NexaDevKeys.PROPERTY_STATIC) as? Boolean
+    if (tagged.has(NexaDevKeys.PROPERTY_DYNAMIC)) {
+        val evaluated = store.evaluatePresented(tagged.opt(NexaDevKeys.PROPERTY_DYNAMIC), locals, scope)
+        return if (evaluated == JSONObject.NULL) null else (evaluated as? Boolean ?: store.truthy(evaluated))
+    }
+    return null
 }
 
 
@@ -369,7 +520,7 @@ private fun nexaDevIconSpec(
         !initial.has("font_glyph") &&
         !initial.has("System") &&
         !initial.has("system") &&
-        !initial.has("Icon") &&
+        !initial.has(NexaDevExprKind.ICON) &&
         !initial.has("IconWith")
     ) {
         store.evaluatePresented(initial, locals, scope) as? JSONObject ?: return null
@@ -380,7 +531,7 @@ private fun nexaDevIconSpec(
         val withSpec = unwrapped.optJSONObject("IconWith") ?: return null
         val base = nexaDevIconSpec(withSpec.opt("base"), store, locals, scope, defaultSize) ?: return null
         val description = withSpec.optString("description").takeIf { withSpec.has("description") && !withSpec.isNull("description") }
-        val size = if (withSpec.has("size") && !withSpec.isNull("size")) withSpec.optDouble("size").dp else null
+        val size = nexaDevNumberExpression(withSpec.opt("size"), store, locals, scope)?.dp
         val colorValue = withSpec.optJSONObject("color")
         val dynamicColor = colorValue?.opt("Dynamic")
         val tint = if (dynamicColor != null && dynamicColor != JSONObject.NULL) {
@@ -402,13 +553,9 @@ private fun nexaDevIconSpec(
             layerColors = resolvedLayerColors,
         )
     }
-    val selection = unwrapped.optJSONObject("Icon") ?: unwrapped
+    val selection = unwrapped.optJSONObject(NexaDevExprKind.ICON) ?: unwrapped
     val description = selection.optString("description").takeIf { selection.has("description") && it != "null" }
-    val size = if (selection.has("size") && !selection.isNull("size")) {
-        selection.optDouble("size").dp
-    } else {
-        defaultSize
-    }
+    val size = nexaDevNumberExpression(selection.opt("size"), store, locals, scope)?.dp ?: defaultSize
     val source = selection.optJSONObject("source") ?: selection
     val colorValue = selection.optJSONObject("color")
     val dynamicColor = colorValue?.opt("Dynamic")
@@ -577,8 +724,12 @@ internal fun NexaDevStateStore.evaluatePresented(
     locals: Map<String, Any>,
     scope: String,
 ): Any {
-    val animatedStates = linkedSetOf<String>()
-    collectPresentedAnimationStates(raw, animatedStates)
+    // Dev expressions are immutable between module commits. Cache their
+    // animation dependencies in the composition slot so evaluating a hot
+    // expression does not recursively walk its JSON tree on every recomposition.
+    val animatedStates = remember(raw) {
+        linkedSetOf<String>().also { collectPresentedAnimationStates(raw, it) }.toList()
+    }
     if (animatedStates.isEmpty()) return evaluate(raw, locals, scope)
     val presentedLocals = locals.toMutableMap()
     for (name in animatedStates) {
@@ -590,7 +741,7 @@ internal fun NexaDevStateStore.evaluatePresented(
 private fun collectPresentedAnimationStates(raw: Any?, names: MutableSet<String>) {
     when (raw) {
         is JSONObject -> {
-            val animated = raw.optJSONArray("AnimatedState")
+            val animated = raw.optJSONArray(NexaDevExprKind.ANIMATED_STATE)
             if (animated != null) {
                 animated.optString(0).takeIf(String::isNotEmpty)?.let(names::add)
                 return
@@ -662,11 +813,23 @@ internal fun openNexaUrl(context: Context, value: String) {
 
 private fun nexaDevHasDialogMessage(expression: Any?): Boolean {
     val encoded = expression as? JSONObject ?: return true
-    encoded.optJSONObject("LocalizedText")?.let { localized ->
+    encoded.optJSONObject(NexaDevExprKind.LOCALIZED_TEXT)?.let { localized ->
         return nexaDevHasDialogMessage(localized.opt("value"))
     }
-    if (encoded.has("String")) return encoded.optString("String").isNotEmpty()
+    if (encoded.has(NexaDevExprKind.STRING)) return encoded.optString(NexaDevExprKind.STRING).isNotEmpty()
     return true
+}
+
+private fun nexaDevContainsTaskLaunch(value: Any?): Boolean = when (value) {
+    is JSONObject -> {
+        value.has(NexaDevActionKind.TASK_LAUNCH) || value.keys().asSequence().any { key ->
+            nexaDevContainsTaskLaunch(value.opt(key))
+        }
+    }
+    is JSONArray -> (0 until value.length()).any { index ->
+        nexaDevContainsTaskLaunch(value.opt(index))
+    }
+    else -> false
 }
 
 @Composable
@@ -704,7 +867,7 @@ private fun nexaDevContainsScrollable(nodes: JSONArray): Boolean {
     for (index in 0 until nodes.length()) {
         val node = nexaDevNodeObject(nodes.opt(index))
         val kind = node.keys().asSequence().firstOrNull() ?: continue
-        if (kind == "ScrollView" || kind == "FastList" || kind == "KeyboardAware" || kind == "Form") return true
+        if (kind == NexaDevNodeKind.SCROLL_VIEW || kind == NexaDevNodeKind.FAST_LIST || kind == NexaDevNodeKind.KEYBOARD_AWARE || kind == NexaDevNodeKind.FORM) return true
         val fields = node.optJSONObject(kind) ?: continue
         fields.optJSONArray("children")?.let { if (nexaDevContainsScrollable(it)) return true }
         fields.optJSONArray("then_body")?.let { if (nexaDevContainsScrollable(it)) return true }
@@ -740,10 +903,10 @@ private fun nexaDevHasOnlyFixedWidthLayoutChildren(nodes: JSONArray): Boolean {
     if (nodes.length() == 0) return false
     return (0 until nodes.length()).all { index ->
         val child = nexaDevNodeObject(nodes.opt(index))
-        if (!child.has("Layout")) {
+        if (!child.has(NexaDevNodeKind.LAYOUT)) {
             false
         } else {
-            val childFields = child.optJSONObject("Layout") ?: return@all false
+            val childFields = child.optJSONObject(NexaDevNodeKind.LAYOUT) ?: return@all false
             val childStyle = childFields.optJSONObject("style") ?: return@all false
             !childStyle.isNull("width")
         }
@@ -759,9 +922,9 @@ internal fun ColumnScope.RenderColumnChildren(
     scope: String,
 ) {
     for (index in 0 until nodes.length()) {
-        androidx.compose.runtime.key(index) {
-            val child = nexaDevNodeObject(nodes.opt(index))
-            val conditional = child.optJSONObject("If")
+        val child = nexaDevNodeObject(nodes.opt(index))
+        androidx.compose.runtime.key(store.stableNodeIdentity(child) ?: index) {
+            val conditional = child.optJSONObject(NexaDevNodeKind.IF)
             val shouldRenderChild = if (
                 conditional != null && conditional.nexaDevTransition().isEmpty()
             ) {
@@ -780,10 +943,10 @@ internal fun ColumnScope.RenderColumnChildren(
             if (shouldRenderChild) {
                 val modifier = when {
                     nexaDevAcceptsSpacerWeight(child) -> Modifier.weight(1f)
-                    child.has("NavigationStack") -> Modifier.fillMaxSize()
+                    child.has(NexaDevNodeKind.NAVIGATION_STACK) -> Modifier.fillMaxSize()
                     else -> Modifier
                 }
-                if (child.has("ContentUnavailable")) {
+                if (child.has(NexaDevNodeKind.CONTENT_UNAVAILABLE)) {
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         NexaDevNode(child, module, store, locals, scope, Modifier.fillMaxSize())
                     }
@@ -808,17 +971,45 @@ internal fun NexaDevNode(
     formContentPadding: PaddingValues? = null,
     buttonPresentation: NexaDevButtonPresentation = NexaDevButtonPresentation.Default,
 ) {
+    val identity = store.stableNodeIdentity(node) ?: System.identityHashCode(node)
+    key(identity) {
+        NexaDevNodeContent(
+            node = node,
+            module = module,
+            store = store,
+            locals = locals,
+            scope = scope,
+            modifier = modifier,
+            formShowDividers = formShowDividers,
+            formContentPadding = formContentPadding,
+            buttonPresentation = buttonPresentation,
+        )
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+private fun NexaDevNodeContent(
+    node: JSONObject,
+    module: JSONObject,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+    modifier: Modifier,
+    formShowDividers: Boolean,
+    formContentPadding: PaddingValues?,
+    buttonPresentation: NexaDevButtonPresentation,
+) {
     val kind = node.keys().asSequence().firstOrNull() ?: return
     val fields = node.optJSONObject(kind) ?: JSONObject()
     when (kind) {
-        "ViewInsets" -> {
+        NexaDevNodeKind.VIEW_INSETS -> {
             val padding = fields.optJSONObject("padding") ?: JSONObject()
             val margin = fields.optJSONObject("margin") ?: JSONObject()
             @Composable
             fun inset(values: JSONObject, name: String): Dp {
                 val raw = values.opt(name)?.takeIf { it != JSONObject.NULL } ?: return 0.dp
-                return (((store.evaluatePresented(raw, locals, scope) as? Number)?.toFloat() ?: 0f)
-                    .coerceAtLeast(0f)).dp
+                return (nexaDevNumberExpression(raw, store, locals, scope) ?: 0f).coerceAtLeast(0f).dp
             }
             val child = fields.optJSONObject("child") ?: return
             val outerModifier = modifier.padding(
@@ -827,7 +1018,7 @@ internal fun NexaDevNode(
                 end = inset(margin, "trailing"),
                 bottom = inset(margin, "bottom"),
             )
-            if (child.has("Form")) {
+            if (child.has(NexaDevNodeKind.FORM)) {
                 NexaDevNode(
                     child,
                     module,
@@ -844,7 +1035,7 @@ internal fun NexaDevNode(
                 )
                 return
             }
-            val scrollContent = child.has("ScrollView") || child.has("FastList") || child.has("KeyboardAware") || child.has("RefreshControl")
+            val scrollContent = child.has(NexaDevNodeKind.SCROLL_VIEW) || child.has(NexaDevNodeKind.FAST_LIST) || child.has(NexaDevNodeKind.KEYBOARD_AWARE) || child.has(NexaDevNodeKind.REFRESH_CONTROL)
             if (scrollContent) {
                 androidx.compose.runtime.CompositionLocalProvider(
                     LocalNexaScrollContentPadding provides PaddingValues(
@@ -880,7 +1071,7 @@ internal fun NexaDevNode(
                     ),
             )
         }
-        "SafeAreaInset" -> {
+        NexaDevNodeKind.SAFE_AREA_INSET -> {
             val plan = fields.optJSONObject("plan") ?: JSONObject()
             val edge = when (plan.optString("edge")) {
                 "Top" -> NexaSafeAreaEdge.Top
@@ -914,13 +1105,13 @@ internal fun NexaDevNode(
                 },
             )
         }
-        "ScrollHeader" -> {
+        NexaDevNodeKind.SCROLL_HEADER -> {
             val plan = fields.optJSONObject("plan") ?: JSONObject()
             val header = fields.optJSONArray("header") ?: JSONArray()
             val children = fields.optJSONArray("children") ?: JSONArray()
             NexaAdaptiveScrollHeaderPrimitive(
                 behavior = plan.optString("behavior", "Pinned"),
-                collapsedHeight = plan.optDouble("collapsed_height", 56.0).dp,
+                collapsedHeight = (nexaDevNumberExpression(plan.opt("collapsed_height"), store, locals, scope) ?: 56f).dp,
                 header = {
                     NexaDevNodeList(
                         header,
@@ -941,7 +1132,7 @@ internal fun NexaDevNode(
                 },
             )
         }
-        "Appearance" -> {
+        NexaDevNodeKind.APPEARANCE -> {
             val mode = store.stringify(store.evaluatePresented(fields.opt("mode") ?: "system", locals, scope))
             NexaAppearancePrimitive(mode = mode) {
                 NexaDevNodeList(
@@ -953,18 +1144,18 @@ internal fun NexaDevNode(
                 )
             }
         }
-        "Form" -> {
+        NexaDevNodeKind.FORM -> {
             val showDividers = fields.optBoolean("show_dividers", true)
             NexaFormPrimitive(
-                background = nexaDevColor(fields.optJSONObject("background"), isSystemInDarkTheme()),
+                background = nexaDevColorExpression(fields.opt("background"), isSystemInDarkTheme(), store, locals, scope),
                 modifier = modifier,
                 contentPadding = formContentPadding ?: PaddingValues(0.dp),
             ) {
                 val children = fields.optJSONArray("children") ?: JSONArray()
                 for (index in 0 until children.length()) {
-                    androidx.compose.runtime.key(index) {
-                        val child = nexaDevNodeObject(children.opt(index))
-                        if (child.has("FormSection")) {
+                    val child = nexaDevNodeObject(children.opt(index))
+                    androidx.compose.runtime.key(store.stableNodeIdentity(child) ?: index) {
+                        if (child.has(NexaDevNodeKind.FORM_SECTION)) {
                             NexaDevNode(
                                 child,
                                 module,
@@ -983,7 +1174,7 @@ internal fun NexaDevNode(
                                 )
                             }
                             val next = children.optJSONObject(index + 1)
-                            if (showDividers && next != null && !next.has("FormSection")) {
+                            if (showDividers && next != null && !next.has(NexaDevNodeKind.FORM_SECTION)) {
                                 NexaFormDividerPrimitive()
                             }
                         }
@@ -991,7 +1182,7 @@ internal fun NexaDevNode(
                 }
             }
         }
-        "FormSection" -> {
+        NexaDevNodeKind.FORM_SECTION -> {
             val rawShowDividers = fields.opt("show_dividers")
             val showDividers = if (rawShowDividers == null || rawShowDividers == JSONObject.NULL) {
                 formShowDividers
@@ -1001,12 +1192,12 @@ internal fun NexaDevNode(
             NexaFormSectionPrimitive(
                 title = if (fields.isNull("title")) null else store.stringify(store.evaluatePresented(fields.opt("title"), locals, scope)),
                 footer = if (fields.isNull("footer")) null else store.stringify(store.evaluatePresented(fields.opt("footer"), locals, scope)),
-                background = nexaDevColor(fields.optJSONObject("background"), isSystemInDarkTheme()),
+                background = nexaDevColorExpression(fields.opt("background"), isSystemInDarkTheme(), store, locals, scope),
             ) {
                 val children = fields.optJSONArray("children") ?: JSONArray()
                 for (index in 0 until children.length()) {
-                    androidx.compose.runtime.key(index) {
-                        val rowNode = nexaDevNodeObject(children.opt(index))
+                    val rowNode = nexaDevNodeObject(children.opt(index))
+                    androidx.compose.runtime.key(store.stableNodeIdentity(rowNode) ?: index) {
                         NexaFormRowPrimitive(
                             minHeight = nexaDevFormRowMinHeight.toFloat(),
                             horizontalInset = nexaDevFormRowHorizontalInset.toFloat(),
@@ -1026,7 +1217,7 @@ internal fun NexaDevNode(
                 }
             }
         }
-        "Content" -> {
+        NexaDevNodeKind.CONTENT -> {
             val slot = LocalNexaDevContentSlot.current ?: return
             NexaDevNodeList(
                 slot.nodes,
@@ -1036,7 +1227,7 @@ internal fun NexaDevNode(
                 scope = slot.scope,
             )
         }
-        "ComponentCall" -> {
+        NexaDevNodeKind.COMPONENT_CALL -> {
             val name = fields.optString("name")
             val components = module.optJSONArray("components") ?: JSONArray()
             var component: JSONObject? = null
@@ -1084,11 +1275,19 @@ internal fun NexaDevNode(
             } ?: "component/$name/$componentInstanceId"
             componentRef?.attach(componentScope, parameters)
             val latestComponentParameters = rememberUpdatedState(parameters)
-            LaunchedEffect(componentScope) {
+            val onAppearActions = resolved.optJSONArray("on_appear") ?: JSONArray()
+            val onAppearIsAsync = resolved.optBoolean("on_appear_async")
+            val onAppearLifecycleGeneration = remember(componentScope, store.moduleGeneration) {
+                if (onAppearIsAsync || nexaDevContainsTaskLaunch(onAppearActions)) {
+                    store.moduleGeneration
+                } else {
+                    0
+                }
+            }
+            LaunchedEffect(componentScope, onAppearLifecycleGeneration) {
                 val bindings = store.bindings(resolved.optJSONArray("states"), latestComponentParameters.value, componentScope)
-                val actions = resolved.optJSONArray("on_appear") ?: JSONArray()
-                if (resolved.optBoolean("on_appear_async")) store.performAsync(actions, componentScope, bindings)
-                else store.perform(actions, componentScope, bindings)
+                if (onAppearIsAsync) store.performAsync(onAppearActions, componentScope, bindings)
+                else store.perform(onAppearActions, componentScope, bindings)
             }
             DisposableEffect(componentScope) {
                 onDispose {
@@ -1112,7 +1311,7 @@ internal fun NexaDevNode(
                 )
             }
         }
-        "NativeComponentCall" -> {
+        NexaDevNodeKind.NATIVE_COMPONENT_CALL -> {
             val namespace = fields.optString("namespace")
             val name = fields.optString("name")
             val arguments = mutableMapOf<String, Any>()
@@ -1147,16 +1346,16 @@ internal fun NexaDevNode(
             }
             if (!rendered) android.util.Log.w("NexaDevRuntime", "Native component is unsupported: $namespace.$name")
         }
-        "ScrollView" -> {
+        NexaDevNodeKind.SCROLL_VIEW -> {
             val axis = fields.optString(NexaDevKeys.AXIS, "Vertical").takeIf { it == "Horizontal" } ?: "Vertical"
             val children = fields.optJSONArray("children") ?: JSONArray()
             val componentRef = fields.opt(NexaDevKeys.COMPONENT_REF)
                 ?.takeUnless { it == JSONObject.NULL }
                 ?.let { store.evaluatePresented(it, locals, scope) as? NexaScrollViewRef }
             val style = fields.optJSONObject(NexaDevKeys.STYLE) ?: JSONObject()
-            val background = nexaDevColor(style.optJSONObject("background"), isSystemInDarkTheme())
+            val background = nexaDevColorExpression(style.opt("background"), isSystemInDarkTheme(), store, locals, scope)
             var scrollModifier = modifier.then(nexaSafeAreaScrollViewportModifier(axis))
-            fun dimension(name: String): NexaDevDimension? = nexaDevDimension(style.opt(name))
+            fun dimension(name: String): NexaDevDimension? = nexaDevDimension(style.opt(name), store, locals, scope)
             val metrics = LocalNexaWindowMetrics.current
             fun resolve(value: NexaDevDimension?): Dp? = when (value?.kind) {
                 "fixed" -> value.value.dp
@@ -1202,17 +1401,12 @@ internal fun NexaDevNode(
                 )
             }
             val effects = style.optJSONObject("effects") ?: JSONObject()
-            val cornerRadius = if (!style.isNull("corner_radius_expression")) {
-                ((store.evaluatePresented(style.opt("corner_radius_expression"), locals, scope) as? Number)
-                    ?.toFloat() ?: style.optDouble("corner_radius", 0.0).toFloat()).dp
-            } else {
-                style.optDouble("corner_radius", 0.0).dp
-            }
-            val bottomCornerRadius = style.optDouble("corner_radius_bottom", cornerRadius.value.toDouble()).dp
-            val hasCornerRadius = !style.isNull("corner_radius")
-                || !style.isNull("corner_radius_expression")
-                || !style.isNull("corner_radius_bottom")
-            val cornerShape = if (!style.isNull("corner_radius_bottom")) {
+            val cornerRadiusValue = nexaDevNumberExpression(style.opt("corner_radius"), store, locals, scope)
+            val cornerRadius = (cornerRadiusValue ?: 0f).dp
+            val bottomCornerRadiusValue = nexaDevNumberExpression(style.opt("corner_radius_bottom"), store, locals, scope)
+            val hasCornerRadius = cornerRadiusValue != null || bottomCornerRadiusValue != null
+            val cornerShape = if (bottomCornerRadiusValue != null) {
+                val bottomCornerRadius = bottomCornerRadiusValue.dp
                 RoundedCornerShape(
                     topStart = cornerRadius,
                     topEnd = cornerRadius,
@@ -1222,52 +1416,28 @@ internal fun NexaDevNode(
             } else {
                 RoundedCornerShape(cornerRadius)
             }
-            if (!style.isNull("opacity")) {
-                val opacityValue = style.optDouble("opacity").toFloat()
-                if (opacityValue < 1f) {
-                    scrollModifier = scrollModifier.graphicsLayer(
-                        alpha = opacityValue,
-                        compositingStrategy = CompositingStrategy.Offscreen,
-                    )
-                }
+            val opacityValue = nexaDevNumberExpression(style.opt("opacity"), store, locals, scope)?.coerceIn(0f, 1f)
+            val scaleX = nexaDevNumberExpression(effects.opt("scale"), store, locals, scope) ?: 1f
+            val scaleY = nexaDevNumberExpression(effects.opt("scale_y"), store, locals, scope) ?: scaleX
+            val rotation = nexaDevNumberExpression(effects.opt("rotation"), store, locals, scope) ?: 0f
+            val offsetY = nexaDevNumberExpression(effects.opt("offset_y"), store, locals, scope) ?: 0f
+            val translationY = if (offsetY != 0f) with(LocalDensity.current) { offsetY.dp.toPx() } else 0f
+            if (opacityValue != null && opacityValue < 1f) {
+                scrollModifier = scrollModifier.graphicsLayer(
+                    alpha = opacityValue,
+                    compositingStrategy = CompositingStrategy.Offscreen,
+                )
             }
-            if (!effects.isNull("scale") || !effects.isNull("scale_expression") || !effects.isNull("scale_y") || !effects.isNull("scale_y_expression") || !effects.isNull("opacity_expression") || !effects.isNull("offset_y_expression") || !effects.isNull("rotation")) {
-                val scaleX = if (!effects.isNull("scale_expression")) {
-                    (store.evaluatePresented(effects.opt("scale_expression"), locals, scope) as? Number)
-                        ?.toFloat() ?: 1f
-                } else {
-                    effects.optDouble("scale", 1.0).toFloat()
-                }
-                val scaleY = if (!effects.isNull("scale_y_expression")) {
-                    (store.evaluatePresented(effects.opt("scale_y_expression"), locals, scope) as? Number)
-                        ?.toFloat() ?: scaleX
-                } else if (!effects.isNull("scale_y")) {
-                    effects.optDouble("scale_y", scaleX.toDouble()).toFloat()
-                } else {
-                    scaleX
-                }
-                val rotation = effects.optDouble("rotation", 0.0).toFloat()
-                val alpha = if (!effects.isNull("opacity_expression")) {
-                    (store.evaluatePresented(effects.opt("opacity_expression"), locals, scope) as? Number)
-                        ?.toFloat()?.coerceIn(0f, 1f) ?: 1f
-                } else 1f
-                val translationY = if (!effects.isNull("offset_y_expression")) {
-                    val offsetY = (store.evaluatePresented(effects.opt("offset_y_expression"), locals, scope) as? Number)
-                        ?.toFloat() ?: 0f
-                    with(LocalDensity.current) { offsetY.dp.toPx() }
-                } else 0f
-                if (scaleX != 1f || scaleY != 1f || alpha != 1f || translationY != 0f || rotation != 0f) {
-                    scrollModifier = scrollModifier.graphicsLayer(
-                        scaleX = scaleX,
-                        scaleY = scaleY,
-                        alpha = alpha,
-                        translationY = translationY,
-                        rotationZ = rotation,
-                    )
-                }
+            if (scaleX != 1f || scaleY != 1f || translationY != 0f || rotation != 0f) {
+                scrollModifier = scrollModifier.graphicsLayer(
+                    scaleX = scaleX,
+                    scaleY = scaleY,
+                    translationY = translationY,
+                    rotationZ = rotation,
+                )
             }
-            if (!effects.isNull("blur")) {
-                val blurRadius = effects.optDouble("blur").dp
+            nexaDevNumberExpression(effects.opt("blur"), store, locals, scope)?.let { blur ->
+                val blurRadius = blur.dp
                 if (blurRadius > 0.dp) {
                     scrollModifier = scrollModifier.blur(
                         blurRadius,
@@ -1281,21 +1451,22 @@ internal fun NexaDevNode(
                 } else {
                     cornerShape
                 }
-                val color = nexaDevColor(shadow.optJSONObject("color"), isSystemInDarkTheme()) ?: Color.Black
+                val color = nexaDevColorExpression(shadow.opt("color"), isSystemInDarkTheme(), store, locals, scope) ?: Color.Black
                 scrollModifier = scrollModifier.dropShadow(
                     shadowShape,
                     Shadow(
-                        radius = shadow.optDouble("radius", 0.0).dp,
+                        radius = (nexaDevNumberExpression(shadow.opt("radius"), store, locals, scope) ?: 0f).dp,
                         color = color,
-                        offset = DpOffset(shadow.optDouble("x", 0.0).dp, shadow.optDouble("y", 0.0).dp),
+                        offset = DpOffset((nexaDevNumberExpression(shadow.opt("x"), store, locals, scope) ?: 0f).dp, (nexaDevNumberExpression(shadow.opt("y"), store, locals, scope) ?: 0f).dp),
                     ),
                 )
             }
             if (hasCornerRadius) scrollModifier = scrollModifier.clip(cornerShape)
             if (background != null) scrollModifier = scrollModifier.background(background)
-            if (!style.isNull("border_color") && !style.isNull("border_width")) {
-                nexaDevColor(style.optJSONObject("border_color"), isSystemInDarkTheme())?.let {
-                    scrollModifier = scrollModifier.border(style.optDouble("border_width").dp, it, cornerShape)
+            val borderWidthValue = nexaDevNumberExpression(style.opt("border_width"), store, locals, scope)
+            if (borderWidthValue != null && !style.isNull("border_color")) {
+                nexaDevColorExpression(style.opt("border_color"), isSystemInDarkTheme(), store, locals, scope)?.let {
+                    scrollModifier = scrollModifier.border(borderWidthValue.dp, it, cornerShape)
                 }
             }
             effects.optJSONObject("glass")?.let { glass ->
@@ -1306,7 +1477,7 @@ internal fun NexaDevNode(
                     shapeFields.has("Capsule") -> RoundedCornerShape(percent = 50)
                     else -> RoundedCornerShape(percent = 50)
                 }
-                val surfaceColor = nexaDevColor(glass.optJSONObject("tint"), isSystemInDarkTheme())
+                val surfaceColor = nexaDevColorExpression(glass.opt("tint"), isSystemInDarkTheme(), store, locals, scope)
                     ?.copy(alpha = 1f)
                     ?: background
                     ?: MaterialTheme.colorScheme.surface
@@ -1338,10 +1509,12 @@ internal fun NexaDevNode(
                 }
             }
         }
-        "Layout" -> {
-            val children = fields.optJSONArray("children") ?: JSONArray()
-            val spacing = fields.optDouble("gap", 0.0).dp
-            val style = fields.optJSONObject(NexaDevKeys.STYLE) ?: JSONObject()
+        NexaDevNodeKind.LAYOUT -> {
+            val children = fields.optJSONArray(NexaDevLayoutProperty.CHILDREN) ?: JSONArray()
+            val spacing = (nexaDevNumberExpression(
+                fields.opt(NexaDevLayoutProperty.GAP), store, locals, scope
+            ) ?: 0f).coerceAtLeast(0f).dp
+            val style = fields.optJSONObject(NexaDevLayoutProperty.STYLE) ?: JSONObject()
             // Keep the parent sizing contract (notably a screen's fillMaxSize)
             // when applying this node's own visual modifiers.
             val modifier = nexaDevApplyViewStyleModifier(modifier, style, store, locals, scope)
@@ -1350,8 +1523,8 @@ internal fun NexaDevNode(
                 ?: (rawAlignment as? JSONObject)?.keys()?.asSequence()?.firstOrNull()
                 ?: style.optString("alignment")
             val layoutContent: @Composable (Modifier) -> Unit = { layoutModifier ->
-            when (fields.optString("kind")) {
-                "Row" -> NexaRowPrimitive(
+            when (fields.optString(NexaDevLayoutProperty.KIND)) {
+                NexaDevLayoutKind.ROW -> NexaRowPrimitive(
                     modifier = layoutModifier,
                     spacing = spacing.value,
                     horizontalArrangement = when (style.optString("horizontal_arrangement")) {
@@ -1367,7 +1540,7 @@ internal fun NexaDevNode(
                         else -> Alignment.CenterVertically
                     },
                 ) { RenderRowChildren(children, module, store, locals, scope) }
-                "Stack" -> NexaStackPrimitive(
+                NexaDevLayoutKind.STACK -> NexaStackPrimitive(
                     modifier = layoutModifier,
                     contentAlignment = when (alignment) {
                         "Start" -> Alignment.TopStart
@@ -1390,7 +1563,7 @@ internal fun NexaDevNode(
             val marquee = style.optJSONObject("marquee")
             if (marquee != null) {
                 NexaMarqueePrimitive(
-                    horizontal = fields.optString("kind") == "Row",
+                    horizontal = fields.optString(NexaDevLayoutProperty.KIND) == NexaDevLayoutKind.ROW,
                     speed = marquee.optDouble("speed", 32.0), gap = marquee.optDouble("gap", 24.0),
                     delaySeconds = marquee.optDouble("delay", 1.0),
                     edgeFade = marquee.optDouble("edge_fade", 0.0),
@@ -1401,7 +1574,7 @@ internal fun NexaDevNode(
             } else layoutContent(modifier)
 
         }
-        "ContentUnavailable" -> {
+        NexaDevNodeKind.CONTENT_UNAVAILABLE -> {
             val title = store.stringify(store.evaluatePresented(fields.opt("title"), locals, scope))
             val description = fields.opt("description")
                 ?.takeUnless { it === JSONObject.NULL }
@@ -1432,31 +1605,35 @@ internal fun NexaDevNode(
                 background = color("background"),
             )
         }
-        "Text", "Spacer", "Divider", "Icon", "SystemIcon", "FontIcon", "LinearGradient", NexaDevNodeKind.SHAPE ->
+        NexaDevNodeKind.TEXT, NexaDevNodeKind.SPACER, NexaDevNodeKind.DIVIDER, NexaDevNodeKind.ICON, NexaDevNodeKind.SYSTEM_ICON, NexaDevNodeKind.FONT_ICON, NexaDevNodeKind.LINEAR_GRADIENT, NexaDevNodeKind.SHAPE ->
             NexaDevRenderTextNode(kind, fields, module, store, locals, scope, modifier)
-        "ForEach" -> {
-            val values = store.evaluatePresented(fields.opt("collection"), locals, scope) as? List<*> ?: emptyList<Any?>()
-            val itemName = fields.optString("item", "item")
-            val indexName = fields.optString("index", "index")
-            val children = fields.optJSONArray("children") ?: JSONArray()
+        NexaDevNodeKind.FOR_EACH -> {
+            val values = store.evaluatePresented(fields.opt(NexaDevForEachProperty.COLLECTION), locals, scope) as? List<*> ?: emptyList<Any?>()
+            val itemName = fields.optString(NexaDevForEachProperty.ITEM, "item")
+            val indexName = fields.optString(NexaDevForEachProperty.INDEX, "index")
+            val children = fields.optJSONArray(NexaDevForEachProperty.CHILDREN) ?: JSONArray()
             for (index in values.indices) {
                 val item = values[index]
                 androidx.compose.runtime.key(index) {
-                    val rowLocals = locals.toMutableMap()
-                    rowLocals[itemName] = item ?: JSONObject.NULL
-                    rowLocals[indexName] = index
+                    val rowLocals = NexaDevForEachLocals(
+                        parent = locals,
+                        itemName = itemName,
+                        itemValue = item ?: JSONObject.NULL,
+                        indexName = indexName,
+                        indexValue = index,
+                    )
                     RenderChildren(children, module, store, rowLocals, scope)
                 }
             }
         }
-        "Button", "Pressable", "TextInput", "FastList", "Switch", "Slider",
-        "ProgressBar", "ProgressRing", "SegmentedControl", "Picker", "PickerDate" ->
+        NexaDevNodeKind.BUTTON, NexaDevNodeKind.PRESSABLE, NexaDevNodeKind.TEXT_INPUT, NexaDevNodeKind.FAST_LIST, NexaDevNodeKind.SWITCH, NexaDevNodeKind.SLIDER,
+        NexaDevNodeKind.PROGRESS_BAR, NexaDevNodeKind.PROGRESS_RING, NexaDevNodeKind.SEGMENTED_CONTROL, NexaDevNodeKind.PICKER, NexaDevNodeKind.PICKER_DATE ->
             NexaDevRenderControlNode(kind, fields, module, store, locals, scope, modifier, buttonPresentation)
-        "Image", "RefreshControl" ->
+        NexaDevNodeKind.IMAGE, NexaDevNodeKind.REFRESH_CONTROL ->
             NexaDevRenderListNode(kind, fields, module, store, locals, scope, modifier)
-        "If", "When", "Link", "Accessibility", "KeyboardAware", "AppBottomBar",
-        "PagePager", "Toolbar", "BottomSheet", "Dialog", "ConfirmationDialog",
-        "NavigationStack", "NavigationSplitView", "NavigationLink" ->
+        NexaDevNodeKind.IF, NexaDevNodeKind.WHEN, NexaDevNodeKind.SELECTION_SCOPE, NexaDevNodeKind.LINK, NexaDevNodeKind.ACCESSIBILITY, NexaDevNodeKind.KEYBOARD_AWARE, NexaDevNodeKind.APP_BOTTOM_BAR,
+        NexaDevNodeKind.PAGE_PAGER, NexaDevNodeKind.TOOLBAR, NexaDevNodeKind.BOTTOM_SHEET, NexaDevNodeKind.DIALOG, NexaDevNodeKind.CONFIRMATION_DIALOG,
+        NexaDevNodeKind.NAVIGATION_STACK, NexaDevNodeKind.NAVIGATION_SPLIT_VIEW, NexaDevNodeKind.NAVIGATION_LINK ->
             NexaDevRenderNavigationNode(kind, fields, module, store, locals, scope, modifier)
     }
 }
@@ -1473,9 +1650,9 @@ private fun NexaDevRenderTextNode(
     modifier: Modifier,
 ) {
     when (kind) {
-        "Text" -> {
-            val style = fields.optJSONObject(NexaDevKeys.STYLE) ?: JSONObject()
-            val color = nexaDevColor(style.optJSONObject("color"), isSystemInDarkTheme())
+        NexaDevNodeKind.TEXT -> {
+            val style = fields.optJSONObject(NexaDevTextProperty.STYLE) ?: JSONObject()
+            val color = nexaDevColorExpression(style.opt("color"), isSystemInDarkTheme(), store, locals, scope)
             val weight = when (style.optString("font_weight")) {
                 "Normal" -> FontWeight.Normal
                 "Medium" -> FontWeight.Medium
@@ -1484,7 +1661,7 @@ private fun NexaDevRenderTextNode(
                 else -> null
             }
             val content: @Composable () -> Unit = {
-                val text = store.stringify(store.evaluatePresented(fields.opt("value"), locals, scope))
+                val text = store.stringify(store.evaluatePresented(fields.opt(NexaDevTextProperty.VALUE), locals, scope))
                 val textAlign = when (style.optString("alignment")) {
                     "Leading" -> TextAlign.Start
                     "Center" -> TextAlign.Center
@@ -1507,11 +1684,10 @@ private fun NexaDevRenderTextNode(
                     "Caption2" -> 11.sp to FontWeight.Normal
                     else -> null
                 }
-                val fontSize = if (style.has("font_size") && !style.isNull("font_size")) {
-                    style.getDouble("font_size").sp
-                } else {
-                    semanticMetrics?.first ?: nexaDevDefaultBodyFontSize.sp
-                }
+                val resolvedFontSize = nexaDevNumberExpression(style.opt("font_size"), store, locals, scope)
+                val fontSize = resolvedFontSize?.sp
+                    ?: semanticMetrics?.first
+                    ?: nexaDevDefaultBodyFontSize.sp
                 val fontWeight = weight ?: semanticMetrics?.second ?: FontWeight.Normal
                 val customFontFamily = style.nexaDevOptionalString("font_family")?.takeIf(String::isNotBlank)
                 val fontFamily = if (customFontFamily != null) {
@@ -1527,75 +1703,52 @@ private fun NexaDevRenderTextNode(
                         else -> null
                     }
                 }
-                val lineHeight = if (style.has("line_height") && !style.isNull("line_height")) {
-                    style.getDouble("line_height").sp
-                } else {
-                    fontSize * nexaDevDefaultLineHeightMultiplier
-                }
-                val maxLines = if (style.has("line_limit") && !style.isNull("line_limit")) style.getInt("line_limit") else Int.MAX_VALUE
-                val letterSpacing = if (style.has("letter_spacing") && !style.isNull("letter_spacing")) style.getDouble("letter_spacing").sp else 0.sp
+                val lineHeight = nexaDevNumberExpression(style.opt("line_height"), store, locals, scope)?.sp
+                    ?: fontSize * nexaDevDefaultLineHeightMultiplier
+                val maxLines = nexaDevIntProperty(style.opt("line_limit"), store, locals, scope) ?: Int.MAX_VALUE
+                val letterSpacing = nexaDevNumberExpression(style.opt("letter_spacing"), store, locals, scope)?.sp ?: 0.sp
                 // Preserve layout modifiers supplied by the parent. In
                 // particular, ViewInsets applies component margin here; losing
                 // it makes scroll content measure as if the margin were zero.
                 var textModifier: Modifier = modifier
                 val effects = style.optJSONObject("effects") ?: JSONObject()
                 if (!style.isNull("padding")) textModifier = textModifier.padding(style.optDouble("padding").dp)
-                if (!style.isNull("opacity")) {
-                    val opacityValue = style.optDouble("opacity").toFloat()
-                    if (opacityValue < 1f) textModifier = textModifier.alpha(opacityValue)
+                val opacityValue = nexaDevNumberExpression(style.opt("opacity"), store, locals, scope)?.coerceIn(0f, 1f)
+                if (opacityValue != null && opacityValue < 1f) {
+                    textModifier = textModifier.alpha(opacityValue)
                 }
-                if (!effects.isNull("scale") || !effects.isNull("scale_expression") || !effects.isNull("scale_y") || !effects.isNull("scale_y_expression") || !effects.isNull("opacity_expression") || !effects.isNull("offset_y_expression") || !effects.isNull("rotation")) {
-                    val scaleX = if (!effects.isNull("scale_expression")) {
-                        (store.evaluatePresented(effects.opt("scale_expression"), locals, scope) as? Number)
-                            ?.toFloat() ?: 1f
-                    } else {
-                        effects.optDouble("scale", 1.0).toFloat()
-                    }
-                    val scaleY = if (!effects.isNull("scale_y_expression")) {
-                        (store.evaluatePresented(effects.opt("scale_y_expression"), locals, scope) as? Number)
-                            ?.toFloat() ?: scaleX
-                    } else if (!effects.isNull("scale_y")) {
-                        effects.optDouble("scale_y", scaleX.toDouble()).toFloat()
-                    } else {
-                        scaleX
-                    }
-                    val rotation = effects.optDouble("rotation", 0.0).toFloat()
-                    val alpha = if (!effects.isNull("opacity_expression")) {
-                        (store.evaluatePresented(effects.opt("opacity_expression"), locals, scope) as? Number)
-                            ?.toFloat()?.coerceIn(0f, 1f) ?: 1f
-                    } else 1f
-                    val translationY = if (!effects.isNull("offset_y_expression")) {
-                        val offsetY = (store.evaluatePresented(effects.opt("offset_y_expression"), locals, scope) as? Number)
-                            ?.toFloat() ?: 0f
-                        with(LocalDensity.current) { offsetY.dp.toPx() }
-                    } else 0f
-                    if (scaleX != 1f || scaleY != 1f || alpha != 1f || translationY != 0f || rotation != 0f) {
-                        textModifier = textModifier.graphicsLayer(
-                            scaleX = scaleX,
-                            scaleY = scaleY,
-                            alpha = alpha,
-                            translationY = translationY,
-                            rotationZ = rotation,
-                        )
-                    }
+                val scaleX = nexaDevNumberExpression(effects.opt("scale"), store, locals, scope) ?: 1f
+                val scaleY = nexaDevNumberExpression(effects.opt("scale_y"), store, locals, scope) ?: scaleX
+                val rotation = nexaDevNumberExpression(effects.opt("rotation"), store, locals, scope) ?: 0f
+                val offsetY = nexaDevNumberExpression(effects.opt("offset_y"), store, locals, scope) ?: 0f
+                val translationY = if (offsetY != 0f) with(LocalDensity.current) { offsetY.dp.toPx() } else 0f
+                if (scaleX != 1f || scaleY != 1f || translationY != 0f || rotation != 0f) {
+                    textModifier = textModifier.graphicsLayer(
+                        scaleX = scaleX,
+                        scaleY = scaleY,
+                        translationY = translationY,
+                        rotationZ = rotation,
+                    )
                 }
-                if (!effects.isNull("blur")) {
-                    val blurRadius = effects.optDouble("blur").dp
+                nexaDevNumberExpression(effects.opt("blur"), store, locals, scope)?.let { blur ->
+                    val blurRadius = blur.dp
                     if (blurRadius > 0.dp) {
                         textModifier = textModifier.blur(blurRadius, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)
                     }
                 }
                 val textShadow = effects.optJSONObject("shadow")?.let { shadow ->
-                    val color = nexaDevColor(shadow.optJSONObject("color"), isSystemInDarkTheme()) ?: Color.Black
+                    val color = nexaDevColorExpression(shadow.opt("color"), isSystemInDarkTheme(), store, locals, scope) ?: Color.Black
                     NexaGlyphShadow(
                         color = color,
-                        radius = shadow.optDouble("radius", 0.0).dp,
-                        x = shadow.optDouble("x", 0.0).dp,
-                        y = shadow.optDouble("y", 0.0).dp,
+                        radius = (nexaDevNumberExpression(shadow.opt("radius"), store, locals, scope) ?: 0f).dp,
+                        x = (nexaDevNumberExpression(shadow.opt("x"), store, locals, scope) ?: 0f).dp,
+                        y = (nexaDevNumberExpression(shadow.opt("y"), store, locals, scope) ?: 0f).dp,
                     )
                 }
                 if (!effects.isNull("clip_rounded")) textModifier = textModifier.clip(RoundedCornerShape(effects.optDouble("clip_rounded").dp))
-                if (!effects.isNull("z_index")) textModifier = textModifier.zIndex(effects.optInt("z_index").toFloat())
+                nexaDevIntProperty(effects.opt("z_index"), store, locals, scope)?.let { zIndex ->
+                    textModifier = textModifier.zIndex(zIndex.toFloat())
+                }
                 val reveal = style.optJSONObject("reveal")
                 val numberFlow = style.optJSONObject("number_flow")
                 if (numberFlow != null) {
@@ -1618,9 +1771,9 @@ private fun NexaDevRenderTextNode(
                         maxLines = maxLines,
                         lineHeight = lineHeight,
                         letterSpacing = letterSpacing,
-                        strikethrough = style.optBoolean("strikethrough"),
-                        italic = style.optBoolean("italic"),
-                        underline = style.optBoolean("underline"),
+                        strikethrough = nexaDevBoolProperty(style.opt("strikethrough"), store, locals, scope) ?: false,
+                        italic = nexaDevBoolProperty(style.opt("italic"), store, locals, scope) ?: false,
+                        underline = nexaDevBoolProperty(style.opt("underline"), store, locals, scope) ?: false,
                         selectable = style.optBoolean("selectable"),
                         textShadow = textShadow,
                     )
@@ -1636,9 +1789,9 @@ private fun NexaDevRenderTextNode(
                         maxLines = maxLines,
                         lineHeight = lineHeight,
                         letterSpacing = letterSpacing,
-                        strikethrough = style.optBoolean("strikethrough"),
-                        italic = style.optBoolean("italic"),
-                        underline = style.optBoolean("underline"),
+                        strikethrough = nexaDevBoolProperty(style.opt("strikethrough"), store, locals, scope) ?: false,
+                        italic = nexaDevBoolProperty(style.opt("italic"), store, locals, scope) ?: false,
+                        underline = nexaDevBoolProperty(style.opt("underline"), store, locals, scope) ?: false,
                         selectable = style.optBoolean("selectable"),
                         textShadow = textShadow,
                     )
@@ -1675,18 +1828,18 @@ private fun NexaDevRenderTextNode(
                         maxLines = maxLines,
                         lineHeight = lineHeight,
                         letterSpacing = letterSpacing,
-                        strikethrough = style.optBoolean("strikethrough"),
-                        italic = style.optBoolean("italic"),
-                        underline = style.optBoolean("underline"),
+                        strikethrough = nexaDevBoolProperty(style.opt("strikethrough"), store, locals, scope) ?: false,
+                        italic = nexaDevBoolProperty(style.opt("italic"), store, locals, scope) ?: false,
+                        underline = nexaDevBoolProperty(style.opt("underline"), store, locals, scope) ?: false,
                         textShadow = textShadow,
                     )
                 }
             }
             content()
         }
-        "Spacer" -> {
-            val width = nexaDevDimension(fields.opt("width"))
-            val height = nexaDevDimension(fields.opt("height"))
+        NexaDevNodeKind.SPACER -> {
+            val width = nexaDevDimension(fields.opt("width"), store, locals, scope)
+            val height = nexaDevDimension(fields.opt("height"), store, locals, scope)
             val metrics = if (width?.kind == "screen_width" || height?.kind == "screen_height") {
                 LocalNexaWindowMetrics.current
             } else null
@@ -1717,46 +1870,32 @@ private fun NexaDevRenderTextNode(
             }
             Spacer(modifier = spacerModifier)
         }
-        "Divider" -> {
-            val thickness = fields.optDouble("thickness", 1.0).dp
+        NexaDevNodeKind.DIVIDER -> {
+            val thickness = (nexaDevNumberExpression(fields.opt("thickness"), store, locals, scope) ?: 1f).coerceAtLeast(0f).dp
             if (thickness > 0.dp) {
                 NexaDividerPrimitive(
-                    color = nexaDevColor(fields.optJSONObject("color"), isSystemInDarkTheme()) ?: Color.Gray,
+                    color = nexaDevColorExpression(fields.opt("color"), isSystemInDarkTheme(), store, locals, scope) ?: Color.Gray,
                     thickness = thickness,
                 )
             }
         }
         NexaDevNodeKind.SHAPE -> {
-            val shapeFields = fields.optJSONObject("shape") ?: JSONObject()
-            val encodedShape = fields.opt("shape") as? String
+            val shapeFields = fields.optJSONObject(NexaDevShapeProperty.SHAPE) ?: JSONObject()
+            val encodedShape = fields.opt(NexaDevShapeProperty.SHAPE) as? String
             val shape = when {
                 shapeFields.has("Circle") || encodedShape == "Circle" -> NexaCenteredCircleShape
                 shapeFields.has("Rounded") -> RoundedCornerShape(shapeFields.optDouble("Rounded").dp)
                 else -> CircleShape
             }
-            val widthExpression = fields.opt("width_expression")
-                ?.takeUnless { it === JSONObject.NULL }
-            val heightExpression = fields.opt("height_expression")
-                ?.takeUnless { it === JSONObject.NULL }
-            val offsetXExpression = fields.opt("offset_x_expression")
-                ?.takeUnless { it === JSONObject.NULL }
-            val offsetYExpression = fields.opt("offset_y_expression")
-                ?.takeUnless { it === JSONObject.NULL }
-            val shapeModifier = if (offsetXExpression != null || offsetYExpression != null) {
-                val offsetX = if (offsetXExpression == null) {
-                    0f
-                } else {
-                    val value = (store.evaluatePresented(offsetXExpression, locals, scope) as? Number)
-                        ?.toFloat() ?: 0f
-                    if (value.isFinite()) value else 0f
-                }
-                val offsetY = if (offsetYExpression == null) {
-                    0f
-                } else {
-                    val value = (store.evaluatePresented(offsetYExpression, locals, scope) as? Number)
-                        ?.toFloat() ?: 0f
-                    if (value.isFinite()) value else 0f
-                }
+            val widthValue = fields.opt(NexaDevShapeProperty.WIDTH)?.takeUnless { it === JSONObject.NULL }
+            val heightValue = fields.opt(NexaDevShapeProperty.HEIGHT)?.takeUnless { it === JSONObject.NULL }
+            val widthDynamic = (widthValue as? JSONObject)?.opt("Dynamic")?.takeUnless { it === JSONObject.NULL }
+            val heightDynamic = (heightValue as? JSONObject)?.opt("Dynamic")?.takeUnless { it === JSONObject.NULL }
+            val offsetX = nexaDevNumberExpression(fields.opt(NexaDevShapeProperty.OFFSET_X), store, locals, scope)
+                ?.takeIf { it.isFinite() } ?: 0f
+            val offsetY = nexaDevNumberExpression(fields.opt(NexaDevShapeProperty.OFFSET_Y), store, locals, scope)
+                ?.takeIf { it.isFinite() } ?: 0f
+            val shapeModifier = if (offsetX != 0f || offsetY != 0f) {
                 modifier.absoluteOffset(
                     x = offsetX.dp,
                     y = offsetY.dp,
@@ -1764,44 +1903,50 @@ private fun NexaDevRenderTextNode(
             } else {
                 modifier
             }
-            val rawAnimation = fields.opt("animation")
+            val rawAnimation = fields.opt(NexaDevShapeProperty.ANIMATION)
                 ?.takeUnless { it === JSONObject.NULL }
-            val measurement = fields.optString(NexaDevKeys.SHAPE_MEASUREMENT)
-            val widthReader = if (rawAnimation == null && widthExpression != null &&
+            val measurement = fields.optString(NexaDevShapeProperty.MEASUREMENT)
+            val widthReader = if (rawAnimation == null && widthDynamic != null &&
                 (measurement == "Width" || measurement == "Both")
             ) {
-                store.shapeDimensionReader(widthExpression, locals, scope)
+                store.shapeDimensionReader(widthDynamic, locals, scope)
             } else null
-            val heightReader = if (rawAnimation == null && heightExpression != null &&
+            val heightReader = if (rawAnimation == null && heightDynamic != null &&
                 (measurement == "Height" || measurement == "Both")
             ) {
-                store.shapeDimensionReader(heightExpression, locals, scope)
+                store.shapeDimensionReader(heightDynamic, locals, scope)
             } else null
-            val width = when {
-                widthExpression == null -> fields.optDouble("width").dp
-                widthReader != null -> 0.dp
-                else -> shapeDimension(store.evaluatePresented(widthExpression, locals, scope)).dp
+            val width = if (widthReader != null) {
+                0.dp
+            } else {
+                (nexaDevNumberExpression(widthValue, store, locals, scope) ?: 0f).coerceAtLeast(0f).dp
             }
-            val height = when {
-                heightExpression == null -> fields.optDouble("height").dp
-                heightReader != null -> 0.dp
-                else -> shapeDimension(store.evaluatePresented(heightExpression, locals, scope)).dp
+            val height = if (heightReader != null) {
+                0.dp
+            } else {
+                (nexaDevNumberExpression(heightValue, store, locals, scope) ?: 0f).coerceAtLeast(0f).dp
             }
-            val animatedWidth = if (widthExpression != null && rawAnimation != null) {
+            val animatedWidth = if (widthDynamic != null && rawAnimation != null) {
                 androidx.compose.animation.core.animateDpAsState(
                     targetValue = width,
                     animationSpec = store.devAnimationSpec<androidx.compose.ui.unit.Dp>(rawAnimation),
                     label = "Nexa shape width",
                 )
             } else null
-            val animatedHeight = if (heightExpression != null && rawAnimation != null) {
+            val animatedHeight = if (heightDynamic != null && rawAnimation != null) {
                 androidx.compose.animation.core.animateDpAsState(
                     targetValue = height,
                     animationSpec = store.devAnimationSpec<androidx.compose.ui.unit.Dp>(rawAnimation),
                     label = "Nexa shape height",
                 )
             } else null
-            val fill = nexaDevColor(fields.optJSONObject("fill"), isSystemInDarkTheme()) ?: Color.Transparent
+            val rawFill = fields.optJSONObject(NexaDevShapeProperty.FILL)
+            val dynamicFill = rawFill?.opt("Dynamic")
+            val fill = if (dynamicFill != null && dynamicFill !== JSONObject.NULL) {
+                nexaDevHexColor(store.stringify(store.evaluatePresented(dynamicFill, locals, scope)))
+            } else {
+                nexaDevColor(rawFill, isSystemInDarkTheme())
+            } ?: Color.Transparent
             val measuredWidth = widthReader ?: animatedWidth?.let { state -> NexaShapeDimension { state.value.value } }
             val measuredHeight = heightReader ?: animatedHeight?.let { state -> NexaShapeDimension { state.value.value } }
             if (measuredWidth != null || measuredHeight != null) {
@@ -1822,7 +1967,7 @@ private fun NexaDevRenderTextNode(
                 )
             }
         }
-        "Icon" -> {
+        NexaDevNodeKind.ICON -> {
             val icon = nexaDevIconSpec(fields.opt("icon"), store, locals, scope)
                 ?: NexaIconSpec(vector = nexaDevSharedMaterialIcon("help"))
             NexaIconContent(
@@ -1833,9 +1978,9 @@ private fun NexaDevRenderTextNode(
                 modifier = modifier,
             )
         }
-        "SystemIcon" -> {
+        NexaDevNodeKind.SYSTEM_ICON -> {
             val selection = fields.optJSONObject("icon") ?: JSONObject()
-            val size = if (fields.has("size") && !fields.isNull("size")) fields.optDouble("size").dp else null
+            val size = nexaDevNumberExpression(fields.opt("size"), store, locals, scope)?.dp
             val icon = nexaDevIconSpec(selection, store, locals, scope, defaultSize = size)
                 ?: NexaIconSpec(vector = nexaDevSharedMaterialIcon("help"), size = size)
             val tintValue = fields.optJSONObject("tint") ?: JSONObject()
@@ -1853,7 +1998,7 @@ private fun NexaDevRenderTextNode(
                 modifier = modifier,
             )
         }
-        "FontIcon" -> {
+        NexaDevNodeKind.FONT_ICON -> {
             val glyphValue = store.evaluatePresented(fields.opt("glyph"), locals, scope) as? Number
             val glyph = glyphValue?.toInt() ?: -1
             val tintValue = fields.optJSONObject("tint") ?: JSONObject()
@@ -1866,10 +2011,8 @@ private fun NexaDevRenderTextNode(
             NexaFontIconPrimitive(
                 glyph = glyph,
                 description = fields.optString("description"),
-                size = if (!fields.has("size") || fields.isNull("size")) null else {
-                    ((store.evaluatePresented(fields.opt("size"), locals, scope) as? Number)
-                        ?.toDouble() ?: 17.0).coerceIn(1.0, 512.0).toFloat().dp
-                },
+                size = nexaDevDoubleProperty(fields.opt("size"), store, locals, scope)
+                    ?.coerceIn(1.0, 512.0)?.toFloat()?.dp,
                 tint = tint,
                 layers = nexaDevIconLayers(fields.optJSONArray("layers")),
                 layerColors = nexaDevIconLayerColors(fields.optJSONArray("layer_colors"), store, locals, scope),
@@ -1877,16 +2020,16 @@ private fun NexaDevRenderTextNode(
                 fontFamily = nexaDevIconFontFamily(fields.optString("font_family")),
             )
         }
-        "LinearGradient" -> {
-            val start = nexaDevColor(fields.optJSONObject("start_color"), isSystemInDarkTheme()) ?: Color.Transparent
-            val end = nexaDevColor(fields.optJSONObject("end_color"), isSystemInDarkTheme()) ?: Color.Transparent
+        NexaDevNodeKind.LINEAR_GRADIENT -> {
+            val start = nexaDevColorExpression(fields.opt("start_color"), isSystemInDarkTheme(), store, locals, scope) ?: Color.Transparent
+            val end = nexaDevColorExpression(fields.opt("end_color"), isSystemInDarkTheme(), store, locals, scope) ?: Color.Transparent
             val direction = fields.optString("direction", "TopToBottom")
             NexaLinearGradientPrimitive(
                 startColor = start,
                 endColor = end,
                 horizontal = direction == "leading_to_trailing" || direction == "trailing_to_leading" || direction == "LeadingToTrailing" || direction == "TrailingToLeading",
                 reversed = direction == "bottom_to_top" || direction == "trailing_to_leading" || direction == "BottomToTop" || direction == "TrailingToLeading",
-                height = fields.optDouble("height", 180.0).dp,
+                height = (nexaDevNumberExpression(fields.opt("height"), store, locals, scope) ?: 180f).dp,
             )
         }
     }
@@ -1905,41 +2048,41 @@ private fun NexaDevRenderControlNode(
     buttonPresentation: NexaDevButtonPresentation,
 ) {
     when (kind) {
-        "Button" -> {
-            val loading = store.evaluatePresented(fields.opt("loading"), locals, scope) as? Boolean ?: false
-            val disabled = store.evaluatePresented(fields.opt("disabled"), locals, scope) as? Boolean ?: false
-            val label = store.stringify(store.evaluatePresented(fields.opt("label"), locals, scope))
-            val accessibilityLabel = fields.opt("accessibility_label")
+        NexaDevNodeKind.BUTTON -> {
+            val loading = nexaDevBoolProperty(fields.opt(NexaDevButtonProperty.LOADING), store, locals, scope) ?: false
+            val disabled = nexaDevBoolProperty(fields.opt(NexaDevButtonProperty.DISABLED), store, locals, scope) ?: false
+            val label = store.stringify(store.evaluatePresented(fields.opt(NexaDevButtonProperty.LABEL), locals, scope))
+            val accessibilityLabel = fields.opt(NexaDevButtonProperty.ACCESSIBILITY_LABEL)
                 ?.takeUnless { it == JSONObject.NULL }
                 ?.let { store.stringify(store.evaluatePresented(it, locals, scope)) }
                 ?: label
-            val style = if (buttonPresentation == NexaDevButtonPresentation.ConfirmationAction && fields.isNull("style")) {
+            val style = if (buttonPresentation == NexaDevButtonPresentation.ConfirmationAction && fields.isNull(NexaDevButtonProperty.STYLE)) {
                 "Borderless"
             } else {
-                fields.opt("style")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+                fields.opt(NexaDevButtonProperty.STYLE)?.toString()?.takeIf { it.isNotBlank() && it != "null" }
             }
-            val tintValue = fields.optJSONObject("tint") ?: JSONObject()
+            val tintValue = fields.optJSONObject(NexaDevButtonProperty.TINT) ?: JSONObject()
             val dynamicTint = tintValue.opt("Dynamic")
             val tint = if (dynamicTint != null && dynamicTint != JSONObject.NULL) {
                 nexaDevHexColor(store.stringify(store.evaluatePresented(dynamicTint, locals, scope)))
             } else {
                 nexaDevColor(tintValue, isSystemInDarkTheme())
             }
-            val encodedShape = fields.opt("shape")
-            val shapeFields = fields.optJSONObject("shape") ?: JSONObject()
+            val encodedShape = fields.opt(NexaDevButtonProperty.SHAPE)
+            val shapeFields = fields.optJSONObject(NexaDevButtonProperty.SHAPE) ?: JSONObject()
             val buttonShape = when {
                 shapeFields.has("Circle") || encodedShape == "Circle" -> CircleShape
                 shapeFields.has("Rounded") -> RoundedCornerShape(shapeFields.optDouble("Rounded").dp)
                 shapeFields.has("Capsule") || encodedShape == "Capsule" -> RoundedCornerShape(percent = 50)
                 else -> null
             }
-            val iconSelection = fields.optJSONObject("icon") ?: JSONObject()
+            val iconSelection = fields.optJSONObject(NexaDevButtonProperty.ICON) ?: JSONObject()
             val icon = nexaDevIconSpec(iconSelection, store, locals, scope)
             NexaButtonPrimitive(
                 label = label,
                 icon = icon,
                 style = style,
-                size = fields.nexaDevOptionalString("size")?.takeIf(String::isNotEmpty),
+                size = fields.nexaDevOptionalString(NexaDevButtonProperty.SIZE)?.takeIf(String::isNotEmpty),
                 shape = buttonShape,
                 tint = tint,
                 loading = loading,
@@ -1947,11 +2090,11 @@ private fun NexaDevRenderControlNode(
                 accessibilityLabel = accessibilityLabel,
                 iconOnlyCircle = icon != null && buttonShape == CircleShape && label.isEmpty(),
                 fullWidth = buttonPresentation == NexaDevButtonPresentation.ConfirmationAction,
-                onClick = { store.perform(fields.optJSONArray("actions") ?: JSONArray(), scope, locals) },
+                onClick = { store.perform(fields.optJSONArray(NexaDevButtonProperty.ACTIONS) ?: JSONArray(), scope, locals) },
             )
         }
-        "Pressable" -> NexaDevRenderPressableNode(fields, module, store, locals, scope, modifier)
-        "TextInput" -> NexaDevRenderTextInputNode(
+        NexaDevNodeKind.PRESSABLE -> NexaDevRenderPressableNode(fields, module, store, locals, scope, modifier)
+        NexaDevNodeKind.TEXT_INPUT -> NexaDevRenderTextInputNode(
             fields,
             module,
             store,
@@ -1959,8 +2102,8 @@ private fun NexaDevRenderControlNode(
             scope,
             if (fields.optBoolean("searchable")) modifier else modifier.fillMaxWidth(),
         )
-        "FastList" -> NexaDevRenderFastListNode(fields, module, store, locals, scope, modifier)
-        "Switch" -> {
+        NexaDevNodeKind.FAST_LIST -> NexaDevRenderFastListNode(fields, module, store, locals, scope, modifier)
+        NexaDevNodeKind.SWITCH -> {
             val state = fields.optString("state")
             val label = store.stringify(store.evaluatePresented(fields.opt("label"), locals, scope))
             val onChange = fields.optJSONObject("on_change")
@@ -1993,13 +2136,14 @@ private fun NexaDevRenderControlNode(
                 },
             )
         }
-        "Slider" -> {
+        NexaDevNodeKind.SLIDER -> {
             val state = fields.optString("state")
-            val minValue = (store.evaluatePresented(fields.opt("min"), locals, scope) as? Number)?.toDouble() ?: 0.0
-            val maxValue = (store.evaluatePresented(fields.opt("max"), locals, scope) as? Number)?.toDouble() ?: 1.0
+            val minValue = nexaDevDoubleProperty(fields.opt("min"), store, locals, scope) ?: 0.0
+            val maxValue = nexaDevDoubleProperty(fields.opt("max"), store, locals, scope) ?: 1.0
             val min = minValue.toFloat()
             val max = maxValue.toFloat()
-            val step = fields.optDouble("step", 0.0)
+            val step = nexaDevDoubleProperty(fields.opt("step"), store, locals, scope) ?: 0.0
+            val showStepIndicators = nexaDevBoolProperty(fields.opt("show_step_indicators"), store, locals, scope) ?: true
             val rawValue = if (fields.optBoolean("animated")) {
                 store.animatedFloatState(state, scope)
             } else {
@@ -2045,13 +2189,13 @@ private fun NexaDevRenderControlNode(
                 minValue = min,
                 maxValue = max,
                 step = step.toFloat(),
-                showStepIndicators = fields.optBoolean("show_step_indicators", true),
+                showStepIndicators = showStepIndicators,
                 tint = color("tint"),
                 trackColor = color("track_color"),
                 thumbColor = color("thumb_color"),
-                trackHeight = if (fields.isNull("track_height")) null else fields.optDouble("track_height").toFloat(),
-                thumbSize = if (fields.isNull("thumb_size")) null else fields.optDouble("thumb_size").toFloat(),
-                hitSlop = if (fields.isNull("hit_slop")) null else fields.optDouble("hit_slop").toFloat(),
+                trackHeight = nexaDevNumberExpression(fields.opt("track_height"), store, locals, scope),
+                thumbSize = nexaDevNumberExpression(fields.opt("thumb_size"), store, locals, scope),
+                hitSlop = nexaDevNumberExpression(fields.opt("hit_slop"), store, locals, scope),
                 onEditingChanged = { editing ->
                     if (onEditingChanged != null) {
                         val parameter = onEditingChanged.optString("parameter")
@@ -2066,8 +2210,8 @@ private fun NexaDevRenderControlNode(
                 },
             )
         }
-        "ProgressBar" -> {
-            val progress = (store.evaluatePresented(fields.opt("progress"), locals, scope) as? Number)?.toFloat()
+        NexaDevNodeKind.PROGRESS_BAR -> {
+            val progress = nexaDevNumberExpression(fields.opt("progress"), store, locals, scope)
             val style = fields.optJSONObject(NexaDevKeys.STYLE)
             val dark = isSystemInDarkTheme()
             @Composable
@@ -2080,13 +2224,13 @@ private fun NexaDevRenderControlNode(
                     nexaDevColor(value, dark)
                 }
             }
+            @Composable
             fun dimension(name: String): Float? {
                 if (style == null || !style.has(name) || style.isNull(name)) return null
-                return style.optDouble(name).toFloat()
+                return (nexaDevNumberExpression(style.opt(name), store, locals, scope) ?: return null)
+                    .coerceAtLeast(0f)
             }
-            val androidWave = style?.opt("android_wave")?.let {
-                store.evaluatePresented(it, locals, scope) as? Boolean
-            } ?: false
+            val androidWave = nexaDevBoolProperty(style?.opt("android_wave"), store, locals, scope) ?: false
             NexaProgressBarPrimitive(
                 progress = progress,
                 tint = color("tint"),
@@ -2096,8 +2240,8 @@ private fun NexaDevRenderControlNode(
                 androidWave = androidWave,
             )
         }
-        "ProgressRing" -> {
-            val progress = (store.evaluatePresented(fields.opt("progress"), locals, scope) as? Number)?.toFloat()
+        NexaDevNodeKind.PROGRESS_RING -> {
+            val progress = nexaDevNumberExpression(fields.opt("progress"), store, locals, scope)
             val style = fields.optJSONObject(NexaDevKeys.STYLE)
             val dark = isSystemInDarkTheme()
             @Composable
@@ -2110,13 +2254,13 @@ private fun NexaDevRenderControlNode(
                     nexaDevColor(value, dark)
                 }
             }
+            @Composable
             fun dimension(name: String): Float? {
                 if (style == null || !style.has(name) || style.isNull(name)) return null
-                return style.optDouble(name).toFloat()
+                return (nexaDevNumberExpression(style.opt(name), store, locals, scope) ?: return null)
+                    .coerceAtLeast(0f)
             }
-            val androidWave = style?.opt("android_wave")?.let {
-                store.evaluatePresented(it, locals, scope) as? Boolean
-            } ?: false
+            val androidWave = nexaDevBoolProperty(style?.opt("android_wave"), store, locals, scope) ?: false
             NexaProgressRingPrimitive(
                 progress = progress,
                 tint = color("tint"),
@@ -2126,7 +2270,7 @@ private fun NexaDevRenderControlNode(
                 androidWave = androidWave,
             )
         }
-        "SegmentedControl" -> {
+        NexaDevNodeKind.SEGMENTED_CONTROL -> {
             val state = fields.optString("state")
             val selected = store.state(state, scope) as? String ?: ""
             val options = (store.evaluatePresented(fields.opt("items"), locals, scope) as? List<*>)
@@ -2155,7 +2299,7 @@ private fun NexaDevRenderControlNode(
                 background = color("background"),
                 textColor = color("text_color"),
                 selectedTextColor = color("selected_text_color"),
-                fontSize = if (fields.isNull("font_size")) null else fields.optDouble("font_size").toFloat().sp,
+                fontSize = nexaDevNumberExpression(fields.opt("font_size"), store, locals, scope)?.sp,
                 fontWeight = when (fields.optString("font_weight")) {
                     "Normal" -> androidx.compose.ui.text.font.FontWeight.Normal
                     "Medium" -> androidx.compose.ui.text.font.FontWeight.Medium
@@ -2163,14 +2307,14 @@ private fun NexaDevRenderControlNode(
                     "Bold" -> androidx.compose.ui.text.font.FontWeight.Bold
                     else -> null
                 },
-                height = if (fields.isNull("height")) null else fields.optDouble("height").toFloat().dp,
-                cornerRadius = if (fields.isNull("corner_radius")) null else fields.optDouble("corner_radius").toFloat().dp,
+                height = nexaDevNumberExpression(fields.opt("height"), store, locals, scope)?.dp,
+                cornerRadius = nexaDevNumberExpression(fields.opt("corner_radius"), store, locals, scope)?.dp,
                 borderColor = color("border_color"),
-                borderWidth = if (fields.isNull("border_width")) null else fields.optDouble("border_width").toFloat().dp,
+                borderWidth = nexaDevNumberExpression(fields.opt("border_width"), store, locals, scope)?.dp,
                 onSelected = { store.setState(state, it, scope) },
             )
         }
-        "Picker" -> {
+        NexaDevNodeKind.PICKER -> {
             val state = fields.optString("state")
             val selected = store.state(state, scope) as? String ?: ""
             val label = if (fields.isNull("label")) null else {
@@ -2214,14 +2358,8 @@ private fun NexaDevRenderControlNode(
                 onSelectionChanged = { store.setState(state, it, scope) },
             )
         }
-        "PickerDate" -> {
+        NexaDevNodeKind.PICKER_DATE -> {
             val pickerFields = fields.optJSONObject("props") ?: fields
-            @Composable
-            fun expression(name: String): Any? {
-                val value = pickerFields.opt(name)
-                return if (value == null || value == JSONObject.NULL) null
-                else store.evaluatePresented(value, locals, scope)
-            }
             @Composable
             fun color(name: String): androidx.compose.ui.graphics.Color? {
                 val value = pickerFields.optJSONObject(name) ?: return null
@@ -2233,11 +2371,11 @@ private fun NexaDevRenderControlNode(
                 }
             }
             @Composable
-            fun long(name: String): Long? = (expression(name) as? Number)?.toLong()
+            fun long(name: String): Long? = nexaDevLongProperty(pickerFields.opt(name), store, locals, scope)
             @Composable
-            fun string(name: String): String? = expression(name)?.let(store::stringify)
+            fun string(name: String): String? = nexaDevStringProperty(pickerFields.opt(name), store, locals, scope)
             @Composable
-            fun boolean(name: String): Boolean? = expression(name) as? Boolean
+            fun boolean(name: String): Boolean? = nexaDevBoolProperty(pickerFields.opt(name), store, locals, scope)
 
             val timestampState = pickerFields.optString("timestamp_state").takeIf(String::isNotBlank)
             val startState = pickerFields.optString("start_timestamp_state").takeIf(String::isNotBlank)
@@ -2256,8 +2394,8 @@ private fun NexaDevRenderControlNode(
                 backgroundColor = color("background_color"),
                 pickerBackgroundColor = color("picker_background_color"),
                 borderColor = color("border_color"),
-                borderWidth = (expression("border_width") as? Number)?.toFloat()?.dp,
-                cornerRadius = (expression("corner_radius") as? Number)?.toFloat()?.dp,
+                borderWidth = nexaDevNumberExpression(pickerFields.opt("border_width"), store, locals, scope)?.dp,
+                cornerRadius = nexaDevNumberExpression(pickerFields.opt("corner_radius"), store, locals, scope)?.dp,
                 localeTag = string("locale"),
                 timeZoneId = string("time_zone"),
                 is24Hour = boolean("is_24_hour"),
@@ -2291,17 +2429,12 @@ private fun nexaDevApplyViewStyleModifier(
     if (!effects.isNull("clip_rounded")) {
         modifier = modifier.clip(RoundedCornerShape(effects.optDouble("clip_rounded").dp))
     }
-    val cornerRadius = if (!style.isNull("corner_radius_expression")) {
-        ((store.evaluatePresented(style.opt("corner_radius_expression"), locals, scope) as? Number)
-            ?.toFloat() ?: style.optDouble("corner_radius", 0.0).toFloat()).dp
-    } else {
-        style.optDouble("corner_radius", 0.0).dp
-    }
-    val bottomCornerRadius = style.optDouble("corner_radius_bottom", cornerRadius.value.toDouble()).dp
-    val hasCornerRadius = !style.isNull("corner_radius")
-        || !style.isNull("corner_radius_expression")
-        || !style.isNull("corner_radius_bottom")
-    val cornerShape = if (!style.isNull("corner_radius_bottom")) {
+    val cornerRadiusValue = nexaDevNumberExpression(style.opt("corner_radius"), store, locals, scope)
+    val cornerRadius = (cornerRadiusValue ?: 0f).dp
+    val bottomCornerRadiusValue = nexaDevNumberExpression(style.opt("corner_radius_bottom"), store, locals, scope)
+    val hasCornerRadius = cornerRadiusValue != null || bottomCornerRadiusValue != null
+    val cornerShape = if (bottomCornerRadiusValue != null) {
+        val bottomCornerRadius = bottomCornerRadiusValue.dp
         RoundedCornerShape(
             topStart = cornerRadius,
             topEnd = cornerRadius,
@@ -2312,7 +2445,7 @@ private fun nexaDevApplyViewStyleModifier(
         RoundedCornerShape(cornerRadius)
     }
     val metrics = LocalNexaWindowMetrics.current
-    fun dimensionValue(name: String): NexaDevDimension? = nexaDevDimension(style.opt(name))
+    fun dimensionValue(name: String): NexaDevDimension? = nexaDevDimension(style.opt(name), store, locals, scope)
     val width = dimensionValue("width")
     val height = dimensionValue("height")
     val minWidth = dimensionValue("min_width")
@@ -2331,52 +2464,28 @@ private fun nexaDevApplyViewStyleModifier(
             .wrapContentHeight(LocalNexaLayoutOverflowAlignment.current, unbounded = true)
             .requiredHeight(it)
     }
-    if (!style.isNull("opacity")) {
-        val opacityValue = style.optDouble("opacity").toFloat()
-        if (opacityValue < 1f) {
-            modifier = modifier.graphicsLayer(
-                alpha = opacityValue,
-                compositingStrategy = CompositingStrategy.Offscreen,
-            )
-        }
+    val opacityValue = nexaDevNumberExpression(style.opt("opacity"), store, locals, scope)?.coerceIn(0f, 1f)
+    val scaleX = nexaDevNumberExpression(effects.opt("scale"), store, locals, scope) ?: 1f
+    val scaleY = nexaDevNumberExpression(effects.opt("scale_y"), store, locals, scope) ?: scaleX
+    val rotation = nexaDevNumberExpression(effects.opt("rotation"), store, locals, scope) ?: 0f
+    val offsetY = nexaDevNumberExpression(effects.opt("offset_y"), store, locals, scope) ?: 0f
+    val translationY = if (offsetY != 0f) with(LocalDensity.current) { offsetY.dp.toPx() } else 0f
+    if (opacityValue != null && opacityValue < 1f) {
+        modifier = modifier.graphicsLayer(
+            alpha = opacityValue,
+            compositingStrategy = CompositingStrategy.Offscreen,
+        )
     }
-    if (!effects.isNull("scale") || !effects.isNull("scale_expression") || !effects.isNull("scale_y") || !effects.isNull("scale_y_expression") || !effects.isNull("opacity_expression") || !effects.isNull("offset_y_expression") || !effects.isNull("rotation")) {
-        val scaleX = if (!effects.isNull("scale_expression")) {
-            (store.evaluatePresented(effects.opt("scale_expression"), locals, scope) as? Number)
-                ?.toFloat() ?: 1f
-        } else {
-            effects.optDouble("scale", 1.0).toFloat()
-        }
-        val scaleY = if (!effects.isNull("scale_y_expression")) {
-            (store.evaluatePresented(effects.opt("scale_y_expression"), locals, scope) as? Number)
-                ?.toFloat() ?: scaleX
-        } else if (!effects.isNull("scale_y")) {
-            effects.optDouble("scale_y", scaleX.toDouble()).toFloat()
-        } else {
-            scaleX
-        }
-        val rotation = effects.optDouble("rotation", 0.0).toFloat()
-        val alpha = if (!effects.isNull("opacity_expression")) {
-            (store.evaluatePresented(effects.opt("opacity_expression"), locals, scope) as? Number)
-                ?.toFloat()?.coerceIn(0f, 1f) ?: 1f
-        } else 1f
-        val translationY = if (!effects.isNull("offset_y_expression")) {
-            val offsetY = (store.evaluatePresented(effects.opt("offset_y_expression"), locals, scope) as? Number)
-                ?.toFloat() ?: 0f
-            with(LocalDensity.current) { offsetY.dp.toPx() }
-        } else 0f
-        if (scaleX != 1f || scaleY != 1f || alpha != 1f || translationY != 0f || rotation != 0f) {
-            modifier = modifier.graphicsLayer(
-                scaleX = scaleX,
-                scaleY = scaleY,
-                alpha = alpha,
-                translationY = translationY,
-                rotationZ = rotation,
-            )
-        }
+    if (scaleX != 1f || scaleY != 1f || translationY != 0f || rotation != 0f) {
+        modifier = modifier.graphicsLayer(
+            scaleX = scaleX,
+            scaleY = scaleY,
+            translationY = translationY,
+            rotationZ = rotation,
+        )
     }
-    if (!effects.isNull("blur")) {
-        val blurRadius = effects.optDouble("blur").dp
+    nexaDevNumberExpression(effects.opt("blur"), store, locals, scope)?.let { blur ->
+        val blurRadius = blur.dp
         if (blurRadius > 0.dp) {
             modifier = modifier.blur(blurRadius, edgeTreatment = androidx.compose.ui.draw.BlurredEdgeTreatment.Unbounded)
         }
@@ -2387,21 +2496,22 @@ private fun nexaDevApplyViewStyleModifier(
         } else {
             cornerShape
         }
-        val color = nexaDevColor(shadow.optJSONObject("color"), isSystemInDarkTheme()) ?: Color.Black
+        val color = nexaDevColorExpression(shadow.opt("color"), isSystemInDarkTheme(), store, locals, scope) ?: Color.Black
         modifier = modifier.dropShadow(
             shadowShape,
             Shadow(
-                radius = shadow.optDouble("radius", 0.0).dp,
+                radius = (nexaDevNumberExpression(shadow.opt("radius"), store, locals, scope) ?: 0f).dp,
                 color = color,
-                offset = DpOffset(shadow.optDouble("x", 0.0).dp, shadow.optDouble("y", 0.0).dp),
+                offset = DpOffset((nexaDevNumberExpression(shadow.opt("x"), store, locals, scope) ?: 0f).dp, (nexaDevNumberExpression(shadow.opt("y"), store, locals, scope) ?: 0f).dp),
             ),
         )
     }
     if (hasCornerRadius) modifier = modifier.clip(cornerShape)
-    nexaDevColor(style.optJSONObject("background"), isSystemInDarkTheme())?.let { modifier = modifier.background(it) }
-    if (!style.isNull("border_color") && !style.isNull("border_width")) {
-        nexaDevColor(style.optJSONObject("border_color"), isSystemInDarkTheme())?.let {
-            modifier = modifier.border(style.optDouble("border_width").dp, it, cornerShape)
+    nexaDevColorExpression(style.opt("background"), isSystemInDarkTheme(), store, locals, scope)?.let { modifier = modifier.background(it) }
+    val borderWidthValue = nexaDevNumberExpression(style.opt("border_width"), store, locals, scope)
+    if (borderWidthValue != null && !style.isNull("border_color")) {
+        nexaDevColorExpression(style.opt("border_color"), isSystemInDarkTheme(), store, locals, scope)?.let {
+            modifier = modifier.border(borderWidthValue.dp, it, cornerShape)
         }
     }
     effects.optJSONObject("glass")?.let { glass ->
@@ -2412,9 +2522,9 @@ private fun nexaDevApplyViewStyleModifier(
             shapeFields.has("Capsule") -> RoundedCornerShape(percent = 50)
             else -> RoundedCornerShape(percent = 50)
         }
-        val surfaceColor = nexaDevColor(glass.optJSONObject("tint"), isSystemInDarkTheme())
+        val surfaceColor = nexaDevColorExpression(glass.opt("tint"), isSystemInDarkTheme(), store, locals, scope)
             ?.copy(alpha = 1f)
-            ?: nexaDevColor(style.optJSONObject("background"), isSystemInDarkTheme())
+            ?: nexaDevColorExpression(style.opt("background"), isSystemInDarkTheme(), store, locals, scope)
             ?: MaterialTheme.colorScheme.surface
         modifier = modifier
             .clip(glassShape)
@@ -2474,7 +2584,7 @@ private fun NexaDevRenderListNode(
     modifier: Modifier,
 ) {
     when (kind) {
-        "Image" -> {
+        NexaDevNodeKind.IMAGE -> {
             val source = fields.optJSONObject("source") ?: JSONObject()
             val description = fields.nexaDevOptionalString("description")?.takeIf(String::isNotEmpty)
             val fitName = fields.optString("fit").ifEmpty { fields.optString("scale") }
@@ -2555,13 +2665,14 @@ private fun NexaDevRenderListNode(
                 Text(placeholder ?: "Image unavailable", modifier = renderedModifier)
             }
         }
-        "RefreshControl" -> {
+        NexaDevNodeKind.REFRESH_CONTROL -> {
             val state = fields.optString("state")
+            val enabled = nexaDevBoolProperty(fields.opt("enabled"), store, locals, scope) ?: true
             val actions = fields.optJSONArray("actions") ?: JSONArray()
             val children = fields.optJSONArray("children") ?: JSONArray()
             NexaRefreshControlPrimitive(
                 isRefreshing = store.state(state, scope) as? Boolean ?: false,
-                onRefresh = { store.perform(actions, scope, locals) },
+                onRefresh = { if (enabled) store.perform(actions, scope, locals) },
                 scrollContent = !nexaDevContainsScrollable(children),
                 modifier = modifier,
             ) {
@@ -2583,7 +2694,16 @@ private fun NexaDevRenderNavigationNode(
     modifier: Modifier,
 ) {
     when (kind) {
-        "If" -> {
+        NexaDevNodeKind.SELECTION_SCOPE -> {
+            val selector = store.evaluatePresented(fields.opt(NexaDevKeys.SELECTION_SELECTOR), locals, scope)
+            val binding = fields.nexaDevOptionalString(NexaDevKeys.SELECTION_BINDING)
+            val scopedLocals = if (binding == null) locals else locals + (binding to selector)
+            RenderConditionalChildren(
+                fields.getJSONArray(NexaDevKeys.CHILDREN), module, store, scopedLocals, scope,
+                spacerWeight = modifier,
+            )
+        }
+        NexaDevNodeKind.IF -> {
             val condition = store.evaluatePresented(fields.opt("condition"), locals, scope) as? Boolean ?: false
             val transitionStateName = nexaDevTransitionStateName(fields.opt("condition"))
             val transition = fields.nexaDevTransition()
@@ -2623,7 +2743,7 @@ private fun NexaDevRenderNavigationNode(
                 }
             }
         }
-        "When" -> {
+        NexaDevNodeKind.WHEN -> {
             val rawValue = store.evaluatePresented(fields.opt("value"), locals, scope)
             val value = store.stringify(rawValue)
             val transitionStateName = nexaDevTransitionStateName(fields.opt("value"))
@@ -2648,7 +2768,7 @@ private fun NexaDevRenderNavigationNode(
                 }
             }
         }
-        "Link" -> {
+        NexaDevNodeKind.LINK -> {
             val context = LocalContext.current
             val url = store.stringify(store.evaluatePresented(fields.opt("url"), locals, scope))
             val children = fields.optJSONArray("children") ?: JSONArray()
@@ -2656,7 +2776,7 @@ private fun NexaDevRenderNavigationNode(
                 RenderChildren(children, module, store, locals, scope)
             }
         }
-        "Accessibility" -> {
+        NexaDevNodeKind.ACCESSIBILITY -> {
             val label = store.stringify(store.evaluatePresented(fields.opt("label"), locals, scope))
             val hintValue = fields.opt("hint")
             val hint = if (hintValue == null || hintValue == JSONObject.NULL) null else store.stringify(store.evaluatePresented(hintValue, locals, scope))
@@ -2664,7 +2784,7 @@ private fun NexaDevRenderNavigationNode(
             val value = if (accessibilityValue == null || accessibilityValue == JSONObject.NULL) null else store.stringify(store.evaluatePresented(accessibilityValue, locals, scope))
             val children = fields.optJSONArray("children") ?: JSONArray()
             val omitLabel = children.length() == 1 && children.optJSONObject(0)
-                ?.optJSONObject("Image")?.optString("description") == label
+                ?.optJSONObject(NexaDevNodeKind.IMAGE)?.optString("description") == label
             val role = fields.optString("role").takeIf { it.isNotEmpty() }
             NexaAccessibilityPrimitive(
                 label = label,
@@ -2677,12 +2797,12 @@ private fun NexaDevRenderNavigationNode(
                 RenderChildren(children, module, store, locals, scope)
             }
         }
-        "KeyboardAware" -> {
+        NexaDevNodeKind.KEYBOARD_AWARE -> {
             val children = fields.optJSONArray("children") ?: JSONArray()
             val toolbar = fields.optJSONArray(NexaDevKeys.KEYBOARD_TOOLBAR)
             val interactiveDismiss = fields.optString("dismiss") == "Interactive"
             val avoidIme = fields.optString("behavior") == "Avoid"
-            val focusedInputOffset = fields.optDouble(NexaDevKeys.FOCUSED_INPUT_OFFSET, 0.0).toFloat()
+            val focusedInputOffset = nexaDevNumberExpression(fields.opt(NexaDevKeys.FOCUSED_INPUT_OFFSET), store, locals, scope) ?: 0f
             val eventHandler: (JSONObject?) -> ((NexaKeyboardEvent) -> Unit)? = { handler ->
                 if (handler == null) {
                     null
@@ -2731,8 +2851,8 @@ private fun NexaDevRenderNavigationNode(
                 )
             }
         }
-        "AppBottomBar" -> NexaDevRenderAppBottomBarNode(fields, module, store, locals, scope, modifier)
-        "PagePager" -> {
+        NexaDevNodeKind.APP_BOTTOM_BAR -> NexaDevRenderAppBottomBarNode(fields, module, store, locals, scope, modifier)
+        NexaDevNodeKind.PAGE_PAGER -> {
             val state = fields.optString("state")
             val pages = fields.optJSONArray("pages") ?: JSONArray()
             val selected = (store.state(state, scope) as? Number)?.toInt() ?: 0
@@ -2771,7 +2891,7 @@ private fun NexaDevRenderNavigationNode(
                 }
             }
         }
-        "Toolbar" -> {
+        NexaDevNodeKind.TOOLBAR -> {
             val children = fields.optJSONArray("children") ?: JSONArray()
             CompositionLocalProvider(LocalNexaInToolbar provides true) {
                 Row(
@@ -2783,14 +2903,14 @@ private fun NexaDevRenderNavigationNode(
                 }
             }
         }
-        "BottomSheet" -> {
+        NexaDevNodeKind.BOTTOM_SHEET -> {
             val children = fields.optJSONArray("children") ?: JSONArray()
             val componentRef = fields.opt("component_ref")
                 ?.takeIf { it != JSONObject.NULL }
                 ?.let { store.evaluatePresented(it, locals, scope) as? NexaBottomSheetRef }
                 ?: NexaBottomSheetRef()
             val contentSized = fields.optBoolean("content_sized", false)
-            val cornerRadius = (fields.opt("corner_radius") as? Number)?.toFloat()?.dp
+            val cornerRadius = nexaDevNumberExpression(fields.opt("corner_radius"), store, locals, scope)?.dp
             val detents = fields.optJSONArray("detents")?.let { values ->
                 (0 until values.length()).map { values.optDouble(it).toFloat() }
             } ?: listOf(0.5f, 1f)
@@ -2824,14 +2944,14 @@ private fun NexaDevRenderNavigationNode(
                 externalPresented = externalPresented,
                 onExternalPresentedChange = onExternalPresentedChange,
                 contentSized = contentSized,
-                contentPadding = fields.optDouble("content_padding", 0.0).toFloat().dp,
+                contentPadding = (nexaDevNumberExpression(fields.opt("content_padding"), store, locals, scope) ?: 0f).dp,
                 cornerRadius = cornerRadius,
                 detents = detents,
                 initialDetent = initialDetent,
-                showDragIndicator = fields.optBoolean("show_drag_indicator", true),
-                allowsDismissal = fields.optBoolean("allows_dismissal", true),
-                allowsBackgroundInteraction = fields.optBoolean("allows_background_interaction", false),
-                shouldDismissOnBackPress = fields.optBoolean("should_dismiss_on_back_press", true),
+                showDragIndicator = nexaDevBoolProperty(fields.opt("show_drag_indicator"), store, locals, scope) ?: true,
+                allowsDismissal = nexaDevBoolProperty(fields.opt("allows_dismissal"), store, locals, scope) ?: true,
+                allowsBackgroundInteraction = nexaDevBoolProperty(fields.opt("allows_background_interaction"), store, locals, scope) ?: false,
+                shouldDismissOnBackPress = nexaDevBoolProperty(fields.opt("should_dismiss_on_back_press"), store, locals, scope) ?: true,
                 backgroundColor = backgroundColor,
                 scrimColor = scrimColor,
                 onDismiss = {
@@ -2839,7 +2959,7 @@ private fun NexaDevRenderNavigationNode(
                 },
             ) { RenderChildren(children, module, store, locals, scope) }
         }
-        "Dialog" -> {
+        NexaDevNodeKind.DIALOG -> {
             val state = fields.optString("state")
             if (store.state(state, scope) as? Boolean == true) {
                 val title = store.stringify(store.evaluatePresented(fields.opt("title"), locals, scope))
@@ -2850,8 +2970,8 @@ private fun NexaDevRenderNavigationNode(
                 for (index in 0 until children.length()) {
                     val child = children.optJSONObject(index) ?: continue
                     when {
-                        child.has("TextInput") -> inputs.put(child)
-                        child.has("Button") -> actions.put(child)
+                        child.has(NexaDevNodeKind.TEXT_INPUT) -> inputs.put(child)
+                        child.has(NexaDevNodeKind.BUTTON) -> actions.put(child)
                     }
                 }
                 val dismissActions = JSONArray()
@@ -2887,7 +3007,7 @@ private fun NexaDevRenderNavigationNode(
                 )
             }
         }
-        "ConfirmationDialog" -> {
+        NexaDevNodeKind.CONFIRMATION_DIALOG -> {
             val state = fields.optString("state")
             if (store.state(state, scope) as? Boolean == true) {
                 val title = store.stringify(store.evaluatePresented(fields.opt("title"), locals, scope))
@@ -2907,7 +3027,7 @@ private fun NexaDevRenderNavigationNode(
                 }
             }
         }
-        "NavigationStack" -> RenderNavigationStack(
+        NexaDevNodeKind.NAVIGATION_STACK -> RenderNavigationStack(
             fields,
             module,
             store,
@@ -2915,7 +3035,7 @@ private fun NexaDevRenderNavigationNode(
             scope,
             modifier = modifier,
         )
-        "NavigationSplitView" -> {
+        NexaDevNodeKind.NAVIGATION_SPLIT_VIEW -> {
             val sidebar = fields.optJSONArray("sidebar") ?: JSONArray()
             val detail = fields.optJSONArray("detail") ?: JSONArray()
             val state = fields.optString("detail_visible")
@@ -2926,13 +3046,13 @@ private fun NexaDevRenderNavigationNode(
                 detail = { RenderChildren(detail, module, store, locals, scope) },
             )
         }
-        "NavigationLink" -> {
+        NexaDevNodeKind.NAVIGATION_LINK -> {
             val screens = module.optJSONArray("screens") ?: JSONArray()
             val destination = screens.optJSONObject(fields.optInt("destination", -1))
             val children = fields.optJSONArray("children") ?: JSONArray()
             val guard = fields.opt("guard")
-            val enabled = guard == null || guard == JSONObject.NULL || store.evaluatePresented(guard, locals, scope) as? Boolean == true
-            val staticallyDisabled = (guard as? JSONObject)?.opt("Bool") == false
+            val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: true
+            val staticallyDisabled = (guard as? JSONObject)?.opt("Static") == false
             if (destination == null || staticallyDisabled) {
                 RenderChildren(children, module, store, locals, scope)
             } else {
@@ -2986,14 +3106,14 @@ internal fun nexaDevToolbarLayout(nodes: JSONArray): NexaDevToolbarLayout {
             val kind = objectNode.keys().asSequence().firstOrNull() ?: return node
             val fields = objectNode.optJSONObject(kind)
             return when (kind) {
-                "Toolbar" -> {
+                NexaDevNodeKind.TOOLBAR -> {
                     if (fields != null) {
                         toolbars += fields.optString("placement") to (fields.optJSONArray("children") ?: JSONArray())
                     }
                     null
                 }
-                "Column", "Row", "Stack", "Layout",
-                "ScrollView", "Form", "Appearance", "Direction", "KeyboardAware", "Accessibility" -> {
+                NexaDevNodeKind.COLUMN, NexaDevNodeKind.ROW, NexaDevNodeKind.STACK, NexaDevNodeKind.LAYOUT,
+                NexaDevNodeKind.SCROLL_VIEW, NexaDevNodeKind.FORM, NexaDevNodeKind.APPEARANCE, NexaDevNodeKind.DIRECTION, NexaDevNodeKind.KEYBOARD_AWARE, NexaDevNodeKind.ACCESSIBILITY -> {
                     val children = fields?.optJSONArray("children")
                     val content = children?.let(::split)
                     if (fields != null && content != null && content !== children) {
@@ -3002,7 +3122,7 @@ internal fun nexaDevToolbarLayout(nodes: JSONArray): NexaDevToolbarLayout {
                         node
                     }
                 }
-                "ViewInsets" -> {
+                NexaDevNodeKind.VIEW_INSETS -> {
                     val child = fields?.opt("child")
                     val replacement = splitNode(child)
                     if (fields != null && replacement !== child) {
@@ -3052,7 +3172,7 @@ private fun NexaDevRenderPressableNode(
         } else {
             locals
         }
-        val disabled = store.evaluatePresented(fields.opt("disabled"), locals, scope) as? Boolean ?: false
+        val disabled = nexaDevBoolProperty(fields.opt("disabled"), store, locals, scope) ?: false
         val doubleTapActions = fields.optJSONArray("double_tap_actions") ?: JSONArray()
         val longPressActions = fields.optJSONArray("long_press_actions") ?: JSONArray()
         val contextMenuActions = fields.optJSONArray("context_menu") ?: JSONArray()
@@ -3230,7 +3350,7 @@ private fun NexaDevRenderPressableNode(
                             val menuButtons = buildList {
                                 for (index in 0 until contextMenuActions.length()) {
                                     val menuNode = contextMenuActions.optJSONObject(index) ?: continue
-                                    val menuButton = menuNode.optJSONObject("Button") ?: continue
+                                    val menuButton = menuNode.optJSONObject(NexaDevNodeKind.BUTTON) ?: continue
                                     add(menuButton)
                                 }
                             }
@@ -3269,11 +3389,12 @@ private fun NexaDevRenderPressableNode(
         if (longPressActions.length() == 0) {
             pressableContent()
         } else {
-            val longPressDurationMs = (store.evaluatePresented(
+            val longPressDurationMs = (nexaDevLongProperty(
                 fields.opt(NexaDevKeys.LONG_PRESS_DURATION_MS),
+                store,
                 locals,
                 scope,
-            ) as? Number)?.toLong()?.coerceAtLeast(1L) ?: 500L
+            ) ?: 500L).coerceAtLeast(1L)
             val baseViewConfiguration = LocalViewConfiguration.current
             val longPressViewConfiguration = remember(baseViewConfiguration, longPressDurationMs) {
                 object : ViewConfiguration by baseViewConfiguration {
@@ -3328,7 +3449,7 @@ private fun NexaDevRenderTextInputNode(
             "Next" -> ImeAction.Next
             else -> if (submitActions.length() > 0) ImeAction.Done else ImeAction.Default
         }
-        val maxLength = fields.optInt("max_length", Int.MAX_VALUE)
+        val maxLength = nexaDevIntProperty(fields.opt("max_length"), store, locals, scope) ?: Int.MAX_VALUE
         val minLines = fields.optInt("min_lines", 1).coerceAtLeast(1)
         val maxLines = fields.optInt("max_lines", Int.MAX_VALUE).coerceAtLeast(minLines)
         val baseTextStyle = when (fields.optString("font")) {
@@ -3336,19 +3457,15 @@ private fun NexaDevRenderTextInputNode(
             "Body" -> MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp)
             else -> LocalTextStyle.current.copy(fontSize = 17.sp)
         }
-        val inputFontSize = if (fields.has("font_size") && !fields.isNull("font_size")) {
-            fields.optDouble("font_size").toFloat().sp
-        } else {
-            baseTextStyle.fontSize
-        }
+        val inputFontSize = nexaDevNumberExpression(fields.opt("font_size"), store, locals, scope)?.sp ?: baseTextStyle.fontSize
         val inputFontName = fields.nexaDevOptionalString("font_family")?.takeIf(String::isNotBlank)
         val inputFontFamily = inputFontName?.let { nexaDevFontFamily(it, FontWeight.Normal) }
         val textStyle = baseTextStyle.copy(
             fontSize = inputFontSize,
             fontFamily = inputFontFamily ?: baseTextStyle.fontFamily,
         )
-        val textColor = nexaDevColor(fields.optJSONObject("text_color"), isSystemInDarkTheme())
-        val placeholderColor = nexaDevColor(fields.optJSONObject("placeholder_color"), isSystemInDarkTheme())
+        val textColor = nexaDevColorExpression(fields.opt("text_color"), isSystemInDarkTheme(), store, locals, scope)
+        val placeholderColor = nexaDevColorExpression(fields.opt("placeholder_color"), isSystemInDarkTheme(), store, locals, scope)
         val onChange = fields.optJSONObject("on_change")
         val onFocus = fields.optJSONArray("on_focus") ?: JSONArray()
         val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
@@ -3498,10 +3615,7 @@ private fun NexaDevRenderFastListNode(
         val scrollViewportModifier = nexaSafeAreaScrollViewportModifier(viewportAxis)
         val reverseLayout = options?.optBoolean(NexaDevKeys.REVERSE_LAYOUT, false) ?: false
         val pageSnap = options?.optBoolean(NexaDevKeys.PAGE_SNAP, false) ?: false
-        val scrollEnabled = options?.opt("scroll_enabled")
-            ?.takeUnless { it == JSONObject.NULL }
-            ?.let { store.evaluatePresented(it, locals, scope) as? Boolean }
-            ?: true
+        val scrollEnabled = nexaDevBoolProperty(options?.opt("scroll_enabled"), store, locals, scope) ?: true
         val showDividers = options?.optBoolean("show_dividers", true) ?: true
         val onScrollBeginDrag = options?.optJSONArray("on_scroll_begin_drag")
         val keyExpression = options?.opt("key")?.takeUnless { it == JSONObject.NULL }
@@ -3595,7 +3709,7 @@ private fun NexaDevRenderFastListNode(
                     .coerceIn(0, maxOf(0, count + stickyHeaderOffset - 1))
             }
             val extent = options.optDouble("item_extent", 0.0).takeIf { it > 0.0 }?.dp
-            val gap = options.optDouble("gap", 0.0).coerceAtLeast(0.0).dp
+            val gap = (nexaDevNumberExpression(options.opt("gap"), store, locals, scope) ?: 0f).coerceAtLeast(0f).dp
             val renderListRow: @Composable (JSONArray, Map<String, Any>, Modifier) -> Unit = { rowNodes, rowLocals, rowModifier ->
                 val rowContent: @Composable () -> Unit = {
                     NexaFastListRowPrimitive(
@@ -3624,13 +3738,9 @@ private fun NexaDevRenderFastListNode(
                         allowsFullSwipe = swipeAllowsFullSwipe,
                         onFullSwipe = if (swipeAllowsFullSwipe) {
                             val action = swipeActions.optJSONObject(0)
-                                ?.optJSONObject("Button")
-                            val disabled = action?.opt("disabled")?.let {
-                                store.evaluatePresented(it, rowLocals, scope) as? Boolean
-                            } ?: false
-                            val loading = action?.opt("loading")?.let {
-                                store.evaluatePresented(it, rowLocals, scope) as? Boolean
-                            } ?: false
+                                ?.optJSONObject(NexaDevNodeKind.BUTTON)
+                            val disabled = nexaDevBoolProperty(action?.opt("disabled"), store, rowLocals, scope) ?: false
+                            val loading = nexaDevBoolProperty(action?.opt("loading"), store, rowLocals, scope) ?: false
                             if (action != null && !disabled && !loading) {
                                 {
                                     store.perform(
@@ -4286,18 +4396,21 @@ private fun NexaDevRenderAppBottomBarNode(
                     for (index in 0 until tabs.length()) {
                         val tab = tabs.optJSONObject(index) ?: continue
                         val tabIndex = tab.optInt("index", index)
-                        val label = tab.opt("label_expr")
-                            ?.takeUnless { it == JSONObject.NULL }
-                            ?.let { store.stringify(store.evaluate(it, locals, scope)) }
-                            ?: tab.optString("label")
-                        val iconSelection = tab.optJSONObject("icon") ?: JSONObject()
-                        val badge = tab.opt("badge_expr")
-                            ?.takeUnless { it == JSONObject.NULL }
-                            ?.let { evaluated ->
-                                val v = store.evaluate(evaluated, locals, scope)
-                                if (v == JSONObject.NULL) null else store.stringify(v).takeIf(String::isNotEmpty)
+                        fun evalTabString(raw: Any?): String? = when (raw) {
+                            is String -> raw
+                            is JSONObject -> when {
+                                raw.has("Static") -> raw.opt("Static") as? String
+                                raw.has("Dynamic") -> {
+                                    val evaluated = store.evaluate(raw.opt("Dynamic"), locals, scope)
+                                    if (evaluated == JSONObject.NULL) null else store.stringify(evaluated)
+                                }
+                                else -> null
                             }
-                            ?: (tab.opt("badge") as? String)?.takeIf(String::isNotEmpty)
+                            else -> null
+                        }
+                        val label = evalTabString(tab.opt("label")) ?: ""
+                        val iconSelection = tab.optJSONObject("icon") ?: JSONObject()
+                        val badge = evalTabString(tab.opt("badge"))?.takeIf(String::isNotEmpty)
                         item(
                             selected = selected == tabIndex,
                             onClick = { selectTab(tabIndex) },
@@ -4351,7 +4464,7 @@ private fun NexaDevRenderAppBottomBarNode(
                         val toolbarItems = remember(module, navToolbars) {
                             (0 until navToolbars.length()).mapNotNull { toolbarIndex ->
                                 val toolbar = navToolbars.optJSONObject(toolbarIndex)
-                                    ?.optJSONObject("Toolbar")
+                                    ?.optJSONObject(NexaDevNodeKind.TOOLBAR)
                                     ?: return@mapNotNull null
                                 val placement = toolbar.optString("placement", "Trailing")
                                 val items = toolbar.optJSONArray("children") ?: JSONArray()
@@ -4473,7 +4586,7 @@ internal fun RenderTabToolbarItems(
             val node = children.optJSONObject(index) ?: continue
             val kind = node.keys().asSequence().firstOrNull() ?: continue
             val fields = node.optJSONObject(kind) ?: continue
-            if (kind != "NavigationLink") {
+            if (kind != NexaDevNodeKind.NAVIGATION_LINK) {
                 val toolbarNodes = remember(module, node) { JSONArray().put(nexaDevCompactToolbarPickers(node)) }
                 RenderChildren(toolbarNodes, module, store, locals, scope)
                 continue
@@ -4483,9 +4596,8 @@ internal fun RenderTabToolbarItems(
             val destination = screens.optJSONObject(fields.optInt("destination", -1))
             val linkChildren = fields.optJSONArray("children") ?: JSONArray()
             val guard = fields.opt("guard")
-            val enabled = guard == null || guard == JSONObject.NULL ||
-                store.evaluatePresented(guard, locals, scope) as? Boolean == true
-            val staticallyDisabled = (guard as? JSONObject)?.opt("Bool") == false
+            val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: true
+            val staticallyDisabled = (guard as? JSONObject)?.opt("Static") == false
             if (destination == null || staticallyDisabled) {
                 RenderChildren(linkChildren, module, store, locals, scope)
                 continue
@@ -4514,7 +4626,7 @@ private fun nexaDevCompactToolbarPickers(node: JSONObject): JSONObject {
     for (key in node.keys()) {
         val value = node.opt(key)
         val compactValue = when {
-            key == "Picker" && value is JSONObject ->
+            key == NexaDevNodeKind.PICKER && value is JSONObject ->
                 value.nexaDevShallowCopy().put("__nexa_fill_max_width", false)
             value is JSONObject -> nexaDevCompactToolbarPickers(value)
             value is JSONArray -> {
@@ -4570,7 +4682,7 @@ private fun RenderTabSearchInput(
         .put("capitalization", "None")
         .put("max_lines", 1)
         .put("searchable", true)
-    val node = JSONObject().put("TextInput", fields)
+    val node = JSONObject().put(NexaDevNodeKind.TEXT_INPUT, fields)
     NexaDevNode(
         node,
         module,
@@ -4615,10 +4727,12 @@ private fun renderWhenTarget(
 
 private fun nexaDevTransitionStateName(expression: Any?): String? {
     val tagged = expression as? JSONObject ?: return null
-    if (tagged.has("Located")) {
-        return nexaDevTransitionStateName(tagged.optJSONObject("Located")?.opt("expression"))
+    if (tagged.has(NexaDevExprKind.LOCATED)) {
+        return nexaDevTransitionStateName(tagged.optJSONObject(NexaDevExprKind.LOCATED)?.opt("expression"))
     }
-    val state = tagged.optJSONArray("State") ?: tagged.optJSONArray("AnimatedState") ?: return null
+    val state = tagged.optJSONArray(NexaDevExprKind.STATE)
+        ?: tagged.optJSONArray(NexaDevExprKind.ANIMATED_STATE)
+        ?: return null
     return state.optString(0).takeIf(String::isNotEmpty)
 }
 
@@ -4660,9 +4774,10 @@ private fun RenderConditionalChildren(
 }
 
 private fun nexaDevAcceptsSpacerWeight(node: JSONObject): Boolean {
-    val spacer = node.optJSONObject("Spacer")
+    val spacer = node.optJSONObject(NexaDevNodeKind.SPACER)
     if (spacer != null) return spacer.isNull("width") && spacer.isNull("height")
-    val conditional = node.optJSONObject("If") ?: node.optJSONObject("When") ?: return false
+    if (node.has(NexaDevNodeKind.SELECTION_SCOPE)) return true
+    val conditional = node.optJSONObject(NexaDevNodeKind.IF) ?: node.optJSONObject(NexaDevNodeKind.WHEN) ?: return false
     return conditional.nexaDevTransition().isEmpty()
 }
 
@@ -4675,8 +4790,9 @@ internal fun RenderChildren(
     scope: String,
 ) {
     for (index in 0 until nodes.length()) {
-        androidx.compose.runtime.key(index) {
-            NexaDevNode(nexaDevNodeObject(nodes.opt(index)), module, store, locals, scope)
+        val child = nexaDevNodeObject(nodes.opt(index))
+        androidx.compose.runtime.key(store.stableNodeIdentity(child) ?: index) {
+            NexaDevNode(child, module, store, locals, scope)
         }
     }
 }
@@ -4691,8 +4807,8 @@ internal fun RowScope.RenderRowChildren(
 ) {
     for (index in 0 until nodes.length()) {
         val child = nexaDevNodeObject(nodes.opt(index))
-        androidx.compose.runtime.key(index) {
-            val layoutStyle = child.optJSONObject("Layout")?.optJSONObject("style")
+        androidx.compose.runtime.key(store.stableNodeIdentity(child) ?: index) {
+            val layoutStyle = child.optJSONObject(NexaDevNodeKind.LAYOUT)?.optJSONObject("style")
             val fillsRowWidth = nexaDevDimension(layoutStyle?.opt("width"))?.kind == "fill"
             val modifier = if (nexaDevAcceptsSpacerWeight(child) || fillsRowWidth) Modifier.weight(1f) else Modifier
             NexaDevNode(child, module, store, locals, scope, modifier)
@@ -4705,7 +4821,7 @@ private fun nexaDevMarqueeRevision(nodes: JSONArray, store: NexaDevStateStore, l
     fun visit(value: Any?) {
         when (value) {
             is JSONObject -> {
-                if (value.has("State")) values += store.stringify(store.evaluate(value, locals, scope))
+                if (value.has(NexaDevExprKind.STATE)) values += store.stringify(store.evaluate(value, locals, scope))
                 else value.keys().asSequence().sorted().forEach { visit(value.opt(it)) }
             }
             is JSONArray -> for (index in 0 until value.length()) visit(value.opt(index))

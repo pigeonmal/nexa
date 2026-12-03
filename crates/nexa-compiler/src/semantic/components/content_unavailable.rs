@@ -9,9 +9,11 @@ pub(super) fn lower_content_unavailable_component(
     let span = inv.span;
     let mut args = inv.arguments;
     let comment = take_translator_comment(&mut args, "ContentUnavailable")?;
-    let title = lower_expr(
+    let title = super::super::properties::lower_property_expr(
         &take_required_arg(&mut args, &inv.name, "title", span)?,
-        Some(&Type::String),
+        &Type::String,
+        "String",
+        "ContentUnavailable title",
         &cx.exprs(false),
     )?;
     let icon = lower_expr(
@@ -22,8 +24,14 @@ pub(super) fn lower_content_unavailable_component(
     let description = args
         .remove("description")
         .map(|description| {
-            lower_expr(&description, Some(&Type::String), &cx.exprs(false))
-                .map(|description| localize_ui_text(description, comment.clone()))
+            super::super::properties::lower_property_expr(
+                &description,
+                &Type::String,
+                "String",
+                "ContentUnavailable description",
+                &cx.exprs(false),
+            )
+            .map(|description| localize_ui_text(description, comment.clone()))
         })
         .transpose()?;
     let title_color = args

@@ -44,6 +44,25 @@ Put each `render_*` in the crate that owns the data. Never generate prose: an ed
 lives in a `&'static` table next to the code, with a test that fails when a real item has no entry.
 CI runs these gates in the `docs` job.
 
+## Typed UI values are dynamic by default
+
+Do not keep a value static just because a component currently has a literal-only
+lowering. If a property can change while the same native node remains mounted,
+accept any type-compatible `.nx` expression and carry it through the shared
+typed IR, SwiftUI, Compose, and both DevRuntimes. Fold literals and constant
+expressions before code generation so they keep the direct native output and
+add no runtime evaluation.
+
+The audited built-in property policy lives in
+[`nexa_ir::ui_semantics`](../../../crates/nexa-ir/src/ui_semantics.rs), with the
+catalog coverage gate in
+[`ui_property_classification`](../../../crates/nexa-compiler/tests/ui_property_classification.rs).
+Update that source of truth when adding a built-in property; do not copy its
+property list into this skill. Keep static only choices that change native node
+identity, type, layout strategy, child slots, actions, or compile/build inputs.
+Native plugin component arguments remain typed expressions; plugin packaging,
+permissions, resources, and host-generation options remain compile-time inputs.
+
 ## Non-negotiable invariants
 
 - **No runtime reflection or boxing.** No `AnyMap`, untyped parameter maps, or string-keyed member

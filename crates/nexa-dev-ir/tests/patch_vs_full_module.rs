@@ -5,8 +5,8 @@
 
 use nexa_dev_ir::{apply_patch, diff, lower};
 use nexa_ir::{
-    Action, Color, ColorValue, DirectionConfig, DirectionStyle, Expr, LayoutKind, Module, Node,
-    NumericType, Screen, ScreenId, State, TextStyle, Type, ViewStyle,
+    Action, Color, ColorExpression, ColorValue, DirectionConfig, DirectionStyle, Expr, LayoutKind,
+    Module, Node, NumericType, Screen, ScreenId, State, TextStyle, Type, ViewStyle,
 };
 
 fn base_module(body: Vec<Node>) -> Module {
@@ -59,7 +59,7 @@ fn single_styling_and_text_patch_equals_full_module() {
     let mut m2 = base_module(vec![Node::Text {
         value: Expr::String("Updated Nexa".to_owned()),
         style: TextStyle {
-            font_size: Some(24.0),
+            font_size: Some(nexa_ir::NumberExpression::Static(24.0)),
             ..Default::default()
         },
     }]);
@@ -91,7 +91,7 @@ fn multi_step_patch_sequence_matches_each_full_module_revision() {
         // Step 2: Wrap into Layout
         base_module(vec![Node::Layout {
             kind: LayoutKind::Column,
-            gap: 8.0,
+            gap: nexa_ir::NumberExpression::Static(8.0),
             style: ViewStyle::default(),
             children: vec![text("Header"), text("Body")],
         }]),
@@ -132,7 +132,7 @@ fn multi_step_patch_sequence_matches_each_full_module_revision() {
             label: Expr::String("Click Me".to_owned()),
             icon: None,
             loading: None,
-            disabled: Some(Expr::Bool(false)),
+            disabled: Some(nexa_ir::BoolExpression::Static(false)),
             style: None,
             size: None,
             shape: None,
@@ -179,7 +179,7 @@ fn adding_optional_presentation_property_emits_set_and_matches_full_module() {
     let m2 = base_module(vec![Node::Text {
         value: Expr::String("Title".to_owned()),
         style: TextStyle {
-            font_size: Some(18.0),
+            font_size: Some(nexa_ir::NumberExpression::Static(18.0)),
             ..Default::default()
         },
     }]);
@@ -211,14 +211,14 @@ fn static_background_color_patch_uses_nested_color_value_paths() {
     let make_module = |red| {
         base_module(vec![Node::Layout {
             kind: LayoutKind::Column,
-            gap: 0.0,
+            gap: nexa_ir::NumberExpression::Static(0.0),
             style: ViewStyle {
-                background: Some(ColorValue::Static(Color {
+                background: Some(ColorExpression::Static(ColorValue::Static(Color {
                     red,
                     green: 40,
                     blue: 80,
                     alpha: 255,
-                })),
+                }))),
                 ..ViewStyle::default()
             },
             children: Vec::new(),
@@ -228,12 +228,9 @@ fn static_background_color_patch_uses_nested_color_value_paths() {
     let next = lower(&make_module(240), "color:2");
     let patch = diff(&previous, &next).expect("background changes produce a patch");
 
-    assert!(
-        patch
-            .operations
-            .iter()
-            .any(|operation| { operation.path == "/body/0/Layout/style/background/Static/red" })
-    );
+    assert!(patch.operations.iter().any(|operation| {
+        operation.path == "/body/0/Layout/style/background/Static/Static/red"
+    }));
 
     let mut patched = serde_json::to_value(&previous.module).expect("serialize previous module");
     apply_patch(&mut patched, &patch).expect("apply background patch");

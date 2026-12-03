@@ -926,6 +926,7 @@ dependencies = [
  "nexa-backend-kotlin",
  "nexa-backend-swift",
  "nexa-codegen",
+ "nexa-dev-ir",
  "nexa-diagnostics",
  "nexa-icon-font",
  "nexa-ir",
@@ -997,6 +998,7 @@ dependencies = [
  "nexa-diagnostics",
  "nexa-testkit",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

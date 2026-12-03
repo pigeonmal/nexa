@@ -36,7 +36,10 @@ pub(super) fn lower_image_component(
     let raw_style = super::layout::take_view_style_args(&mut args);
     let mut style = lower_style(raw_style, cx.target, themes, &cx.exprs(false))?;
     if style.effects.clip_rounded.is_none()
-        && let Some(radius) = style.corner_radius
+        && let Some(radius) = style
+            .corner_radius
+            .as_ref()
+            .and_then(|value| value.as_static().copied())
     {
         style.effects.clip_rounded = Some(radius);
     }
@@ -184,7 +187,7 @@ pub(super) fn lower_icon_component(
             nexa_ir::IconSource::System(icon) => Ok(Node::SystemIcon {
                 icon,
                 description,
-                size,
+                size: size.map(NumberExpression::Static),
                 tint: tint.or_else(|| layer_colors.into_iter().next()),
             }),
             nexa_ir::IconSource::FontGlyph {
@@ -201,10 +204,7 @@ pub(super) fn lower_icon_component(
                 },
                 layers,
                 description,
-                size: size.map(|size| Expr::Number {
-                    raw: size.to_string(),
-                    ty: NumericType::Float64,
-                }),
+                size: size.map(NumberExpression::Static),
                 tint,
                 layer_colors,
             }),
@@ -216,17 +216,19 @@ pub(super) fn lower_icon_component(
 #[inline(never)]
 pub(super) fn lower_linear_gradient_component(
     inv: ast::ComponentInvocation,
-    _cx: &SemanticContext<'_>,
+    cx: &SemanticContext<'_>,
 ) -> Result<Node, CompileError> {
     let span = inv.span;
     let mut args = inv.arguments;
-    let start_color = parse_color_literal(
+    let start_color = super::lower_color_expression(
         take_required_arg(&mut args, &inv.name, "startColor", span)?,
         "LinearGradient startColor",
+        cx,
     )?;
-    let end_color = parse_color_literal(
+    let end_color = super::lower_color_expression(
         take_required_arg(&mut args, &inv.name, "endColor", span)?,
         "LinearGradient endColor",
+        cx,
     )?;
     let direction = match args.remove("direction") {
         None => GradientDirection::TopToBottom,
@@ -246,21 +248,22 @@ pub(super) fn lower_linear_gradient_component(
         }
     };
     let height = match args.remove("height") {
-        None => 180.0,
-        Some(expr) => {
-            let value = number_value(&expr, "LinearGradient height")?;
-            if !value.is_finite() || value <= 0.0 || value > 4096.0 {
-                return Err(CompileError::new(
-                    expr.span(),
-                    "LinearGradient height must be greater than 0 and no greater than 4096",
-                ));
-            }
-            value
-        }
+        None => NumberExpression::Static(180.0),
+        Some(expr) => super::super::properties::lower_number_property(
+            expr,
+            "LinearGradient height",
+            false,
+            Some((
+                0.0001,
+                4096.0,
+                "LinearGradient height must be greater than 0 and no greater than 4096",
+            )),
+            &cx.exprs(false),
+        )?,
     };
     Ok(Node::LinearGradient {
-        start_color: ColorValue::Static(start_color),
-        end_color: ColorValue::Static(end_color),
+        start_color,
+        end_color,
         direction,
         height,
     })

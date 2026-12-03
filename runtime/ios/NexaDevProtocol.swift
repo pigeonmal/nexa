@@ -13,7 +13,9 @@ import SwiftUI
 /// the presented frame. Harnesses wait for this signal before capturing pixels.
 @MainActor
 final class NexaDevFrameFence {
-    private var isEnabled = false
+    // Report one rendered frame for each installed revision so `nexa dev`
+    // can measure commit-to-present latency without a test harness.
+    private var isEnabled = true
     private var pendingRevision: String?
     private var pendingGeneration = 0
     private var composedGeneration = -1
@@ -177,6 +179,7 @@ final class NexaDevRuntime: ObservableObject {
                     NexaDevKeys.type: NexaDevKeys.msgHello,
                     NexaDevKeys.payload: [
                         NexaDevKeys.protocolVersion: NexaDevSchema.protocolVersion,
+                        NexaDevKeys.devIRFormatVersion: NexaDevSchema.devIRFormatVersion,
                         NexaDevKeys.sessionToken: sessionToken,
                         NexaDevKeys.target: NexaDevSchema.targetPlatform,
                     ],
@@ -217,13 +220,37 @@ final class NexaDevRuntime: ObservableObject {
         else { return }
 
         switch kind {
+        case NexaDevKeys.msgWelcome:
+            let serverProtocol = payload[NexaDevKeys.protocolVersion] as? Int
+            let serverFormat = payload[NexaDevKeys.devIRFormatVersion] as? Int
+            if serverProtocol != NexaDevSchema.protocolVersion || serverFormat != NexaDevSchema.devIRFormatVersion {
+                let message = "Incompatible dev server (protocol v\(serverProtocol.map(String.init) ?? "?"), Dev IR v\(serverFormat.map(String.init) ?? "?"); host supports protocol v\(NexaDevSchema.protocolVersion), Dev IR v\(NexaDevSchema.devIRFormatVersion)). Rebuild the dev host."
+                diagnostics = [NexaDevDiagnostic(file: "<dev-protocol>", line: 1, column: 1, message: message)]
+                print(message)
+                socket?.cancel(with: .policyViolation, reason: nil)
+                return
+            }
+        case NexaDevKeys.msgRebuildRequired:
+            let message = payload[NexaDevKeys.reason] as? String ?? "Dev host rebuild required."
+            diagnostics = [NexaDevDiagnostic(file: "<dev-protocol>", line: 1, column: 1, message: message)]
+            print(message)
         case NexaDevKeys.msgFullModule:
             guard let devModule = payload[NexaDevKeys.module] as? [String: Any],
                   let nextModule = devModule[NexaDevKeys.module] as? [String: Any]
             else { return }
+            let payloadFormat = devModule[NexaDevKeys.protocolVersion] as? Int
+            guard payloadFormat == NexaDevSchema.devIRFormatVersion else {
+                let message = "Incompatible Dev IR module v\(payloadFormat.map(String.init) ?? "?"); host supports v\(NexaDevSchema.devIRFormatVersion). Rebuild the dev host."
+                diagnostics = [NexaDevDiagnostic(file: "<dev-ir>", line: 1, column: 1, message: message)]
+                print(message)
+                return
+            }
             installDevFontAssets(devModule[NexaDevKeys.fontAssets])
             store.installTranslations(devModule["translations"])
-            store.install(module: nextModule)
+            store.install(
+                module: nextModule,
+                identities: devModule[NexaDevKeys.identities] as? [[String: Any]]
+            )
             currentRevision = devModule[NexaDevKeys.revision] as? String
             diagnostics = []
             module = nextModule
@@ -240,6 +267,13 @@ final class NexaDevRuntime: ObservableObject {
                   let operations = patch[NexaDevKeys.operations] as? [[String: Any]],
                   module != nil
             else { return }
+            let payloadFormat = patch[NexaDevKeys.protocolVersion] as? Int
+            guard payloadFormat == NexaDevSchema.devIRFormatVersion else {
+                let message = "Incompatible Dev IR patch v\(payloadFormat.map(String.init) ?? "?"); host supports v\(NexaDevSchema.devIRFormatVersion). Rebuild the dev host."
+                diagnostics = [NexaDevDiagnostic(file: "<dev-ir>", line: 1, column: 1, message: message)]
+                print(message)
+                return
+            }
             var nextModule = store.currentModule
             guard currentRevision == baseRevision else {
                 requestFullModule()
@@ -255,9 +289,16 @@ final class NexaDevRuntime: ObservableObject {
             if let fonts = patch[NexaDevKeys.fontAssets] {
                 installDevFontAssets(fonts)
             }
-            let installResult = store.installPatchedModule(nextModule, operations: operations)
+            let installResult = store.installPatchedModule(
+                nextModule,
+                operations: operations,
+                identities: patch[NexaDevKeys.identities] as? [[String: Any]]
+            )
             if installResult == .fullInstallRequired {
-                store.install(module: nextModule)
+                store.install(
+                    module: nextModule,
+                    identities: patch[NexaDevKeys.identities] as? [[String: Any]]
+                )
             }
             currentRevision = revision
             diagnostics = []

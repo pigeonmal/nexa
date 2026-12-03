@@ -616,7 +616,7 @@ pub(crate) fn compile_dev_modules_with_compiler(
     platform: &str,
     plugin_roots: &HashMap<String, PathBuf>,
     compiler: &mut nexa_compiler::IncrementalProjectCompiler,
-) -> Result<Vec<(nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevModule)>, String> {
+) -> Result<Vec<(nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevProgram)>, String> {
     let targets: &[Target] = match platform {
         "ios" => &[Target::Swift],
         "android" => &[Target::Kotlin],
@@ -763,7 +763,7 @@ fn lower_dev_compilation(
     revision: String,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     change_hint: Option<nexa_dev_ir::DevModuleChangeHint>,
-) -> (nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevModule) {
+) -> (nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevProgram) {
     (
         platform,
         nexa_dev_ir::lower_owned_with_change_hint(
@@ -911,6 +911,10 @@ const IOS_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
         include_str!("../../../runtime/ios/NexaDevProtocol.swift"),
     ),
     (
+        "NexaDevProgram.swift",
+        include_str!("../../../runtime/ios/NexaDevProgram.swift"),
+    ),
+    (
         "NexaDevState.swift",
         include_str!("../../../runtime/ios/NexaDevState.swift"),
     ),
@@ -967,6 +971,10 @@ const ANDROID_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaDevPatch.kt",
         include_str!("../../../runtime/android/NexaDevPatch.kt"),
+    ),
+    (
+        "NexaDevProgram.kt",
+        include_str!("../../../runtime/android/NexaDevProgram.kt"),
     ),
     (
         "NexaDevState.kt",
@@ -1659,6 +1667,7 @@ fn ios_plan(
                     .widgets
                     .iter()
                     .any(|widget| widget.configuration.is_some()),
+                dev_runtime,
             )?,
         )
         .with_file(
@@ -3525,7 +3534,9 @@ mod tests {
         assert!(kotlin.contains("private const val nexaDevDefaultMaterialIconSize = 24"));
         assert!(kotlin.contains("NexaIconContent("));
         assert!(kotlin.contains("symbolScale = 1.32f"));
-        assert!(kotlin.contains("fields.has(\"size\") && !fields.isNull(\"size\")"));
+        assert!(
+            kotlin.contains("nexaDevNumberExpression(fields.opt(\"size\"), store, locals, scope)")
+        );
         assert!(kotlin.contains("private const val nexaDevDefaultLineHeightMultiplier = 1.2f"));
         assert!(kotlin.contains("NexaButtonPrimitive("));
         assert!(kotlin.contains("NexaNavigationChrome("));
@@ -3551,7 +3562,7 @@ mod tests {
         ));
         assert!(kotlin.contains("contentAlignment = Alignment.Center"));
         assert!(kotlin.contains("propagateMinConstraints = true"));
-        assert!(kotlin.contains("?: (tab.opt(\"badge\") as? String)?.takeIf(String::isNotEmpty)"));
+        assert!(kotlin.contains("evalTabString(tab.opt(\"badge\"))?.takeIf(String::isNotEmpty)"));
         assert!(!kotlin.contains("tab.optString(\"badge\")"));
         assert!(kotlin.contains("NexaPageIndicatorRow("));
         assert!(!kotlin.contains("nexaDevPageIndicator"));
@@ -3612,7 +3623,7 @@ mod tests {
         assert!(!runtime.contains("getIdentifier("));
         assert!(!runtime.contains("assets.open("));
         assert!(runtime.contains(
-            "\"Text\", \"Spacer\", \"Divider\", \"Icon\", \"SystemIcon\", \"FontIcon\", \"LinearGradient\""
+            "NexaDevNodeKind.TEXT, NexaDevNodeKind.SPACER, NexaDevNodeKind.DIVIDER, NexaDevNodeKind.ICON, NexaDevNodeKind.SYSTEM_ICON, NexaDevNodeKind.FONT_ICON, NexaDevNodeKind.LINEAR_GRADIENT"
         ));
     }
 
@@ -3713,10 +3724,15 @@ mod tests {
         let kotlin = include_str!("../../../runtime/android/NexaDevRenderer.kt");
         assert!(swift.contains("source[\"FontGlyph\"]"));
         assert!(swift.contains("source[\"System\"]"));
-        assert!(swift.contains("(icon[\"size\"] as? NSNumber)"));
+        assert!(swift.contains(
+            "nexaDevNumberExpression(icon[\"size\"], store: store, locals: locals, scope: scope)"
+        ));
         assert!(kotlin.contains("source.optJSONObject(\"FontGlyph\")"));
         assert!(kotlin.contains("source.optJSONObject(\"System\")"));
-        assert!(kotlin.contains("selection.has(\"size\") && !selection.isNull(\"size\")"));
+        assert!(
+            kotlin
+                .contains("nexaDevNumberExpression(selection.opt(\"size\"), store, locals, scope)")
+        );
         assert!(kotlin.contains("nexaDevIconLayers(fontGlyph.optJSONArray(\"layers\"))"));
     }
 

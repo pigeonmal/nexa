@@ -25,19 +25,18 @@ fn walk_navigation_title_config(
     {
         walk_expression(expr, visit_expression);
     }
+    walk_property(&config.hide_back_button, visit_expression);
     for color in [config.background.as_ref(), config.tint.as_ref()]
         .into_iter()
         .flatten()
     {
-        if let crate::ColorExpression::Dynamic(expr) = color {
-            walk_expression(expr, visit_expression);
-        }
+        walk_property(color, visit_expression);
     }
     walk_ir(&config.custom_content, visit_node, visit_expression);
     walk_ir(&config.toolbars, visit_node, visit_expression);
 }
 
-fn visit_navigation_title_config<V: IrVisitor>(
+pub fn visit_navigation_title_config<V: IrVisitor>(
     config: &crate::NavigationTitleConfig,
     visitor: &mut V,
 ) {
@@ -52,13 +51,12 @@ fn visit_navigation_title_config<V: IrVisitor>(
     {
         visitor.visit_expr(expr);
     }
+    visit_property(&config.hide_back_button, visitor);
     for color in [config.background.as_ref(), config.tint.as_ref()]
         .into_iter()
         .flatten()
     {
-        if let crate::ColorExpression::Dynamic(expr) = color {
-            visitor.visit_expr(expr);
-        }
+        visit_property(color, visitor);
     }
     visitor.visit_nodes(&config.custom_content);
     visitor.visit_nodes(&config.toolbars);
@@ -75,20 +73,14 @@ fn fold_navigation_title_config<F: IrFolder>(
         alignment: config.alignment,
         searchable: config.searchable,
         search_prompt: config.search_prompt.map(|expr| folder.fold_expr(expr)),
-        hide_back_button: config.hide_back_button,
+        hide_back_button: fold_bool_expression(config.hide_back_button, folder),
         back_title: config.back_title.map(|expr| folder.fold_expr(expr)),
-        background: config.background.map(|color| match color {
-            crate::ColorExpression::Dynamic(expr) => {
-                crate::ColorExpression::Dynamic(Box::new(folder.fold_expr(*expr)))
-            }
-            other => other,
-        }),
-        tint: config.tint.map(|color| match color {
-            crate::ColorExpression::Dynamic(expr) => {
-                crate::ColorExpression::Dynamic(Box::new(folder.fold_expr(*expr)))
-            }
-            other => other,
-        }),
+        background: config
+            .background
+            .map(|color| fold_color_expression(color, folder)),
+        tint: config
+            .tint
+            .map(|color| fold_color_expression(color, folder)),
         custom_content: folder.fold_nodes(config.custom_content),
         toolbars: folder.fold_nodes(config.toolbars),
     }
@@ -108,7 +100,7 @@ pub fn walk_ir(
                 child,
             } => {
                 for insets in [padding.as_ref(), margin.as_ref()].into_iter().flatten() {
-                    for expression in [
+                    for number in [
                         &insets.top,
                         &insets.bottom,
                         &insets.leading,
@@ -117,7 +109,7 @@ pub fn walk_ir(
                     .into_iter()
                     .flatten()
                     {
-                        walk_expression(expression, visit_expression);
+                        walk_property(number, visit_expression);
                     }
                 }
                 walk_ir(
@@ -126,19 +118,29 @@ pub fn walk_ir(
                     visit_expression,
                 );
             }
-            Node::Form { children, .. } | Node::Toolbar { children, .. } => {
-                walk_ir(children, visit_node, visit_expression)
+            Node::Form {
+                background,
+                children,
+                ..
+            } => {
+                if let Some(background) = background {
+                    walk_color_expression(background, visit_expression);
+                }
+                walk_ir(children, visit_node, visit_expression);
             }
+            Node::Toolbar { children, .. } => walk_ir(children, visit_node, visit_expression),
             Node::NavigationTitle(config) => {
                 walk_navigation_title_config(config, visit_node, visit_expression);
             }
             Node::KeyboardAware {
+                focused_input_offset,
                 children,
                 toolbar,
                 on_show,
                 on_hide,
                 ..
             } => {
+                walk_property(focused_input_offset, visit_expression);
                 walk_ir(children, visit_node, visit_expression);
                 if let Some(toolbar) = toolbar {
                     walk_ir(toolbar, visit_node, visit_expression);
@@ -153,23 +155,12 @@ pub fn walk_ir(
             | Node::ScrollView {
                 style, children, ..
             } => {
+                if let Node::Layout { gap, .. } = node {
+                    walk_property(gap, visit_expression);
+                }
+                walk_view_style_expressions(style, visit_expression);
                 if let Some(marquee) = &style.marquee {
                     walk_expression(&marquee.playing, visit_expression);
-                }
-                if let Some(radius) = &style.corner_radius_expression {
-                    walk_expression(radius, visit_expression);
-                }
-                if let Some(scale) = &style.effects.scale_expression {
-                    walk_expression(scale, visit_expression);
-                }
-                if let Some(scale_y) = &style.effects.scale_y_expression {
-                    walk_expression(scale_y, visit_expression);
-                }
-                if let Some(opacity) = &style.effects.opacity_expression {
-                    walk_expression(opacity, visit_expression);
-                }
-                if let Some(offset_y) = &style.effects.offset_y_expression {
-                    walk_expression(offset_y, visit_expression);
                 }
                 if let Node::ScrollView {
                     component_ref: Some(component_ref),
@@ -187,8 +178,13 @@ pub fn walk_ir(
                 walk_ir(children, visit_node, visit_expression);
             }
             Node::ScrollHeader {
-                header, children, ..
+                plan,
+                header,
+                children,
             } => {
+                if let Some(collapsed_height) = &plan.collapsed_height {
+                    walk_property(collapsed_height, visit_expression);
+                }
                 walk_ir(header, visit_node, visit_expression);
                 walk_ir(children, visit_node, visit_expression);
             }
@@ -210,6 +206,12 @@ pub fn walk_ir(
             }
             Node::BottomSheet {
                 component_ref,
+                content_padding,
+                corner_radius,
+                show_drag_indicator,
+                allows_dismissal,
+                allows_background_interaction,
+                should_dismiss_on_back_press,
                 background_color,
                 scrim_color,
                 on_dismiss,
@@ -219,11 +221,19 @@ pub fn walk_ir(
                 if let Some(component_ref) = component_ref {
                     walk_expression(component_ref, visit_expression);
                 }
-                if let Some(crate::ColorExpression::Dynamic(color)) = background_color {
-                    walk_expression(color, visit_expression);
+                walk_property(content_padding, visit_expression);
+                if let Some(corner_radius) = corner_radius {
+                    walk_property(corner_radius, visit_expression);
                 }
-                if let Some(crate::ColorExpression::Dynamic(color)) = scrim_color {
-                    walk_expression(color, visit_expression);
+                walk_property(show_drag_indicator, visit_expression);
+                walk_property(allows_dismissal, visit_expression);
+                walk_property(allows_background_interaction, visit_expression);
+                walk_property(should_dismiss_on_back_press, visit_expression);
+                if let Some(background_color) = background_color {
+                    walk_property(background_color, visit_expression);
+                }
+                if let Some(scrim_color) = scrim_color {
+                    walk_property(scrim_color, visit_expression);
                 }
                 walk_actions(on_dismiss, visit_expression);
                 walk_ir(children, visit_node, visit_expression);
@@ -231,6 +241,7 @@ pub fn walk_ir(
             Node::FormSection {
                 title,
                 footer,
+                background,
                 children,
                 ..
             } => {
@@ -239,6 +250,9 @@ pub fn walk_ir(
                 }
                 if let Some(footer) = footer {
                     walk_expression(footer, visit_expression);
+                }
+                if let Some(background) = background {
+                    walk_color_expression(background, visit_expression);
                 }
                 walk_ir(children, visit_node, visit_expression);
             }
@@ -254,8 +268,8 @@ pub fn walk_ir(
                 pinch_actions,
                 ..
             } => {
-                walk_expression(disabled, visit_expression);
-                walk_expression(long_press_duration_ms, visit_expression);
+                walk_property(disabled, visit_expression);
+                walk_property(long_press_duration_ms, visit_expression);
                 walk_actions(actions, visit_expression);
                 walk_actions(double_tap_actions, visit_expression);
                 walk_actions(long_press_actions, visit_expression);
@@ -278,7 +292,7 @@ pub fn walk_ir(
                     walk_expression(argument, visit_expression);
                 }
                 if let Some(guard) = guard {
-                    walk_expression(guard, visit_expression);
+                    walk_property(guard, visit_expression);
                 }
                 walk_ir(children, visit_node, visit_expression);
             }
@@ -327,14 +341,12 @@ pub fn walk_ir(
                     walk_expression(color, visit_expression);
                 }
                 for tab in tabs {
-                    if let Some(label_expr) = &tab.label_expr {
-                        walk_expression(label_expr, visit_expression);
-                    }
+                    walk_property(&tab.label, visit_expression);
                     if let Some(icon) = &tab.icon {
                         walk_expression(icon, visit_expression);
                     }
-                    if let Some(badge_expr) = &tab.badge_expr {
-                        walk_expression(badge_expr, visit_expression);
+                    if let Some(badge) = &tab.badge {
+                        walk_property(badge, visit_expression);
                     }
                     if let Some(nav_title) = &tab.navigation_title {
                         walk_navigation_title_config(nav_title, visit_node, visit_expression);
@@ -413,8 +425,35 @@ pub fn walk_ir(
                     walk_ir(else_body, visit_node, visit_expression);
                 }
             }
+            Node::SelectionScope {
+                selector, children, ..
+            } => {
+                walk_expression(selector, visit_expression);
+                walk_ir(children, visit_node, visit_expression);
+            }
             Node::Text { value, style } => {
                 walk_expression(value, visit_expression);
+                for number in [
+                    style.font_size.as_ref(),
+                    style.opacity.as_ref(),
+                    style.line_height.as_ref(),
+                    style.letter_spacing.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    walk_property(number, visit_expression);
+                }
+                if let Some(line_limit) = &style.line_limit {
+                    walk_property(line_limit, visit_expression);
+                }
+                for boolean in [&style.strikethrough, &style.italic, &style.underline] {
+                    walk_property(boolean, visit_expression);
+                }
+                if let Some(color) = &style.color {
+                    walk_property(color, visit_expression);
+                }
+                walk_view_effect_expressions(&style.effects, visit_expression);
                 if let Some(reveal) = &style.reveal {
                     for expression in [
                         &reveal.segments,
@@ -426,18 +465,6 @@ pub fn walk_ir(
                     ] {
                         walk_expression(expression, visit_expression);
                     }
-                }
-                if let Some(scale) = &style.effects.scale_expression {
-                    walk_expression(scale, visit_expression);
-                }
-                if let Some(scale_y) = &style.effects.scale_y_expression {
-                    walk_expression(scale_y, visit_expression);
-                }
-                if let Some(opacity) = &style.effects.opacity_expression {
-                    walk_expression(opacity, visit_expression);
-                }
-                if let Some(offset_y) = &style.effects.offset_y_expression {
-                    walk_expression(offset_y, visit_expression);
                 }
             }
             Node::ContentUnavailable {
@@ -473,42 +500,46 @@ pub fn walk_ir(
                 progress, style, ..
             } => {
                 if let Some(progress) = progress {
-                    walk_expression(progress, visit_expression);
+                    walk_property(progress, visit_expression);
                 }
-                for color in style
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|style| [style.tint.as_ref(), style.track_color.as_ref()])
-                    .flatten()
-                {
-                    if let crate::ColorExpression::Dynamic(expression) = color {
-                        walk_expression(expression, visit_expression);
+                if let Some(style) = style {
+                    for color in [style.tint.as_ref(), style.track_color.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        walk_property(color, visit_expression);
                     }
-                }
-                if let Some(android_wave) =
-                    style.as_ref().and_then(|style| style.android_wave.as_ref())
-                {
-                    walk_expression(android_wave, visit_expression);
+                    for number in [style.thickness.as_ref(), style.corner_radius.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        walk_property(number, visit_expression);
+                    }
+                    if let Some(android_wave) = &style.android_wave {
+                        walk_property(android_wave, visit_expression);
+                    }
                 }
             }
             Node::ProgressRing { progress, style } => {
                 if let Some(progress) = progress {
-                    walk_expression(progress, visit_expression);
+                    walk_property(progress, visit_expression);
                 }
-                for color in style
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|style| [style.tint.as_ref(), style.track_color.as_ref()])
-                    .flatten()
-                {
-                    if let crate::ColorExpression::Dynamic(expression) = color {
-                        walk_expression(expression, visit_expression);
+                if let Some(style) = style {
+                    for color in [style.tint.as_ref(), style.track_color.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        walk_property(color, visit_expression);
                     }
-                }
-                if let Some(android_wave) =
-                    style.as_ref().and_then(|style| style.android_wave.as_ref())
-                {
-                    walk_expression(android_wave, visit_expression);
+                    for number in [style.size.as_ref(), style.thickness.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        walk_property(number, visit_expression);
+                    }
+                    if let Some(android_wave) = &style.android_wave {
+                        walk_property(android_wave, visit_expression);
+                    }
                 }
             }
             Node::SegmentedControl {
@@ -517,7 +548,11 @@ pub fn walk_ir(
                 background,
                 text_color,
                 selected_text_color,
+                font_size,
+                height,
+                corner_radius,
                 border_color,
+                border_width,
                 ..
             } => {
                 walk_expression(items, visit_expression);
@@ -531,9 +566,18 @@ pub fn walk_ir(
                 .into_iter()
                 .flatten()
                 {
-                    if let crate::ColorExpression::Dynamic(expression) = color {
-                        walk_expression(expression, visit_expression);
-                    }
+                    walk_property(color, visit_expression);
+                }
+                for number in [
+                    font_size.as_ref(),
+                    height.as_ref(),
+                    corner_radius.as_ref(),
+                    border_width.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    walk_property(number, visit_expression);
                 }
             }
             Node::Picker {
@@ -554,8 +598,8 @@ pub fn walk_ir(
                 if let Some(label) = label {
                     walk_expression(label, visit_expression);
                 }
-                if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                    walk_expression(color, visit_expression);
+                if let Some(color) = tint {
+                    walk_property(color, visit_expression);
                 }
             }
             Node::PickerDate { props } => {
@@ -567,6 +611,8 @@ pub fn walk_ir(
                     background_color,
                     picker_background_color,
                     border_color,
+                    border_width,
+                    corner_radius,
                     locale,
                     time_zone,
                     is_24_hour,
@@ -574,19 +620,30 @@ pub fn walk_ir(
                     accessibility_label,
                     ..
                 } = props.as_ref();
-                for expression in [
-                    minimum.as_ref(),
-                    maximum.as_ref(),
+                for timestamp in [minimum.as_ref(), maximum.as_ref()].into_iter().flatten() {
+                    walk_property(timestamp, visit_expression);
+                }
+                for text in [
                     locale.as_ref(),
                     time_zone.as_ref(),
-                    is_24_hour.as_ref(),
-                    enabled.as_ref(),
                     accessibility_label.as_ref(),
                 ]
                 .into_iter()
                 .flatten()
                 {
-                    walk_expression(expression, visit_expression);
+                    walk_property(text, visit_expression);
+                }
+                for flag in [is_24_hour.as_ref(), enabled.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    walk_property(flag, visit_expression);
+                }
+                for number in [border_width.as_ref(), corner_radius.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    walk_property(number, visit_expression);
                 }
                 for color in [
                     tint.as_ref(),
@@ -598,9 +655,7 @@ pub fn walk_ir(
                 .into_iter()
                 .flatten()
                 {
-                    if let crate::ColorExpression::Dynamic(expression) = color {
-                        walk_expression(expression, visit_expression);
-                    }
+                    walk_property(color, visit_expression);
                 }
             }
             Node::Button {
@@ -621,13 +676,13 @@ pub fn walk_ir(
                     walk_expression(accessibility_label, visit_expression);
                 }
                 if let Some(loading) = loading {
-                    walk_expression(loading, visit_expression);
+                    walk_property(loading, visit_expression);
                 }
                 if let Some(disabled) = disabled {
-                    walk_expression(disabled, visit_expression);
+                    walk_property(disabled, visit_expression);
                 }
-                if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                    walk_expression(color, visit_expression);
+                if let Some(color) = tint {
+                    walk_property(color, visit_expression);
                 }
                 walk_actions(actions, visit_expression);
             }
@@ -670,11 +725,27 @@ pub fn walk_ir(
             Node::TextInput {
                 focused,
                 component_ref,
+                max_length,
+                font_size,
+                text_color,
+                placeholder_color,
                 actions,
                 on_focus,
                 on_change,
                 ..
             } => {
+                if let Some(max_length) = max_length {
+                    walk_property(max_length, visit_expression);
+                }
+                if let Some(font_size) = font_size {
+                    walk_property(font_size, visit_expression);
+                }
+                for color in [text_color.as_ref(), placeholder_color.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    walk_property(color, visit_expression);
+                }
                 if let Some(focused) = focused {
                     walk_expression(focused, visit_expression);
                 }
@@ -700,19 +771,27 @@ pub fn walk_ir(
             Node::Slider {
                 min,
                 max,
+                step,
+                show_step_indicators,
                 tint,
                 track_color,
                 thumb_color,
+                track_height,
+                thumb_size,
+                hit_slop,
                 on_change,
                 on_editing_changed,
                 ..
             } => {
-                walk_expression(min, visit_expression);
-                walk_expression(max, visit_expression);
+                walk_property(min, visit_expression);
+                walk_property(max, visit_expression);
+                walk_property(step, visit_expression);
+                walk_property(show_step_indicators, visit_expression);
                 for color in [tint, track_color, thumb_color].into_iter().flatten() {
-                    if let crate::ColorExpression::Dynamic(expression) = color {
-                        walk_expression(expression, visit_expression);
-                    }
+                    walk_property(color, visit_expression);
+                }
+                for number in [track_height, thumb_size, hit_slop].into_iter().flatten() {
+                    walk_property(number, visit_expression);
                 }
                 if let Some(change) = on_change {
                     walk_actions(&change.actions, visit_expression);
@@ -726,33 +805,47 @@ pub fn walk_ir(
                 walk_ir(children, visit_node, visit_expression);
             }
             Node::Shape {
-                width_expression,
-                height_expression,
-                offset_x_expression,
-                offset_y_expression,
+                width,
+                height,
+                fill,
+                offset_x,
+                offset_y,
                 ..
             } => {
-                for expression in [
-                    width_expression.as_ref(),
-                    height_expression.as_ref(),
-                    offset_x_expression.as_ref(),
-                    offset_y_expression.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    walk_expression(expression, visit_expression);
+                walk_property(fill, visit_expression);
+                for number in [width, height, offset_x, offset_y] {
+                    walk_property(number, visit_expression);
                 }
             }
-            Node::Content
-            | Node::Spacer { .. }
-            | Node::Divider { .. }
-            | Node::LinearGradient { .. }
-            | Node::StatusBar { .. }
-            | Node::Direction { .. } => {}
-            Node::SystemIcon { tint, .. } => {
-                if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                    walk_expression(color, visit_expression);
+            Node::Divider { color, thickness } => {
+                walk_property(color, visit_expression);
+                walk_property(thickness, visit_expression);
+            }
+            Node::LinearGradient {
+                start_color,
+                end_color,
+                height,
+                ..
+            } => {
+                walk_property(start_color, visit_expression);
+                walk_property(end_color, visit_expression);
+                walk_property(height, visit_expression);
+            }
+            Node::Spacer { width, height } => {
+                if let Some(width) = width {
+                    walk_property(width, visit_expression);
+                }
+                if let Some(height) = height {
+                    walk_property(height, visit_expression);
+                }
+            }
+            Node::Content | Node::StatusBar { .. } | Node::Direction { .. } => {}
+            Node::SystemIcon { size, tint, .. } => {
+                if let Some(size) = size {
+                    walk_property(size, visit_expression);
+                }
+                if let Some(color) = tint {
+                    walk_property(color, visit_expression);
                 }
             }
             Node::FontIcon {
@@ -764,15 +857,13 @@ pub fn walk_ir(
             } => {
                 walk_expression(glyph, visit_expression);
                 if let Some(size) = size {
-                    walk_expression(size, visit_expression);
+                    walk_property(size, visit_expression);
                 }
-                if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                    walk_expression(color, visit_expression);
+                if let Some(color) = tint {
+                    walk_property(color, visit_expression);
                 }
                 for layer_color in layer_colors {
-                    if let crate::ColorExpression::Dynamic(color) = layer_color {
-                        walk_expression(color, visit_expression);
-                    }
+                    walk_property(layer_color, visit_expression);
                 }
             }
             Node::Icon { icon } => {
@@ -789,25 +880,11 @@ pub fn walk_ir(
                 shared_element,
                 ..
             } => {
+                walk_view_style_expressions(style, visit_expression);
                 if let crate::ImageSource::RemoteUrl(url) | crate::ImageSource::LocalFile(url) =
                     source
                 {
                     walk_expression(url, visit_expression);
-                }
-                if let Some(radius) = &style.corner_radius_expression {
-                    walk_expression(radius, visit_expression);
-                }
-                if let Some(scale) = &style.effects.scale_expression {
-                    walk_expression(scale, visit_expression);
-                }
-                if let Some(scale_y) = &style.effects.scale_y_expression {
-                    walk_expression(scale_y, visit_expression);
-                }
-                if let Some(opacity) = &style.effects.opacity_expression {
-                    walk_expression(opacity, visit_expression);
-                }
-                if let Some(offset_y) = &style.effects.offset_y_expression {
-                    walk_expression(offset_y, visit_expression);
                 }
                 if let Some(id) = shared_element {
                     walk_expression(id, visit_expression);
@@ -1080,6 +1157,21 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
             walk_expression(then_value, visit);
             walk_expression(else_value, visit);
         }
+        Expr::Selection {
+            value,
+            cases,
+            else_value,
+            ..
+        } => {
+            walk_expression(value, visit);
+            for case in cases {
+                walk_expression(&case.value, visit);
+                walk_expression(&case.result, visit);
+            }
+            if let Some(else_value) = else_value {
+                walk_expression(else_value, visit);
+            }
+        }
         Expr::Closure { body, .. } => walk_expression(body, visit),
         Expr::NativeCall {
             receiver,
@@ -1163,6 +1255,7 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::State(_, _)
+        | Expr::Local(_, _)
         | Expr::AnimatedState(_, _)
         | Expr::EnumValue { .. }
         | Expr::PluginEnumValue { .. }
@@ -1193,20 +1286,164 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
         }
         Expr::IconWith {
             base,
+            size,
             color,
             layer_colors,
             ..
         } => {
             walk_expression(base, visit);
-            if let Some(crate::ColorExpression::Dynamic(color)) = color {
-                walk_expression(color, visit);
+            if let Some(size) = size {
+                walk_property(size, visit);
+            }
+            if let Some(color) = color {
+                walk_property(color, visit);
             }
             for layer_color in layer_colors {
-                if let crate::ColorExpression::Dynamic(color) = layer_color {
-                    walk_expression(color, visit);
-                }
+                walk_property(layer_color, visit);
             }
         }
+    }
+}
+
+fn walk_property<T>(value: &crate::PropertyValue<T>, visit: &mut impl FnMut(&Expr)) {
+    if let crate::PropertyValue::Dynamic(expression) = value {
+        walk_expression(expression, visit);
+    }
+}
+
+fn visit_property<T, V: IrVisitor>(value: &crate::PropertyValue<T>, visitor: &mut V) {
+    if let crate::PropertyValue::Dynamic(expression) = value {
+        visitor.visit_expr(expression);
+    }
+}
+
+fn walk_color_expression(color: &crate::ColorExpression, visit: &mut impl FnMut(&Expr)) {
+    walk_property(color, visit);
+}
+
+fn walk_view_style_expressions(style: &crate::ViewStyle, visit: &mut impl FnMut(&Expr)) {
+    for dimension in [
+        style.width.as_ref(),
+        style.height.as_ref(),
+        style.min_width.as_ref(),
+        style.max_width.as_ref(),
+        style.min_height.as_ref(),
+        style.max_height.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk_property(dimension, visit);
+    }
+    for color in [style.background.as_ref(), style.border_color.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        walk_property(color, visit);
+    }
+    for number in [
+        style.corner_radius.as_ref(),
+        style.corner_radius_bottom.as_ref(),
+        style.border_width.as_ref(),
+        style.opacity.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk_property(number, visit);
+    }
+    walk_view_effect_expressions(&style.effects, visit);
+}
+
+fn walk_view_effect_expressions(effects: &crate::ViewEffects, visit: &mut impl FnMut(&Expr)) {
+    for number in [
+        effects.scale.as_ref(),
+        effects.scale_y.as_ref(),
+        effects.offset_y.as_ref(),
+        effects.rotation.as_ref(),
+        effects.blur.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk_property(number, visit);
+    }
+    if let Some(z_index) = &effects.z_index {
+        walk_property(z_index, visit);
+    }
+    if let Some(shadow) = &effects.shadow {
+        walk_property(&shadow.color, visit);
+        for value in [&shadow.radius, &shadow.x, &shadow.y] {
+            walk_property(value, visit);
+        }
+    }
+    if let Some(glass) = &effects.glass
+        && let Some(tint) = &glass.tint
+    {
+        walk_property(tint, visit);
+    }
+}
+
+fn visit_view_style_expressions<V: IrVisitor>(style: &crate::ViewStyle, visitor: &mut V) {
+    for dimension in [
+        style.width.as_ref(),
+        style.height.as_ref(),
+        style.min_width.as_ref(),
+        style.max_width.as_ref(),
+        style.min_height.as_ref(),
+        style.max_height.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visit_property(dimension, visitor);
+    }
+    for color in [style.background.as_ref(), style.border_color.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        visit_property(color, visitor);
+    }
+    for number in [
+        style.corner_radius.as_ref(),
+        style.corner_radius_bottom.as_ref(),
+        style.border_width.as_ref(),
+        style.opacity.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visit_property(number, visitor);
+    }
+    visit_view_effect_expressions(&style.effects, visitor);
+}
+
+fn visit_view_effect_expressions<V: IrVisitor>(effects: &crate::ViewEffects, visitor: &mut V) {
+    for number in [
+        effects.scale.as_ref(),
+        effects.scale_y.as_ref(),
+        effects.offset_y.as_ref(),
+        effects.rotation.as_ref(),
+        effects.blur.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visit_property(number, visitor);
+    }
+    if let Some(z_index) = &effects.z_index {
+        visit_property(z_index, visitor);
+    }
+    if let Some(shadow) = &effects.shadow {
+        visit_property(&shadow.color, visitor);
+        for value in [&shadow.radius, &shadow.x, &shadow.y] {
+            visit_property(value, visitor);
+        }
+    }
+    if let Some(glass) = &effects.glass
+        && let Some(tint) = &glass.tint
+    {
+        visit_property(tint, visitor);
     }
 }
 
@@ -1326,8 +1563,20 @@ fn walk_list_plan_children(plan: &ListPlan, visit: &mut impl FnMut(&Expr)) {
             }
         }
     }
-    if let Some(enabled) = plan.scroll_enabled() {
+    if let Some(enabled) = plan.scroll_enabled().and_then(|value| value.dynamic_expr()) {
         visit(enabled);
+    }
+    if let Some(on_move) = plan.on_move()
+        && let Some(enabled) = on_move.enabled.dynamic_expr()
+    {
+        visit(enabled);
+    }
+    let gap = match plan {
+        ListPlan::Count { common, .. } | ListPlan::Items { common, .. } => &common.gap,
+        ListPlan::Sections { common, .. } => &common.gap,
+    };
+    if let Some(expr) = gap.dynamic_expr() {
+        visit(expr);
     }
 }
 
@@ -1582,10 +1831,54 @@ pub trait IrFolder: Sized {
     }
 
     fn fold_view_style(&mut self, mut style: crate::ViewStyle) -> crate::ViewStyle {
-        if let Some(radius) = &mut style.corner_radius_expression {
-            let previous = std::mem::replace(radius.as_mut(), Expr::Bool(false));
-            **radius = self.fold_expr(previous);
-        }
+        style.width = style
+            .width
+            .take()
+            .map(|dim| fold_dimension_expression(dim, self));
+        style.height = style
+            .height
+            .take()
+            .map(|dim| fold_dimension_expression(dim, self));
+        style.min_width = style
+            .min_width
+            .take()
+            .map(|dim| fold_dimension_expression(dim, self));
+        style.max_width = style
+            .max_width
+            .take()
+            .map(|dim| fold_dimension_expression(dim, self));
+        style.min_height = style
+            .min_height
+            .take()
+            .map(|dim| fold_dimension_expression(dim, self));
+        style.max_height = style
+            .max_height
+            .take()
+            .map(|dim| fold_dimension_expression(dim, self));
+        style.background = style
+            .background
+            .take()
+            .map(|color| fold_color_expression(color, self));
+        style.corner_radius = style
+            .corner_radius
+            .take()
+            .map(|num| fold_number_expression(num, self));
+        style.corner_radius_bottom = style
+            .corner_radius_bottom
+            .take()
+            .map(|num| fold_number_expression(num, self));
+        style.border_color = style
+            .border_color
+            .take()
+            .map(|color| fold_color_expression(color, self));
+        style.border_width = style
+            .border_width
+            .take()
+            .map(|num| fold_number_expression(num, self));
+        style.opacity = style
+            .opacity
+            .take()
+            .map(|num| fold_number_expression(num, self));
         self.fold_view_effects(&mut style.effects);
         if let Some(marquee) = &mut style.marquee {
             let playing = std::mem::replace(marquee.playing.as_mut(), Expr::Bool(true));
@@ -1607,17 +1900,41 @@ pub trait IrFolder: Sized {
 }
 
 fn fold_view_effect_expressions<F: IrFolder>(effects: &mut crate::ViewEffects, folder: &mut F) {
-    for expression in [
-        &mut effects.scale_expression,
-        &mut effects.scale_y_expression,
-        &mut effects.opacity_expression,
-        &mut effects.offset_y_expression,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let previous = std::mem::replace(expression.as_mut(), Expr::Bool(false));
-        **expression = folder.fold_expr(previous);
+    effects.scale = effects
+        .scale
+        .take()
+        .map(|num| fold_number_expression(num, folder));
+    effects.scale_y = effects
+        .scale_y
+        .take()
+        .map(|num| fold_number_expression(num, folder));
+    effects.offset_y = effects
+        .offset_y
+        .take()
+        .map(|num| fold_number_expression(num, folder));
+    effects.rotation = effects
+        .rotation
+        .take()
+        .map(|num| fold_number_expression(num, folder));
+    effects.blur = effects
+        .blur
+        .take()
+        .map(|num| fold_number_expression(num, folder));
+    effects.z_index = effects
+        .z_index
+        .take()
+        .map(|num| fold_int_expression(num, folder));
+    if let Some(shadow) = &mut effects.shadow {
+        shadow.color = fold_color_expression(shadow.color.clone(), folder);
+        shadow.radius = fold_number_expression(shadow.radius.clone(), folder);
+        shadow.x = fold_number_expression(shadow.x.clone(), folder);
+        shadow.y = fold_number_expression(shadow.y.clone(), folder);
+    }
+    if let Some(glass) = &mut effects.glass {
+        glass.tint = glass
+            .tint
+            .take()
+            .map(|color| fold_color_expression(color, folder));
     }
 }
 
@@ -1629,7 +1946,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             child,
         } => {
             for insets in [padding.as_ref(), margin.as_ref()].into_iter().flatten() {
-                for expression in [
+                for number in [
                     &insets.top,
                     &insets.bottom,
                     &insets.leading,
@@ -1638,7 +1955,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 .into_iter()
                 .flatten()
                 {
-                    visitor.visit_expr(expression);
+                    visit_property(number, visitor);
                 }
             }
             visitor.visit_nodes(std::slice::from_ref(child.as_ref()));
@@ -1651,19 +1968,31 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             visitor.visit_expr(collection);
             visitor.visit_nodes(children);
         }
-        Node::Form { children, .. }
-        | Node::Toolbar { children, .. }
-        | Node::Dialog { children, .. } => visitor.visit_nodes(children),
+        Node::Form {
+            background,
+            children,
+            ..
+        } => {
+            if let Some(background) = background {
+                walk_color_expression(background, &mut |expr| visitor.visit_expr(expr));
+            }
+            visitor.visit_nodes(children);
+        }
+        Node::Toolbar { children, .. } | Node::Dialog { children, .. } => {
+            visitor.visit_nodes(children)
+        }
         Node::NavigationTitle(config) => {
             visit_navigation_title_config(config, visitor);
         }
         Node::KeyboardAware {
+            focused_input_offset,
             children,
             toolbar,
             on_show,
             on_hide,
             ..
         } => {
+            visit_property(focused_input_offset, visitor);
             visitor.visit_nodes(children);
             if let Some(toolbar) = toolbar {
                 visitor.visit_nodes(toolbar);
@@ -1678,23 +2007,12 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
         | Node::ScrollView {
             style, children, ..
         } => {
+            if let Node::Layout { gap, .. } = node {
+                visit_property(gap, visitor);
+            }
+            visit_view_style_expressions(style, visitor);
             if let Some(marquee) = &style.marquee {
                 visitor.visit_expr(&marquee.playing);
-            }
-            if let Some(radius) = &style.corner_radius_expression {
-                visitor.visit_expr(radius);
-            }
-            if let Some(scale) = &style.effects.scale_expression {
-                visitor.visit_expr(scale);
-            }
-            if let Some(scale_y) = &style.effects.scale_y_expression {
-                visitor.visit_expr(scale_y);
-            }
-            if let Some(opacity) = &style.effects.opacity_expression {
-                visitor.visit_expr(opacity);
-            }
-            if let Some(offset_y) = &style.effects.offset_y_expression {
-                visitor.visit_expr(offset_y);
             }
             if let Node::ScrollView {
                 component_ref: Some(component_ref),
@@ -1712,13 +2030,24 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             visitor.visit_nodes(children);
         }
         Node::ScrollHeader {
-            header, children, ..
+            plan,
+            header,
+            children,
         } => {
+            if let Some(collapsed_height) = &plan.collapsed_height {
+                visit_property(collapsed_height, visitor);
+            }
             visitor.visit_nodes(header);
             visitor.visit_nodes(children);
         }
         Node::BottomSheet {
             component_ref,
+            content_padding,
+            corner_radius,
+            show_drag_indicator,
+            allows_dismissal,
+            allows_background_interaction,
+            should_dismiss_on_back_press,
             background_color,
             scrim_color,
             on_dismiss,
@@ -1728,11 +2057,19 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             if let Some(component_ref) = component_ref {
                 visitor.visit_expr(component_ref);
             }
-            if let Some(crate::ColorExpression::Dynamic(color)) = background_color {
-                visitor.visit_expr(color);
+            visit_property(content_padding, visitor);
+            if let Some(corner_radius) = corner_radius {
+                visit_property(corner_radius, visitor);
             }
-            if let Some(crate::ColorExpression::Dynamic(color)) = scrim_color {
-                visitor.visit_expr(color);
+            visit_property(show_drag_indicator, visitor);
+            visit_property(allows_dismissal, visitor);
+            visit_property(allows_background_interaction, visitor);
+            visit_property(should_dismiss_on_back_press, visitor);
+            if let Some(color) = background_color {
+                visit_property(color, visitor);
+            }
+            if let Some(color) = scrim_color {
+                visit_property(color, visitor);
             }
             visitor.visit_actions(on_dismiss);
             visitor.visit_nodes(children);
@@ -1750,8 +2087,8 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             pinch_actions,
             ..
         } => {
-            visitor.visit_expr(disabled);
-            visitor.visit_expr(long_press_duration_ms);
+            visit_property(disabled, visitor);
+            visit_property(long_press_duration_ms, visitor);
             visitor.visit_actions(actions);
             visitor.visit_actions(double_tap_actions);
             visitor.visit_actions(long_press_actions);
@@ -1763,6 +2100,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
         Node::FormSection {
             title,
             footer,
+            background,
             children,
             ..
         } => {
@@ -1771,6 +2109,9 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             }
             if let Some(footer) = footer {
                 visitor.visit_expr(footer);
+            }
+            if let Some(background) = background {
+                walk_color_expression(background, &mut |expr| visitor.visit_expr(expr));
             }
             visitor.visit_nodes(children);
         }
@@ -1788,7 +2129,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visitor.visit_expr(argument);
             }
             if let Some(guard) = guard {
-                visitor.visit_expr(guard);
+                visit_property(guard, visitor);
             }
             visitor.visit_nodes(children);
         }
@@ -1837,14 +2178,12 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visitor.visit_expr(color);
             }
             for tab in tabs {
-                if let Some(label_expr) = &tab.label_expr {
-                    walk_expression(label_expr, &mut |expression| visitor.visit_expr(expression));
-                }
+                visit_property(&tab.label, visitor);
                 if let Some(icon) = &tab.icon {
                     walk_expression(icon, &mut |expression| visitor.visit_expr(expression));
                 }
-                if let Some(badge_expr) = &tab.badge_expr {
-                    walk_expression(badge_expr, &mut |expression| visitor.visit_expr(expression));
+                if let Some(badge) = &tab.badge {
+                    visit_property(badge, visitor);
                 }
                 if let Some(nav_title) = &tab.navigation_title {
                     visit_navigation_title_config(nav_title, visitor);
@@ -1875,7 +2214,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visitor.visit_actions(actions);
             }
             if let Some(on_move) = plan.on_move() {
-                visitor.visit_expr(&on_move.enabled);
+                visit_property(&on_move.enabled, visitor);
                 visitor.visit_actions(&on_move.actions);
             }
             if let Some(refresh) = plan.refresh() {
@@ -1919,8 +2258,35 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visitor.visit_nodes(else_body);
             }
         }
+        Node::SelectionScope {
+            selector, children, ..
+        } => {
+            visitor.visit_expr(selector);
+            visitor.visit_nodes(children);
+        }
         Node::Text { value, style } => {
             visitor.visit_expr(value);
+            for number in [
+                style.font_size.as_ref(),
+                style.opacity.as_ref(),
+                style.line_height.as_ref(),
+                style.letter_spacing.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                visit_property(number, visitor);
+            }
+            if let Some(line_limit) = &style.line_limit {
+                visit_property(line_limit, visitor);
+            }
+            for boolean in [&style.strikethrough, &style.italic, &style.underline] {
+                visit_property(boolean, visitor);
+            }
+            if let Some(color) = &style.color {
+                visit_property(color, visitor);
+            }
+            visit_view_effect_expressions(&style.effects, visitor);
             if let Some(reveal) = &style.reveal {
                 visitor.visit_expr(&reveal.segments);
                 visitor.visit_expr(&reveal.position);
@@ -1928,18 +2294,6 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visitor.visit_expr(&reveal.is_playing);
                 visitor.visit_expr(&reveal.reveal_enabled);
                 visitor.visit_expr(&reveal.seek_revision);
-            }
-            if let Some(scale) = &style.effects.scale_expression {
-                visitor.visit_expr(scale);
-            }
-            if let Some(scale_y) = &style.effects.scale_y_expression {
-                visitor.visit_expr(scale_y);
-            }
-            if let Some(opacity) = &style.effects.opacity_expression {
-                visitor.visit_expr(opacity);
-            }
-            if let Some(offset_y) = &style.effects.offset_y_expression {
-                visitor.visit_expr(offset_y);
             }
         }
         Node::ContentUnavailable {
@@ -1975,40 +2329,46 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             progress, style, ..
         } => {
             if let Some(progress) = progress {
-                visitor.visit_expr(progress);
+                visit_property(progress, visitor);
             }
-            for color in style
-                .as_ref()
-                .into_iter()
-                .flat_map(|style| [style.tint.as_ref(), style.track_color.as_ref()])
-                .flatten()
-            {
-                if let crate::ColorExpression::Dynamic(expression) = color {
-                    visitor.visit_expr(expression);
+            if let Some(style) = style {
+                for color in [style.tint.as_ref(), style.track_color.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    visit_property(color, visitor);
                 }
-            }
-            if let Some(android_wave) = style.as_ref().and_then(|style| style.android_wave.as_ref())
-            {
-                visitor.visit_expr(android_wave);
+                for number in [style.thickness.as_ref(), style.corner_radius.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    visit_property(number, visitor);
+                }
+                if let Some(android_wave) = &style.android_wave {
+                    visit_property(android_wave, visitor);
+                }
             }
         }
         Node::ProgressRing { progress, style } => {
             if let Some(progress) = progress {
-                visitor.visit_expr(progress);
+                visit_property(progress, visitor);
             }
-            for color in style
-                .as_ref()
-                .into_iter()
-                .flat_map(|style| [style.tint.as_ref(), style.track_color.as_ref()])
-                .flatten()
-            {
-                if let crate::ColorExpression::Dynamic(expression) = color {
-                    visitor.visit_expr(expression);
+            if let Some(style) = style {
+                for color in [style.tint.as_ref(), style.track_color.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    visit_property(color, visitor);
                 }
-            }
-            if let Some(android_wave) = style.as_ref().and_then(|style| style.android_wave.as_ref())
-            {
-                visitor.visit_expr(android_wave);
+                for number in [style.size.as_ref(), style.thickness.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    visit_property(number, visitor);
+                }
+                if let Some(android_wave) = &style.android_wave {
+                    visit_property(android_wave, visitor);
+                }
             }
         }
         Node::SegmentedControl {
@@ -2017,7 +2377,11 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             background,
             text_color,
             selected_text_color,
+            font_size,
+            height,
+            corner_radius,
             border_color,
+            border_width,
             ..
         } => {
             visitor.visit_expr(items);
@@ -2031,9 +2395,18 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             .into_iter()
             .flatten()
             {
-                if let crate::ColorExpression::Dynamic(expression) = color {
-                    visitor.visit_expr(expression);
-                }
+                visit_property(color, visitor);
+            }
+            for number in [
+                font_size.as_ref(),
+                height.as_ref(),
+                corner_radius.as_ref(),
+                border_width.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                visit_property(number, visitor);
             }
         }
         Node::Picker {
@@ -2054,8 +2427,8 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             if let Some(label) = label {
                 visitor.visit_expr(label);
             }
-            if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                visitor.visit_expr(color);
+            if let Some(color) = tint {
+                visit_property(color, visitor);
             }
         }
         Node::PickerDate { props } => {
@@ -2067,6 +2440,8 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 background_color,
                 picker_background_color,
                 border_color,
+                border_width,
+                corner_radius,
                 locale,
                 time_zone,
                 is_24_hour,
@@ -2074,19 +2449,30 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 accessibility_label,
                 ..
             } = props.as_ref();
-            for expression in [
-                minimum.as_ref(),
-                maximum.as_ref(),
+            for timestamp in [minimum.as_ref(), maximum.as_ref()].into_iter().flatten() {
+                visit_property(timestamp, visitor);
+            }
+            for text in [
                 locale.as_ref(),
                 time_zone.as_ref(),
-                is_24_hour.as_ref(),
-                enabled.as_ref(),
                 accessibility_label.as_ref(),
             ]
             .into_iter()
             .flatten()
             {
-                visitor.visit_expr(expression);
+                visit_property(text, visitor);
+            }
+            for flag in [is_24_hour.as_ref(), enabled.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                visit_property(flag, visitor);
+            }
+            for number in [border_width.as_ref(), corner_radius.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                visit_property(number, visitor);
             }
             for color in [
                 tint.as_ref(),
@@ -2098,9 +2484,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             .into_iter()
             .flatten()
             {
-                if let crate::ColorExpression::Dynamic(expression) = color {
-                    visitor.visit_expr(expression);
-                }
+                visit_property(color, visitor);
             }
         }
         Node::Button {
@@ -2121,30 +2505,40 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visitor.visit_expr(accessibility_label);
             }
             if let Some(loading) = loading {
-                visitor.visit_expr(loading);
+                visit_property(loading, visitor);
             }
             if let Some(disabled) = disabled {
-                visitor.visit_expr(disabled);
+                visit_property(disabled, visitor);
             }
-            if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                visitor.visit_expr(color);
+            if let Some(color) = tint {
+                visit_property(color, visitor);
             }
             visitor.visit_actions(actions);
         }
-        Node::SystemIcon { tint, .. } => {
-            if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                visitor.visit_expr(color);
+        Node::SystemIcon { size, tint, .. } => {
+            if let Some(size) = size {
+                visit_property(size, visitor);
+            }
+            if let Some(color) = tint {
+                visit_property(color, visitor);
             }
         }
         Node::FontIcon {
-            glyph, size, tint, ..
+            glyph,
+            size,
+            tint,
+            layer_colors,
+            ..
         } => {
             visitor.visit_expr(glyph);
             if let Some(size) = size {
-                visitor.visit_expr(size);
+                visit_property(size, visitor);
             }
-            if let Some(crate::ColorExpression::Dynamic(color)) = tint {
-                visitor.visit_expr(color);
+            if let Some(color) = tint {
+                visit_property(color, visitor);
+            }
+            for color in layer_colors {
+                visit_property(color, visitor);
             }
         }
         Node::Icon { icon } => {
@@ -2185,11 +2579,27 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
         Node::TextInput {
             focused,
             component_ref,
+            max_length,
+            font_size,
+            text_color,
+            placeholder_color,
             actions,
             on_focus,
             on_change,
             ..
         } => {
+            if let Some(max_length) = max_length {
+                visit_property(max_length, visitor);
+            }
+            if let Some(font_size) = font_size {
+                visit_property(font_size, visitor);
+            }
+            for color in [text_color.as_ref(), placeholder_color.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                visit_property(color, visitor);
+            }
             if let Some(focused) = focused {
                 visitor.visit_expr(focused);
             }
@@ -2215,19 +2625,27 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
         Node::Slider {
             min,
             max,
+            step,
+            show_step_indicators,
             tint,
             track_color,
             thumb_color,
+            track_height,
+            thumb_size,
+            hit_slop,
             on_change,
             on_editing_changed,
             ..
         } => {
-            visitor.visit_expr(min);
-            visitor.visit_expr(max);
+            visit_property(min, visitor);
+            visit_property(max, visitor);
+            visit_property(step, visitor);
+            visit_property(show_step_indicators, visitor);
             for color in [tint, track_color, thumb_color].into_iter().flatten() {
-                if let crate::ColorExpression::Dynamic(expression) = color {
-                    visitor.visit_expr(expression);
-                }
+                visit_property(color, visitor);
+            }
+            for number in [track_height, thumb_size, hit_slop].into_iter().flatten() {
+                visit_property(number, visitor);
             }
             if let Some(change) = on_change {
                 visitor.visit_actions(&change.actions);
@@ -2241,30 +2659,41 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             visitor.visit_nodes(children);
         }
         Node::Shape {
-            width_expression,
-            height_expression,
-            offset_x_expression,
-            offset_y_expression,
+            width,
+            height,
+            fill,
+            offset_x,
+            offset_y,
             ..
         } => {
-            for expression in [
-                width_expression.as_ref(),
-                height_expression.as_ref(),
-                offset_x_expression.as_ref(),
-                offset_y_expression.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                visitor.visit_expr(expression);
+            visit_property(fill, visitor);
+            for number in [width, height, offset_x, offset_y] {
+                visit_property(number, visitor);
             }
         }
-        Node::Content
-        | Node::Spacer { .. }
-        | Node::Divider { .. }
-        | Node::LinearGradient { .. }
-        | Node::StatusBar { .. }
-        | Node::Direction { .. } => {}
+        Node::Divider { color, thickness } => {
+            visit_property(color, visitor);
+            visit_property(thickness, visitor);
+        }
+        Node::LinearGradient {
+            start_color,
+            end_color,
+            height,
+            ..
+        } => {
+            visit_property(start_color, visitor);
+            visit_property(end_color, visitor);
+            visit_property(height, visitor);
+        }
+        Node::Spacer { width, height } => {
+            if let Some(width) = width {
+                visit_property(width, visitor);
+            }
+            if let Some(height) = height {
+                visit_property(height, visitor);
+            }
+        }
+        Node::Content | Node::StatusBar { .. } | Node::Direction { .. } => {}
         Node::NavigationStack { arguments, .. } => {
             for argument in arguments {
                 visitor.visit_expr(argument);
@@ -2276,24 +2705,10 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             shared_element,
             ..
         } => {
+            visit_view_style_expressions(style, visitor);
             if let crate::ImageSource::RemoteUrl(url) | crate::ImageSource::LocalFile(url) = source
             {
                 visitor.visit_expr(url);
-            }
-            if let Some(radius) = &style.corner_radius_expression {
-                visitor.visit_expr(radius);
-            }
-            if let Some(scale) = &style.effects.scale_expression {
-                visitor.visit_expr(scale);
-            }
-            if let Some(scale_y) = &style.effects.scale_y_expression {
-                visitor.visit_expr(scale_y);
-            }
-            if let Some(opacity) = &style.effects.opacity_expression {
-                visitor.visit_expr(opacity);
-            }
-            if let Some(offset_y) = &style.effects.offset_y_expression {
-                visitor.visit_expr(offset_y);
             }
             if let Some(id) = shared_element {
                 visitor.visit_expr(id);
@@ -2387,6 +2802,21 @@ pub fn walk_expr_children<V: IrVisitor>(expr: &Expr, visitor: &mut V) {
             visitor.visit_expr(then_value);
             visitor.visit_expr(else_value);
         }
+        Expr::Selection {
+            value,
+            cases,
+            else_value,
+            ..
+        } => {
+            visitor.visit_expr(value);
+            for case in cases {
+                visitor.visit_expr(&case.value);
+                visitor.visit_expr(&case.result);
+            }
+            if let Some(else_value) = else_value {
+                visitor.visit_expr(else_value);
+            }
+        }
         Expr::Closure { body, .. } => visitor.visit_expr(body),
         Expr::NativeCall {
             receiver,
@@ -2472,6 +2902,7 @@ pub fn walk_expr_children<V: IrVisitor>(expr: &Expr, visitor: &mut V) {
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::State(_, _)
+        | Expr::Local(_, _)
         | Expr::AnimatedState(_, _)
         | Expr::EnumValue { .. }
         | Expr::PluginEnumValue { .. }
@@ -2495,10 +2926,22 @@ pub fn walk_expr_children<V: IrVisitor>(expr: &Expr, visitor: &mut V) {
                 visitor.visit_expr(argument);
             }
         }
-        Expr::IconWith { base, color, .. } => {
+        Expr::IconWith {
+            base,
+            size,
+            color,
+            layer_colors,
+            ..
+        } => {
             visitor.visit_expr(base);
-            if let Some(crate::ColorExpression::Dynamic(color)) = color {
-                visitor.visit_expr(color);
+            if let Some(size) = size {
+                visit_property(size, visitor);
+            }
+            if let Some(color) = color {
+                visit_property(color, visitor);
+            }
+            for color in layer_colors {
+                visit_property(color, visitor);
             }
         }
     }
@@ -2609,16 +3052,22 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             child,
         } => {
             for insets in [&mut padding, &mut margin].into_iter().flatten() {
-                for edge in [
-                    &mut insets.top,
-                    &mut insets.bottom,
-                    &mut insets.leading,
-                    &mut insets.trailing,
-                ] {
-                    if let Some(expression) = edge.take() {
-                        *edge = Some(Box::new(folder.fold_expr(*expression)));
-                    }
-                }
+                insets.top = insets
+                    .top
+                    .take()
+                    .map(|num| fold_number_expression(num, folder));
+                insets.bottom = insets
+                    .bottom
+                    .take()
+                    .map(|num| fold_number_expression(num, folder));
+                insets.leading = insets
+                    .leading
+                    .take()
+                    .map(|num| fold_number_expression(num, folder));
+                insets.trailing = insets
+                    .trailing
+                    .take()
+                    .map(|num| fold_number_expression(num, folder));
             }
             let mut children = folder.fold_nodes(vec![*child]);
             let child = children.pop()?;
@@ -2638,14 +3087,20 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             children: folder.fold_nodes(children),
         }),
         Node::ScrollHeader {
-            plan,
+            mut plan,
             header,
             children,
-        } => Some(Node::ScrollHeader {
-            plan,
-            header: folder.fold_nodes(header),
-            children: folder.fold_nodes(children),
-        }),
+        } => {
+            plan.collapsed_height = plan
+                .collapsed_height
+                .take()
+                .map(|num| fold_number_expression(num, folder));
+            Some(Node::ScrollHeader {
+                plan,
+                header: folder.fold_nodes(header),
+                children: folder.fold_nodes(children),
+            })
+        }
         Node::Form {
             show_dividers,
             hide_horizontal_scrollbar,
@@ -2656,7 +3111,7 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             show_dividers,
             hide_horizontal_scrollbar,
             hide_vertical_scrollbar,
-            background,
+            background: background.map(|color| fold_color_expression(color, folder)),
             children: folder.fold_nodes(children),
         }),
         Node::Switch {
@@ -2689,16 +3144,16 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
         } => Some(Node::Slider {
             state,
             animated,
-            min: folder.fold_expr(min),
-            max: folder.fold_expr(max),
-            step,
-            show_step_indicators,
+            min: fold_f64_expression(min, folder),
+            max: fold_f64_expression(max, folder),
+            step: fold_f64_expression(step, folder),
+            show_step_indicators: fold_bool_expression(show_step_indicators, folder),
             tint: tint.map(|color| fold_color_expression(color, folder)),
             track_color: track_color.map(|color| fold_color_expression(color, folder)),
             thumb_color: thumb_color.map(|color| fold_color_expression(color, folder)),
-            track_height,
-            thumb_size,
-            hit_slop,
+            track_height: track_height.map(|num| fold_number_expression(num, folder)),
+            thumb_size: thumb_size.map(|num| fold_number_expression(num, folder)),
+            hit_slop: hit_slop.map(|num| fold_number_expression(num, folder)),
             on_change: on_change.map(|mut change| {
                 change.actions = folder.fold_actions(change.actions);
                 change
@@ -2718,7 +3173,7 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             title: title.map(|title| folder.fold_expr(title)),
             footer: footer.map(|footer| folder.fold_expr(footer)),
             show_dividers,
-            background,
+            background: background.map(|color| fold_color_expression(color, folder)),
             children: folder.fold_nodes(children),
         }),
         Node::Layout {
@@ -2728,7 +3183,7 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             children,
         } => Some(Node::Layout {
             kind,
-            gap,
+            gap: fold_number_expression(gap, folder),
             style: folder.fold_view_style(style),
             children: folder.fold_nodes(children),
         }),
@@ -2772,7 +3227,7 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             behavior,
             hide_horizontal_scrollbar,
             hide_vertical_scrollbar,
-            focused_input_offset,
+            focused_input_offset: fold_number_expression(focused_input_offset, folder),
             toolbar: toolbar.map(|nodes| folder.fold_nodes(nodes)),
             on_show: on_show.map(|handler| crate::KeyboardEventHandler {
                 parameter: handler.parameter,
@@ -2804,14 +3259,20 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             component_ref: component_ref.map(|expr| folder.fold_expr(expr)),
             is_presented,
             content_sized,
-            content_padding,
-            corner_radius,
+            content_padding: fold_number_expression(content_padding, folder),
+            corner_radius: corner_radius.map(|num| fold_number_expression(num, folder)),
             detents,
             initial_detent,
-            show_drag_indicator,
-            allows_dismissal,
-            allows_background_interaction,
-            should_dismiss_on_back_press,
+            show_drag_indicator: fold_bool_expression(show_drag_indicator, folder),
+            allows_dismissal: fold_bool_expression(allows_dismissal, folder),
+            allows_background_interaction: fold_bool_expression(
+                allows_background_interaction,
+                folder,
+            ),
+            should_dismiss_on_back_press: fold_bool_expression(
+                should_dismiss_on_back_press,
+                folder,
+            ),
             background_color: background_color.map(|color| fold_color_expression(color, folder)),
             scrim_color: scrim_color.map(|color| fold_color_expression(color, folder)),
             on_dismiss: folder.fold_actions(on_dismiss),
@@ -2852,13 +3313,13 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             pinch_parameter,
             pinch_actions,
         } => Some(Node::Pressable {
-            disabled: folder.fold_expr(disabled),
+            disabled: fold_bool_expression(disabled, folder),
             haptic,
             fill_max_size,
             children: folder.fold_nodes(children),
             actions: folder.fold_actions(actions),
             double_tap_actions: folder.fold_actions(double_tap_actions),
-            long_press_duration_ms: folder.fold_expr(long_press_duration_ms),
+            long_press_duration_ms: fold_int_expression(long_press_duration_ms, folder),
             long_press_actions: folder.fold_actions(long_press_actions),
             context_menu: folder.fold_nodes(context_menu),
             drag_parameters,
@@ -2883,7 +3344,7 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
                 .into_iter()
                 .map(|arg| folder.fold_expr(arg))
                 .collect(),
-            guard: guard.map(|g| folder.fold_expr(g)),
+            guard: guard.map(|g| fold_bool_expression(g, folder)),
             presentation,
             detents,
             children: folder.fold_nodes(children),
@@ -2967,12 +3428,10 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
                 .into_iter()
                 .map(|tab| BottomBarTab {
                     index: tab.index,
-                    label: tab.label,
-                    label_expr: tab.label_expr.map(|expr| folder.fold_expr(expr)),
+                    label: fold_string_expression(tab.label, folder),
                     comment: tab.comment,
                     icon: tab.icon.map(|icon| folder.fold_expr(icon)),
-                    badge: tab.badge,
-                    badge_expr: tab.badge_expr.map(|expr| folder.fold_expr(expr)),
+                    badge: tab.badge.map(|badge| fold_string_expression(badge, folder)),
                     role: tab.role,
                     navigation_title: tab
                         .navigation_title
@@ -3024,7 +3483,45 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             transition,
             transition_animation,
         }),
+        Node::SelectionScope {
+            binding,
+            selector,
+            value_type,
+            children,
+        } => Some(Node::SelectionScope {
+            binding,
+            selector: folder.fold_expr(selector),
+            value_type,
+            children: folder.fold_nodes(children),
+        }),
         Node::Text { value, mut style } => {
+            style.font_size = style
+                .font_size
+                .take()
+                .map(|number| fold_number_expression(number, folder));
+            style.opacity = style
+                .opacity
+                .take()
+                .map(|number| fold_number_expression(number, folder));
+            style.line_limit = style
+                .line_limit
+                .take()
+                .map(|limit| fold_int_expression(limit, folder));
+            style.line_height = style
+                .line_height
+                .take()
+                .map(|number| fold_number_expression(number, folder));
+            style.letter_spacing = style
+                .letter_spacing
+                .take()
+                .map(|number| fold_number_expression(number, folder));
+            style.strikethrough = fold_bool_expression(style.strikethrough, folder);
+            style.italic = fold_bool_expression(style.italic, folder);
+            style.underline = fold_bool_expression(style.underline, folder);
+            style.color = style
+                .color
+                .take()
+                .map(|color| fold_color_expression(color, folder));
             style.reveal = style.reveal.map(|mut reveal| {
                 reveal.segments = folder.fold_expr(reveal.segments);
                 reveal.position = folder.fold_expr(reveal.position);
@@ -3058,34 +3555,42 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             background: background.map(|color| fold_color_expression(color, folder)),
         }),
         Node::ProgressBar { progress, style } => Some(Node::ProgressBar {
-            progress: progress.map(|progress| folder.fold_expr(progress)),
+            progress: progress.map(|progress| fold_number_expression(progress, folder)),
             style: style.map(|style| {
                 Box::new(crate::ProgressBarStyle {
                     tint: style.tint.map(|color| fold_color_expression(color, folder)),
                     track_color: style
                         .track_color
                         .map(|color| fold_color_expression(color, folder)),
-                    thickness: style.thickness,
-                    corner_radius: style.corner_radius,
+                    thickness: style
+                        .thickness
+                        .map(|number| fold_number_expression(number, folder)),
+                    corner_radius: style
+                        .corner_radius
+                        .map(|number| fold_number_expression(number, folder)),
                     android_wave: style
                         .android_wave
-                        .map(|expression| folder.fold_expr(expression)),
+                        .map(|flag| fold_bool_expression(flag, folder)),
                 })
             }),
         }),
         Node::ProgressRing { progress, style } => Some(Node::ProgressRing {
-            progress: progress.map(|progress| folder.fold_expr(progress)),
+            progress: progress.map(|progress| fold_number_expression(progress, folder)),
             style: style.map(|style| {
                 Box::new(crate::ProgressRingStyle {
                     tint: style.tint.map(|color| fold_color_expression(color, folder)),
                     track_color: style
                         .track_color
                         .map(|color| fold_color_expression(color, folder)),
-                    size: style.size,
-                    thickness: style.thickness,
+                    size: style
+                        .size
+                        .map(|number| fold_number_expression(number, folder)),
+                    thickness: style
+                        .thickness
+                        .map(|number| fold_number_expression(number, folder)),
                     android_wave: style
                         .android_wave
-                        .map(|expression| folder.fold_expr(expression)),
+                        .map(|flag| fold_bool_expression(flag, folder)),
                 })
             }),
         }),
@@ -3112,12 +3617,12 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             text_color: text_color.map(|color| fold_color_expression(color, folder)),
             selected_text_color: selected_text_color
                 .map(|color| fold_color_expression(color, folder)),
-            font_size,
+            font_size: font_size.map(|num| fold_number_expression(num, folder)),
             font_weight,
-            height,
-            corner_radius,
+            height: height.map(|num| fold_number_expression(num, folder)),
+            corner_radius: corner_radius.map(|num| fold_number_expression(num, folder)),
             border_color: border_color.map(|color| fold_color_expression(color, folder)),
-            border_width,
+            border_width: border_width.map(|num| fold_number_expression(num, folder)),
         }),
         Node::Picker {
             items,
@@ -3170,8 +3675,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
                     timestamp_state,
                     start_timestamp_state,
                     end_timestamp_state,
-                    minimum: minimum.map(|value| folder.fold_expr(value)),
-                    maximum: maximum.map(|value| folder.fold_expr(value)),
+                    minimum: minimum.map(|value| fold_int64_expression(value, folder)),
+                    maximum: maximum.map(|value| fold_int64_expression(value, folder)),
                     tint: tint.map(|color| fold_color_expression(color, folder)),
                     text_color: text_color.map(|color| fold_color_expression(color, folder)),
                     background_color: background_color
@@ -3179,13 +3684,14 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
                     picker_background_color: picker_background_color
                         .map(|color| fold_color_expression(color, folder)),
                     border_color: border_color.map(|color| fold_color_expression(color, folder)),
-                    border_width,
-                    corner_radius,
-                    locale: locale.map(|value| folder.fold_expr(value)),
-                    time_zone: time_zone.map(|value| folder.fold_expr(value)),
-                    is_24_hour: is_24_hour.map(|value| folder.fold_expr(value)),
-                    enabled: enabled.map(|value| folder.fold_expr(value)),
-                    accessibility_label: accessibility_label.map(|value| folder.fold_expr(value)),
+                    border_width: border_width.map(|num| fold_number_expression(num, folder)),
+                    corner_radius: corner_radius.map(|num| fold_number_expression(num, folder)),
+                    locale: locale.map(|value| fold_string_expression(value, folder)),
+                    time_zone: time_zone.map(|value| fold_string_expression(value, folder)),
+                    is_24_hour: is_24_hour.map(|value| fold_bool_expression(value, folder)),
+                    enabled: enabled.map(|value| fold_bool_expression(value, folder)),
+                    accessibility_label: accessibility_label
+                        .map(|value| fold_string_expression(value, folder)),
                 }),
             })
         }
@@ -3204,8 +3710,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
         } => Some(Node::Button {
             label: folder.fold_expr(label),
             icon: icon.map(|icon| folder.fold_expr(icon)),
-            loading: loading.map(|l| folder.fold_expr(l)),
-            disabled: disabled.map(|d| folder.fold_expr(d)),
+            loading: loading.map(|l| fold_bool_expression(l, folder)),
+            disabled: disabled.map(|d| fold_bool_expression(d, folder)),
             style,
             size,
             shape,
@@ -3259,12 +3765,12 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             capitalization,
             focused: focused.map(|value| folder.fold_expr(value)),
             component_ref: component_ref.map(|value| folder.fold_expr(value)),
-            max_length,
+            max_length: max_length.map(|limit| fold_int_expression(limit, folder)),
             font,
-            font_size,
+            font_size: font_size.map(|num| fold_number_expression(num, folder)),
             font_family,
-            text_color,
-            placeholder_color,
+            text_color: text_color.map(|color| fold_color_expression(color, folder)),
+            placeholder_color: placeholder_color.map(|color| fold_color_expression(color, folder)),
             clearable,
             min_lines,
             max_lines,
@@ -3367,30 +3873,40 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             width,
             height,
             fill,
-            width_expression,
-            height_expression,
-            offset_x_expression,
-            offset_y_expression,
+            offset_x,
+            offset_y,
             measurement,
             animation,
         } => Some(Node::Shape {
             shape,
-            width,
-            height,
-            fill,
-            width_expression: width_expression.map(|expression| folder.fold_expr(expression)),
-            height_expression: height_expression.map(|expression| folder.fold_expr(expression)),
-            offset_x_expression: offset_x_expression.map(|expression| folder.fold_expr(expression)),
-            offset_y_expression: offset_y_expression.map(|expression| folder.fold_expr(expression)),
+            width: fold_number_expression(width, folder),
+            height: fold_number_expression(height, folder),
+            fill: fold_color_expression(fill, folder),
+            offset_x: fold_number_expression(offset_x, folder),
+            offset_y: fold_number_expression(offset_y, folder),
             measurement,
             animation,
         }),
-        Node::Content
-        | Node::Spacer { .. }
-        | Node::Divider { .. }
-        | Node::LinearGradient { .. }
-        | Node::StatusBar { .. }
-        | Node::Direction { .. } => Some(node),
+        Node::Divider { color, thickness } => Some(Node::Divider {
+            color: fold_color_expression(color, folder),
+            thickness: fold_number_expression(thickness, folder),
+        }),
+        Node::LinearGradient {
+            start_color,
+            end_color,
+            direction,
+            height,
+        } => Some(Node::LinearGradient {
+            start_color: fold_color_expression(start_color, folder),
+            end_color: fold_color_expression(end_color, folder),
+            direction,
+            height: fold_number_expression(height, folder),
+        }),
+        Node::Spacer { width, height } => Some(Node::Spacer {
+            width: width.map(|dim| fold_dimension_expression(dim, folder)),
+            height: height.map(|dim| fold_dimension_expression(dim, folder)),
+        }),
+        Node::Content | Node::StatusBar { .. } | Node::Direction { .. } => Some(node),
         Node::SystemIcon {
             icon,
             description,
@@ -3399,13 +3915,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
         } => Some(Node::SystemIcon {
             icon,
             description,
-            size,
-            tint: tint.map(|tint| match tint {
-                crate::ColorExpression::Dynamic(color) => {
-                    crate::ColorExpression::Dynamic(Box::new(folder.fold_expr(*color)))
-                }
-                other => other,
-            }),
+            size: size.map(|size| fold_number_expression(size, folder)),
+            tint: tint.map(|color| fold_color_expression(color, folder)),
         }),
         Node::FontIcon {
             font_family,
@@ -3422,7 +3933,7 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             glyph: folder.fold_expr(glyph),
             layers,
             description,
-            size: size.map(|size| folder.fold_expr(size)),
+            size: size.map(|size| fold_number_expression(size, folder)),
             tint: tint.map(|tint| fold_color_expression(tint, folder)),
             layer_colors: layer_colors
                 .into_iter()
@@ -3435,16 +3946,111 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
     }
 }
 
+fn fold_property_with<T, F: IrFolder>(
+    value: crate::PropertyValue<T>,
+    folder: &mut F,
+    fold_static: impl FnOnce(Expr) -> crate::PropertyValue<T>,
+) -> crate::PropertyValue<T> {
+    match value {
+        crate::PropertyValue::Dynamic(expression) => fold_static(folder.fold_expr(*expression)),
+        other => other,
+    }
+}
+
 fn fold_color_expression<F: IrFolder>(
     color: crate::ColorExpression,
     folder: &mut F,
 ) -> crate::ColorExpression {
-    match color {
-        crate::ColorExpression::Dynamic(expression) => {
-            crate::ColorExpression::Dynamic(Box::new(folder.fold_expr(*expression)))
-        }
-        other => other,
-    }
+    fold_property_with(color, folder, |expr| {
+        crate::ColorExpression::Dynamic(Box::new(expr))
+    })
+}
+
+fn fold_number_expression<F: IrFolder>(
+    value: crate::NumberExpression,
+    folder: &mut F,
+) -> crate::NumberExpression {
+    fold_property_with(value, folder, |expr| match expr {
+        Expr::Number { raw, ty } => match raw.parse::<f32>() {
+            Ok(value) if value.is_finite() => crate::NumberExpression::Static(value),
+            _ => crate::NumberExpression::Dynamic(Box::new(Expr::Number { raw, ty })),
+        },
+        other => crate::NumberExpression::Dynamic(Box::new(other)),
+    })
+}
+
+fn fold_f64_expression<F: IrFolder>(
+    value: crate::Float64Expression,
+    folder: &mut F,
+) -> crate::Float64Expression {
+    fold_property_with(value, folder, |expr| match expr {
+        Expr::Number { raw, ty } => match raw.parse::<f64>() {
+            Ok(value) if value.is_finite() => crate::Float64Expression::Static(value),
+            _ => crate::Float64Expression::Dynamic(Box::new(Expr::Number { raw, ty })),
+        },
+        other => crate::Float64Expression::Dynamic(Box::new(other)),
+    })
+}
+
+fn fold_int_expression<F: IrFolder>(
+    value: crate::IntExpression,
+    folder: &mut F,
+) -> crate::IntExpression {
+    fold_property_with(value, folder, |expr| match expr {
+        Expr::Number { raw, ty } => match raw.parse::<i32>() {
+            Ok(value) => crate::IntExpression::Static(value),
+            _ => crate::IntExpression::Dynamic(Box::new(Expr::Number { raw, ty })),
+        },
+        other => crate::IntExpression::Dynamic(Box::new(other)),
+    })
+}
+
+fn fold_int64_expression<F: IrFolder>(
+    value: crate::Int64Expression,
+    folder: &mut F,
+) -> crate::Int64Expression {
+    fold_property_with(value, folder, |expr| match expr {
+        Expr::Number { raw, ty } => match raw.parse::<i64>() {
+            Ok(value) => crate::Int64Expression::Static(value),
+            _ => crate::Int64Expression::Dynamic(Box::new(Expr::Number { raw, ty })),
+        },
+        other => crate::Int64Expression::Dynamic(Box::new(other)),
+    })
+}
+
+fn fold_string_expression<F: IrFolder>(
+    value: crate::StringExpression,
+    folder: &mut F,
+) -> crate::StringExpression {
+    fold_property_with(value, folder, |expr| match expr {
+        Expr::String(value) => crate::StringExpression::Static(value),
+        other => crate::StringExpression::Dynamic(Box::new(other)),
+    })
+}
+
+fn fold_dimension_expression<F: IrFolder>(
+    value: crate::DimensionExpression,
+    folder: &mut F,
+) -> crate::DimensionExpression {
+    fold_property_with(value, folder, |expr| match expr {
+        Expr::Number { raw, ty } => match raw.parse::<f32>() {
+            Ok(value) if value.is_finite() => {
+                crate::DimensionExpression::Static(crate::Dimension::Fixed(value))
+            }
+            _ => crate::DimensionExpression::Dynamic(Box::new(Expr::Number { raw, ty })),
+        },
+        other => crate::DimensionExpression::Dynamic(Box::new(other)),
+    })
+}
+
+fn fold_bool_expression<F: IrFolder>(
+    value: crate::BoolExpression,
+    folder: &mut F,
+) -> crate::BoolExpression {
+    fold_property_with(value, folder, |expr| match expr {
+        Expr::Bool(value) => crate::BoolExpression::Static(value),
+        other => crate::BoolExpression::Dynamic(Box::new(other)),
+    })
 }
 
 pub fn fold_list_plan<F: IrFolder>(plan: ListPlan, folder: &mut F) -> ListPlan {
@@ -3452,20 +4058,21 @@ pub fn fold_list_plan<F: IrFolder>(plan: ListPlan, folder: &mut F) -> ListPlan {
         ListPlan::Count { count, common } => ListPlan::Count {
             count: folder.fold_expr(count),
             common: ListCommon {
+                gap: fold_number_expression(common.gap, folder),
                 key: common.key.map(|k| folder.fold_expr(k)),
                 component_ref: common
                     .component_ref
                     .map(|reference| folder.fold_expr(reference)),
                 scroll_enabled: common
                     .scroll_enabled
-                    .map(|enabled| folder.fold_expr(enabled)),
+                    .map(|enabled| fold_bool_expression(enabled, folder)),
                 children: folder.fold_nodes(common.children),
                 on_end_reached: common.on_end_reached.map(|a| folder.fold_actions(a)),
                 on_scroll: common.on_scroll.map(|a| folder.fold_actions(a)),
                 on_move: common.on_move.map(|callback| FastListMove {
                     from: callback.from,
                     to: callback.to,
-                    enabled: folder.fold_expr(callback.enabled),
+                    enabled: fold_bool_expression(callback.enabled, folder),
                     actions: folder.fold_actions(callback.actions),
                 }),
                 swipe_actions: common.swipe_actions.map(|mut swipe| {
@@ -3490,20 +4097,21 @@ pub fn fold_list_plan<F: IrFolder>(plan: ListPlan, folder: &mut F) -> ListPlan {
             element_type,
             item,
             common: ListCommon {
+                gap: fold_number_expression(common.gap, folder),
                 key: common.key.map(|k| folder.fold_expr(k)),
                 component_ref: common
                     .component_ref
                     .map(|reference| folder.fold_expr(reference)),
                 scroll_enabled: common
                     .scroll_enabled
-                    .map(|enabled| folder.fold_expr(enabled)),
+                    .map(|enabled| fold_bool_expression(enabled, folder)),
                 children: folder.fold_nodes(common.children),
                 on_end_reached: common.on_end_reached.map(|a| folder.fold_actions(a)),
                 on_scroll: common.on_scroll.map(|a| folder.fold_actions(a)),
                 on_move: common.on_move.map(|callback| FastListMove {
                     from: callback.from,
                     to: callback.to,
-                    enabled: folder.fold_expr(callback.enabled),
+                    enabled: fold_bool_expression(callback.enabled, folder),
                     actions: folder.fold_actions(callback.actions),
                 }),
                 swipe_actions: common.swipe_actions.map(|mut swipe| {
@@ -3530,13 +4138,14 @@ pub fn fold_list_plan<F: IrFolder>(plan: ListPlan, folder: &mut F) -> ListPlan {
             section,
             item,
             common: SectionedListCommon {
+                gap: fold_number_expression(common.gap, folder),
                 key: common.key.map(|k| folder.fold_expr(k)),
                 component_ref: common
                     .component_ref
                     .map(|reference| folder.fold_expr(reference)),
                 scroll_enabled: common
                     .scroll_enabled
-                    .map(|enabled| folder.fold_expr(enabled)),
+                    .map(|enabled| fold_bool_expression(enabled, folder)),
                 children: folder.fold_nodes(common.children),
                 section_header: common.section_header.map(|h| folder.fold_nodes(h)),
                 swipe_actions: common.swipe_actions.map(|mut swipe| {
@@ -3729,6 +4338,23 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
             else_value: Box::new(folder.fold_expr(*else_value)),
             value_type,
         },
+        Expr::Selection {
+            value,
+            cases,
+            else_value,
+            value_type,
+        } => Expr::Selection {
+            value: Box::new(folder.fold_expr(*value)),
+            cases: cases
+                .into_iter()
+                .map(|case| crate::SelectionCase {
+                    value: folder.fold_expr(case.value),
+                    result: folder.fold_expr(case.result),
+                })
+                .collect(),
+            else_value: else_value.map(|value| Box::new(folder.fold_expr(*value))),
+            value_type,
+        },
         Expr::Closure { parameters, body } => Expr::Closure {
             parameters,
             body: Box::new(folder.fold_expr(*body)),
@@ -3910,6 +4536,7 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::State(_, _)
+        | Expr::Local(_, _)
         | Expr::AnimatedState(_, _)
         | Expr::EnumValue { .. }
         | Expr::PluginEnumValue { .. }
@@ -3953,7 +4580,7 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
         } => Expr::IconWith {
             base: Box::new(folder.fold_expr(*base)),
             description,
-            size,
+            size: size.map(|size| fold_number_expression(size, folder)),
             color: color.map(|color| fold_color_expression(color, folder)),
             layer_colors: layer_colors
                 .into_iter()
@@ -4220,7 +4847,7 @@ mod tests {
                     reverse_layout: false,
                     page_snap: false,
                     item_extent: None,
-                    gap: 0.0,
+                    gap: 0.0.into(),
                     scroll_enabled: None,
                     index: "index".to_owned(),
                     key: None,
@@ -4304,7 +4931,7 @@ mod tests {
                 behavior: crate::adaptive_layout::KeyboardBehavior::Stay,
                 hide_horizontal_scrollbar: false,
                 hide_vertical_scrollbar: false,
-                focused_input_offset: 0.0,
+                focused_input_offset: 0.0.into(),
                 toolbar: None,
                 on_show: None,
                 on_hide: None,
@@ -4315,7 +4942,7 @@ mod tests {
                 behavior: crate::adaptive_layout::KeyboardBehavior::Stay,
                 hide_horizontal_scrollbar: false,
                 hide_vertical_scrollbar: false,
-                focused_input_offset: 0.0,
+                focused_input_offset: 0.0.into(),
                 toolbar: None,
                 on_show: None,
                 on_hide: None,
@@ -4491,7 +5118,7 @@ mod tests {
 
         let node = Node::Layout {
             kind: crate::LayoutKind::Column,
-            gap: 0.0,
+            gap: crate::NumberExpression::Static(0.0),
             style: crate::ViewStyle::default(),
             children: vec![
                 Node::Text {
@@ -4573,7 +5200,7 @@ mod tests {
 
         let node = Node::Layout {
             kind: crate::LayoutKind::Column,
-            gap: 0.0,
+            gap: crate::NumberExpression::Static(0.0),
             style: crate::ViewStyle::default(),
             children: vec![
                 Node::Text {

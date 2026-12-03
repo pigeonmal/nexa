@@ -579,7 +579,7 @@ fn a_string_getter_uses_its_typed_method_without_a_generic_codec() {
         "nexa-typed-string-reader",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    body { Text(store.getString(\"maybe\") ?? \"missing\") }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state value: String = \"missing\"\n    body {\n        Button(\"Read\") { value = store.getString(\"maybe\") ?? \"missing\" }\n        Text(value)\n    }\n}\n",
     )
     .expect("string reads should use the typed native method");
 

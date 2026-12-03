@@ -21,9 +21,28 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn catalog_names(source: &str, catalog: &str, variant: &str) -> (String, String) {
+    let declaration = source
+        .find(&format!("{catalog} {{"))
+        .unwrap_or_else(|| panic!("UI semantics catalog defines {catalog}"));
+    let line = source[declaration..]
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{variant} =>")))
+        .unwrap_or_else(|| panic!("{catalog} defines {variant}"));
+    let values: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+    assert_eq!(
+        values.len(),
+        3,
+        "expected wire, Swift, and Kotlin names for {catalog}::{variant}"
+    );
+    (values[1].to_owned(), values[2].to_owned())
+}
+
 #[test]
 fn every_core_api_has_full_dual_platform_and_dev_runtime_parity() {
     let root = workspace_root();
+    let semantics = fs::read_to_string(root.join("crates/nexa-ir/src/ui_semantics.rs"))
+        .expect("read shared UI semantics catalog");
 
     let ios_native_apis = fs::read_to_string(root.join("runtime/ios/NexaDevNativeApis.swift"))
         .expect("read NexaDevNativeApis.swift");
@@ -115,20 +134,22 @@ fn every_core_api_has_full_dual_platform_and_dev_runtime_parity() {
                 "count" => "BytesCount",
                 other => other,
             };
-            if !ios_dev.contains(bytes_variant) {
+            let (swift_tag, kotlin_tag) = catalog_names(&semantics, "ExprKind", bytes_variant);
+            if !ios_dev.contains(&format!("NexaDevExprKind.{swift_tag}")) {
                 missing_ios_dev.push(qname.to_owned());
             }
-            if !android_dev.contains(bytes_variant) {
+            if !android_dev.contains(&format!("NexaDevExprKind.{kotlin_tag}")) {
                 missing_android_dev.push(qname.to_owned());
             }
             continue;
         }
 
         if namespace == "Log" {
-            if !ios_dev.contains("LogCall") {
+            let (swift_tag, kotlin_tag) = catalog_names(&semantics, "ExprKind", "LogCall");
+            if !ios_dev.contains(&format!("NexaDevExprKind.{swift_tag}")) {
                 missing_ios_dev.push(qname.to_owned());
             }
-            if !android_dev.contains("LogCall") {
+            if !android_dev.contains(&format!("NexaDevExprKind.{kotlin_tag}")) {
                 missing_android_dev.push(qname.to_owned());
             }
             continue;

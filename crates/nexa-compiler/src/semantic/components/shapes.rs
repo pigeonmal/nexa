@@ -4,19 +4,31 @@ use super::*;
 #[inline(never)]
 pub(super) fn lower_spacer_component(
     inv: ast::ComponentInvocation,
-    _cx: &SemanticContext<'_>,
+    cx: &SemanticContext<'_>,
 ) -> Result<Node, CompileError> {
     let mut args = inv.arguments;
-    let width = super::super::styles::optional_layout_dimension(
-        args.remove("width"),
-        "Spacer width",
-        super::super::styles::DimensionAxis::Width,
-    )?;
-    let height = super::super::styles::optional_layout_dimension(
-        args.remove("height"),
-        "Spacer height",
-        super::super::styles::DimensionAxis::Height,
-    )?;
+    let width = args
+        .remove("width")
+        .map(|expr| {
+            super::super::properties::lower_dimension_property(
+                expr,
+                "Spacer width",
+                super::super::styles::DimensionAxis::Width,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
+    let height = args
+        .remove("height")
+        .map(|expr| {
+            super::super::properties::lower_dimension_property(
+                expr,
+                "Spacer height",
+                super::super::styles::DimensionAxis::Height,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     Ok(Node::Spacer { width, height })
 }
 
@@ -25,18 +37,31 @@ pub(super) fn lower_divider_component(
     inv: ast::ComponentInvocation,
     cx: &SemanticContext<'_>,
 ) -> Result<Node, CompileError> {
-    let themes = cx.themes;
-
     let span = inv.span;
     let mut args = inv.arguments;
-    let color = optional_color(args.remove("color"), "divider color", themes)?
+    let color = args
+        .remove("color")
+        .map(|value| super::lower_color_expression(value, "divider color", cx))
+        .transpose()?
         .ok_or_else(|| CompileError::new(span, "Divider requires a `color` value"))?;
-    let thickness = optional_dimension(
-        args.remove("thickness"),
-        "divider thickness",
-        Some(ast::ThemeTokenKind::Spacing),
-        themes,
-    )?
+    let thickness_expr = args
+        .remove("thickness")
+        .ok_or_else(|| CompileError::new(span, "Divider requires a `thickness` value"))?;
+    let thickness = if matches!(thickness_expr, ast::Expr::ThemeToken(_, _)) {
+        super::super::styles::optional_dimension(
+            Some(thickness_expr),
+            "divider thickness",
+            Some(ast::ThemeTokenKind::Spacing),
+            cx.themes,
+        )?
+        .map(nexa_ir::NumberExpression::Static)
+    } else {
+        Some(super::super::styles::lower_number_expression(
+            thickness_expr,
+            "divider thickness",
+            &cx.exprs(false),
+        )?)
+    }
     .ok_or_else(|| CompileError::new(span, "Divider requires a `thickness` value"))?;
     Ok(Node::Divider { color, thickness })
 }
@@ -46,66 +71,68 @@ pub(super) fn lower_shape_component(
     inv: ast::ComponentInvocation,
     cx: &SemanticContext<'_>,
 ) -> Result<Node, CompileError> {
-    let themes = cx.themes;
-
     let span = inv.span;
     let mut args = inv.arguments;
     let shape = parse_shape(
         take_required_arg(&mut args, "Shape", "shape", span)?,
         "shape",
     )?;
-    let mut lower_size = |name: &str| -> Result<(f32, Option<Expr>), CompileError> {
+    let mut lower_size = |name: &str| -> Result<NumberExpression, CompileError> {
         let expression = take_required_arg(&mut args, "Shape", name, span)?;
-        match &expression {
-            ast::Expr::Number(_, _) => Ok((number_value(&expression, name)?, None)),
-            ast::Expr::ThemeToken(_, token_span) => Err(CompileError::new(
+        if let ast::Expr::ThemeToken(_, token_span) = &expression {
+            return Err(CompileError::new(
                 *token_span,
                 format!("Shape {name} does not accept a theme token"),
-            )),
-            _ => Ok((
-                0.0,
-                Some(lower_expr(
-                    &expression,
-                    Some(&Type::Numeric(NumericType::Float64)),
-                    &cx.exprs(false),
-                )?),
-            )),
+            ));
         }
+        super::super::properties::lower_number_property(
+            expression,
+            name,
+            false,
+            None,
+            &cx.exprs(false),
+        )
     };
-    let (width, width_expression) = lower_size("width")?;
-    let (height, height_expression) = lower_size("height")?;
-    let fill = optional_color(args.remove("fill"), "Shape fill", themes)?
+    let width = lower_size("width")?;
+    let height = lower_size("height")?;
+    let fill = args
+        .remove("fill")
+        .map(|value| super::lower_color_expression(value, "Shape fill", cx))
+        .transpose()?
         .ok_or_else(|| CompileError::new(span, "Shape requires a `fill` value"))?;
-    let offset_x_expression = args
+    let offset_x = args
         .remove("offsetX")
         .map(|expression| {
-            lower_expr(
-                &expression,
-                Some(&Type::Numeric(NumericType::Float64)),
+            super::super::properties::lower_number_property(
+                expression,
+                "offsetX",
+                true,
+                None,
                 &cx.exprs(false),
             )
         })
-        .transpose()?;
-    let offset_y_expression = args
+        .transpose()?
+        .unwrap_or(NumberExpression::Static(0.0));
+    let offset_y = args
         .remove("offsetY")
         .map(|expression| {
-            lower_expr(
-                &expression,
-                Some(&Type::Numeric(NumericType::Float64)),
+            super::super::properties::lower_number_property(
+                expression,
+                "offsetY",
+                true,
+                None,
                 &cx.exprs(false),
             )
         })
-        .transpose()?;
+        .transpose()?
+        .unwrap_or(NumberExpression::Static(0.0));
     let animation = args.remove("animation").map(parse_animation).transpose()?;
     let measurement = if animation.is_none() {
-        let reads_state = |expression: Option<&Expr>| match expression {
-            Some(expression) => reads_numeric_state(expression),
-            None => Some(false),
+        let reads_state = |value: &NumberExpression| match value {
+            NumberExpression::Dynamic(expression) => reads_numeric_state(expression),
+            NumberExpression::Static(_) => Some(false),
         };
-        match (
-            reads_state(width_expression.as_ref()),
-            reads_state(height_expression.as_ref()),
-        ) {
+        match (reads_state(&width), reads_state(&height)) {
             (Some(true), Some(true)) => nexa_ir::ShapeMeasurement::Both,
             (Some(true), Some(false)) => nexa_ir::ShapeMeasurement::Width,
             (Some(false), Some(true)) => nexa_ir::ShapeMeasurement::Height,
@@ -120,10 +147,8 @@ pub(super) fn lower_shape_component(
         width,
         height,
         fill,
-        width_expression,
-        height_expression,
-        offset_x_expression,
-        offset_y_expression,
+        offset_x,
+        offset_y,
         measurement,
         animation,
     })

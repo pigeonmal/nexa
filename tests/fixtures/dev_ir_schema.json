@@ -2,9 +2,9 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "NexaDevIRSchema",
   "description": "Canonical schema definitions for Nexa dynamic Dev IR protocol, operations, and interpreter keys",
-  "protocol_version": 15,
+  "protocol_version": 16,
 
-  "dev_ir_format_version": 87,
+  "dev_ir_format_version": 96,
   "view_transitions": [
     "Fade",
     "SlideFromBottom",
@@ -31,6 +31,7 @@
     "diagnostics",
     "reload",
     "restart",
+    "rebuild_required",
     "performance_overlay",
     "runtime_trace",
     "frame_fence"
@@ -69,6 +70,7 @@
     "RefreshControl",
     "If",
     "When",
+    "SelectionScope",
     "Link",
     "Accessibility",
     "KeyboardAware",
@@ -121,10 +123,21 @@
     "Keyboard"
   ],
   "keys": {
+    "typed_property": {
+      "static": "Static",
+      "dynamic": "Dynamic"
+    },
+    "selection_scope": {
+      "binding": "binding",
+      "selector": "selector",
+      "value_type": "value_type",
+      "children": "children"
+    },
     "protocol": {
       "type": "type",
       "payload": "payload",
       "protocol_version": "protocol_version",
+      "dev_ir_format_version": "dev_ir_format_version",
       "session_token": "session_token",
       "target": "target",
       "revision": "revision",
@@ -143,7 +156,8 @@
     },
     "identity": {
       "id": "id",
-      "kind": "kind"
+      "kind": "kind",
+      "path": "path"
     },
     "module": {
       "app_name": "app_name",

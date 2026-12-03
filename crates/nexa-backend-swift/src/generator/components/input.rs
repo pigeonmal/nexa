@@ -1,6 +1,6 @@
 use nexa_codegen::SourceWriter;
 use nexa_ir::{
-    Action, AutofillType, Capitalization, ColorValue, Expr, KeyboardType, ReturnKeyType,
+    Action, AutofillType, Capitalization, ColorExpression, Expr, KeyboardType, ReturnKeyType,
     TextInputChange, TextInputFont,
 };
 
@@ -25,12 +25,12 @@ pub(crate) struct TextInputProps<'a> {
     pub(crate) capitalization: Option<Capitalization>,
     pub(crate) focused: Option<&'a Expr>,
     pub(crate) component_ref: Option<&'a Expr>,
-    pub(crate) max_length: Option<i32>,
+    pub(crate) max_length: Option<&'a nexa_ir::IntExpression>,
     pub(crate) font: Option<TextInputFont>,
-    pub(crate) font_size: Option<f32>,
+    pub(crate) font_size: Option<&'a nexa_ir::NumberExpression>,
     pub(crate) font_family: Option<&'a str>,
-    pub(crate) text_color: Option<ColorValue>,
-    pub(crate) placeholder_color: Option<ColorValue>,
+    pub(crate) text_color: Option<ColorExpression>,
+    pub(crate) placeholder_color: Option<ColorExpression>,
     pub(crate) clearable: bool,
     pub(crate) min_lines: Option<i32>,
     pub(crate) max_lines: Option<i32>,
@@ -80,8 +80,14 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
         |value: Option<i32>| value.map_or_else(|| "nil".to_owned(), |value| value.to_string());
     let min_lines = optional_int(min_lines);
     let max_lines = optional_int(max_lines);
-    let max_length = optional_int(max_length);
-    let font_size = font_size.map_or_else(|| "nil".to_owned(), |size| size.to_string());
+    let max_length = max_length.map_or_else(
+        || "nil".to_owned(),
+        crate::generator::engine::expressions::property_int_expression,
+    );
+    let font_size = font_size.map_or_else(
+        || "nil".to_owned(),
+        crate::generator::engine::expressions::property_number_expression,
+    );
     let font_family = font_family.map_or_else(|| "nil".to_owned(), swift_string);
     let (font_relative_to, default_font_size) = match font {
         Some(TextInputFont::Title3) => (
@@ -90,8 +96,12 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
         ),
         _ => (".body", nexa_codegen::design_system::DEFAULT_BODY_FONT_SIZE),
     };
-    let text_color = text_color.map_or_else(|| "nil".to_owned(), colors::expression);
-    let placeholder_color = placeholder_color.map_or_else(|| "nil".to_owned(), colors::expression);
+    let text_color = text_color
+        .as_ref()
+        .map_or_else(|| "nil".to_owned(), colors::expression_for_color);
+    let placeholder_color = placeholder_color
+        .as_ref()
+        .map_or_else(|| "nil".to_owned(), colors::expression_for_color);
     let keyboard = swift_keyboard(keyboard).unwrap_or(".default");
     let return_key = return_key.map_or(".default", swift_return_key);
     let autofill = autofill.map_or("nil", swift_autofill);
@@ -181,8 +191,8 @@ mod tests {
 
     use super::{TextInputProps, render_text_input};
     use nexa_ir::{
-        Action, Capitalization, Color, ColorValue, Expr, KeyboardType, ReturnKeyType,
-        TextInputChange,
+        Action, Capitalization, Color, ColorExpression, ColorValue, Expr, KeyboardType,
+        ReturnKeyType, TextInputChange,
     };
 
     #[test]
@@ -202,22 +212,22 @@ mod tests {
                 capitalization: Some(Capitalization::None),
                 focused: None,
                 component_ref: None,
-                max_length: Some(50),
+                max_length: Some(&nexa_ir::IntExpression::Static(50)),
                 font: None,
-                font_size: Some(16.38),
+                font_size: Some(&nexa_ir::NumberExpression::Static(16.38)),
                 font_family: Some("Gilroy-Regular"),
-                text_color: Some(ColorValue::Static(Color {
+                text_color: Some(ColorExpression::Static(ColorValue::Static(Color {
                     red: 255,
                     green: 255,
                     blue: 255,
                     alpha: 255,
-                })),
-                placeholder_color: Some(ColorValue::Static(Color {
+                }))),
+                placeholder_color: Some(ColorExpression::Static(ColorValue::Static(Color {
                     red: 159,
                     green: 159,
                     blue: 159,
                     alpha: 255,
-                })),
+                }))),
                 clearable: true,
                 min_lines: None,
                 max_lines: None,
@@ -298,7 +308,7 @@ mod tests {
                 capitalization: None,
                 focused: None,
                 component_ref: None,
-                max_length: Some(1200),
+                max_length: Some(&nexa_ir::IntExpression::Static(1200)),
                 font: None,
                 font_size: None,
                 font_family: None,

@@ -1,14 +1,17 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    Action, Expr, FastListMove, FastListRefresh, FastListSwipeActions, FastListSwipeEdge, ListAxis,
-    ListPlan, Module, Node,
+    Action, BoolExpression, Expr, FastListMove, FastListRefresh, FastListSwipeActions,
+    FastListSwipeEdge, ListAxis, ListPlan, Module, Node, NumberExpression,
 };
 
 use crate::generator::{
     components::render_children,
     controls::{render_actions, render_actions_in_task_scope},
-    engine::types::swift_type,
+    engine::{
+        expressions::{property_bool_expression, property_number_expression},
+        types::swift_type,
+    },
     expressions::expression,
     features::Features,
     utils::indent,
@@ -24,8 +27,8 @@ struct SectionedPieces<'a> {
     hide_horizontal_scrollbar: bool,
     hide_vertical_scrollbar: bool,
     item_extent: Option<f32>,
-    spacing: f32,
-    scroll_enabled: Option<&'a Expr>,
+    spacing: &'a NumberExpression,
+    scroll_enabled: Option<&'a BoolExpression>,
     section: &'a str,
     index: &'a str,
     item: &'a str,
@@ -46,8 +49,8 @@ struct OpenListConfig<'a> {
     row_count: String,
     row_key: Option<String>,
     item_extent: Option<f32>,
-    spacing: f32,
-    scroll_enabled: Option<&'a Expr>,
+    spacing: &'a NumberExpression,
+    scroll_enabled: Option<&'a BoolExpression>,
     on_end_reached: Option<&'a [Action]>,
     on_scroll: Option<&'a [Action]>,
     on_scroll_begin_drag: Option<&'a [Action]>,
@@ -65,7 +68,7 @@ struct ListConstructorConfig<'a> {
     row_count: &'a str,
     row_key: Option<&'a str>,
     item_extent: Option<f32>,
-    spacing: f32,
+    spacing: &'a NumberExpression,
     scroll_enabled: &'a str,
     show_dividers: bool,
     hide_horizontal_scrollbar: bool,
@@ -117,7 +120,7 @@ pub(crate) fn render_virtualized_list(
                     hide_horizontal_scrollbar: common.hide_horizontal_scrollbar,
                     hide_vertical_scrollbar: common.hide_vertical_scrollbar,
                     item_extent: common.item_extent,
-                    spacing: common.gap,
+                    spacing: &common.gap,
                     scroll_enabled: common.scroll_enabled.as_ref(),
                     section,
                     index: &common.index,
@@ -151,7 +154,7 @@ pub(crate) fn render_virtualized_list(
                     row_count: format!("max(0, Int({}))", expression(count)),
                     row_key,
                     item_extent: common.item_extent,
-                    spacing: common.gap,
+                    spacing: &common.gap,
                     scroll_enabled: common.scroll_enabled.as_ref(),
                     on_end_reached: common.on_end_reached.as_deref(),
                     on_scroll: common.on_scroll.as_deref(),
@@ -213,7 +216,7 @@ pub(crate) fn render_virtualized_list(
                     row_count: format!("{collection}.count"),
                     row_key,
                     item_extent: common.item_extent,
-                    spacing: common.gap,
+                    spacing: &common.gap,
                     scroll_enabled: common.scroll_enabled.as_ref(),
                     on_end_reached: common.on_end_reached.as_deref(),
                     on_scroll: common.on_scroll.as_deref(),
@@ -302,7 +305,10 @@ pub(crate) fn render_virtualized_list(
         );
         out.line_at(
             depth + 2,
-            format_args!("guard ({}) else {{ return }}", expression(&on_move.enabled)),
+            format_args!(
+                "guard ({}) else {{ return }}",
+                property_bool_expression(&on_move.enabled)
+            ),
         );
         out.line_at(
             depth + 2,
@@ -333,7 +339,7 @@ pub(crate) fn render_virtualized_list(
         out.line_at(depth + 1, format_args!("}}"));
         out.line_at(
             depth + 1,
-            format_args!(".moveDisabled(!({}))", expression(&on_move.enabled)),
+            format_args!(".moveDisabled(!({}))", property_bool_expression(&on_move.enabled)),
         );
     }
     indent(out, depth);
@@ -380,7 +386,7 @@ fn render_sectioned_list(
         component_ref,
     } = pieces;
     let scroll_enabled = scroll_enabled
-        .map(expression)
+        .map(property_bool_expression)
         .unwrap_or_else(|| "true".to_owned());
     let collection_expression = expression(collection);
     let collection = format!("nexa_list_sections_{}", out.next_id());
@@ -431,7 +437,7 @@ fn render_sectioned_list(
         out.push_str("NexaNativeListPrimitive(");
         out.push_str(&format!(
             "spacing: {}, scrollEnabled: {scroll_enabled}, hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}, rowCount: {collection}.reduce(0) {{ $0 + $1.count }}, componentRef: {}",
-            format_float(spacing),
+            swift_list_spacing(spacing),
             component_ref
                 .map(expression)
                 .unwrap_or_else(|| "nil".to_owned())
@@ -590,10 +596,10 @@ fn render_sectioned_list(
             format_args!("rowHeight: {},", format_float(item_extent)),
         );
     }
-    if spacing > 0.0 {
+    if has_nonzero_spacing(spacing) {
         out.line_at(
             depth + 1,
-            format_args!("spacing: {},", format_float(spacing)),
+            format_args!("spacing: {},", swift_list_spacing(spacing)),
         );
     }
     out.line_at(depth + 1, format_args!("showDividers: {show_dividers},"));
@@ -729,8 +735,8 @@ fn list_constructor(config: ListConstructorConfig<'_>) -> String {
     let extent = item_extent
         .map(format_float)
         .unwrap_or_else(|| "nil".to_owned());
-    let spacing_argument = if spacing > 0.0 {
-        format!(", spacing: {}", format_float(spacing))
+    let spacing_argument = if has_nonzero_spacing(spacing) {
+        format!(", spacing: {}", swift_list_spacing(spacing))
     } else {
         String::new()
     };
@@ -796,7 +802,7 @@ fn render_masonry_move_callback(
         depth + 1,
         format_args!(
             "guard ({}) else {{ return }}",
-            expression(&callback.enabled)
+            property_bool_expression(&callback.enabled)
         ),
     );
     out.line_at(
@@ -844,14 +850,14 @@ fn open_list(
         on_move,
     } = config;
     let scroll_enabled = scroll_enabled
-        .map(expression)
+        .map(property_bool_expression)
         .unwrap_or_else(|| "true".to_owned());
     let masonry_move_callback = on_move
         .filter(|_| !uses_platform_list && matches!(axis, ListAxis::Masonry { .. }))
         .map(|callback| render_masonry_move_callback(callback, depth, out));
     let masonry_move_enabled = on_move
         .filter(|_| masonry_move_callback.is_some())
-        .map(|callback| expression(&callback.enabled));
+        .map(|callback| property_bool_expression(&callback.enabled));
     if uses_platform_list {
         let identified_rows = row_key.map(|identity| {
             let rows = format!("nexa_list_rows_{}", out.next_id());
@@ -865,10 +871,10 @@ fn open_list(
             out.line_at(depth, format_args!("}}"));
             rows
         });
-        let arguments = if spacing > 0.0 {
+        let arguments = if has_nonzero_spacing(spacing) {
             format!(
                 "spacing: {}, scrollEnabled: {scroll_enabled}, hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}, rowCount: {row_count}{}",
-                format_float(spacing),
+                swift_list_spacing(spacing),
                 component_ref
                     .map(|reference| format!(", componentRef: {}", expression(reference)))
                     .unwrap_or_default(),
@@ -905,7 +911,7 @@ fn open_list(
         || scroll_position.is_some()
         || reverse_layout
         || page_snap
-        || spacing > 0.0
+        || has_nonzero_spacing(spacing)
         || sticky_header.is_some()
         || refresh.is_some()
         || component_ref.is_some()
@@ -1004,6 +1010,17 @@ fn open_list(
         }));
     }
     out.push_str(" { listPosition in\n");
+}
+
+fn has_nonzero_spacing(spacing: &NumberExpression) -> bool {
+    !matches!(spacing, NumberExpression::Static(value) if *value <= 0.0)
+}
+
+fn swift_list_spacing(spacing: &NumberExpression) -> String {
+    match spacing {
+        NumberExpression::Static(value) => format_float(*value),
+        NumberExpression::Dynamic(_) => property_number_expression(spacing),
+    }
 }
 
 fn format_float(value: f32) -> String {
@@ -1153,7 +1170,7 @@ mod tests {
                 row_count: "4".to_owned(),
                 row_key: None,
                 item_extent: None,
-                spacing: 0.0,
+                spacing: &nexa_ir::NumberExpression::Static(0.0),
                 scroll_enabled: None,
                 on_end_reached: None,
                 on_scroll: None,

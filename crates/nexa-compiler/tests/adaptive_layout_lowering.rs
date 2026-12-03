@@ -47,7 +47,13 @@ fn unified_padding_margin_and_layout_gap_lower_to_typed_insets() {
         let margin = margin.as_ref().expect("bottom margin");
         assert!(margin.bottom.is_some());
         assert!(margin.top.is_none() && margin.leading.is_none() && margin.trailing.is_none());
-        assert!(matches!(child.as_ref(), Node::Layout { gap: 8.0, .. }));
+        assert!(matches!(
+            child.as_ref(),
+            Node::Layout {
+                gap: nexa_ir::NumberExpression::Static(8.0),
+                ..
+            }
+        ));
 
         let swift = SwiftBackend.generate(&module);
         let kotlin = KotlinBackend.generate(&module);
@@ -56,9 +62,7 @@ fn unified_padding_margin_and_layout_gap_lower_to_typed_insets() {
             "{swift}"
         );
         assert!(
-            swift.contains(
-                "margin: EdgeInsets(top: 0, leading: 0, bottom: max(0, CGFloat(Double(12))), trailing: 0)"
-            ),
+            swift.contains("margin: EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0)"),
             "{swift}"
         );
         assert!(
@@ -197,19 +201,35 @@ fn dimension_aliases_and_inset_shorthands_lower_to_shared_typed_values() {
         else {
             panic!("expected typed layout node");
         };
-        assert_eq!(style.width, Some(nexa_ir::Dimension::Fill));
+        assert_eq!(
+            style.width,
+            Some(nexa_ir::DimensionExpression::Static(
+                nexa_ir::Dimension::Fill
+            ))
+        );
         assert_eq!(
             style.max_width,
-            Some(nexa_ir::Dimension::ParentFraction(1.0))
+            Some(nexa_ir::DimensionExpression::Static(
+                nexa_ir::Dimension::ParentFraction(1.0)
+            ))
         );
-        assert_eq!(style.height, Some(nexa_ir::Dimension::ParentFraction(0.5)));
+        assert_eq!(
+            style.height,
+            Some(nexa_ir::DimensionExpression::Static(
+                nexa_ir::Dimension::ParentFraction(0.5)
+            ))
+        );
         assert_eq!(
             style.min_height,
-            Some(nexa_ir::Dimension::ParentFraction(0.25))
+            Some(nexa_ir::DimensionExpression::Static(
+                nexa_ir::Dimension::ParentFraction(0.25)
+            ))
         );
         assert_eq!(
             style.max_height,
-            Some(nexa_ir::Dimension::ParentFraction(1.0))
+            Some(nexa_ir::DimensionExpression::Static(
+                nexa_ir::Dimension::ParentFraction(1.0)
+            ))
         );
 
         let Node::ViewInsets {
@@ -233,7 +253,9 @@ fn dimension_aliases_and_inset_shorthands_lower_to_shared_typed_values() {
             &children[1],
             Node::Spacer {
                 width: None,
-                height: Some(nexa_ir::Dimension::Fixed(24.0))
+                height: Some(nexa_ir::DimensionExpression::Static(
+                    nexa_ir::Dimension::Fixed(24.0)
+                ))
             }
         ));
     }
@@ -264,7 +286,10 @@ fn system_insets_are_reactive_values_in_explicit_padding_on_both_targets() {
             panic!("expected explicit padding wrapper around Form");
         };
         assert!(matches!(
-            padding.top.as_deref(),
+            padding
+                .top
+                .as_ref()
+                .and_then(nexa_ir::PropertyValue::dynamic_expr),
             Some(nexa_ir::Expr::Add(..))
         ));
         assert!(margin.bottom.is_some());
@@ -287,9 +312,7 @@ fn system_insets_are_reactive_values_in_explicit_padding_on_both_targets() {
             kotlin.contains("NexaFormPrimitive(background = null, contentPadding = androidx.compose.foundation.layout.PaddingValues("),
             "{kotlin}"
         );
-        assert!(swift.contains(
-            "margin: EdgeInsets(top: 0, leading: 0, bottom: max(0, CGFloat(Double(8))), trailing: 0)"
-        ));
+        assert!(swift.contains("margin: EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0)"));
         assert!(kotlin.contains(
             "modifier = Modifier.padding(androidx.compose.foundation.layout.PaddingValues("
         ));
@@ -373,7 +396,13 @@ fn component_margin_stays_outside_while_parent_gap_separates_children() {
         let Node::ViewInsets { child, .. } = &module.body[0] else {
             panic!("outer margin wrapper expected")
         };
-        assert!(matches!(child.as_ref(), Node::Layout { gap: 6.0, .. }));
+        assert!(matches!(
+            child.as_ref(),
+            Node::Layout {
+                gap: nexa_ir::NumberExpression::Static(6.0),
+                ..
+            }
+        ));
         let swift = SwiftBackend.generate(&module);
         let kotlin = KotlinBackend.generate(&module);
         assert_eq!(swift.matches("NexaViewInsetsPrimitive(padding:").count(), 2);
@@ -381,9 +410,7 @@ fn component_margin_stays_outside_while_parent_gap_separates_children() {
             kotlin.matches("NexaViewInsetsPrimitive(paddingTop").count(),
             2
         );
-        assert!(swift.contains(
-            "margin: EdgeInsets(top: 0, leading: 0, bottom: max(0, CGFloat(Double(5))), trailing: 0)"
-        ));
+        assert!(swift.contains("margin: EdgeInsets(top: 0, leading: 0, bottom: 5, trailing: 0)"));
         assert!(kotlin.contains("marginTop = "));
     }
 }
@@ -745,7 +772,10 @@ fn keyboard_toolbar_offset_and_typed_transition_callbacks_lower_on_both_targets(
     else {
         panic!("expected KeyboardAware IR");
     };
-    assert_eq!(*focused_input_offset, 12.0);
+    assert_eq!(
+        *focused_input_offset,
+        nexa_ir::NumberExpression::Static(12.0)
+    );
     assert!(matches!(toolbar, Some(nodes) if nodes.len() == 1));
     assert_eq!(nexa_ir::walk::scroll_owners(children).len(), 1);
     assert!(matches!(on_show, Some(handler) if handler.actions.len() == 3));
@@ -843,7 +873,10 @@ fn scroll_header_lowers_to_one_reusable_native_owner_capability() {
             panic!("expected typed ScrollHeader IR");
         };
         assert_eq!(plan.behavior, ScrollHeaderBehavior::Collapse);
-        assert_eq!(plan.collapsed_height, Some(64.0));
+        assert_eq!(
+            plan.collapsed_height,
+            Some(nexa_ir::NumberExpression::Static(64.0))
+        );
         assert_eq!(header.len(), 1);
         assert!(matches!(children.first(), Some(Node::Form { .. })));
 

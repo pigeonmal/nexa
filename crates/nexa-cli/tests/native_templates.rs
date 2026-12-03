@@ -54,6 +54,24 @@ fn android_wrapper_is_pinned_and_checksum_verified() {
 }
 
 #[test]
+fn dev_for_each_uses_the_generic_renderer() {
+    let ios_program = include_str!("../../../runtime/ios/NexaDevProgram.swift");
+    let android_program = include_str!("../../../runtime/android/NexaDevProgram.kt");
+    let ios_renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
+    let android_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
+
+    assert!(ios_renderer.contains("case NexaDevNodeKind.forEach:"));
+    assert!(ios_renderer.contains("ForEach(values.indices, id: \\.self)"));
+    assert!(android_renderer.contains("NexaDevNodeKind.FOR_EACH -> {"));
+    assert!(android_renderer.contains("NexaDevForEachLocals("));
+    for source in [ios_program, android_program, ios_renderer, android_renderer] {
+        assert!(!source.contains("NexaDevCircleListProgram"));
+        assert!(!source.contains("NexaDevCircleListView"));
+        assert!(!source.contains("NexaDevRenderCircleList"));
+    }
+}
+
+#[test]
 fn ios_localization_catalog_is_a_compiled_bundle_resource() {
     let config = ProjectConfig::from_defaults(&[], "Demo").unwrap();
     let project = templates::ios_project_file_with_localization_config(
@@ -94,6 +112,7 @@ fn ios_custom_fonts_are_copied_into_the_app_bundle_and_registered() {
         &config,
         &[],
         false,
+        false,
     )
     .expect("iOS project with custom fonts should render");
     let plist = templates::ios_info_plist_with_orientation_and_fonts(
@@ -111,6 +130,35 @@ fn ios_custom_fonts_are_copied_into_the_app_bundle_and_registered() {
     assert!(project.contains("PBXResourcesBuildPhase"));
     assert!(plist.contains("<key>UIAppFonts</key>"));
     assert!(plist.contains("<string>Fonts/Gilroy-Regular.ttf</string>"));
+}
+
+#[test]
+fn ios_dev_runtime_sources_use_optimized_debug_compiler_flags() {
+    let config = ProjectConfig::from_defaults(&[], "DevDemo").unwrap();
+    let project = templates::ios_project_file_with_localization_config_and_widgets(
+        "DevDemo",
+        false,
+        false,
+        false,
+        false,
+        false,
+        &[
+            "NexaGenerated.swift".to_owned(),
+            "NexaDevProgram.swift".to_owned(),
+            "NexaDevState.swift".to_owned(),
+        ],
+        &[],
+        &[],
+        &[],
+        &[],
+        &config,
+        &[],
+        false,
+        true,
+    )
+    .expect("iOS DevRuntime project should render");
+
+    assert_eq!(project.matches("COMPILER_FLAGS = \"-O\";").count(), 2);
 }
 
 #[test]

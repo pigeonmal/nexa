@@ -85,7 +85,7 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
     );
     assert!(
         kotlin.contains(
-            "Spacer(modifier = Modifier.absoluteOffset(x = (nexa_horizontal).dp, y = (nexa_vertical).dp).size(width = 40.dp, height = 16.dp).background(Color("
+            "Spacer(modifier = Modifier.absoluteOffset(x = (nexa_horizontal).toFloat().dp, y = (nexa_vertical).toFloat().dp).size(width = 40.dp, height = 16.dp).background(Color("
         ),
         "Compose should apply the position outside the sized and painted shape: {kotlin}"
     );
@@ -106,7 +106,9 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
 
     let kotlin_dev = include_str!("../../../runtime/android/NexaDevRenderer.kt");
     assert!(kotlin_dev.contains("encodedShape == \"Circle\" -> NexaCenteredCircleShape"));
-    assert!(kotlin_dev.contains("fields.opt(\"offset_x_expression\")"));
+    assert!(kotlin_dev.contains(
+        "nexaDevNumberExpression(fields.opt(NexaDevShapeProperty.OFFSET_X), store, locals, scope)"
+    ));
     assert!(kotlin_dev.contains("modifier.absoluteOffset("));
 
     let swift_dev = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
@@ -114,11 +116,11 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
         .split_once("case NexaDevNodeKind.shape:")
         .expect("Swift shape renderer")
         .1
-        .split_once("case \"Content\":")
+        .split_once("case NexaDevNodeKind.content:")
         .expect("end of Swift shape renderer")
         .0;
     assert!(shape.contains("guard let animation else { return positioned }"));
-    assert!(shape.contains("fields[\"offset_x_expression\"]"));
+    assert!(shape.contains("nexaDevDoubleProperty(fields[NexaDevShapeProperty.offsetX], store: store, locals: locals, scope: scope)"));
     assert!(shape.contains("framed.offset(x: offsetX, y: offsetY)"));
     assert_eq!(shape.matches(".animation(animation, value:").count(), 1);
 }
@@ -145,6 +147,7 @@ app ShapeMeasurementCases {
         }
     }
 }
+
 "##,
     )
     .expect("write the shape measurement fixture");
@@ -182,7 +185,10 @@ app ShapeMeasurementCases {
 
     let (kotlin, _) =
         nexa_backend_kotlin::KotlinBackend.generate_with_project_features(&aot.module);
-    assert!(kotlin.contains("widthReader = { (nexa_tileWidth).dp.coerceAtLeast(0.dp).value }"));
+    assert!(
+        kotlin
+            .contains("widthReader = { (nexa_tileWidth).toFloat().dp.coerceAtLeast(0.dp).value }")
+    );
     assert!(kotlin.lines().any(|line| {
         line.contains("Spacer(modifier = Modifier.size(")
             && line.contains("extraHeight()")

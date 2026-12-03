@@ -70,8 +70,17 @@ pub(super) fn lower_column_component(
         ast::ChildBody::Nodes(children) => children,
         _ => return Err(child_mismatch(span)),
     };
-    let gap =
-        optional_dimension(gap, "gap", Some(ast::ThemeTokenKind::Spacing), themes)?.unwrap_or(0.0);
+    let gap = match gap {
+        Some(expression) => super::super::properties::lower_theme_or_number_property(
+            expression,
+            "gap",
+            Some(ast::ThemeTokenKind::Spacing),
+            None,
+            themes,
+            &cx.exprs(false),
+        )?,
+        None => NumberExpression::Static(0.0),
+    };
     let mut style = lower_style(style, cx.target, themes, &cx.exprs(false))?;
     style.marquee = marquee;
     let lowered = lower_nodes(children, &child_cx)?;
@@ -84,7 +93,6 @@ pub(super) fn lower_column_component(
         && style.max_height.is_none()
         && style.background.is_none()
         && style.corner_radius.is_none()
-        && style.corner_radius_expression.is_none()
         && style.corner_radius_bottom.is_none()
         && style.border_color.is_none()
         && style.border_width.is_none()
@@ -94,8 +102,16 @@ pub(super) fn lower_column_component(
         && style.marquee.is_none()
     {
         return Ok(Node::Spacer {
-            width: Some(style.width.unwrap_or(nexa_ir::Dimension::Fixed(0.0))),
-            height: Some(style.height.unwrap_or(nexa_ir::Dimension::Fixed(0.0))),
+            width: Some(
+                style
+                    .width
+                    .unwrap_or(nexa_ir::DimensionExpression::Static(nexa_ir::Dimension::Fixed(0.0))),
+            ),
+            height: Some(
+                style
+                    .height
+                    .unwrap_or(nexa_ir::DimensionExpression::Static(nexa_ir::Dimension::Fixed(0.0))),
+            ),
         });
     }
     Ok(Node::Layout {

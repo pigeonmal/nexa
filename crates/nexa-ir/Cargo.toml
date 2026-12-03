@@ -10,3 +10,4 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 nexa-testkit = { path = "../nexa-testkit" }
+serde_json = "1"

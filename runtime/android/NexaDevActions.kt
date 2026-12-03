@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import java.lang.ref.WeakReference
 
 // Internal action-local metadata lets nested task launches inherit the native
@@ -18,6 +19,8 @@ import java.lang.ref.WeakReference
 internal const val NEXA_DEV_TASK_OWNER_LOCAL = "__nexa_task_owner"
 
 internal enum class NexaDevActionFlow { Normal, Break, Continue }
+
+private const val NEXA_DEV_ASYNC_WHILE_YIELD_INTERVAL = 10_000
 
 internal sealed interface NexaDevFunctionFlow {
     object Normal : NexaDevFunctionFlow
@@ -75,7 +78,7 @@ private fun NexaDevStateStore.performNavigationAction(
         locals = locals,
         scope = scope
     )
-    val push = action.optJSONObject("NavigationPush")
+    val push = action.optJSONObject(NexaDevActionKind.NAVIGATION_PUSH)
     if (push != null) {
         val currentModule = module ?: return true
         val screens = currentModule.optJSONArray("screens") ?: return true
@@ -94,18 +97,18 @@ private fun NexaDevStateStore.performNavigationAction(
         navigate(controller, navId, route, push.optString("presentation", "Card"), push.optJSONArray("detents"))
         return true
     }
-    if (action.has("NavigationBack")) {
+    if (action.has(NexaDevActionKind.NAVIGATION_BACK)) {
         popNavigation(explicitController = controller, navigatorId = navId, scope = scope, locals = locals)
         return true
     }
-    val backWithResult = action.optJSONObject("NavigationBackWithResult")
+    val backWithResult = action.optJSONObject(NexaDevActionKind.NAVIGATION_BACK_WITH_RESULT)
     if (backWithResult != null) {
         val resultValue = evaluate(backWithResult.opt("value"), locals, scope)
         completeNavigationResult(controller?.currentBackStackEntry, resultValue)
         popNavigation(explicitController = controller, navigatorId = navId, scope = scope, locals = locals)
         return true
     }
-    val navCmd = action.optJSONObject("NavigationCommand")
+    val navCmd = action.optJSONObject(NexaDevActionKind.NAVIGATION_COMMAND)
     if (navCmd != null) {
         val pushCmd = navCmd.optJSONObject("Push")
         if (pushCmd != null) {
@@ -275,9 +278,9 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
         if (pendingPluginFailure != null) return NexaDevActionFlow.Normal
         val raw = actions.opt(index)
         if (raw is String) {
-            if (raw == "Break") return NexaDevActionFlow.Break
-            if (raw == "Continue") return NexaDevActionFlow.Continue
-            if (raw == "NavigationBack") {
+            if (raw == NexaDevActionKind.BREAK) return NexaDevActionFlow.Break
+            if (raw == NexaDevActionKind.CONTINUE) return NexaDevActionFlow.Continue
+            if (raw == NexaDevActionKind.NAVIGATION_BACK) {
                 val navId = (actionLocals["__nexa_navigation_stack_identity"] as? String)
                     ?: resolveNavigatorIdFromScope(scope)
                 val controller = resolveNavController(
@@ -291,13 +294,13 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
         }
         val action = raw as? JSONObject ?: continue
         if (performNavigationAction(action, scope, actionLocals)) continue
-        val binding = action.optJSONObject("Let")
+        val binding = action.optJSONObject(NexaDevActionKind.LET)
         if (binding != null) {
             val name = binding.optString("name")
             if (name.isNotEmpty()) actionLocals[name] = evaluate(binding.opt("value"), actionLocals, scope)
             continue
         }
-        val assign = action.optJSONObject("Assign")
+        val assign = action.optJSONObject(NexaDevActionKind.ASSIGN)
         if (assign != null) {
             val name = assign.optString("name")
             val nextValue = evaluate(assign.opt("value"), actionLocals, scope)
@@ -305,12 +308,12 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             actionLocals[name] = nextValue
             continue
         }
-        val expression = action.opt("Expression")
+        val expression = action.opt(NexaDevActionKind.EXPRESSION)
         if (expression != null) {
             evaluate(expression, actionLocals, scope)
             continue
         }
-        val branch = action.optJSONObject("If")
+        val branch = action.optJSONObject(NexaDevActionKind.IF)
         if (branch != null) {
             val selected = if (truthy(evaluate(branch.opt("condition"), actionLocals, scope))) {
                 branch.optJSONArray("then_branch")
@@ -321,7 +324,7 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             if (flow != NexaDevActionFlow.Normal) return flow
             continue
         }
-        val loop = action.optJSONObject("For")
+        val loop = action.optJSONObject(NexaDevActionKind.FOR)
         if (loop != null) {
             val name = loop.optString("name")
             val iterable = evaluate(loop.opt("iterable"), actionLocals, scope)
@@ -340,7 +343,7 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             }
             continue
         }
-        val mapLoop = action.optJSONObject("ForMap")
+        val mapLoop = action.optJSONObject(NexaDevActionKind.FOR_MAP)
         if (mapLoop != null) {
             val keyName = mapLoop.optString("key_name")
             val valueName = mapLoop.optString("value_name")
@@ -357,7 +360,7 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             }
             continue
         }
-        val whileLoop = action.optJSONObject("While")
+        val whileLoop = action.optJSONObject(NexaDevActionKind.WHILE)
         if (whileLoop != null) {
             var iterations = 0
             iteration@ while (iterations++ < 10_000 && truthy(evaluate(whileLoop.opt("condition"), actionLocals, scope))) {
@@ -368,7 +371,7 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             }
             continue
         }
-        val nativeAssignment = action.optJSONObject("NativePropertyAssign")
+        val nativeAssignment = action.optJSONObject(NexaDevActionKind.NATIVE_PROPERTY_ASSIGN)
         if (nativeAssignment != null) {
             val receiver = evaluate(nativeAssignment.opt("receiver"), actionLocals, scope)
             val property = nativeAssignment.optString("property")
@@ -378,7 +381,7 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             }
             continue
         }
-        val subscription = action.optJSONObject("NativeEventSubscribe")
+        val subscription = action.optJSONObject(NexaDevActionKind.NATIVE_EVENT_SUBSCRIBE)
         if (subscription != null) {
             val receiver = evaluate(subscription.opt("receiver"), actionLocals, scope)
             val property = subscription.optString("property")
@@ -394,7 +397,7 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             }
             continue
         }
-        val networkSubscription = action.optJSONObject("NetworkStatusSubscribe")
+        val networkSubscription = action.optJSONObject(NexaDevActionKind.NETWORK_STATUS_SUBSCRIBE)
         if (networkSubscription != null) {
             val parameter = networkSubscription.optString("parameter")
             if (parameter.isNotEmpty()) {
@@ -407,7 +410,7 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             }
             continue
         }
-        val taskLaunch = action.optJSONObject("TaskLaunch")
+        val taskLaunch = action.optJSONObject(NexaDevActionKind.TASK_LAUNCH)
         if (taskLaunch != null) {
             launchNativeTask(
                 handle = taskLaunch.optString("handle").takeIf { taskLaunch.has("handle") && !taskLaunch.isNull("handle") },
@@ -418,23 +421,23 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             )
             continue
         }
-        val taskCancel = action.optJSONObject("TaskCancel")
+        val taskCancel = action.optJSONObject(NexaDevActionKind.TASK_CANCEL)
         if (taskCancel != null) {
             cancelNativeTask(scope, taskCancel.optString("handle"))
             continue
         }
-        val withAnimation = action.optJSONObject("WithAnimation")
+        val withAnimation = action.optJSONObject(NexaDevActionKind.WITH_ANIMATION)
         if (withAnimation != null) {
             val flow = performWithAnimation(withAnimation, scope, actionLocals)
             if (flow != NexaDevActionFlow.Normal) return flow
             continue
         }
-        val mutation = action.optJSONObject("CollectionMutation")
+        val mutation = action.optJSONObject(NexaDevActionKind.COLLECTION_MUTATION)
         if (mutation != null) {
             mutateCollection(mutation, scope, actionLocals)
             continue
         }
-        val tryCatch = action.optJSONObject("TryCatch")
+        val tryCatch = action.optJSONObject(NexaDevActionKind.TRY_CATCH)
         if (tryCatch != null) {
             pendingPluginFailure = null
             val flow = performActions(tryCatch.optJSONArray("body") ?: JSONArray(), scope, actionLocals)
@@ -462,35 +465,44 @@ internal fun NexaDevStateStore.performActions(actions: JSONArray, scope: String,
             }
             continue
         }
-        if (action.has("Break")) return NexaDevActionFlow.Break
-        if (action.has("Continue")) return NexaDevActionFlow.Continue
+        if (action.has(NexaDevActionKind.BREAK)) return NexaDevActionFlow.Break
+        if (action.has(NexaDevActionKind.CONTINUE)) return NexaDevActionFlow.Continue
     }
     return NexaDevActionFlow.Normal
 }
 
-internal fun NexaDevStateStore.performFunction(actions: JSONArray, scope: String, locals: Map<String, Any>): NexaDevFunctionFlow {
-    val functionLocals = locals.toMutableMap()
+internal fun NexaDevStateStore.performFunction(
+    actions: JSONArray,
+    scope: String,
+    locals: Map<String, Any>,
+    reuseLocals: Boolean = false,
+): NexaDevFunctionFlow {
+    val functionLocals = if (reuseLocals && locals is NexaDevScopedLocals) {
+        locals
+    } else {
+        NexaDevScopedLocals(locals)
+    }
     for (index in 0 until actions.length()) {
         val action = actions.optJSONObject(index) ?: continue
-        val binding = action.optJSONObject("Let")
+        val binding = action.optJSONObject(NexaDevActionKind.LET)
         if (binding != null) {
             functionLocals[binding.optString("name")] = evaluate(binding.opt("value"), functionLocals, scope)
             continue
         }
-        val returned = action.optJSONObject("Return")
+        val returned = action.optJSONObject(NexaDevActionKind.RETURN)
         if (returned != null) return NexaDevFunctionFlow.Returned(evaluate(returned.opt("value"), functionLocals, scope))
-        val assignment = action.optJSONObject("Assign")
+        val assignment = action.optJSONObject(NexaDevActionKind.ASSIGN)
         if (assignment != null) {
             setState(assignment.optString("name"), evaluate(assignment.opt("value"), functionLocals, scope), scope)
             continue
         }
-        val expression = action.opt("Expression")
+        val expression = action.opt(NexaDevActionKind.EXPRESSION)
         if (expression != null) {
             evaluate(expression, functionLocals, scope)
             if (pendingPluginFailure != null) return NexaDevFunctionFlow.Normal
             continue
         }
-        val branch = action.optJSONObject("If")
+        val branch = action.optJSONObject(NexaDevActionKind.IF)
         if (branch != null) {
             val selected = if (truthy(evaluate(branch.opt("condition"), functionLocals, scope))) {
                 branch.optJSONArray("then_branch")
@@ -501,7 +513,7 @@ internal fun NexaDevStateStore.performFunction(actions: JSONArray, scope: String
             }
             continue
         }
-        val tryCatch = action.optJSONObject("TryCatch")
+        val tryCatch = action.optJSONObject(NexaDevActionKind.TRY_CATCH)
         if (tryCatch != null) {
             pendingPluginFailure = null
             val flow = performFunction(tryCatch.optJSONArray("body") ?: JSONArray(), scope, functionLocals)
@@ -534,7 +546,7 @@ internal fun NexaDevStateStore.performFunction(actions: JSONArray, scope: String
             }
             continue
         }
-        val loop = action.optJSONObject("For")
+        val loop = action.optJSONObject(NexaDevActionKind.FOR)
         if (loop != null) {
             val iterable = evaluate(loop.opt("iterable"), functionLocals, scope)
             val items = when (iterable) {
@@ -543,8 +555,8 @@ internal fun NexaDevStateStore.performFunction(actions: JSONArray, scope: String
                 else -> emptyList<Any?>()
             }
             for (item in items) {
-                val iterationLocals = functionLocals.toMutableMap()
-                iterationLocals[loop.optString("name")] = item.orNullValue()
+                val iterationLocals = NexaDevScopedLocals(functionLocals)
+                iterationLocals.bind(loop.optString("name"), item.orNullValue())
                 when (val flow = performFunction(loop.optJSONArray("body") ?: JSONArray(), scope, iterationLocals)) {
                     NexaDevFunctionFlow.Normal, NexaDevFunctionFlow.Continue -> Unit
                     NexaDevFunctionFlow.Break -> break
@@ -553,13 +565,13 @@ internal fun NexaDevStateStore.performFunction(actions: JSONArray, scope: String
             }
             continue
         }
-        val mapLoop = action.optJSONObject("ForMap")
+        val mapLoop = action.optJSONObject(NexaDevActionKind.FOR_MAP)
         if (mapLoop != null) {
             val iterable = evaluate(mapLoop.opt("iterable"), functionLocals, scope) as? Map<*, *> ?: emptyMap<Any?, Any?>()
             for ((key, value) in iterable) {
-                val iterationLocals = functionLocals.toMutableMap()
-                iterationLocals[mapLoop.optString("key_name")] = key.orNullValue()
-                iterationLocals[mapLoop.optString("value_name")] = value.orNullValue()
+                val iterationLocals = NexaDevScopedLocals(functionLocals)
+                iterationLocals.bind(mapLoop.optString("key_name"), key.orNullValue())
+                iterationLocals.bind(mapLoop.optString("value_name"), value.orNullValue())
                 when (val flow = performFunction(mapLoop.optJSONArray("body") ?: JSONArray(), scope, iterationLocals)) {
                     NexaDevFunctionFlow.Normal, NexaDevFunctionFlow.Continue -> Unit
                     NexaDevFunctionFlow.Break -> break
@@ -568,7 +580,7 @@ internal fun NexaDevStateStore.performFunction(actions: JSONArray, scope: String
             }
             continue
         }
-        val whileLoop = action.optJSONObject("While")
+        val whileLoop = action.optJSONObject(NexaDevActionKind.WHILE)
         if (whileLoop != null) {
             var iterations = 0
             while (iterations++ < 10_000 && truthy(evaluate(whileLoop.opt("condition"), functionLocals, scope))) {
@@ -580,8 +592,8 @@ internal fun NexaDevStateStore.performFunction(actions: JSONArray, scope: String
             }
             continue
         }
-        if (action.has("Break")) return NexaDevFunctionFlow.Break
-        if (action.has("Continue")) return NexaDevFunctionFlow.Continue
+        if (action.has(NexaDevActionKind.BREAK)) return NexaDevFunctionFlow.Break
+        if (action.has(NexaDevActionKind.CONTINUE)) return NexaDevFunctionFlow.Continue
     }
     return NexaDevFunctionFlow.Normal
 }
@@ -827,7 +839,7 @@ private fun NexaDevStateStore.installLifecycleNativeEventSubscriptions(
         val kind = raw.keys().asSequence().firstOrNull() ?: continue
         val fields = raw.optJSONObject(kind) ?: continue
         when (kind) {
-            "NetworkStatusSubscribe" -> {
+            NexaDevActionKind.NETWORK_STATUS_SUBSCRIBE -> {
                 val parameter = fields.optString("parameter").takeIf(String::isNotEmpty) ?: continue
                 val id = "$scope/$parameter"
                 if (networkStatusSubscriptions.none { it.id == id }) {
@@ -839,7 +851,7 @@ private fun NexaDevStateStore.installLifecycleNativeEventSubscriptions(
                     )
                 }
             }
-            "NativeEventSubscribe" -> {
+            NexaDevActionKind.NATIVE_EVENT_SUBSCRIBE -> {
                 val receiverExpression = fields.opt("receiver") ?: continue
                 val receiver = stableNativeEventReceiver(receiverExpression, locals, scope) ?: continue
                 val property = fields.optString("property")
@@ -853,7 +865,7 @@ private fun NexaDevStateStore.installLifecycleNativeEventSubscriptions(
                     locals = locals,
                 )
             }
-            "If" -> {
+            NexaDevActionKind.IF -> {
                 val selected = if (truthy(evaluate(fields.opt("condition"), locals, scope))) {
                     fields.optJSONArray("then_branch")
                 } else {
@@ -861,7 +873,7 @@ private fun NexaDevStateStore.installLifecycleNativeEventSubscriptions(
                 }
                 if (selected != null) installLifecycleNativeEventSubscriptions(selected, scope, locals)
             }
-            "For" -> {
+            NexaDevActionKind.FOR -> {
                 val name = fields.optString("name")
                 val items = when (val iterable = evaluate(fields.opt("iterable"), locals, scope)) {
                     is List<*> -> iterable
@@ -875,7 +887,7 @@ private fun NexaDevStateStore.installLifecycleNativeEventSubscriptions(
                     )
                 }
             }
-            "ForMap" -> {
+            NexaDevActionKind.FOR_MAP -> {
                 val values = evaluate(fields.opt("iterable"), locals, scope) as? Map<*, *> ?: emptyMap<Any, Any>()
                 for ((key, value) in values.entries.sortedBy { stringify(it.key ?: org.json.JSONObject.NULL) }) {
                     val iterationLocals = locals + mapOf(
@@ -887,7 +899,7 @@ private fun NexaDevStateStore.installLifecycleNativeEventSubscriptions(
                     )
                 }
             }
-            "While" -> {
+            NexaDevActionKind.WHILE -> {
                 var iterations = 0
                 while (iterations++ < 10_000 && truthy(evaluate(fields.opt("condition"), locals, scope))) {
                     installLifecycleNativeEventSubscriptions(
@@ -919,9 +931,9 @@ private fun NexaDevStateStore.stableNativeEventReceiver(
     if (!iterator.hasNext()) return null
     val kind = iterator.next()
     return when (kind) {
-        "State" -> evaluate(expression, locals, scope)
-        "Member" -> {
-            val member = tagged.optJSONObject("Member") ?: return null
+        NexaDevExprKind.STATE -> evaluate(expression, locals, scope)
+        NexaDevExprKind.MEMBER -> {
+            val member = tagged.optJSONObject(NexaDevExprKind.MEMBER) ?: return null
             val base = member.opt("base")
             if (stableNativeEventReceiver(base, locals, scope) == null) null else evaluate(expression, locals, scope)
         }
@@ -933,7 +945,7 @@ private fun collectNativeEventSubscriptions(value: Any?, result: MutableList<JSO
     when (value) {
         is JSONArray -> for (index in 0 until value.length()) collectNativeEventSubscriptions(value.opt(index), result)
         is JSONObject -> {
-            value.optJSONObject("NativeEventSubscribe")?.let(result::add)
+            value.optJSONObject(NexaDevActionKind.NATIVE_EVENT_SUBSCRIBE)?.let(result::add)
             val keys = value.keys()
             while (keys.hasNext()) collectNativeEventSubscriptions(value.opt(keys.next()), result)
         }
@@ -971,7 +983,7 @@ private fun findNetworkStatusAction(value: Any?, parameter: String): JSONObject?
     is JSONArray -> (0 until value.length())
         .firstNotNullOfOrNull { findNetworkStatusAction(value.opt(it), parameter) }
     is JSONObject -> {
-        val subscription = value.optJSONObject("NetworkStatusSubscribe")
+        val subscription = value.optJSONObject(NexaDevActionKind.NETWORK_STATUS_SUBSCRIBE)
         if (subscription?.optString("parameter") == parameter) subscription
         else value.keys().asSequence()
             .firstNotNullOfOrNull { findNetworkStatusAction(value.opt(it), parameter) }
@@ -993,18 +1005,18 @@ private fun NexaDevStateStore.applyCollectionMutation(
     arguments: List<Any>,
 ) {
     when (mutation.optString("operation")) {
-        "ArrayAppend" -> {
+        NexaDevCollectionMutationKind.ARRAY_APPEND -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             if (arguments.isNotEmpty()) target.add(arguments[0])
             setState(name, target, scope)
         }
-        "ArrayRemoveAt" -> {
+        NexaDevCollectionMutationKind.ARRAY_REMOVE_AT -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             val index = (arguments.firstOrNull() as? Number)?.toInt() ?: -1
             if (index in 0 until target.size) target.removeAt(index)
             setState(name, target, scope)
         }
-        "ArrayMove" -> {
+        NexaDevCollectionMutationKind.ARRAY_MOVE -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             val from = (arguments.getOrNull(0) as? Number)?.toInt() ?: -1
             val to = (arguments.getOrNull(1) as? Number)?.toInt() ?: -1
@@ -1013,7 +1025,7 @@ private fun NexaDevStateStore.applyCollectionMutation(
             }
             setState(name, target, scope)
         }
-        "ArrayMoveSubset" -> {
+        NexaDevCollectionMutationKind.ARRAY_MOVE_SUBSET -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             val subset = arguments.getOrNull(2) as? List<*> ?: return
             val from = (arguments.getOrNull(0) as? Number)?.toInt() ?: -1
@@ -1033,27 +1045,27 @@ private fun NexaDevStateStore.applyCollectionMutation(
                 }
             }
         }
-        "SetInsert", "SetRemove" -> {
+        NexaDevCollectionMutationKind.SET_INSERT, NexaDevCollectionMutationKind.SET_REMOVE -> {
             val target = (state(name, scope) as? Set<*>)?.filterNotNull()?.toMutableSet() ?: mutableSetOf()
             val item = arguments.firstOrNull()
             if (item != null) {
-                if (mutation.optString("operation") == "SetInsert") target.add(item) else target.remove(item)
+                if (mutation.optString("operation") == NexaDevCollectionMutationKind.SET_INSERT) target.add(item) else target.remove(item)
             }
             setState(name, target, scope)
         }
         // A collection state keeps its identity: only the contents are
         // replaced, which is what the generated code does too.
-        "Replace" -> {
+        NexaDevCollectionMutationKind.REPLACE -> {
             val replacement = arguments.firstOrNull()
             if (replacement != null) {
                 setState(name, replacement, scope)
             }
         }
-        "MapSet", "MapRemove" -> {
+        NexaDevCollectionMutationKind.MAP_SET, NexaDevCollectionMutationKind.MAP_REMOVE -> {
             val target = (state(name, scope) as? Map<*, *>)?.mapKeys { stringify(it.key ?: JSONObject.NULL) }?.toMutableMap() ?: mutableMapOf()
             val key = arguments.firstOrNull()?.let { stringify(it) }
             if (key != null) {
-                if (mutation.optString("operation") == "MapSet" && arguments.size > 1) {
+                if (mutation.optString("operation") == NexaDevCollectionMutationKind.MAP_SET && arguments.size > 1) {
                     target[key] = arguments[1]
                 } else {
                     target.remove(key)
@@ -1061,7 +1073,7 @@ private fun NexaDevStateStore.applyCollectionMutation(
             }
             setState(name, target, scope)
         }
-        "MapClear" -> {
+        NexaDevCollectionMutationKind.MAP_CLEAR -> {
             setState(name, emptyMap<String, Any?>(), scope)
         }
     }
@@ -1094,9 +1106,9 @@ internal suspend fun NexaDevStateStore.performAsync(
     for (index in 0 until actions.length()) {
         val raw = actions.opt(index)
         if (raw is String) {
-            if (raw == "Break") return NexaDevActionFlow.Break
-            if (raw == "Continue") return NexaDevActionFlow.Continue
-            if (raw == "NavigationBack") {
+            if (raw == NexaDevActionKind.BREAK) return NexaDevActionFlow.Break
+            if (raw == NexaDevActionKind.CONTINUE) return NexaDevActionFlow.Continue
+            if (raw == NexaDevActionKind.NAVIGATION_BACK) {
                 val navId = (actionLocals["__nexa_navigation_stack_identity"] as? String)
                     ?: resolveNavigatorIdFromScope(scope)
                 val controller = resolveNavController(
@@ -1110,7 +1122,7 @@ internal suspend fun NexaDevStateStore.performAsync(
         }
         val action = raw as? JSONObject ?: continue
         if (performNavigationAction(action, scope, actionLocals)) continue
-        val tryCatch = action.optJSONObject("TryCatch")
+        val tryCatch = action.optJSONObject(NexaDevActionKind.TRY_CATCH)
         if (tryCatch != null) {
             try {
                 val flow = performAsync(tryCatch.optJSONArray("body") ?: JSONArray(), scope, actionLocals)
@@ -1148,7 +1160,7 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
-        val binding = action.optJSONObject("Let")
+        val binding = action.optJSONObject(NexaDevActionKind.LET)
         if (binding != null) {
             val name = binding.optString("name")
             if (name.isNotEmpty()) {
@@ -1157,14 +1169,14 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
-        val assign = action.optJSONObject("Assign")
+        val assign = action.optJSONObject(NexaDevActionKind.ASSIGN)
         if (assign != null) {
             val name = assign.optString("name")
             val nextValue = evaluateAsync(assign.opt("value"), actionLocals, scope)
             setState(name, nextValue, scope)
             continue
         }
-        val nativeAssignment = action.optJSONObject("NativePropertyAssign")
+        val nativeAssignment = action.optJSONObject(NexaDevActionKind.NATIVE_PROPERTY_ASSIGN)
         if (nativeAssignment != null) {
             val receiver = evaluateAsync(nativeAssignment.opt("receiver"), actionLocals, scope)
             val property = nativeAssignment.optString("property")
@@ -1174,7 +1186,7 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
-        val subscription = action.optJSONObject("NativeEventSubscribe")
+        val subscription = action.optJSONObject(NexaDevActionKind.NATIVE_EVENT_SUBSCRIBE)
         if (subscription != null) {
             val receiver = evaluateAsync(subscription.opt("receiver"), actionLocals, scope)
             val property = subscription.optString("property")
@@ -1190,7 +1202,7 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
-        val networkSubscription = action.optJSONObject("NetworkStatusSubscribe")
+        val networkSubscription = action.optJSONObject(NexaDevActionKind.NETWORK_STATUS_SUBSCRIBE)
         if (networkSubscription != null) {
             val parameter = networkSubscription.optString("parameter")
             if (parameter.isNotEmpty()) {
@@ -1203,7 +1215,7 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
-        val taskLaunch = action.optJSONObject("TaskLaunch")
+        val taskLaunch = action.optJSONObject(NexaDevActionKind.TASK_LAUNCH)
         if (taskLaunch != null) {
             launchNativeTask(
                 handle = taskLaunch.optString("handle").takeIf { taskLaunch.has("handle") && !taskLaunch.isNull("handle") },
@@ -1214,18 +1226,18 @@ internal suspend fun NexaDevStateStore.performAsync(
             )
             continue
         }
-        val taskCancel = action.optJSONObject("TaskCancel")
+        val taskCancel = action.optJSONObject(NexaDevActionKind.TASK_CANCEL)
         if (taskCancel != null) {
             cancelNativeTask(scope, taskCancel.optString("handle"))
             continue
         }
-        val withAnimation = action.optJSONObject("WithAnimation")
+        val withAnimation = action.optJSONObject(NexaDevActionKind.WITH_ANIMATION)
         if (withAnimation != null) {
             val flow = performWithAnimation(withAnimation, scope, actionLocals)
             if (flow != NexaDevActionFlow.Normal) return flow
             continue
         }
-        val branch = action.optJSONObject("If")
+        val branch = action.optJSONObject(NexaDevActionKind.IF)
         if (branch != null) {
             val conditionValue = evaluateAsync(branch.opt("condition"), actionLocals, scope)
             val selected = if (truthy(conditionValue)) {
@@ -1237,12 +1249,12 @@ internal suspend fun NexaDevStateStore.performAsync(
             if (flow != NexaDevActionFlow.Normal) return flow
             continue
         }
-        val expression = action.opt("Expression")
+        val expression = action.opt(NexaDevActionKind.EXPRESSION)
         if (expression != null) {
             evaluateAsync(expression, actionLocals, scope)
             continue
         }
-        val loop = action.optJSONObject("For")
+        val loop = action.optJSONObject(NexaDevActionKind.FOR)
         if (loop != null) {
             val name = loop.optString("name")
             val iterable = evaluateAsync(loop.opt("iterable"), actionLocals, scope)
@@ -1261,7 +1273,7 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
-        val mapLoop = action.optJSONObject("ForMap")
+        val mapLoop = action.optJSONObject(NexaDevActionKind.FOR_MAP)
         if (mapLoop != null) {
             val keyName = mapLoop.optString("key_name")
             val valueName = mapLoop.optString("value_name")
@@ -1278,21 +1290,24 @@ internal suspend fun NexaDevStateStore.performAsync(
             }
             continue
         }
-        val whileLoop = action.optJSONObject("While")
+        val whileLoop = action.optJSONObject(NexaDevActionKind.WHILE)
         if (whileLoop != null) {
-            var iterations = 0
-            iteration@ while (
-                iterations++ < 10_000 &&
-                    truthy(evaluateAsync(whileLoop.opt("condition"), actionLocals, scope))
-            ) {
+            var iterationsUntilYield = 0
+            iteration@ while (true) {
+                if (!truthy(evaluateAsync(whileLoop.opt("condition"), actionLocals, scope))) break
                 when (performAsync(whileLoop.optJSONArray("body") ?: JSONArray(), scope, actionLocals)) {
                     NexaDevActionFlow.Break -> break@iteration
                     NexaDevActionFlow.Continue, NexaDevActionFlow.Normal -> Unit
                 }
+                iterationsUntilYield++
+                if (iterationsUntilYield == NEXA_DEV_ASYNC_WHILE_YIELD_INTERVAL) {
+                    iterationsUntilYield = 0
+                    yield()
+                }
             }
             continue
         }
-        val mutation = action.optJSONObject("CollectionMutation")
+        val mutation = action.optJSONObject(NexaDevActionKind.COLLECTION_MUTATION)
         if (mutation != null) {
             val name = mutation.optString("name")
             val rawArguments = mutation.optJSONArray("arguments") ?: JSONArray()
@@ -1303,8 +1318,8 @@ internal suspend fun NexaDevStateStore.performAsync(
             applyCollectionMutation(mutation, name, scope, arguments)
             continue
         }
-        if (action.has("Break")) return NexaDevActionFlow.Break
-        if (action.has("Continue")) return NexaDevActionFlow.Continue
+        if (action.has(NexaDevActionKind.BREAK)) return NexaDevActionFlow.Break
+        if (action.has(NexaDevActionKind.CONTINUE)) return NexaDevActionFlow.Continue
     }
     return NexaDevActionFlow.Normal
 }
@@ -1396,17 +1411,17 @@ internal suspend fun NexaDevStateStore.performFunctionAsync(
     val functionLocals = locals.toMutableMap()
     for (index in 0 until actions.length()) {
         val action = actions.optJSONObject(index) ?: continue
-        val binding = action.optJSONObject("Let")
+        val binding = action.optJSONObject(NexaDevActionKind.LET)
         if (binding != null) {
             val name = binding.optString("name")
             functionLocals[name] = evaluateAsync(binding.opt("value"), functionLocals, scope)
             continue
         }
-        val returned = action.optJSONObject("Return")
+        val returned = action.optJSONObject(NexaDevActionKind.RETURN)
         if (returned != null) {
             return NexaDevFunctionFlow.Returned(evaluateAsync(returned.opt("value"), functionLocals, scope))
         }
-        val branch = action.optJSONObject("If")
+        val branch = action.optJSONObject(NexaDevActionKind.IF)
         if (branch != null) {
             val condition = truthy(evaluateAsync(branch.opt("condition"), functionLocals, scope))
             val selected = if (condition) branch.optJSONArray("then_branch") else branch.optJSONArray("else_branch")
@@ -1416,7 +1431,7 @@ internal suspend fun NexaDevStateStore.performFunctionAsync(
             }
             continue
         }
-        val tryCatch = action.optJSONObject("TryCatch")
+        val tryCatch = action.optJSONObject(NexaDevActionKind.TRY_CATCH)
         if (tryCatch != null) {
             try {
                 when (val flow = performFunctionAsync(tryCatch.optJSONArray("body") ?: JSONArray(), scope, functionLocals)) {
@@ -1461,12 +1476,12 @@ internal suspend fun NexaDevStateStore.performFunctionAsync(
             }
             continue
         }
-        val expression = action.opt("Expression")
+        val expression = action.opt(NexaDevActionKind.EXPRESSION)
         if (expression != null) {
             evaluateAsync(expression, functionLocals, scope)
             continue
         }
-        val loop = action.optJSONObject("For")
+        val loop = action.optJSONObject(NexaDevActionKind.FOR)
         if (loop != null) {
             val name = loop.optString("name")
             val iterable = evaluateAsync(loop.opt("iterable"), functionLocals, scope)
@@ -1486,7 +1501,7 @@ internal suspend fun NexaDevStateStore.performFunctionAsync(
             }
             continue
         }
-        val mapLoop = action.optJSONObject("ForMap")
+        val mapLoop = action.optJSONObject(NexaDevActionKind.FOR_MAP)
         if (mapLoop != null) {
             val keyName = mapLoop.optString("key_name")
             val valueName = mapLoop.optString("value_name")
@@ -1503,20 +1518,26 @@ internal suspend fun NexaDevStateStore.performFunctionAsync(
             }
             continue
         }
-        val whileLoop = action.optJSONObject("While")
+        val whileLoop = action.optJSONObject(NexaDevActionKind.WHILE)
         if (whileLoop != null) {
-            var iterations = 0
-            while (iterations++ < 10_000 && truthy(evaluateAsync(whileLoop.opt("condition"), functionLocals, scope))) {
+            var iterationsUntilYield = 0
+            while (true) {
+                if (!truthy(evaluateAsync(whileLoop.opt("condition"), functionLocals, scope))) break
                 when (val flow = performFunctionAsync(whileLoop.optJSONArray("body") ?: JSONArray(), scope, functionLocals)) {
                     NexaDevFunctionFlow.Normal, NexaDevFunctionFlow.Continue -> Unit
                     NexaDevFunctionFlow.Break -> break
                     is NexaDevFunctionFlow.Returned -> return flow
                 }
+                iterationsUntilYield++
+                if (iterationsUntilYield == NEXA_DEV_ASYNC_WHILE_YIELD_INTERVAL) {
+                    iterationsUntilYield = 0
+                    yield()
+                }
             }
             continue
         }
-        if (action.has("Break")) return NexaDevFunctionFlow.Break
-        if (action.has("Continue")) return NexaDevFunctionFlow.Continue
+        if (action.has(NexaDevActionKind.BREAK)) return NexaDevFunctionFlow.Break
+        if (action.has(NexaDevActionKind.CONTINUE)) return NexaDevFunctionFlow.Continue
     }
     return NexaDevFunctionFlow.Normal
 }

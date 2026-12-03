@@ -2,6 +2,155 @@ import Foundation
 import SwiftUI
 import UIKit
 
+@MainActor
+private func nexaDevColorExpression(
+    _ value: Any?,
+    isDark: Bool,
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> Color? {
+    guard let tagged = value as? [String: Any],
+          let expression = tagged[NexaDevKeys.propertyDynamic],
+          !(expression is NSNull)
+    else {
+        return devColor(value, isDark: isDark)
+    }
+    return devHexColor(store.stringify(store.evaluate(expression, locals: locals, scope: scope)))
+}
+
+@MainActor
+private func nexaDevDoubleProperty(
+    _ value: Any?,
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> Double? {
+    guard let tagged = value as? [String: Any], let (kind, payload) = tagged.first else {
+        return (value as? NSNumber).map { $0.doubleValue }
+    }
+    switch kind {
+    case NexaDevKeys.propertyStatic:
+        return (payload as? NSNumber).map { $0.doubleValue }
+    case NexaDevKeys.propertyDynamic:
+        let evaluated = store.evaluate(payload, locals: locals, scope: scope)
+        if evaluated is NSNull { return nil }
+        return store.number(evaluated)
+    default:
+        return nil
+    }
+}
+
+@MainActor
+private func nexaDevNumberExpression(
+    _ value: Any?,
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> CGFloat? {
+    nexaDevDoubleProperty(value, store: store, locals: locals, scope: scope).map { CGFloat($0) }
+}
+
+@MainActor
+private func nexaDevIntProperty(
+    _ value: Any?,
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> Int? {
+    guard let tagged = value as? [String: Any], let (kind, payload) = tagged.first else {
+        return (value as? NSNumber)?.intValue
+    }
+    switch kind {
+    case NexaDevKeys.propertyStatic:
+        return (payload as? NSNumber)?.intValue
+    case NexaDevKeys.propertyDynamic:
+        let evaluated = store.evaluate(payload, locals: locals, scope: scope)
+        return (evaluated as? NSNumber)?.intValue
+    default:
+        return nil
+    }
+}
+
+@MainActor
+private func nexaDevInt64Property(
+    _ value: Any?,
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> Int64? {
+    guard let tagged = value as? [String: Any], let (kind, payload) = tagged.first else {
+        if let number = value as? NSNumber { return number.int64Value }
+        return value as? Int64
+    }
+    switch kind {
+    case NexaDevKeys.propertyStatic:
+        if let number = payload as? NSNumber { return number.int64Value }
+        return payload as? Int64
+    case NexaDevKeys.propertyDynamic:
+        let evaluated = store.evaluate(payload, locals: locals, scope: scope)
+        if let number = evaluated as? NSNumber { return number.int64Value }
+        return evaluated as? Int64
+    default:
+        return nil
+    }
+}
+
+@MainActor
+private func nexaDevStringProperty(
+    _ value: Any?,
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> String? {
+    if let string = value as? String { return string }
+    guard let tagged = value as? [String: Any], let (kind, payload) = tagged.first else {
+        return nil
+    }
+    switch kind {
+    case NexaDevKeys.propertyStatic:
+        return payload as? String
+    case NexaDevKeys.propertyDynamic:
+        let evaluated = store.evaluate(payload, locals: locals, scope: scope)
+        return evaluated is NSNull ? nil : store.stringify(evaluated)
+    default:
+        return nil
+    }
+}
+
+@MainActor
+private func nexaDevBoolProperty(
+    _ value: Any?,
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> Bool? {
+    guard let tagged = value as? [String: Any], let (kind, payload) = tagged.first else {
+        return value as? Bool
+    }
+    switch kind {
+    case NexaDevKeys.propertyStatic: return payload as? Bool
+    case NexaDevKeys.propertyDynamic:
+        let evaluated = store.evaluate(payload, locals: locals, scope: scope)
+        return evaluated is NSNull ? nil : store.truthy(evaluated)
+    default: return nil
+    }
+}
+
+private func nexaDevContainsTaskLaunch(_ actions: [Any]) -> Bool {
+    func containsTaskLaunch(_ value: Any) -> Bool {
+        if let action = value as? [String: Any] {
+            if action[NexaDevActionKind.taskLaunch] != nil { return true }
+            return action.values.contains(where: containsTaskLaunch)
+        }
+        if let values = value as? [Any] {
+            return values.contains(where: containsTaskLaunch)
+        }
+        return false
+    }
+    return actions.contains(where: containsTaskLaunch)
+}
+
 private func nexaDevNumberFlowAnimation(_ raw: Any?) -> Animation {
     guard let animation = raw as? [String: Any], let (kind, payload) = animation.first else {
         return .spring(response: 0.35, dampingFraction: 0.82)
@@ -55,10 +204,25 @@ private enum NexaDevDimension: Equatable {
     case screenHeightFraction(CGFloat)
 }
 
-private func nexaDevDimension(_ raw: Any?) -> NexaDevDimension? {
+@MainActor
+private func nexaDevDimension(
+    _ raw: Any?,
+    store: NexaDevStateStore? = nil,
+    locals: [String: Any] = [:],
+    scope: String = "app"
+) -> NexaDevDimension? {
     if let value = raw as? NSNumber { return .fixed(CGFloat(value.doubleValue)) }
     if let value = raw as? String, value == "Fill" { return .fill }
     guard let tagged = raw as? [String: Any], let (kind, payload) = tagged.first else { return nil }
+    if kind == "Static" {
+        return nexaDevDimension(payload, store: store, locals: locals, scope: scope)
+    }
+    if kind == "Dynamic" {
+        guard let store else { return nil }
+        let evaluated = store.evaluate(payload, locals: locals, scope: scope)
+        if evaluated is NSNull { return nil }
+        return .fixed(CGFloat(store.number(evaluated)))
+    }
     let value = (payload as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0
     switch kind {
     case "Fixed": return .fixed(value)
@@ -76,7 +240,7 @@ private func nexaDevContainsNativeScrollOwner(_ nodes: [Any]) -> Bool {
               let fields = node[kind] as? [String: Any] else {
             continue
         }
-        if kind == "ScrollView" || kind == "FastList" || kind == "Form" || kind == "KeyboardAware" || kind == "PagePager" {
+        if kind == NexaDevNodeKind.scrollView || kind == NexaDevNodeKind.fastList || kind == NexaDevNodeKind.form || kind == NexaDevNodeKind.keyboardAware || kind == NexaDevNodeKind.pagePager {
             return true
         }
         for key in ["children", "content", "then_body", "else_body", "sidebar", "detail"] {
@@ -102,9 +266,15 @@ private func nexaDevContainsNativeScrollOwner(_ nodes: [Any]) -> Bool {
 private let nexaDevFormRowMinHeight: CGFloat = __NEXA_FORM_ROW_MIN_HEIGHT__
 private let nexaDevFormRowHorizontalInset: CGFloat = __NEXA_FORM_ROW_HORIZONTAL_INSET__
 
-private func nexaDevTextBaseFontSize(_ style: [String: Any]) -> CGFloat {
-    if let fontSize = style["font_size"] as? Double {
-        return CGFloat(fontSize)
+@MainActor
+private func nexaDevTextBaseFontSize(
+    _ style: [String: Any],
+    store: NexaDevStateStore,
+    locals: [String: Any],
+    scope: String
+) -> CGFloat {
+    if let fontSize = nexaDevNumberExpression(style["font_size"], store: store, locals: locals, scope: scope) {
+        return fontSize
     }
     switch style["font_style"] as? String {
 __NEXA_SWIFT_TEXT_FONT_STYLE_SIZE_CASES__
@@ -342,13 +512,13 @@ private func nexaDevUsesIconOnlyButtonLabel(_ rawLabel: Any?, comment: Any?) -> 
     guard comment == nil || comment is NSNull,
           let expression = rawLabel as? [String: Any]
     else { return false }
-    if let text = expression["String"] as? String {
+    if let text = expression[NexaDevExprKind.literalString] as? String {
         return text.isEmpty
     }
-    guard let localized = expression["LocalizedText"] as? [String: Any],
+    guard let localized = expression[NexaDevExprKind.localizedText] as? [String: Any],
           localized["comment"] == nil || localized["comment"] is NSNull,
           let value = localized["value"] as? [String: Any],
-          let text = value["String"] as? String
+          let text = value[NexaDevExprKind.literalString] as? String
     else { return false }
     return text.isEmpty
 }
@@ -367,11 +537,7 @@ private func nexaDevTabBadge(
     locals: [String: Any],
     scope: String
 ) -> String {
-    guard let expression = tab["badge_expr"], !(expression is NSNull) else {
-        return tab["badge"] as? String ?? ""
-    }
-    let value = store.evaluate(expression, locals: locals, scope: scope)
-    return value is NSNull ? "" : store.stringify(value)
+    nexaDevStringProperty(tab["badge"], store: store, locals: locals, scope: scope) ?? ""
 }
 
 @MainActor
@@ -391,7 +557,7 @@ private func nexaDevIconSpec(
        dict["font_glyph"] == nil,
        dict["System"] == nil,
        dict["system"] == nil,
-       dict["Icon"] == nil,
+       dict[NexaDevExprKind.icon] == nil,
        dict["IconWith"] == nil {
         iconDict = store.evaluate(raw, locals: locals, scope: scope) as? [String: Any]
     }
@@ -401,7 +567,7 @@ private func nexaDevIconSpec(
             return nil
         }
         let description = withSpec["description"] as? String
-        let size = (withSpec["size"] as? NSNumber).map { CGFloat($0.doubleValue) }
+        let size = nexaDevNumberExpression(withSpec["size"], store: store, locals: locals, scope: scope)
         let tint: Color? = {
             guard let value = withSpec["color"] as? [String: Any] else { return nil }
             if let dynamic = value["Dynamic"] {
@@ -412,10 +578,10 @@ private func nexaDevIconSpec(
         let layerColors = nexaDevIconLayerColors(withSpec["layer_colors"], store: store, locals: locals, scope: scope, isDark: isDark)
         return base.withOverrides(description: description, size: size, tint: tint, layerColors: layerColors)
     }
-    let icon = (unwrapped["Icon"] as? [String: Any]) ?? unwrapped
+    let icon = (unwrapped[NexaDevExprKind.icon] as? [String: Any]) ?? unwrapped
     let source = icon["source"] as? [String: Any] ?? icon
     let description = icon["description"] as? String
-    let size = (icon["size"] as? NSNumber).map { CGFloat($0.doubleValue) }
+    let size = nexaDevNumberExpression(icon["size"], store: store, locals: locals, scope: scope)
     let tint: Color? = {
         guard let value = icon["color"] as? [String: Any] else { return nil }
         if let dynamic = value["Dynamic"] {
@@ -497,8 +663,8 @@ private func nexaDevTabContentWithoutToolbars(_ nodes: [Any]) -> [Any] {
         guard let tagged = rawNode as? [String: Any], let (tag, payload) = tagged.first else {
             return rawNode
         }
-        guard tag != "Toolbar" else { return nil }
-        guard tag == "Layout", var fields = payload as? [String: Any] else { return rawNode }
+        guard tag != NexaDevNodeKind.toolbar else { return nil }
+        guard tag == NexaDevNodeKind.layout, var fields = payload as? [String: Any] else { return rawNode }
         fields["children"] = nexaDevTabContentWithoutToolbars(fields["children"] as? [Any] ?? [])
         return [tag: fields]
     }
@@ -510,9 +676,9 @@ private func nexaDevTabToolbars(_ nodes: [Any]) -> [[String: Any]] {
         guard let tagged = rawNode as? [String: Any], let (tag, payload) = tagged.first,
               let fields = payload as? [String: Any]
         else { continue }
-        if tag == "Toolbar" {
+        if tag == NexaDevNodeKind.toolbar {
             toolbars.append(fields)
-        } else if tag == "Layout" {
+        } else if tag == NexaDevNodeKind.layout {
             toolbars.append(contentsOf: nexaDevTabToolbars(fields["children"] as? [Any] ?? []))
         }
     }
@@ -533,7 +699,7 @@ private func nexaDevContainsTabNavigationTitle(_ nodes: [Any]) -> Bool {
         guard let tagged = rawNode as? [String: Any], let (tag, payload) = tagged.first,
               let fields = payload as? [String: Any]
         else { continue }
-        if tag == "AppBottomBar" {
+        if tag == NexaDevNodeKind.appBottomBar {
             for tab in fields["tabs"] as? [[String: Any]] ?? [] {
                 if tab["navigation_title"] is [String: Any]
                     || !nexaDevTabToolbars(tab).isEmpty {
@@ -642,15 +808,11 @@ private struct NexaDevFastListSwipeActionContent: View {
     @ViewBuilder
     private func actionButton(_ rawNode: Any) -> some View {
         if let variant = rawNode as? [String: Any],
-           let fields = variant["Button"] as? [String: Any] {
+           let fields = variant[NexaDevNodeKind.button] as? [String: Any] {
             let label = store.stringify(store.evaluate(fields["label"] ?? "", locals: locals, scope: scope))
             let actions = fields["actions"] as? [Any] ?? []
-            let loading = fields["loading"].map {
-                store.truthy(store.evaluate($0, locals: locals, scope: scope))
-            } ?? false
-            let disabled = fields["disabled"].map {
-                store.truthy(store.evaluate($0, locals: locals, scope: scope))
-            } ?? false
+            let loading = nexaDevBoolProperty(fields["loading"], store: store, locals: locals, scope: scope) ?? false
+            let disabled = nexaDevBoolProperty(fields["disabled"], store: store, locals: locals, scope: scope) ?? false
             let icon = nexaDevIconSpec(fields["icon"], store: store, locals: locals, scope: scope, isDark: isDark)
             let tint: Color? = {
                 guard let tintValue = fields["tint"] as? [String: Any] else { return nil }
@@ -678,7 +840,7 @@ private struct NexaDevFastListSwipeActionContent: View {
                 }
             }
             let baseButton = actionButton
-                .font(.system(size: nexaDevTextBaseFontSize([:])))
+                .font(.system(size: nexaDevTextBaseFontSize([:], store: store, locals: locals, scope: scope)))
                 .disabled(disabled || loading)
                 .tint(tint)
             // SwiftUI's swipeActions supplies the native row-action styling and
@@ -980,6 +1142,17 @@ private struct NexaDevScopedRevisionView<Content: View>: View {
 }
 
 @MainActor
+private struct NexaDevNodeRevisionView<Content: View>: View {
+    @ObservedObject var revision: NexaDevScopeRevision
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        let _ = revision.revision
+        content()
+    }
+}
+
+@MainActor
 private struct NexaDevToolbarRevisionView<Content: View>: View {
     @ObservedObject var revision: NexaDevScopeRevision
     @ViewBuilder var content: () -> Content
@@ -996,9 +1169,9 @@ private func nexaDevNodeContainsFastList(
 ) -> Bool {
     if let tagged = value as? [String: Any], tagged.count == 1,
        let (kind, rawPayload) = tagged.first {
-        if kind == "FastList" { return true }
+        if kind == NexaDevNodeKind.fastList { return true }
         let fields = rawPayload as? [String: Any] ?? [:]
-        if kind == "ComponentCall",
+        if kind == NexaDevNodeKind.componentCall,
            let name = fields["name"] as? String,
            visitedComponents.insert(name).inserted {
             if let component = (module["components"] as? [[String: Any]])?.first(where: {
@@ -1069,10 +1242,10 @@ private struct NexaDevAnimatedWhen<Value: Hashable, Content: View>: View {
 
 private func nexaDevTransitionStateName(_ expression: Any?) -> String? {
     guard let tagged = expression as? [String: Any] else { return nil }
-    if let located = tagged["Located"] as? [String: Any] {
+    if let located = tagged[NexaDevExprKind.located] as? [String: Any] {
         return nexaDevTransitionStateName(located["expression"])
     }
-    let payload = (tagged["State"] ?? tagged["AnimatedState"]) as? [Any]
+    let payload = (tagged[NexaDevExprKind.state] ?? tagged[NexaDevExprKind.animatedState]) as? [Any]
     guard let name = payload?.first as? String, !name.isEmpty else { return nil }
     return name
 }
@@ -1087,6 +1260,26 @@ private func nexaDevTransitionLocals(
     captured[stateName] = target
     captured["__nexa_presented_animated:\(stateName)"] = target
     return captured
+}
+
+private func nexaDevProgramCacheKey(_ identity: String, _ property: String) -> String {
+    let segments = identity.split(separator: "/", omittingEmptySubsequences: false)
+    var stableSegments: [String] = []
+    stableSegments.reserveCapacity(segments.count)
+    var index = 0
+    while index < segments.count {
+        if segments[index] == "items",
+           index + 1 < segments.count,
+           Int(segments[index + 1]) != nil {
+            stableSegments.append("items")
+            stableSegments.append("*")
+            index += 2
+        } else {
+            stableSegments.append(String(segments[index]))
+            index += 1
+        }
+    }
+    return "node:\(stableSegments.joined(separator: "/")):\(property)"
 }
 
 @MainActor
@@ -1179,7 +1372,7 @@ struct NexaDevNodeList: View {
         } else if rendersFormRows {
             ForEach(activeNodes.indices, id: \.self) { index in
                 if appliesFormRowMetrics,
-                   (activeNodes[index] as? [String: Any])?.keys.first != "FormSection" {
+                   (activeNodes[index] as? [String: Any])?.keys.first != NexaDevNodeKind.formSection {
                     NexaFormRowPrimitive(
                         minHeight: nexaDevFormRowMinHeight,
                         horizontalInset: nexaDevFormRowHorizontalInset,
@@ -1208,14 +1401,14 @@ struct NexaDevNodeList: View {
         }
     }
 
-    private func applyViewSize(_ view: AnyView, style: [String: Any], frameAlignment: Alignment = .center) -> AnyView {
+    private func applyViewSize(_ view: AnyView, style: [String: Any], frameAlignment: Alignment = .center, locals: [String: Any], scope: String) -> AnyView {
         var styled = view
-        let widthDimension = nexaDevDimension(style["width"])
-        let heightDimension = nexaDevDimension(style["height"])
-        let minWidthDimension = nexaDevDimension(style["min_width"])
-        let maxWidthDimension = nexaDevDimension(style["max_width"])
-        let minHeightDimension = nexaDevDimension(style["min_height"])
-        let maxHeightDimension = nexaDevDimension(style["max_height"])
+        let widthDimension = nexaDevDimension(style["width"], store: store, locals: locals, scope: scope)
+        let heightDimension = nexaDevDimension(style["height"], store: store, locals: locals, scope: scope)
+        let minWidthDimension = nexaDevDimension(style["min_width"], store: store, locals: locals, scope: scope)
+        let maxWidthDimension = nexaDevDimension(style["max_width"], store: store, locals: locals, scope: scope)
+        let minHeightDimension = nexaDevDimension(style["min_height"], store: store, locals: locals, scope: scope)
+        let maxHeightDimension = nexaDevDimension(style["max_height"], store: store, locals: locals, scope: scope)
         func boundValue(_ raw: NexaDevDimension?, widthAxis: Bool, minimum: Bool) -> CGFloat? {
             guard let raw else { return nil }
             switch raw {
@@ -1279,20 +1472,14 @@ struct NexaDevNodeList: View {
            let value = nexaDevAnimation(rawAnimation) {
             styled = AnyView(styled.modifier(NexaDevAnimateContentSizeModifier(animation: value)))
         }
-        if let background = devColor(style["background"], isDark: colorScheme == .dark) {
+        if let background = nexaDevColorExpression(style["background"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
             styled = AnyView(styled.background(background))
         }
-        let dynamicCornerRadius = style["corner_radius_expression"]
-            .flatMap { value -> Double? in
-                guard !(value is NSNull) else { return nil }
-                return (store.evaluate(value, locals: locals, scope: scope) as? NSNumber)?.doubleValue
-            }
-        let staticCornerRadius = (style["corner_radius"] as? NSNumber)?.doubleValue
-        let bottomCornerRadius = (style["corner_radius_bottom"] as? NSNumber)?.doubleValue
-        let cornerRadius = dynamicCornerRadius ?? staticCornerRadius ?? 0
-        let hasCornerRadius = dynamicCornerRadius != nil
-            || staticCornerRadius != nil
-            || bottomCornerRadius != nil
+        let cornerRadiusValue = nexaDevNumberExpression(style["corner_radius"], store: store, locals: locals, scope: scope)
+        let bottomCornerRadius = nexaDevNumberExpression(style["corner_radius_bottom"], store: store, locals: locals, scope: scope)
+        let borderWidth = nexaDevNumberExpression(style["border_width"], store: store, locals: locals, scope: scope)
+        let cornerRadius = cornerRadiusValue ?? 0
+        let hasCornerRadius = cornerRadiusValue != nil || bottomCornerRadius != nil
         if hasCornerRadius {
             if let bottomCornerRadius {
                 let shape = UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(
@@ -1302,69 +1489,59 @@ struct NexaDevNodeList: View {
                     topTrailing: cornerRadius
                 ))
                 styled = AnyView(styled.clipShape(shape))
-                if let borderWidth = style["border_width"] as? Double,
-                   let border = devColor(style["border_color"], isDark: colorScheme == .dark) {
+                if let borderWidth,
+                   let border = nexaDevColorExpression(style["border_color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
                     styled = AnyView(styled.overlay(shape.stroke(border, lineWidth: borderWidth)))
                 }
             } else {
                 let shape = RoundedRectangle(cornerRadius: cornerRadius)
                 styled = AnyView(styled.clipShape(shape))
-                if let borderWidth = style["border_width"] as? Double,
-                   let border = devColor(style["border_color"], isDark: colorScheme == .dark) {
+                if let borderWidth,
+                   let border = nexaDevColorExpression(style["border_color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
                     styled = AnyView(styled.overlay(shape.stroke(border, lineWidth: borderWidth)))
                 }
             }
-        } else if let borderWidth = style["border_width"] as? Double,
-                  let border = devColor(style["border_color"], isDark: colorScheme == .dark) {
+        } else if let borderWidth,
+                  let border = nexaDevColorExpression(style["border_color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
             let shape = RoundedRectangle(cornerRadius: cornerRadius)
             styled = AnyView(styled.overlay(shape.stroke(border, lineWidth: borderWidth)))
         }
-        if let opacity = style["opacity"] as? Double, opacity != 1 {
-            styled = AnyView(styled.compositingGroup().opacity(opacity))
-        }
         let effects = style["effects"] as? [String: Any] ?? [:]
-        if let expression = effects["opacity_expression"], !(expression is NSNull),
-           let opacity = store.evaluate(expression, locals: locals, scope: scope) as? Double {
-            styled = AnyView(styled.compositingGroup().opacity(min(1, max(0, opacity))))
+        if let opacity = nexaDevNumberExpression(style["opacity"], store: store, locals: locals, scope: scope), opacity != 1 {
+            styled = AnyView(styled.compositingGroup().opacity(min(1, max(0, Double(opacity)))))
         }
-        let scaleXExpression = effects["scale_expression"]
-        let scaleYExpression = effects["scale_y_expression"]
-        let hasScaleXExpression = scaleXExpression != nil && !(scaleXExpression is NSNull)
-        let scaleX: Double
-        if let expression = scaleXExpression, !(expression is NSNull) {
-            scaleX = store.evaluate(expression, locals: locals, scope: scope) as? Double ?? 1
-        } else {
-            scaleX = effects["scale"] as? Double ?? 1
+        let scaleXValue = nexaDevNumberExpression(effects["scale"], store: store, locals: locals, scope: scope)
+        let scaleYValue = nexaDevNumberExpression(effects["scale_y"], store: store, locals: locals, scope: scope)
+        if let scaleYValue {
+            styled = AnyView(styled.scaleEffect(x: scaleXValue ?? 1, y: scaleYValue))
+        } else if let scaleXValue {
+            styled = AnyView(styled.scaleEffect(scaleXValue))
         }
-        if let expression = scaleYExpression, !(expression is NSNull) {
-            let scaleY = (store.evaluate(expression, locals: locals, scope: scope) as? Double)
-                ?? (effects["scale_y"] as? Double) ?? scaleX
-            styled = AnyView(styled.scaleEffect(x: scaleX, y: scaleY))
-        } else if let scaleY = effects["scale_y"] as? Double {
-            styled = AnyView(styled.scaleEffect(x: scaleX, y: scaleY))
-        } else if hasScaleXExpression || effects["scale"] as? Double != nil {
-            styled = AnyView(styled.scaleEffect(scaleX))
+        if let offsetY = nexaDevNumberExpression(effects["offset_y"], store: store, locals: locals, scope: scope) {
+            styled = AnyView(styled.offset(y: offsetY))
         }
-        if let rawOffset = effects["offset_y_expression"], !(rawOffset is NSNull),
-           let offsetY = store.evaluate(rawOffset, locals: locals, scope: scope) as? Double {
-            styled = AnyView(styled.offset(y: CGFloat(offsetY)))
+        if let rotation = nexaDevDoubleProperty(effects["rotation"], store: store, locals: locals, scope: scope) {
+            styled = AnyView(styled.rotationEffect(.degrees(rotation)))
         }
-        if let rotation = effects["rotation"] as? Double { styled = AnyView(styled.rotationEffect(.degrees(rotation))) }
         if let shadow = effects["shadow"] as? [String: Any],
-           let radius = shadow["radius"] as? Double,
-           let color = devColor(shadow["color"], isDark: colorScheme == .dark) {
+           let radius = nexaDevNumberExpression(shadow["radius"], store: store, locals: locals, scope: scope),
+           let color = nexaDevColorExpression(shadow["color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
             styled = AnyView(styled.shadow(
                 color: color,
                 radius: radius,
-                x: shadow["x"] as? Double ?? 0,
-                y: shadow["y"] as? Double ?? 0
+                x: nexaDevNumberExpression(shadow["x"], store: store, locals: locals, scope: scope) ?? 0,
+                y: nexaDevNumberExpression(shadow["y"], store: store, locals: locals, scope: scope) ?? 0
             ))
         }
-        if let blur = effects["blur"] as? Double { styled = AnyView(styled.blur(radius: blur)) }
+        if let blur = nexaDevNumberExpression(effects["blur"], store: store, locals: locals, scope: scope) {
+            styled = AnyView(styled.blur(radius: blur))
+        }
         if let radius = effects["clip_rounded"] as? Double {
             styled = AnyView(styled.clipShape(RoundedRectangle(cornerRadius: radius)))
         }
-        if let zIndex = effects["z_index"] as? Int { styled = AnyView(styled.zIndex(Double(zIndex))) }
+        if let zIndex = nexaDevIntProperty(effects["z_index"], store: store, locals: locals, scope: scope) {
+            styled = AnyView(styled.zIndex(Double(zIndex)))
+        }
         if let glass = effects["glass"] as? [String: Any] {
             let shapeValue = glass["shape"] as? [String: Any] ?? [:]
             let glassShape: NexaDevGlassShape
@@ -1372,7 +1549,7 @@ struct NexaDevNodeList: View {
             else if let radius = shapeValue["Rounded"] as? Double { glassShape = .rounded(radius) }
             else { glassShape = .capsule }
             styled = AnyView(styled.nexaDevGlass(
-                tint: devColor(glass["tint"], isDark: colorScheme == .dark),
+                tint: nexaDevColorExpression(glass["tint"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope),
                 shape: glassShape
             ))
         }
@@ -1380,7 +1557,7 @@ struct NexaDevNodeList: View {
     }
 
     private func applyViewStyle(_ view: AnyView, style: [String: Any], frameAlignment: Alignment = .center, locals: [String: Any], scope: String) -> AnyView {
-        let sized = applyViewSize(view, style: style, frameAlignment: frameAlignment)
+        let sized = applyViewSize(view, style: style, frameAlignment: frameAlignment, locals: locals, scope: scope)
         return applyViewSurfaceAndEffects(sized, style: style, locals: locals, scope: scope)
     }
 
@@ -1392,17 +1569,20 @@ struct NexaDevNodeList: View {
         isFirstFormSection: Bool = false,
         isNativeMenuItem: Bool = false
     ) -> AnyView {
-        AnyView(
-            renderNodeContent(
-                rawNode,
-                locals: locals,
-                scope: scope,
-                identity: identity,
-                isFirstFormSection: isFirstFormSection,
-                isNativeMenuItem: isNativeMenuItem
-            )
-                .environment(\.nexaDevNodeIdentity, identity)
-        )
+        let stableIdentity = store.stableNodeIdentity(for: rawNode, scope: scope, fallback: identity)
+        return AnyView(NexaDevNodeRevisionView(revision: store.nodeRevisionObserver(for: stableIdentity)) {
+            store.withNodeEvaluation(identity: stableIdentity, scope: scope) {
+                renderNodeContent(
+                    rawNode,
+                    locals: locals,
+                    scope: scope,
+                    identity: stableIdentity,
+                    isFirstFormSection: isFirstFormSection,
+                    isNativeMenuItem: isNativeMenuItem
+                )
+                .environment(\.nexaDevNodeIdentity, stableIdentity)
+            }
+        })
     }
 
     private func renderToolbarItem(
@@ -1439,19 +1619,18 @@ struct NexaDevNodeList: View {
             return AnyView(EmptyView())
         }
         switch kind {
-        case "ViewInsets":
+        case NexaDevNodeKind.viewInsets:
             func resolvedInsets(_ raw: Any?) -> EdgeInsets {
                 let values = raw as? [String: Any] ?? [:]
                 func value(_ edge: String) -> CGFloat {
-                    guard let expression = values[edge], !(expression is NSNull) else { return 0 }
-                    return max(0, CGFloat((store.evaluate(expression, locals: locals, scope: scope) as? NSNumber)?.doubleValue ?? 0))
+                    max(0, nexaDevNumberExpression(values[edge], store: store, locals: locals, scope: scope) ?? 0)
                 }
                 return EdgeInsets(top: value("top"), leading: value("leading"), bottom: value("bottom"), trailing: value("trailing"))
             }
             let child = fields["child"] ?? NSNull()
             let padding = resolvedInsets(fields["padding"])
             let margin = resolvedInsets(fields["margin"])
-            if let taggedChild = child as? [String: Any], taggedChild["Form"] != nil {
+            if let taggedChild = child as? [String: Any], taggedChild[NexaDevNodeKind.form] != nil {
                 return renderNodeContent(
                     child,
                     locals: locals,
@@ -1465,13 +1644,13 @@ struct NexaDevNodeList: View {
                 padding: padding,
                 margin: margin,
                 scrollContent: (child as? [String: Any]).map { node in
-                    node["ScrollView"] != nil || node["FastList"] != nil || node["KeyboardAware"] != nil || node["RefreshControl"] != nil
+                    node[NexaDevNodeKind.scrollView] != nil || node[NexaDevNodeKind.fastList] != nil || node[NexaDevNodeKind.keyboardAware] != nil || node[NexaDevNodeKind.refreshControl] != nil
                 } ?? false,
-                usesScrollMarginLayout: (child as? [String: Any])?["ScrollView"] != nil
+                usesScrollMarginLayout: (child as? [String: Any])?[NexaDevNodeKind.scrollView] != nil
             ) {
                 renderNode(child, locals: locals, scope: scope, identity: "\(identity)/insets")
             })
-        case "SafeAreaInset":
+        case NexaDevNodeKind.safeAreaInset:
             let plan = fields["plan"] as? [String: Any] ?? [:]
             let edge: Edge = switch plan["edge"] as? String {
             case "Top": .top
@@ -1492,14 +1671,14 @@ struct NexaDevNodeList: View {
             } attachedContent: {
                 NexaDevNodeList(nodes: attached, module: module, store: store, parameters: locals, stateScope: "\(scope)/safe-area-inset")
             })
-        case "ScrollHeader":
+        case NexaDevNodeKind.scrollHeader:
             let plan = fields["plan"] as? [String: Any] ?? [:]
             let behavior: NexaAdaptiveHeaderBehavior = switch plan["behavior"] as? String {
             case "Collapse": .collapse
             case "HideOnScroll": .hideOnScroll
             default: .pinned
             }
-            let collapsedHeight = CGFloat(plan["collapsed_height"] as? Double ?? 56)
+            let collapsedHeight = nexaDevNumberExpression(plan["collapsed_height"], store: store, locals: locals, scope: scope) ?? 56
             let header = fields["header"] as? [Any] ?? []
             let children = fields["children"] as? [Any] ?? []
             return AnyView(NexaAdaptiveScrollHeaderPrimitive(
@@ -1512,7 +1691,7 @@ struct NexaDevNodeList: View {
                     NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
                 }
             ))
-        case "Appearance":
+        case NexaDevNodeKind.appearance:
             let mode = store.stringify(store.evaluate(fields["mode"] ?? "system", locals: locals, scope: scope))
             let children = fields["children"] as? [Any] ?? []
             let content = NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
@@ -1523,11 +1702,11 @@ struct NexaDevNodeList: View {
             default: resolvedColorScheme = colorScheme
             }
             return AnyView(content.environment(\.colorScheme, resolvedColorScheme))
-        case "Form":
+        case NexaDevNodeKind.form:
             let children = fields["children"] as? [Any] ?? []
-            let firstChildIsSection = (children.first as? [String: Any])?["FormSection"] != nil
+            let firstChildIsSection = (children.first as? [String: Any])?[NexaDevNodeKind.formSection] != nil
             let showDividers = fields["show_dividers"] as? Bool ?? true
-            let background = devColor(fields["background"], isDark: colorScheme == .dark)
+            let background = nexaDevColorExpression(fields["background"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope)
             return AnyView(NexaFormPrimitive(
                 background: background,
                 hideHorizontalScrollbar: fields[NexaDevKeys.hideHorizontalScrollbar] as? Bool ?? false,
@@ -1548,10 +1727,10 @@ struct NexaDevNodeList: View {
                     firstFormSection: firstChildIsSection
                 )
             })
-        case "FormSection":
+        case NexaDevNodeKind.formSection:
             let children = fields["children"] as? [Any] ?? []
             let showDividers = fields["show_dividers"] as? Bool ?? formShowDividers
-            let background = devColor(fields["background"], isDark: colorScheme == .dark)
+            let background = nexaDevColorExpression(fields["background"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope)
             let section = NexaFormSectionPrimitive(
                 background: background,
                 isFirstSection: isFirstFormSection,
@@ -1571,7 +1750,7 @@ struct NexaDevNodeList: View {
                 }
             })
             return AnyView(section)
-        case "ScrollView":
+        case NexaDevNodeKind.scrollView:
             let axis: Axis.Set = fields[NexaDevKeys.axis] as? String == "Horizontal" ? .horizontal : .vertical
             let children = fields["children"] as? [Any] ?? []
             let componentRef = fields["component_ref"].flatMap { value -> NexaScrollViewRef? in
@@ -1601,12 +1780,12 @@ struct NexaDevNodeList: View {
             ) { content })
             let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]
             scrollView = AnyView(scrollView.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading))
-            let widthDimension = nexaDevDimension(style["width"])
-            let heightDimension = nexaDevDimension(style["height"])
-            let minWidthDimension = nexaDevDimension(style["min_width"])
-            let maxWidthDimension = nexaDevDimension(style["max_width"])
-            let minHeightDimension = nexaDevDimension(style["min_height"])
-            let maxHeightDimension = nexaDevDimension(style["max_height"])
+            let widthDimension = nexaDevDimension(style["width"], store: store, locals: locals, scope: scope)
+            let heightDimension = nexaDevDimension(style["height"], store: store, locals: locals, scope: scope)
+            let minWidthDimension = nexaDevDimension(style["min_width"], store: store, locals: locals, scope: scope)
+            let maxWidthDimension = nexaDevDimension(style["max_width"], store: store, locals: locals, scope: scope)
+            let minHeightDimension = nexaDevDimension(style["min_height"], store: store, locals: locals, scope: scope)
+            let maxHeightDimension = nexaDevDimension(style["max_height"], store: store, locals: locals, scope: scope)
             func boundValue(_ raw: NexaDevDimension?, widthAxis: Bool, minimum: Bool) -> CGFloat? {
                 guard let raw else { return nil }
                 switch raw {
@@ -1673,133 +1852,30 @@ struct NexaDevNodeList: View {
                 )))
             }
             if maxHeight != nil { scrollView = AnyView(scrollView.clipped()) }
-            if let rawAnimation = style["animation"],
-               !(rawAnimation is NSNull),
-               let value = nexaDevAnimation(rawAnimation) {
-                scrollView = AnyView(scrollView.modifier(NexaDevAnimateContentSizeModifier(animation: value)))
-            }
-            if let background = devColor(style["background"], isDark: colorScheme == .dark) {
-                scrollView = AnyView(scrollView.background(background))
-            }
-            let dynamicCornerRadius = style["corner_radius_expression"]
-                .flatMap { value -> Double? in
-                    guard !(value is NSNull) else { return nil }
-                    return (store.evaluate(value, locals: locals, scope: scope) as? NSNumber)?.doubleValue
-                }
-            let staticCornerRadius = (style["corner_radius"] as? NSNumber)?.doubleValue
-            let bottomCornerRadius = (style["corner_radius_bottom"] as? NSNumber)?.doubleValue
-            let cornerRadius = dynamicCornerRadius ?? staticCornerRadius ?? 0
-            let hasCornerRadius = dynamicCornerRadius != nil
-                || staticCornerRadius != nil
-                || bottomCornerRadius != nil
-            if hasCornerRadius {
-                if let bottomCornerRadius {
-                    let shape = UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(
-                        topLeading: cornerRadius,
-                        bottomLeading: bottomCornerRadius,
-                        bottomTrailing: bottomCornerRadius,
-                        topTrailing: cornerRadius
-                    ))
-                    scrollView = AnyView(scrollView.clipShape(shape))
-                    if let borderWidth = style["border_width"] as? Double,
-                       let border = devColor(style["border_color"], isDark: colorScheme == .dark) {
-                        scrollView = AnyView(scrollView.overlay(shape.stroke(border, lineWidth: borderWidth)))
-                    }
-                } else {
-                    let shape = RoundedRectangle(cornerRadius: cornerRadius)
-                    scrollView = AnyView(scrollView.clipShape(shape))
-                    if let borderWidth = style["border_width"] as? Double,
-                       let border = devColor(style["border_color"], isDark: colorScheme == .dark) {
-                        scrollView = AnyView(scrollView.overlay(shape.stroke(border, lineWidth: borderWidth)))
-                    }
-                }
-            } else if let borderWidth = style["border_width"] as? Double,
-                      let border = devColor(style["border_color"], isDark: colorScheme == .dark) {
-                let shape = RoundedRectangle(cornerRadius: cornerRadius)
-                scrollView = AnyView(scrollView.overlay(shape.stroke(border, lineWidth: borderWidth)))
-            }
-            if let opacity = style["opacity"] as? Double, opacity != 1 {
-                scrollView = AnyView(scrollView.compositingGroup().opacity(opacity))
-            }
-            let effects = style["effects"] as? [String: Any] ?? [:]
-            if let expression = effects["opacity_expression"], !(expression is NSNull),
-               let opacity = store.evaluate(expression, locals: locals, scope: scope) as? Double {
-                scrollView = AnyView(scrollView.compositingGroup().opacity(min(1, max(0, opacity))))
-            }
-            let scaleXExpression = effects["scale_expression"]
-            let scaleYExpression = effects["scale_y_expression"]
-            let hasScaleXExpression = scaleXExpression != nil && !(scaleXExpression is NSNull)
-            let scaleX: Double
-            if let expression = scaleXExpression, !(expression is NSNull) {
-                scaleX = store.evaluate(expression, locals: locals, scope: scope) as? Double ?? 1
-            } else {
-                scaleX = effects["scale"] as? Double ?? 1
-            }
-            if let expression = scaleYExpression, !(expression is NSNull) {
-                let scaleY = (store.evaluate(expression, locals: locals, scope: scope) as? Double)
-                    ?? (effects["scale_y"] as? Double) ?? scaleX
-                scrollView = AnyView(scrollView.scaleEffect(x: scaleX, y: scaleY))
-            } else if let scaleY = effects["scale_y"] as? Double {
-                scrollView = AnyView(scrollView.scaleEffect(x: scaleX, y: scaleY))
-            } else if hasScaleXExpression || effects["scale"] as? Double != nil {
-                scrollView = AnyView(scrollView.scaleEffect(scaleX))
-            }
-            if let rawOffset = effects["offset_y_expression"], !(rawOffset is NSNull),
-               let offsetY = store.evaluate(rawOffset, locals: locals, scope: scope) as? Double {
-                scrollView = AnyView(scrollView.offset(y: CGFloat(offsetY)))
-            }
-            if let rotation = effects["rotation"] as? Double {
-                scrollView = AnyView(scrollView.rotationEffect(.degrees(rotation)))
-            }
-            if let shadow = effects["shadow"] as? [String: Any],
-               let radius = shadow["radius"] as? Double,
-               let color = devColor(shadow["color"], isDark: colorScheme == .dark) {
-                scrollView = AnyView(scrollView.shadow(
-                    color: color,
-                    radius: radius,
-                    x: shadow["x"] as? Double ?? 0,
-                    y: shadow["y"] as? Double ?? 0
-                ))
-            }
-            if let blur = effects["blur"] as? Double {
-                scrollView = AnyView(scrollView.blur(radius: blur))
-            }
-            if let radius = effects["clip_rounded"] as? Double {
-                scrollView = AnyView(scrollView.clipShape(RoundedRectangle(cornerRadius: radius)))
-            }
-            if let zIndex = effects["z_index"] as? Int {
-                scrollView = AnyView(scrollView.zIndex(Double(zIndex)))
-            }
-            if let glass = effects["glass"] as? [String: Any] {
-                let shapeValue = glass["shape"] as? [String: Any] ?? [:]
-                let glassShape: NexaDevGlassShape
-                if shapeValue["Circle"] != nil { glassShape = .circle }
-                else if let radius = shapeValue["Rounded"] as? Double { glassShape = .rounded(radius) }
-                else { glassShape = .capsule }
-                scrollView = AnyView(scrollView.nexaDevGlass(
-                    tint: devColor(glass["tint"], isDark: colorScheme == .dark),
-                    shape: glassShape
-                ))
-            }
-            return scrollView
-        case "Layout":
-            let children = fields["children"] as? [Any] ?? []
+            return applyViewSurfaceAndEffects(scrollView, style: style, locals: locals, scope: scope)
+        case NexaDevNodeKind.layout:
+            let children = fields[NexaDevLayoutProperty.children] as? [Any] ?? []
             let toolbarNodes = children.compactMap { rawNode -> [String: Any]? in
                 guard let node = rawNode as? [String: Any],
-                      let payload = node["Toolbar"] as? [String: Any]
+                      let payload = node[NexaDevNodeKind.toolbar] as? [String: Any]
                 else { return nil }
                 return payload
             }
             let bottomSheetNodes = children.filter { rawNode in
                 guard let node = rawNode as? [String: Any] else { return false }
-                return node.keys.first == "BottomSheet"
+                return node.keys.first == NexaDevNodeKind.bottomSheet
             }
             let contentChildren = children.filter { rawNode in
                 guard let node = rawNode as? [String: Any] else { return true }
-                return node.keys.first != "Toolbar" && node.keys.first != "BottomSheet"
+                return node.keys.first != NexaDevNodeKind.toolbar && node.keys.first != NexaDevNodeKind.bottomSheet
             }
-            let spacing = fields["gap"] as? Double ?? 0
-            let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]
+            let spacing = nexaDevNumberExpression(
+                fields[NexaDevLayoutProperty.gap],
+                store: store,
+                locals: locals,
+                scope: scope
+            ) ?? 0
+            let style = fields[NexaDevLayoutProperty.style] as? [String: Any] ?? [:]
             let rawAlignment = fields["alignment"]
             let alignment = rawAlignment as? String
                 ?? (rawAlignment as? [String: Any])?.keys.first
@@ -1824,14 +1900,14 @@ struct NexaDevNodeList: View {
             case "End": .trailing
             default: .center
             }
-            let frameAlignment: Alignment = switch fields["kind"] as? String {
-            case "Row":
+            let frameAlignment: Alignment = switch fields[NexaDevLayoutProperty.kind] as? String {
+            case NexaDevLayoutKind.row:
                 switch alignment {
                 case "Start": .topLeading
                 case "End": .bottomLeading
                 default: .leading
                 }
-            case "Stack": stackAlignment
+            case NexaDevLayoutKind.stack: stackAlignment
             default:
                 switch alignment {
                 case "Start": .topLeading
@@ -1846,15 +1922,15 @@ struct NexaDevNodeList: View {
             case "End": .end
             default: nil
             }
-            let rowHasFlexibleSpacer = (fields["kind"] as? String == "Row") && contentChildren.contains { child in
+            let rowHasFlexibleSpacer = (fields[NexaDevLayoutProperty.kind] as? String == NexaDevLayoutKind.row) && contentChildren.contains { child in
                 guard let node = child as? [String: Any],
-                      let spacer = node["Spacer"] as? [String: Any] else { return false }
+                      let spacer = node[NexaDevNodeKind.spacer] as? [String: Any] else { return false }
                 let width = spacer["width"]
                 let height = spacer["height"]
                 return (width == nil || width is NSNull) && (height == nil || height is NSNull)
             }
             var stackOverlayStart: Int?
-            if fields["kind"] as? String == "Stack" {
+            if fields[NexaDevLayoutProperty.kind] as? String == NexaDevLayoutKind.stack {
                 var hasFastListBelow = false
                 for index in contentChildren.indices {
                     if hasFastListBelow {
@@ -1870,15 +1946,15 @@ struct NexaDevNodeList: View {
                 }
             }
             let container: AnyView
-            switch fields["kind"] as? String {
-            case "Row":
+            switch fields[NexaDevLayoutProperty.kind] as? String {
+            case NexaDevLayoutKind.row:
                 container = AnyView(NexaRowPrimitive(alignment: rowAlignment, spacing: nativeSpacing, horizontalArrangement: horizontalArrangement) {
                     ForEach(contentChildren.indices, id: \.self) { index in
                         let child = contentChildren[index]
                         let rendered = renderNode(child, locals: locals, scope: scope, identity: "\(identity)/children/\(index)")
                         let isFlexibleSpacer: Bool = {
                             guard let node = child as? [String: Any],
-                                  let spacer = node["Spacer"] as? [String: Any] else { return false }
+                                  let spacer = node[NexaDevNodeKind.spacer] as? [String: Any] else { return false }
                             let width = spacer["width"]
                             let height = spacer["height"]
                             return (width == nil || width is NSNull) && (height == nil || height is NSNull)
@@ -1890,7 +1966,7 @@ struct NexaDevNodeList: View {
                         }
                     }
                 })
-            case "Stack":
+            case NexaDevLayoutKind.stack:
                 container = AnyView(NexaStackPrimitive(alignment: stackAlignment) {
                     ForEach(0..<(stackOverlayStart ?? contentChildren.count), id: \.self) { index in
                         NexaStackLayer(order: index) {
@@ -1908,8 +1984,8 @@ struct NexaDevNodeList: View {
                     .environment(\.nexaDevNodeIdentity, nodeIdentity)
                     .environment(\.nexaSharedNamespace, nexaSharedNamespace)
                 styled = AnyView(NexaMarqueePrimitive(
-                    horizontal: (fields["kind"] as? String) == "Row",
-                    fillsCrossAxis: nexaDevDimension(style[(fields["kind"] as? String) == "Row" ? "height" : "width"]) != nil,
+                    horizontal: (fields[NexaDevLayoutProperty.kind] as? String) == NexaDevLayoutKind.row,
+                    fillsCrossAxis: nexaDevDimension(style[(fields[NexaDevLayoutProperty.kind] as? String) == NexaDevLayoutKind.row ? "height" : "width"]) != nil,
                     speed: marquee["speed"] as? Double ?? 32,
                     gap: marquee["gap"] as? Double ?? 24,
                     delay: marquee["delay"] as? Double ?? 1,
@@ -1958,7 +2034,7 @@ struct NexaDevNodeList: View {
                 })
             }
             return styled
-        case "ContentUnavailable":
+        case NexaDevNodeKind.contentUnavailable:
             let title = store.stringify(store.evaluate(fields["title"] ?? "", locals: locals, scope: scope))
             let description: Text?
             if let rawDescription = fields["description"], !(rawDescription is NSNull) {
@@ -1985,9 +2061,9 @@ struct NexaDevNodeList: View {
                 iconTint: color("icon_tint"),
                 background: color("background")
             ))
-        case "Text":
-            let text = store.stringify(store.evaluate(fields["value"] ?? "", locals: locals, scope: scope))
-            let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]
+        case NexaDevNodeKind.text:
+            let text = store.stringify(store.evaluate(fields[NexaDevTextProperty.value] ?? "", locals: locals, scope: scope))
+            let style = fields[NexaDevTextProperty.style] as? [String: Any] ?? [:]
             let alignment: TextAlignment? = switch style["alignment"] as? String {
             case "Leading": .leading
             case "Center": .center
@@ -2015,9 +2091,14 @@ struct NexaDevNodeList: View {
             case "Monospaced": .monospaced
             default: nil
             }
-            let lineHeightFontSize = nexaDevTextBaseFontSize(style)
-            let lineHeightFactor = (style["line_height"] as? Double).map {
-                CGFloat($0) / lineHeightFontSize
+            let explicitFontSize = nexaDevNumberExpression(
+                style["font_size"], store: store, locals: locals, scope: scope
+            )
+            let lineHeightFontSize = explicitFontSize ?? nexaDevTextBaseFontSize(style, store: store, locals: locals, scope: scope)
+            let lineHeightFactor = nexaDevNumberExpression(
+                style["line_height"], store: store, locals: locals, scope: scope
+            ).map {
+                $0 / lineHeightFontSize
             }
             let weight: Font.Weight? = switch style["font_weight"] as? String {
             case "Normal": .regular
@@ -2043,7 +2124,7 @@ struct NexaDevNodeList: View {
                 }
                 let faceName = nexaDevFontFaceName(fontFamily, weight: faceWeight)
                 resolvedFont = Font.custom(faceName, size: lineHeightFontSize, relativeTo: textStyle ?? .body)
-            } else if let fontSize = style["font_size"] as? Double {
+            } else if let fontSize = explicitFontSize {
                 resolvedFont = Font.system(size: fontSize, design: fontDesign)
             } else if let textStyle {
                 resolvedFont = Font.system(textStyle, design: fontDesign)
@@ -2056,14 +2137,14 @@ struct NexaDevNodeList: View {
             if let alignment {
                 nativeStyle = nativeStyle.withAlignment(alignment)
             }
-            if let color = devColor(style["color"], isDark: colorScheme == .dark) {
+            if let color = nexaDevColorExpression(style["color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
                 nativeStyle = nativeStyle.withColor(color)
             }
             if let resolvedFont { nativeStyle = nativeStyle.withFont(resolvedFont) }
             if !(style["font_family"] is String), let weight = weight ?? semanticWeight {
                 nativeStyle = nativeStyle.withWeight(weight)
             }
-            if let lineLimit = style["line_limit"] as? Int {
+            if let lineLimit = nexaDevIntProperty(style["line_limit"], store: store, locals: locals, scope: scope) {
                 nativeStyle = nativeStyle.withLineLimit(lineLimit)
             }
             if let lineHeightFactor {
@@ -2072,17 +2153,19 @@ struct NexaDevNodeList: View {
                     fontSize: lineHeightFontSize
                 )
             }
-            if let tracking = style["letter_spacing"] as? CGFloat, tracking != 0 {
+            if let tracking = nexaDevNumberExpression(
+                style["letter_spacing"], store: store, locals: locals, scope: scope
+            ), tracking != 0 {
                 nativeStyle = nativeStyle.withTracking(tracking)
             }
-            if style["strikethrough"] as? Bool == true {
-                nativeStyle = nativeStyle.withStrikethrough()
+            if let active = nexaDevBoolProperty(style["strikethrough"], store: store, locals: locals, scope: scope) {
+                nativeStyle = nativeStyle.withStrikethrough(active)
             }
-            if style["italic"] as? Bool == true {
-                nativeStyle = nativeStyle.withItalic()
+            if let active = nexaDevBoolProperty(style["italic"], store: store, locals: locals, scope: scope) {
+                nativeStyle = nativeStyle.withItalic(active)
             }
-            if style["underline"] as? Bool == true {
-                nativeStyle = nativeStyle.withUnderline()
+            if let active = nexaDevBoolProperty(style["underline"], store: store, locals: locals, scope: scope) {
+                nativeStyle = nativeStyle.withUnderline(active)
             }
             if style["selectable"] as? Bool == true {
                 nativeStyle = nativeStyle.withSelectable()
@@ -2144,14 +2227,18 @@ struct NexaDevNodeList: View {
                     fontSize: lineHeightFontSize,
                     fontWeight: revealWeight,
                     fontDesign: style["font_design"] as? String ?? "Default",
-                    color: UIColor(devColor(style["color"], isDark: colorScheme == .dark) ?? Color.primary),
+                    color: UIColor(nexaDevColorExpression(style["color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) ?? Color.primary),
                     alignment: style["alignment"] as? String ?? "Natural",
-                    lineHeight: style["line_height"] as? CGFloat ?? 0,
-                    letterSpacing: style["letter_spacing"] as? CGFloat ?? 0,
-                    maxLines: style["line_limit"] as? Int ?? 0,
-                    italic: style["italic"] as? Bool == true,
-                    underline: style["underline"] as? Bool == true,
-                    strikethrough: style["strikethrough"] as? Bool == true
+                    lineHeight: nexaDevNumberExpression(
+                        style["line_height"], store: store, locals: locals, scope: scope
+                    ) ?? 0,
+                    letterSpacing: nexaDevNumberExpression(
+                        style["letter_spacing"], store: store, locals: locals, scope: scope
+                    ) ?? 0,
+                    maxLines: nexaDevIntProperty(style["line_limit"], store: store, locals: locals, scope: scope) ?? 0,
+                    italic: nexaDevBoolProperty(style["italic"], store: store, locals: locals, scope: scope) ?? false,
+                    underline: nexaDevBoolProperty(style["underline"], store: store, locals: locals, scope: scope) ?? false,
+                    strikethrough: nexaDevBoolProperty(style["strikethrough"], store: store, locals: locals, scope: scope) ?? false
                 ))
             } else {
                 styledText = AnyView(NexaTextPrimitive(text: Text(text), style: nativeStyle))
@@ -2159,51 +2246,44 @@ struct NexaDevNodeList: View {
             var styled = styledText
             if let padding = style["padding"] as? Double { styled = AnyView(styled.padding(padding)) }
             let effects = style["effects"] as? [String: Any] ?? [:]
-            let scaleXExpression = effects["scale_expression"]
-            let scaleYExpression = effects["scale_y_expression"]
-            let hasScaleXExpression = scaleXExpression != nil && !(scaleXExpression is NSNull)
-            let hasScaleX = hasScaleXExpression || (effects["scale"] as? Double != nil)
-            if hasScaleX {
+            let scaleXValue = nexaDevNumberExpression(effects["scale"], store: store, locals: locals, scope: scope)
+            let scaleYValue = nexaDevNumberExpression(effects["scale_y"], store: store, locals: locals, scope: scope)
+            if scaleXValue != nil {
                 styled = AnyView(styled.fixedSize(horizontal: true, vertical: false))
             }
-            if let opacity = style["opacity"] as? Double, opacity != 1 {
-                styled = AnyView(styled.opacity(opacity))
+            if let opacity = nexaDevNumberExpression(style["opacity"], store: store, locals: locals, scope: scope), opacity != 1 {
+                styled = AnyView(styled.compositingGroup().opacity(min(1, max(0, Double(opacity)))))
             }
-            if let expression = effects["opacity_expression"], !(expression is NSNull),
-               let opacity = store.evaluate(expression, locals: locals, scope: scope) as? Double {
-                styled = AnyView(styled.compositingGroup().opacity(min(1, max(0, opacity))))
+            if let scaleYValue {
+                styled = AnyView(styled.scaleEffect(x: scaleXValue ?? 1, y: scaleYValue))
+            } else if let scaleXValue {
+                styled = AnyView(styled.scaleEffect(scaleXValue))
             }
-            let scaleX: Double
-            if let expression = scaleXExpression, !(expression is NSNull) {
-                scaleX = store.evaluate(expression, locals: locals, scope: scope) as? Double ?? 1
-            } else {
-                scaleX = effects["scale"] as? Double ?? 1
+            if let offsetY = nexaDevNumberExpression(effects["offset_y"], store: store, locals: locals, scope: scope) {
+                styled = AnyView(styled.offset(y: offsetY))
             }
-            if let expression = scaleYExpression, !(expression is NSNull) {
-                let scaleY = (store.evaluate(expression, locals: locals, scope: scope) as? Double)
-                    ?? (effects["scale_y"] as? Double) ?? scaleX
-                styled = AnyView(styled.scaleEffect(x: scaleX, y: scaleY))
-            } else if let scaleY = effects["scale_y"] as? Double {
-                styled = AnyView(styled.scaleEffect(x: scaleX, y: scaleY))
-            } else if hasScaleX {
-                styled = AnyView(styled.scaleEffect(scaleX))
+            if let rotation = nexaDevDoubleProperty(effects["rotation"], store: store, locals: locals, scope: scope) {
+                styled = AnyView(styled.rotationEffect(.degrees(rotation)))
             }
-            if let rotation = effects["rotation"] as? Double { styled = AnyView(styled.rotationEffect(.degrees(rotation))) }
             if let shadow = effects["shadow"] as? [String: Any],
-               let radius = shadow["radius"] as? Double,
-               let color = devColor(shadow["color"], isDark: colorScheme == .dark) {
+               let radius = nexaDevNumberExpression(shadow["radius"], store: store, locals: locals, scope: scope),
+               let color = nexaDevColorExpression(shadow["color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
                 styled = AnyView(styled.shadow(
                     color: color,
                     radius: radius,
-                    x: shadow["x"] as? Double ?? 0,
-                    y: shadow["y"] as? Double ?? 0
+                    x: nexaDevNumberExpression(shadow["x"], store: store, locals: locals, scope: scope) ?? 0,
+                    y: nexaDevNumberExpression(shadow["y"], store: store, locals: locals, scope: scope) ?? 0
                 ))
             }
-            if let blur = effects["blur"] as? Double { styled = AnyView(styled.blur(radius: blur)) }
+            if let blur = nexaDevNumberExpression(effects["blur"], store: store, locals: locals, scope: scope) {
+                styled = AnyView(styled.blur(radius: blur))
+            }
             if let radius = effects["clip_rounded"] as? Double {
                 styled = AnyView(styled.clipShape(RoundedRectangle(cornerRadius: radius)))
             }
-            if let zIndex = effects["z_index"] as? Int { styled = AnyView(styled.zIndex(Double(zIndex))) }
+            if let zIndex = nexaDevIntProperty(effects["z_index"], store: store, locals: locals, scope: scope) {
+                styled = AnyView(styled.zIndex(Double(zIndex)))
+            }
             if let glass = effects["glass"] as? [String: Any] {
                 let shapeValue = glass["shape"] as? [String: Any] ?? [:]
                 let glassShape: NexaDevGlassShape
@@ -2211,14 +2291,14 @@ struct NexaDevNodeList: View {
                 else if let radius = shapeValue["Rounded"] as? Double { glassShape = .rounded(radius) }
                 else { glassShape = .capsule }
                 styled = AnyView(styled.nexaDevGlass(
-                    tint: devColor(glass["tint"], isDark: colorScheme == .dark),
+                    tint: nexaDevColorExpression(glass["tint"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope),
                     shape: glassShape
                 ))
             }
             return styled
-        case "Spacer":
-            let widthDimension = nexaDevDimension(fields["width"])
-            let heightDimension = nexaDevDimension(fields["height"])
+        case NexaDevNodeKind.spacer:
+            let widthDimension = nexaDevDimension(fields["width"], store: store, locals: locals, scope: scope)
+            let heightDimension = nexaDevDimension(fields["height"], store: store, locals: locals, scope: scope)
             if widthDimension == nil && heightDimension == nil {
                 return AnyView(Spacer(minLength: 0).layoutPriority(-1))
             }
@@ -2264,36 +2344,36 @@ struct NexaDevNodeList: View {
                 )))
             }
             return sizedSpacer
-        case "Divider":
-            let thickness = fields["thickness"] as? Double ?? 1
+        case NexaDevNodeKind.divider:
+            let thickness = nexaDevNumberExpression(fields["thickness"], store: store, locals: locals, scope: scope) ?? 1
             guard thickness > 0 else { return AnyView(EmptyView()) }
-            let color = devColor(fields["color"], isDark: colorScheme == .dark)
+            let color = nexaDevColorExpression(fields["color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope)
             return AnyView(NexaDividerPrimitive(color: color ?? .gray, thickness: CGFloat(thickness)))
         case NexaDevNodeKind.shape:
-            let shapeFields = fields["shape"] as? [String: Any] ?? [:]
-            let encodedShape = fields["shape"] as? String
+            let shapeFields = fields[NexaDevShapeProperty.shape] as? [String: Any] ?? [:]
+            let encodedShape = fields[NexaDevShapeProperty.shape] as? String
             func dimension(_ key: String, fallback: Double) -> CGFloat {
-                guard let expression = fields["\(key)_expression"], !(expression is NSNull) else {
-                    return CGFloat(fields[key] as? Double ?? fallback)
+                guard let number = nexaDevDoubleProperty(fields[key], store: store, locals: locals, scope: scope) else {
+                    return CGFloat(fallback)
                 }
-                let number = (store.evaluate(expression, locals: locals, scope: scope) as? NSNumber)?.doubleValue ?? fallback
                 return CGFloat(number.isFinite ? max(0, number) : max(0, fallback))
             }
-            let width = dimension("width", fallback: 0)
-            let height = dimension("height", fallback: 0)
-            func offset(_ key: String) -> CGFloat {
-                guard let expression = fields["\(key)_expression"], !(expression is NSNull) else {
-                    return 0
-                }
-                let value = (store.evaluate(expression, locals: locals, scope: scope) as? NSNumber)?.doubleValue ?? 0
-                return CGFloat(value.isFinite ? value : 0)
+            let width = dimension(NexaDevShapeProperty.width, fallback: 0)
+            let height = dimension(NexaDevShapeProperty.height, fallback: 0)
+            let offsetXValue = nexaDevDoubleProperty(fields[NexaDevShapeProperty.offsetX], store: store, locals: locals, scope: scope)
+            let offsetYValue = nexaDevDoubleProperty(fields[NexaDevShapeProperty.offsetY], store: store, locals: locals, scope: scope)
+            let offsetX = CGFloat((offsetXValue?.isFinite == true) ? offsetXValue! : 0)
+            let offsetY = CGFloat((offsetYValue?.isFinite == true) ? offsetYValue! : 0)
+            let hasOffset = offsetX != 0 || offsetY != 0
+            let animation = nexaDevAnimation(fields[NexaDevShapeProperty.animation])
+            let rawFill = fields[NexaDevShapeProperty.fill]
+            let dynamicFill = (rawFill as? [String: Any])?["Dynamic"]
+            let fill: Color
+            if let dynamicFill {
+                fill = devHexColor(store.stringify(store.evaluate(dynamicFill, locals: locals, scope: scope))) ?? .clear
+            } else {
+                fill = devColor(rawFill, isDark: colorScheme == .dark) ?? .clear
             }
-            let offsetX = offset("offset_x")
-            let offsetY = offset("offset_y")
-            let hasOffset = fields["offset_x_expression"].map { !($0 is NSNull) } == true
-                || fields["offset_y_expression"].map { !($0 is NSNull) } == true
-            let animation = nexaDevAnimation(fields["animation"])
-            let fill = devColor(fields["fill"], isDark: colorScheme == .dark) ?? .clear
             func renderShape<S: Shape>(_ shape: S) -> AnyView {
                 let framed = shape.fill(fill).frame(width: width, height: height)
                 let positioned = hasOffset
@@ -2309,7 +2389,7 @@ struct NexaDevNodeList: View {
                 return renderShape(RoundedRectangle(cornerRadius: CGFloat(radius)))
             }
             return renderShape(Capsule())
-        case "Content":
+        case NexaDevNodeKind.content:
             guard let contentSlot else { return AnyView(EmptyView()) }
             return AnyView(NexaDevNodeList(
                 nodes: contentSlot.nodes,
@@ -2318,7 +2398,7 @@ struct NexaDevNodeList: View {
                 parameters: contentSlot.parameters,
                 stateScope: contentSlot.scope
             ))
-        case "ComponentCall":
+        case NexaDevNodeKind.componentCall:
             let name = fields["name"] as? String ?? ""
             guard let component = (module["components"] as? [[String: Any]])?.first(where: {
                 $0["name"] as? String == name
@@ -2353,25 +2433,35 @@ struct NexaDevNodeList: View {
                 stateDeclarations: component["states"] as? [[String: Any]] ?? [],
                 stateScope: componentScope
             ).environment(\.nexaDevContentSlot, slot)
+            let onAppearActions = component["on_appear"] as? [Any] ?? []
+            let relaunchesTasksOnModuleUpdate = nexaDevContainsTaskLaunch(onAppearActions)
+            let onAppearIsAsync = component["on_appear_async"] as? Bool == true
+            let onAppearLifecycleRevision = onAppearIsAsync || relaunchesTasksOnModuleUpdate
+                ? store.moduleGeneration
+                : 0
             return AnyView(content.onAppear {
                 let bindings = store.bindings(component["states"] as? [[String: Any]] ?? [], parameters: componentParameters, scope: componentScope)
-                if component["on_appear_async"] as? Bool != true {
-                    store.perform(component["on_appear"] as? [Any] ?? [], scope: componentScope, locals: bindings)
+                if !onAppearIsAsync {
+                    store.perform(onAppearActions, scope: componentScope, locals: bindings)
                 }
-            }.task {
-                if component["on_appear_async"] as? Bool == true {
+            }.task(id: onAppearLifecycleRevision) {
+                if onAppearIsAsync {
                     let bindings = store.bindings(component["states"] as? [[String: Any]] ?? [], parameters: componentParameters, scope: componentScope)
-                    do { _ = try await store.performAsync(component["on_appear"] as? [Any] ?? [], scope: componentScope, locals: bindings) }
+                    do { _ = try await store.performAsync(onAppearActions, scope: componentScope, locals: bindings) }
                     catch is CancellationError { return }
                     catch { store.reportRuntimeFailure(error) }
                 }
+            }.onChange(of: store.moduleGeneration) { _ in
+                guard !onAppearIsAsync, relaunchesTasksOnModuleUpdate else { return }
+                let bindings = store.bindings(component["states"] as? [[String: Any]] ?? [], parameters: componentParameters, scope: componentScope)
+                store.perform(onAppearActions, scope: componentScope, locals: bindings)
             }.onDisappear {
                 store.perform(component["on_disappear"] as? [Any] ?? [], scope: componentScope, locals: componentParameters)
                 store.clearNativeEventSubscriptions(scope: componentScope)
                 store.clearNativeTasks(scope: componentScope)
                 componentRef?.detach()
             })
-        case "NativeComponentCall":
+        case NexaDevNodeKind.nativeComponentCall:
             let namespace = fields["namespace"] as? String ?? ""
             let name = fields["name"] as? String ?? ""
             var arguments: [String: Any] = [:]
@@ -2413,43 +2503,43 @@ struct NexaDevNodeList: View {
             }
             NSLog("NexaDevRuntime: native component is unsupported: %@.%@", namespace, name)
             return AnyView(EmptyView())
-        case "Button":
-            let label = store.stringify(store.evaluate(fields["label"] ?? "", locals: locals, scope: scope))
-            let actions = fields["actions"] as? [Any] ?? []
-            let disabled = fields["disabled"].map { store.truthy(store.evaluate($0, locals: locals, scope: scope)) } ?? false
-            let loading = fields["loading"].map { store.truthy(store.evaluate($0, locals: locals, scope: scope)) } ?? false
+        case NexaDevNodeKind.button:
+            let label = store.stringify(store.evaluate(fields[NexaDevButtonProperty.label] ?? "", locals: locals, scope: scope))
+            let actions = fields[NexaDevButtonProperty.actions] as? [Any] ?? []
+            let disabled = nexaDevBoolProperty(fields[NexaDevButtonProperty.disabled], store: store, locals: locals, scope: scope) ?? false
+            let loading = nexaDevBoolProperty(fields[NexaDevButtonProperty.loading], store: store, locals: locals, scope: scope) ?? false
             let accessibilityLabel: String
-            if let expression = fields["accessibility_label"], !(expression is NSNull) {
+            if let expression = fields[NexaDevButtonProperty.accessibilityLabel], !(expression is NSNull) {
                 accessibilityLabel = store.stringify(store.evaluate(expression, locals: locals, scope: scope))
             } else {
                 accessibilityLabel = label
             }
-            let style: NexaSharedButtonStyleKind? = switch fields[NexaDevKeys.style] as? String {
+            let style: NexaSharedButtonStyleKind? = switch fields[NexaDevButtonProperty.style] as? String {
             case "Bordered": .bordered
             case "Borderless": .borderless
             case "Plain": .plain
             case "BorderedProminent": .borderedProminent
             default: nil
             }
-            let size: NexaSharedButtonSizeKind? = switch fields["size"] as? String {
+            let size: NexaSharedButtonSizeKind? = switch fields[NexaDevButtonProperty.size] as? String {
             case "Small": .small
             case "Regular": .regular
             case "Large": .large
             default: nil
             }
-            let shapeFields = fields["shape"] as? [String: Any] ?? [:]
-            let encodedShape = fields["shape"] as? String
+            let shapeFields = fields[NexaDevButtonProperty.shape] as? [String: Any] ?? [:]
+            let encodedShape = fields[NexaDevButtonProperty.shape] as? String
             let shape: NexaSharedButtonShapeKind
             if shapeFields["Circle"] != nil || encodedShape == "Circle" { shape = .circle }
             else if let radius = shapeFields["Rounded"] as? Double { shape = .rounded(CGFloat(radius)) }
             else if shapeFields["Capsule"] != nil || encodedShape == "Capsule" { shape = .capsule }
             else { shape = .capsule }
-            let icon = nexaDevIconSpec(fields["icon"], store: store, locals: locals, scope: scope, isDark: colorScheme == .dark)
+            let icon = nexaDevIconSpec(fields[NexaDevButtonProperty.icon], store: store, locals: locals, scope: scope, isDark: colorScheme == .dark)
             let iconOnlyCircle: Bool
             if icon != nil, label.isEmpty, case .circle = shape { iconOnlyCircle = true }
             else { iconOnlyCircle = false }
             let tint: Color? = {
-                guard let tintValue = fields["tint"] as? [String: Any] else { return nil }
+                guard let tintValue = fields[NexaDevButtonProperty.tint] as? [String: Any] else { return nil }
                 if let dynamic = tintValue["Dynamic"] {
                     return devHexColor(store.stringify(store.evaluate(dynamic, locals: locals, scope: scope)))
                 }
@@ -2485,12 +2575,12 @@ struct NexaDevNodeList: View {
                 loading: loading,
                 disabled: disabled,
                 accessibilityLabel: accessibilityLabel,
-                glass: fields["glass"] as? Bool == true,
+                glass: fields[NexaDevButtonProperty.glass] as? Bool == true,
                 iconOnlyCircle: iconOnlyCircle,
                 action: { store.perform(actions, scope: scope, locals: locals) },
                 label: {
                     if let icon {
-                        if nexaDevUsesIconOnlyButtonLabel(fields["label"], comment: fields["comment"]) {
+                        if nexaDevUsesIconOnlyButtonLabel(fields[NexaDevButtonProperty.label], comment: fields["comment"]) {
                             NexaIconView(icon: icon, description: "", size: 17)
                         } else {
                             Label {
@@ -2504,7 +2594,7 @@ struct NexaDevNodeList: View {
                     }
                 }
             ))
-        case "Pressable":
+        case NexaDevNodeKind.pressable:
             let children = fields["children"] as? [Any] ?? []
             let contextMenu = fields["context_menu"] as? [Any] ?? []
             let actions = fields["actions"] as? [Any] ?? []
@@ -2514,7 +2604,7 @@ struct NexaDevNodeList: View {
             let dragActions = fields[NexaDevKeys.dragActions] as? [Any] ?? []
             let pinchParameter = fields[NexaDevKeys.pinchParameter] as? String
             let pinchActions = fields[NexaDevKeys.pinchActions] as? [Any] ?? []
-            let disabled = fields["disabled"].map { store.truthy(store.evaluate($0, locals: locals, scope: scope)) } ?? false
+            let disabled = nexaDevBoolProperty(fields["disabled"], store: store, locals: locals, scope: scope) ?? false
             let fillMaxSize = fields["fill_max_size"] as? Bool == true
             let haptic = fields["haptic"] as? String
             let content = NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
@@ -2525,9 +2615,7 @@ struct NexaDevNodeList: View {
             let hasLongPress = !longPressActions.isEmpty
             let longPressMinimumDuration: Double
             if hasLongPress {
-                let durationMs = fields[NexaDevKeys.longPressDurationMs].flatMap {
-                    (store.evaluate($0, locals: locals, scope: scope) as? NSNumber)?.intValue
-                } ?? 500
+                let durationMs = nexaDevIntProperty(fields[NexaDevKeys.longPressDurationMs], store: store, locals: locals, scope: scope) ?? 500
                 longPressMinimumDuration = Double(max(1, durationMs)) / 1000.0
             } else {
                 longPressMinimumDuration = 0
@@ -2657,11 +2745,11 @@ struct NexaDevNodeList: View {
                     }
                 }
             ))
-        case "TextInput":
+        case NexaDevNodeKind.textInput:
             let name = fields["state"] as? String ?? ""
             let sourcePlaceholder = fields["placeholder"] as? String ?? ""
             let placeholder = store.localizedText(key: sourcePlaceholder, fallback: sourcePlaceholder)
-            let maxLength = fields["max_length"] as? Int
+            let maxLength = nexaDevIntProperty(fields["max_length"], store: store, locals: locals, scope: scope)
             let onChange = fields["on_change"] as? [String: Any]
             let onFocus = fields["on_focus"] as? [Any]
             let initialFocus = store.evaluate(fields["focused"], locals: locals, scope: scope) as? Bool ?? false
@@ -2706,12 +2794,12 @@ struct NexaDevNodeList: View {
                 multiline: fields["multiline"] as? Bool == true,
                 searchable: fields["searchable"] as? Bool == true,
                 maxLength: maxLength,
-                fontSize: fields["font_size"] as? CGFloat,
+                fontSize: nexaDevNumberExpression(fields["font_size"], store: store, locals: locals, scope: scope),
                 fontFamily: fields["font_family"] as? String,
                 fontRelativeTo: fields["font"] as? String == "Title3" ? .title3 : .body,
                 fontDefaultSize: fields["font"] as? String == "Title3" ? 20 : 17,
-                textColor: devColor(fields["text_color"], isDark: colorScheme == .dark),
-                placeholderColor: devColor(fields["placeholder_color"], isDark: colorScheme == .dark),
+                textColor: nexaDevColorExpression(fields["text_color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope),
+                placeholderColor: nexaDevColorExpression(fields["placeholder_color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope),
                 clearable: fields["clearable"] as? Bool == true,
                 minLines: fields["min_lines"] as? Int,
                 maxLines: fields["max_lines"] as? Int,
@@ -2734,7 +2822,7 @@ struct NexaDevNodeList: View {
                     }
                 }
             ))
-        case "FastList":
+        case NexaDevNodeKind.fastList:
             guard let plan = fields["plan"] as? [String: Any],
                   let countPlan = plan["Count"] as? [String: Any]
                     ?? plan["Items"] as? [String: Any]
@@ -2797,12 +2885,7 @@ struct NexaDevNodeList: View {
             }
             let reverseLayout = options[NexaDevKeys.reverseLayout] as? Bool ?? false
             let pageSnap = options[NexaDevKeys.pageSnap] as? Bool ?? false
-            let scrollEnabledExpression = options["scroll_enabled"].flatMap {
-                $0 is NSNull ? nil : $0
-            }
-            let scrollEnabled = scrollEnabledExpression.map {
-                store.truthy(store.evaluate($0, locals: locals, scope: scope))
-            } ?? true
+            let scrollEnabled = nexaDevBoolProperty(options["scroll_enabled"], store: store, locals: locals, scope: scope) ?? true
             let showDividers = options["show_dividers"] as? Bool ?? true
             let hideHorizontalScrollbar = options[NexaDevKeys.hideHorizontalScrollbar] as? Bool ?? false
             let hideVerticalScrollbar = options[NexaDevKeys.hideVerticalScrollbar] as? Bool ?? false
@@ -2811,7 +2894,7 @@ struct NexaDevNodeList: View {
             let sectionName = countPlan["section"] as? String ?? "section"
             let children = options["children"] as? [Any] ?? []
             let itemExtent = options["item_extent"] as? Double
-            let spacing = options["gap"] as? Double ?? 0
+            let spacing = nexaDevDoubleProperty(options["gap"], store: store, locals: locals, scope: scope) ?? 0
             let scrollPositionName = options["scroll_position"] as? String
             let requestedIndex = scrollPositionName.flatMap { name in
                 (store.value(name, scope: scope) as? NSNumber)?.intValue
@@ -2982,7 +3065,7 @@ struct NexaDevNodeList: View {
             ).onDisappear {
                 if let taskOwner { store.clearNativeTasks(owner: taskOwner) }
             })
-        case "Switch":
+        case NexaDevNodeKind.switchNode:
             let name = fields["state"] as? String ?? ""
             let label = store.stringify(store.evaluate(fields["label"] ?? "", locals: locals, scope: scope))
             let change = fields["on_change"] as? [String: Any]
@@ -3001,12 +3084,12 @@ struct NexaDevNodeList: View {
                 get: { store.truthy(store.value(name, scope: scope)) },
                 set: { store.setValue(name, value: $0, scope: scope) }
             ), onChange: onChange))
-        case "Slider":
+        case NexaDevNodeKind.slider:
             let name = fields["state"] as? String ?? ""
-            let min = (store.evaluate(fields["min"] ?? 0, locals: locals, scope: scope) as? NSNumber)?.doubleValue ?? 0
-            let max = (store.evaluate(fields["max"] ?? 1, locals: locals, scope: scope) as? NSNumber)?.doubleValue ?? 1
-            let step = fields["step"] as? Double ?? 0.0
-            let showStepIndicators = fields["show_step_indicators"] as? Bool ?? true
+            let min = nexaDevDoubleProperty(fields["min"], store: store, locals: locals, scope: scope) ?? 0
+            let max = nexaDevDoubleProperty(fields["max"], store: store, locals: locals, scope: scope) ?? 1
+            let step = nexaDevDoubleProperty(fields["step"], store: store, locals: locals, scope: scope) ?? 0.0
+            let showStepIndicators = nexaDevBoolProperty(fields["show_step_indicators"], store: store, locals: locals, scope: scope) ?? true
             func color(_ key: String) -> Color? {
                 guard let value = fields[key] as? [String: Any] else { return nil }
                 if let dynamic = value["Dynamic"] {
@@ -3022,9 +3105,9 @@ struct NexaDevNodeList: View {
             ), minValue: min, maxValue: max, step: step,
                 showStepIndicators: showStepIndicators,
                 tint: color("tint"), trackColor: color("track_color"), thumbColor: color("thumb_color"),
-                trackHeight: fields["track_height"] as? CGFloat,
-                thumbSize: fields["thumb_size"] as? CGFloat,
-                hitSlop: fields["hit_slop"] as? CGFloat,
+                trackHeight: nexaDevNumberExpression(fields["track_height"], store: store, locals: locals, scope: scope),
+                thumbSize: nexaDevNumberExpression(fields["thumb_size"], store: store, locals: locals, scope: scope),
+                hitSlop: nexaDevNumberExpression(fields["hit_slop"], store: store, locals: locals, scope: scope),
                 onChange: { value in
                     if let onChange, let parameter = onChange["parameter"] as? String {
                         var changeLocals = locals
@@ -3039,8 +3122,8 @@ struct NexaDevNodeList: View {
                         store.perform(onEditingChanged["actions"] as? [Any] ?? [], scope: scope, locals: changeLocals)
                     }
                 }))
-        case "ProgressBar":
-            let progress = (store.evaluate(fields["progress"] ?? NSNull(), locals: locals, scope: scope) as? NSNumber)?.doubleValue
+        case NexaDevNodeKind.progressBar:
+            let progress = nexaDevDoubleProperty(fields["progress"], store: store, locals: locals, scope: scope)
             let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]
             func color(_ key: String) -> Color? {
                 guard let value = style[key] as? [String: Any] else { return nil }
@@ -3053,11 +3136,11 @@ struct NexaDevNodeList: View {
                 progress: progress,
                 tint: color("tint"),
                 trackColor: color("track_color"),
-                thickness: style["thickness"] as? CGFloat,
-                cornerRadius: style["corner_radius"] as? CGFloat
+                thickness: nexaDevNumberExpression(style["thickness"], store: store, locals: locals, scope: scope).map { max($0, 0) },
+                cornerRadius: nexaDevNumberExpression(style["corner_radius"], store: store, locals: locals, scope: scope).map { max($0, 0) }
             ))
-        case "ProgressRing":
-            let progress = (store.evaluate(fields["progress"] ?? NSNull(), locals: locals, scope: scope) as? NSNumber)?.doubleValue
+        case NexaDevNodeKind.progressRing:
+            let progress = nexaDevDoubleProperty(fields["progress"], store: store, locals: locals, scope: scope)
             let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]
             func color(_ key: String) -> Color? {
                 guard let value = style[key] as? [String: Any] else { return nil }
@@ -3070,10 +3153,10 @@ struct NexaDevNodeList: View {
                 progress: progress,
                 tint: color("tint"),
                 trackColor: color("track_color"),
-                size: style["size"] as? CGFloat,
-                thickness: style["thickness"] as? CGFloat
+                size: nexaDevNumberExpression(style["size"], store: store, locals: locals, scope: scope).map { max($0, 0) },
+                thickness: nexaDevNumberExpression(style["thickness"], store: store, locals: locals, scope: scope).map { max($0, 0) }
             ))
-        case "SegmentedControl":
+        case NexaDevNodeKind.segmentedControl:
             let name = fields["state"] as? String ?? ""
             let items = store.evaluate(fields["items"] ?? NSNull(), locals: locals, scope: scope) as? [String] ?? []
             func color(_ key: String) -> Color? {
@@ -3083,7 +3166,7 @@ struct NexaDevNodeList: View {
                 }
                 return devColor(value, isDark: colorScheme == .dark)
             }
-            let fontSize = fields["font_size"] as? CGFloat
+            let fontSize = nexaDevNumberExpression(fields["font_size"], store: store, locals: locals, scope: scope)
             let fontWeight: Font.Weight?
             switch fields["font_weight"] as? String {
             case "Normal": fontWeight = .regular
@@ -3095,8 +3178,8 @@ struct NexaDevNodeList: View {
             return AnyView(NexaSegmentedControlPrimitive(items: items, selection: Binding(
                 get: { store.value(name, scope: scope) as? String ?? "" },
                 set: { store.setValue(name, value: $0, scope: scope) }
-            ), animation: nexaDevAnimation(fields["animation"]), tint: color("tint"), background: color("background"), textColor: color("text_color"), selectedTextColor: color("selected_text_color"), fontSize: fontSize, fontWeight: fontWeight, height: fields["height"] as? CGFloat, cornerRadius: fields["corner_radius"] as? CGFloat, borderColor: color("border_color"), borderWidth: fields["border_width"] as? CGFloat))
-        case "Picker":
+            ), animation: nexaDevAnimation(fields["animation"]), tint: color("tint"), background: color("background"), textColor: color("text_color"), selectedTextColor: color("selected_text_color"), fontSize: fontSize, fontWeight: fontWeight, height: nexaDevNumberExpression(fields["height"], store: store, locals: locals, scope: scope), cornerRadius: nexaDevNumberExpression(fields["corner_radius"], store: store, locals: locals, scope: scope), borderColor: color("border_color"), borderWidth: nexaDevNumberExpression(fields["border_width"], store: store, locals: locals, scope: scope)))
+        case NexaDevNodeKind.picker:
             let name = fields["state"] as? String ?? ""
             let items = store.evaluate(fields["items"] ?? NSNull(), locals: locals, scope: scope) as? [String] ?? []
             let evaluatedItemIcons = fields["item_icons"].flatMap { value -> [Any]? in
@@ -3125,22 +3208,19 @@ struct NexaDevNodeList: View {
                     EmptyView()
                 }
             })
-        case "PickerDate":
+        case NexaDevNodeKind.pickerDate:
             let pickerFields = fields["props"] as? [String: Any] ?? fields
-            func evaluated(_ key: String) -> Any? {
-                guard let value = pickerFields[key], !(value is NSNull) else { return nil }
-                return store.evaluate(value, locals: locals, scope: scope)
-            }
             func integer(_ key: String) -> Int64? {
-                guard let value = evaluated(key) else { return nil }
-                if let number = value as? NSNumber { return number.int64Value }
-                return value as? Int64
+                nexaDevInt64Property(pickerFields[key], store: store, locals: locals, scope: scope)
             }
             func string(_ key: String) -> String? {
-                evaluated(key).map { store.stringify($0) }
+                nexaDevStringProperty(pickerFields[key], store: store, locals: locals, scope: scope)
             }
             func boolean(_ key: String) -> Bool? {
-                evaluated(key).map { store.truthy($0) }
+                nexaDevBoolProperty(pickerFields[key], store: store, locals: locals, scope: scope)
+            }
+            func number(_ key: String) -> CGFloat? {
+                nexaDevNumberExpression(pickerFields[key], store: store, locals: locals, scope: scope)
             }
             func color(_ key: String) -> Color? {
                 guard let value = pickerFields[key] as? [String: Any] else { return nil }
@@ -3193,23 +3273,23 @@ struct NexaDevNodeList: View {
                 backgroundColor: color("background_color"),
                 pickerBackgroundColor: color("picker_background_color"),
                 borderColor: color("border_color"),
-                borderWidth: pickerFields["border_width"] as? CGFloat,
-                cornerRadius: pickerFields["corner_radius"] as? CGFloat,
+                borderWidth: number("border_width"),
+                cornerRadius: number("corner_radius"),
                 localeIdentifier: string("locale"),
                 timeZoneIdentifier: string("time_zone"),
                 is24Hour: boolean("is_24_hour"),
                 enabled: boolean("enabled"),
                 accessibilityLabel: string("accessibility_label")
             ))
-        case "Icon":
+        case NexaDevNodeKind.icon:
             let icon = nexaDevIconSpec(fields["icon"], store: store, locals: locals, scope: scope, isDark: colorScheme == .dark)
                 ?? NexaIconSpec(symbol: "questionmark")
             return AnyView(NexaIconView(icon: icon, description: nil, size: nil))
-        case "SystemIcon":
+        case NexaDevNodeKind.systemIcon:
             let icon = nexaDevIconSpec(fields["icon"], store: store, locals: locals, scope: scope, isDark: colorScheme == .dark)
                 ?? NexaIconSpec(symbol: "questionmark")
             let description = fields["description"] as? String
-            let size = fields["size"] as? CGFloat
+            let size = nexaDevNumberExpression(fields["size"], store: store, locals: locals, scope: scope)
             let tintValue = fields["tint"] as? [String: Any] ?? [:]
             let tint: Color? = if let dynamic = tintValue["Dynamic"] {
                 devHexColor(store.stringify(store.evaluate(dynamic, locals: locals, scope: scope)))
@@ -3217,17 +3297,13 @@ struct NexaDevNodeList: View {
                 devColor(fields["tint"], isDark: colorScheme == .dark)
             }
             return AnyView(NexaIconView(icon: icon, description: description, size: size, tint: tint))
-        case "FontIcon":
+        case NexaDevNodeKind.fontIcon:
             let glyphValue = store.evaluate(fields["glyph"] ?? 0, locals: locals, scope: scope)
             let glyph = (glyphValue as? NSNumber)?.int32Value ?? -1
             let family = fields["font_family"] as? String ?? ""
             let description = fields["description"] as? String
-            let size: CGFloat? = {
-                guard let rawSize = fields["size"], !(rawSize is NSNull) else { return nil }
-                let value = store.evaluate(rawSize, locals: locals, scope: scope)
-                guard let number = value as? NSNumber else { return nil }
-                return CGFloat(min(512.0, max(1.0, number.doubleValue)))
-            }()
+            let size: CGFloat? = nexaDevDoubleProperty(fields["size"], store: store, locals: locals, scope: scope)
+                .map { CGFloat(min(512.0, max(1.0, $0))) }
             let tintValue = fields["tint"] as? [String: Any] ?? [:]
             let tint: Color? = if let dynamic = tintValue["Dynamic"] {
                 devHexColor(store.stringify(store.evaluate(dynamic, locals: locals, scope: scope)))
@@ -3243,9 +3319,9 @@ struct NexaDevNodeList: View {
                 layers: nexaDevIconLayers(fields["layers"]),
                 layerColors: nexaDevIconLayerColors(fields["layer_colors"], store: store, locals: locals, scope: scope, isDark: colorScheme == .dark)
             ))
-        case "LinearGradient":
-            let start = devColor(fields["start_color"], isDark: colorScheme == .dark) ?? .clear
-            let end = devColor(fields["end_color"], isDark: colorScheme == .dark) ?? .clear
+        case NexaDevNodeKind.linearGradient:
+            let start = nexaDevColorExpression(fields["start_color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) ?? .clear
+            let end = nexaDevColorExpression(fields["end_color"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) ?? .clear
             let direction = fields["direction"] as? String ?? "top_to_bottom"
             let points: (UnitPoint, UnitPoint) = switch direction {
             case "bottom_to_top", "BottomToTop": (.bottom, .top)
@@ -3254,9 +3330,9 @@ struct NexaDevNodeList: View {
             case "top_to_bottom", "TopToBottom": (.top, .bottom)
             default: (.top, .bottom)
             }
-            let height = fields["height"] as? Double ?? 180
+            let height = nexaDevDoubleProperty(fields["height"], store: store, locals: locals, scope: scope) ?? 180
             return AnyView(NexaLinearGradientPrimitive(colors: [start, end], startPoint: points.0, endPoint: points.1, height: height))
-        case "Image":
+        case NexaDevNodeKind.image:
             let source = fields["source"] as? [String: Any] ?? [:]
             let description = fields["description"] as? String ?? ""
             let fit: NexaImageScale = (fields["fit"] as? String ?? fields["scale"] as? String) == "Fill" ? .fill : .fit
@@ -3266,8 +3342,9 @@ struct NexaDevNodeList: View {
             let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]
             let sharedExpression = fields["shared_element"] as? [String: Any]
             let fitHeight: CGFloat? = {
-                let h = nexaDevDimension(style["height"]) ?? nexaDevDimension(style["max_height"])
-                let w = nexaDevDimension(style["width"])
+                let h = nexaDevDimension(style["height"], store: store, locals: locals, scope: scope)
+                    ?? nexaDevDimension(style["max_height"], store: store, locals: locals, scope: scope)
+                let w = nexaDevDimension(style["width"], store: store, locals: locals, scope: scope)
                 let hv: CGFloat? = if case .fixed(let v) = h { v } else { nil }
                 let wv: CGFloat? = if case .fixed(let v) = w { v } else { nil }
                 return switch (wv, hv) {
@@ -3307,20 +3384,24 @@ struct NexaDevNodeList: View {
                     autoReplay: autoReplay
                 ))
             }
-            let hasHeightBound = nexaDevDimension(style["height"]) != nil || nexaDevDimension(style["max_height"]) != nil
+            let hasHeightBound = nexaDevDimension(style["height"], store: store, locals: locals, scope: scope) != nil
+                || nexaDevDimension(style["max_height"], store: store, locals: locals, scope: scope) != nil
             if fit == .fill && hasHeightBound {
                 var sizeStyle = style
-                if nexaDevDimension(sizeStyle["width"]) == nil && nexaDevDimension(sizeStyle["max_width"]) == nil {
+                if nexaDevDimension(sizeStyle["width"], store: store, locals: locals, scope: scope) == nil
+                    && nexaDevDimension(sizeStyle["max_width"], store: store, locals: locals, scope: scope) == nil {
                     sizeStyle["width"] = "Fill"
                 }
-                if nexaDevDimension(sizeStyle["height"]) == nil {
+                if nexaDevDimension(sizeStyle["height"], store: store, locals: locals, scope: scope) == nil {
                     sizeStyle["height"] = sizeStyle["max_height"]
                 }
-                let sizedBase = applyViewSize(AnyView(Color.clear), style: sizeStyle)
+                let sizedBase = applyViewSize(AnyView(Color.clear), style: sizeStyle, locals: locals, scope: scope)
                 rendered = AnyView(sizedBase.overlay(rendered).clipped().contentShape(Rectangle()))
                 rendered = applyViewSurfaceAndEffects(rendered, style: style, locals: locals, scope: scope)
             } else {
-                if fit == .fill && nexaDevDimension(style["width"]) == nil && nexaDevDimension(style["max_width"]) == nil {
+                if fit == .fill
+                    && nexaDevDimension(style["width"], store: store, locals: locals, scope: scope) == nil
+                    && nexaDevDimension(style["max_width"], store: store, locals: locals, scope: scope) == nil {
                     rendered = AnyView(rendered.frame(maxWidth: .infinity).clipped())
                 }
                 rendered = applyViewStyle(rendered, style: style, frameAlignment: .center, locals: locals, scope: scope)
@@ -3330,11 +3411,12 @@ struct NexaDevNodeList: View {
                 rendered = AnyView(rendered.matchedGeometryEffect(id: id, in: namespace))
             }
             return rendered
-        case "RefreshControl":
+        case NexaDevNodeKind.refreshControl:
             let state = fields["state"] as? String ?? ""
+            let enabled = nexaDevBoolProperty(fields["enabled"], store: store, locals: locals, scope: scope) ?? true
             let actions = fields["actions"] as? [Any] ?? []
             let children = fields["children"] as? [Any] ?? []
-            return AnyView(NexaRefreshPrimitive(hasNativeScrollOwner: nexaDevContainsNativeScrollOwner(children)) {
+            let content = NexaRefreshPrimitive(hasNativeScrollOwner: nexaDevContainsNativeScrollOwner(children)) {
                 NexaDevNodeList(
                     nodes: children,
                     module: module,
@@ -3344,17 +3426,27 @@ struct NexaDevNodeList: View {
                 )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .refreshable {
+            if !enabled {
+                return AnyView(content)
+            }
+            return AnyView(content.refreshable {
                 store.perform(actions, scope: scope, locals: locals)
                 while store.truthy(store.value(state, scope: scope)) {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             })
-        case "ForEach":
-            let values = store.evaluate(fields["collection"] ?? [], locals: locals, scope: scope) as? [Any] ?? []
-            let itemName = fields["item"] as? String ?? "item"
-            let indexName = fields["index"] as? String ?? "index"
-            let children = fields["children"] as? [Any] ?? []
+        case NexaDevNodeKind.forEach:
+            let collection = fields[NexaDevForEachProperty.collection] ?? []
+            let programKey = nexaDevProgramCacheKey(identity, "foreach.collection")
+            let values = store.evaluate(
+                collection,
+                locals: locals,
+                scope: scope,
+                programKey: programKey
+            ) as? [Any] ?? []
+            let itemName = fields[NexaDevForEachProperty.item] as? String ?? "item"
+            let indexName = fields[NexaDevForEachProperty.index] as? String ?? "index"
+            let children = fields[NexaDevForEachProperty.children] as? [Any] ?? []
             return AnyView(ForEach(values.indices, id: \.self) { position in
                 let rowLocals = {
                     var itemLocals = locals
@@ -3373,7 +3465,27 @@ struct NexaDevNodeList: View {
                     }
                 }
             })
-        case "If":
+        case NexaDevNodeKind.selectionScope:
+            let binding = fields[NexaDevKeys.selectionBinding] as? String ?? ""
+            let selectorValue = store.evaluate(
+                fields[NexaDevKeys.selectionSelector] ?? NSNull(),
+                locals: locals,
+                scope: scope,
+                programKey: nexaDevProgramCacheKey(identity, "selection.selector")
+            )
+            var scopedLocals = locals
+            if !binding.isEmpty {
+                scopedLocals[binding] = selectorValue
+            }
+            let children = fields[NexaDevKeys.children] as? [Any] ?? []
+            return AnyView(NexaDevNodeList(
+                nodes: children,
+                module: module,
+                store: store,
+                parameters: scopedLocals,
+                stateScope: scope
+            ).transition(.identity))
+        case NexaDevNodeKind.ifNode:
             let condition = fields["condition"].map { store.truthy(store.evaluate($0, locals: locals, scope: scope)) } ?? false
             let stateName = nexaDevTransitionStateName(fields["condition"])
             let renderContent: (Bool, [String: Any]) -> AnyView = { target, targetLocals in
@@ -3405,18 +3517,32 @@ struct NexaDevNodeList: View {
                 let targetLocals = nexaDevTransitionLocals(locals, stateName: stateName, target: target)
                 return renderContent(target, targetLocals)
             })
-        case "When":
-            let rawValue = store.evaluate(fields["value"] ?? NSNull(), locals: locals, scope: scope)
+        case NexaDevNodeKind.whenNode:
+            let rawValue = store.evaluate(
+                fields["value"] ?? NSNull(),
+                locals: locals,
+                scope: scope,
+                programKey: nexaDevProgramCacheKey(identity, "when.value")
+            )
             let value = store.stringify(rawValue)
             let cases = fields["cases"] as? [[String: Any]] ?? []
+            let staticCaseBodies = store.cachedStaticWhenCaseBodies(
+                cases,
+                cacheKey: nexaDevProgramCacheKey(identity, "when.cases")
+            )
             let stateName = nexaDevTransitionStateName(fields["value"])
             let renderContent: (String, [String: Any]) -> AnyView = { target, targetLocals in
-                let matchingCase = cases.first { item in
-                    store.stringify(store.evaluate(item["value"] ?? NSNull(), locals: targetLocals, scope: scope)) == target
+                let selectedChildren: [Any]
+                if let staticCaseBodies {
+                    selectedChildren = staticCaseBodies[target] ?? fields["else_body"] as? [Any] ?? []
+                } else {
+                    let matchingCase = cases.first { item in
+                        store.stringify(store.evaluate(item["value"] ?? NSNull(), locals: targetLocals, scope: scope)) == target
+                    }
+                    selectedChildren = matchingCase?["body"] as? [Any] ?? fields["else_body"] as? [Any] ?? []
                 }
-                let children = matchingCase?["body"] as? [Any] ?? fields["else_body"] as? [Any] ?? []
                 return AnyView(NexaDevNodeList(
-                    nodes: children,
+                    nodes: selectedChildren,
                     module: module,
                     store: store,
                     parameters: targetLocals,
@@ -3441,19 +3567,19 @@ struct NexaDevNodeList: View {
                 let targetLocals = nexaDevTransitionLocals(locals, stateName: stateName, target: targetValue)
                 return renderContent(store.stringify(targetValue), targetLocals)
             })
-        case "Link":
+        case NexaDevNodeKind.link:
             let urlText = store.stringify(store.evaluate(fields["url"] ?? "", locals: locals, scope: scope))
             let children = fields["children"] as? [Any] ?? []
             return AnyView(NexaLinkPrimitive(destination: URL(string: urlText)) {
                 NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
             })
-        case "Accessibility":
+        case NexaDevNodeKind.accessibility:
             let label = store.stringify(store.evaluate(fields["label"] ?? "", locals: locals, scope: scope))
             let hint = fields["hint"].flatMap { $0 is NSNull ? nil : store.stringify(store.evaluate($0, locals: locals, scope: scope)) }
             let value = fields["value"].flatMap { $0 is NSNull ? nil : store.stringify(store.evaluate($0, locals: locals, scope: scope)) }
             let children = fields["children"] as? [Any] ?? []
             let omitLabel = children.count == 1
-                && ((children.first as? [String: Any])?["Image"] as? [String: Any])?["description"] as? String == label
+                && ((children.first as? [String: Any])?[NexaDevNodeKind.image] as? [String: Any])?["description"] as? String == label
             return AnyView(NexaAccessibilityPrimitive(
                 label: Text(label),
                 hint: hint.map { Text($0) },
@@ -3463,7 +3589,7 @@ struct NexaDevNodeList: View {
             ) {
                 NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
             })
-        case "KeyboardAware":
+        case NexaDevNodeKind.keyboardAware:
             let children = fields["children"] as? [Any] ?? []
             let toolbar = fields[NexaDevKeys.keyboardToolbar] as? [Any]
             let dismissMode = fields["dismiss"] as? String == "Interactive" ? ScrollDismissesKeyboardMode.interactively : .never
@@ -3492,14 +3618,14 @@ struct NexaDevNodeList: View {
                 dismissMode: dismissMode,
                 hideHorizontalScrollbar: fields[NexaDevKeys.hideHorizontalScrollbar] as? Bool ?? false,
                 hideVerticalScrollbar: fields[NexaDevKeys.hideVerticalScrollbar] as? Bool ?? false,
-                focusedInputOffset: CGFloat((fields[NexaDevKeys.focusedInputOffset] as? NSNumber)?.doubleValue ?? 0),
+                focusedInputOffset: nexaDevNumberExpression(fields[NexaDevKeys.focusedInputOffset], store: store, locals: locals, scope: scope) ?? 0,
                 hasToolbar: toolbar != nil,
                 onShow: eventHandler(fields[NexaDevKeys.keyboardOnShow]),
                 onHide: eventHandler(fields[NexaDevKeys.keyboardOnHide])
             ) { renderedChildren } toolbar: {
                 if let renderedToolbar { renderedToolbar }
             })
-        case "AppBottomBar":
+        case NexaDevNodeKind.appBottomBar:
             let rawState = fields["state"] as? String ?? ""
             let state = rawState.isEmpty ? "__nexa_auto_tab_\(identity)" : rawState
             let tabs = fields["tabs"] as? [[String: Any]] ?? []
@@ -3534,10 +3660,7 @@ struct NexaDevNodeList: View {
                 nexaDevTabToolbars(tab)
             }
             let tabTitle: ([String: Any]) -> String = { tab in
-                guard let labelExpression = tab["label_expr"], !(labelExpression is NSNull) else {
-                    return tab["label"] as? String ?? ""
-                }
-                return store.stringify(store.evaluate(labelExpression, locals: locals, scope: scope))
+                nexaDevStringProperty(tab["label"], store: store, locals: locals, scope: scope) ?? ""
             }
             let tabContent: (Int) -> AnyView = { index in
                 let tab = tabs[index]
@@ -3561,7 +3684,7 @@ struct NexaDevNodeList: View {
                         store.stringify(store.evaluate($0, locals: locals, scope: scope))
                     } ?? "Search"
                     let searchInput: [String: Any] = [
-                        "TextInput": [
+                        NexaDevNodeKind.textInput: [
                             "state": searchState,
                             "placeholder": searchPrompt,
                             "keyboard": "Text",
@@ -3776,7 +3899,7 @@ struct NexaDevNodeList: View {
             return AnyView(
                 tabView.environment(\.nexaDevSelectedTabIndex, Int32(selectedTab))
             )
-        case "PagePager":
+        case NexaDevNodeKind.pagePager:
             let state = fields["state"] as? String ?? ""
             let pages = fields["pages"] as? [[Any]] ?? []
             let selected = (store.value(state, scope: scope) as? NSNumber)?.intValue ?? 0
@@ -3807,7 +3930,7 @@ struct NexaDevNodeList: View {
                     store.setValue(state, value: index, scope: scope)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity))
-        case "Toolbar":
+        case NexaDevNodeKind.toolbar:
             let children = fields["children"] as? [Any] ?? []
             let placement: ToolbarItemPlacement = fields["placement"] as? String == "Leading" ? .topBarLeading : .topBarTrailing
             return AnyView(EmptyView().toolbar {
@@ -3817,7 +3940,7 @@ struct NexaDevNodeList: View {
                     }
                 }
             })
-        case "BottomSheet":
+        case NexaDevNodeKind.bottomSheet:
             let children = fields["children"] as? [Any] ?? []
             let componentRef = fields["component_ref"]
                 .flatMap { value -> NexaBottomSheetRef? in
@@ -3825,17 +3948,16 @@ struct NexaDevNodeList: View {
                     return store.evaluate(value, locals: locals, scope: scope) as? NexaBottomSheetRef
                 } ?? NexaBottomSheetRef()
             let contentSized = fields["content_sized"] as? Bool ?? false
-            let cornerRadius = (fields["corner_radius"] as? NSNumber).map { CGFloat(truncating: $0) }
+            let cornerRadius = nexaDevNumberExpression(fields["corner_radius"], store: store, locals: locals, scope: scope)
             let detentFractions = (fields["detents"] as? [NSNumber] ?? [0.5, 1.0])
                 .map { CGFloat(truncating: $0) }
             let detents = Set(detentFractions.map { PresentationDetent.fraction($0) })
             let initialFraction = (fields["initial_detent"] as? NSNumber)
                 .map { CGFloat(truncating: $0) } ?? detentFractions.first ?? 0.5
             let initialDetent = PresentationDetent.fraction(initialFraction)
-            let showDragIndicator = fields["show_drag_indicator"] as? Bool ?? true
-            let contentPadding = (fields["content_padding"] as? NSNumber)
-                .map { CGFloat(truncating: $0) } ?? 0
-            let allowsDismissal = fields["allows_dismissal"] as? Bool ?? true
+            let showDragIndicator = nexaDevBoolProperty(fields["show_drag_indicator"], store: store, locals: locals, scope: scope) ?? true
+            let contentPadding = nexaDevNumberExpression(fields["content_padding"], store: store, locals: locals, scope: scope) ?? 0
+            let allowsDismissal = nexaDevBoolProperty(fields["allows_dismissal"], store: store, locals: locals, scope: scope) ?? true
             let onDismissActions = fields["on_dismiss"] as? [Any] ?? []
             let backgroundColor: Color?
             if let value = fields["background_color"] as? [String: Any] {
@@ -3875,15 +3997,15 @@ struct NexaDevNodeList: View {
                 initialDetent: initialDetent,
                 showDragIndicator: showDragIndicator,
                 allowsDismissal: allowsDismissal,
-                allowsBackgroundInteraction: fields["allows_background_interaction"] as? Bool ?? false,
-                shouldDismissOnBackPress: fields["should_dismiss_on_back_press"] as? Bool ?? true,
+                allowsBackgroundInteraction: nexaDevBoolProperty(fields["allows_background_interaction"], store: store, locals: locals, scope: scope) ?? false,
+                shouldDismissOnBackPress: nexaDevBoolProperty(fields["should_dismiss_on_back_press"], store: store, locals: locals, scope: scope) ?? true,
                 backgroundColor: backgroundColor,
                 scrimColor: scrimColor,
                 onDismiss: { store.perform(onDismissActions, scope: scope, locals: locals) }
             ) {
                 NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
             })
-        case "Dialog":
+        case NexaDevNodeKind.dialog:
             let state = fields["state"] as? String ?? ""
             let title = store.stringify(store.evaluate(fields["title"] ?? NSNull(), locals: locals, scope: scope))
             let message = store.stringify(store.evaluate(fields["message"] ?? NSNull(), locals: locals, scope: scope))
@@ -3894,7 +4016,7 @@ struct NexaDevNodeList: View {
             ), title: Text(title), message: message.isEmpty ? nil : Text(message)) {
                 NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
             })
-        case "ConfirmationDialog":
+        case NexaDevNodeKind.confirmationDialog:
             let state = fields["state"] as? String ?? ""
             let title = store.stringify(store.evaluate(fields["title"] ?? NSNull(), locals: locals, scope: scope))
             let children = fields["children"] as? [Any] ?? []
@@ -3904,9 +4026,9 @@ struct NexaDevNodeList: View {
             ), title: Text(title)) {
                 NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
             })
-        case "NavigationStack":
+        case NexaDevNodeKind.navigationStack:
             return navigationStack(fields, locals: locals, scope: scope, identity: identity)
-        case "NavigationSplitView":
+        case NexaDevNodeKind.navigationSplitView:
             let sidebar = fields["sidebar"] as? [Any] ?? []
             let detail = fields["detail"] as? [Any] ?? []
             let visibleState = fields["detail_visible"] as? String ?? ""
@@ -3924,7 +4046,7 @@ struct NexaDevNodeList: View {
                     detailView
                 }
             ))
-        case "NavigationLink":
+        case NexaDevNodeKind.navigationLink:
             let screenIndex = fields["destination"] as? Int ?? -1
             let screens = module["screens"] as? [[String: Any]] ?? []
             guard screens.indices.contains(screenIndex),
@@ -3932,10 +4054,8 @@ struct NexaDevNodeList: View {
             else { return AnyView(EmptyView()) }
             let children = fields["children"] as? [Any] ?? []
             let guardExpression = fields["guard"]
-            let enabled = guardExpression.map { expression in
-                expression is NSNull || store.truthy(store.evaluate(expression, locals: locals, scope: scope))
-            } ?? true
-            let staticallyDisabled = (guardExpression as? [String: Any])?["Bool"] as? Bool == false
+            let enabled = nexaDevBoolProperty(guardExpression, store: store, locals: locals, scope: scope) ?? true
+            let staticallyDisabled = (guardExpression as? [String: Any])?["Static"] as? Bool == false
             guard !staticallyDisabled else {
                 return AnyView(NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope))
             }
@@ -4465,7 +4585,7 @@ private struct NexaDevNavigationStackHostView: View {
             let backTitle = text("back_title")
             let inline = (navTitle["mode"] as? String) != "Large"
             let leading = (navTitle["alignment"] as? String) == "Leading"
-            let hideBackButton = navTitle["hide_back_button"] as? Bool ?? false
+            let hideBackButton = nexaDevBoolProperty(navTitle["hide_back_button"], store: store, locals: screenBindings, scope: effectiveScope) ?? false
             let toolbars = nexaDevTabToolbars(navTitle["toolbars"] as? [Any] ?? [])
             let customTitle = navTitle["custom_content"] as? [Any] ?? []
             var titled = AnyView(NexaNavigationScreenPrimitive(
@@ -4636,7 +4756,7 @@ private func nexaDevMarqueeRevision(_ nodes: [Any], store: NexaDevStateStore, lo
     var values: [String] = []
     func visit(_ value: Any) {
         if let object = value as? [String: Any] {
-            if object["State"] != nil || object["String"] != nil { values.append(store.stringify(store.evaluate(object, locals: locals, scope: scope))); return }
+            if object[NexaDevExprKind.state] != nil || object[NexaDevExprKind.literalString] != nil { values.append(store.stringify(store.evaluate(object, locals: locals, scope: scope))); return }
             for key in object.keys.sorted() { if let child = object[key] { visit(child) } }
         } else if let array = value as? [Any] { array.forEach(visit) }
     }

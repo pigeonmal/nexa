@@ -1,6 +1,8 @@
 import Foundation
 import SwiftUI
 
+private let nexaDevAsyncWhileYieldInterval = 10_000
+
 // Internal action-local metadata lets nested task launches inherit the native
 // view that owns them without changing the app or component state scope.
 let nexaDevTaskOwnerLocal = "__nexa_task_owner"
@@ -132,7 +134,9 @@ extension NexaDevStateStore {
     }
 
     func perform(_ actions: [Any], scope: String, locals: [String: Any]) {
-        _ = performActions(actions, scope: scope, locals: locals)
+        NexaDevStateReadTracking.$isSuppressed.withValue(true) {
+            _ = performActions(actions, scope: scope, locals: locals)
+        }
     }
 
     func launchNativeTask(
@@ -247,9 +251,9 @@ extension NexaDevStateStore {
         for action in actions {
             if pendingPluginFailure != nil { return .normal }
             if let unitVariant = action as? String {
-                if unitVariant == "Break" { return .break }
-                if unitVariant == "Continue" { return .continue }
-                if unitVariant == "NavigationBack" {
+                if unitVariant == NexaDevActionKind.breakAction { return .break }
+                if unitVariant == NexaDevActionKind.continueAction { return .continue }
+                if unitVariant == NexaDevActionKind.navigationBack {
                     popNavigation(
                         stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
                         scope: scope,
@@ -259,7 +263,7 @@ extension NexaDevStateStore {
                 continue
             }
             guard let tagged = action as? [String: Any] else { continue }
-            if let navigation = tagged["NavigationPush"] as? [String: Any] {
+            if let navigation = tagged[NexaDevActionKind.navigationPush] as? [String: Any] {
                 let destination = (navigation["destination"] as? NSNumber)?.intValue
                     ?? (navigation["destination"] as? Int)
                     ?? -1
@@ -274,11 +278,11 @@ extension NexaDevStateStore {
                 )
                 continue
             }
-            if let command = tagged["NavigationCommand"] as? [String: Any] {
+            if let command = tagged[NexaDevActionKind.navigationCommand] as? [String: Any] {
                 executeNavigationCommand(command, locals: actionLocals, scope: scope)
                 continue
             }
-            if tagged["NavigationBack"] != nil {
+            if tagged[NexaDevActionKind.navigationBack] != nil {
                 popNavigation(
                     stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
                     scope: scope,
@@ -286,7 +290,7 @@ extension NexaDevStateStore {
                 )
                 continue
             }
-            if let backResult = tagged["NavigationBackWithResult"] as? [String: Any] {
+            if let backResult = tagged[NexaDevActionKind.navigationBackWithResult] as? [String: Any] {
                 let value = backResult["value"].map { evaluate($0, locals: actionLocals, scope: scope) } ?? NSNull()
                 popNavigation(
                     stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
@@ -296,28 +300,28 @@ extension NexaDevStateStore {
                 )
                 continue
             }
-            if let binding = tagged["Let"] as? [String: Any],
+            if let binding = tagged[NexaDevActionKind.letBinding] as? [String: Any],
                let name = binding["name"] as? String,
                let expression = binding["value"] {
                 actionLocals[name] = evaluate(expression, locals: actionLocals, scope: scope)
                 continue
             }
-            if let assignment = tagged["Assign"] as? [String: Any],
+            if let assignment = tagged[NexaDevActionKind.assign] as? [String: Any],
                let name = assignment["name"] as? String,
                let expression = assignment["value"] {
                 let value = evaluate(expression, locals: actionLocals, scope: scope)
                 setValue(name, value: value, scope: scope)
                 actionLocals[name] = value
-            } else if let expression = tagged["Expression"] {
+            } else if let expression = tagged[NexaDevActionKind.expression] {
                 _ = evaluate(expression, locals: actionLocals, scope: scope)
-            } else if let branch = tagged["If"] as? [String: Any],
+            } else if let branch = tagged[NexaDevActionKind.ifAction] as? [String: Any],
                       let condition = branch["condition"] {
                 let selected = truthy(evaluate(condition, locals: actionLocals, scope: scope))
                     ? branch["then_branch"] as? [Any]
                     : branch["else_branch"] as? [Any]
                 let flow = performActions(selected ?? [], scope: scope, locals: actionLocals)
                 if flow != .normal { return flow }
-            } else if let loop = tagged["For"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.forLoop] as? [String: Any],
                       let name = loop["name"] as? String,
                       let iterableExpression = loop["iterable"] {
                 let values = evaluate(iterableExpression, locals: actionLocals, scope: scope)
@@ -337,7 +341,7 @@ extension NexaDevStateStore {
                     case .normal, .continue: continue
                     }
                 }
-            } else if let loop = tagged["ForMap"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.forMap] as? [String: Any],
                       let keyName = loop["key_name"] as? String,
                       let valueName = loop["value_name"] as? String,
                       let iterableExpression = loop["iterable"],
@@ -351,7 +355,7 @@ extension NexaDevStateStore {
                     case .normal, .continue: continue
                     }
                 }
-            } else if let loop = tagged["While"] as? [String: Any], let condition = loop["condition"] {
+            } else if let loop = tagged[NexaDevActionKind.whileLoop] as? [String: Any], let condition = loop["condition"] {
                 iterationLoop: for _ in 0..<10_000 {
                     guard truthy(evaluate(condition, locals: actionLocals, scope: scope)) else { break }
                     switch performActions(loop["body"] as? [Any] ?? [], scope: scope, locals: actionLocals) {
@@ -359,7 +363,7 @@ extension NexaDevStateStore {
                     case .normal, .continue: continue
                     }
                 }
-            } else if let assignment = tagged["NativePropertyAssign"] as? [String: Any],
+            } else if let assignment = tagged[NexaDevActionKind.nativePropertyAssign] as? [String: Any],
                       let receiverExpression = assignment["receiver"],
                       let property = assignment["property"] as? String,
                       let valueExpression = assignment["value"] {
@@ -368,7 +372,7 @@ extension NexaDevStateStore {
                 if !NexaDevPluginBridge.writeInstanceProperty(receiver: receiver, property: property, value: value) {
                     NSLog("NexaDevRuntime: native property write is unsupported: %@", property)
                 }
-            } else if let subscription = tagged["NativeEventSubscribe"] as? [String: Any],
+            } else if let subscription = tagged[NexaDevActionKind.nativeEventSubscribe] as? [String: Any],
                       let receiverExpression = subscription["receiver"],
                       let property = subscription["property"] as? String {
                 let receiver = evaluate(receiverExpression, locals: actionLocals, scope: scope)
@@ -382,7 +386,7 @@ extension NexaDevStateStore {
                 ) {
                     NSLog("NexaDevRuntime: native event subscription is unsupported: %@", property)
                 }
-            } else if let subscription = tagged["NetworkStatusSubscribe"] as? [String: Any],
+            } else if let subscription = tagged[NexaDevActionKind.networkStatusSubscribe] as? [String: Any],
                       let parameter = subscription["parameter"] as? String {
                 subscribeNetworkStatus(
                     parameter: parameter,
@@ -390,7 +394,7 @@ extension NexaDevStateStore {
                     scope: scope,
                     locals: actionLocals
                 )
-            } else if let task = tagged["TaskLaunch"] as? [String: Any] {
+            } else if let task = tagged[NexaDevActionKind.taskLaunch] as? [String: Any] {
                 launchNativeTask(
                     handle: task["handle"] as? String,
                     executor: task["executor"] as? String ?? "Main",
@@ -399,10 +403,10 @@ extension NexaDevStateStore {
                     locals: actionLocals,
                     owner: actionLocals[nexaDevTaskOwnerLocal] as? String
                 )
-            } else if let task = tagged["TaskCancel"] as? [String: Any],
+            } else if let task = tagged[NexaDevActionKind.taskCancel] as? [String: Any],
                       let handle = task["handle"] as? String {
                 cancelNativeTask(handle: handle, scope: scope)
-            } else if let animated = tagged["WithAnimation"] as? [String: Any] {
+            } else if let animated = tagged[NexaDevActionKind.withAnimation] as? [String: Any] {
                 let actions = animated["actions"] as? [Any] ?? []
                 let targets = animated["animated_states"] as? [String] ?? []
                 let flow: NexaDevActionFlow
@@ -414,10 +418,10 @@ extension NexaDevStateStore {
                     }
                 }
                 if flow != .normal { return flow }
-            } else if let mutation = tagged["CollectionMutation"] as? [String: Any],
+            } else if let mutation = tagged[NexaDevActionKind.collectionMutation] as? [String: Any],
                       let name = mutation["name"] as? String {
                 performCollectionMutation(mutation, name: name, scope: scope, locals: actionLocals)
-            } else if let tryCatch = tagged["TryCatch"] as? [String: Any] {
+            } else if let tryCatch = tagged[NexaDevActionKind.tryCatch] as? [String: Any] {
                 pendingPluginFailure = nil
                 let flow = performActions(tryCatch["body"] as? [Any] ?? [], scope: scope, locals: actionLocals)
                 if flow != .normal { return flow }
@@ -437,9 +441,9 @@ extension NexaDevStateStore {
                         pendingPluginFailure = failure
                     }
                 }
-            } else if tagged["Break"] != nil {
+            } else if tagged[NexaDevActionKind.breakAction] != nil {
                 return .break
-            } else if tagged["Continue"] != nil {
+            } else if tagged[NexaDevActionKind.continueAction] != nil {
                 return .continue
             }
         }
@@ -599,7 +603,7 @@ extension NexaDevStateStore {
         for raw in actions {
             guard let tagged = raw as? [String: Any], let (kind, payload) = tagged.first else { continue }
             let fields = payload as? [String: Any] ?? [:]
-            if kind == "NativeEventSubscribe",
+            if kind == NexaDevActionKind.nativeEventSubscribe,
                let receiverExpression = fields["receiver"],
                let property = fields["property"] as? String,
                let receiver = stableNativeEventReceiver(receiverExpression, locals: locals, scope: scope) {
@@ -618,7 +622,7 @@ extension NexaDevStateStore {
                 }
                 continue
             }
-            if kind == "NetworkStatusSubscribe",
+            if kind == NexaDevActionKind.networkStatusSubscribe,
                let parameter = fields["parameter"] as? String {
                 let id = "\(scope)/\(parameter)"
                 if !networkStatusSubscriptions.contains(where: { $0.id == id }) {
@@ -631,14 +635,14 @@ extension NexaDevStateStore {
                 }
                 continue
             }
-            if kind == "If", let condition = fields["condition"] {
+            if kind == NexaDevActionKind.ifAction, let condition = fields["condition"] {
                 let selected = truthy(evaluate(condition, locals: locals, scope: scope))
                     ? fields["then_branch"] as? [Any]
                     : fields["else_branch"] as? [Any]
                 if let selected {
                     installLifecycleNativeEventSubscriptions(selected, scope: scope, locals: locals)
                 }
-            } else if kind == "For",
+            } else if kind == NexaDevActionKind.forLoop,
                       let name = fields["name"] as? String,
                       let iterable = fields["iterable"] {
                 let values = evaluate(iterable, locals: locals, scope: scope)
@@ -650,7 +654,7 @@ extension NexaDevStateStore {
                         fields["body"] as? [Any] ?? [], scope: scope, locals: iterationLocals
                     )
                 }
-            } else if kind == "ForMap",
+            } else if kind == NexaDevActionKind.forMap,
                       let keyName = fields["key_name"] as? String,
                       let valueName = fields["value_name"] as? String,
                       let iterable = fields["iterable"] {
@@ -663,7 +667,7 @@ extension NexaDevStateStore {
                         fields["body"] as? [Any] ?? [], scope: scope, locals: iterationLocals
                     )
                 }
-            } else if kind == "While", let condition = fields["condition"] {
+            } else if kind == NexaDevActionKind.whileLoop, let condition = fields["condition"] {
                 for _ in 0..<10_000 {
                     guard truthy(evaluate(condition, locals: locals, scope: scope)) else { break }
                     installLifecycleNativeEventSubscriptions(
@@ -699,9 +703,9 @@ extension NexaDevStateStore {
               let (kind, payload) = tagged.first
         else { return nil }
         switch kind {
-        case "State":
+        case NexaDevExprKind.state:
             return evaluate(expression, locals: locals, scope: scope)
-        case "Member":
+        case NexaDevExprKind.member:
             guard let member = payload as? [String: Any],
                   let base = member["base"],
                   stableNativeEventReceiver(base, locals: locals, scope: scope) != nil
@@ -716,7 +720,7 @@ extension NexaDevStateStore {
         if let array = value as? [Any] {
             for item in array { collectNativeEventSubscriptions(item, into: &result) }
         } else if let object = value as? [String: Any] {
-            if let subscription = object["NativeEventSubscribe"] as? [String: Any] {
+            if let subscription = object[NexaDevActionKind.nativeEventSubscribe] as? [String: Any] {
                 result.append(subscription)
             }
             for nested in object.values { collectNativeEventSubscriptions(nested, into: &result) }
@@ -759,7 +763,7 @@ extension NexaDevStateStore {
                 if let match = findNetworkStatusAction(in: item, parameter: parameter) { return match }
             }
         } else if let object = value as? [String: Any] {
-            if let subscription = object["NetworkStatusSubscribe"] as? [String: Any],
+            if let subscription = object[NexaDevActionKind.networkStatusSubscribe] as? [String: Any],
                subscription["parameter"] as? String == parameter {
                 return subscription
             }
@@ -777,15 +781,15 @@ extension NexaDevStateStore {
         arguments: [Any]
     ) {
         switch mutation["operation"] as? String {
-        case "ArrayAppend":
+        case NexaDevCollectionMutationKind.arrayAppend:
             var array = value(name, scope: scope) as? [Any] ?? []
             if let item = arguments.first { array.append(item) }
             setValue(name, value: array, scope: scope)
-        case "ArrayRemoveAt":
+        case NexaDevCollectionMutationKind.arrayRemoveAt:
             var array = value(name, scope: scope) as? [Any] ?? []
             if let index = (arguments.first as? NSNumber)?.intValue, array.indices.contains(index) { array.remove(at: index) }
             setValue(name, value: array, scope: scope)
-        case "ArrayMove":
+        case NexaDevCollectionMutationKind.arrayMove:
             var array = value(name, scope: scope) as? [Any] ?? []
             if arguments.count >= 2,
                let from = (arguments[0] as? NSNumber)?.intValue,
@@ -795,7 +799,7 @@ extension NexaDevStateStore {
                 array.insert(item, at: to)
             }
             setValue(name, value: array, scope: scope)
-        case "ArrayMoveSubset":
+        case NexaDevCollectionMutationKind.arrayMoveSubset:
             var array = value(name, scope: scope) as? [Any] ?? []
             guard arguments.count >= 3,
                   let from = (arguments[0] as? NSNumber)?.intValue,
@@ -813,24 +817,24 @@ extension NexaDevStateStore {
                 }
             }
             if cursor == subset.count { setValue(name, value: array, scope: scope) }
-        case "SetInsert", "SetRemove":
+        case NexaDevCollectionMutationKind.setInsert, NexaDevCollectionMutationKind.setRemove:
             var set = NexaDevValueCodec.asSet(value(name, scope: scope)) ?? []
             if let item = arguments.first.map(NexaDevHashableValue.init) {
-                if mutation["operation"] as? String == "SetInsert" { set.insert(item) } else { set.remove(item) }
+                if mutation["operation"] as? String == NexaDevCollectionMutationKind.setInsert { set.insert(item) } else { set.remove(item) }
             }
             setValue(name, value: set, scope: scope)
-        case "Replace":
+        case NexaDevCollectionMutationKind.replace:
             // A collection state keeps its identity: only the contents are
             // replaced, which is what the generated code does too.
             if let replacement = arguments.first { setValue(name, value: replacement, scope: scope) }
-        case "MapSet", "MapRemove":
+        case NexaDevCollectionMutationKind.mapSet, NexaDevCollectionMutationKind.mapRemove:
             var map = value(name, scope: scope) as? [String: Any] ?? [:]
             if let key = arguments.first.map(stringify) {
-                if mutation["operation"] as? String == "MapSet", arguments.count > 1 { map[key] = arguments[1] }
+                if mutation["operation"] as? String == NexaDevCollectionMutationKind.mapSet, arguments.count > 1 { map[key] = arguments[1] }
                 else { map.removeValue(forKey: key) }
             }
             setValue(name, value: map, scope: scope)
-        case "MapClear":
+        case NexaDevCollectionMutationKind.mapClear:
             setValue(name, value: [String: Any](), scope: scope)
         default: break
         }
@@ -841,13 +845,23 @@ extension NexaDevStateStore {
         scope: String,
         locals: [String: Any]
     ) async throws -> NexaDevActionFlow {
+        try await NexaDevStateReadTracking.$isSuppressed.withValue(true) {
+            try await performAsyncTracked(actions, scope: scope, locals: locals)
+        }
+    }
+
+    private func performAsyncTracked(
+        _ actions: [Any],
+        scope: String,
+        locals: [String: Any]
+    ) async throws -> NexaDevActionFlow {
         var actionLocals = locals
         for action in actions {
             try Task.checkCancellation()
             if let flow = action as? String {
-                if flow == "Break" { return .break }
-                if flow == "Continue" { return .continue }
-                if flow == "NavigationBack" {
+                if flow == NexaDevActionKind.breakAction { return .break }
+                if flow == NexaDevActionKind.continueAction { return .continue }
+                if flow == NexaDevActionKind.navigationBack {
                     popNavigation(
                         stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
                         scope: scope,
@@ -857,11 +871,11 @@ extension NexaDevStateStore {
                 continue
             }
             guard let tagged = action as? [String: Any] else { continue }
-            if let binding = tagged["Let"] as? [String: Any],
+            if let binding = tagged[NexaDevActionKind.letBinding] as? [String: Any],
                let name = binding["name"] as? String,
                let expression = binding["value"] {
                 actionLocals[name] = try await evaluateAsync(expression, locals: actionLocals, scope: scope)
-            } else if let navigation = tagged["NavigationPush"] as? [String: Any] {
+            } else if let navigation = tagged[NexaDevActionKind.navigationPush] as? [String: Any] {
                 let destination = (navigation["destination"] as? NSNumber)?.intValue
                     ?? (navigation["destination"] as? Int)
                     ?? -1
@@ -873,13 +887,13 @@ extension NexaDevStateStore {
                     presentation: navigation["presentation"] as? String ?? "Card",
                     detents: (navigation["detents"] as? [NSNumber] ?? []).map(\.doubleValue)
                 )
-            } else if tagged["NavigationBack"] != nil {
+            } else if tagged[NexaDevActionKind.navigationBack] != nil {
                 popNavigation(
                     stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
                     scope: scope,
                     locals: actionLocals
                 )
-            } else if let backResult = tagged["NavigationBackWithResult"] as? [String: Any] {
+            } else if let backResult = tagged[NexaDevActionKind.navigationBackWithResult] as? [String: Any] {
                 let value = backResult["value"].map { evaluate($0, locals: actionLocals, scope: scope) } ?? NSNull()
                 popNavigation(
                     stackIdentity: actionLocals["__nexa_navigation_stack_identity"] as? String,
@@ -887,9 +901,9 @@ extension NexaDevStateStore {
                     locals: actionLocals,
                     result: value
                 )
-            } else if let command = tagged["NavigationCommand"] as? [String: Any] {
+            } else if let command = tagged[NexaDevActionKind.navigationCommand] as? [String: Any] {
                 executeNavigationCommand(command, locals: actionLocals, scope: scope)
-            } else if let tryCatch = tagged["TryCatch"] as? [String: Any] {
+            } else if let tryCatch = tagged[NexaDevActionKind.tryCatch] as? [String: Any] {
                 do {
                     let flow = try await performAsync(
                         tryCatch["body"] as? [Any] ?? [],
@@ -916,12 +930,12 @@ extension NexaDevStateStore {
                         throw error
                     }
                 }
-            } else if let assignment = tagged["Assign"] as? [String: Any],
+            } else if let assignment = tagged[NexaDevActionKind.assign] as? [String: Any],
                let name = assignment["name"] as? String,
                let expression = assignment["value"] {
                 let value = try await evaluateAsync(expression, locals: actionLocals, scope: scope)
                 setValue(name, value: value, scope: scope)
-            } else if let assignment = tagged["NativePropertyAssign"] as? [String: Any],
+            } else if let assignment = tagged[NexaDevActionKind.nativePropertyAssign] as? [String: Any],
                       let receiverExpression = assignment["receiver"],
                       let property = assignment["property"] as? String,
                       let valueExpression = assignment["value"] {
@@ -930,7 +944,7 @@ extension NexaDevStateStore {
                 if !NexaDevPluginBridge.writeInstanceProperty(receiver: receiver, property: property, value: value) {
                     NSLog("NexaDevRuntime: native property write is unsupported: %@", property)
                 }
-            } else if let subscription = tagged["NativeEventSubscribe"] as? [String: Any],
+            } else if let subscription = tagged[NexaDevActionKind.nativeEventSubscribe] as? [String: Any],
                       let receiverExpression = subscription["receiver"],
                       let property = subscription["property"] as? String {
                 let receiver = try await evaluateAsync(receiverExpression, locals: actionLocals, scope: scope)
@@ -944,7 +958,7 @@ extension NexaDevStateStore {
                 ) {
                     NSLog("NexaDevRuntime: native event subscription is unsupported: %@", property)
                 }
-            } else if let subscription = tagged["NetworkStatusSubscribe"] as? [String: Any],
+            } else if let subscription = tagged[NexaDevActionKind.networkStatusSubscribe] as? [String: Any],
                       let parameter = subscription["parameter"] as? String {
                 subscribeNetworkStatus(
                     parameter: parameter,
@@ -952,7 +966,7 @@ extension NexaDevStateStore {
                     scope: scope,
                     locals: actionLocals
                 )
-            } else if let task = tagged["TaskLaunch"] as? [String: Any] {
+            } else if let task = tagged[NexaDevActionKind.taskLaunch] as? [String: Any] {
                 launchNativeTask(
                     handle: task["handle"] as? String,
                     executor: task["executor"] as? String ?? "Main",
@@ -961,10 +975,10 @@ extension NexaDevStateStore {
                     locals: actionLocals,
                     owner: actionLocals[nexaDevTaskOwnerLocal] as? String
                 )
-            } else if let task = tagged["TaskCancel"] as? [String: Any],
+            } else if let task = tagged[NexaDevActionKind.taskCancel] as? [String: Any],
                       let handle = task["handle"] as? String {
                 cancelNativeTask(handle: handle, scope: scope)
-            } else if let animated = tagged["WithAnimation"] as? [String: Any] {
+            } else if let animated = tagged[NexaDevActionKind.withAnimation] as? [String: Any] {
                 let actions = animated["actions"] as? [Any] ?? []
                 let targets = animated["animated_states"] as? [String] ?? []
                 let flow: NexaDevActionFlow
@@ -976,7 +990,7 @@ extension NexaDevStateStore {
                     }
                 }
                 if flow != .normal { return flow }
-            } else if let branch = tagged["If"] as? [String: Any],
+            } else if let branch = tagged[NexaDevActionKind.ifAction] as? [String: Any],
                       let condition = branch["condition"] {
                 let value = try await evaluateAsync(condition, locals: actionLocals, scope: scope)
                 let selected = truthy(value)
@@ -984,9 +998,9 @@ extension NexaDevStateStore {
                     : branch["else_branch"] as? [Any]
                 let flow = try await performAsync(selected ?? [], scope: scope, locals: actionLocals)
                 if flow != .normal { return flow }
-            } else if let expression = tagged["Expression"] {
+            } else if let expression = tagged[NexaDevActionKind.expression] {
                 _ = try await evaluateAsync(expression, locals: actionLocals, scope: scope)
-            } else if let loop = tagged["For"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.forLoop] as? [String: Any],
                       let name = loop["name"] as? String,
                       let iterableExpression = loop["iterable"] {
                 let evaluated = try await evaluateAsync(iterableExpression, locals: actionLocals, scope: scope)
@@ -1010,7 +1024,7 @@ extension NexaDevStateStore {
                     case .continue, .normal: continue
                     }
                 }
-            } else if let loop = tagged["ForMap"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.forMap] as? [String: Any],
                       let keyName = loop["key_name"] as? String,
                       let valueName = loop["value_name"] as? String,
                       let iterableExpression = loop["iterable"],
@@ -1028,8 +1042,10 @@ extension NexaDevStateStore {
                     case .continue, .normal: continue
                     }
                 }
-            } else if let loop = tagged["While"] as? [String: Any], let condition = loop["condition"] {
-                iterationLoop: for _ in 0..<10_000 {
+            } else if let loop = tagged[NexaDevActionKind.whileLoop] as? [String: Any], let condition = loop["condition"] {
+                var iterationsUntilYield = 0
+                iterationLoop: while true {
+                    try Task.checkCancellation()
                     guard truthy(try await evaluateAsync(condition, locals: actionLocals, scope: scope)) else { break }
                     switch try await performAsync(
                         loop["body"] as? [Any] ?? [],
@@ -1037,19 +1053,24 @@ extension NexaDevStateStore {
                         locals: actionLocals
                     ) {
                     case .break: break iterationLoop
-                    case .continue, .normal: continue
+                    case .continue, .normal: break
+                    }
+                    iterationsUntilYield += 1
+                    if iterationsUntilYield == nexaDevAsyncWhileYieldInterval {
+                        iterationsUntilYield = 0
+                        await Task.yield()
                     }
                 }
-            } else if let mutation = tagged["CollectionMutation"] as? [String: Any],
+            } else if let mutation = tagged[NexaDevActionKind.collectionMutation] as? [String: Any],
                       let name = mutation["name"] as? String {
                 var arguments: [Any] = []
                 for argument in mutation["arguments"] as? [Any] ?? [] {
                     arguments.append(try await evaluateAsync(argument, locals: actionLocals, scope: scope))
                 }
                 applyCollectionMutation(mutation, name: name, scope: scope, arguments: arguments)
-            } else if tagged["Break"] != nil {
+            } else if tagged[NexaDevActionKind.breakAction] != nil {
                 return .break
-            } else if tagged["Continue"] != nil {
+            } else if tagged[NexaDevActionKind.continueAction] != nil {
                 return .continue
             }
         }
@@ -1064,16 +1085,16 @@ extension NexaDevStateStore {
         var functionLocals = locals
         for action in actions {
             guard let tagged = action as? [String: Any] else { continue }
-            if let binding = tagged["Let"] as? [String: Any],
+            if let binding = tagged[NexaDevActionKind.letBinding] as? [String: Any],
                let name = binding["name"] as? String,
                let value = binding["value"] {
                 functionLocals[name] = evaluate(value, locals: functionLocals, scope: scope)
-            } else if let returned = tagged["Return"] as? [String: Any],
+            } else if let returned = tagged[NexaDevActionKind.returnAction] as? [String: Any],
                       let value = returned["value"] {
                 return .returned(evaluate(value, locals: functionLocals, scope: scope))
-            } else if let expression = tagged["Expression"] {
+            } else if let expression = tagged[NexaDevActionKind.expression] {
                 _ = evaluate(expression, locals: functionLocals, scope: scope)
-            } else if let branch = tagged["If"] as? [String: Any],
+            } else if let branch = tagged[NexaDevActionKind.ifAction] as? [String: Any],
                       let condition = branch["condition"] {
                 let selected = truthy(evaluate(condition, locals: functionLocals, scope: scope))
                     ? branch["then_branch"] as? [Any]
@@ -1083,7 +1104,7 @@ extension NexaDevStateStore {
                 case .normal: break
                 case .returned, .break, .continue: return flow
                 }
-            } else if let tryCatch = tagged["TryCatch"] as? [String: Any] {
+            } else if let tryCatch = tagged[NexaDevActionKind.tryCatch] as? [String: Any] {
                 pendingPluginFailure = nil
                 let flow = performFunctionActions(
                     tryCatch["body"] as? [Any] ?? [],
@@ -1118,7 +1139,7 @@ extension NexaDevStateStore {
                     case .returned, .break, .continue: return flow
                     }
                 }
-            } else if let loop = tagged["For"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.forLoop] as? [String: Any],
                       let name = loop["name"] as? String,
                       let iterable = loop["iterable"] {
                 let evaluated = evaluate(iterable, locals: functionLocals, scope: scope)
@@ -1136,9 +1157,9 @@ extension NexaDevStateStore {
                     case .returned(let value): return .returned(value)
                     }
                 }
-            } else if tagged["Break"] != nil {
+            } else if tagged[NexaDevActionKind.breakAction] != nil {
                 return .break
-            } else if tagged["Continue"] != nil {
+            } else if tagged[NexaDevActionKind.continueAction] != nil {
                 return .continue
             }
             if pendingPluginFailure != nil { return .normal }
@@ -1176,14 +1197,14 @@ extension NexaDevStateStore {
         var functionLocals = locals
         for action in actions {
             guard let tagged = action as? [String: Any] else { continue }
-            if let binding = tagged["Let"] as? [String: Any],
+            if let binding = tagged[NexaDevActionKind.letBinding] as? [String: Any],
                let name = binding["name"] as? String,
                let value = binding["value"] {
                 functionLocals[name] = try await evaluateAsync(value, locals: functionLocals, scope: scope)
-            } else if let returned = tagged["Return"] as? [String: Any],
+            } else if let returned = tagged[NexaDevActionKind.returnAction] as? [String: Any],
                       let value = returned["value"] {
                 return .returned(try await evaluateAsync(value, locals: functionLocals, scope: scope))
-            } else if let branch = tagged["If"] as? [String: Any],
+            } else if let branch = tagged[NexaDevActionKind.ifAction] as? [String: Any],
                       let condition = branch["condition"] {
                 let value = try await evaluateAsync(condition, locals: functionLocals, scope: scope)
                 let selected = truthy(value)
@@ -1194,7 +1215,7 @@ extension NexaDevStateStore {
                 case .normal: break
                 case .returned, .break, .continue: return flow
                 }
-            } else if let tryCatch = tagged["TryCatch"] as? [String: Any] {
+            } else if let tryCatch = tagged[NexaDevActionKind.tryCatch] as? [String: Any] {
                 do {
                     let flow = try await performFunctionAsync(
                         tryCatch["body"] as? [Any] ?? [],
@@ -1238,9 +1259,9 @@ extension NexaDevStateStore {
                         throw error
                     }
                 }
-            } else if let expression = tagged["Expression"] {
+            } else if let expression = tagged[NexaDevActionKind.expression] {
                 _ = try await evaluateAsync(expression, locals: functionLocals, scope: scope)
-            } else if let loop = tagged["For"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.forLoop] as? [String: Any],
                       let name = loop["name"] as? String,
                       let iterable = loop["iterable"] {
                 let value = try await evaluateAsync(iterable, locals: functionLocals, scope: scope)
@@ -1261,7 +1282,7 @@ extension NexaDevStateStore {
                     case .returned(let value): return .returned(value)
                     }
                 }
-            } else if let loop = tagged["ForMap"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.forMap] as? [String: Any],
                       let keyName = loop["key_name"] as? String,
                       let valueName = loop["value_name"] as? String,
                       let iterable = loop["iterable"],
@@ -1276,19 +1297,26 @@ extension NexaDevStateStore {
                     case .returned(let value): return .returned(value)
                     }
                 }
-            } else if let loop = tagged["While"] as? [String: Any],
+            } else if let loop = tagged[NexaDevActionKind.whileLoop] as? [String: Any],
                       let condition = loop["condition"] {
-                iteration: for _ in 0..<10_000 {
+                var iterationsUntilYield = 0
+                iteration: while true {
+                    try Task.checkCancellation()
                     guard truthy(try await evaluateAsync(condition, locals: functionLocals, scope: scope)) else { break }
                     switch try await performFunctionAsync(loop["body"] as? [Any] ?? [], scope: scope, locals: functionLocals) {
-                    case .normal, .continue: continue
+                    case .normal, .continue: break
                     case .break: break iteration
                     case .returned(let value): return .returned(value)
                     }
+                    iterationsUntilYield += 1
+                    if iterationsUntilYield == nexaDevAsyncWhileYieldInterval {
+                        iterationsUntilYield = 0
+                        await Task.yield()
+                    }
                 }
-            } else if tagged["Break"] != nil {
+            } else if tagged[NexaDevActionKind.breakAction] != nil {
                 return .break
-            } else if tagged["Continue"] != nil {
+            } else if tagged[NexaDevActionKind.continueAction] != nil {
                 return .continue
             }
         }

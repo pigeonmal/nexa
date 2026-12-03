@@ -176,15 +176,41 @@ internal fun NexaDevErrorOverlay(
 }
 
 @Composable
-internal fun NexaDevPerformanceOverlay(fps: Int, frameTimeMs: Double, modifier: Modifier = Modifier) {
-    Row(
+internal fun NexaDevPerformanceOverlay(
+    fps: Int,
+    frameTimeMs: Double,
+    frameP50Ms: Double,
+    frameP95Ms: Double,
+    cpuPercent: Double,
+    pssMb: Double,
+    uiAllocKbPerSecond: Double,
+    modifier: Modifier = Modifier,
+) {
+    Column(
         modifier
             .clip(RoundedCornerShape(999.dp))
             .background(Color.Black.copy(alpha = 0.75f))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 9.dp, vertical = 6.dp),
     ) {
-        Text("$fps FPS", color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(end = 8.dp))
-        Text(String.format(java.util.Locale.US, "%.1f ms", frameTimeMs), color = Color.White, fontSize = 11.sp)
+        Row {
+            Text("$fps FPS", color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(end = 8.dp))
+            Text(String.format(java.util.Locale.US, "%.1f ms", frameTimeMs), color = Color.White, fontSize = 11.sp)
+        }
+        Text(
+            String.format(java.util.Locale.US, "p50 %.1f / p95 %.1f ms", frameP50Ms, frameP95Ms),
+            color = Color.White,
+            fontSize = 10.sp,
+        )
+        Text(
+            String.format(java.util.Locale.US, "CPU %.0f%% · PSS %.0f MB", cpuPercent, pssMb),
+            color = Color.White,
+            fontSize = 10.sp,
+        )
+        Text(
+            String.format(java.util.Locale.US, "UI alloc %.0f KB/s", uiAllocKbPerSecond),
+            color = Color.White,
+            fontSize = 10.sp,
+        )
     }
 }
 

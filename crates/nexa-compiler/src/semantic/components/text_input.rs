@@ -27,19 +27,28 @@ pub(super) fn lower_text_input_component(
     let component_ref = args.remove("ref");
     let max_length = args.remove("maxLength");
     let font = lower_text_input_font(args.remove("font"))?;
-    let font_size = optional_dimension(
-        args.remove("fontSize"),
-        "TextInput fontSize",
-        Some(ast::ThemeTokenKind::FontSize),
-        themes,
-    )?;
+    let font_size = args
+        .remove("fontSize")
+        .map(|expr| {
+            super::super::properties::lower_theme_or_number_property(
+                expr,
+                "TextInput fontSize",
+                Some(ast::ThemeTokenKind::FontSize),
+                None,
+                themes,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     let font_family = lower_text_font_family(args.remove("fontFamily"), themes)?;
-    let text_color = optional_color(args.remove("textColor"), "TextInput textColor", themes)?;
-    let placeholder_color = optional_color(
-        args.remove("placeholderColor"),
-        "TextInput placeholderColor",
-        themes,
-    )?;
+    let text_color = args
+        .remove("textColor")
+        .map(|value| super::lower_color_expression(value, "TextInput textColor", cx))
+        .transpose()?;
+    let placeholder_color = args
+        .remove("placeholderColor")
+        .map(|value| super::lower_color_expression(value, "TextInput placeholderColor", cx))
+        .transpose()?;
     let clearable = optional_bool(args.remove("clearable"), false, "clearable")?;
     let min_lines = lower_positive_integer(args.remove("minLines"), "TextInput minLines")?;
     let max_lines = lower_positive_integer(args.remove("maxLines"), "TextInput maxLines")?;
@@ -231,7 +240,16 @@ pub(super) fn lower_text_input_component(
             )
         })
         .transpose()?;
-    let max_length = lower_positive_integer(max_length, "TextInput maxLength")?;
+    let max_length = max_length
+        .map(|expr| {
+            super::super::properties::lower_int_property(
+                expr,
+                "TextInput maxLength",
+                Some((1, "`TextInput maxLength` must be a positive integer")),
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     if min_lines
         .zip(max_lines)
         .is_some_and(|(minimum, maximum)| minimum > maximum)

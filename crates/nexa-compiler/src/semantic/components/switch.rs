@@ -18,7 +18,13 @@ pub(super) fn lower_switch_component(
     let label = take_required_arg(&mut args, &inv.name, "label", span)?;
     let state = require_mutable_binding(&value, &Type::Bool, symbols, span, "Switch")?;
     let label = localize_ui_text(
-        lower_expr(&label, Some(&Type::String), &cx.exprs(false))?,
+        super::super::properties::lower_property_expr(
+            &label,
+            &Type::String,
+            "String",
+            "Switch label",
+            &cx.exprs(false),
+        )?,
         comment.clone(),
     );
     let on_change = match take_modifier(&mut modifiers, "onChange") {

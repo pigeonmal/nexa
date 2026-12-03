@@ -2,7 +2,8 @@ use std::{fs, path::Path};
 
 use nexa_ir::{
     AccessibilityRole, Action, ArithmeticOp, AutofillType, CollectionMutation, ColorExpression,
-    Expr, ListPlan, MemberKind, Node, NumericType, ReturnKeyType, SystemIcon, Type,
+    Dimension, Expr, ListPlan, MemberKind, Node, NumericType, PropertyValue, ReturnKeyType,
+    SystemIcon, Type,
     walk::{walk_actions, walk_ir},
 };
 
@@ -836,7 +837,7 @@ fn fast_list_auto_grid_uses_a_positive_minimum_cell_width() {
             min_cell_width: 168
         }
     );
-    assert_eq!(common.gap, 12.0);
+    assert_eq!(common.gap, PropertyValue::Static(12.0));
     assert!(nexa_ir::facts::ModuleFacts::analyze(&module).ui.lists.grid);
 
     let invalid = compile(
@@ -868,7 +869,7 @@ fn fast_list_auto_grid_uses_a_positive_minimum_cell_width() {
     assert!(
         negative_spacing
             .to_string()
-            .contains("must be finite and non-negative")
+            .contains("must be a non-negative numeric value")
     );
 }
 
@@ -895,7 +896,7 @@ fn fast_list_scroll_enabled_is_a_reactive_boolean_option() {
         panic!("expected the count-backed FastList plan");
     };
     assert!(matches!(
-        common.scroll_enabled.as_ref(),
+        common.scroll_enabled.as_ref().and_then(PropertyValue::dynamic_expr),
         Some(Expr::State(name, Type::Bool)) if name == "canScroll"
     ));
 
@@ -1577,9 +1578,10 @@ fn scroll_view_has_explicit_axis_content_extent_and_typed_scroll_refs() {
             Node::ViewInsets {
                 margin: Some(insets),
                 ..
-            } if insets.top.as_ref().is_some_and(
-                |value| matches!(value.as_ref(), Expr::Number { raw, .. } if raw == "1000"),
-            ) =>
+            } if insets
+                .top
+                .as_ref()
+                .is_some_and(|value| value.as_static() == Some(&1000.0)) =>
             {
                 large_margin_is_in_content = true;
             }
@@ -2194,9 +2196,12 @@ fn fixed_spacers_stay_fixed_in_ios_aot_and_devruntime() {
         ios_dev_renderer
             .contains("return AnyView(Color.clear.frame(width: width, height: height))")
     );
-    assert!(ios_dev_renderer.contains("let widthDimension = nexaDevDimension(fields[\"width\"])"));
+    assert!(ios_dev_renderer.contains("let widthDimension = nexaDevDimension(fields[\"width\"], store: store, locals: locals, scope: scope)"));
     let android_dev_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(android_dev_renderer.contains("val width = nexaDevDimension(fields.opt(\"width\"))"));
+    assert!(
+        android_dev_renderer
+            .contains("val width = nexaDevDimension(fields.opt(\"width\"), store, locals, scope)")
+    );
     assert!(android_dev_renderer.contains("resolvedWidth != null && resolvedHeight != null -> Modifier.size(resolvedWidth, resolvedHeight)"));
 }
 
@@ -2809,25 +2814,29 @@ fn text_input_static_style_lowers_to_typed_native_properties() {
     else {
         panic!("expected a lowered TextInput");
     };
-    assert_eq!(*font_size, Some(16.38));
+    assert_eq!(*font_size, Some(PropertyValue::Static(16.38)));
     assert_eq!(font_family.as_deref(), Some("Gilroy-Regular"));
     assert_eq!(
         *text_color,
-        Some(nexa_ir::ColorValue::Static(nexa_ir::Color {
-            red: 255,
-            green: 255,
-            blue: 255,
-            alpha: 255,
-        }))
+        Some(nexa_ir::ColorExpression::Static(
+            nexa_ir::ColorValue::Static(nexa_ir::Color {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            })
+        ))
     );
     assert_eq!(
         *placeholder_color,
-        Some(nexa_ir::ColorValue::Static(nexa_ir::Color {
-            red: 159,
-            green: 159,
-            blue: 159,
-            alpha: 255,
-        }))
+        Some(nexa_ir::ColorExpression::Static(
+            nexa_ir::ColorValue::Static(nexa_ir::Color {
+                red: 159,
+                green: 159,
+                blue: 159,
+                alpha: 255,
+            })
+        ))
     );
     assert!(*clearable);
 }
@@ -4046,13 +4055,13 @@ fn bottom_sheet_lowers_shared_native_detents_and_optional_surface_configuration(
             detents,
             content_padding,
             initial_detent: None,
-            show_drag_indicator: true,
-            allows_dismissal: true,
-            allows_background_interaction: false,
-            should_dismiss_on_back_press: true,
+            show_drag_indicator: PropertyValue::Static(true),
+            allows_dismissal: PropertyValue::Static(true),
+            allows_background_interaction: PropertyValue::Static(false),
+            should_dismiss_on_back_press: PropertyValue::Static(true),
             ..
         }]
-            if *content_padding == 0.0
+            if *content_padding == PropertyValue::Static(0.0)
                 && detents == &[0.5, 1.0]
     ));
     let default_swift = nexa_backend_swift::SwiftBackend.generate(&default_sheet);
@@ -4087,15 +4096,15 @@ fn bottom_sheet_lowers_shared_native_detents_and_optional_surface_configuration(
         [Node::BottomSheet {
             detents,
             content_padding,
-            corner_radius: Some(29.25),
+            corner_radius: Some(PropertyValue::Static(29.25)),
             initial_detent: Some(1.0),
-            show_drag_indicator: false,
-            allows_dismissal: false,
-            allows_background_interaction: true,
-            should_dismiss_on_back_press: false,
+            show_drag_indicator: PropertyValue::Static(false),
+            allows_dismissal: PropertyValue::Static(false),
+            allows_background_interaction: PropertyValue::Static(true),
+            should_dismiss_on_back_press: PropertyValue::Static(false),
             background_color: Some(_),
             ..
-        }] if *content_padding == 20.0
+        }] if *content_padding == PropertyValue::Static(20.0)
             && detents == &[1.0]
     ));
 
@@ -4269,7 +4278,7 @@ fn bottom_sheet_lowers_fractional_detents_and_dismiss_actions_for_both_backends(
         [Node::BottomSheet {
             detents,
             initial_detent: Some(0.5),
-            show_drag_indicator: false,
+            show_drag_indicator: PropertyValue::Static(false),
             background_color: Some(_),
             scrim_color: Some(_),
             on_dismiss,
@@ -4488,6 +4497,36 @@ fn compiler_warnings_have_stable_codes_by_warning_kind() {
         warning.code == WarningCode::UNUSED_DECLARATION
             && warning.message.contains("unused state `unusedState`")
     }));
+}
+
+#[test]
+fn typed_ui_property_expressions_count_as_state_uses_for_warnings() {
+    let compilation = compile_with_warnings_for_target(
+        r##"
+        app TypedUiPropertyStateUses {
+            state radius: Float64 = 18.0
+            state tracking: Float64 = 0.5
+            state useLarge: Bool = true
+            body {
+                Column(shadow: Shadow(radius, tracking, 2.0, useLarge ? "#00000080" : "#00000040")) {
+                    Text("Status", fontSize: useLarge ? radius : 16.0, lineHeight: radius * 1.25, letterSpacing: tracking)
+                }
+            }
+        }
+        "##,
+        Target::Swift,
+    )
+    .expect("dynamic UI property expressions should compile");
+
+    for state in ["radius", "tracking", "useLarge"] {
+        assert!(
+            compilation
+                .warnings
+                .iter()
+                .all(|warning| !warning.message.contains(&format!("unused state `{state}`"))),
+            "typed UI property expressions must count `{state}` as used"
+        );
+    }
 }
 
 #[test]
@@ -5054,12 +5093,56 @@ fn text_style_arguments_lower_to_native_text_style_fields() {
         Node::ViewInsets { padding: Some(_), child, .. }
             if matches!(child.as_ref(), Node::Text { value, style, .. }
             if source_text(value) == Some("Hi")
-                && style.font_size == Some(18.0)
+                && style.font_size.as_ref()
+                    == Some(&nexa_ir::NumberExpression::Static(18.0))
                 && style.font_weight == Some(nexa_ir::FontWeight::Bold)
-                && style.italic
-                && style.underline
+                && style.italic == nexa_ir::BoolExpression::Static(true)
+                && style.underline == nexa_ir::BoolExpression::Static(true)
                 && style.font_design == Some(nexa_ir::TextFontDesign::Rounded))
     ));
+}
+
+#[test]
+fn text_emphasis_properties_accept_boolean_expressions_on_both_backends() {
+    let module = compile(
+        r##"
+        app DynamicTextEmphasis {
+            state emphasized: Bool = true
+            body {
+                Text("Important", italic: emphasized, underline: !emphasized, strikethrough: emphasized)
+            }
+        }
+        "##,
+    )
+    .expect("stable text emphasis properties should accept boolean expressions");
+    assert!(matches!(
+        module.body.first(),
+        Some(Node::Text { style, .. })
+            if matches!(style.italic, nexa_ir::BoolExpression::Dynamic(_))
+                && matches!(style.underline, nexa_ir::BoolExpression::Dynamic(_))
+                && matches!(style.strikethrough, nexa_ir::BoolExpression::Dynamic(_))
+    ));
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains(".withItalic(nexa_emphasized)"), "{swift}");
+    assert!(
+        swift.contains(".withUnderline((!nexa_emphasized))"),
+        "{swift}"
+    );
+    assert!(
+        swift.contains(".withStrikethrough(nexa_emphasized)"),
+        "{swift}"
+    );
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("italic = nexa_emphasized"), "{kotlin}");
+    assert!(
+        kotlin.contains("underline = (!nexa_emphasized)"),
+        "{kotlin}"
+    );
+    assert!(
+        kotlin.contains("strikethrough = nexa_emphasized"),
+        "{kotlin}"
+    );
 }
 
 #[test]
@@ -5188,7 +5271,8 @@ fn theme_font_style_overrides_shared_text_role_metrics() {
         &module.body[0],
         Node::Text { style, .. }
             if style.font_style == Some(nexa_ir::TextFontStyle::Headline)
-                && style.font_size == Some(21.0)
+                && style.font_size.as_ref()
+                    == Some(&nexa_ir::NumberExpression::Static(21.0))
                 && style.font_weight == Some(nexa_ir::FontWeight::Bold)
                 && style.font_family.as_deref() == Some("Display")
     ));
@@ -5211,7 +5295,8 @@ fn theme_font_style_overrides_shared_text_role_metrics() {
     assert!(matches!(
         &module.body[3],
         Node::Text { style, .. }
-            if style.font_size == Some(25.0)
+            if style.font_size.as_ref()
+                == Some(&nexa_ir::NumberExpression::Static(25.0))
                 && style.font_weight == Some(nexa_ir::FontWeight::Normal)
                 && style.font_family.as_deref() == Some("NotoSans")
     ));
@@ -5286,26 +5371,29 @@ fn visual_style_arguments_lower_to_validated_static_effects() {
     else {
         panic!("expected a styled layout");
     };
-    assert_eq!(style.opacity, Some(0.8));
-    assert_eq!(style.effects.scale, Some(1.1));
-    assert_eq!(style.effects.scale_y, Some(0.7));
-    assert_eq!(style.effects.rotation, Some(-6.0));
-    assert_eq!(style.effects.blur, Some(2.0));
+    assert_eq!(style.opacity, Some(PropertyValue::Static(0.8)));
+    assert_eq!(style.effects.scale, Some(PropertyValue::Static(1.1)));
+    assert_eq!(style.effects.scale_y, Some(PropertyValue::Static(0.7)));
+    assert_eq!(style.effects.rotation, Some(PropertyValue::Static(-6.0)));
+    assert_eq!(style.effects.blur, Some(PropertyValue::Static(2.0)));
     assert_eq!(style.effects.clip_rounded, Some(12.0));
-    assert_eq!(style.effects.z_index, Some(-3));
+    assert_eq!(style.effects.z_index, Some(PropertyValue::Static(-3)));
     let shadow = style
         .effects
         .shadow
+        .as_ref()
         .expect("shadow parameters should lower");
-    assert_eq!(shadow.radius, 4.0);
-    assert_eq!(shadow.x, 1.0);
-    assert_eq!(shadow.y, -2.0);
-    assert!(matches!(shadow.color, nexa_ir::ColorValue::Static(color) if color.alpha == 128));
+    assert_eq!(shadow.radius, nexa_ir::NumberExpression::Static(4.0));
+    assert_eq!(shadow.x, nexa_ir::NumberExpression::Static(1.0));
+    assert_eq!(shadow.y, nexa_ir::NumberExpression::Static(-2.0));
+    assert!(
+        matches!(&shadow.color, nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(color)) if color.alpha == 128)
+    );
 
     let Node::Text { style, .. } = &children[0] else {
         panic!("expected a styled text node");
     };
-    assert_eq!(style.effects.scale, Some(0.95));
+    assert_eq!(style.effects.scale, Some(PropertyValue::Static(0.95)));
     assert_eq!(style.effects.clip_rounded, Some(5.0));
 }
 
@@ -5335,11 +5423,10 @@ fn view_scale_accepts_animated_numeric_state() {
         panic!("expected the animated scale layout");
     };
     assert!(matches!(
-        style.effects.scale_expression.as_deref(),
+        style.effects.scale.as_ref().and_then(PropertyValue::dynamic_expr),
         Some(nexa_ir::Expr::AnimatedState(name, nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64)))
             if name == "zoom"
     ));
-    assert_eq!(style.effects.scale, None);
 }
 
 #[test]
@@ -5371,7 +5458,7 @@ fn vertical_view_scale_accepts_animated_numeric_state() {
         panic!("expected the animated vertical-scale layout");
     };
     assert!(matches!(
-        style.effects.scale_y_expression.as_deref(),
+        style.effects.scale_y.as_ref().and_then(PropertyValue::dynamic_expr),
         Some(nexa_ir::Expr::AnimatedState(name, nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64)))
             if name == "squash"
     ));
@@ -5379,7 +5466,7 @@ fn vertical_view_scale_accepts_animated_numeric_state() {
         panic!("expected animated vertical-scale text");
     };
     assert!(matches!(
-        style.effects.scale_y_expression.as_deref(),
+        style.effects.scale_y.as_ref().and_then(PropertyValue::dynamic_expr),
         Some(nexa_ir::Expr::AnimatedState(name, nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64)))
             if name == "squash"
     ));
@@ -5651,9 +5738,9 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     assert!(matches!(
         module.body.iter().find(|node| matches!(node, Node::ProgressBar { .. })).expect("progress bar should remain in the app body"),
         Node::ProgressBar {
-            progress: Some(Expr::AnimatedState(name, Type::Numeric(NumericType::Float64))),
+            progress: Some(PropertyValue::Dynamic(progress)),
             ..
-        } if name == "progress"
+        } if matches!(progress.as_ref(), Expr::AnimatedState(name, Type::Numeric(NumericType::Float64)) if name == "progress")
     ));
 
     let integer = compile(
@@ -5806,6 +5893,22 @@ fn conditional_transitions_lower_to_typed_ir() {
 
 #[test]
 fn when_allows_missing_else_only_for_exhaustive_closed_values() {
+    fn keeps_exhaustive_match_without_fallback(body: &[Node]) -> bool {
+        match body.first() {
+            Some(Node::When {
+                else_body: None,
+                cases,
+                ..
+            }) => cases.len() == 2,
+            Some(Node::SelectionScope { children, .. }) => matches!(
+                children.as_slice(),
+                [Node::Text { value: Expr::Selection { cases, else_value: None, .. }, .. }]
+                    if cases.len() == 2
+            ),
+            _ => false,
+        }
+    }
+
     let enum_match = compile(
         r#"app ExhaustiveEnumWhen {
             enum DeliveryStatus { Pending, Shipped }
@@ -5819,14 +5922,7 @@ fn when_allows_missing_else_only_for_exhaustive_closed_values() {
         }"#,
     )
     .expect("all declared enum cases should make the when exhaustive");
-    assert!(matches!(
-        enum_match.body.first(),
-        Some(Node::When {
-            else_body: None,
-            cases,
-            ..
-        }) if cases.len() == 2
-    ));
+    assert!(keeps_exhaustive_match_without_fallback(&enum_match.body));
 
     let bool_match = compile(
         r#"app ExhaustiveBoolWhen {
@@ -5840,10 +5936,7 @@ fn when_allows_missing_else_only_for_exhaustive_closed_values() {
         }"#,
     )
     .expect("true and false should make a boolean when exhaustive");
-    assert!(matches!(
-        bool_match.body.first(),
-        Some(Node::When { else_body: None, cases, .. }) if cases.len() == 2
-    ));
+    assert!(keeps_exhaustive_match_without_fallback(&bool_match.body));
 
     let partial_enum = compile(
         r#"app PartialEnumWhen {
@@ -6100,8 +6193,8 @@ fn pressable_long_press_duration_is_typed_and_tap_uses_its_canonical_name() {
         panic!("expected Pressable");
     };
     assert!(matches!(
-        long_press_duration_ms,
-        Expr::State(name, Type::Numeric(NumericType::Int32)) if name == "duration"
+        long_press_duration_ms.dynamic_expr(),
+        Some(Expr::State(name, Type::Numeric(NumericType::Int32))) if name == "duration"
     ));
     assert_eq!(actions.len(), 1);
     assert_eq!(long_press_actions.len(), 1);
@@ -6136,9 +6229,15 @@ fn visual_modifiers_reject_invalid_ranges_and_shapes() {
             "Column(opacity: 1.1) { Text(\"x\") }",
             "opacity must be between 0 and 1",
         ),
-        ("Column(blur: -1) { Text(\"x\") }", "blur radius"),
+        (
+            "Column(blur: -1) { Text(\"x\") }",
+            "`blur` must be a non-negative numeric value",
+        ),
         ("Column(clip: Circle()) { Text(\"x\") }", "Rounded(radius)"),
-        ("Column(zIndex: 2147483648) { Text(\"x\") }", "Int32 range"),
+        (
+            "Column(zIndex: 2147483648) { Text(\"x\") }",
+            "outside the range of Int32",
+        ),
     ] {
         let source = format!("app Invalid {{ body {{ {body} }} }}");
         let error = compile(&source).expect_err("invalid visual style arguments should fail");
@@ -6273,7 +6372,7 @@ fn image_max_height_lowers_to_a_bounded_native_dimension() {
         [Node::Image {
             style,
             ..
-        }] if matches!(style.max_height, Some(nexa_ir::Dimension::Fixed(height)) if (height - 200.0).abs() < f32::EPSILON)
+        }] if matches!(style.max_height, Some(PropertyValue::Static(Dimension::Fixed(height))) if (height - 200.0).abs() < f32::EPSILON)
     ));
 }
 
@@ -6296,8 +6395,8 @@ fn image_fill_max_size_lowers_to_shared_image_sizing() {
             fit: nexa_ir::ImageScale::Fill,
             style,
             ..
-        }] if matches!(style.width, Some(nexa_ir::Dimension::Fill))
-            && matches!(style.height, Some(nexa_ir::Dimension::Fill))
+        }] if matches!(style.width, Some(PropertyValue::Static(Dimension::Fill)))
+            && matches!(style.height, Some(PropertyValue::Static(Dimension::Fill)))
     ));
 }
 
@@ -6411,9 +6510,9 @@ fn slider_lowers_a_mutable_float64_binding_and_static_range() {
             state, min, max, step, ..
         }
             if state == "volume"
-                && matches!(min, Expr::Number { raw, .. } if raw == "0.0")
-                && matches!(max, Expr::Number { raw, .. } if raw == "1.0")
-                && *step == 0.1
+                && *min == PropertyValue::Static(0.0)
+                && *max == PropertyValue::Static(1.0)
+                && *step == PropertyValue::Static(0.1)
     ));
 
     let negative_range = compile(
@@ -6430,8 +6529,8 @@ fn slider_lowers_a_mutable_float64_binding_and_static_range() {
     assert!(matches!(
         &negative_range.body[0],
         Node::Slider { min, max, .. }
-            if matches!(min, Expr::Number { raw, .. } if raw == "-1.0")
-                && matches!(max, Expr::Number { raw, .. } if raw == "1.0")
+            if *min == PropertyValue::Static(-1.0)
+                && *max == PropertyValue::Static(1.0)
     ));
 
     let invalid = compile(
@@ -6477,9 +6576,9 @@ fn slider_accepts_a_dynamic_range_and_typed_user_events() {
     else {
         panic!("expected Slider IR");
     };
-    assert!(matches!(min, Expr::Number { raw, .. } if raw == "0.0"));
-    assert!(matches!(max, Expr::State(name, _) if name == "duration"));
-    assert_eq!(*step, 0.0);
+    assert!(*min == PropertyValue::Static(0.0));
+    assert!(matches!(max.dynamic_expr(), Some(Expr::State(name, _)) if name == "duration"));
+    assert_eq!(*step, PropertyValue::Static(0.0));
     assert_eq!(
         on_change.as_ref().map(|change| change.parameter.as_str()),
         Some("seconds")
@@ -6493,9 +6592,9 @@ fn slider_accepts_a_dynamic_range_and_typed_user_events() {
 
     let swift = nexa_backend_swift::SwiftBackend.generate(&module);
     let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
-    assert!(swift.contains("maxValue: nexa_duration"), "{swift}");
+    assert!(swift.contains("maxValue: Double(nexa_duration)"), "{swift}");
     assert!(
-        kotlin.contains("maxValue = (nexa_duration).toFloat()"),
+        kotlin.contains("maxValue = ((nexa_duration).toDouble()).toFloat()"),
         "{kotlin}"
     );
 }
@@ -6519,20 +6618,21 @@ fn progress_controls_lower_float64_expressions() {
 
     assert!(matches!(
         &module.body[0],
-        Node::ProgressBar { progress: Some(Expr::State(name, Type::Numeric(NumericType::Float64))), .. }
-            if name == "progress"
+        Node::ProgressBar { progress: Some(PropertyValue::Dynamic(progress)), .. }
+            if matches!(progress.as_ref(), Expr::State(name, Type::Numeric(NumericType::Float64)) if name == "progress")
     ));
     assert!(matches!(
         &module.body[1],
         Node::ProgressRing {
-            progress: Some(Expr::Add(_, _, NumericType::Float64)),
+            progress: Some(PropertyValue::Dynamic(progress)),
             style: Some(style),
         }
-            if matches!(style.tint.as_ref(), Some(ColorExpression::Dynamic(expression)) if matches!(expression.as_ref(), Expr::State(name, Type::String) if name == "tint"))
+            if matches!(progress.as_ref(), Expr::Add(_, _, NumericType::Float64))
+                && matches!(style.tint.as_ref(), Some(ColorExpression::Dynamic(expression)) if matches!(expression.as_ref(), Expr::State(name, Type::String) if name == "tint"))
                 && matches!(style.track_color.as_ref(), Some(ColorExpression::Static(_)))
-                && style.size == Some(48.0)
-                && style.thickness == Some(5.0)
-                && matches!(style.android_wave.as_ref(), Some(Expr::State(name, Type::Bool)) if name == "wave")
+                && style.size == Some(nexa_ir::NumberExpression::Static(48.0))
+                && style.thickness == Some(nexa_ir::NumberExpression::Static(5.0))
+                && matches!(style.android_wave.as_ref().and_then(PropertyValue::dynamic_expr), Some(Expr::State(name, Type::Bool)) if name == "wave")
     ));
 
     let swift = nexa_backend_swift::SwiftBackend.generate(&module);
@@ -6547,6 +6647,113 @@ fn progress_controls_lower_float64_expressions() {
     assert!(kotlin.contains("trackColor = Color(0xFFDBEAFE)"));
     assert!(kotlin.contains("size = 48f, thickness = 5f, androidWave = nexa_wave)"));
     assert!(kotlin.contains("androidWave = nexa_wave"));
+}
+
+#[test]
+fn progress_metrics_accept_typed_runtime_expressions_on_both_backends() {
+    let module = compile(
+        r##"
+        app DynamicProgressMetrics {
+            state active: Bool = true
+            state metric: Float64 = 18.0
+            body {
+                ProgressBar(thickness: metric, cornerRadius: active ? metric / 2 : 3)
+                ProgressRing(size: metric * 2, thickness: active ? 5 : 2)
+            }
+        }
+        "##,
+    )
+    .expect("stable progress metrics should accept typed expressions");
+
+    assert!(matches!(
+        &module.body[0],
+        Node::ProgressBar { style: Some(style), .. }
+            if matches!(style.thickness, Some(nexa_ir::NumberExpression::Dynamic(_)))
+                && matches!(style.corner_radius, Some(nexa_ir::NumberExpression::Dynamic(_)))
+    ));
+    assert!(matches!(
+        &module.body[1],
+        Node::ProgressRing { style: Some(style), .. }
+            if matches!(style.size, Some(nexa_ir::NumberExpression::Dynamic(_)))
+                && matches!(style.thickness, Some(nexa_ir::NumberExpression::Dynamic(_)))
+    ));
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(
+        swift.contains("thickness: max(CGFloat(nexa_metric), 0)"),
+        "{swift}"
+    );
+    assert!(
+        swift.contains(
+            "cornerRadius: max(CGFloat((nexa_active ? (nexa_metric / Double(2)) : Double(3))), 0)"
+        ),
+        "{swift}"
+    );
+    assert!(
+        swift.contains("size: max(CGFloat((nexa_metric * Double(2))), 0)"),
+        "{swift}"
+    );
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(
+        kotlin.contains("thickness = (nexa_metric).toFloat().coerceAtLeast(0f)"),
+        "{kotlin}"
+    );
+    assert!(kotlin.contains("cornerRadius = ((if (nexa_active) (nexa_metric / 2.0) else 3.0)).toFloat().coerceAtLeast(0f)"), "{kotlin}");
+    assert!(
+        kotlin.contains("size = ((nexa_metric * 2.0)).toFloat().coerceAtLeast(0f)"),
+        "{kotlin}"
+    );
+
+    let wire = serde_json::to_value(&module.body[0]).expect("Dev IR node should serialize");
+    assert!(
+        wire["ProgressBar"]["style"]["thickness"]
+            .get("Dynamic")
+            .is_some()
+    );
+}
+
+#[test]
+fn progress_metrics_reject_non_numeric_expressions() {
+    let error = compile(
+        r##"
+        app InvalidProgressMetrics {
+            state label: String = "large"
+            body { ProgressRing(size: label) }
+        }
+        "##,
+    )
+    .expect_err("progress dimensions should reject a string expression");
+    assert!(
+        error.message.contains("expected Float64, found String"),
+        "{error}"
+    );
+}
+
+#[test]
+fn divider_thickness_accepts_a_typed_runtime_expression() {
+    let module = compile(
+        r##"
+        app DynamicDividerThickness {
+            state thickness: Float64 = 2.0
+            body { Divider(color: "#4682B4", thickness: thickness) }
+        }
+        "##,
+    )
+    .expect("stable divider thickness should accept numeric state");
+    assert!(matches!(
+        module.body.first(),
+        Some(Node::Divider {
+            thickness: nexa_ir::NumberExpression::Dynamic(expression),
+            ..
+        }) if matches!(expression.as_ref(), Expr::State(name, Type::Numeric(NumericType::Float64)) if name == "thickness")
+    ));
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains("NexaDividerPrimitive(color: Color(red:"));
+    assert!(swift.contains("thickness: max(CGFloat(nexa_thickness), 0)"));
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("NexaDividerPrimitive(color = Color(0xFF4682B4), thickness = (nexa_thickness).toFloat().coerceAtLeast(0f).dp)"));
 }
 
 #[test]
@@ -6673,13 +6880,13 @@ fn progress_bar_style_is_typed_and_reaches_both_native_backends() {
             ..
         }) if matches!(style.tint.as_ref(), Some(ColorExpression::Dynamic(_)))
             && matches!(style.track_color.as_ref(), Some(ColorExpression::Static(_)))
-            && style.thickness == Some(12.0)
-            && style.corner_radius == Some(6.0)
-            && matches!(style.android_wave.as_ref(), Some(Expr::State(name, Type::Bool)) if name == "wave")
+            && style.thickness == Some(nexa_ir::NumberExpression::Static(12.0))
+            && style.corner_radius == Some(nexa_ir::NumberExpression::Static(6.0))
+            && matches!(style.android_wave.as_ref().and_then(PropertyValue::dynamic_expr), Some(Expr::State(name, Type::Bool)) if name == "wave")
     ));
 
     let swift = nexa_backend_swift::SwiftBackend.generate(&module);
-    assert!(swift.contains("NexaProgressBarPrimitive(progress: nexa_progress"));
+    assert!(swift.contains("NexaProgressBarPrimitive(progress: Double(nexa_progress)"));
     assert!(swift.contains("trackColor: Color(red:"));
     assert!(swift.contains("thickness: 12, cornerRadius: 6)"));
     assert!(swift.contains("NexaAccessibilityPrimitive("));
@@ -6690,7 +6897,7 @@ fn progress_bar_style_is_typed_and_reaches_both_native_backends() {
     assert!(!swift.contains("android_wave"));
 
     let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
-    assert!(kotlin.contains("NexaProgressBarPrimitive(progress = nexa_progress.toFloat()"));
+    assert!(kotlin.contains("NexaProgressBarPrimitive(progress = (nexa_progress).toFloat()"));
     assert!(kotlin.contains(
         "trackColor = Color(0xFFEDE9FE), thickness = 12f, cornerRadius = 6f, androidWave = nexa_wave)"
     ));
@@ -6845,8 +7052,13 @@ fn segmented_control_visual_parameters_reach_both_native_backends_and_dev_ir() {
         panic!("every visual option should be represented in typed IR");
     };
     assert_eq!(
-        (*font_size, *height, *corner_radius, *border_width),
-        (14.0, 36.0, 18.0, 1.0)
+        (
+            font_size.as_static(),
+            height.as_static(),
+            corner_radius.as_static(),
+            border_width.as_static()
+        ),
+        (Some(&14.0), Some(&36.0), Some(&18.0), Some(&1.0))
     );
 
     let swift = nexa_backend_swift::SwiftBackend.generate(&module);
@@ -7102,8 +7314,17 @@ fn picker_date_parameters_are_typed_and_reach_both_native_backends() {
         Some(ColorExpression::Static(_))
     ));
     assert_eq!(
-        (props.border_width, props.corner_radius),
-        (Some(1.0), Some(16.0))
+        (
+            props
+                .border_width
+                .as_ref()
+                .and_then(PropertyValue::as_static),
+            props
+                .corner_radius
+                .as_ref()
+                .and_then(PropertyValue::as_static),
+        ),
+        (Some(&1.0), Some(&16.0))
     );
     assert!(props.locale.is_some() && props.time_zone.is_some() && props.enabled.is_some());
 

@@ -498,6 +498,20 @@ fn walk_invocation(
             walk_expression(value, names, used);
         }
     }
+    // Every component argument is a read of any declaration it references,
+    // including stable-value properties whose accepted expression types have
+    // recently widened (colors, text metrics, shadow dimensions, and similar
+    // fields). Component-specific handling below remains responsible for
+    // child scopes and actions; this pass keeps warning analysis in sync with
+    // the complete typed UI surface.
+    for value in inv.positional.iter().chain(inv.arguments.values()) {
+        walk_expression(value, names, used);
+    }
+    for modifier in &inv.modifiers {
+        for value in modifier.arguments.values() {
+            walk_expression(value, names, used);
+        }
+    }
     match inv.name.as_str() {
         "Column" | "Row" | "Stack" => {
             for argument in ["margin", "scale"] {

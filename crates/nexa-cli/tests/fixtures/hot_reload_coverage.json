@@ -519,7 +519,7 @@
         "android": "covered"
       }
     ],
-    "ColorExpression": [
+    "PropertyValue<T>": [
       {
         "name": "Static",
         "ios": "covered",
@@ -568,6 +568,11 @@
       },
       {
         "name": "LocalizedText",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Local",
         "ios": "covered",
         "android": "covered"
       },
@@ -633,6 +638,11 @@
       },
       {
         "name": "Conditional",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Selection",
         "ios": "covered",
         "android": "covered"
       },
@@ -1516,6 +1526,11 @@
       },
       {
         "name": "When",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "SelectionScope",
         "ios": "covered",
         "android": "covered"
       },

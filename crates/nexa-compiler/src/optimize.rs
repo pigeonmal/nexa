@@ -9,7 +9,7 @@ use nexa_ir::walk::{
 };
 use nexa_ir::{
     Action, ArithmeticOp, BinaryOp, CollectionUtilityKind, Expr, Function, LayoutKind, Module,
-    Node, NumericType, ViewEffects, ViewStyle,
+    Node, NumericType, SelectionCase, Type, ViewEffects, ViewStyle,
 };
 
 use crate::Target;
@@ -133,6 +133,13 @@ impl OptimizationRecorder {
 /// it folds only pure constant expressions, removes branches whose conditions
 /// are statically known, and drops declarations with no reachable use when
 /// their initializers are pure.
+pub(crate) fn fold_constant_expression(expression: Expr) -> Expr {
+    IrOptimizer {
+        recorder: &OptimizationRecorder(None),
+    }
+    .fold_expr(expression)
+}
+
 pub(crate) fn optimize(module: &mut Module) {
     let recorder = OptimizationRecorder::default();
     optimize_with_recorder(module, &recorder, None, None, None);
@@ -214,7 +221,7 @@ fn optimize_with_recorder(
         module.body = hoist_nested_layouts(
             optimized_body,
             LayoutKind::Column,
-            0.0,
+            &nexa_ir::NumberExpression::Static(0.0),
             &ViewStyle::default(),
             recorder,
         );
@@ -745,6 +752,18 @@ fn is_pure_expression(expression: &Expr) -> bool {
                 && is_pure_expression(then_value)
                 && is_pure_expression(else_value)
         }
+        Expr::Selection {
+            value,
+            cases,
+            else_value,
+            ..
+        } => {
+            is_pure_expression(value)
+                && cases
+                    .iter()
+                    .all(|case| is_pure_expression(&case.value) && is_pure_expression(&case.result))
+                && else_value.as_deref().is_none_or(is_pure_expression)
+        }
         Expr::Closure { body, .. } => is_pure_expression(body),
         Expr::LocalizedText { value, .. } => is_pure_expression(value),
         Expr::Located { expression, .. } => is_pure_expression(expression),
@@ -807,6 +826,7 @@ fn is_pure_expression(expression: &Expr) -> bool {
         | Expr::EnumValue { .. }
         | Expr::PluginEnumValue { .. }
         | Expr::State(_, _)
+        | Expr::Local(_, _)
         | Expr::AnimatedState(_, _)
         | Expr::Null(_)
         | Expr::IsRegularWidth
@@ -820,11 +840,16 @@ fn is_pure_expression(expression: &Expr) -> bool {
         | Expr::Icon(_) => true,
         Expr::IconWith {
             base,
+            size,
             color,
             layer_colors,
             ..
         } => {
             is_pure_expression(base)
+                && !matches!(
+                    size,
+                    Some(nexa_ir::NumberExpression::Dynamic(expr)) if !is_pure_expression(expr)
+                )
                 && !matches!(
                     color,
                     Some(nexa_ir::ColorExpression::Dynamic(expr)) if !is_pure_expression(expr)
@@ -902,6 +927,15 @@ fn prune_unused_functions(
             collect_expression_function_references(&state.initial, &declared, &mut used);
         }
         collect_node_function_references(&screen.body, &declared, &mut used);
+        if let Some(config) = &screen.navigation_title {
+            nexa_ir::walk::visit_navigation_title_config(
+                config,
+                &mut FunctionRefCollector {
+                    declared: &declared,
+                    used: &mut used,
+                },
+            );
+        }
         if let Some(actions) = &screen.on_appear {
             collect_action_function_references(actions, &declared, &mut used);
         }
@@ -1475,7 +1509,7 @@ fn collect_expression_struct_names(expression: &Expr, used: &mut HashSet<String>
 
 fn collect_expression_type_struct_names(expression: &Expr, used: &mut HashSet<String>) {
     match expression {
-        Expr::State(_, ty) | Expr::AnimatedState(_, ty) | Expr::Null(ty) => {
+        Expr::State(_, ty) | Expr::Local(_, ty) | Expr::AnimatedState(_, ty) | Expr::Null(ty) => {
             collect_type_struct_names(ty, used)
         }
         Expr::This(ty) => collect_type_struct_names(ty, used),
@@ -1489,6 +1523,7 @@ fn collect_expression_type_struct_names(expression: &Expr, used: &mut HashSet<St
         }
         Expr::TimeCall { return_type, .. } => collect_type_struct_names(return_type, used),
         Expr::Conditional { value_type, .. } => collect_type_struct_names(value_type, used),
+        Expr::Selection { value_type, .. } => collect_type_struct_names(value_type, used),
         Expr::NetworkFetch(_) | Expr::NetworkDownload { .. } => {}
         Expr::PathJoin { .. }
         | Expr::FileExists { .. }
@@ -1619,6 +1654,9 @@ fn collect_navigation_title_state_references(
     .into_iter()
     .flatten()
     {
+        collect_expression_state_references(expression, used);
+    }
+    if let Some(expression) = nav_title.hide_back_button.dynamic_expr() {
         collect_expression_state_references(expression, used);
     }
     for color in [&nav_title.background, &nav_title.tint]
@@ -1853,10 +1891,30 @@ impl IrFolder for IrOptimizer<'_> {
                 style,
                 children,
             } => {
+                let gap = match gap {
+                    nexa_ir::NumberExpression::Dynamic(expression) => {
+                        match self.fold_expr(*expression) {
+                            Expr::Number { raw, ty } => match raw.parse::<f32>() {
+                                Ok(value) if value.is_finite() && value >= 0.0 => {
+                                    nexa_ir::NumberExpression::Static(value)
+                                }
+                                _ => nexa_ir::NumberExpression::Dynamic(Box::new(Expr::Number {
+                                    raw,
+                                    ty,
+                                })),
+                            },
+                            expression => nexa_ir::NumberExpression::Dynamic(Box::new(expression)),
+                        }
+                    }
+                    value => value,
+                };
                 let style = self.fold_view_style(style);
                 let children = self.fold_nodes(children);
-                let children = hoist_nested_layouts(children, kind, gap, &style, self.recorder);
-                if children.len() == 1 && gap == 0.0 && is_plain_style(&style) {
+                let children = hoist_nested_layouts(children, kind, &gap, &style, self.recorder);
+                if children.len() == 1
+                    && gap == nexa_ir::NumberExpression::Static(0.0)
+                    && is_plain_style(&style)
+                {
                     self.recorder.simplified_layout();
                     return children.into_iter().next();
                 }
@@ -1899,12 +1957,28 @@ impl IrFolder for IrOptimizer<'_> {
             } => Some(Node::Button {
                 label: self.fold_expr(label),
                 icon,
-                loading: loading
-                    .map(|loading| self.fold_expr(loading))
-                    .filter(|loading| !matches!(loading, Expr::Bool(false))),
-                disabled: disabled
-                    .map(|disabled| self.fold_expr(disabled))
-                    .filter(|disabled| !matches!(disabled, Expr::Bool(false))),
+                loading: loading.and_then(|loading| match loading {
+                    nexa_ir::BoolExpression::Static(false) => None,
+                    nexa_ir::BoolExpression::Static(true) => {
+                        Some(nexa_ir::BoolExpression::Static(true))
+                    }
+                    nexa_ir::BoolExpression::Dynamic(expr) => match self.fold_expr(*expr) {
+                        Expr::Bool(false) => None,
+                        Expr::Bool(true) => Some(nexa_ir::BoolExpression::Static(true)),
+                        expr => Some(nexa_ir::BoolExpression::Dynamic(Box::new(expr))),
+                    },
+                }),
+                disabled: disabled.and_then(|disabled| match disabled {
+                    nexa_ir::BoolExpression::Static(false) => None,
+                    nexa_ir::BoolExpression::Static(true) => {
+                        Some(nexa_ir::BoolExpression::Static(true))
+                    }
+                    nexa_ir::BoolExpression::Dynamic(expr) => match self.fold_expr(*expr) {
+                        Expr::Bool(false) => None,
+                        Expr::Bool(true) => Some(nexa_ir::BoolExpression::Static(true)),
+                        expr => Some(nexa_ir::BoolExpression::Dynamic(Box::new(expr))),
+                    },
+                }),
                 style,
                 size,
                 shape,
@@ -1960,9 +2034,16 @@ impl IrFolder for IrOptimizer<'_> {
                     .into_iter()
                     .map(|arg| self.fold_expr(arg))
                     .collect(),
-                guard: guard.and_then(|guard| match self.fold_expr(guard) {
-                    Expr::Bool(true) => None,
-                    guard => Some(guard),
+                guard: guard.and_then(|guard| match guard {
+                    nexa_ir::BoolExpression::Static(true) => None,
+                    nexa_ir::BoolExpression::Static(false) => {
+                        Some(nexa_ir::BoolExpression::Static(false))
+                    }
+                    nexa_ir::BoolExpression::Dynamic(expr) => match self.fold_expr(*expr) {
+                        Expr::Bool(true) => None,
+                        Expr::Bool(false) => Some(nexa_ir::BoolExpression::Static(false)),
+                        expr => Some(nexa_ir::BoolExpression::Dynamic(Box::new(expr))),
+                    },
                 }),
                 presentation,
                 detents,
@@ -2025,6 +2106,467 @@ impl IrFolder for IrOptimizer<'_> {
     }
 }
 
+/// Shares a `when` body only when all branches retain the same view tree and
+/// every difference can be represented as a typed value selection. Run during
+/// semantic lowering so the AOT and incremental DevRuntime paths share it.
+pub(crate) fn factor_when_node(node: &Node, pure_functions: &HashSet<String>) -> Option<Node> {
+    let Node::When {
+        value,
+        cases,
+        else_body,
+        transition: None,
+        transition_animation: None,
+    } = node
+    else {
+        return None;
+    };
+    if cases.len() + usize::from(else_body.is_some()) < 2
+        || !is_safe_when_selector(value, pure_functions)
+    {
+        return None;
+    }
+
+    let mut references = HashSet::new();
+    let mut row_bindings = HashSet::new();
+    let mut has_branch_lifecycle = false;
+    nexa_ir::walk::walk_ir(
+        std::slice::from_ref(node),
+        &mut |child| match child {
+            Node::OnAppear { .. }
+            | Node::OnDisappear { .. }
+            | Node::OnFocus { .. }
+            | Node::OnBlur { .. }
+            | Node::OnActive { .. }
+            | Node::OnInactive { .. }
+            | Node::OnBackground { .. }
+            | Node::NavigationStack { .. }
+            | Node::NavigationSplitView { .. }
+            | Node::AppBottomBar { .. } => {
+                has_branch_lifecycle = true;
+            }
+            Node::ForEach { item, index, .. } => {
+                row_bindings.extend([item.clone(), index.clone()]);
+            }
+            Node::FastList { plan } => match plan.as_ref() {
+                nexa_ir::ListPlan::Count { common, .. } => {
+                    row_bindings.insert(common.index.clone());
+                }
+                nexa_ir::ListPlan::Items { item, common, .. } => {
+                    row_bindings.extend([item.clone(), common.index.clone()]);
+                }
+                nexa_ir::ListPlan::Sections {
+                    section,
+                    item,
+                    common,
+                    ..
+                } => {
+                    row_bindings.extend([section.clone(), item.clone(), common.index.clone()]);
+                }
+            },
+            _ => {}
+        },
+        &mut |expression| {
+            if let Expr::Local(name, _) | Expr::State(name, _) | Expr::AnimatedState(name, _) =
+                expression
+            {
+                references.insert(name.clone());
+            }
+        },
+    );
+    // Separate branches can own independent navigation state and lifecycle callbacks.
+    if has_branch_lifecycle {
+        return None;
+    }
+    let binding = (0..)
+        .map(|index| format!("nexaWhenSelector{index}"))
+        .find(|name| !references.contains(name) && !row_bindings.contains(name))?;
+    let value_type = expression_type_for_factoring(value)?;
+    let local = Expr::Local(binding.clone(), value_type.clone());
+    let mut source_bodies = cases
+        .iter()
+        .map(|case| serde_json::to_value(&case.body).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(else_body) = else_body {
+        source_bodies.push(serde_json::to_value(else_body).ok()?);
+    }
+    let case_values = cases
+        .iter()
+        .map(|case| case.value.clone())
+        .collect::<Vec<_>>();
+    let (merged, changed) = merge_branch_values(
+        &source_bodies,
+        &local,
+        &case_values,
+        else_body.is_some(),
+        None,
+    )?;
+    let children: Vec<Node> = serde_json::from_value(merged).ok()?;
+    if children.is_empty() {
+        return None;
+    }
+    Some(Node::SelectionScope {
+        binding: changed.then_some(binding),
+        selector: value.clone(),
+        value_type,
+        children,
+    })
+}
+
+fn merge_branch_values(
+    values: &[serde_json::Value],
+    selector: &Expr,
+    case_values: &[Expr],
+    has_else: bool,
+    field: Option<&str>,
+) -> Option<(serde_json::Value, bool)> {
+    let first = values.first()?;
+    if values.iter().all(|value| value == first) {
+        return Some((first.clone(), false));
+    }
+    if values.len() != case_values.len() + usize::from(has_else) {
+        return None;
+    }
+
+    if let Some((results, value_type)) = property_selection_values(values, field) {
+        let selection = selection_json(selector, case_values, has_else, results, value_type)?;
+        return Some((serde_json::json!({ "Dynamic": selection }), true));
+    }
+
+    if let Some(expressions) = values
+        .iter()
+        .map(|value| serde_json::from_value::<Expr>(value.clone()).ok())
+        .collect::<Option<Vec<_>>>()
+    {
+        let value_type = expression_type_for_factoring(expressions.first()?)?;
+        if !is_supported_selection_type(&value_type)
+            || expressions.iter().any(|expression| {
+                expression_type_for_factoring(expression).as_ref() != Some(&value_type)
+            })
+        {
+            return None;
+        }
+        return selection_json(selector, case_values, has_else, expressions, value_type)
+            .map(|value| (value, true));
+    }
+
+    match first {
+        serde_json::Value::Array(first_items) => {
+            if values.iter().any(|value| {
+                value
+                    .as_array()
+                    .is_none_or(|items| items.len() != first_items.len())
+            }) {
+                return None;
+            }
+            let mut merged_items = Vec::with_capacity(first_items.len());
+            let mut changed = false;
+            for index in 0..first_items.len() {
+                let children = values
+                    .iter()
+                    .map(|value| value.as_array()?.get(index).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+                let (merged, child_changed) =
+                    merge_branch_values(&children, selector, case_values, has_else, None)?;
+                merged_items.push(merged);
+                changed |= child_changed;
+            }
+            Some((serde_json::Value::Array(merged_items), changed))
+        }
+        serde_json::Value::Object(first_fields) => {
+            let fields = values
+                .iter()
+                .map(serde_json::Value::as_object)
+                .collect::<Option<Vec<_>>>()?;
+            if fields.iter().any(|fields| {
+                fields.len() != first_fields.len()
+                    || fields.keys().any(|key| !first_fields.contains_key(key))
+            }) {
+                return None;
+            }
+            let mut merged_fields = serde_json::Map::new();
+            let mut changed = false;
+            for key in first_fields.keys() {
+                let children = fields
+                    .iter()
+                    .map(|fields| fields.get(key).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+                if branch_metadata_key(key) && children.iter().any(|child| child != &children[0]) {
+                    return None;
+                }
+                let (merged, child_changed) =
+                    merge_branch_values(&children, selector, case_values, has_else, Some(key))?;
+                merged_fields.insert(key.clone(), merged);
+                changed |= child_changed;
+            }
+            Some((serde_json::Value::Object(merged_fields), changed))
+        }
+        _ => None,
+    }
+}
+
+// PropertyValue is untagged with respect to T on the wire. Inspect the literal
+// payload or the type of the dynamic expression before attempting a merge.
+fn property_selection_values(
+    values: &[serde_json::Value],
+    field: Option<&str>,
+) -> Option<(Vec<Expr>, Type)> {
+    let literal_type = |value: &serde_json::Value| {
+        if value.is_boolean() {
+            Some(Type::Bool)
+        } else if value.is_f64() {
+            Some(Type::Numeric(NumericType::Float64))
+        } else if value.is_i64() || value.is_u64() {
+            match field? {
+                "line_limit" | "long_press_duration_ms" | "max_length" | "z_index" => {
+                    Some(Type::Numeric(NumericType::Int32))
+                }
+                "minimum" | "maximum" => Some(Type::Numeric(NumericType::Int64)),
+                _ => None,
+            }
+        } else if value.is_string() {
+            Some(Type::String)
+        } else if value.get("Fixed").is_some() {
+            Some(Type::Numeric(NumericType::Float64))
+        } else if serde_json::from_value::<nexa_ir::ColorValue>(value.clone()).is_ok() {
+            Some(Type::String)
+        } else {
+            None
+        }
+    };
+    let value_type = values.iter().find_map(|value| {
+        if let Some(dynamic) = value.get("Dynamic") {
+            expression_type_for_factoring(&serde_json::from_value(dynamic.clone()).ok()?)
+        } else {
+            literal_type(value.get("Static")?)
+        }
+    })?;
+    if !matches!(value_type, Type::Bool | Type::String | Type::Numeric(_)) {
+        return None;
+    }
+    let results = values
+        .iter()
+        .map(|value| {
+            let object = value.as_object()?;
+            if object.len() != 1 {
+                return None;
+            }
+            if let Some(dynamic) = object.get("Dynamic") {
+                let expression = serde_json::from_value(dynamic.clone()).ok()?;
+                return (expression_type_for_factoring(&expression)? == value_type)
+                    .then_some(expression);
+            }
+            let literal = object.get("Static")?;
+            match &value_type {
+                Type::Bool => literal.as_bool().map(Expr::Bool),
+                Type::String => literal
+                    .as_str()
+                    .map(|value| Expr::String(value.to_owned()))
+                    .or_else(|| {
+                        color_as_hex_expression(&nexa_ir::ColorExpression::Static(
+                            serde_json::from_value(literal.clone()).ok()?,
+                        ))
+                    }),
+                Type::Numeric(ty) => {
+                    let number = literal.get("Fixed").unwrap_or(literal).as_number()?;
+                    if !matches!(ty, NumericType::Float32 | NumericType::Float64) && number.is_f64()
+                    {
+                        return None;
+                    }
+                    Some(Expr::Number {
+                        raw: number.to_string(),
+                        ty: *ty,
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((results, value_type))
+}
+
+fn selection_json(
+    selector: &Expr,
+    case_values: &[Expr],
+    has_else: bool,
+    results: Vec<Expr>,
+    value_type: Type,
+) -> Option<serde_json::Value> {
+    if results.len() != case_values.len() + usize::from(has_else) {
+        return None;
+    }
+    let else_value = if has_else {
+        Some(Box::new(results.last()?.clone()))
+    } else {
+        None
+    };
+    let cases = case_values
+        .iter()
+        .cloned()
+        .zip(results.into_iter().take(case_values.len()))
+        .map(|(value, result)| SelectionCase { value, result })
+        .collect();
+    serde_json::to_value(Expr::Selection {
+        value: Box::new(selector.clone()),
+        cases,
+        else_value,
+        value_type,
+    })
+    .ok()
+}
+
+fn color_as_hex_expression(color: &nexa_ir::ColorExpression) -> Option<Expr> {
+    match color {
+        nexa_ir::ColorExpression::Dynamic(expression)
+            if expression_type_for_factoring(expression).as_ref() == Some(&Type::String) =>
+        {
+            Some((**expression).clone())
+        }
+        nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(color)) => {
+            let alpha = (color.alpha != u8::MAX).then(|| format!("{:02X}", color.alpha));
+            Some(Expr::String(format!(
+                "#{:02X}{:02X}{:02X}{}",
+                color.red,
+                color.green,
+                color.blue,
+                alpha.unwrap_or_default()
+            )))
+        }
+        // Adaptive colors depend on the platform color scheme. A typed dynamic
+        // string does not carry that environment, so keep these branches.
+        nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Adaptive { .. })
+        | nexa_ir::ColorExpression::Dynamic(_) => None,
+    }
+}
+
+fn expression_type_for_factoring(expression: &Expr) -> Option<Type> {
+    Some(match expression {
+        Expr::String(_)
+        | Expr::Interpolation(_)
+        | Expr::Concat(_, _)
+        | Expr::LocalizedText { .. } => Type::String,
+        Expr::Bool(_)
+        | Expr::IsRegularWidth
+        | Expr::IsCompactWidth
+        | Expr::IsRegularHeight
+        | Expr::IsCompactHeight
+        | Expr::Not(_)
+        | Expr::Binary { .. }
+        | Expr::Contains { .. }
+        | Expr::FileExists { .. } => Type::Bool,
+        Expr::Number { ty, .. }
+        | Expr::Add(_, _, ty)
+        | Expr::Arithmetic { ty, .. }
+        | Expr::Negate { ty, .. } => Type::Numeric(*ty),
+        Expr::State(_, ty)
+        | Expr::Local(_, ty)
+        | Expr::AnimatedState(_, ty)
+        | Expr::This(ty)
+        | Expr::Null(ty) => ty.clone(),
+        Expr::EnumValue { enum_name, .. } => Type::Enum(enum_name.clone()),
+        Expr::PluginEnumConstructor { return_type, .. }
+        | Expr::PluginEnumOptionalConstructor { return_type, .. }
+        | Expr::Call { return_type, .. }
+        | Expr::NativeCall { return_type, .. }
+        | Expr::TimeCall { return_type, .. } => return_type.clone(),
+        Expr::Conditional { value_type, .. } | Expr::Selection { value_type, .. } => {
+            value_type.clone()
+        }
+        Expr::Member { field_type, .. } => field_type.clone(),
+        Expr::Index { element_type, .. } => element_type.clone(),
+        Expr::Located { expression, .. } => return expression_type_for_factoring(expression),
+        _ => return None,
+    })
+}
+
+fn is_supported_selection_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::String | Type::Bool | Type::Numeric(_) | Type::Enum(_)
+    )
+}
+
+fn is_safe_when_selector(expression: &Expr, pure_functions: &HashSet<String>) -> bool {
+    expression_type_for_factoring(expression).is_some_and(|ty| is_supported_selection_type(&ty))
+        && is_safe_selector_operand(expression, pure_functions)
+}
+
+fn is_safe_selector_operand(expression: &Expr, pure_functions: &HashSet<String>) -> bool {
+    match expression {
+        Expr::State(_, _)
+        | Expr::Local(_, _)
+        | Expr::String(_)
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::EnumValue { .. } => true,
+        Expr::Located { expression, .. } => is_safe_selector_operand(expression, pure_functions),
+        Expr::Member { base, .. } => is_safe_selector_operand(base, pure_functions),
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Add(left, right, _)
+        | Expr::Concat(left, right)
+        | Expr::Binary { left, right, .. } => {
+            is_safe_selector_operand(left, pure_functions)
+                && is_safe_selector_operand(right, pure_functions)
+        }
+        Expr::Negate { value, .. } | Expr::Not(value) => {
+            is_safe_selector_operand(value, pure_functions)
+        }
+        Expr::Conditional {
+            condition,
+            then_value,
+            else_value,
+            ..
+        } => {
+            is_safe_selector_operand(condition, pure_functions)
+                && is_safe_selector_operand(then_value, pure_functions)
+                && is_safe_selector_operand(else_value, pure_functions)
+        }
+        Expr::Call {
+            name,
+            arguments,
+            is_async: false,
+            is_throwing: false,
+            ..
+        } => {
+            pure_functions.contains(name)
+                && arguments
+                    .iter()
+                    .all(|argument| is_safe_selector_operand(argument, pure_functions))
+        }
+        _ => false,
+    }
+}
+
+fn branch_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "actions"
+            | "event_handlers"
+            | "double_tap_actions"
+            | "long_press_actions"
+            | "drag_actions"
+            | "pinch_actions"
+            | "on_dismiss"
+            | "SelectionScope"
+            | "When"
+            | "collection"
+            | "condition"
+            | "destination"
+            | "transition"
+            | "transition_animation"
+            | "animation"
+            | "on_appear"
+            | "on_disappear"
+            | "on_active"
+            | "on_inactive"
+            | "on_background"
+            | "on_focus"
+            | "on_blur"
+            | "refresh"
+            | "swipe_actions"
+            | "component_ref"
+    )
+}
+
 /// Normalize typed effects before either AOT or the incremental DevRuntime
 /// cache can take ownership of a component body.
 pub(crate) fn normalize_view_effects(effects: &mut ViewEffects, target: Target) {
@@ -2042,28 +2584,27 @@ pub(crate) fn normalize_view_effects(effects: &mut ViewEffects, target: Target) 
     if target != Target::Swift {
         return;
     }
-    if is_numeric_value(effects.opacity_expression.as_deref(), 1.0) {
-        effects.opacity_expression = None;
-    }
-    let is_identity_scale = |value: Option<f32>, expression: Option<&Expr>| match expression {
-        Some(expression) => is_numeric_value(Some(expression), 1.0),
-        None => value.is_none_or(|scale| scale == 1.0),
+    let is_identity_number = |value: Option<&nexa_ir::NumberExpression>, expected: f32| match value
+    {
+        Some(nexa_ir::NumberExpression::Static(v)) => *v == expected,
+        Some(nexa_ir::NumberExpression::Dynamic(expr)) => {
+            is_numeric_value(Some(expr), f64::from(expected))
+        }
+        None => true,
     };
-    if is_identity_scale(effects.scale, effects.scale_expression.as_deref())
-        && is_identity_scale(effects.scale_y, effects.scale_y_expression.as_deref())
+    if is_identity_number(effects.scale.as_ref(), 1.0)
+        && is_identity_number(effects.scale_y.as_ref(), 1.0)
     {
         effects.scale = None;
-        effects.scale_expression = None;
         effects.scale_y = None;
-        effects.scale_y_expression = None;
     }
-    if is_numeric_value(effects.offset_y_expression.as_deref(), 0.0) {
-        effects.offset_y_expression = None;
+    if is_identity_number(effects.offset_y.as_ref(), 0.0) {
+        effects.offset_y = None;
     }
-    if effects.rotation == Some(0.0) {
+    if is_identity_number(effects.rotation.as_ref(), 0.0) {
         effects.rotation = None;
     }
-    if effects.blur == Some(0.0) {
+    if is_identity_number(effects.blur.as_ref(), 0.0) {
         effects.blur = None;
     }
 }
@@ -2084,7 +2625,7 @@ fn collapse_nodes(nodes: Vec<Node>) -> Option<Node> {
         1 => nodes.into_iter().next(),
         _ => Some(Node::Layout {
             kind: LayoutKind::Column,
-            gap: 0.0,
+            gap: nexa_ir::NumberExpression::Static(0.0),
             style: ViewStyle::default(),
             children: nodes,
         }),
@@ -2120,7 +2661,7 @@ fn is_plain_style(style: &ViewStyle) -> bool {
 fn hoist_nested_layouts(
     children: Vec<Node>,
     kind: LayoutKind,
-    spacing: f32,
+    spacing: &nexa_ir::NumberExpression,
     style: &ViewStyle,
     recorder: &OptimizationRecorder,
 ) -> Vec<Node> {
@@ -2135,7 +2676,7 @@ fn hoist_nested_layouts(
                 gap,
                 style,
                 children,
-            } if child_kind == kind && gap == spacing && is_plain_style(&style) => {
+            } if child_kind == kind && &gap == spacing && is_plain_style(&style) => {
                 recorder.simplified_layout();
                 hoisted.extend(children);
             }
@@ -2636,7 +3177,13 @@ mod tests {
                     children,
                     ..
                 } => {
-                    shapes.push((*kind, *gap));
+                    shapes.push((
+                        *kind,
+                        match gap {
+                            nexa_ir::NumberExpression::Static(value) => *value,
+                            nexa_ir::NumberExpression::Dynamic(_) => f32::NAN,
+                        },
+                    ));
                     shapes.extend(layout_shape(children));
                 }
                 Node::ViewInsets { child, .. } => {
@@ -2679,7 +3226,7 @@ mod tests {
     fn column(gap: f32, children: Vec<Node>) -> Node {
         Node::Layout {
             kind: LayoutKind::Column,
-            gap,
+            gap: nexa_ir::NumberExpression::Static(gap),
             style: ViewStyle::default(),
             children,
         }
@@ -2689,7 +3236,7 @@ mod tests {
     fn padded_column(gap: f32, padding: f32, children: Vec<Node>) -> Node {
         let child = Node::Layout {
             kind: LayoutKind::Column,
-            gap,
+            gap: nexa_ir::NumberExpression::Static(gap),
             style: ViewStyle::default(),
             children,
         };
@@ -2699,10 +3246,10 @@ mod tests {
         });
         Node::ViewInsets {
             padding: Some(nexa_ir::EdgeInsets {
-                top: Some(inset.clone()),
-                bottom: Some(inset.clone()),
-                leading: Some(inset.clone()),
-                trailing: Some(inset),
+                top: Some(nexa_ir::NumberExpression::Dynamic(inset.clone())),
+                bottom: Some(nexa_ir::NumberExpression::Dynamic(inset.clone())),
+                leading: Some(nexa_ir::NumberExpression::Dynamic(inset.clone())),
+                trailing: Some(nexa_ir::NumberExpression::Dynamic(inset)),
             }),
             margin: None,
             child: Box::new(child),
@@ -2861,7 +3408,7 @@ mod tests {
         // which the inner layout was previously positioning.
         let mut module = module_with_body(vec![Node::Layout {
             kind: LayoutKind::Column,
-            gap: 0.0,
+            gap: nexa_ir::NumberExpression::Static(0.0),
             style: ViewStyle {
                 alignment: Some(Alignment::Center),
                 ..ViewStyle::default()
@@ -2885,7 +3432,7 @@ mod tests {
                 text("a"),
                 Node::Layout {
                     kind: LayoutKind::Column,
-                    gap: 0.0,
+                    gap: nexa_ir::NumberExpression::Static(0.0),
                     style: ViewStyle {
                         alignment: Some(Alignment::End),
                         ..ViewStyle::default()
@@ -2906,7 +3453,7 @@ mod tests {
     fn a_row_never_absorbs_a_column() {
         let body = optimized_body(vec![Node::Layout {
             kind: LayoutKind::Row,
-            gap: 0.0,
+            gap: nexa_ir::NumberExpression::Static(0.0),
             style: ViewStyle::default(),
             children: vec![
                 column(0.0, vec![text("a"), text("b")]),

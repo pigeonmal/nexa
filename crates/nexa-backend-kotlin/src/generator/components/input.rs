@@ -1,7 +1,7 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    Action, AutofillType, Capitalization, ColorValue, Expr, KeyboardType, ReturnKeyType,
+    Action, AutofillType, Capitalization, ColorExpression, Expr, KeyboardType, ReturnKeyType,
     SystemIcon, TextInputChange, TextInputFont,
 };
 
@@ -27,12 +27,12 @@ pub(crate) struct TextInputProps<'a> {
     pub(crate) capitalization: Option<Capitalization>,
     pub(crate) focused: Option<&'a Expr>,
     pub(crate) component_ref: Option<&'a Expr>,
-    pub(crate) max_length: Option<i32>,
+    pub(crate) max_length: Option<&'a nexa_ir::IntExpression>,
     pub(crate) font: Option<TextInputFont>,
-    pub(crate) font_size: Option<f32>,
+    pub(crate) font_size: Option<&'a nexa_ir::NumberExpression>,
     pub(crate) font_family: Option<&'a str>,
-    pub(crate) text_color: Option<ColorValue>,
-    pub(crate) placeholder_color: Option<ColorValue>,
+    pub(crate) text_color: Option<ColorExpression>,
+    pub(crate) placeholder_color: Option<ColorExpression>,
     pub(crate) min_lines: Option<i32>,
     pub(crate) max_lines: Option<i32>,
     pub(crate) searchable: bool,
@@ -290,7 +290,13 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
         }
     };
     let style_overrides = [
-        font_size.map(|size| format!("fontSize = {}.sp", number(size))),
+        font_size.map(|size| match size {
+            nexa_ir::NumberExpression::Static(v) => format!("fontSize = {}.sp", number(*v)),
+            nexa_ir::NumberExpression::Dynamic(_) => format!(
+                "fontSize = {}.sp",
+                crate::generator::engine::expressions::property_number_expression(size)
+            ),
+        }),
         font_family.map(|face| {
             let resource_name = nexa_codegen::names::font_resource_name(face);
             format!(
@@ -316,18 +322,28 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
         depth + 1,
         format_args!(
             "textColor = {},",
-            text_color.map_or_else(|| "null".to_owned(), colors::expression)
+            text_color
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), colors::expression_for_color)
         ),
     );
     out.line_at(
         depth + 1,
         format_args!(
             "placeholderColor = {},",
-            placeholder_color.map_or_else(|| "null".to_owned(), colors::expression)
+            placeholder_color
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), colors::expression_for_color)
         ),
     );
     if let Some(max_length) = max_length {
-        out.line_at(depth + 1, format_args!("maxLength = {max_length},"));
+        out.line_at(
+            depth + 1,
+            format_args!(
+                "maxLength = {},",
+                crate::generator::engine::expressions::property_int_expression(max_length)
+            ),
+        );
     }
     if let Some(min_lines) = min_lines {
         out.line_at(depth + 1, format_args!("minLines = {min_lines},"));
@@ -434,7 +450,7 @@ pub(crate) fn kotlin_return_key(return_key: ReturnKeyType) -> &'static str {
 #[cfg(test)]
 mod tests {
     use nexa_codegen::SourceWriter;
-    use nexa_ir::{Action, Color, ColorValue, Expr, KeyboardType, ReturnKeyType};
+    use nexa_ir::{Action, Color, ColorExpression, ColorValue, Expr, KeyboardType, ReturnKeyType};
 
     use super::{TextInputProps, render_text_input};
 
@@ -455,22 +471,22 @@ mod tests {
                 capitalization: None,
                 focused: None,
                 component_ref: None,
-                max_length: Some(50),
+                max_length: Some(&nexa_ir::IntExpression::Static(50)),
                 font: None,
-                font_size: Some(16.38),
+                font_size: Some(&nexa_ir::NumberExpression::Static(16.38)),
                 font_family: Some("Gilroy-Regular"),
-                text_color: Some(ColorValue::Static(Color {
+                text_color: Some(ColorExpression::Static(ColorValue::Static(Color {
                     red: 255,
                     green: 255,
                     blue: 255,
                     alpha: 255,
-                })),
-                placeholder_color: Some(ColorValue::Static(Color {
+                }))),
+                placeholder_color: Some(ColorExpression::Static(ColorValue::Static(Color {
                     red: 159,
                     green: 159,
                     blue: 159,
                     alpha: 255,
-                })),
+                }))),
                 min_lines: None,
                 max_lines: None,
                 searchable: false,

@@ -1,7 +1,229 @@
 use std::collections::HashMap;
+use std::fs;
 
 use nexa_compiler::{IncrementalProjectCompiler, Target};
 use nexa_testkit::TestProject;
+
+#[test]
+fn watcher_forced_import_read_updates_same_size_source() {
+    let project = TestProject::new("nexa-dev-forced-import-read");
+    let entry = project.write_app("import \"Caption.nx\"\napp Demo { body { Caption() } }\n");
+    let imported = project.write(
+        "Caption.nx",
+        "component Caption() { body { Text(\"Hello\") } }\n",
+    );
+    let mut compiler = IncrementalProjectCompiler::default();
+    let targets = [Target::Swift];
+    let before = compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("initial dev compilation");
+
+    fs::write(
+        &imported,
+        "component Caption() { body { Text(\"World\") } }\n",
+    )
+    .expect("replace imported source with same-sized text");
+    assert_eq!(fs::metadata(&imported).unwrap().len(), 47);
+    compiler.mark_source_changed(&imported);
+    let after = compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("incremental dev compilation after imported edit");
+
+    assert_ne!(
+        before[0].module.components[0].body,
+        after[0].module.components[0].body
+    );
+}
+
+#[test]
+fn dev_program_environment_cache_key_is_stable_with_multiple_components() {
+    let project = TestProject::new("nexa-dev-component-cache-key");
+    let entry = project.write_app(
+        "component First() { body { Text(\"First\") } }\ncomponent Second() { body { Text(\"Second\") } }\napp Demo { body { Text(\"ready\") } }\n",
+    );
+    let mut compiler = IncrementalProjectCompiler::default();
+    let targets = [Target::Swift];
+    for _ in 0..2 {
+        compiler
+            .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+                &entry,
+                &targets,
+                &HashMap::new(),
+            )
+            .expect("dev compilation");
+    }
+    assert_eq!(compiler.last_compile_stats().reused_program_environments, 1);
+}
+
+#[test]
+fn dev_semantic_cache_relowers_only_changed_function_bodies() {
+    let project = TestProject::new("nexa-dev-function-dependency-cache");
+    let entry = project.write_app(
+        "app Demo {\n    fn changed(value: Int32) -> Int32 {\n        return value + 1\n    }\n    fn stable(value: Int32) -> Int32 {\n        return value * 2\n    }\n    body { Text(\"ready\") }\n}\n",
+    );
+    let mut compiler = IncrementalProjectCompiler::default();
+    let targets = [Target::Swift];
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("initial dev compilation");
+    assert_eq!(compiler.last_compile_stats().lowered_functions, 2);
+
+    project.write(
+        "App.nx",
+        "app Demo {\n    fn changed(value: Int32) -> Int32 {\n        return value + 3\n    }\n    fn stable(value: Int32) -> Int32 {\n        return value * 2\n    }\n    body { Text(\"ready\") }\n}\n",
+    );
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("incremental dev compilation");
+    let stats = compiler.last_compile_stats();
+    assert_eq!(stats.reused_functions, 1);
+    assert_eq!(stats.lowered_functions, 1);
+}
+
+#[test]
+fn dev_semantic_cache_invalidates_callers_when_a_signature_changes() {
+    let project = TestProject::new("nexa-dev-function-signature-dependencies");
+    let source = |return_type: &str| {
+        format!(
+            "app Demo {{\n    fn target(value: Int32) -> {return_type} {{\n        return 1\n    }}\n    fn caller(value: Int32) -> Void {{\n        target(value)\n    }}\n    fn stable(value: Int32) -> Int32 {{\n        return value * 2\n    }}\n    body {{ Text(\"ready\") }}\n}}\n"
+        )
+    };
+    let entry = project.write_app(&source("Int32"));
+    let mut compiler = IncrementalProjectCompiler::default();
+    let targets = [Target::Swift];
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("initial dev compilation");
+
+    project.write("App.nx", source("Int64"));
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("compile after callee signature change");
+    let stats = compiler.last_compile_stats();
+    assert_eq!(stats.reused_functions, 1);
+    assert_eq!(stats.lowered_functions, 2);
+}
+
+#[test]
+fn dev_semantic_cache_matches_dependency_identifier_boundaries() {
+    let project = TestProject::new("nexa-dev-function-dependency-identifiers");
+    let source = |return_type: &str| {
+        let return_value = if return_type == "Bool" { "true" } else { "1" };
+        format!(
+            "app Demo {{\n    fn add(value: Int32) -> {return_type} {{\n        return {return_value}\n    }}\n    fn caller(value: Int32) -> Void {{\n        add(value)\n    }}\n    fn address(value: Int32) -> Int32 {{\n        return value + 2\n    }}\n    body {{ Text(\"ready\") }}\n}}\n"
+        )
+    };
+    let entry = project.write_app(&source("Int32"));
+    let mut compiler = IncrementalProjectCompiler::default();
+    let targets = [Target::Swift];
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("initial dev compilation");
+
+    project.write("App.nx", source("Bool"));
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("compile after callee signature change");
+    let stats = compiler.last_compile_stats();
+    assert_eq!(stats.reused_functions, 1);
+    assert_eq!(stats.lowered_functions, 2);
+}
+
+#[test]
+fn dev_screen_cache_reuses_screens_when_only_unreferenced_implementations_change() {
+    let project = TestProject::new("nexa-dev-screen-declaration-cache");
+    let source = |title: &str, component_text: &str| {
+        format!(
+            "component Badge(label: String) {{ body {{ Text(label, fontSize: {component_text}) }} }}\nscreen Home {{ Column {{ Text(title); Badge(label: \"Ready\") }} }}\napp Demo {{ state title: String = \"{title}\" body {{ NavigationStack(root: Home) }} }}\n"
+        )
+    };
+    let entry = project.write_app(&source("Welcome", "18"));
+    let mut compiler = IncrementalProjectCompiler::default();
+    let targets = [Target::Swift];
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("initial dev compilation");
+
+    project.write("App.nx", source("Hello", "22"));
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("compile after app-state value and component-body changes");
+    let stats = compiler.last_compile_stats();
+    assert_eq!(stats.reused_screens, 1);
+    assert_eq!(stats.lowered_screens, 0);
+}
+
+#[test]
+fn dev_screen_cache_invalidates_when_a_component_parameter_type_changes() {
+    let project = TestProject::new("nexa-dev-screen-component-signature-cache");
+    let source = |parameter_type: &str| {
+        format!(
+            "component Badge(label: {parameter_type}) {{ body {{ Spacer() }} }}\nscreen Home {{ Badge(label: \"Ready\") }}\napp Demo {{ body {{ NavigationStack(root: Home) }} }}\n"
+        )
+    };
+    let entry = project.write_app(&source("String"));
+    let mut compiler = IncrementalProjectCompiler::default();
+    let targets = [Target::Swift];
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("initial dev compilation");
+
+    project.write("App.nx", source("Int32"));
+    assert!(
+        compiler
+            .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+                &entry,
+                &targets,
+                &HashMap::new(),
+            )
+            .is_err(),
+        "cached screen IR must be revalidated against changed component parameters"
+    );
+}
 
 #[test]
 fn dev_screen_cache_invalidates_when_only_text_font_size_changes() {
@@ -36,8 +258,14 @@ fn dev_screen_cache_invalidates_when_only_text_font_size_changes() {
         let nexa_ir::Node::Text { style: after, .. } = &after.module.screens[0].body[0] else {
             panic!("expected text")
         };
-        assert_eq!(before.font_size, Some(30.0));
-        assert_eq!(after.font_size, Some(60.0));
+        assert_eq!(
+            before.font_size.as_ref(),
+            Some(&nexa_ir::NumberExpression::Static(30.0))
+        );
+        assert_eq!(
+            after.font_size.as_ref(),
+            Some(&nexa_ir::NumberExpression::Static(60.0))
+        );
     }
 }
 
@@ -314,6 +542,7 @@ fn unchanged_project_reuses_parsed_imports_and_reparses_only_changed_source() {
         nexa_compiler::ProjectCompileStats {
             parsed_source_files: 2,
             reused_source_files: 0,
+            ..Default::default()
         }
     );
 
@@ -325,6 +554,7 @@ fn unchanged_project_reuses_parsed_imports_and_reparses_only_changed_source() {
         nexa_compiler::ProjectCompileStats {
             parsed_source_files: 0,
             reused_source_files: 2,
+            ..Default::default()
         }
     );
 
@@ -340,6 +570,7 @@ fn unchanged_project_reuses_parsed_imports_and_reparses_only_changed_source() {
         nexa_compiler::ProjectCompileStats {
             parsed_source_files: 1,
             reused_source_files: 1,
+            ..Default::default()
         }
     );
 }
@@ -377,6 +608,7 @@ fn removed_imports_are_pruned_from_incremental_source_cache() {
         nexa_compiler::ProjectCompileStats {
             parsed_source_files: 2,
             reused_source_files: 0,
+            ..Default::default()
         }
     );
 }

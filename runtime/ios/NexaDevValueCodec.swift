@@ -32,6 +32,12 @@ struct NexaDevHashableValue: Hashable {
         if let values = value as? [String: Any] {
             return "o:{\(values.keys.sorted().map { key in "\(stableKey(key)):\(stableKey(values[key] ?? NSNull()))" }.joined(separator: ","))}"
         }
+        if let record = value as? NexaDevStructRecord {
+            let fields = zip(record.layout.fields, record.values)
+                .map { "\(stableKey($0.0)):\(stableKey($0.1))" }
+                .joined(separator: ",")
+            return "r:\(record.layout.name):{\(fields)}"
+        }
         if let values = value as? [AnyHashable: Any] {
             return "m:{\(values.map { (stableKey($0.key.base), stableKey($0.value)) }.sorted { $0.0 < $1.0 }.map { "\($0.0):\($0.1)" }.joined(separator: ","))}"
         }
@@ -57,6 +63,11 @@ enum NexaDevValueCodec {
             case .invalidValue: return "invalidValue"
             }
         }
+    }
+
+    static func structField(_ name: String, in value: Any) -> Any? {
+        if let record = value as? NexaDevStructRecord { return record.value(for: name) }
+        return (value as? [String: Any])?[name]
     }
 
     /// Wraps interpreter values in a concrete, copyable type so Swift does not
@@ -281,12 +292,11 @@ enum NexaDevValueCodec {
             }
             return false
         case "Struct":
-            guard let fields = (payload as? [String: Any])?["fields"] as? [[Any]],
-                  let values = value as? [String: Any]
+            guard let fields = (payload as? [String: Any])?["fields"] as? [[Any]]
             else { return false }
             for field in fields where field.count == 2 {
                 guard let name = field[0] as? String,
-                      let fieldValue = values[name],
+                      let fieldValue = structField(name, in: value),
                       write(fieldValue, type: field[1], into: writer, enumCases: enumCases)
                 else { return false }
             }
@@ -698,8 +708,7 @@ enum NexaDevValueCodec {
             throw JsonFailure.invalidValue
         case "Struct":
             guard let descriptor = payload as? [String: Any],
-                  let fields = descriptor["fields"] as? [[Any]],
-                  let values = raw as? [String: Any]
+                  let fields = descriptor["fields"] as? [[Any]]
             else { throw JsonFailure.invalidValue }
             var encoded: [String: Any] = [:]
             encoded.reserveCapacity(fields.count)
@@ -708,7 +717,7 @@ enum NexaDevValueCodec {
                     throw JsonFailure.invalidValue
                 }
                 let type = field[1]
-                guard let value = values[name] else {
+                guard let value = structField(name, in: raw) else {
                     if typeTag(type)?.0 == "Optional" {
                         encoded[name] = NSNull()
                         continue

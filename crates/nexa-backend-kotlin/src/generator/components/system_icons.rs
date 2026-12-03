@@ -145,17 +145,27 @@ pub(crate) fn render_expr(icon: &nexa_ir::Expr, depth: usize, out: &mut SourceWr
 pub(crate) fn render(
     icon: &SystemIcon,
     description: Option<&str>,
-    size: Option<f32>,
+    size: Option<&nexa_ir::NumberExpression>,
     tint: Option<&nexa_ir::ColorExpression>,
     depth: usize,
     out: &mut SourceWriter,
 ) {
     let mut spec_icon = IconSpec::system(icon.clone());
-    spec_icon.size = size;
+    let dynamic_size = match size {
+        Some(nexa_ir::NumberExpression::Static(v)) => {
+            spec_icon.size = Some(*v);
+            "null".to_owned()
+        }
+        Some(nexa_ir::NumberExpression::Dynamic(expr)) => format!(
+            "({}).toFloat().dp",
+            crate::generator::engine::expressions::expression(expr)
+        ),
+        None => "null".to_owned(),
+    };
     out.line_at(
         depth,
         format_args!(
-            "NexaIconContent(icon = {}, description = {}, size = null, tint = {})",
+            "NexaIconContent(icon = {}, description = {}, size = {dynamic_size}, tint = {})",
             spec(&spec_icon),
             description
                 .map(kotlin_string)
@@ -172,7 +182,7 @@ pub(crate) struct FontIconRenderArgs<'a> {
     pub(crate) glyph: &'a nexa_ir::Expr,
     pub(crate) layers: &'a [nexa_ir::IconGlyphLayer],
     pub(crate) description: Option<&'a str>,
-    pub(crate) size: Option<&'a nexa_ir::Expr>,
+    pub(crate) size: Option<&'a nexa_ir::NumberExpression>,
     pub(crate) tint: Option<&'a nexa_ir::ColorExpression>,
     pub(crate) layer_colors: &'a [nexa_ir::ColorExpression],
 }
@@ -191,13 +201,22 @@ pub(crate) fn render_font(icon: FontIconRenderArgs<'_>, depth: usize, out: &mut 
                 .join(", ")
         )
     };
+    let size_arg = match icon.size {
+        Some(nexa_ir::NumberExpression::Static(value)) => {
+            format!("{}f.dp", value.clamp(1.0, 512.0))
+        }
+        Some(nexa_ir::NumberExpression::Dynamic(expr)) => format!(
+            "({}).toFloat().coerceIn(1f, 512f).dp",
+            crate::generator::engine::expressions::expression(expr)
+        ),
+        None => "null".to_owned(),
+    };
     out.line_at(
         depth,
         format_args!(
-            "NexaFontIconPrimitive(glyph = {}, fontResource = R.font.{resource_name}, description = {}, size = {}, tint = {}, layers = listOf({}){layer_colors})",
+            "NexaFontIconPrimitive(glyph = {}, fontResource = R.font.{resource_name}, description = {}, size = {size_arg}, tint = {}, layers = listOf({}){layer_colors})",
             crate::generator::engine::expressions::expression(icon.glyph),
             icon.description.map(kotlin_string).unwrap_or_else(|| "null".to_owned()),
-            icon.size.map(|value| format!("({}).toFloat().coerceIn(1f, 512f).dp", crate::generator::engine::expressions::expression(value))).unwrap_or_else(|| "null".to_owned()),
             icon.tint.map(colors::expression_for_color).unwrap_or_else(|| "null".to_owned()),
             kotlin_layers(icon.layers),
         ),
@@ -207,7 +226,7 @@ pub(crate) fn render_font(icon: FontIconRenderArgs<'_>, depth: usize, out: &mut 
 #[cfg(test)]
 mod tests {
     use nexa_codegen::SourceWriter;
-    use nexa_ir::{Color, ColorExpression, ColorValue, IconSpec, SystemIcon};
+    use nexa_ir::{Color, ColorExpression, ColorValue, IconSpec, NumberExpression, SystemIcon};
 
     use super::render;
 
@@ -220,9 +239,10 @@ mod tests {
             blue: 0,
             alpha: 255,
         }));
+        let size = NumberExpression::Static(20.0);
         let mut output = SourceWriter::new();
 
-        render(&icon, Some(""), Some(20.0), Some(&tint), 0, &mut output);
+        render(&icon, Some(""), Some(&size), Some(&tint), 0, &mut output);
 
         assert!(output.finish().contains("size = 20.dp"));
     }

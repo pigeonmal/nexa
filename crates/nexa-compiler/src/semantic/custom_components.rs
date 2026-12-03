@@ -174,6 +174,7 @@ pub(super) struct ComponentLoweringContext<'a> {
     pub(super) screen_ids: &'a ScreenSignatures,
     pub(super) themes: &'a ThemeSymbols,
     pub(super) functions: &'a FunctionSignatures,
+    pub(super) pure_functions: &'a HashSet<String>,
     pub(super) structs: &'a StructTypes,
     pub(super) enums: &'a HashSet<String>,
     pub(super) enum_symbols: &'a HashMap<String, (Type, bool)>,
@@ -352,6 +353,7 @@ fn lower_component(
         screen_ids,
         themes,
         functions,
+        pure_functions,
         structs,
         enums,
         enum_symbols,
@@ -442,6 +444,7 @@ fn lower_component(
         target,
         nullable_generic_plugin_reads,
     )
+    .with_pure_functions(pure_functions)
     .with_navigation(false, !screen_ids.is_empty())
     .with_optional_custom_icons(context.custom_icons)
     .with_source_file(source_file.as_deref());
@@ -855,6 +858,11 @@ fn collect_ir_component_calls(node: &Node, calls: &mut HashSet<String>) {
                 }
             }
         }
+        Node::SelectionScope { children, .. } => {
+            for child in children {
+                collect_ir_component_calls(child, calls);
+            }
+        }
         Node::Content
         | Node::Spacer { .. }
         | Node::Divider { .. }
@@ -1131,6 +1139,7 @@ mod tests {
                 screen_ids: &HashMap::new(),
                 themes: &ThemeSymbols::default(),
                 functions: &functions,
+                pure_functions: &HashSet::new(),
                 structs: &HashMap::new(),
                 enums: &HashSet::new(),
                 enum_symbols: &HashMap::new(),

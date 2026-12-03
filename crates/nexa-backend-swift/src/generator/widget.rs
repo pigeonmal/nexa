@@ -4,7 +4,10 @@
 //! project generation can compile these units in an extension target.
 
 use nexa_codegen::{GeneratedSources, SourceUnit, SourceWriter};
-use nexa_ir::{Dimension, LayoutKind, ListPlan, Module, Node, Widget, WidgetFamily};
+use nexa_ir::{
+    Dimension, DimensionExpression, LayoutKind, ListPlan, Module, Node, NumberExpression, Widget,
+    WidgetFamily,
+};
 
 use crate::generator::utils::number;
 use crate::generator::{
@@ -131,9 +134,13 @@ fn validate_widget(module: &Module, widget: &Widget) -> Result<(), crate::Widget
                 | Node::Shape { .. }
                 | Node::SystemIcon { .. } => {}
                 Node::Spacer { width, height } => {
-                    if matches!(width, Some(Dimension::ParentFraction(_)))
-                        || matches!(height, Some(Dimension::ParentFraction(_)))
-                    {
+                    if matches!(
+                        width.as_ref().and_then(DimensionExpression::as_static),
+                        Some(Dimension::ParentFraction(_))
+                    ) || matches!(
+                        height.as_ref().and_then(DimensionExpression::as_static),
+                        Some(Dimension::ParentFraction(_))
+                    ) {
                         return Err(fail(widget, "parent-relative percentage Spacer dimensions"));
                     }
                 }
@@ -141,15 +148,16 @@ fn validate_widget(module: &Module, widget: &Widget) -> Result<(), crate::Widget
                     style, children, ..
                 } => {
                     if [
-                        style.width,
-                        style.height,
-                        style.min_width,
-                        style.max_width,
-                        style.min_height,
-                        style.max_height,
+                        &style.width,
+                        &style.height,
+                        &style.min_width,
+                        &style.max_width,
+                        &style.min_height,
+                        &style.max_height,
                     ]
                     .into_iter()
                     .flatten()
+                    .filter_map(DimensionExpression::as_static)
                     .any(|dimension| matches!(dimension, Dimension::ParentFraction(_)))
                     {
                         return Err(fail(widget, "parent-relative percentage layout dimensions"));
@@ -173,6 +181,7 @@ fn validate_widget(module: &Module, widget: &Widget) -> Result<(), crate::Widget
                             ]
                         })
                         .flatten()
+                        .filter_map(NumberExpression::dynamic_expr)
                         .any(|expression| {
                             let mut found = false;
                             nexa_ir::walk::walk_expression(expression, &mut |value| {
@@ -185,7 +194,9 @@ fn validate_widget(module: &Module, widget: &Widget) -> Result<(), crate::Widget
                     }
                     nodes(widget, std::slice::from_ref(child.as_ref()))?;
                 }
-                Node::Accessibility { children, .. } => nodes(widget, children)?,
+                Node::Accessibility { children, .. } | Node::SelectionScope { children, .. } => {
+                    nodes(widget, children)?
+                }
                 Node::Link { url, children } => {
                     if !matches!(url, nexa_ir::Expr::String(_)) {
                         return Err(fail(widget, "Link URL must be a static string"));
@@ -971,7 +982,7 @@ fn render_body(
     } else {
         render_widget_layout(
             LayoutKind::Column,
-            0.0,
+            &nexa_ir::NumberExpression::Static(0.0),
             &nexa_ir::ViewStyle::default(),
             nodes,
             module,
@@ -994,7 +1005,7 @@ fn render_widget_nodes(
     } else {
         render_widget_layout(
             LayoutKind::Column,
-            0.0,
+            &nexa_ir::NumberExpression::Static(0.0),
             &nexa_ir::ViewStyle::default(),
             nodes,
             module,
@@ -1038,38 +1049,48 @@ fn render_widget_node(
             out.line_at(depth, format_args!("Spacer(minLength: 0){layout_priority}"));
             if let Some(width) = width {
                 match width {
-                    Dimension::Fixed(value) => {
+                    DimensionExpression::Static(Dimension::Fixed(value)) => {
                         out.line_at(depth, format_args!(".frame(width: {})", number(*value)))
                     }
-                    Dimension::ScreenWidthFraction(fraction) => out.line_at(
-                        depth,
-                        format_args!(
-                            ".frame(width: UIScreen.main.bounds.width * {})",
-                            number(*fraction)
+                    DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) => out
+                        .line_at(
+                            depth,
+                            format_args!(
+                                ".frame(width: UIScreen.main.bounds.width * {})",
+                                number(*fraction)
+                            ),
                         ),
-                    ),
-                    Dimension::Fill => {
+                    DimensionExpression::Static(Dimension::Fill) => {
                         out.line_at(depth, format_args!(".frame(maxWidth: .infinity)"))
                     }
-                    _ => {}
+                    DimensionExpression::Static(_) => {}
+                    DimensionExpression::Dynamic(expr) => out.line_at(
+                        depth,
+                        format_args!(".frame(width: CGFloat({}))", expressions::expression(expr)),
+                    ),
                 }
             }
             if let Some(height) = height {
                 match height {
-                    Dimension::Fixed(value) => {
+                    DimensionExpression::Static(Dimension::Fixed(value)) => {
                         out.line_at(depth, format_args!(".frame(height: {})", number(*value)))
                     }
-                    Dimension::ScreenHeightFraction(fraction) => out.line_at(
-                        depth,
-                        format_args!(
-                            ".frame(height: UIScreen.main.bounds.height * {})",
-                            number(*fraction)
+                    DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) => out
+                        .line_at(
+                            depth,
+                            format_args!(
+                                ".frame(height: UIScreen.main.bounds.height * {})",
+                                number(*fraction)
+                            ),
                         ),
-                    ),
-                    Dimension::Fill => {
+                    DimensionExpression::Static(Dimension::Fill) => {
                         out.line_at(depth, format_args!(".frame(maxHeight: .infinity)"))
                     }
-                    _ => {}
+                    DimensionExpression::Static(_) => {}
+                    DimensionExpression::Dynamic(expr) => out.line_at(
+                        depth,
+                        format_args!(".frame(height: CGFloat({}))", expressions::expression(expr)),
+                    ),
                 }
             }
         }
@@ -1080,11 +1101,11 @@ fn render_widget_node(
             children,
         } => {
             if contains_custom_widget_node(children) {
-                render_widget_layout(*kind, *gap, style, children, module, features, depth, out);
+                render_widget_layout(*kind, gap, style, children, module, features, depth, out);
             } else {
                 components::layout::render_layout(
                     *kind,
-                    *gap,
+                    gap,
                     style,
                     children,
                     &components::RenderScope { module, features },
@@ -1124,6 +1145,22 @@ fn render_widget_node(
                     expressions::expression(url)
                 ),
             );
+            render_widget_nodes(children, module, features, depth + 1, out);
+            if !out.ends_with("\n") {
+                out.push('\n');
+            }
+            out.line_at(depth, format_args!("}}"));
+        }
+        Node::SelectionScope {
+            binding,
+            selector,
+            children,
+            ..
+        } => {
+            out.line_at(depth, format_args!("Group {{"));
+            let selector = expressions::expression(selector);
+            let binding = binding.as_deref().unwrap_or("_");
+            out.line_at(depth + 1, format_args!("let {binding} = {selector}"));
             render_widget_nodes(children, module, features, depth + 1, out);
             if !out.ends_with("\n") {
                 out.push('\n');
@@ -1218,7 +1255,7 @@ fn contains_custom_widget_node(nodes: &[Node]) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn render_widget_layout(
     kind: LayoutKind,
-    spacing: f32,
+    spacing: &nexa_ir::NumberExpression,
     style: &nexa_ir::ViewStyle,
     children: &[Node],
     module: &Module,
@@ -1252,11 +1289,19 @@ fn render_widget_layout(
             },
         ),
     };
+    let spacing = match spacing {
+        nexa_ir::NumberExpression::Static(value) => number(*value),
+        nexa_ir::NumberExpression::Dynamic(expression) => format!(
+            "max(0, {})",
+            crate::generator::engine::expressions::expression(expression)
+        ),
+    };
     out.line_at(
         depth,
         format_args!(
-            "{name}(alignment: {}, spacing: {spacing}) {{",
-            alignment.unwrap_or(".center")
+            "{name}(alignment: {}, spacing: {}) {{",
+            alignment.unwrap_or(".center"),
+            spacing
         ),
     );
     for child in children {
@@ -1275,88 +1320,120 @@ fn render_widget_layout(
             depth,
             format_args!(
                 ".frame(minWidth: {}, maxWidth: {}, minHeight: {}, maxHeight: {})",
-                swift_optional_dimension(style.min_width, true, true),
-                swift_optional_dimension(style.max_width, true, false),
-                swift_optional_dimension(style.min_height, false, true),
-                swift_optional_dimension(style.max_height, false, false)
+                swift_optional_dimension(style.min_width.as_ref(), true, true),
+                swift_optional_dimension(style.max_width.as_ref(), true, false),
+                swift_optional_dimension(style.min_height.as_ref(), false, true),
+                swift_optional_dimension(style.max_height.as_ref(), false, false)
             ),
         );
     }
-    if let Some(width) = style.width {
+    if let Some(width) = &style.width {
         match width {
-            Dimension::Fixed(value) => {
-                out.line_at(depth, format_args!(".frame(width: {})", number(value)))
+            DimensionExpression::Static(Dimension::Fixed(value)) => {
+                out.line_at(depth, format_args!(".frame(width: {})", number(*value)))
             }
-            Dimension::ScreenWidthFraction(fraction) => out.line_at(
+            DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) => out.line_at(
                 depth,
                 format_args!(
                     ".frame(width: UIScreen.main.bounds.width * {})",
-                    number(fraction)
+                    number(*fraction)
                 ),
             ),
-            Dimension::Fill => out.line_at(depth, format_args!(".frame(maxWidth: .infinity)")),
-            _ => {}
+            DimensionExpression::Static(Dimension::Fill) => {
+                out.line_at(depth, format_args!(".frame(maxWidth: .infinity)"))
+            }
+            DimensionExpression::Static(_) => {}
+            DimensionExpression::Dynamic(expr) => out.line_at(
+                depth,
+                format_args!(".frame(width: CGFloat({}))", expressions::expression(expr)),
+            ),
         }
     }
-    if let Some(height) = style.height {
+    if let Some(height) = &style.height {
         match height {
-            Dimension::Fixed(value) => {
-                out.line_at(depth, format_args!(".frame(height: {})", number(value)))
+            DimensionExpression::Static(Dimension::Fixed(value)) => {
+                out.line_at(depth, format_args!(".frame(height: {})", number(*value)))
             }
-            Dimension::ScreenHeightFraction(fraction) => out.line_at(
+            DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) => out.line_at(
                 depth,
                 format_args!(
                     ".frame(height: UIScreen.main.bounds.height * {})",
-                    number(fraction)
+                    number(*fraction)
                 ),
             ),
-            Dimension::Fill => out.line_at(depth, format_args!(".frame(maxHeight: .infinity)")),
-            _ => {}
+            DimensionExpression::Static(Dimension::Fill) => {
+                out.line_at(depth, format_args!(".frame(maxHeight: .infinity)"))
+            }
+            DimensionExpression::Static(_) => {}
+            DimensionExpression::Dynamic(expr) => out.line_at(
+                depth,
+                format_args!(".frame(height: CGFloat({}))", expressions::expression(expr)),
+            ),
         }
     }
-    if let Some(background) = style.background {
+    if let Some(background) = style.background.as_ref() {
         out.line_at(
             depth,
             format_args!(
                 ".background({})",
-                crate::generator::engine::colors::expression(background)
+                crate::generator::engine::colors::expression_for_color(background)
             ),
         );
     }
-    if let Some(radius) = style.corner_radius {
+    if let Some(radius) = &style.corner_radius {
         out.line_at(
             depth,
-            format_args!(".clipShape(RoundedRectangle(cornerRadius: {radius}))"),
+            format_args!(
+                ".clipShape(RoundedRectangle(cornerRadius: {}))",
+                expressions::property_number_expression(radius)
+            ),
         );
     }
-    if let Some(opacity) = style.opacity {
-        out.line_at(depth, format_args!(".opacity({opacity})"));
+    if let Some(opacity) = &style.opacity {
+        let value = match opacity {
+            NumberExpression::Static(v) => number(*v),
+            NumberExpression::Dynamic(expr) => {
+                format!("Double({})", expressions::expression(expr))
+            }
+        };
+        out.line_at(depth, format_args!(".opacity({value})"));
     }
 }
 
-fn swift_optional_dimension(value: Option<Dimension>, width_axis: bool, minimum: bool) -> String {
+fn swift_optional_dimension(
+    value: Option<&DimensionExpression>,
+    width_axis: bool,
+    minimum: bool,
+) -> String {
     value.map_or_else(
         || "nil".to_owned(),
         |dimension| match dimension {
-            Dimension::Fixed(value) => number(value),
-            Dimension::Fill if minimum => "0".to_owned(),
-            Dimension::Fill => ".infinity".to_owned(),
-            Dimension::ScreenWidthFraction(fraction) if width_axis => {
-                format!("UIScreen.main.bounds.width * {}", number(fraction))
+            DimensionExpression::Static(Dimension::Fixed(value)) => number(*value),
+            DimensionExpression::Static(Dimension::Fill) if minimum => "0".to_owned(),
+            DimensionExpression::Static(Dimension::Fill) => ".infinity".to_owned(),
+            DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) if width_axis => {
+                format!("UIScreen.main.bounds.width * {}", number(*fraction))
             }
-            Dimension::ScreenHeightFraction(fraction) if !width_axis => {
-                format!("UIScreen.main.bounds.height * {}", number(fraction))
+            DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction))
+                if !width_axis =>
+            {
+                format!("UIScreen.main.bounds.height * {}", number(*fraction))
             }
-            _ => "nil".to_owned(),
+            DimensionExpression::Static(_) => "nil".to_owned(),
+            DimensionExpression::Dynamic(expr) => {
+                format!("CGFloat({})", expressions::expression(expr))
+            }
         },
     )
 }
 
 fn swift_widget_insets(insets: &nexa_ir::EdgeInsets) -> String {
-    let value = |expression: Option<&Box<nexa_ir::Expr>>| {
-        expression
-            .map(|expression| format!("CGFloat({})", expressions::expression(expression)))
-            .unwrap_or_else(|| "0".to_owned())
+    let value = |edge: Option<&NumberExpression>| match edge {
+        Some(NumberExpression::Static(v)) => number(v.max(0.0)),
+        Some(NumberExpression::Dynamic(expression)) => {
+            format!("CGFloat({})", expressions::expression(expression))
+        }
+        None => "0".to_owned(),
     };
     format!(
         "EdgeInsets(top: {}, leading: {}, bottom: {}, trailing: {})",
@@ -1442,9 +1519,9 @@ mod tests {
                 style: TextStyle {
                     font_style: Some(nexa_ir::TextFontStyle::Subheadline),
                     font_design: Some(nexa_ir::TextFontDesign::Monospaced),
-                    strikethrough: true,
-                    italic: true,
-                    underline: true,
+                    strikethrough: nexa_ir::BoolExpression::Static(true),
+                    italic: nexa_ir::BoolExpression::Static(true),
+                    underline: nexa_ir::BoolExpression::Static(true),
                     ..TextStyle::default()
                 },
             }],

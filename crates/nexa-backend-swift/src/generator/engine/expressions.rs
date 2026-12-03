@@ -1,15 +1,66 @@
 use nexa_codegen::names::{function_name, state_name};
 use nexa_ir::{
-    ArithmeticOp, BinaryOp, CollectionTransform, CollectionUtilityKind, Expr, InterpolatedPart,
-    LogMethod, MemberKind, NetworkRequest, NumericType, PermissionOpKind, PluginCodec, TimeMethod,
-    TuplePosition, Type, adaptive_layout::LayoutEdge,
+    ArithmeticOp, BinaryOp, BoolExpression, CollectionTransform, CollectionUtilityKind, Expr,
+    Float64Expression, Int64Expression, IntExpression, InterpolatedPart, LogMethod, MemberKind,
+    NetworkRequest, NumberExpression, NumericType, PermissionOpKind, PluginCodec, StringExpression,
+    TimeMethod, TuplePosition, Type, adaptive_layout::LayoutEdge,
 };
 
-use super::utils::{swift_string, swift_string_content};
+use super::utils::{number, swift_string, swift_string_content};
 use crate::generator::engine::types::swift_type;
 
 pub(crate) fn expression(expr: &Expr) -> String {
     expression_with_locals(expr, &[])
+}
+
+pub(crate) fn property_number_expression(value: &NumberExpression) -> String {
+    match value {
+        NumberExpression::Static(value) => number(*value),
+        NumberExpression::Dynamic(value_expr) => {
+            format!("CGFloat({})", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_f64_expression(value: &Float64Expression) -> String {
+    match value {
+        Float64Expression::Static(value) => value.to_string(),
+        Float64Expression::Dynamic(value_expr) => {
+            format!("Double({})", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_int_expression(value: &IntExpression) -> String {
+    match value {
+        IntExpression::Static(value) => value.to_string(),
+        IntExpression::Dynamic(value_expr) => {
+            format!("Int({})", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_int64_expression(value: &Int64Expression) -> String {
+    match value {
+        Int64Expression::Static(value) => value.to_string(),
+        Int64Expression::Dynamic(value_expr) => {
+            format!("Int64({})", expression(value_expr))
+        }
+    }
+}
+
+pub(crate) fn property_bool_expression(value: &BoolExpression) -> String {
+    match value {
+        BoolExpression::Static(value) => value.to_string(),
+        BoolExpression::Dynamic(value_expr) => expression(value_expr),
+    }
+}
+
+pub(crate) fn property_string_expression(value: &StringExpression) -> String {
+    match value {
+        StringExpression::Static(value) => swift_string(value),
+        StringExpression::Dynamic(value_expr) => expression(value_expr),
+    }
 }
 
 fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
@@ -86,6 +137,7 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             NumericType::Float64 => format!("Double({raw})"),
             _ => raw.clone(),
         },
+        Expr::Local(name, _) => name.clone(),
         Expr::State(name, _) | Expr::AnimatedState(name, _)
             if locals.iter().any(|local| local == name) =>
         {
@@ -407,6 +459,30 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             render(then_value),
             render(else_value)
         ),
+        Expr::Selection {
+            value,
+            cases,
+            else_value,
+            value_type,
+        } => {
+            let mut output = format!(
+                "({{ () -> {} in switch {} {{",
+                swift_type(value_type),
+                render(value)
+            );
+            for case in cases {
+                output.push_str(&format!(
+                    " case {}: return {}",
+                    render(&case.value),
+                    render(&case.result)
+                ));
+            }
+            if let Some(else_value) = else_value {
+                output.push_str(&format!(" default: return {}", render(else_value)));
+            }
+            output.push_str(" } })()");
+            output
+        }
         Expr::TimeCall {
             method, arguments, ..
         } => time_call(*method, arguments, locals),
@@ -589,7 +665,7 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
                 args.push(format!("description: {}", swift_string(description)));
             }
             if let Some(size) = size {
-                args.push(format!("size: {size}"));
+                args.push(format!("size: {}", property_number_expression(size)));
             }
             if let Some(color) = color {
                 args.push(format!(

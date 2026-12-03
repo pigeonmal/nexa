@@ -11,12 +11,13 @@ use super::ProjectConfig;
 use super::pbxproj::BuildSettings;
 use super::pbxproj::{
     PbxIdAllocator, PbxProject, SettingValue, app_extension_product_reference_object,
-    build_configuration_object, build_file_object, configuration_list_object,
-    embed_app_extensions_phase_object, embed_build_file_object, embed_frameworks_phase_object,
-    file_reference_object, frameworks_phase_object, group_object, native_target_object,
-    package_build_file_object, package_product_dependency_object, product_reference_object,
-    project_object, remote_package_reference_object, resources_phase_object, sources_phase_object,
-    target_dependency_object, target_dependency_proxy_object,
+    build_configuration_object, build_file_object, build_file_object_with_compiler_flags,
+    configuration_list_object, embed_app_extensions_phase_object, embed_build_file_object,
+    embed_frameworks_phase_object, file_reference_object, frameworks_phase_object, group_object,
+    native_target_object, package_build_file_object, package_product_dependency_object,
+    product_reference_object, project_object, remote_package_reference_object,
+    resources_phase_object, sources_phase_object, target_dependency_object,
+    target_dependency_proxy_object,
 };
 use super::plugin_package::PluginPackage;
 
@@ -675,6 +676,7 @@ pub(super) fn ios_project_file_with_localization_config(
         config,
         &[],
         false,
+        false,
     )
 }
 
@@ -694,6 +696,7 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
     config: &ProjectConfig,
     widget_sources: &[super::NativeWidgetSource],
     has_configurable_widget: bool,
+    dev_runtime: bool,
 ) -> Result<String, String> {
     let packages = merge_swift_packages(plugins)?;
     let frameworks = merge_ios_frameworks(plugins);
@@ -1423,7 +1426,12 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
             file_id.clone(),
             file_reference_object("sourcecode.swift", name, "\"<group>\"", None),
         )?;
-        pbx.insert(build_id.clone(), build_file_object(file_id))?;
+        let build_file = if dev_runtime && name.starts_with("NexaDev") {
+            build_file_object_with_compiler_flags(file_id, "-O")
+        } else {
+            build_file_object(file_id)
+        };
+        pbx.insert(build_id.clone(), build_file)?;
     }
     for (source, file_id, build_id) in widget_sources
         .iter()

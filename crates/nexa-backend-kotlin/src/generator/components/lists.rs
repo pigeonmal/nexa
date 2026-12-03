@@ -1,14 +1,17 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    Action, Expr, FastListMove, FastListRefresh, FastListSwipeActions, FastListSwipeEdge, ListAxis,
-    ListPlan, Module, Node,
+    Action, BoolExpression, Expr, FastListMove, FastListRefresh, FastListSwipeActions,
+    FastListSwipeEdge, ListAxis, ListPlan, Module, Node, NumberExpression,
 };
 
 use crate::generator::{
     components::{render_children, render_node},
     controls::render_actions,
-    engine::types::kotlin_type,
+    engine::{
+        expressions::{property_bool_expression, property_number_expression},
+        types::kotlin_type,
+    },
     expressions::expression,
     features::Features,
     utils::indent,
@@ -24,8 +27,8 @@ struct SectionedPieces<'a> {
     uses_platform_list: bool,
     show_dividers: bool,
     item_extent: Option<f32>,
-    spacing: f32,
-    scroll_enabled: Option<&'a Expr>,
+    spacing: &'a NumberExpression,
+    scroll_enabled: Option<&'a BoolExpression>,
     section: &'a str,
     index: &'a str,
     item: &'a str,
@@ -339,8 +342,8 @@ struct FlatPieces<'a> {
     index: &'a str,
     item: Option<&'a str>,
     item_extent: Option<f32>,
-    spacing: f32,
-    scroll_enabled: Option<&'a Expr>,
+    spacing: &'a NumberExpression,
+    scroll_enabled: Option<&'a BoolExpression>,
     key: Option<&'a Expr>,
     children: &'a [Node],
     swipe_actions: Option<&'a FastListSwipeActions>,
@@ -384,15 +387,30 @@ enum FlatCount<'a> {
     },
 }
 
-fn scroll_enabled_expression(state: &str, enabled: Option<&Expr>, refresh_enabled: bool) -> String {
+fn scroll_enabled_expression(
+    state: &str,
+    enabled: Option<&BoolExpression>,
+    refresh_enabled: bool,
+) -> String {
     let scroll_range = if refresh_enabled {
         "true".to_owned()
     } else {
         format!("({state}.canScrollForward || {state}.canScrollBackward)")
     };
     enabled.map_or(scroll_range.clone(), |value| {
-        format!("{scroll_range} && {}", expression(value))
+        format!("{scroll_range} && {}", property_bool_expression(value))
     })
+}
+
+fn has_nonzero_spacing(spacing: &NumberExpression) -> bool {
+    !matches!(spacing, NumberExpression::Static(value) if *value <= 0.0)
+}
+
+fn kotlin_list_spacing(spacing: &NumberExpression) -> String {
+    match spacing {
+        NumberExpression::Static(value) => format_float(*value),
+        NumberExpression::Dynamic(_) => property_number_expression(spacing),
+    }
 }
 
 fn safe_area_axis(axis: ListAxis) -> &'static str {
@@ -428,7 +446,7 @@ pub(crate) fn render_virtualized_list(
                     uses_platform_list: common.swipe_actions.is_some(),
                     show_dividers: common.show_dividers,
                     item_extent: common.item_extent,
-                    spacing: common.gap,
+                    spacing: &common.gap,
                     scroll_enabled: common.scroll_enabled.as_ref(),
                     section,
                     index: &common.index,
@@ -454,7 +472,7 @@ pub(crate) fn render_virtualized_list(
             index: &common.index,
             item: None,
             item_extent: common.item_extent,
-            spacing: common.gap,
+            spacing: &common.gap,
             scroll_enabled: common.scroll_enabled.as_ref(),
             key: common.key.as_ref(),
             children: &common.children,
@@ -493,7 +511,7 @@ pub(crate) fn render_virtualized_list(
                 index: &common.index,
                 item: Some(item),
                 item_extent: common.item_extent,
-                spacing: common.gap,
+                spacing: &common.gap,
                 scroll_enabled: common.scroll_enabled.as_ref(),
                 key: common.key.as_ref(),
                 children: &common.children,
@@ -576,7 +594,7 @@ pub(crate) fn render_virtualized_list(
         FlatCount::Count(count) => format!("({}).coerceAtLeast(0)", expression(count)),
         FlatCount::Items { collection, .. } => format!("{collection}.size"),
     };
-    let spacing = format_float(pieces.spacing);
+    let spacing = kotlin_list_spacing(pieces.spacing);
     let scroll_viewport_modifier = format!(
         "nexaSafeAreaScrollViewportModifier(\"{}\")",
         safe_area_axis(pieces.axis),
@@ -587,7 +605,7 @@ pub(crate) fn render_virtualized_list(
             "modifier = {scroll_viewport_modifier}.then(Modifier.fillMaxWidth().nestedScroll(NexaHorizontalListScrollBoundary))"
         )];
         arguments.push("contentPadding = LocalNexaScrollContentPadding.current".to_owned());
-        if pieces.spacing > 0.0 {
+        if has_nonzero_spacing(pieces.spacing) {
             arguments.push(format!(
                 "horizontalArrangement = Arrangement.spacedBy({spacing}.dp)"
             ));
@@ -612,7 +630,7 @@ pub(crate) fn render_virtualized_list(
             "modifier = {scroll_viewport_modifier}.then({modifier})"
         )];
         arguments.push("contentPadding = LocalNexaScrollContentPadding.current".to_owned());
-        if pieces.spacing > 0.0 {
+        if has_nonzero_spacing(pieces.spacing) {
             arguments.push(format!(
                 "verticalArrangement = Arrangement.spacedBy({spacing}.dp)"
             ));
@@ -979,10 +997,10 @@ fn render_sectioned_list(
         "modifier = nexaSafeAreaScrollViewportModifier(\"Vertical\").then({}), contentPadding = LocalNexaScrollContentPadding.current, ",
         sectioned_list_modifier(uses_platform_list),
     ));
-    if spacing > 0.0 {
+    if has_nonzero_spacing(spacing) {
         out.push_str(&format!(
             "verticalArrangement = Arrangement.spacedBy({}.dp), ",
-            format_float(spacing),
+            kotlin_list_spacing(spacing),
         ));
     }
     out.push_str(&format!(
@@ -1183,7 +1201,7 @@ fn render_grid_list(
     }
     let state_parameter = format!("state = {list_state}, ");
     let scroll_state = list_state.as_str();
-    let spacing = format_float(pieces.spacing);
+    let spacing = kotlin_list_spacing(pieces.spacing);
     let list_depth = render_refresh_open(pieces.refresh, depth, out);
     let grid_cells = match axis {
         ListAxis::Grid { columns } => format!("GridCells.Fixed({columns})"),
@@ -1203,7 +1221,7 @@ fn render_grid_list(
     } else {
         "LazyVerticalGrid"
     };
-    let spacing_arguments = if pieces.spacing > 0.0 {
+    let spacing_arguments = if has_nonzero_spacing(pieces.spacing) {
         if is_masonry {
             format!(
                 ", horizontalArrangement = Arrangement.spacedBy({spacing}.dp), verticalItemSpacing = {spacing}.dp"
@@ -2003,7 +2021,7 @@ fn render_reorderable_row_enabled(
     out.line_at(depth + 1, format_args!("reorderState = {reorder_state},"));
     out.line_at(
         depth + 1,
-        format_args!("enabled = {},", expression(&callback.enabled)),
+        format_args!("enabled = {},", property_bool_expression(&callback.enabled)),
     );
     if !matches!(row.axis, ListAxis::Masonry { .. }) {
         out.line_at(
@@ -2118,11 +2136,11 @@ fn render_swipe_row_content(
     {
         let disabled = disabled
             .as_ref()
-            .map(expression)
+            .map(property_bool_expression)
             .unwrap_or_else(|| "false".to_owned());
         let loading = loading
             .as_ref()
-            .map(expression)
+            .map(property_bool_expression)
             .unwrap_or_else(|| "false".to_owned());
         out.line_at(depth + 1, format_args!("onFullSwipe = {{"));
         out.line_at(
@@ -2289,7 +2307,10 @@ fn replace_identifier(source: &str, identifier: &str, replacement: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use nexa_codegen::SourceWriter;
-    use nexa_ir::{Action, Expr, FastListMove, Module, NumericType, TaskExecutor};
+    use nexa_ir::{
+        Action, BoolExpression, Expr, FastListMove, Module, NumberExpression, NumericType,
+        TaskExecutor,
+    };
 
     use super::{
         FlatCount, FlatPieces, FlatRowContent, ListAxis, ListRowSizing, flat_list_requires_count,
@@ -2341,7 +2362,7 @@ mod tests {
     fn refreshable_short_lists_keep_gesture_dispatch_enabled() {
         assert_eq!(scroll_enabled_expression("state", None, true), "true");
         assert_eq!(
-            scroll_enabled_expression("state", Some(&Expr::Bool(false)), true),
+            scroll_enabled_expression("state", Some(&BoolExpression::Static(false)), true),
             "true && false",
             "an explicit scrollEnabled=false still disables list gestures"
         );
@@ -2362,6 +2383,7 @@ mod tests {
             executor: TaskExecutor::Main,
             actions: vec![Action::Expression(Expr::Bool(true))],
         }];
+        let zero_spacing = NumberExpression::Static(0.0);
         let pieces = FlatPieces {
             axis: ListAxis::Vertical,
             uses_platform_list: false,
@@ -2370,7 +2392,7 @@ mod tests {
             index: "index",
             item: None,
             item_extent: None,
-            spacing: 0.0,
+            spacing: &zero_spacing,
             scroll_enabled: None,
             key: None,
             scroll_position: None,
@@ -2441,6 +2463,7 @@ mod tests {
             ty: NumericType::Int32,
         };
         let end_actions: [Action; 0] = [];
+        let grid_spacing = NumberExpression::Static(4.0);
         for axis in [
             ListAxis::Grid { columns: 2 },
             ListAxis::AutoGrid {
@@ -2456,7 +2479,7 @@ mod tests {
                 index: "index",
                 item: None,
                 item_extent: None,
-                spacing: 4.0,
+                spacing: &grid_spacing,
                 scroll_enabled: None,
                 key: None,
                 scroll_position: Some("position"),
@@ -2527,7 +2550,7 @@ mod tests {
         let callback = FastListMove {
             from: "from".to_owned(),
             to: "to".to_owned(),
-            enabled: Expr::Bool(true),
+            enabled: BoolExpression::Static(true),
             actions: Vec::new(),
         };
         let row = FlatRowContent {
@@ -2627,9 +2650,10 @@ mod tests {
         let callback = FastListMove {
             from: "from".to_owned(),
             to: "to".to_owned(),
-            enabled: Expr::Bool(true),
+            enabled: BoolExpression::Static(true),
             actions: Vec::new(),
         };
+        let masonry_spacing = NumberExpression::Static(0.0);
         let pieces = FlatPieces {
             axis: ListAxis::Masonry { columns: 2 },
             uses_platform_list: false,
@@ -2642,7 +2666,7 @@ mod tests {
             index: "index",
             item: Some("item"),
             item_extent: None,
-            spacing: 0.0,
+            spacing: &masonry_spacing,
             scroll_enabled: None,
             key: None,
             children: &[],

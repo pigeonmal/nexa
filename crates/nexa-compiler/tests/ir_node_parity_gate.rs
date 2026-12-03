@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -21,6 +21,24 @@ fn workspace_root() -> PathBuf {
         .parent()
         .expect("workspace root")
         .to_path_buf()
+}
+
+fn ios_schema(root: &Path) -> String {
+    fs::read_to_string(root.join("runtime/ios/NexaDevSchema.swift"))
+        .expect("read iOS schema")
+        .replace(
+            "__NEXA_UI_SEMANTICS_SWIFT__",
+            &nexa_ir::ui_semantics::render_swift_kind_catalogs(),
+        )
+}
+
+fn android_schema(root: &Path) -> String {
+    fs::read_to_string(root.join("runtime/android/NexaDevSchema.kt"))
+        .expect("read Android schema")
+        .replace(
+            "__NEXA_UI_SEMANTICS_KOTLIN__",
+            &nexa_ir::ui_semantics::render_kotlin_kind_catalogs(),
+        )
 }
 
 /// Nodes the compiler resolves before rendering.
@@ -104,12 +122,12 @@ fn ios_dispatch_block(renderer: &str) -> String {
 
 fn android_dispatch_block(renderer: &str) -> String {
     let start = renderer
-        .find("internal fun NexaDevNode(")
-        .expect("Android renderer has NexaDevNode");
-    let function = brace_block(&renderer[start..]).expect("balanced NexaDevNode body");
+        .find("private fun NexaDevNodeContent(")
+        .expect("Android renderer has NexaDevNodeContent");
+    let function = brace_block(&renderer[start..]).expect("balanced NexaDevNodeContent body");
     let switch_start = function
         .find("when (kind) {")
-        .expect("NexaDevNode dispatches on `kind`");
+        .expect("NexaDevNodeContent dispatches on `kind`");
     brace_block(&function[switch_start..])
         .expect("balanced node when block")
         .to_owned()
@@ -270,8 +288,7 @@ fn every_ir_node_has_renderer_dispatch_in_both_dev_runtimes() {
     let inventory = inventory(&ir, RESOLVED_BEFORE_RENDER);
     assert_stale_resolved_names(&inventory);
 
-    let schema =
-        fs::read_to_string(root.join("runtime/ios/NexaDevSchema.swift")).expect("read iOS schema");
+    let schema = ios_schema(&root);
     let ios_renderer = fs::read_to_string(root.join("runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS renderer");
     let ios_block = ios_dispatch_block(&ios_renderer);
@@ -287,8 +304,7 @@ fn every_ir_node_has_renderer_dispatch_in_both_dev_runtimes() {
         "iOS DevRuntime renderer is missing dispatch for IR nodes: {missing_ios:#?}"
     );
 
-    let android_schema = fs::read_to_string(root.join("runtime/android/NexaDevSchema.kt"))
-        .expect("read Android schema");
+    let android_schema = android_schema(&root);
     let android_renderer = fs::read_to_string(root.join("runtime/android/NexaDevRenderer.kt"))
         .expect("read Android renderer");
     let android_block = android_dispatch_block(&android_renderer);
@@ -310,12 +326,15 @@ fn removing_an_ios_dispatch_label_fails_the_gate() {
     let root = workspace_root();
     let ir = fs::read_to_string(root.join("crates/nexa-ir/src/lib.rs")).expect("read IR source");
     let inventory = inventory(&ir, RESOLVED_BEFORE_RENDER);
-    let schema =
-        fs::read_to_string(root.join("runtime/ios/NexaDevSchema.swift")).expect("read iOS schema");
+    let schema = ios_schema(&root);
     let renderer = fs::read_to_string(root.join("runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS renderer");
 
-    let mutated = renderer.replacen("case \"NavigationStack\":", "case \"__removed__\":", 1);
+    let mutated = renderer.replacen(
+        "case NexaDevNodeKind.navigationStack:",
+        "case \"__removed__\":",
+        1,
+    );
     assert_ne!(mutated, renderer, "fixture must contain the dispatch case");
     let labels = ios_labels(&ios_dispatch_block(&mutated), &schema);
     assert!(
@@ -331,13 +350,12 @@ fn removing_an_android_dispatch_label_fails_the_gate() {
     let root = workspace_root();
     let ir = fs::read_to_string(root.join("crates/nexa-ir/src/lib.rs")).expect("read IR source");
     let inventory = inventory(&ir, RESOLVED_BEFORE_RENDER);
-    let schema = fs::read_to_string(root.join("runtime/android/NexaDevSchema.kt"))
-        .expect("read Android schema");
+    let schema = android_schema(&root);
 
     let renderer = fs::read_to_string(root.join("runtime/android/NexaDevRenderer.kt"))
         .expect("read Android renderer");
     let original = android_dispatch_block(&renderer);
-    let mutated = original.replacen("\"NavigationStack\", ", "", 1);
+    let mutated = original.replacen("NexaDevNodeKind.NAVIGATION_STACK, ", "", 1);
     assert_ne!(mutated, original, "fixture must contain the dispatch label");
     let labels = android_labels(&mutated, &schema);
     assert!(

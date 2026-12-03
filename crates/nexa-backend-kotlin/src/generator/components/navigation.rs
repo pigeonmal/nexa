@@ -137,7 +137,7 @@ pub(crate) fn imports(context: &ImportContext<'_>, imports: &mut ImportSet) {
 pub(crate) fn render_link(
     destination: ScreenId,
     arguments: &[Expr],
-    guard: Option<&Expr>,
+    guard: Option<&nexa_ir::BoolExpression>,
     presentation: nexa_ir::NavigationPresentation,
     detents: &[f32],
     children: &[Node],
@@ -145,14 +145,14 @@ pub(crate) fn render_link(
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    if matches!(guard, Some(Expr::Bool(false))) {
+    if matches!(guard, Some(nexa_ir::BoolExpression::Static(false))) {
         render_children(children, scope.module, scope.features, depth, out);
         return;
     }
     let route = route_value(scope.module, destination, arguments);
     let enabled = guard.map_or_else(
         || "true".to_owned(),
-        crate::generator::engine::expressions::expression,
+        crate::generator::engine::expressions::property_bool_expression,
     );
     let on_click = match presentation {
         nexa_ir::NavigationPresentation::Card => format!("navController.navigate({route})"),
@@ -192,20 +192,20 @@ pub(crate) fn render_link(
 pub(crate) fn render_toolbar_link(
     destination: ScreenId,
     arguments: &[Expr],
-    guard: Option<&Expr>,
+    guard: Option<&nexa_ir::BoolExpression>,
     children: &[Node],
     scope: &RenderScope<'_>,
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    if matches!(guard, Some(Expr::Bool(false))) {
+    if matches!(guard, Some(nexa_ir::BoolExpression::Static(false))) {
         render_children(children, scope.module, scope.features, depth, out);
         return;
     }
     let route = route_value(scope.module, destination, arguments);
     let enabled = guard.map_or_else(
         || "true".to_owned(),
-        crate::generator::engine::expressions::expression,
+        crate::generator::engine::expressions::property_bool_expression,
     );
     out.line_at(
         depth,
@@ -804,12 +804,13 @@ fn render_navigation_screen_chrome(
     out.line_at(depth + 1, format_args!("title = {title_expr},"));
     out.line_at(depth + 1, format_args!("inline = {is_inline},"));
     out.line_at(depth + 1, format_args!("leadingTitle = {is_leading},"));
+    let hide_back_button = match &nav_title.hide_back_button {
+        nexa_ir::BoolExpression::Static(value) => value.to_string(),
+        nexa_ir::BoolExpression::Dynamic(expr) => format!("({})", crate::generator::expressions::expression(expr)),
+    };
     out.line_at(
         depth + 1,
-        format_args!(
-            "showBackButton = !nexaIsRoot && !{},",
-            nav_title.hide_back_button
-        ),
+        format_args!("showBackButton = !nexaIsRoot && !{hide_back_button},"),
     );
     if let Some(back_title) = &nav_title.back_title {
         out.line_at(

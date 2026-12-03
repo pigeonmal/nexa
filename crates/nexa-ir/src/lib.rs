@@ -12,6 +12,7 @@ pub mod icon;
 pub mod localization;
 pub mod navigation;
 pub mod system_icons;
+pub mod ui_semantics;
 pub mod walk;
 
 pub use icon::{IconGlyphLayer, IconSource, IconSpec};
@@ -22,6 +23,7 @@ pub use navigation::{
     reduce_navigation_command,
 };
 pub use system_icons::SystemIcon;
+pub use ui_semantics::{ActionKind, ChildGroupKind, ExprKind, NodeKind};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Module {
@@ -196,7 +198,7 @@ pub struct NavigationTitleConfig {
     #[serde(default)]
     pub search_prompt: Option<Expr>,
     #[serde(default)]
-    pub hide_back_button: bool,
+    pub hide_back_button: BoolExpression,
     #[serde(default)]
     pub back_title: Option<Expr>,
     #[serde(default)]
@@ -507,6 +509,8 @@ pub enum Expr {
         ty: NumericType,
     },
     State(String, Type),
+    /// A locally bound read-once selector or scoped pure temporary value inside a view node.
+    Local(String, Type),
     /// A floating-point state read used for presentation in Compose. The
     /// logical state remains the source of truth and action expressions keep
     /// using `State` directly.
@@ -606,6 +610,14 @@ pub enum Expr {
         condition: Box<Expr>,
         then_value: Box<Expr>,
         else_value: Box<Expr>,
+        value_type: Type,
+    },
+    /// Ordered value selection used when a native view is shared across
+    /// branches. The selector is evaluated once before any case is chosen.
+    Selection {
+        value: Box<Expr>,
+        cases: Vec<SelectionCase>,
+        else_value: Option<Box<Expr>>,
         value_type: Type,
     },
     Closure {
@@ -734,7 +746,7 @@ pub enum Expr {
     IconWith {
         base: Box<Expr>,
         description: Option<String>,
-        size: Option<f32>,
+        size: Option<NumberExpression>,
         color: Option<ColorExpression>,
         #[serde(default)]
         layer_colors: Vec<ColorExpression>,
@@ -785,10 +797,10 @@ pub enum Dimension {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EdgeInsets {
-    pub top: Option<Box<Expr>>,
-    pub bottom: Option<Box<Expr>>,
-    pub leading: Option<Box<Expr>>,
-    pub trailing: Option<Box<Expr>>,
+    pub top: Option<NumberExpression>,
+    pub bottom: Option<NumberExpression>,
+    pub leading: Option<NumberExpression>,
+    pub trailing: Option<NumberExpression>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,11 +858,11 @@ pub struct ProgressBarStyle {
     #[serde(default)]
     pub track_color: Option<ColorExpression>,
     #[serde(default)]
-    pub thickness: Option<f32>,
+    pub thickness: Option<NumberExpression>,
     #[serde(default)]
-    pub corner_radius: Option<f32>,
+    pub corner_radius: Option<NumberExpression>,
     #[serde(default)]
-    pub android_wave: Option<Expr>,
+    pub android_wave: Option<BoolExpression>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -860,11 +872,11 @@ pub struct ProgressRingStyle {
     #[serde(default)]
     pub track_color: Option<ColorExpression>,
     #[serde(default)]
-    pub size: Option<f32>,
+    pub size: Option<NumberExpression>,
     #[serde(default)]
-    pub thickness: Option<f32>,
+    pub thickness: Option<NumberExpression>,
     #[serde(default)]
-    pub android_wave: Option<Expr>,
+    pub android_wave: Option<BoolExpression>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -925,7 +937,7 @@ pub enum Node {
     Layout {
         kind: LayoutKind,
         /// Gap between adjacent children. Semantic lowering uses zero when omitted.
-        gap: f32,
+        gap: NumberExpression,
         style: ViewStyle,
         children: Vec<Node>,
     },
@@ -955,7 +967,7 @@ pub enum Node {
         #[serde(default)]
         hide_vertical_scrollbar: bool,
         #[serde(default)]
-        background: Option<ColorValue>,
+        background: Option<ColorExpression>,
         children: Vec<Node>,
     },
     FormSection {
@@ -964,7 +976,7 @@ pub enum Node {
         #[serde(default)]
         show_dividers: Option<bool>,
         #[serde(default)]
-        background: Option<ColorValue>,
+        background: Option<ColorExpression>,
         children: Vec<Node>,
     },
     Text {
@@ -987,28 +999,24 @@ pub enum Node {
     },
     Spacer {
         #[serde(default)]
-        width: Option<Dimension>,
+        width: Option<DimensionExpression>,
         #[serde(default)]
-        height: Option<Dimension>,
+        height: Option<DimensionExpression>,
     },
     Divider {
-        color: ColorValue,
-        thickness: f32,
+        color: ColorExpression,
+        thickness: NumberExpression,
     },
     /// A filled native shape with an explicit logical size.
     Shape {
         shape: ButtonShape,
-        width: f32,
-        height: f32,
-        fill: ColorValue,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        width_expression: Option<Expr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        height_expression: Option<Expr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        offset_x_expression: Option<Expr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        offset_y_expression: Option<Expr>,
+        width: NumberExpression,
+        height: NumberExpression,
+        fill: ColorExpression,
+        #[serde(default)]
+        offset_x: NumberExpression,
+        #[serde(default)]
+        offset_y: NumberExpression,
         #[serde(default, skip_serializing_if = "ShapeMeasurement::is_none")]
         measurement: ShapeMeasurement,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1017,8 +1025,8 @@ pub enum Node {
     Button {
         label: Expr,
         icon: Option<Expr>,
-        loading: Option<Expr>,
-        disabled: Option<Expr>,
+        loading: Option<BoolExpression>,
+        disabled: Option<BoolExpression>,
         style: Option<ButtonStyle>,
         size: Option<ButtonSize>,
         shape: Option<ButtonShape>,
@@ -1047,20 +1055,20 @@ pub enum Node {
         /// Imperative focus and blur handle for this mounted input.
         #[serde(default)]
         component_ref: Option<Expr>,
-        max_length: Option<i32>,
+        max_length: Option<IntExpression>,
         font: Option<TextInputFont>,
         /// Optional explicit point/sp size for the entered text and placeholder.
         #[serde(default)]
-        font_size: Option<f32>,
+        font_size: Option<NumberExpression>,
         /// Optional registered font family shared by native targets.
         #[serde(default)]
         font_family: Option<String>,
         /// Optional entered-text color. Omitted values preserve native defaults.
         #[serde(default)]
-        text_color: Option<ColorValue>,
+        text_color: Option<ColorExpression>,
         /// Optional placeholder color. Omitted values preserve native defaults.
         #[serde(default)]
-        placeholder_color: Option<ColorValue>,
+        placeholder_color: Option<ColorExpression>,
         /// Shows an inline clear control on platforms that provide this behavior.
         #[serde(default)]
         clearable: bool,
@@ -1085,11 +1093,11 @@ pub enum Node {
         state: String,
         /// Read the presentation value through Compose's native animator.
         animated: bool,
-        min: Expr,
-        max: Expr,
-        step: f64,
-        #[serde(default = "default_true")]
-        show_step_indicators: bool,
+        min: Float64Expression,
+        max: Float64Expression,
+        step: Float64Expression,
+        #[serde(default = "default_true_bool_expr")]
+        show_step_indicators: BoolExpression,
         #[serde(default)]
         tint: Option<ColorExpression>,
         #[serde(default)]
@@ -1097,11 +1105,11 @@ pub enum Node {
         #[serde(default)]
         thumb_color: Option<ColorExpression>,
         #[serde(default)]
-        track_height: Option<f32>,
+        track_height: Option<NumberExpression>,
         #[serde(default)]
-        thumb_size: Option<f32>,
+        thumb_size: Option<NumberExpression>,
         #[serde(default)]
-        hit_slop: Option<f32>,
+        hit_slop: Option<NumberExpression>,
         #[serde(default)]
         on_change: Option<SliderChange>,
         #[serde(default)]
@@ -1109,13 +1117,13 @@ pub enum Node {
     },
     ProgressBar {
         #[serde(default)]
-        progress: Option<Expr>,
+        progress: Option<NumberExpression>,
         #[serde(default)]
         style: Option<Box<ProgressBarStyle>>,
     },
     ProgressRing {
         #[serde(default)]
-        progress: Option<Expr>,
+        progress: Option<NumberExpression>,
         #[serde(default)]
         style: Option<Box<ProgressRingStyle>>,
     },
@@ -1132,17 +1140,17 @@ pub enum Node {
         #[serde(default)]
         selected_text_color: Option<ColorExpression>,
         #[serde(default)]
-        font_size: Option<f32>,
+        font_size: Option<NumberExpression>,
         #[serde(default)]
         font_weight: Option<FontWeight>,
         #[serde(default)]
-        height: Option<f32>,
+        height: Option<NumberExpression>,
         #[serde(default)]
-        corner_radius: Option<f32>,
+        corner_radius: Option<NumberExpression>,
         #[serde(default)]
         border_color: Option<ColorExpression>,
         #[serde(default)]
-        border_width: Option<f32>,
+        border_width: Option<NumberExpression>,
     },
     Picker {
         items: Expr,
@@ -1176,7 +1184,7 @@ pub enum Node {
         icon: SystemIcon,
         description: Option<String>,
         #[serde(default)]
-        size: Option<f32>,
+        size: Option<NumberExpression>,
         #[serde(default)]
         tint: Option<ColorExpression>,
     },
@@ -1189,7 +1197,7 @@ pub enum Node {
         layers: Vec<IconGlyphLayer>,
         description: Option<String>,
         #[serde(default)]
-        size: Option<Expr>,
+        size: Option<NumberExpression>,
         #[serde(default)]
         tint: Option<ColorExpression>,
         #[serde(default)]
@@ -1200,19 +1208,19 @@ pub enum Node {
         icon: Expr,
     },
     LinearGradient {
-        start_color: ColorValue,
-        end_color: ColorValue,
+        start_color: ColorExpression,
+        end_color: ColorExpression,
         direction: GradientDirection,
-        height: f32,
+        height: NumberExpression,
     },
     Pressable {
-        disabled: Expr,
+        disabled: BoolExpression,
         haptic: Option<HapticStyle>,
         fill_max_size: bool,
         children: Vec<Node>,
         actions: Vec<Action>,
         double_tap_actions: Vec<Action>,
-        long_press_duration_ms: Expr,
+        long_press_duration_ms: IntExpression,
         long_press_actions: Vec<Action>,
         #[serde(default)]
         context_menu: Vec<Node>,
@@ -1245,7 +1253,7 @@ pub enum Node {
     NavigationLink {
         destination: ScreenId,
         arguments: Vec<Expr>,
-        guard: Option<Expr>,
+        guard: Option<BoolExpression>,
         #[serde(default)]
         presentation: NavigationPresentation,
         #[serde(default)]
@@ -1276,7 +1284,7 @@ pub enum Node {
         hide_vertical_scrollbar: bool,
         /// Extra clearance from the focused input to the keyboard or accessory, in logical units.
         #[serde(default)]
-        focused_input_offset: f32,
+        focused_input_offset: NumberExpression,
         /// Optional custom accessory rendered above the software keyboard.
         #[serde(default)]
         toolbar: Option<Vec<Node>>,
@@ -1298,10 +1306,10 @@ pub enum Node {
         content_sized: bool,
         /// Uniform inner inset around sheet content; zero when omitted.
         #[serde(default)]
-        content_padding: f32,
+        content_padding: NumberExpression,
         /// Optional top-corner radius for the sheet surface in points/dp.
         #[serde(default)]
-        corner_radius: Option<f32>,
+        corner_radius: Option<NumberExpression>,
         /// Available resting heights as fractions of available screen height.
         #[serde(default)]
         detents: Vec<f32>,
@@ -1309,17 +1317,17 @@ pub enum Node {
         #[serde(default)]
         initial_detent: Option<f32>,
         /// Whether the native drag indicator is visible. Defaults to true.
-        #[serde(default = "default_true", alias = "show_drag_handle")]
-        show_drag_indicator: bool,
+        #[serde(default = "default_true_bool_expr", alias = "show_drag_handle")]
+        show_drag_indicator: BoolExpression,
         /// Whether drag, Back, and outside taps may dismiss the sheet.
-        #[serde(default = "default_true")]
-        allows_dismissal: bool,
+        #[serde(default = "default_true_bool_expr")]
+        allows_dismissal: BoolExpression,
         /// Whether taps can reach the screen behind the sheet.
         #[serde(default)]
-        allows_background_interaction: bool,
+        allows_background_interaction: BoolExpression,
         /// Whether Android Back dismisses the sheet; dismissal must also be allowed.
-        #[serde(default = "default_true")]
-        should_dismiss_on_back_press: bool,
+        #[serde(default = "default_true_bool_expr")]
+        should_dismiss_on_back_press: BoolExpression,
         /// Optional sheet surface color; omission keeps the platform surface.
         #[serde(default)]
         background_color: Option<ColorExpression>,
@@ -1395,6 +1403,14 @@ pub enum Node {
         transition: Option<ViewTransition>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transition_animation: Option<AnimationSpec>,
+    },
+    /// Evaluates a selector expression once into a local immutable binding across
+    /// one or more factored UI children whose branches shared structure.
+    SelectionScope {
+        binding: Option<String>,
+        selector: Expr,
+        value_type: Type,
+        children: Vec<Node>,
     },
     Content,
     ComponentCall {
@@ -1472,15 +1488,11 @@ pub struct FastListRefresh {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BottomBarTab {
     pub index: i32,
-    pub label: String,
-    #[serde(default)]
-    pub label_expr: Option<Expr>,
+    pub label: StringExpression,
     #[serde(default)]
     pub comment: Option<String>,
     pub icon: Option<Expr>,
-    pub badge: Option<String>,
-    #[serde(default)]
-    pub badge_expr: Option<Expr>,
+    pub badge: Option<StringExpression>,
     pub role: Option<String>,
     /// Optional `NavigationTitle` configuration declared inside this tab.
     #[serde(default)]
@@ -1492,6 +1504,12 @@ pub struct BottomBarTab {
 pub struct WhenCase {
     pub value: Expr,
     pub body: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelectionCase {
+    pub value: Expr,
+    pub result: Expr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1528,11 +1546,11 @@ pub struct ListCommon {
     /// Distance between adjacent items, in logical points/dp; defaults to zero.
     /// Grid axes apply the same gap horizontally and vertically.
     #[serde(default)]
-    pub gap: f32,
+    pub gap: NumberExpression,
     /// Whether the user can scroll this list. `None` preserves the default
     /// platform behavior; a present expression can react to application state.
     #[serde(default)]
-    pub scroll_enabled: Option<Expr>,
+    pub scroll_enabled: Option<BoolExpression>,
     /// Row index binding name (always `Int32`).
     pub index: String,
     pub key: Option<Expr>,
@@ -1563,7 +1581,7 @@ pub struct FastListMove {
     pub from: String,
     pub to: String,
     /// Whether native move affordances are enabled for the current list state.
-    pub enabled: Expr,
+    pub enabled: BoolExpression,
     pub actions: Vec<Action>,
 }
 
@@ -1603,11 +1621,11 @@ pub struct SectionedListCommon {
     pub item_extent: Option<f32>,
     /// Vertical distance between adjacent rows, in logical points/dp; defaults to zero.
     #[serde(default)]
-    pub gap: f32,
+    pub gap: NumberExpression,
     /// Whether the user can scroll this list. `None` preserves the default
     /// platform behavior; a present expression can react to application state.
     #[serde(default)]
-    pub scroll_enabled: Option<Expr>,
+    pub scroll_enabled: Option<BoolExpression>,
     /// Row index binding name (always `Int32`).
     pub index: String,
     /// Optional typed imperative handle attached to this list instance.
@@ -1707,7 +1725,7 @@ impl ListPlan {
     }
 
     /// User-controlled scroll enablement expression, if explicitly provided.
-    pub fn scroll_enabled(&self) -> Option<&Expr> {
+    pub fn scroll_enabled(&self) -> Option<&BoolExpression> {
         match self {
             ListPlan::Count { common, .. } | ListPlan::Items { common, .. } => {
                 common.scroll_enabled.as_ref()
@@ -2074,23 +2092,20 @@ pub enum ImageSource {
 pub struct ViewStyle {
     pub alignment: Option<Alignment>,
     pub horizontal_arrangement: Option<HorizontalArrangement>,
-    pub width: Option<Dimension>,
-    pub height: Option<Dimension>,
-    pub min_width: Option<Dimension>,
-    pub max_width: Option<Dimension>,
-    pub min_height: Option<Dimension>,
-    pub max_height: Option<Dimension>,
-    pub background: Option<ColorValue>,
-    pub corner_radius: Option<f32>,
-    /// Dynamic corner radius used when a numeric state animates the shape.
-    #[serde(default)]
-    pub corner_radius_expression: Option<Box<Expr>>,
+    pub width: Option<DimensionExpression>,
+    pub height: Option<DimensionExpression>,
+    pub min_width: Option<DimensionExpression>,
+    pub max_width: Option<DimensionExpression>,
+    pub min_height: Option<DimensionExpression>,
+    pub max_height: Option<DimensionExpression>,
+    pub background: Option<ColorExpression>,
+    pub corner_radius: Option<NumberExpression>,
     /// Optional radius applied to both bottom corners, overriding `corner_radius` there.
     #[serde(default)]
-    pub corner_radius_bottom: Option<f32>,
-    pub border_color: Option<ColorValue>,
-    pub border_width: Option<f32>,
-    pub opacity: Option<f32>,
+    pub corner_radius_bottom: Option<NumberExpression>,
+    pub border_color: Option<ColorExpression>,
+    pub border_width: Option<NumberExpression>,
+    pub opacity: Option<NumberExpression>,
     pub effects: ViewEffects,
     pub animation: Option<AnimationSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2108,7 +2123,6 @@ impl ViewStyle {
             || self.max_height.is_some()
             || self.background.is_some()
             || self.corner_radius.is_some()
-            || self.corner_radius_expression.is_some()
             || self.corner_radius_bottom.is_some()
             || self.border_color.is_some()
             || self.border_width.is_some()
@@ -2118,41 +2132,29 @@ impl ViewStyle {
     }
 }
 
-/// Static visual effects applied to one native view.
+/// Visual effects applied to one native view.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewEffects {
-    pub scale: Option<f32>,
-    /// Dynamic transform scale, used when a numeric state drives a native animation.
+    pub scale: Option<NumberExpression>,
+    /// Vertical transform scale, independent from the uniform scale.
     #[serde(default)]
-    pub scale_expression: Option<Box<Expr>>,
-    /// Static vertical transform scale, independent from the uniform scale.
+    pub scale_y: Option<NumberExpression>,
+    /// Vertical offset in logical points/dp.
     #[serde(default)]
-    pub scale_y: Option<f32>,
-    /// Dynamic vertical transform scale, used when numeric state drives animation.
-    #[serde(default)]
-    pub scale_y_expression: Option<Box<Expr>>,
-    /// Dynamic alpha in the inclusive range 0–1, read during the native layer phase.
-    #[serde(default)]
-    pub opacity_expression: Option<Box<Expr>>,
-    /// Dynamic vertical offset in logical points/dp.
-    #[serde(default)]
-    pub offset_y_expression: Option<Box<Expr>>,
-    pub rotation: Option<f32>,
+    pub offset_y: Option<NumberExpression>,
+    pub rotation: Option<NumberExpression>,
     pub shadow: Option<ViewShadow>,
-    pub blur: Option<f32>,
+    pub blur: Option<NumberExpression>,
     pub clip_rounded: Option<f32>,
-    pub z_index: Option<i32>,
+    pub z_index: Option<IntExpression>,
     pub glass: Option<ViewGlass>,
 }
 
 impl ViewEffects {
     pub fn has_modifiers(&self) -> bool {
         self.scale.is_some()
-            || self.scale_expression.is_some()
             || self.scale_y.is_some()
-            || self.scale_y_expression.is_some()
-            || self.opacity_expression.is_some()
-            || self.offset_y_expression.is_some()
+            || self.offset_y.is_some()
             || self.rotation.is_some()
             || self.shadow.is_some()
             || self.blur.is_some()
@@ -2162,9 +2164,9 @@ impl ViewEffects {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewGlass {
-    pub tint: Option<ColorValue>,
+    pub tint: Option<ColorExpression>,
     pub shape: GlassShape,
 }
 
@@ -2229,29 +2231,29 @@ pub struct PickerDateProps {
     pub timestamp_state: Option<String>,
     pub start_timestamp_state: Option<String>,
     pub end_timestamp_state: Option<String>,
-    pub minimum: Option<Expr>,
-    pub maximum: Option<Expr>,
+    pub minimum: Option<Int64Expression>,
+    pub maximum: Option<Int64Expression>,
     pub tint: Option<ColorExpression>,
     pub text_color: Option<ColorExpression>,
     pub background_color: Option<ColorExpression>,
     pub picker_background_color: Option<ColorExpression>,
     pub border_color: Option<ColorExpression>,
-    pub border_width: Option<f32>,
-    pub corner_radius: Option<f32>,
-    pub locale: Option<Expr>,
-    pub time_zone: Option<Expr>,
-    pub is_24_hour: Option<Expr>,
-    pub enabled: Option<Expr>,
-    pub accessibility_label: Option<Expr>,
+    pub border_width: Option<NumberExpression>,
+    pub corner_radius: Option<NumberExpression>,
+    pub locale: Option<StringExpression>,
+    pub time_zone: Option<StringExpression>,
+    pub is_24_hour: Option<BoolExpression>,
+    pub enabled: Option<BoolExpression>,
+    pub accessibility_label: Option<StringExpression>,
 }
 
 /// Static rounded-rectangle shadow parameters shared by SwiftUI and Compose.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewShadow {
-    pub radius: f32,
-    pub x: f32,
-    pub y: f32,
-    pub color: ColorValue,
+    pub radius: NumberExpression,
+    pub x: NumberExpression,
+    pub y: NumberExpression,
+    pub color: ColorExpression,
 }
 
 /// Container-owned motion. Direction is inferred from Row/Column, not authored.
@@ -2361,20 +2363,135 @@ pub enum ColorValue {
     Adaptive { light: Color, dark: Color },
 }
 
-/// A native color supplied either as a compile-time color value or as a
-/// runtime hexadecimal string expression.
+/// A property value that is either emitted as a compile-time native value or
+/// evaluated from a typed Nexa expression while the same node is mounted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum ColorExpression {
-    Static(ColorValue),
-    /// Heap-backed so optional dynamic colors do not inflate every IR `Node`.
+pub enum PropertyValue<T> {
+    Static(T),
+    /// Heap-backed so optional dynamic values do not inflate every IR `Node`.
     Dynamic(Box<Expr>),
 }
+
+impl<T> PropertyValue<T> {
+    pub fn as_static(&self) -> Option<&T> {
+        match self {
+            Self::Static(value) => Some(value),
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    pub fn dynamic_expr(&self) -> Option<&Expr> {
+        match self {
+            Self::Static(_) => None,
+            Self::Dynamic(expr) => Some(expr),
+        }
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic(_))
+    }
+
+    pub fn map_static<U>(self, f: impl FnOnce(T) -> U) -> PropertyValue<U> {
+        match self {
+            Self::Static(value) => PropertyValue::Static(f(value)),
+            Self::Dynamic(expr) => PropertyValue::Dynamic(expr),
+        }
+    }
+}
+
+impl<T: Default> Default for PropertyValue<T> {
+    fn default() -> Self {
+        Self::Static(T::default())
+    }
+}
+
+fn default_true_bool_expr() -> BoolExpression {
+    BoolExpression::Static(true)
+}
+
+/// Native color supplied as a constant or a runtime hexadecimal expression.
+pub type ColorExpression = PropertyValue<ColorValue>;
+
+/// Numeric UI value supplied as a constant (`f32`) or a runtime numeric expression.
+pub type NumberExpression = PropertyValue<f32>;
+
+/// Double-precision floating UI value supplied as a constant (`f64`) or a runtime expression.
+pub type Float64Expression = PropertyValue<f64>;
+
+/// Signed 32-bit integer UI value supplied as a constant or a runtime expression.
+pub type IntExpression = PropertyValue<i32>;
+
+/// Signed 64-bit integer UI value supplied as a constant or a runtime expression.
+pub type Int64Expression = PropertyValue<i64>;
+
+/// String UI value supplied as a constant or a runtime expression.
+pub type StringExpression = PropertyValue<String>;
+
+/// Layout dimension UI value supplied as a static `Dimension` or a runtime numeric expression.
+pub type DimensionExpression = PropertyValue<Dimension>;
+
+impl From<f32> for PropertyValue<f32> {
+    fn from(value: f32) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<f64> for PropertyValue<f64> {
+    fn from(value: f64) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<i32> for PropertyValue<i32> {
+    fn from(value: i32) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<i64> for PropertyValue<i64> {
+    fn from(value: i64) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<bool> for PropertyValue<bool> {
+    fn from(value: bool) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<String> for PropertyValue<String> {
+    fn from(value: String) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<&str> for PropertyValue<String> {
+    fn from(value: &str) -> Self {
+        Self::Static(value.to_owned())
+    }
+}
+
+impl From<Dimension> for PropertyValue<Dimension> {
+    fn from(value: Dimension) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl<T: Clone> From<&PropertyValue<T>> for PropertyValue<T> {
+    fn from(value: &PropertyValue<T>) -> Self {
+        value.clone()
+    }
+}
+
+/// Boolean UI value supplied as a constant or a runtime boolean expression.
+pub type BoolExpression = PropertyValue<bool>;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub alignment: Option<TextAlignment>,
-    pub color: Option<ColorValue>,
-    pub font_size: Option<f32>,
+    pub color: Option<ColorExpression>,
+    pub font_size: Option<NumberExpression>,
     #[serde(default)]
     pub font_style: Option<TextFontStyle>,
     #[serde(default)]
@@ -2383,17 +2500,17 @@ pub struct TextStyle {
     #[serde(default)]
     pub font_family: Option<String>,
     pub font_weight: Option<FontWeight>,
-    pub opacity: Option<f32>,
+    pub opacity: Option<NumberExpression>,
     pub effects: ViewEffects,
-    pub line_limit: Option<i32>,
-    pub line_height: Option<f32>,
-    pub letter_spacing: Option<f32>,
+    pub line_limit: Option<IntExpression>,
+    pub line_height: Option<NumberExpression>,
+    pub letter_spacing: Option<NumberExpression>,
     #[serde(default)]
-    pub strikethrough: bool,
+    pub strikethrough: BoolExpression,
     #[serde(default)]
-    pub italic: bool,
+    pub italic: BoolExpression,
     #[serde(default)]
-    pub underline: bool,
+    pub underline: BoolExpression,
     pub selectable: bool,
     /// Generic timed word reveal rendered by the platform text primitive.
     ///

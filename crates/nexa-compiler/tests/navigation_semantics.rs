@@ -1227,7 +1227,10 @@ fn navigation_title_i18n_toolbar_searchable_and_no_implicit_title() {
         }) if comment == "Order screen title"
     ));
     assert_eq!(nav_title.searchable.as_deref(), Some("query"));
-    assert!(nav_title.hide_back_button);
+    assert_eq!(
+        nav_title.hide_back_button,
+        nexa_ir::BoolExpression::Static(true)
+    );
     assert_eq!(nav_title.toolbars.len(), 1);
 
     let swift = nexa_backend_swift::SwiftBackend.generate(&module);

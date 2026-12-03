@@ -4,7 +4,10 @@
 //! this renderer deliberately supports only the widget-safe IR subset.
 
 use nexa_codegen::{GeneratedSources, SourceUnit, SourceWriter};
-use nexa_ir::{Dimension, Expr, LayoutKind, ListPlan, Module, Node, Widget, WidgetFamily};
+use nexa_ir::{
+    Dimension, DimensionExpression, Expr, LayoutKind, ListPlan, Module, Node, NumberExpression,
+    Widget, WidgetFamily,
+};
 
 use super::engine::{expressions, features::Features};
 use crate::generator::utils::number;
@@ -260,9 +263,13 @@ fn validate_widget(widget: &Widget) -> Result<(), crate::WidgetGenerationError> 
                     }
                 }
                 Node::Spacer { width, height } => {
-                    if matches!(width, Some(Dimension::ParentFraction(_)))
-                        || matches!(height, Some(Dimension::ParentFraction(_)))
-                    {
+                    if matches!(
+                        width.as_ref().and_then(DimensionExpression::as_static),
+                        Some(Dimension::ParentFraction(_))
+                    ) || matches!(
+                        height.as_ref().and_then(DimensionExpression::as_static),
+                        Some(Dimension::ParentFraction(_))
+                    ) {
                         return Err(fail(widget, "parent-relative percentage Spacer dimensions"));
                     }
                 }
@@ -312,6 +319,7 @@ fn validate_widget(widget: &Widget) -> Result<(), crate::WidgetGenerationError> 
                             ]
                         })
                         .flatten()
+                        .filter_map(NumberExpression::dynamic_expr)
                         .any(|expression| {
                             let mut found = false;
                             nexa_ir::walk::walk_expression(expression, &mut |value| {
@@ -338,6 +346,7 @@ fn validate_widget(widget: &Widget) -> Result<(), crate::WidgetGenerationError> 
                     }
                     validate_nodes(widget, children)?;
                 }
+                Node::SelectionScope { children, .. } => validate_nodes(widget, children)?,
                 Node::Link { url, children } => {
                     if !matches!(url, Expr::String(_)) {
                         return Err(fail(widget, "Link URL must be a static string"));
@@ -904,7 +913,16 @@ fn render_node(
     match node {
         Node::Text { value, style, .. } => {
             let mut parameters = Vec::new();
-            if let Some(size) = style.font_size {
+            if let Some(size) = style.font_size.as_ref() {
+                let size = match size {
+                    nexa_ir::NumberExpression::Static(size) => {
+                        crate::generator::utils::number(*size)
+                    }
+                    nexa_ir::NumberExpression::Dynamic(expression) => format!(
+                        "({}).toFloat()",
+                        crate::generator::expressions::expression(expression)
+                    ),
+                };
                 parameters.push(format!("fontSize = {size}.sp"));
             } else if let Some(font_style) = style.font_style {
                 parameters.push(format!(
@@ -913,87 +931,227 @@ fn render_node(
                 ));
             }
             if let Some(weight) = style.font_weight {
-                let value = match weight { nexa_ir::FontWeight::Normal => "Normal", nexa_ir::FontWeight::Medium => "Medium", nexa_ir::FontWeight::Semibold => "SemiBold", nexa_ir::FontWeight::Bold => "Bold" };
-                parameters.push(format!("fontWeight = androidx.glance.text.FontWeight.{value}"));
+                let value = match weight {
+                    nexa_ir::FontWeight::Normal => "Normal",
+                    nexa_ir::FontWeight::Medium => "Medium",
+                    nexa_ir::FontWeight::Semibold => "SemiBold",
+                    nexa_ir::FontWeight::Bold => "Bold",
+                };
+                parameters.push(format!(
+                    "fontWeight = androidx.glance.text.FontWeight.{value}"
+                ));
             }
             if let Some(font_design) = style.font_design {
                 let family = match font_design {
                     nexa_ir::TextFontDesign::Default => None,
                     nexa_ir::TextFontDesign::Serif => Some("androidx.glance.text.FontFamily.Serif"),
-                    nexa_ir::TextFontDesign::Rounded => Some("androidx.glance.text.FontFamily(\"sans-serif-rounded\")"),
-                    nexa_ir::TextFontDesign::Monospaced => Some("androidx.glance.text.FontFamily.Monospace"),
+                    nexa_ir::TextFontDesign::Rounded => {
+                        Some("androidx.glance.text.FontFamily(\"sans-serif-rounded\")")
+                    }
+                    nexa_ir::TextFontDesign::Monospaced => {
+                        Some("androidx.glance.text.FontFamily.Monospace")
+                    }
                 };
                 if let Some(family) = family {
                     parameters.push(format!("fontFamily = {family}"));
                 }
             }
-            if style.italic {
-                parameters.push("fontStyle = androidx.glance.text.FontStyle.Italic".to_owned());
+            let italic = widget_bool_expression(&style.italic);
+            match italic.as_str() {
+                "true" => parameters.push("fontStyle = androidx.glance.text.FontStyle.Italic".to_owned()),
+                "false" => {}
+                _ => parameters.push(format!(
+                    "fontStyle = if ({italic}) androidx.glance.text.FontStyle.Italic else androidx.glance.text.FontStyle.Normal"
+                )),
             }
-            let decoration = match (style.underline, style.strikethrough) {
-                (true, true) => Some("androidx.glance.text.TextDecoration.Underline + androidx.glance.text.TextDecoration.LineThrough"),
-                (true, false) => Some("androidx.glance.text.TextDecoration.Underline"),
-                (false, true) => Some("androidx.glance.text.TextDecoration.LineThrough"),
-                (false, false) => None,
+            let underline = widget_bool_expression(&style.underline);
+            let strikethrough = widget_bool_expression(&style.strikethrough);
+            let decoration = match (&style.underline, &style.strikethrough) {
+                (nexa_ir::BoolExpression::Static(true), nexa_ir::BoolExpression::Static(true)) => Some(
+                    "androidx.glance.text.TextDecoration.Underline + androidx.glance.text.TextDecoration.LineThrough".to_owned(),
+                ),
+                (nexa_ir::BoolExpression::Static(true), nexa_ir::BoolExpression::Static(false)) => Some("androidx.glance.text.TextDecoration.Underline".to_owned()),
+                (nexa_ir::BoolExpression::Static(false), nexa_ir::BoolExpression::Static(true)) => Some("androidx.glance.text.TextDecoration.LineThrough".to_owned()),
+                (nexa_ir::BoolExpression::Static(false), nexa_ir::BoolExpression::Static(false)) => None,
+                _ => Some(format!(
+                    "if ({underline} && {strikethrough}) androidx.glance.text.TextDecoration.Underline + androidx.glance.text.TextDecoration.LineThrough else if ({underline}) androidx.glance.text.TextDecoration.Underline else if ({strikethrough}) androidx.glance.text.TextDecoration.LineThrough else null"
+                )),
             };
             if let Some(decoration) = decoration {
                 parameters.push(format!("textDecoration = {decoration}"));
             }
-            if let Some(color) = style.color { parameters.push(format!("color = {}", glance_color(color))); }
-            if let Some(alignment) = style.alignment {
-                let value = match alignment { nexa_ir::TextAlignment::Leading => "Start", nexa_ir::TextAlignment::Center => "Center", nexa_ir::TextAlignment::Trailing => "End" };
-                parameters.push(format!("textAlign = androidx.glance.text.TextAlign.{value}"));
+            if let Some(color) = style.color.as_ref() {
+                parameters.push(format!("color = {}", glance_color(color)));
             }
-            let suffix = if parameters.is_empty() { String::new() } else { format!(", style = androidx.glance.text.TextStyle({})", parameters.join(", ")) };
-            let max_lines = style.line_limit.map(|limit| format!(", maxLines = {limit}")).unwrap_or_default();
-            out.line_at(depth, format_args!("androidx.glance.text.Text(text = {}{}{})", expressions::expression(value), suffix, max_lines));
+            if let Some(alignment) = style.alignment {
+                let value = match alignment {
+                    nexa_ir::TextAlignment::Leading => "Start",
+                    nexa_ir::TextAlignment::Center => "Center",
+                    nexa_ir::TextAlignment::Trailing => "End",
+                };
+                parameters.push(format!(
+                    "textAlign = androidx.glance.text.TextAlign.{value}"
+                ));
+            }
+            let suffix = if parameters.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", style = androidx.glance.text.TextStyle({})",
+                    parameters.join(", ")
+                )
+            };
+            let max_lines = style
+                .line_limit
+                .as_ref()
+                .map(|limit| {
+                    format!(
+                        ", maxLines = {}",
+                        expressions::property_int_expression(limit)
+                    )
+                })
+                .unwrap_or_default();
+            out.line_at(
+                depth,
+                format_args!(
+                    "androidx.glance.text.Text(text = {}{}{})",
+                    expressions::expression(value),
+                    suffix,
+                    max_lines
+                ),
+            );
         }
         Node::Spacer { width, height } => {
             let modifier = match (width, height) {
-                (Some(width), Some(height)) => format!("GlanceModifier{}{}", glance_spacer_dimension(*width, true), glance_spacer_dimension(*height, false)),
-                (Some(width), None) => format!("GlanceModifier{}", glance_spacer_dimension(*width, true)),
-                (None, Some(height)) => format!("GlanceModifier{}", glance_spacer_dimension(*height, false)),
+                (Some(width), Some(height)) => format!(
+                    "GlanceModifier{}{}",
+                    glance_spacer_dimension(width, true),
+                    glance_spacer_dimension(height, false)
+                ),
+                (Some(width), None) => {
+                    format!("GlanceModifier{}", glance_spacer_dimension(width, true))
+                }
+                (None, Some(height)) => {
+                    format!("GlanceModifier{}", glance_spacer_dimension(height, false))
+                }
                 (None, None) => "GlanceModifier.defaultWeight()".to_owned(),
             };
             out.line_at(depth, format_args!("GlanceSpacer(modifier = {modifier})"));
         }
-        Node::Divider { thickness, color } => out.line_at(depth, format_args!("GlanceBox(modifier = GlanceModifier.fillMaxWidth().height({thickness}.dp).background({})) {{}}", glance_color(*color))),
-        Node::Shape { shape, width, height, fill, .. } => {
+        Node::Divider { thickness, color } => {
+            let thickness = match thickness {
+                nexa_ir::NumberExpression::Static(value) => format!("{value}.dp"),
+                nexa_ir::NumberExpression::Dynamic(expression) => format!(
+                    "({}).toFloat().coerceAtLeast(0f).dp",
+                    expressions::expression(expression)
+                ),
+            };
+            out.line_at(depth, format_args!("GlanceBox(modifier = GlanceModifier.fillMaxWidth().height({thickness}).background({})) {{}}", glance_color(color)))
+        }
+        Node::Shape {
+            shape,
+            width,
+            height,
+            fill,
+            ..
+        } => {
+            let width_dp = match width {
+                NumberExpression::Static(v) => number(*v),
+                NumberExpression::Dynamic(_) => expressions::property_number_expression(width),
+            };
+            let height_dp = match height {
+                NumberExpression::Static(v) => number(*v),
+                NumberExpression::Dynamic(_) => expressions::property_number_expression(height),
+            };
             let radius = match shape {
-                nexa_ir::ButtonShape::Capsule => *height / 2.0,
-                nexa_ir::ButtonShape::Circle => (*width).min(*height) / 2.0,
-                nexa_ir::ButtonShape::Rounded(radius) => *radius,
+                nexa_ir::ButtonShape::Capsule => match height {
+                    NumberExpression::Static(h) => number(*h / 2.0),
+                    NumberExpression::Dynamic(_) => format!("({height_dp} / 2f)"),
+                },
+                nexa_ir::ButtonShape::Circle => match (width, height) {
+                    (NumberExpression::Static(w), NumberExpression::Static(h)) => {
+                        number(w.min(*h) / 2.0)
+                    }
+                    _ => format!("(kotlin.math.min({width_dp}, {height_dp}) / 2f)"),
+                },
+                nexa_ir::ButtonShape::Rounded(radius) => number(*radius),
+            };
+            let fill = match fill {
+                nexa_ir::ColorExpression::Static(_) => glance_color(fill),
+                nexa_ir::ColorExpression::Dynamic(expression) => format!(
+                    "nexaWidgetColorFromHex({})",
+                    crate::generator::engine::expressions::expression(expression),
+                ),
             };
             out.line_at(
                 depth,
                 format_args!(
-                    "GlanceBox(modifier = GlanceModifier.width({}.dp).height({}.dp).background({}).cornerRadius({}.dp)) {{}}",
-                    number(*width),
-                    number(*height),
-                    glance_color(*fill),
-                    number(radius),
+                    "GlanceBox(modifier = GlanceModifier.width({width_dp}.dp).height({height_dp}.dp).background({fill}).cornerRadius({radius}.dp)) {{}}",
                 ),
             );
         }
-        Node::Layout { kind, children, gap, style } => render_layout(*kind, children, *gap, style, depth, out, widget)?,
-        Node::ViewInsets { padding, margin, child } => {
+        Node::Layout {
+            kind,
+            children,
+            gap,
+            style,
+        } => render_layout(*kind, children, gap, style, depth, out, widget)?,
+        Node::ViewInsets {
+            padding,
+            margin,
+            child,
+        } => {
             let values = [padding.as_ref(), margin.as_ref()]
                 .into_iter()
                 .flatten()
-                .fold([String::from("0f"), String::from("0f"), String::from("0f"), String::from("0f")], |mut total, insets| {
-                    for (index, expression) in [&insets.top, &insets.leading, &insets.bottom, &insets.trailing].into_iter().enumerate() {
-                        if let Some(expression) = expression {
-                            total[index] = format!("({} + ({}).toFloat())", total[index], expressions::expression(expression));
+                .fold(
+                    [
+                        String::from("0f"),
+                        String::from("0f"),
+                        String::from("0f"),
+                        String::from("0f"),
+                    ],
+                    |mut total, insets| {
+                        for (index, edge) in [
+                            &insets.top,
+                            &insets.leading,
+                            &insets.bottom,
+                            &insets.trailing,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            match edge {
+                                Some(NumberExpression::Static(v)) => {
+                                    total[index] = format!("({} + {v}f)", total[index]);
+                                }
+                                Some(NumberExpression::Dynamic(expression)) => {
+                                    total[index] = format!(
+                                        "({} + ({}).toFloat())",
+                                        total[index],
+                                        expressions::expression(expression)
+                                    );
+                                }
+                                None => {}
+                            }
                         }
-                    }
-                    total
-                });
+                        total
+                    },
+                );
             out.line_at(depth, format_args!("GlanceBox(modifier = GlanceModifier.padding(top = {}.dp, start = {}.dp, bottom = {}.dp, end = {}.dp)) {{", values[0], values[1], values[2], values[3]));
             render_node(child, depth + 1, out, widget)?;
             out.line_at(depth, format_args!("}}"));
         }
-        Node::If { condition, then_body, else_body, .. } => {
-            out.line_at(depth, format_args!("if ({}) {{", expressions::expression(condition)));
+        Node::If {
+            condition,
+            then_body,
+            else_body,
+            ..
+        } => {
+            out.line_at(
+                depth,
+                format_args!("if ({}) {{", expressions::expression(condition)),
+            );
             render_nodes(then_body, depth + 1, out, widget)?;
             if let Some(children) = else_body {
                 out.line_at(depth, format_args!("}} else {{"));
@@ -1003,6 +1161,22 @@ fn render_node(
         }
         Node::Link { url, children } => {
             out.line_at(depth, format_args!("GlanceBox(modifier = GlanceModifier.clickable(actionStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse({}))))) {{", expressions::expression(url)));
+            render_nodes(children, depth + 1, out, widget)?;
+            out.line_at(depth, format_args!("}}"));
+        }
+        Node::SelectionScope {
+            binding,
+            selector,
+            children,
+            ..
+        } => {
+            out.line_at(depth, format_args!("run {{"));
+            let selector = expressions::expression(selector);
+            if let Some(binding) = binding {
+                out.line_at(depth + 1, format_args!("val {binding} = {selector}"));
+            } else {
+                out.line_at(depth + 1, format_args!("{selector}"));
+            }
             render_nodes(children, depth + 1, out, widget)?;
             out.line_at(depth, format_args!("}}"));
         }
@@ -1036,18 +1210,35 @@ fn render_node(
             ListPlan::Count { count, common } => {
                 let index = nexa_codegen::names::state_name(&common.index);
                 out.line_at(depth, format_args!("GlanceColumn {{"));
-                out.line_at(depth + 1, format_args!("for ({index} in 0 until maxOf({}, 0)) {{", expressions::expression(count)));
+                out.line_at(
+                    depth + 1,
+                    format_args!(
+                        "for ({index} in 0 until maxOf({}, 0)) {{",
+                        expressions::expression(count)
+                    ),
+                );
                 render_nodes(&common.children, depth + 2, out, widget)?;
                 out.line_at(depth + 1, format_args!("}}"));
                 out.line_at(depth, format_args!("}}"));
             }
-            ListPlan::Items { collection, item, common, .. } => {
+            ListPlan::Items {
+                collection,
+                item,
+                common,
+                ..
+            } => {
                 let values = format!("__nexaWidgetItems{}", common.index);
                 let index = nexa_codegen::names::state_name(&common.index);
                 let item = nexa_codegen::names::state_name(item);
                 out.line_at(depth, format_args!("GlanceColumn {{"));
-                out.line_at(depth + 1, format_args!("val {values} = {}", expressions::expression(collection)));
-                out.line_at(depth + 1, format_args!("for ({index} in 0 until {values}.size) {{"));
+                out.line_at(
+                    depth + 1,
+                    format_args!("val {values} = {}", expressions::expression(collection)),
+                );
+                out.line_at(
+                    depth + 1,
+                    format_args!("for ({index} in 0 until {values}.size) {{"),
+                );
                 out.line_at(depth + 2, format_args!("val {item} = {values}[{index}]"));
                 render_nodes(&common.children, depth + 2, out, widget)?;
                 out.line_at(depth + 1, format_args!("}}"));
@@ -1060,21 +1251,57 @@ fn render_node(
                 });
             }
         },
-        Node::SystemIcon { icon, description, size, tint } => {
-            let drawable = icon.android_widget_drawable().ok_or_else(|| crate::WidgetGenerationError { widget: widget.name.clone(), message: format!("no Android Glance drawable mapping for system icon {icon:?}") })?;
-            let color_filter = tint.as_ref().map(|tint| format!("ColorFilter.tint({})", widget_icon_color(tint))).unwrap_or_else(|| "null".to_owned());
+        Node::SystemIcon {
+            icon,
+            description,
+            size,
+            tint,
+        } => {
+            let drawable =
+                icon.android_widget_drawable()
+                    .ok_or_else(|| crate::WidgetGenerationError {
+                        widget: widget.name.clone(),
+                        message: format!(
+                            "no Android Glance drawable mapping for system icon {icon:?}"
+                        ),
+                    })?;
+            let color_filter = tint
+                .as_ref()
+                .map(|tint| format!("ColorFilter.tint({})", widget_icon_color(tint)))
+                .unwrap_or_else(|| "null".to_owned());
             let resource_name = drawable.resource_name;
             let content_description = description
                 .as_deref()
                 .filter(|description| !description.is_empty())
                 .map(kotlin_string)
                 .unwrap_or_else(|| "null".to_owned());
-            let size = size.unwrap_or(24.0);
-            out.line_at(depth, format_args!("GlanceImage(provider = ImageProvider(R.drawable.{resource_name}), contentDescription = {content_description}, alpha = 1f, colorFilter = {color_filter}, modifier = GlanceModifier.width({size}.dp).height({size}.dp))"));
+            let size_arg = match size {
+                Some(NumberExpression::Static(v)) => format!("{v}.dp"),
+                Some(NumberExpression::Dynamic(_)) => {
+                    format!(
+                        "{}.dp",
+                        expressions::property_number_expression(size.as_ref().expect("dynamic"))
+                    )
+                }
+                None => "24.dp".to_owned(),
+            };
+            out.line_at(depth, format_args!("GlanceImage(provider = ImageProvider(R.drawable.{resource_name}), contentDescription = {content_description}, alpha = 1f, colorFilter = {color_filter}, modifier = GlanceModifier.width({size_arg}).height({size_arg}))"));
         }
-        _ => return Err(crate::WidgetGenerationError { widget: widget.name.clone(), message: "unsupported widget node reached backend renderer".to_owned() }),
+        _ => {
+            return Err(crate::WidgetGenerationError {
+                widget: widget.name.clone(),
+                message: "unsupported widget node reached backend renderer".to_owned(),
+            });
+        }
     }
     Ok(())
+}
+
+fn widget_bool_expression(value: &nexa_ir::BoolExpression) -> String {
+    match value {
+        nexa_ir::BoolExpression::Static(value) => value.to_string(),
+        nexa_ir::BoolExpression::Dynamic(expression) => expressions::expression(expression),
+    }
 }
 
 fn glance_text_font_size(style: nexa_ir::TextFontStyle) -> u8 {
@@ -1096,40 +1323,69 @@ fn glance_text_font_size(style: nexa_ir::TextFontStyle) -> u8 {
 fn render_layout(
     kind: LayoutKind,
     children: &[Node],
-    spacing: f32,
+    spacing: impl Into<nexa_ir::NumberExpression>,
     style: &nexa_ir::ViewStyle,
     depth: usize,
     out: &mut SourceWriter,
     widget: &Widget,
 ) -> Result<(), crate::WidgetGenerationError> {
+    let spacing = spacing.into();
     let mut modifiers = Vec::new();
-    if let Some(width) = style.width {
+    if let Some(width) = &style.width {
         match width {
-            Dimension::Fixed(value) => modifiers.push(format!("width({}.dp)", number(value))),
-            Dimension::ScreenWidthFraction(fraction) => modifiers.push(format!(
-                "width((nexa_screen_width_dp.toFloat() * {}f).dp)",
-                number(fraction)
+            DimensionExpression::Static(Dimension::Fixed(value)) => {
+                modifiers.push(format!("width({}.dp)", number(*value)))
+            }
+            DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) => modifiers
+                .push(format!(
+                    "width((nexa_screen_width_dp.toFloat() * {}f).dp)",
+                    number(*fraction)
+                )),
+            DimensionExpression::Static(Dimension::Fill) => {
+                modifiers.push("fillMaxWidth()".to_owned())
+            }
+            DimensionExpression::Static(
+                Dimension::ParentFraction(_) | Dimension::ScreenHeightFraction(_),
+            ) => {}
+            DimensionExpression::Dynamic(expr) => modifiers.push(format!(
+                "width(({}).toFloat().dp)",
+                expressions::expression(expr)
             )),
-            Dimension::Fill => modifiers.push("fillMaxWidth()".to_owned()),
-            Dimension::ParentFraction(_) | Dimension::ScreenHeightFraction(_) => {}
         }
     }
-    if let Some(height) = style.height {
+    if let Some(height) = &style.height {
         match height {
-            Dimension::Fixed(value) => modifiers.push(format!("height({}.dp)", number(value))),
-            Dimension::ScreenHeightFraction(fraction) => modifiers.push(format!(
-                "height((nexa_screen_height_dp.toFloat() * {}f).dp)",
-                number(fraction)
+            DimensionExpression::Static(Dimension::Fixed(value)) => {
+                modifiers.push(format!("height({}.dp)", number(*value)))
+            }
+            DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) => modifiers
+                .push(format!(
+                    "height((nexa_screen_height_dp.toFloat() * {}f).dp)",
+                    number(*fraction)
+                )),
+            DimensionExpression::Static(Dimension::Fill) => {
+                modifiers.push("fillMaxHeight()".to_owned())
+            }
+            DimensionExpression::Static(
+                Dimension::ParentFraction(_) | Dimension::ScreenWidthFraction(_),
+            ) => {}
+            DimensionExpression::Dynamic(expr) => modifiers.push(format!(
+                "height(({}).toFloat().dp)",
+                expressions::expression(expr)
             )),
-            Dimension::Fill => modifiers.push("fillMaxHeight()".to_owned()),
-            Dimension::ParentFraction(_) | Dimension::ScreenWidthFraction(_) => {}
         }
     }
-    if let Some(background) = style.background {
+    if let Some(background) = style.background.as_ref() {
         modifiers.push(format!("background({})", glance_color(background)));
     }
-    if let Some(radius) = style.corner_radius {
-        modifiers.push(format!("cornerRadius({radius}.dp)"));
+    if let Some(radius) = &style.corner_radius {
+        let radius_dp = match radius {
+            NumberExpression::Static(v) => format!("{v}.dp"),
+            NumberExpression::Dynamic(_) => {
+                format!("{}.dp", expressions::property_number_expression(radius))
+            }
+        };
+        modifiers.push(format!("cornerRadius({radius_dp})"));
     }
     if kind == LayoutKind::Row && style.horizontal_arrangement.is_some() && style.width.is_none() {
         modifiers.insert(0, "fillMaxWidth()".to_owned());
@@ -1193,14 +1449,28 @@ fn render_layout(
     let arguments = arguments.join(", ");
     out.line_at(depth, format_args!("{container}({arguments}) {{"));
     for (index, child) in children.iter().enumerate() {
-        if index > 0 && spacing > 0.0 {
+        if index > 0
+            && match &spacing {
+                nexa_ir::NumberExpression::Static(value) => *value > 0.0,
+                nexa_ir::NumberExpression::Dynamic(_) => true,
+            }
+        {
             let dimension = match kind {
                 LayoutKind::Row => "width",
                 _ => "height",
             };
             out.line_at(
                 depth + 1,
-                format_args!("GlanceSpacer(modifier = GlanceModifier.{dimension}({spacing}.dp))"),
+                format_args!(
+                    "GlanceSpacer(modifier = GlanceModifier.{dimension}({}.dp))",
+                    match &spacing {
+                        nexa_ir::NumberExpression::Static(value) => format!("{}f", number(*value)),
+                        nexa_ir::NumberExpression::Dynamic(expression) => format!(
+                            "({}).toFloat().coerceAtLeast(0f)",
+                            expressions::expression(expression)
+                        ),
+                    }
+                ),
             );
         }
         render_node(child, depth + 1, out, widget)?;
@@ -1209,45 +1479,62 @@ fn render_layout(
     Ok(())
 }
 
-fn glance_spacer_dimension(dimension: Dimension, width_axis: bool) -> String {
+fn glance_spacer_dimension(dimension: &DimensionExpression, width_axis: bool) -> String {
     match dimension {
-        Dimension::Fixed(value) => format!(
+        DimensionExpression::Static(Dimension::Fixed(value)) => format!(
             ".{}({}.dp)",
             if width_axis { "width" } else { "height" },
-            number(value)
+            number(*value)
         ),
-        Dimension::ScreenWidthFraction(fraction) if width_axis => format!(
-            ".width((nexa_screen_width_dp.toFloat() * {}f).dp)",
-            number(fraction)
+        DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) if width_axis => {
+            format!(
+                ".width((nexa_screen_width_dp.toFloat() * {}f).dp)",
+                number(*fraction)
+            )
+        }
+        DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) if !width_axis => {
+            format!(
+                ".height((nexa_screen_height_dp.toFloat() * {}f).dp)",
+                number(*fraction)
+            )
+        }
+        DimensionExpression::Static(Dimension::Fill) => {
+            format!(".fillMax{}()", if width_axis { "Width" } else { "Height" })
+        }
+        DimensionExpression::Static(
+            Dimension::ParentFraction(_)
+            | Dimension::ScreenWidthFraction(_)
+            | Dimension::ScreenHeightFraction(_),
+        ) => String::new(),
+        DimensionExpression::Dynamic(expr) => format!(
+            ".{}(({}).toFloat().dp)",
+            if width_axis { "width" } else { "height" },
+            expressions::expression(expr)
         ),
-        Dimension::ScreenHeightFraction(fraction) if !width_axis => format!(
-            ".height((nexa_screen_height_dp.toFloat() * {}f).dp)",
-            number(fraction)
-        ),
-        Dimension::Fill => format!(".fillMax{}()", if width_axis { "Width" } else { "Height" }),
-        Dimension::ParentFraction(_)
-        | Dimension::ScreenWidthFraction(_)
-        | Dimension::ScreenHeightFraction(_) => String::new(),
     }
 }
 
-fn glance_color(color: nexa_ir::ColorValue) -> String {
+fn glance_color(expression: &nexa_ir::ColorExpression) -> String {
     fn value(color: nexa_ir::Color) -> String {
         format!(
             "androidx.compose.ui.graphics.Color(0x{:02X}{:02X}{:02X}{:02X}L)",
             color.alpha, color.red, color.green, color.blue
         )
     }
-    match color {
-        nexa_ir::ColorValue::Static(color) => format!(
+    match expression {
+        nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Static(color)) => format!(
             "androidx.glance.color.ColorProvider(day = {}, night = {})",
-            value(color),
-            value(color)
+            value(*color),
+            value(*color)
         ),
-        nexa_ir::ColorValue::Adaptive { light, dark } => format!(
+        nexa_ir::ColorExpression::Static(nexa_ir::ColorValue::Adaptive { light, dark }) => format!(
             "androidx.glance.color.ColorProvider(day = {}, night = {})",
-            value(light),
-            value(dark)
+            value(*light),
+            value(*dark)
+        ),
+        nexa_ir::ColorExpression::Dynamic(expression) => format!(
+            "androidx.glance.unit.ColorProvider(nexaWidgetColorFromHex({}))",
+            crate::generator::engine::expressions::expression(expression)
         ),
     }
 }
@@ -1353,7 +1640,7 @@ mod tests {
             &children,
             0.0,
             &ViewStyle {
-                width: Some(nexa_ir::Dimension::Fixed(280.0)),
+                width: Some(nexa_ir::Dimension::Fixed(280.0).into()),
                 horizontal_arrangement: Some(HorizontalArrangement::Center),
                 ..ViewStyle::default()
             },
@@ -1434,9 +1721,9 @@ mod tests {
                     style: TextStyle {
                         font_style: Some(nexa_ir::TextFontStyle::Subheadline),
                         font_design: Some(nexa_ir::TextFontDesign::Monospaced),
-                        strikethrough: true,
-                        italic: true,
-                        underline: true,
+                        strikethrough: nexa_ir::BoolExpression::Static(true),
+                        italic: nexa_ir::BoolExpression::Static(true),
+                        underline: nexa_ir::BoolExpression::Static(true),
                         ..TextStyle::default()
                     },
                 },
@@ -1448,7 +1735,7 @@ mod tests {
                     children: vec![Node::SystemIcon {
                         icon: nexa_ir::SystemIcon::Shared("calendar".into()),
                         description: Some(String::new()),
-                        size: Some(16.0),
+                        size: Some(16.0.into()),
                         tint: Some(nexa_ir::ColorExpression::Static(
                             nexa_ir::ColorValue::Static(nexa_ir::Color {
                                 red: 0,

@@ -92,7 +92,7 @@ pub(crate) fn render_expr(icon: &nexa_ir::Expr, depth: usize, out: &mut SourceWr
 pub(crate) fn render(
     icon: &SystemIcon,
     description: Option<&str>,
-    size: Option<f32>,
+    size: Option<&nexa_ir::NumberExpression>,
     tint: Option<&nexa_ir::ColorExpression>,
     depth: usize,
     out: &mut SourceWriter,
@@ -105,8 +105,11 @@ pub(crate) fn render(
             description
                 .map(swift_string)
                 .unwrap_or_else(|| "nil".to_owned()),
-            size.map(|value| format!("CGFloat({value})"))
-                .unwrap_or_else(|| "nil".to_owned()),
+            size.map(|value| format!(
+                "CGFloat({})",
+                crate::generator::engine::expressions::property_number_expression(value)
+            ))
+            .unwrap_or_else(|| "nil".to_owned()),
             tint.map(colors::expression_for_color)
                 .unwrap_or_else(|| "nil".to_owned()),
         ),
@@ -118,7 +121,7 @@ pub(crate) struct FontIconRenderArgs<'a> {
     pub(crate) glyph: &'a nexa_ir::Expr,
     pub(crate) layers: &'a [nexa_ir::IconGlyphLayer],
     pub(crate) description: Option<&'a str>,
-    pub(crate) size: Option<&'a nexa_ir::Expr>,
+    pub(crate) size: Option<&'a nexa_ir::NumberExpression>,
     pub(crate) tint: Option<&'a nexa_ir::ColorExpression>,
     pub(crate) layer_colors: &'a [nexa_ir::ColorExpression],
 }
@@ -136,20 +139,25 @@ pub(crate) fn render_font(icon: FontIconRenderArgs<'_>, depth: usize, out: &mut 
                 .join(", ")
         )
     };
+    let size_arg = match icon.size {
+        Some(nexa_ir::NumberExpression::Static(value)) => {
+            format!("CGFloat({})", value.clamp(1.0, 512.0))
+        }
+        Some(nexa_ir::NumberExpression::Dynamic(expr)) => format!(
+            "CGFloat(max(1.0, min(512.0, {})))",
+            crate::generator::engine::expressions::expression(expr)
+        ),
+        None => "nil".to_owned(),
+    };
     out.line_at(
         depth,
         format_args!(
-            "NexaFontIconPrimitive(glyph: {}, fontFamily: {}, description: {}, size: {}, tint: {}, layers: [{}]{layer_colors})",
+            "NexaFontIconPrimitive(glyph: {}, fontFamily: {}, description: {}, size: {size_arg}, tint: {}, layers: [{}]{layer_colors})",
             crate::generator::engine::expressions::expression(icon.glyph),
             swift_string(icon.font_family),
             icon.description
                 .map(swift_string)
                 .unwrap_or_else(|| "nil".to_owned()),
-            icon.size.map(|value| format!(
-                "CGFloat(max(1.0, min(512.0, {})))",
-                crate::generator::engine::expressions::expression(value)
-            ))
-            .unwrap_or_else(|| "nil".to_owned()),
             icon.tint.map(colors::expression_for_color)
                 .unwrap_or_else(|| "nil".to_owned()),
             swift_layers(icon.layers),

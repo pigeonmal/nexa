@@ -58,6 +58,8 @@ pub(super) type ScreenSignatures = HashMap<String, ScreenSignature>;
 pub(super) struct ExprContext<'a> {
     pub(super) symbols: &'a HashMap<String, (Type, bool)>,
     pub(super) functions: &'a FunctionSignatures,
+    /// User functions & class methods proven pure and synchronous for UI properties.
+    pub(super) pure_functions: &'a HashSet<String>,
     /// Top-level value struct declarations, so an explicit plugin type
     /// argument such as `getObject<PlayerOptions>` resolves to its fields.
     pub(super) structs: &'a StructTypes,
@@ -104,6 +106,7 @@ impl<'a> ExprContext<'a> {
         Self {
             symbols,
             functions,
+            pure_functions: empty_pure_functions(),
             structs,
             enums,
             allow_await,
@@ -214,6 +217,11 @@ pub(super) fn empty_enum_names() -> &'static HashSet<String> {
     EMPTY.get_or_init(HashSet::new)
 }
 
+pub(super) fn empty_pure_functions() -> &'static HashSet<String> {
+    static EMPTY: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(HashSet::new)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SemanticContext<'a> {
     pub(super) symbols: &'a HashMap<String, (Type, bool)>,
@@ -221,6 +229,7 @@ pub(super) struct SemanticContext<'a> {
     pub(super) themes: &'a ThemeSymbols,
     pub(super) components: &'a ComponentSignatures,
     pub(super) functions: &'a FunctionSignatures,
+    pub(super) pure_functions: &'a HashSet<String>,
     pub(super) native_aliases: &'a HashMap<String, String>,
     pub(super) allow_navigation_stack: bool,
     pub(super) allow_navigation_back: bool,
@@ -258,6 +267,7 @@ impl<'a> SemanticContext<'a> {
             themes,
             components,
             functions,
+            pure_functions: empty_pure_functions(),
             native_aliases,
             structs,
             enums,
@@ -285,6 +295,7 @@ impl<'a> SemanticContext<'a> {
             themes: self.themes,
             components: self.components,
             functions: self.functions,
+            pure_functions: self.pure_functions,
             native_aliases: self.native_aliases,
             structs: self.structs,
             enums: self.enums,
@@ -297,6 +308,11 @@ impl<'a> SemanticContext<'a> {
             source_file: self.source_file,
             custom_icons: self.custom_icons,
         }
+    }
+
+    pub(super) fn with_pure_functions(mut self, pure_functions: &'a HashSet<String>) -> Self {
+        self.pure_functions = pure_functions;
+        self
     }
 
     pub(super) fn with_optional_custom_icons(
@@ -332,6 +348,7 @@ impl<'a> SemanticContext<'a> {
         ExprContext {
             symbols: self.symbols,
             functions: self.functions,
+            pure_functions: self.pure_functions,
             structs: self.structs,
             enums: self.enums,
             allow_await,

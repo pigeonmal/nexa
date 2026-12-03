@@ -3,8 +3,8 @@ use nexa_ir::{Node, adaptive_layout::ScrollHeaderBehavior};
 
 use crate::generator::{
     components::render_children,
-    engine::features::Features,
-    utils::{indent, number},
+    engine::{expressions::property_number_expression, features::Features},
+    utils::indent,
 };
 
 pub(crate) fn render_scroll_header(
@@ -21,11 +21,13 @@ pub(crate) fn render_scroll_header(
         ScrollHeaderBehavior::Collapse => "collapse",
         ScrollHeaderBehavior::HideOnScroll => "hideOnScroll",
     };
-    let collapsed_height = plan.collapsed_height.unwrap_or(56.0);
+    let collapsed_height = plan
+        .collapsed_height
+        .as_ref()
+        .map_or_else(|| "56".to_owned(), property_number_expression);
     indent(out, depth);
     out.push_str(&format!(
-        "NexaAdaptiveScrollHeaderPrimitive(behavior: .{behavior}, collapsedHeight: {}, header: {{\n",
-        number(collapsed_height)
+        "NexaAdaptiveScrollHeaderPrimitive(behavior: .{behavior}, collapsedHeight: {collapsed_height}, header: {{\n",
     ));
     render_children(header, module, features, depth + 1, out);
     out.push('\n');

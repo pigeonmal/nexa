@@ -55,6 +55,7 @@ fn connect(server: &DevServer, token: &str, target: TargetPlatform) -> WebSocket
     let (mut websocket, _) = client(request, stream).expect("complete websocket handshake");
     let hello = ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
+        dev_ir_format_version: Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION),
         session_token: token.to_owned(),
         target,
         capabilities: None,
@@ -421,6 +422,52 @@ fn performance_overlay_toggle_reaches_each_authenticated_runtime() {
         read_server_message(&mut android),
         ServerMessage::PerformanceOverlay { enabled: true }
     ));
+}
+
+#[test]
+fn incompatible_host_protocol_or_dev_ir_version_fails_explicitly_with_rebuild_required() {
+    let server = DevServer::bind([(TargetPlatform::Ios, module("ios-1", "initial"))])
+        .expect("bind dev server");
+
+    for (protocol_version, dev_ir_format_version) in [
+        (
+            PROTOCOL_VERSION.saturating_sub(1),
+            Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION),
+        ),
+        (
+            PROTOCOL_VERSION,
+            Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION.saturating_sub(1)),
+        ),
+        (PROTOCOL_VERSION, None),
+    ] {
+        let stream = TcpStream::connect(server.address()).expect("connect to loopback dev server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set test client timeout");
+        let uri = format!("ws://{}/", server.address())
+            .parse()
+            .expect("parse websocket uri");
+        let (mut websocket, _) =
+            client(ClientRequestBuilder::new(uri), stream).expect("complete websocket handshake");
+        let hello = ClientMessage::Hello {
+            protocol_version,
+            dev_ir_format_version,
+            session_token: server.session_token().to_owned(),
+            target: TargetPlatform::Ios,
+            capabilities: None,
+        };
+        websocket
+            .send(Message::Text(
+                encode_client(&hello).expect("encode hello").into(),
+            ))
+            .expect("send hello");
+
+        let response = read_server_message(&mut websocket);
+        assert!(
+            matches!(&response, ServerMessage::RebuildRequired { reason } if reason.contains("Rebuild the dev host")),
+            "expected explicit RebuildRequired error for mismatch ({protocol_version}, {dev_ir_format_version:?}), got {response:?}"
+        );
+    }
 }
 
 #[test]

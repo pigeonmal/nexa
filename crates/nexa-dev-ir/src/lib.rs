@@ -11,11 +11,17 @@ use nexa_ir::walk::IrFolder;
 use nexa_ir::{Action, Expr, Function, Module, Node, State, walk};
 use serde::{Deserialize, Serialize};
 
-pub const DEV_IR_FORMAT_VERSION: u16 = 87;
+pub const DEV_IR_FORMAT_VERSION: u16 = 96;
 
 /// Template token for native DevRuntime schemas. Native hosts receive this
 /// value from the same constant used to encode and validate Dev IR modules.
 pub const DEV_IR_FORMAT_VERSION_TOKEN: &str = "__NEXA_DEV_IR_FORMAT_VERSION__";
+pub const STABLE_IDENTITY_ID_TOKEN: &str = "__NEXA_STABLE_IDENTITY_ID__";
+pub const STABLE_IDENTITY_KIND_TOKEN: &str = "__NEXA_STABLE_IDENTITY_KIND__";
+pub const STABLE_IDENTITY_PATH_TOKEN: &str = "__NEXA_STABLE_IDENTITY_PATH__";
+pub const STABLE_IDENTITY_ID_KEY: &str = "id";
+pub const STABLE_IDENTITY_KIND_KEY: &str = "kind";
+pub const STABLE_IDENTITY_PATH_KEY: &str = "path";
 
 /// Injects the canonical Dev IR format version into a native runtime template.
 pub fn render_dev_ir_format_version(source: &str) -> String {
@@ -26,7 +32,7 @@ pub fn render_dev_ir_format_version(source: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DevModule {
+pub struct DevProgram {
     pub protocol_version: u16,
     pub revision: String,
     pub module: Module,
@@ -42,6 +48,9 @@ pub struct DevModule {
     pub change_hint: Option<DevModuleChangeHint>,
 }
 
+/// Compatibility name retained for existing CLI integrations.
+pub type DevModule = DevProgram;
+
 #[derive(Clone, Debug, Default)]
 pub struct DevModuleChangeHint {
     pub unchanged_function_indices: Vec<usize>,
@@ -51,11 +60,11 @@ pub struct DevModuleChangeHint {
 /// A set of path-level edits to a DevModule's typed `Module` JSON.
 /// The native runtime applies these only when it already has `base_revision`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DevModulePatch {
+pub struct DevDelta {
     pub protocol_version: u16,
     pub base_revision: String,
     pub revision: String,
-    pub operations: Vec<JsonPatchOperation>,
+    pub operations: Vec<DevDeltaOperation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identities: Option<Vec<StableIdentity>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,28 +73,37 @@ pub struct DevModulePatch {
     pub font_assets: Option<BTreeMap<String, Vec<u8>>>,
 }
 
+/// Compatibility name retained for existing server integrations.
+pub type DevModulePatch = DevDelta;
+
 /// One operation in the JSON-pointer subset used for development module
 /// patches. Array entries are updated by index only when their array shape is
 /// unchanged; structural changes replace the containing array.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum JsonPatchKind {
+pub enum DevDeltaOperationKind {
     Set,
     Remove,
 }
 
+/// Compatibility name retained for existing patch helpers.
+pub type JsonPatchKind = DevDeltaOperationKind;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct JsonPatchOperation {
-    pub op: JsonPatchKind,
+pub struct DevDeltaOperation {
+    pub op: DevDeltaOperationKind,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
 }
 
+/// Compatibility name retained for existing patch helpers.
+pub type JsonPatchOperation = DevDeltaOperation;
+
 /// Build a deterministic patch between compatible Dev IR protocol versions.
 /// Object values and same-length arrays are diffed recursively. An array whose
 /// length changes is replaced as one unit to avoid shifting positional paths.
-pub fn diff(previous: &DevModule, next: &DevModule) -> Option<DevModulePatch> {
+pub fn diff(previous: &DevProgram, next: &DevProgram) -> Option<DevDelta> {
     if previous.protocol_version != next.protocol_version
         || next.protocol_version != DEV_IR_FORMAT_VERSION
         || previous.revision == next.revision
@@ -101,11 +119,11 @@ pub fn diff(previous: &DevModule, next: &DevModule) -> Option<DevModulePatch> {
 /// modules. DevServer uses this to reuse the previous serialized shape instead
 /// of serializing the last-good module on every hot reload.
 pub fn diff_with_module_values(
-    previous: &DevModule,
+    previous: &DevProgram,
     previous_fields: &serde_json::Value,
-    next: &DevModule,
+    next: &DevProgram,
     next_fields: &serde_json::Value,
-) -> Option<DevModulePatch> {
+) -> Option<DevDelta> {
     if previous.protocol_version != next.protocol_version
         || next.protocol_version != DEV_IR_FORMAT_VERSION
         || previous.revision == next.revision
@@ -116,7 +134,7 @@ pub fn diff_with_module_values(
     }
     let mut operations = Vec::new();
     diff_json(previous_fields, next_fields, "", &mut operations);
-    Some(DevModulePatch {
+    Some(DevDelta {
         protocol_version: next.protocol_version,
         base_revision: previous.revision.clone(),
         revision: next.revision.clone(),
@@ -132,10 +150,10 @@ pub fn diff_with_module_values(
 /// The typed equality checks avoid serializing unchanged module sections; only
 /// changed declaration entries are converted to JSON for patch generation.
 pub fn diff_module_with_values(
-    previous: &DevModule,
+    previous: &DevProgram,
     previous_fields: &serde_json::Value,
-    next: &DevModule,
-) -> Option<DevModulePatch> {
+    next: &DevProgram,
+) -> Option<DevDelta> {
     if previous.protocol_version != next.protocol_version
         || next.protocol_version != DEV_IR_FORMAT_VERSION
         || previous.revision == next.revision
@@ -205,7 +223,7 @@ pub fn diff_module_with_values(
 
     let font_assets = (previous.font_assets != next.font_assets).then(|| next.font_assets.clone());
 
-    Some(DevModulePatch {
+    Some(DevDelta {
         protocol_version: next.protocol_version,
         base_revision: previous.revision.clone(),
         revision: next.revision.clone(),
@@ -222,7 +240,7 @@ fn diff_field<T: PartialEq + Serialize>(
     next: &T,
     previous_json: &serde_json::Value,
     field: &str,
-    operations: &mut Vec<JsonPatchOperation>,
+    operations: &mut Vec<DevDeltaOperation>,
 ) -> Option<()> {
     if previous == next {
         return Some(());
@@ -238,7 +256,7 @@ fn diff_slice<T: PartialEq + Serialize>(
     previous_json: &serde_json::Value,
     field: &str,
     known_unchanged_indices: Option<&[usize]>,
-    operations: &mut Vec<JsonPatchOperation>,
+    operations: &mut Vec<DevDeltaOperation>,
 ) -> Option<()> {
     if known_unchanged_indices.is_none() && previous == next {
         return Some(());
@@ -283,7 +301,7 @@ fn diff_json(
     previous: &serde_json::Value,
     next: &serde_json::Value,
     path: &str,
-    operations: &mut Vec<JsonPatchOperation>,
+    operations: &mut Vec<DevDeltaOperation>,
 ) {
     if previous == next {
         return;
@@ -291,7 +309,7 @@ fn diff_json(
     match (previous, next) {
         (serde_json::Value::Object(previous), serde_json::Value::Object(next)) => {
             for name in previous.keys().filter(|name| !next.contains_key(*name)) {
-                operations.push(JsonPatchOperation {
+                operations.push(DevDeltaOperation {
                     op: JsonPatchKind::Remove,
                     path: format!("{path}/{}", escape_pointer_segment(name)),
                     value: None,
@@ -302,7 +320,7 @@ fn diff_json(
                 if let Some(previous_value) = previous.get(name) {
                     diff_json(previous_value, next_value, &next_path, operations);
                 } else {
-                    operations.push(JsonPatchOperation {
+                    operations.push(DevDeltaOperation {
                         op: JsonPatchKind::Set,
                         path: next_path,
                         value: Some(next_value.clone()),
@@ -322,7 +340,7 @@ fn diff_json(
                 );
             }
         }
-        _ => operations.push(JsonPatchOperation {
+        _ => operations.push(DevDeltaOperation {
             op: JsonPatchKind::Set,
             path: path.to_owned(),
             value: Some(next.clone()),
@@ -338,19 +356,16 @@ pub fn unescape_pointer_segment(segment: &str) -> String {
     segment.replace("~1", "/").replace("~0", "~")
 }
 
-/// Applies a `DevModulePatch` to a JSON representation of a module in-place.
-pub fn apply_patch(target: &mut serde_json::Value, patch: &DevModulePatch) -> Result<(), String> {
+/// Applies a `DevDelta` to a JSON representation of its retained program.
+pub fn apply_patch(target: &mut serde_json::Value, patch: &DevDelta) -> Result<(), String> {
     for op in &patch.operations {
         apply_operation(target, op)?;
     }
     Ok(())
 }
 
-/// Applies a single `JsonPatchOperation` to a target JSON value.
-pub fn apply_operation(
-    root: &mut serde_json::Value,
-    op: &JsonPatchOperation,
-) -> Result<(), String> {
+/// Applies a single `DevDeltaOperation` to a target JSON value.
+pub fn apply_operation(root: &mut serde_json::Value, op: &DevDeltaOperation) -> Result<(), String> {
     if op.path.is_empty() {
         if let (JsonPatchKind::Set, Some(val)) = (&op.op, &op.value) {
             *root = val.clone();
@@ -470,6 +485,10 @@ pub fn apply_operation(
 pub struct StableIdentity {
     pub id: String,
     pub kind: IdentityKind,
+    /// JSON path to the serialized node object. State and declaration
+    /// identities do not point into the module tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,7 +505,7 @@ pub enum IdentityKind {
 /// Lower a typed module into a full-replacement dev payload with stable,
 /// readable identities. Identity paths use declaration names and per-kind
 /// sibling positions, never vector offsets for declarations such as screens.
-pub fn lower(module: &Module, revision: impl Into<String>) -> DevModule {
+pub fn lower(module: &Module, revision: impl Into<String>) -> DevProgram {
     lower_with_translations(module, revision, BTreeMap::new())
 }
 
@@ -494,7 +513,7 @@ pub fn lower_with_translations(
     module: &Module,
     revision: impl Into<String>,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
-) -> DevModule {
+) -> DevProgram {
     lower_owned_with_translations(module.clone(), revision, translations)
 }
 
@@ -504,7 +523,7 @@ pub fn lower_owned_with_translations(
     module: Module,
     revision: impl Into<String>,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
-) -> DevModule {
+) -> DevProgram {
     lower_owned_with_change_hint(module, revision, translations, None)
 }
 
@@ -515,51 +534,80 @@ pub fn lower_owned_with_change_hint(
     revision: impl Into<String>,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     change_hint: Option<DevModuleChangeHint>,
-) -> DevModule {
+) -> DevProgram {
     let mut identities = Vec::new();
     for state in &module.states {
         identities.push(StableIdentity {
             id: format!("app/state/{}", escape_segment(&state.name)),
             kind: IdentityKind::AppState,
+            path: None,
         });
     }
-    collect_nodes(&mut identities, "app/body", &module.body);
+    collect_nodes(
+        &mut identities,
+        "app/body",
+        &module.body,
+        &["body".into()],
+        true,
+    );
 
-    for screen in &module.screens {
+    for (index, screen) in module.screens.iter().enumerate() {
         let screen_path = format!("screen/{}", escape_segment(&screen.name));
         identities.push(StableIdentity {
             id: screen_path.clone(),
             kind: IdentityKind::Screen,
+            path: None,
         });
         for state in &screen.states {
             identities.push(StableIdentity {
                 id: format!("{screen_path}/state/{}", escape_segment(&state.name)),
                 kind: IdentityKind::ScreenState,
+                path: None,
             });
         }
+        let screen_wire_path = vec!["screens".into(), index.to_string(), "body".into()];
         collect_nodes(
             &mut identities,
             &format!("{screen_path}/body"),
             &screen.body,
+            &screen_wire_path,
+            true,
         );
     }
 
-    for component in &module.components {
+    for (index, widget) in module.widgets.iter().enumerate() {
+        let widget_path = format!("widget/{}/body", escape_segment(&widget.name));
+        let widget_wire_path = vec!["widgets".into(), index.to_string(), "body".into()];
+        collect_nodes(
+            &mut identities,
+            &widget_path,
+            &widget.body,
+            &widget_wire_path,
+            true,
+        );
+    }
+
+    for (index, component) in module.components.iter().enumerate() {
         let component_path = format!("component/{}", escape_segment(&component.name));
         identities.push(StableIdentity {
             id: component_path.clone(),
             kind: IdentityKind::Component,
+            path: None,
         });
         for state in &component.states {
             identities.push(StableIdentity {
                 id: format!("{component_path}/state/{}", escape_segment(&state.name)),
                 kind: IdentityKind::ComponentState,
+                path: None,
             });
         }
+        let component_wire_path = vec!["components".into(), index.to_string(), "body".into()];
         collect_nodes(
             &mut identities,
             &format!("{component_path}/body"),
             &component.body,
+            &component_wire_path,
+            true,
         );
     }
 
@@ -570,7 +618,7 @@ pub fn lower_owned_with_change_hint(
     // that are meaningful only inside the compiler process.
     strip_source_offsets(&mut module, change_hint.as_ref());
 
-    DevModule {
+    DevProgram {
         protocol_version: DEV_IR_FORMAT_VERSION,
         revision: revision.into(),
         module,
@@ -707,10 +755,21 @@ fn strip_optional_actions(actions: &mut Option<Vec<Action>>, folder: &mut DevSou
     }
 }
 
-fn collect_nodes(identities: &mut Vec<StableIdentity>, parent: &str, nodes: &[Node]) {
+fn collect_nodes(
+    identities: &mut Vec<StableIdentity>,
+    parent: &str,
+    nodes: &[Node],
+    wire_parent: &[String],
+    parent_is_array: bool,
+) {
     let mut ordinals = Vec::<(&'static str, usize)>::new();
-    for node in nodes {
-        let kind = node_kind(node);
+    for (index, node) in nodes.iter().enumerate() {
+        // The projected-content marker is a unit variant on the wire. The
+        // native identity indexes map JSON objects that own rendered state.
+        if matches!(node, Node::Content) {
+            continue;
+        }
+        let kind = node.identity_kind().wire_name();
         let ordinal = if let Some((_, count)) = ordinals.iter_mut().find(|(seen, _)| *seen == kind)
         {
             let ordinal = *count;
@@ -721,200 +780,28 @@ fn collect_nodes(identities: &mut Vec<StableIdentity>, parent: &str, nodes: &[No
             0
         };
         let path = format!("{parent}/{kind}:{ordinal}");
+        let mut wire_path = wire_parent.to_vec();
+        if parent_is_array {
+            wire_path.push(index.to_string());
+        }
         identities.push(StableIdentity {
             id: path.clone(),
             kind: IdentityKind::Node,
+            path: Some(wire_path.clone()),
         });
-        for (group, children) in node_child_groups(node) {
-            collect_nodes(identities, &format!("{path}/{group}"), children);
-        }
-    }
-}
-
-fn node_kind(node: &Node) -> &'static str {
-    match node {
-        Node::ViewInsets { .. } => "ViewInsets",
-        Node::SafeAreaInset { .. } => "SafeAreaInset",
-        Node::ScrollHeader { .. } => "ScrollHeader",
-        Node::StatusBar { .. } => "StatusBar",
-        Node::Direction { .. } => "Direction",
-        Node::Appearance { .. } => "Appearance",
-        Node::OnAppear { .. } => "OnAppear",
-        Node::OnDisappear { .. } => "OnDisappear",
-        Node::OnFocus { .. } => "OnFocus",
-        Node::OnBlur { .. } => "OnBlur",
-        Node::OnActive { .. } => "OnActive",
-        Node::OnInactive { .. } => "OnInactive",
-        Node::OnBackground { .. } => "OnBackground",
-        Node::NavigationTitle(_) => "NavigationTitle",
-        Node::Layout { kind, .. } => match kind {
-            nexa_ir::LayoutKind::Column => "Column",
-            nexa_ir::LayoutKind::Row => "Row",
-            nexa_ir::LayoutKind::Stack => "Stack",
-        },
-        Node::ScrollView { .. } => "ScrollView",
-        Node::Form { .. } => "Form",
-        Node::FormSection { .. } => "FormSection",
-        Node::Toolbar { .. } => "Toolbar",
-        Node::Text { .. } => "Text",
-        Node::ContentUnavailable { .. } => "ContentUnavailable",
-        Node::Button { .. } => "Button",
-        Node::TextInput { .. } => "TextInput",
-        Node::Switch { .. } => "Switch",
-        Node::Slider { .. } => "Slider",
-        Node::ProgressBar { .. } => "ProgressBar",
-        Node::ProgressRing { .. } => "ProgressRing",
-        Node::SegmentedControl { .. } => "SegmentedControl",
-        Node::Picker { .. } => "Picker",
-        Node::PickerDate { .. } => "PickerDate",
-        Node::Image { .. } => "Image",
-        Node::SystemIcon { .. } => "SystemIcon",
-        Node::FontIcon { .. } => "FontIcon",
-        Node::Icon { .. } => "Icon",
-        Node::LinearGradient { .. } => "LinearGradient",
-        Node::Pressable { .. } => "Pressable",
-        Node::NavigationStack { .. } => "NavigationStack",
-        Node::NavigationSplitView { .. } => "NavigationSplitView",
-        Node::NavigationLink { .. } => "NavigationLink",
-        Node::Link { .. } => "Link",
-        Node::Accessibility { .. } => "Accessibility",
-        Node::KeyboardAware { .. } => "KeyboardAware",
-        Node::BottomSheet { .. } => "BottomSheet",
-        Node::Dialog { .. } => "Dialog",
-        Node::ConfirmationDialog { .. } => "ConfirmationDialog",
-        Node::RefreshControl { .. } => "RefreshControl",
-        Node::AppBottomBar { .. } => "AppBottomBar",
-        Node::PagePager { .. } => "PagePager",
-        Node::ForEach { .. } => "ForEach",
-        Node::FastList { .. } => "FastList",
-        Node::If { .. } => "If",
-        Node::When { .. } => "When",
-        Node::Content => "Content",
-        Node::Spacer { .. } => "Spacer",
-        Node::Divider { .. } => "Divider",
-        Node::Shape { .. } => "Shape",
-        Node::ComponentCall { .. } => "ComponentCall",
-        Node::NativeComponentCall { .. } => "NativeComponentCall",
-    }
-}
-
-fn node_child_groups(node: &Node) -> Vec<(String, &[Node])> {
-    match node {
-        Node::Appearance { children, .. }
-        | Node::Layout { children, .. }
-        | Node::ScrollView { children, .. }
-        | Node::Form { children, .. }
-        | Node::FormSection { children, .. }
-        | Node::Toolbar { children, .. }
-        | Node::NavigationLink { children, .. }
-        | Node::Link { children, .. }
-        | Node::Accessibility { children, .. }
-        | Node::BottomSheet { children, .. }
-        | Node::Dialog { children, .. }
-        | Node::ConfirmationDialog { children, .. }
-        | Node::RefreshControl { children, .. } => vec![("body".to_owned(), children)],
-        Node::KeyboardAware {
-            children, toolbar, ..
-        } => {
-            let mut groups = vec![("body".to_owned(), children.as_slice())];
-            if let Some(toolbar) = toolbar {
-                groups.push(("toolbar".to_owned(), toolbar.as_slice()));
-            }
-            groups
-        }
-        Node::ViewInsets { child, .. } => {
-            vec![("body".to_owned(), std::slice::from_ref(child.as_ref()))]
-        }
-        Node::SafeAreaInset {
-            content, children, ..
-        } => vec![
-            ("safeAreaContent".to_owned(), content),
-            ("body".to_owned(), children),
-        ],
-        Node::ScrollHeader {
-            header, children, ..
-        } => vec![("header".to_owned(), header), ("body".to_owned(), children)],
-        Node::NavigationSplitView {
-            sidebar, detail, ..
-        } => vec![
-            ("sidebar".to_owned(), sidebar),
-            ("detail".to_owned(), detail),
-        ],
-        Node::Pressable {
-            children,
-            context_menu,
-            ..
-        } => {
-            let mut groups: Vec<(String, &[Node])> = vec![("body".to_owned(), children.as_slice())];
-            if !context_menu.is_empty() {
-                groups.push(("contextMenu".to_owned(), context_menu.as_slice()));
-            }
-            groups
-        }
-        Node::FastList { plan } => {
-            let mut groups = vec![("body".to_owned(), plan.children())];
-            if let Some(nodes) = plan.sticky_header() {
-                groups.push(("stickyHeader".to_owned(), nodes));
-            }
-            if let Some(nodes) = plan.section_header() {
-                groups.push(("sectionHeader".to_owned(), nodes));
-            }
-            if let Some(nodes) = plan.swipe_actions() {
-                groups.push(("swipeActions".to_owned(), nodes));
-            }
-            groups
-        }
-        Node::ForEach { children, .. } => vec![("body".to_owned(), children)],
-        Node::If {
-            then_body,
-            else_body,
-            ..
-        } => {
-            let mut groups = vec![("then".to_owned(), then_body.as_slice())];
-            if let Some(nodes) = else_body {
-                groups.push(("else".to_owned(), nodes.as_slice()));
-            }
-            groups
-        }
-        Node::When {
-            cases, else_body, ..
-        } => {
-            let mut groups = cases
-                .iter()
-                .enumerate()
-                .map(|(index, case)| (format!("case:{index}"), case.body.as_slice()))
-                .collect::<Vec<_>>();
-            if let Some(else_body) = else_body {
-                groups.push(("else".to_owned(), else_body.as_slice()));
-            }
-            groups
-        }
-        Node::AppBottomBar {
-            tabs, custom_bar, ..
-        } => {
-            let mut groups = tabs
-                .iter()
-                .map(|tab| (format!("tab:{}", tab.index), tab.children.as_slice()))
-                .collect::<Vec<_>>();
-            if let Some(custom_bar) = custom_bar {
-                groups.push(("custom_bar".to_owned(), custom_bar.as_slice()));
-            }
-            groups
-        }
-        Node::PagePager { pages, .. } => pages
-            .iter()
-            .enumerate()
-            .map(|(index, page)| (format!("page:{index}"), page.as_slice()))
-            .collect(),
-        Node::ComponentCall {
-            children: Some(children),
-            ..
-        }
-        | Node::NativeComponentCall {
-            children: Some(children),
-            ..
-        } => vec![("content".to_owned(), children.as_slice())],
-        _ => Vec::new(),
+        node.visit_child_groups(|group, wire_fields, children, children_are_array| {
+            let child_path = format!("{path}/{group}");
+            let mut child_wire_path = wire_path.clone();
+            child_wire_path.push(node.kind().wire_name().to_owned());
+            child_wire_path.extend(wire_fields);
+            collect_nodes(
+                identities,
+                &child_path,
+                children,
+                &child_wire_path,
+                children_are_array,
+            );
+        });
     }
 }
 

@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
+import android.os.Debug
+import android.os.Process
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -48,6 +50,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
+import kotlin.math.ceil
 import org.json.JSONArray
 
 internal class NexaDevRuntimeViewModel(application: Application) : AndroidViewModel(application) {
@@ -224,23 +227,93 @@ internal fun NexaDevRuntimeRoot(serverURL: String, sessionToken: String) {
 private fun NexaDevPerformanceOverlayHost(modifier: Modifier = Modifier) {
     var fps by remember { mutableIntStateOf(0) }
     var frameTimeMs by remember { mutableDoubleStateOf(0.0) }
+    var frameP50Ms by remember { mutableDoubleStateOf(0.0) }
+    var frameP95Ms by remember { mutableDoubleStateOf(0.0) }
+    var cpuPercent by remember { mutableDoubleStateOf(0.0) }
+    var pssMb by remember { mutableDoubleStateOf(0.0) }
+    var uiAllocKbPerSecond by remember { mutableDoubleStateOf(0.0) }
     LaunchedEffect(Unit) {
+        @Suppress("DEPRECATION")
+        Debug.startAllocCounting()
         var frameCount = 0
         var sampleStart = 0L
         var previousFrame = 0L
-        while (isActive) {
-            val frame = withFrameNanos { it }
-            if (previousFrame != 0L) frameCount++
-            if (sampleStart == 0L) sampleStart = frame
-            val elapsed = frame - sampleStart
-            if (elapsed >= 1_000_000_000L) {
-                fps = (frameCount * 1_000_000_000.0 / elapsed).toInt()
-                frameTimeMs = if (frameCount > 0) elapsed / 1_000_000.0 / frameCount else 0.0
-                frameCount = 0
-                sampleStart = frame
+        var frameDurationTotalMs = 0.0
+        val frameDurationsMs = DoubleArray(256)
+        var frameDurationCount = 0
+        var frameDurationWriteIndex = 0
+        var previousCpuMs = Process.getElapsedCpuTime()
+        @Suppress("DEPRECATION")
+        var previousAllocBytes = Debug.getThreadAllocSize().toLong()
+        try {
+            while (isActive) {
+                val frame = withFrameNanos { it }
+                if (previousFrame != 0L) {
+                    frameCount++
+                    val durationMs = (frame - previousFrame) / 1_000_000.0
+                    frameDurationTotalMs += durationMs
+                    frameDurationsMs[frameDurationWriteIndex] = durationMs
+                    frameDurationWriteIndex = (frameDurationWriteIndex + 1) % frameDurationsMs.size
+                    frameDurationCount = (frameDurationCount + 1).coerceAtMost(frameDurationsMs.size)
+                }
+                if (sampleStart == 0L) sampleStart = frame
+                val elapsed = frame - sampleStart
+                if (elapsed >= 1_000_000_000L) {
+                    fps = (frameCount * 1_000_000_000.0 / elapsed).toInt()
+                    frameTimeMs = if (frameCount > 0) frameDurationTotalMs / frameCount else 0.0
+                    val sortedFrames = frameDurationsMs.copyOf(frameDurationCount)
+                    sortedFrames.sort()
+                    frameP50Ms = sortedFrames.percentile(0.50)
+                    frameP95Ms = sortedFrames.percentile(0.95)
+                    val cpuMs = Process.getElapsedCpuTime()
+                    cpuPercent = ((cpuMs - previousCpuMs) * 1_000_000.0 / elapsed * 100.0).coerceAtLeast(0.0)
+                    previousCpuMs = cpuMs
+                    pssMb = Debug.getPss() / 1024.0
+                    @Suppress("DEPRECATION")
+                    val allocatedBytes = Debug.getThreadAllocSize().toLong()
+                    uiAllocKbPerSecond = ((allocatedBytes - previousAllocBytes).coerceAtLeast(0L) * 1_000_000_000.0 / elapsed / 1024.0)
+                    previousAllocBytes = allocatedBytes
+                    android.util.Log.i(
+                        "NexaDevPerformance",
+                        String.format(
+                            java.util.Locale.US,
+                            "fps=%d avgMs=%.2f p50Ms=%.2f p95Ms=%.2f cpuPercent=%.1f pssMb=%.1f uiAllocKbPerSecond=%.1f",
+                            fps,
+                            frameTimeMs,
+                            frameP50Ms,
+                            frameP95Ms,
+                            cpuPercent,
+                            pssMb,
+                            uiAllocKbPerSecond,
+                        ),
+                    )
+                    frameCount = 0
+                    frameDurationTotalMs = 0.0
+                    frameDurationCount = 0
+                    frameDurationWriteIndex = 0
+                    sampleStart = frame
+                }
+                previousFrame = frame
             }
-            previousFrame = frame
+        } finally {
+            @Suppress("DEPRECATION")
+            Debug.stopAllocCounting()
         }
     }
-    NexaDevPerformanceOverlay(fps, frameTimeMs, modifier)
+    NexaDevPerformanceOverlay(
+        fps,
+        frameTimeMs,
+        frameP50Ms,
+        frameP95Ms,
+        cpuPercent,
+        pssMb,
+        uiAllocKbPerSecond,
+        modifier,
+    )
+}
+
+private fun DoubleArray.percentile(fraction: Double): Double {
+    if (isEmpty()) return 0.0
+    val index = (ceil(size * fraction).toInt() - 1).coerceIn(0, size - 1)
+    return this[index]
 }

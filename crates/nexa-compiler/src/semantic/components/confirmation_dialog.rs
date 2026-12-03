@@ -22,7 +22,13 @@ pub(super) fn lower_confirmation_dialog_component(
         "ConfirmationDialog",
     )?;
     let title = localize_ui_text(
-        lower_expr(&title, Some(&Type::String), &cx.exprs(false))?,
+        super::super::properties::lower_property_expr(
+            &title,
+            &Type::String,
+            "String",
+            "ConfirmationDialog title",
+            &cx.exprs(false),
+        )?,
         comment,
     );
     let children = match inv.children {

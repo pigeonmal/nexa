@@ -3,6 +3,13 @@ import CoreFoundation
 import UIKit
 import SwiftUI
 
+enum NexaDevStateReadTracking {
+    /// Action and task interpreters read state to compute writes, not to
+    /// subscribe a UI subtree. Task-local suppression keeps those hot reads
+    /// from turning each state update into a whole-scope refresh.
+    @TaskLocal static var isSuppressed = false
+}
+
 /// Type-erased SQL row used only by the debug interpreter. Release builds map
 /// the same query directly into the declared application struct.
 struct NexaDevDynamicRow: @unchecked Sendable {
@@ -107,14 +114,26 @@ enum NexaDevPatchInstallResult: Equatable {
 final class NexaDevStateStore: ObservableObject {
     private static let presentationPatchFields: Set<String> = [
         "text", "label", "placeholder", "icon", "icon_spec", "source", "tint",
-        "color", "background", "border_color", "border_width", "corner_radius",
-        "padding", "padding_horizontal", "padding_vertical", "width", "height",
+        "color", "background", "background_color", "picker_background_color",
+        "border_color", "border_width", "corner_radius", "corner_radius_bottom",
+        "padding", "padding_horizontal", "padding_vertical", "margin", "width", "height",
         "min_width", "max_width", "min_height", "max_height", "opacity", "alignment",
         "horizontal_arrangement", "vertical_arrangement", "font_size", "font_weight",
         "font_family", "font_style", "font_design", "line_limit", "line_height",
         "letter_spacing", "strikethrough", "italic", "underline", "text_alignment",
-        "scale", "scale_y", "rotation",
-        "offset_y", "accessibility_label", "style", "value",
+        "scale", "scale_y", "rotation", "blur", "z_index", "shadow", "effects",
+        "offset_x", "offset_y", "accessibility_label", "style", "value",
+        "loading", "disabled", "gap", "scroll_enabled", "progress", "size", "thickness",
+        "min", "max", "step", "show_step_indicators", "track_color", "thumb_color",
+        "track_height", "thumb_size", "hit_slop", "fill", "max_length",
+        "text_color", "placeholder_color", "selected_text_color",
+        "start_color", "end_color", "hide_back_button", "back_title", "title",
+        "subtitle", "badge", "minimum", "maximum", "locale", "time_zone",
+        "is_24_hour", "enabled", "content_padding", "show_drag_indicator",
+        "allows_dismissal", "allows_background_interaction",
+        "should_dismiss_on_back_press", "scrim_color", "focused_input_offset",
+        "guard", "long_press_duration_ms", "layer_colors", "props",
+        "top", "bottom", "leading", "trailing", "x", "y", "radius", "selector",
     ]
     var onRuntimeFailure: ((Error, String) -> Void)?
     @Published var revision = 0
@@ -139,6 +158,13 @@ final class NexaDevStateStore: ObservableObject {
     private var moduleValueSignatures: [String: String] = [:]
     var typeSignatures: [String: String] = [:]
     var functions: [String: [String: Any]] = [:]
+    private var functionPrograms: [String: NexaDevFunctionProgram] = [:]
+    /// Synchronous calls are main-actor-only and cannot recursively enter the
+    /// same function. Reuse their slot frames across collection iterations.
+    private var synchronousFunctionFrames: [String: NexaDevProgramLocals] = [:]
+    private var uncompiledFunctionPrograms = Set<String>()
+    private var expressionPrograms: [String: NexaDevExpressionProgram] = [:]
+    private var staticWhenCaseBodies: [String: [String: [Any]]] = [:]
     var structs: [String: [[String: Any]]] = [:]
     var enumCases: [String: [String]] = [:]
     var routeInstanceTokens = Set<String>()
@@ -154,13 +180,127 @@ final class NexaDevStateStore: ObservableObject {
     private var hotTranslations: [String: [String: Any]] = [:]
     private var scopeRevisions: [String: NexaDevScopeRevision] = [:]
     private var stateReaders: [String: Set<String>] = [:]
+    private var nodeRevisions: [String: NexaDevScopeRevision] = [:]
+    private var nodeStateReaders: [String: Set<String>] = [:]
+    private var nodeDependencies: [String: Set<String>] = [:]
+    private var nodeScopes: [String: String] = [:]
+    private var activeNodeIdentity: String?
+    private var stableIdentities: [[String: Any]] = []
+    private var nodeIdentityByObject: [ObjectIdentifier: String] = [:]
     private var stateCommandRevisions: [String: Int] = [:]
+
+    func stableNodeIdentity(for rawNode: Any, scope: String, fallback: String) -> String {
+        guard let stableID = nodeIdentityByObject[ObjectIdentifier(rawNode as AnyObject)] else {
+            return fallback
+        }
+        var result = "\(scope)/node/\(stableID)"
+        let segments = fallback.split(separator: "/")
+        if segments.count > 1 {
+            for index in 0..<(segments.count - 1) where segments[index] == "items" {
+                if Int(segments[index + 1]) != nil {
+                    result += "/items/\(segments[index + 1])"
+                }
+            }
+        }
+        return result
+    }
+
+    private static func value(at path: [String], in root: Any) -> Any? {
+        var value = root
+        for segment in path {
+            if let array = value as? [Any] {
+                guard let index = Int(segment), array.indices.contains(index) else { return nil }
+                value = array[index]
+            } else if let object = value as? [String: Any], let next = object[segment] {
+                value = next
+            } else if let object = value as? NSDictionary, let next = object.object(forKey: segment) {
+                value = next
+            } else {
+                return nil
+            }
+        }
+        return value
+    }
+
+    private static func nodeIdentityIndex(
+        module: [String: Any],
+        identities: [[String: Any]]
+    ) -> [ObjectIdentifier: String]? {
+        var result: [ObjectIdentifier: String] = [:]
+        var expectedCount = 0
+        for identity in identities where identity[NexaDevKeys.kind] as? String == "node" {
+            expectedCount += 1
+            guard let stableID = identity[NexaDevKeys.id] as? String,
+                  let path = identity[NexaDevKeys.path] as? [String],
+                  let rawNode = value(at: path, in: module),
+                  rawNode is NSDictionary || rawNode is [String: Any]
+            else { return nil }
+            result[ObjectIdentifier(rawNode as AnyObject)] = stableID
+        }
+        return result.count == expectedCount ? result : nil
+    }
+
+    private func installNodeIdentityIndex(module: [String: Any], identities: [[String: Any]]) {
+        stableIdentities = identities
+        if let index = Self.nodeIdentityIndex(module: module, identities: identities) {
+            nodeIdentityByObject = index
+        } else {
+            nodeIdentityByObject.removeAll(keepingCapacity: true)
+            if identities.contains(where: { $0[NexaDevKeys.kind] as? String == "node" }) {
+                NSLog("Nexa DevRuntime could not resolve stable node paths; using positional identities")
+            }
+        }
+    }
 
     func revisionObserver(for scope: String) -> NexaDevScopeRevision {
         if let observer = scopeRevisions[scope] { return observer }
         let observer = NexaDevScopeRevision()
         scopeRevisions[scope] = observer
         return observer
+    }
+
+    func nodeRevisionObserver(for identity: String) -> NexaDevScopeRevision {
+        if let observer = nodeRevisions[identity] { return observer }
+        let observer = NexaDevScopeRevision()
+        nodeRevisions[identity] = observer
+        return observer
+    }
+
+    /// State reads made while resolving one retained UI node belong to that
+    /// node. The renderer can then refresh only the views that consumed a
+    /// changed value instead of invalidating every view in the state scope.
+    func withNodeEvaluation<T>(identity: String, scope: String, _ body: () -> T) -> T {
+        clearNodeDependencies(for: identity)
+        nodeScopes[identity] = scope
+        let previousIdentity = activeNodeIdentity
+        activeNodeIdentity = identity
+        defer { activeNodeIdentity = previousIdentity }
+        return body()
+    }
+
+    private func clearNodeDependencies(for identity: String) {
+        for key in nodeDependencies.removeValue(forKey: identity) ?? [] {
+            nodeStateReaders[key]?.remove(identity)
+            if nodeStateReaders[key]?.isEmpty == true {
+                nodeStateReaders.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private func clearAllNodeDependencies() {
+        nodeStateReaders.removeAll(keepingCapacity: true)
+        nodeDependencies.removeAll(keepingCapacity: true)
+    }
+
+    private func recordStateRead(_ key: String, scope: String) {
+        guard !NexaDevStateReadTracking.isSuppressed else { return }
+        if let identity = activeNodeIdentity {
+            nodeStateReaders[key, default: []].insert(identity)
+            nodeDependencies[identity, default: []].insert(key)
+            nodeScopes[identity] = scope
+        } else {
+            stateReaders[key, default: []].insert(scope)
+        }
     }
 
     func invalidateScope(_ scope: String) {
@@ -170,6 +310,7 @@ final class NexaDevStateStore: ObservableObject {
     func invalidateAllScopes() {
         revision += 1
         for observer in scopeRevisions.values { observer.invalidate() }
+        for observer in nodeRevisions.values { observer.invalidate() }
     }
 
     func setLanguageOverride(_ code: String?) {
@@ -190,8 +331,10 @@ final class NexaDevStateStore: ObservableObject {
     private func invalidateReaders(of key: String, sourceScope: String) {
         revision += 1
         var readers = stateReaders[key] ?? []
-        readers.insert(sourceScope)
+        let nodeReaders = nodeStateReaders[key] ?? []
+        if nodeReaders.isEmpty { readers.insert(sourceScope) }
         for scope in readers { invalidateScope(scope) }
+        for identity in nodeReaders { nodeRevisions[identity]?.invalidate() }
     }
 
     func reportRuntimeFailure(_ error: Error, stackTrace: String? = nil) {
@@ -256,7 +399,7 @@ final class NexaDevStateStore: ObservableObject {
         scope: String
     ) -> String {
         guard let tagged = sourceExpression as? [String: Any],
-              let parts = tagged["Interpolation"] as? [[String: Any]]
+              let parts = tagged[NexaDevExprKind.interpolation] as? [[String: Any]]
         else { return stringify(evaluate(sourceExpression, locals: locals, scope: scope)) }
         return parts.map { part in
             if let literal = part["Literal"] as? String { return literal }
@@ -272,7 +415,7 @@ final class NexaDevStateStore: ObservableObject {
         scope: String
     ) -> [(name: String, value: Any, formatted: String)] {
         guard let tagged = sourceExpression as? [String: Any],
-              let parts = tagged["Interpolation"] as? [[String: Any]]
+              let parts = tagged[NexaDevExprKind.interpolation] as? [[String: Any]]
         else { return [] }
         var arguments: [(name: String, value: Any, formatted: String)] = []
         for part in parts {
@@ -295,23 +438,25 @@ final class NexaDevStateStore: ObservableObject {
         guard let tagged = raw as? [String: Any], let (kind, payload) = tagged.first else { return nil }
         let typeName: String?
         switch kind {
-        case "Number":
+        case NexaDevExprKind.literalNumber:
             typeName = (payload as? [String: Any])?["ty"] as? String
-        case "State", "AnimatedState":
+        case NexaDevExprKind.state, NexaDevExprKind.animatedState, NexaDevExprKind.local:
             let fields = payload as? [Any] ?? []
             typeName = fields.count > 1 ? localizedNumericTypeName(fields[1]) : nil
-        case "Member":
+        case NexaDevExprKind.member:
             typeName = localizedNumericTypeName((payload as? [String: Any])?["field_type"])
-        case "Index":
+        case NexaDevExprKind.index:
             typeName = localizedNumericTypeName((payload as? [String: Any])?["element_type"])
-        case "Call", "NativeCall", "TimeCall":
+        case NexaDevExprKind.call, NexaDevExprKind.nativeCall, NexaDevExprKind.timeCall:
             typeName = localizedNumericTypeName((payload as? [String: Any])?["return_type"])
-        case "Conditional":
+        case NexaDevExprKind.conditional:
             typeName = localizedNumericTypeName((payload as? [String: Any])?["value_type"])
-        case "Add":
+        case NexaDevExprKind.selection:
+            typeName = localizedNumericTypeName((payload as? [String: Any])?["value_type"])
+        case NexaDevExprKind.add:
             let fields = payload as? [Any] ?? []
             typeName = fields.count > 2 ? fields[2] as? String : nil
-        case "Arithmetic", "Negate":
+        case NexaDevExprKind.arithmetic, NexaDevExprKind.negate:
             typeName = (payload as? [String: Any])?["ty"] as? String
         default:
             typeName = nil
@@ -328,11 +473,11 @@ final class NexaDevStateStore: ObservableObject {
         guard let tagged = raw as? [String: Any], let (kind, payload) = tagged.first else {
             return "value\(index + 1)"
         }
-        if kind == "State" || kind == "AnimatedState",
+        if kind == NexaDevExprKind.state || kind == NexaDevExprKind.animatedState,
            let values = payload as? [Any], let name = values.first as? String {
             return String(name.split(separator: "::").last ?? Substring(name))
         }
-        if kind == "Member", let fields = payload as? [String: Any], let name = fields["name"] as? String {
+        if kind == NexaDevExprKind.member, let fields = payload as? [String: Any], let name = fields["name"] as? String {
             return name
         }
         return "value\(index + 1)"
@@ -382,6 +527,130 @@ final class NexaDevStateStore: ObservableObject {
             }
         }
         functions = installedFunctions
+        functionPrograms.removeAll(keepingCapacity: true)
+        synchronousFunctionFrames.removeAll(keepingCapacity: true)
+        uncompiledFunctionPrograms.removeAll(keepingCapacity: true)
+        clearExpressionPrograms()
+    }
+
+    private func clearExpressionPrograms() {
+        expressionPrograms.removeAll(keepingCapacity: true)
+        staticWhenCaseBodies.removeAll(keepingCapacity: true)
+    }
+
+    func cachedStaticWhenCaseBodies(
+        _ cases: [[String: Any]],
+        cacheKey: String
+    ) -> [String: [Any]]? {
+        if let cached = staticWhenCaseBodies[cacheKey] { return cached }
+        var bodies: [String: [Any]] = [:]
+        bodies.reserveCapacity(cases.count)
+        for item in cases {
+            guard let rawValue = item["value"],
+                  let program = NexaDevExpressionProgram.compile(rawValue),
+                  program.isCompileTimeConstant,
+                  let value = program.evaluateSynchronously(
+                    store: self,
+                    locals: NexaDevProgramLocals(parent: [:]),
+                    scope: "app"
+                  )
+            else { return nil }
+            let key = stringify(value)
+            if bodies[key] == nil { bodies[key] = item["body"] as? [Any] ?? [] }
+        }
+        staticWhenCaseBodies[cacheKey] = bodies
+        return bodies
+    }
+
+    func compiledFunctionProgram(named name: String) -> NexaDevFunctionProgram? {
+        if let program = functionPrograms[name] { return program }
+        guard !uncompiledFunctionPrograms.contains(name),
+              let declaration = functions[name],
+              let program = NexaDevFunctionProgram.compile(declaration)
+        else {
+            uncompiledFunctionPrograms.insert(name)
+            return nil
+        }
+        functionPrograms[name] = program
+        return program
+    }
+
+    func evaluateProgramState(
+        _ name: String,
+        animated: Bool,
+        locals: NexaDevProgramLocals,
+        scope: String
+    ) -> Any {
+        if let value = locals[name] { return value }
+        if let value = moduleValues[name] { return value }
+        return value(name, scope: scope)
+    }
+
+    func evaluateProgramMember(_ base: Any, name: String) -> Any {
+        if let record = base as? NexaDevStructRecord { return record.value(for: name) ?? NSNull() }
+        if let fields = base as? [String: Any] { return fields[name] ?? NSNull() }
+        if let instance = base as? NexaDevUserClassInstance { return instance.fields[name] ?? NSNull() }
+        return NSNull()
+    }
+
+    func evaluateProgramArithmetic(_ operation: String, _ left: Any, _ right: Any, type: String) -> Any {
+        arithmetic(operation, left, right, type: type)
+    }
+
+    func invokeProgramFunction(
+        _ name: String,
+        arguments: [Any],
+        call: [String: Any],
+        locals: NexaDevProgramLocals,
+        scope: String
+    ) async throws -> Any {
+        guard let program = compiledFunctionProgram(named: name),
+              program.parameters.count == arguments.count
+        else {
+            return try await invokeFunctionAsync(call, locals: locals.dictionary(), scope: scope)
+        }
+        guard activeFunctions.insert(name).inserted else { return NSNull() }
+        defer { activeFunctions.remove(name) }
+        return try await program.invoke(store: self, arguments: arguments, parent: locals, scope: scope)
+    }
+
+    func canInvokeProgramFunctionSynchronously(
+        named name: String,
+        visitingFunctions: Set<String>
+    ) -> Bool {
+        guard !visitingFunctions.contains(name),
+              let program = compiledFunctionProgram(named: name)
+        else { return false }
+        var nestedFunctions = visitingFunctions
+        nestedFunctions.insert(name)
+        return program.canInvokeSynchronously(store: self, visitingFunctions: nestedFunctions)
+    }
+
+    func invokeProgramFunctionSynchronously(
+        _ name: String,
+        arguments: [Any],
+        parent: NexaDevProgramLocals,
+        scope: String
+    ) -> Any? {
+        guard let program = compiledFunctionProgram(named: name),
+              program.parameters.count == arguments.count,
+              activeFunctions.insert(name).inserted
+        else { return nil }
+        defer { activeFunctions.remove(name) }
+        let frame: NexaDevProgramLocals
+        if let cached = synchronousFunctionFrames[name] {
+            frame = cached
+        } else {
+            frame = NexaDevProgramLocals(parent: parent, slots: program.slots, capacity: program.slots.count)
+            synchronousFunctionFrames[name] = frame
+        }
+        return program.invokeSynchronously(
+            store: self,
+            arguments: arguments,
+            frame: frame,
+            parent: parent,
+            scope: scope
+        )
     }
 
     func screen(named name: String) -> [String: Any]? {
@@ -391,10 +660,14 @@ final class NexaDevStateStore: ObservableObject {
 
     func installPatchedModule(
         _ module: [String: Any],
-        operations: [[String: Any]]
+        operations: [[String: Any]],
+        identities: [[String: Any]]? = nil
     ) -> NexaDevPatchInstallResult {
+        let nextIdentities = identities ?? stableIdentities
         if operations.isEmpty || isPresentationPatch(operations) {
+            clearExpressionPrograms()
             currentModule = module
+            installNodeIdentityIndex(module: module, identities: nextIdentities)
             moduleGeneration += 1
             return .render
         }
@@ -402,13 +675,17 @@ final class NexaDevStateStore: ObservableObject {
             if !installPatchedFunctions(module, operations: operations) {
                 installFunctionRegistry(module)
             }
+            clearExpressionPrograms()
             currentModule = module
+            installNodeIdentityIndex(module: module, identities: nextIdentities)
             moduleGeneration += 1
             return .functionsOnly
         }
         if let affectedScreens = screenScopedIndices(operations) {
             installPatchedScreens(module, screenIndices: affectedScreens)
+            clearExpressionPrograms()
             currentModule = module
+            installNodeIdentityIndex(module: module, identities: nextIdentities)
             moduleGeneration += 1
             return .screenOnly
         }
@@ -430,6 +707,9 @@ final class NexaDevStateStore: ObservableObject {
                   let name = declarations[index]["name"] as? String
             else { return false }
             functions[name] = declarations[index]
+            functionPrograms.removeValue(forKey: name)
+            synchronousFunctionFrames.removeValue(forKey: name)
+            uncompiledFunctionPrograms.remove(name)
         }
         return true
     }
@@ -524,12 +804,16 @@ final class NexaDevStateStore: ObservableObject {
         where scope == rootScope || scope.hasSuffix("/\(rootScope)") {
             observer.invalidate()
         }
+        for (identity, scope) in nodeScopes
+        where scope == rootScope || scope.hasSuffix("/\(rootScope)") {
+            nodeRevisions[identity]?.invalidate()
+        }
     }
 
-    func install(module: [String: Any]) {
+    func install(module: [String: Any], identities: [[String: Any]]? = nil) {
         currentModule = module
+        installNodeIdentityIndex(module: module, identities: identities ?? stableIdentities)
         let isHotReplacement = hasInstalledModule
-        if isHotReplacement { clearNativeTasks() }
         let screens = module["screens"] as? [[String: Any]] ?? []
         let appStates = module["states"] as? [[String: Any]] ?? []
         let componentDeclarations = module["components"] as? [[String: Any]] ?? []
@@ -635,6 +919,7 @@ final class NexaDevStateStore: ObservableObject {
         }
         values = nextValues
         stateReaders.removeAll(keepingCapacity: true)
+        clearAllNodeDependencies()
         typeSignatures = nextTypes
         if isHotReplacement {
             var currentScreens = Set<String>()
@@ -1038,6 +1323,7 @@ final class NexaDevStateStore: ObservableObject {
         navigationPaths.removeAll(keepingCapacity: true)
         routeInstanceTokens.removeAll(keepingCapacity: true)
         stateReaders.removeAll(keepingCapacity: true)
+        clearAllNodeDependencies()
         invalidateAllScopes()
         appLifecycleEpoch += 1
     }
@@ -1045,12 +1331,12 @@ final class NexaDevStateStore: ObservableObject {
     func value(_ name: String, scope: String = "app") -> Any {
         let scopedKey = "\(scope)/state/\(name)"
         if let value = values[scopedKey] {
-            stateReaders[scopedKey, default: []].insert(scope)
+            recordStateRead(scopedKey, scope: scope)
             return value
         }
         let appKey = "app/state/\(name)"
         if let value = values[appKey] {
-            stateReaders[appKey, default: []].insert(scope)
+            recordStateRead(appKey, scope: scope)
             return value
         }
         return NSNull()
@@ -1108,16 +1394,27 @@ final class NexaDevStateStore: ObservableObject {
 
     func setValue(_ name: String, value: Any, scope: String) {
         let storageKey = stateStorageKey(name, scope: scope)
-        if let current = values[storageKey] as? NSObject,
-           let next = value as? NSObject,
-           type(of: current) == type(of: next),
-           current.isEqual(next) {
+        if let current = values[storageKey], valuesAreEqualWithoutTraversingCollections(current, value) {
             return
         }
         values[storageKey] = value
         runtimeTrace("state_update \(runtimeTraceScope(scope)):\(name)")
         stateCommandRevisions[storageKey, default: 0] += 1
         invalidateReaders(of: storageKey, sourceScope: scope)
+    }
+
+    /// State writes must not deep-compare arrays or dictionaries before
+    /// invalidating readers. A frame update commonly replaces a large array
+    /// with newly computed elements, so NSArray/NSDictionary equality would
+    /// walk the same collection that the update just produced.
+    private func valuesAreEqualWithoutTraversingCollections(_ lhs: Any, _ rhs: Any) -> Bool {
+        guard let current = lhs as? NSObject,
+              let next = rhs as? NSObject,
+              !(current is NSArray), !(current is NSDictionary),
+              !(next is NSArray), !(next is NSDictionary),
+              type(of: current) == type(of: next)
+        else { return false }
+        return current.isEqual(next)
     }
 
     func runtimeTrace(_ event: String) {
@@ -1152,6 +1449,14 @@ final class NexaDevStateStore: ObservableObject {
 
     func clearScope(scope: String) {
         activeScreenParameters.removeValue(forKey: scope)
+        let scopedNodes = nodeScopes.compactMap { identity, nodeScope in
+            nodeScope == scope ? identity : nil
+        }
+        for identity in scopedNodes {
+            clearNodeDependencies(for: identity)
+            nodeScopes.removeValue(forKey: identity)
+            nodeRevisions.removeValue(forKey: identity)
+        }
         for key in Array(stateReaders.keys) {
             stateReaders[key]?.remove(scope)
             if stateReaders[key]?.isEmpty == true { stateReaders.removeValue(forKey: key) }
@@ -1192,16 +1497,38 @@ final class NexaDevStateStore: ObservableObject {
         clearScope(scope: scope)
     }
 
-    func evaluate(_ expression: Any, locals: [String: Any], scope: String = "app") -> Any {
+    func evaluate(
+        _ expression: Any,
+        locals: [String: Any],
+        scope: String = "app",
+        programKey: String? = nil
+    ) -> Any {
+        if let programKey {
+            let program = expressionPrograms[programKey] ?? NexaDevExpressionProgram.compile(expression)
+            if let program {
+                expressionPrograms[programKey] = program
+                if let value = program.evaluateSynchronously(
+                    store: self,
+                    locals: NexaDevProgramLocals(parent: locals),
+                    scope: scope
+                ) {
+                    return value
+                }
+            }
+        }
+        return evaluateLegacy(expression, locals: locals, scope: scope)
+    }
+
+    func evaluateLegacy(_ expression: Any, locals: [String: Any], scope: String = "app") -> Any {
         if let unit = expression as? String {
             switch unit {
-            case "ScreenWidth": return locals["__nexa_screen_width"] ?? Double(UIScreen.main.bounds.width)
-            case "ScreenHeight": return locals["__nexa_screen_height"] ?? Double(UIScreen.main.bounds.height)
-            case "IsRegularWidth": return UIScreen.main.bounds.width >= 600
-            case "IsCompactWidth": return UIScreen.main.bounds.width < 600
-            case "IsRegularHeight": return UIScreen.main.bounds.height >= 600
-            case "IsCompactHeight": return UIScreen.main.bounds.height < 600
-            case "NavigationCanGoBack":
+            case NexaDevExprKind.screenWidth: return locals["__nexa_screen_width"] ?? Double(UIScreen.main.bounds.width)
+            case NexaDevExprKind.screenHeight: return locals["__nexa_screen_height"] ?? Double(UIScreen.main.bounds.height)
+            case NexaDevExprKind.isRegularWidth: return UIScreen.main.bounds.width >= 600
+            case NexaDevExprKind.isCompactWidth: return UIScreen.main.bounds.width < 600
+            case NexaDevExprKind.isRegularHeight: return UIScreen.main.bounds.height >= 600
+            case NexaDevExprKind.isCompactHeight: return UIScreen.main.bounds.height < 600
+            case NexaDevExprKind.navigationCanGoBack:
                 let effectiveStack = resolveNavigatorId(locals: locals, scope: scope)
                 let binding = locals["__nexa_navigation_path_binding"] as? Binding<[NexaDevRoute]>
                 let path = binding?.wrappedValue ?? navigationPath(for: effectiveStack)
@@ -1213,17 +1540,17 @@ final class NexaDevStateStore: ObservableObject {
             return NSNull()
         }
         switch kind {
-        case "Icon":
+        case NexaDevExprKind.icon:
             return tagged
-        case "NavigationPushForResult":
+        case NexaDevExprKind.navigationPushForResult:
             return NSNull()
-        case "IconWith":
+        case NexaDevExprKind.iconWith:
             var updated = payload as? [String: Any] ?? [:]
             if let base = updated["base"] {
                 updated["base"] = evaluate(base, locals: locals, scope: scope)
             }
-            return ["IconWith": updated]
-        case "SystemInset":
+            return [NexaDevExprKind.iconWith: updated]
+        case NexaDevExprKind.systemInset:
             switch payload as? String {
             case "Top": return locals["__nexa_system_inset_top"] ?? 0.0
             case "Bottom": return locals["__nexa_system_inset_bottom"] ?? 0.0
@@ -1231,7 +1558,7 @@ final class NexaDevStateStore: ObservableObject {
             case "Trailing": return locals["__nexa_system_inset_trailing"] ?? 0.0
             default: return 0.0
             }
-        case "ComponentRefCreate":
+        case NexaDevExprKind.componentRefCreate:
             let fields = payload as? [String: Any] ?? [:]
             let namespace = fields["namespace"] as? String ?? "Nexa"
             let name = fields["name"] as? String ?? ""
@@ -1256,8 +1583,8 @@ final class NexaDevStateStore: ObservableObject {
             }
             componentRefs[key] = reference
             return reference
-        case "String": return payload as? String ?? ""
-        case "LocalizedText":
+        case NexaDevExprKind.literalString: return payload as? String ?? ""
+        case NexaDevExprKind.localizedText:
             let fields = payload as? [String: Any] ?? [:]
             let key = fields["key"] as? String ?? ""
             let source = fields["value"]
@@ -1269,7 +1596,7 @@ final class NexaDevStateStore: ObservableObject {
                 locals: locals,
                 scope: scope
             )
-        case "Located":
+        case NexaDevExprKind.located:
             let fields = payload as? [String: Any] ?? [:]
             guard let sourceFile = fields["source_file"] as? String,
                   let sourceSpan = fields["source_span"] as? [String: Any],
@@ -1283,28 +1610,28 @@ final class NexaDevStateStore: ObservableObject {
                 pendingPluginFailure = failure
             }
             return value
-        case "Bool": return payload as? Bool ?? false
-        case "Array":
+        case NexaDevExprKind.literalBool: return payload as? Bool ?? false
+        case NexaDevExprKind.array:
             return (payload as? [Any] ?? []).map { evaluate($0, locals: locals, scope: scope) }
-        case "Set":
+        case NexaDevExprKind.set:
             return Set((payload as? [Any] ?? []).map {
                 NexaDevHashableValue(evaluate($0, locals: locals, scope: scope))
             })
-        case "Map":
+        case NexaDevExprKind.map:
             var result: [String: Any] = [:]
             for pair in payload as? [[Any]] ?? [] where pair.count >= 2 {
                 result[stringify(evaluate(pair[0], locals: locals, scope: scope))] = evaluate(pair[1], locals: locals, scope: scope)
             }
             return result
-        case "Pair":
+        case NexaDevExprKind.pair:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 2 else { return [NSNull(), NSNull()] }
             return [evaluate(parts[0], locals: locals, scope: scope), evaluate(parts[1], locals: locals, scope: scope)]
-        case "Triple":
+        case NexaDevExprKind.triple:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 3 else { return [NSNull(), NSNull(), NSNull()] }
             return [evaluate(parts[0], locals: locals, scope: scope), evaluate(parts[1], locals: locals, scope: scope), evaluate(parts[2], locals: locals, scope: scope)]
-        case "Number":
+        case NexaDevExprKind.literalNumber:
             let fields = payload as? [String: Any] ?? [:]
             let raw = fields["raw"] as? String ?? "0"
             switch fields["ty"] as? String {
@@ -1320,9 +1647,9 @@ final class NexaDevStateStore: ObservableObject {
             case "Float64": return Double(raw) ?? 0
             default: return raw.contains(".") ? (Double(raw) ?? 0) as Any : (Int64(raw) ?? 0) as Any
             }
-        case "EnumValue", "PluginEnumValue":
+        case NexaDevExprKind.enumValue, NexaDevExprKind.pluginEnumValue:
             return (payload as? [String: Any])?["case_name"] as? String ?? ""
-        case "PluginEnumConstructor":
+        case NexaDevExprKind.pluginEnumConstructor:
             let fields = payload as? [String: Any] ?? [:]
             let arguments = (fields["arguments"] as? [Any] ?? []).map {
                 evaluate($0, locals: locals, scope: scope)
@@ -1332,7 +1659,7 @@ final class NexaDevStateStore: ObservableObject {
                 "case_name": fields["case_name"] as? String ?? "",
                 "arguments": arguments,
             ]
-        case "PluginEnumOptionalConstructor":
+        case NexaDevExprKind.pluginEnumOptionalConstructor:
             let fields = payload as? [String: Any] ?? [:]
             let value = evaluate(fields["value"] ?? NSNull(), locals: locals, scope: scope)
             let enumName = "\(fields["namespace"] as? String ?? "").\(fields["enum_name"] as? String ?? "")"
@@ -1340,20 +1667,24 @@ final class NexaDevStateStore: ObservableObject {
             let caseName = fields[isNull ? "null_case_name" : "case_name"] as? String ?? ""
             let arguments: [Any] = isNull ? [] : [value]
             return ["__nexaEnum": enumName, "case_name": caseName, "arguments": arguments]
-        case "State", "AnimatedState":
+        case NexaDevExprKind.state, NexaDevExprKind.animatedState:
             let parts = payload as? [Any] ?? []
             guard let name = parts.first as? String else { return NSNull() }
             return locals[name] ?? moduleValues[name] ?? value(name, scope: scope)
-        case "This":
+        case NexaDevExprKind.local:
+            let parts = payload as? [Any] ?? []
+            guard let name = parts.first as? String else { return NSNull() }
+            return locals[name] ?? NSNull()
+        case NexaDevExprKind.thisValue:
             return locals["this"] ?? NSNull()
-        case "Interpolation":
+        case NexaDevExprKind.interpolation:
             return (payload as? [Any] ?? []).map { part -> String in
                 guard let taggedPart = part as? [String: Any], let (partKind, partValue) = taggedPart.first else { return "" }
                 if partKind == "Literal" { return partValue as? String ?? "" }
                 if partKind == "Value" { return stringify(evaluate(partValue, locals: locals, scope: scope)) }
                 return ""
             }.joined()
-        case "Add":
+        case NexaDevExprKind.add:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 2 else { return 0 }
             let left = evaluate(parts[0], locals: locals, scope: scope)
@@ -1363,12 +1694,12 @@ final class NexaDevStateStore: ObservableObject {
             }
             let sum = number(left) + number(right)
             return sum.rounded() == sum ? Int64(sum) as Any : sum as Any
-        case "Concat":
+        case NexaDevExprKind.concat:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 2 else { return "" }
             return stringify(evaluate(parts[0], locals: locals, scope: scope))
                 + stringify(evaluate(parts[1], locals: locals, scope: scope))
-        case "Arithmetic":
+        case NexaDevExprKind.arithmetic:
             let fields = payload as? [String: Any] ?? [:]
             guard let left = fields["left"], let right = fields["right"] else { return NSNull() }
             return arithmetic(
@@ -1377,13 +1708,13 @@ final class NexaDevStateStore: ObservableObject {
                 evaluate(right, locals: locals, scope: scope),
                 type: fields["ty"] as? String ?? "Int32"
             )
-        case "Negate":
+        case NexaDevExprKind.negate:
             let fields = payload as? [String: Any] ?? [:]
             guard let value = fields["value"] else { return NSNull() }
             let type = fields["ty"] as? String ?? "Int32"
             return arithmetic("Subtract", numericZero(type: type), evaluate(value, locals: locals, scope: scope), type: type)
-        case "Not": return !truthy(evaluate(payload, locals: locals, scope: scope))
-        case "Binary":
+        case NexaDevExprKind.not: return !truthy(evaluate(payload, locals: locals, scope: scope))
+        case NexaDevExprKind.binary:
             guard let binary = payload as? [String: Any],
                   let op = binary["op"] as? String,
                   let leftExpr = binary["left"], let rightExpr = binary["right"]
@@ -1393,32 +1724,49 @@ final class NexaDevStateStore: ObservableObject {
                 evaluate(leftExpr, locals: locals, scope: scope),
                 evaluate(rightExpr, locals: locals, scope: scope)
             )
-        case "Conditional":
+        case NexaDevExprKind.conditional:
             let fields = payload as? [String: Any] ?? [:]
             guard let condition = fields["condition"] else { return NSNull() }
             let branch = truthy(evaluate(condition, locals: locals, scope: scope))
                 ? fields["then_value"]
                 : fields["else_value"]
             return branch.map { evaluate($0, locals: locals, scope: scope) } ?? NSNull()
-        case "Contains":
+        case NexaDevExprKind.selection:
+            let fields = payload as? [String: Any] ?? [:]
+            guard let selectorExpression = fields["value"] else { return NSNull() }
+            let selector = evaluate(selectorExpression, locals: locals, scope: scope)
+            for selectionCase in fields["cases"] as? [[String: Any]] ?? [] {
+                guard let caseExpression = selectionCase["value"],
+                      let result = selectionCase["result"]
+                else { continue }
+                if compare("Equal", selector, evaluate(caseExpression, locals: locals, scope: scope)) {
+                    return evaluate(result, locals: locals, scope: scope)
+                }
+            }
+            return fields["else_value"].map { evaluate($0, locals: locals, scope: scope) } ?? NSNull()
+        case NexaDevExprKind.contains:
             let fields = payload as? [String: Any] ?? [:]
             guard let value = fields["value"], let collection = fields["collection"] else { return false }
             return contains(evaluate(value, locals: locals, scope: scope), in: evaluate(collection, locals: locals, scope: scope))
-        case "CollectionTransform":
+        case NexaDevExprKind.collectionTransform:
             let fields = payload as? [String: Any] ?? [:]
             guard let collectionExpression = fields["collection"],
                   let closure = fields["closure"] as? [String: Any],
-                  let closurePayload = closure["Closure"] as? [String: Any]
+                  let closurePayload = closure[NexaDevExprKind.closure] as? [String: Any]
             else { return [] }
             let collectionValue = evaluate(collectionExpression, locals: locals, scope: scope)
-            let setItems = NexaDevValueCodec.asSet(collectionValue)?
-                .sorted { $0.stableOrderKey < $1.stableOrderKey }
-                .map(\.value) ?? []
-            let collection = collectionValue as? [Any] ?? setItems
+            let collection: [Any]
+            if let arrayItems = collectionValue as? [Any] {
+                collection = arrayItems
+            } else {
+                collection = NexaDevValueCodec.asSet(collectionValue)?
+                    .sorted { $0.stableOrderKey < $1.stableOrderKey }
+                    .map(\.value) ?? []
+            }
             let parameters = closurePayload["parameters"] as? [String] ?? []
             let body = closurePayload["body"] ?? NSNull()
+            var closureLocals = locals
             func apply(_ item: Any, _ accumulator: Any? = nil) -> Any {
-                var closureLocals = locals
                 if parameters.count > 1, let accumulator {
                     closureLocals[parameters[0]] = accumulator
                     closureLocals[parameters[1]] = item
@@ -1428,7 +1776,7 @@ final class NexaDevStateStore: ObservableObject {
                 return evaluate(body, locals: closureLocals, scope: scope)
             }
             switch fields["operation"] as? String {
-            case "Map": return collection.map { apply($0) }
+            case NexaDevExprKind.map: return collection.map { apply($0) }
             case "FlatMap": return collection.flatMap { apply($0) as? [Any] ?? [] }
             case "Filter": return collection.filter { truthy(apply($0)) }
             case "Reduce":
@@ -1459,7 +1807,7 @@ final class NexaDevStateStore: ObservableObject {
                 return groups
             default: return []
             }
-        case "CollectionUtility":
+        case NexaDevExprKind.collectionUtility:
             let fields = payload as? [String: Any] ?? [:]
             guard let collectionExpression = fields["collection"],
                   let values = evaluate(collectionExpression, locals: locals, scope: scope) as? [Any]
@@ -1478,8 +1826,8 @@ final class NexaDevStateStore: ObservableObject {
                 return Array(values[start..<stop])
             default: return []
             }
-        case "Closure": return ["Closure": payload]
-        case "Index":
+        case NexaDevExprKind.closure: return [NexaDevExprKind.closure: payload]
+        case NexaDevExprKind.index:
             let fields = payload as? [String: Any] ?? [:]
             guard let collection = fields["collection"].map({ evaluate($0, locals: locals, scope: scope) }),
                   let indexExpression = fields["index"] else { return NSNull() }
@@ -1489,7 +1837,7 @@ final class NexaDevStateStore: ObservableObject {
                 return values[stringify(evaluate(indexExpression, locals: locals, scope: scope))] ?? NSNull()
             }
             return NSNull()
-        case "Member":
+        case NexaDevExprKind.member:
             let fields = payload as? [String: Any] ?? [:]
             guard let base = fields["base"], let name = fields["name"] as? String else { return NSNull() }
             let value = evaluate(base, locals: locals, scope: scope)
@@ -1527,6 +1875,9 @@ final class NexaDevStateStore: ObservableObject {
             if let instance = value as? NexaDevUserClassInstance {
                 return instance.fields[name] ?? NSNull()
             }
+            if let record = value as? NexaDevStructRecord {
+                return record.value(for: name) ?? NSNull()
+            }
             if let row = value as? NexaDevDynamicRow {
                 return row.fields[name] ?? NSNull()
             }
@@ -1557,7 +1908,7 @@ final class NexaDevStateStore: ObservableObject {
                 if pair.indices.contains(position) { return pair[position] }
             }
             return NSNull()
-        case "Range":
+        case NexaDevExprKind.range:
             let fields = payload as? [String: Any] ?? [:]
             guard let startExpr = fields["start"], let endExpr = fields["end"] else { return [Int]() }
             let start = number(evaluate(startExpr, locals: locals, scope: scope))
@@ -1567,45 +1918,45 @@ final class NexaDevStateStore: ObservableObject {
             guard start.isFinite, end.isFinite, abs(end - start) < 100_000 else { return [Int]() }
             let boundary = Int(end) + ((inclusive && end >= start) ? 1 : 0)
             return Array(stride(from: Int(start), to: boundary, by: step))
-        case "Null": return NSNull()
+        case NexaDevExprKind.nullValue: return NSNull()
         // A byte buffer crosses the hot-reload boundary as base64 text, which
         // is the one representation both dev runtimes agree on.
-        case "BytesFromText":
+        case NexaDevExprKind.bytesFromText:
             let text = evaluate((payload as? [String: Any])?["text"] ?? NSNull(), locals: locals, scope: scope)
             return Data((text as? String ?? "").utf8).base64EncodedString()
-        case "BytesFromArray":
+        case NexaDevExprKind.bytesFromArray:
             let values = evaluate((payload as? [String: Any])?["values"] ?? NSNull(), locals: locals, scope: scope)
             let bytes = (values as? [Any] ?? []).map { value in
                 UInt8(truncatingIfNeeded: Int64(stringify(value)) ?? 0)
             }
             return Data(bytes).base64EncodedString()
-        case "BytesCount":
+        case NexaDevExprKind.bytesCount:
             let bytes = evaluate((payload as? [String: Any])?["bytes"] ?? NSNull(), locals: locals, scope: scope)
             guard let text = bytes as? String, let data = Data(base64Encoded: text) else { return 0 }
             return data.count
-        case "TimeCall":
+        case NexaDevExprKind.timeCall:
             return evaluateTimeCall(payload as? [String: Any], locals: locals, scope: scope)
-        case "LogCall":
+        case NexaDevExprKind.logCall:
             let logCall = payload as? [String: Any] ?? [:]
             let message = stringify(logCall["message"].map { evaluate($0, locals: locals, scope: scope) } ?? NSNull())
             let severity = logCall["method"] as? String ?? "Info"
             NSLog("[Nexa][%@] %@", severity.uppercased(), message)
             return NSNull()
-        case "Coalesce":
+        case NexaDevExprKind.coalesce:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 2 else { return NSNull() }
             let value = evaluate(parts[0], locals: locals, scope: scope)
             return value is NSNull ? evaluate(parts[1], locals: locals, scope: scope) : value
-        case "ResultOk", "ResultErr":
-            let key = kind == "ResultOk" ? "value" : "error"
+        case NexaDevExprKind.resultOk, NexaDevExprKind.resultErr:
+            let key = kind == NexaDevExprKind.resultOk ? "value" : "error"
             let field = payload as? [String: Any] ?? [:]
-            return [kind == "ResultOk" ? "Ok" : "Err": field[key].map { evaluate($0, locals: locals, scope: scope) } ?? NSNull()]
-        case "Try":
+            return [kind == NexaDevExprKind.resultOk ? "Ok" : "Err": field[key].map { evaluate($0, locals: locals, scope: scope) } ?? NSNull()]
+        case NexaDevExprKind.tryExpr:
             let field = payload as? [String: Any] ?? [:]
             guard let expr = field["expr"] else { return NSNull() }
             let result = evaluate(expr, locals: locals, scope: scope)
             return (result as? [String: Any])?["Ok"] ?? NSNull()
-        case "Call":
+        case NexaDevExprKind.call:
             guard let call = payload as? [String: Any],
                   let name = call["name"] as? String else { return NSNull() }
             if call["is_constructor"] as? Bool == true,
@@ -1665,7 +2016,7 @@ final class NexaDevStateStore: ObservableObject {
             }
             guard let body = function["body"] else { return NSNull() }
             return evaluate(body, locals: functionScope, scope: scope)
-        case "NativeCall":
+        case NexaDevExprKind.nativeCall:
             guard let call = payload as? [String: Any] else { return NSNull() }
             if let namespace = call["namespace"] as? String,
                let className = namespace.stripPrefix("__NexaUserClass:") {
@@ -1676,7 +2027,7 @@ final class NexaDevStateStore: ObservableObject {
                 return invokeUserClassMethod(className, method: call["name"] as? String ?? "", receiver: receiver, arguments: arguments, locals: locals, scope: scope)
             }
             return invokeNativeSync(call, locals: locals, scope: scope)
-        case "PathJoin":
+        case NexaDevExprKind.pathJoin:
             guard let join = payload as? [String: Any] else { return NSNull() }
             return invokeNativeSync(
                 [
@@ -1690,7 +2041,7 @@ final class NexaDevStateStore: ObservableObject {
                 locals: locals,
                 scope: scope
             )
-        case "FileExists":
+        case NexaDevExprKind.fileExists:
             guard let file = payload as? [String: Any] else { return NSNull() }
             return invokeNativeSync(
                 [
@@ -1710,6 +2061,40 @@ final class NexaDevStateStore: ObservableObject {
         locals: [String: Any],
         scope: String
     ) async throws -> Any {
+        let cacheKey = sourceExpressionProgramKey(expression)
+        let program = cacheKey.flatMap { expressionPrograms[$0] }
+            ?? NexaDevExpressionProgram.compile(expression)
+        if let cacheKey, let program {
+            expressionPrograms[cacheKey] = program
+        }
+        if let program,
+           program.canEvaluateSynchronously(store: self, visitingFunctions: []),
+           let value = program.evaluateSynchronously(
+               store: self,
+               locals: NexaDevProgramLocals(parent: locals),
+               scope: scope
+           ) {
+            return value
+        }
+        return try await evaluateAsyncLegacy(expression, locals: locals, scope: scope)
+    }
+
+    private func sourceExpressionProgramKey(_ expression: Any) -> String? {
+        guard let tagged = expression as? [String: Any],
+              let fields = tagged[NexaDevExprKind.located] as? [String: Any],
+              let sourceFile = fields["source_file"] as? String,
+              let span = fields["source_span"] as? [String: Any],
+              let start = (span["start"] as? NSNumber)?.intValue,
+              let end = (span["end"] as? NSNumber)?.intValue
+        else { return nil }
+        return "__nexa_source_expr:\(sourceFile):\(start):\(end)"
+    }
+
+    private func evaluateAsyncLegacy(
+        _ expression: Any,
+        locals: [String: Any],
+        scope: String
+    ) async throws -> Any {
         if let unit = expression as? String {
             return evaluate(unit, locals: locals, scope: scope)
         }
@@ -1717,9 +2102,9 @@ final class NexaDevStateStore: ObservableObject {
             return NSNull()
         }
         switch kind {
-        case "EnumValue", "PluginEnumValue":
+        case NexaDevExprKind.enumValue, NexaDevExprKind.pluginEnumValue:
             return (payload as? [String: Any])?["case_name"] as? String ?? ""
-        case "PluginEnumConstructor":
+        case NexaDevExprKind.pluginEnumConstructor:
             let fields = payload as? [String: Any] ?? [:]
             var arguments: [Any] = []
             for argument in fields["arguments"] as? [Any] ?? [] {
@@ -1730,7 +2115,7 @@ final class NexaDevStateStore: ObservableObject {
                 "case_name": fields["case_name"] as? String ?? "",
                 "arguments": arguments,
             ]
-        case "PluginEnumOptionalConstructor":
+        case NexaDevExprKind.pluginEnumOptionalConstructor:
             let fields = payload as? [String: Any] ?? [:]
             let value = try await evaluateAsync(fields["value"] ?? NSNull(), locals: locals, scope: scope)
             let enumName = "\(fields["namespace"] as? String ?? "").\(fields["enum_name"] as? String ?? "")"
@@ -1738,14 +2123,18 @@ final class NexaDevStateStore: ObservableObject {
             let caseName = fields[isNull ? "null_case_name" : "case_name"] as? String ?? ""
             let arguments: [Any] = isNull ? [] : [value]
             return ["__nexaEnum": enumName, "case_name": caseName, "arguments": arguments]
-        case "This": return locals["this"] ?? NSNull()
-        case "State", "AnimatedState":
+        case NexaDevExprKind.thisValue: return locals["this"] ?? NSNull()
+        case NexaDevExprKind.state, NexaDevExprKind.animatedState:
             let parts = payload as? [Any] ?? []
             guard let name = parts.first as? String else { return NSNull() }
             return locals[name] ?? moduleValues[name] ?? value(name, scope: scope)
-        case "Await", "TryAwait":
+        case NexaDevExprKind.local:
+            let parts = payload as? [Any] ?? []
+            guard let name = parts.first as? String else { return NSNull() }
+            return locals[name] ?? NSNull()
+        case NexaDevExprKind.awaitExpr, NexaDevExprKind.tryAwait:
             return try await evaluateAsync(payload, locals: locals, scope: scope)
-        case "NavigationPushForResult":
+        case NexaDevExprKind.navigationPushForResult:
             let push = payload as? [String: Any] ?? [:]
             let destination = (push["destination"] as? NSNumber)?.intValue
                 ?? (push["destination"] as? Int)
@@ -1756,7 +2145,7 @@ final class NexaDevStateStore: ObservableObject {
                 locals: locals,
                 scope: scope
             )
-        case "TimeCall":
+        case NexaDevExprKind.timeCall:
             let call = payload as? [String: Any] ?? [:]
             let method = call["method"] as? String ?? ""
             var arguments: [Any] = []
@@ -1817,7 +2206,7 @@ final class NexaDevStateStore: ObservableObject {
                 return nexaDevFormatDuration(seconds)
             default: return NSNull()
             }
-        case "LogCall":
+        case NexaDevExprKind.logCall:
             let call = payload as? [String: Any] ?? [:]
             let message: String
             if let expression = call["message"] {
@@ -1828,10 +2217,10 @@ final class NexaDevStateStore: ObservableObject {
             let severity = (call["method"] as? String ?? "Info").uppercased()
             NSLog("[Nexa][%@] %@", severity, message)
             return NSNull()
-        case "Call":
+        case NexaDevExprKind.call:
             guard let call = payload as? [String: Any] else { return NSNull() }
             return try await invokeFunctionAsync(call, locals: locals, scope: scope)
-        case "Located":
+        case NexaDevExprKind.located:
             let fields = payload as? [String: Any] ?? [:]
             guard let sourceFile = fields["source_file"] as? String,
                   let sourceSpan = fields["source_span"] as? [String: Any],
@@ -1861,7 +2250,7 @@ final class NexaDevStateStore: ObservableObject {
                     underlying: error
                 )
             }
-        case "NativeCall":
+        case NexaDevExprKind.nativeCall:
             guard let call = payload as? [String: Any] else { return NSNull() }
             if let namespace = call["namespace"] as? String,
                let className = namespace.stripPrefix("__NexaUserClass:") {
@@ -1890,16 +2279,16 @@ final class NexaDevStateStore: ObservableObject {
                     return invokeUserClassMethod(className, method: call["name"] as? String ?? "", receiver: receiver, arguments: arguments, locals: locals, scope: scope)
             }
             return try await invokeNativeAsync(call, locals: locals, scope: scope)
-        case "NetworkFetch", "NetworkDownload":
+        case NexaDevExprKind.networkFetch, NexaDevExprKind.networkDownload:
             guard let fields = payload as? [String: Any] else { return NSNull() }
             let request: [String: Any]
-            if kind == "NetworkDownload" {
+            if kind == NexaDevExprKind.networkDownload {
                 guard let nested = fields["request"] as? [String: Any] else { return NSNull() }
                 request = nested
             } else {
                 request = fields
             }
-            let name = kind == "NetworkDownload" ? "download" : "fetch"
+            let name = kind == NexaDevExprKind.networkDownload ? "download" : "fetch"
             var networkArguments: [[Any]] = [
                 ["url", request["url"] ?? NSNull()],
                 ["method", request["method"] ?? NSNull()],
@@ -1910,7 +2299,7 @@ final class NexaDevStateStore: ObservableObject {
                 ["maxResponseBytes", request["max_response_bytes"] ?? NSNull()],
                 ["certificatePins", request["certificate_pins"] ?? NSNull()],
             ]
-            if kind == "NetworkDownload" {
+            if kind == NexaDevExprKind.networkDownload {
                 networkArguments.append(["destinationPath", fields["destination"] ?? NSNull()])
             }
             networkArguments.append(["body", request["body"] ?? NSNull()])
@@ -1919,7 +2308,7 @@ final class NexaDevStateStore: ObservableObject {
                 locals: locals,
                 scope: scope
             )
-        case "PathJoin":
+        case NexaDevExprKind.pathJoin:
             guard let join = payload as? [String: Any] else { return NSNull() }
             return try await invokeNativeAsync(
                 [
@@ -1933,19 +2322,19 @@ final class NexaDevStateStore: ObservableObject {
                 locals: locals,
                 scope: scope
             )
-        case "FileExists", "FileReadText", "FileReadBytes", "FileWriteText", "FileWriteBytes", "FileDelete":
+        case NexaDevExprKind.fileExists, NexaDevExprKind.fileReadText, NexaDevExprKind.fileReadBytes, NexaDevExprKind.fileWriteText, NexaDevExprKind.fileWriteBytes, NexaDevExprKind.fileDelete:
             guard let file = payload as? [String: Any] else { return NSNull() }
             let name: String
             switch kind {
-            case "FileExists": name = "exists"
-            case "FileReadText": name = "readText"
-            case "FileReadBytes": name = "readBytes"
-            case "FileWriteText": name = "writeText"
-            case "FileWriteBytes": name = "writeBytes"
+            case NexaDevExprKind.fileExists: name = "exists"
+            case NexaDevExprKind.fileReadText: name = "readText"
+            case NexaDevExprKind.fileReadBytes: name = "readBytes"
+            case NexaDevExprKind.fileWriteText: name = "writeText"
+            case NexaDevExprKind.fileWriteBytes: name = "writeBytes"
             default: name = "delete"
             }
             var fileArguments: [[Any]] = [["path", file["path"] ?? NSNull()]]
-            if kind == "FileWriteText" || kind == "FileWriteBytes" {
+            if kind == NexaDevExprKind.fileWriteText || kind == NexaDevExprKind.fileWriteBytes {
                 fileArguments.append(["contents", file["contents"] ?? NSNull()])
             }
             return try await invokeNativeAsync(
@@ -1953,7 +2342,7 @@ final class NexaDevStateStore: ObservableObject {
                 locals: locals,
                 scope: scope
             )
-        case "PermissionOp":
+        case NexaDevExprKind.permissionOp:
             guard let operation = payload as? [String: Any],
                   let permission = operation["permission"]
             else { return NSNull() }
@@ -1977,7 +2366,7 @@ final class NexaDevStateStore: ObservableObject {
                 locals: locals,
                 scope: scope
             )
-        case "Member":
+        case NexaDevExprKind.member:
             guard let member = payload as? [String: Any],
                   let base = member["base"],
                   let name = member["name"] as? String
@@ -2017,6 +2406,9 @@ final class NexaDevStateStore: ObservableObject {
             if let instance = value as? NexaDevUserClassInstance {
                 return instance.fields[name] ?? NSNull()
             }
+            if let record = value as? NexaDevStructRecord {
+                return record.value(for: name) ?? NSNull()
+            }
             if let row = value as? NexaDevDynamicRow {
                 return row.fields[name] ?? NSNull()
             }
@@ -2049,24 +2441,24 @@ final class NexaDevStateStore: ObservableObject {
                 if tuple.indices.contains(position) { return tuple[position] }
             }
             return NSNull()
-        case "Array", "Set":
+        case NexaDevExprKind.array, NexaDevExprKind.set:
             let entries = payload as? [Any] ?? []
             var values: [Any] = []
             for entry in entries {
                 values.append(try await evaluateAsync(entry, locals: locals, scope: scope))
             }
-            if kind == "Set" { return Set(values.map(NexaDevHashableValue.init)) }
+            if kind == NexaDevExprKind.set { return Set(values.map(NexaDevHashableValue.init)) }
             return values
-        case "Pair", "Triple":
+        case NexaDevExprKind.pair, NexaDevExprKind.triple:
             let entries = payload as? [Any] ?? []
             var values: [Any] = []
             for entry in entries {
                 values.append(try await evaluateAsync(entry, locals: locals, scope: scope))
             }
-            let required = kind == "Pair" ? 2 : 3
+            let required = kind == NexaDevExprKind.pair ? 2 : 3
             guard values.count >= required else { return Array(repeating: NSNull(), count: required) }
             return Array(values.prefix(required))
-        case "Map":
+        case NexaDevExprKind.map:
             let entries = payload as? [[Any]] ?? []
             var values: [String: Any] = [:]
             for pair in entries where pair.count >= 2 {
@@ -2075,7 +2467,7 @@ final class NexaDevStateStore: ObservableObject {
                 values[stringify(key)] = value
             }
             return values
-        case "Add":
+        case NexaDevExprKind.add:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 2 else { return 0 }
             let left = try await evaluateAsync(parts[0], locals: locals, scope: scope)
@@ -2083,12 +2475,12 @@ final class NexaDevStateStore: ObservableObject {
             if let left = left as? String, let right = right as? String { return left + right }
             let sum = number(left) + number(right)
             return sum.rounded() == sum ? Int64(sum) as Any : sum as Any
-        case "Concat":
+        case NexaDevExprKind.concat:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 2 else { return "" }
             return stringify(try await evaluateAsync(parts[0], locals: locals, scope: scope))
                 + stringify(try await evaluateAsync(parts[1], locals: locals, scope: scope))
-        case "Arithmetic":
+        case NexaDevExprKind.arithmetic:
             guard let fields = payload as? [String: Any],
                   let leftExpression = fields["left"], let rightExpression = fields["right"]
             else { return NSNull() }
@@ -2098,7 +2490,7 @@ final class NexaDevStateStore: ObservableObject {
                 try await evaluateAsync(rightExpression, locals: locals, scope: scope),
                 type: fields["ty"] as? String ?? "Int32"
             )
-        case "Negate":
+        case NexaDevExprKind.negate:
             guard let fields = payload as? [String: Any],
                   let valueExpression = fields["value"]
             else { return NSNull() }
@@ -2109,9 +2501,9 @@ final class NexaDevStateStore: ObservableObject {
                 try await evaluateAsync(valueExpression, locals: locals, scope: scope),
                 type: type
             )
-        case "Not":
+        case NexaDevExprKind.not:
             return !truthy(try await evaluateAsync(payload, locals: locals, scope: scope))
-        case "Binary":
+        case NexaDevExprKind.binary:
             guard let binary = payload as? [String: Any],
                   let op = binary["op"] as? String,
                   let leftExpression = binary["left"],
@@ -2122,7 +2514,7 @@ final class NexaDevStateStore: ObservableObject {
             if op == "Or", truthy(left) { return true }
             let right = try await evaluateAsync(rightExpression, locals: locals, scope: scope)
             return compare(op, left, right)
-        case "Interpolation":
+        case NexaDevExprKind.interpolation:
             var result = ""
             for rawPart in payload as? [Any] ?? [] {
                 guard let part = rawPart as? [String: Any], let (partKind, partValue) = part.first else { continue }
@@ -2133,7 +2525,7 @@ final class NexaDevStateStore: ObservableObject {
                 }
             }
             return result
-        case "Index":
+        case NexaDevExprKind.index:
             guard let fields = payload as? [String: Any],
                   let collectionExpression = fields["collection"],
                   let indexExpression = fields["index"]
@@ -2144,7 +2536,7 @@ final class NexaDevStateStore: ObservableObject {
             if let values = collection as? [Any], values.indices.contains(index) { return values[index] }
             if let values = collection as? [String: Any] { return values[stringify(indexValue)] ?? NSNull() }
             return NSNull()
-        case "Range":
+        case NexaDevExprKind.range:
             guard let fields = payload as? [String: Any],
                   let startExpression = fields["start"],
                   let endExpression = fields["end"]
@@ -2163,7 +2555,7 @@ final class NexaDevStateStore: ObservableObject {
             let boundary = endValue + ((inclusive && endValue >= startValue) ? 1 : 0)
             guard startValue != boundary else { return [Int]() }
             return Array(stride(from: startValue, to: boundary, by: startValue <= endValue ? strideValue : -strideValue))
-        case "Contains":
+        case NexaDevExprKind.contains:
             guard let fields = payload as? [String: Any],
                   let valueExpression = fields["value"],
                   let collectionExpression = fields["collection"]
@@ -2171,20 +2563,54 @@ final class NexaDevStateStore: ObservableObject {
             let value = try await evaluateAsync(valueExpression, locals: locals, scope: scope)
             let collection = try await evaluateAsync(collectionExpression, locals: locals, scope: scope)
             return contains(value, in: collection)
-        case "CollectionTransform":
+        case NexaDevExprKind.collectionTransform:
             guard let fields = payload as? [String: Any],
                   let collectionExpression = fields["collection"]
             else { return [Any]() }
             let collectionValue = try await evaluateAsync(collectionExpression, locals: locals, scope: scope)
-            let setItems = NexaDevValueCodec.asSet(collectionValue)?
-                .sorted { $0.stableOrderKey < $1.stableOrderKey }
-                .map(\.value) ?? []
-            let items = collectionValue as? [Any] ?? setItems
-            let closureObject = (fields["closure"] as? [String: Any])?["Closure"] as? [String: Any] ?? [:]
+            let items: [Any]
+            if let arrayItems = collectionValue as? [Any] {
+                items = arrayItems
+            } else {
+                items = NexaDevValueCodec.asSet(collectionValue)?
+                    .sorted { $0.stableOrderKey < $1.stableOrderKey }
+                    .map(\.value) ?? []
+            }
+            let closureObject = (fields["closure"] as? [String: Any])?[NexaDevExprKind.closure] as? [String: Any] ?? [:]
             let parameters = closureObject["parameters"] as? [String] ?? []
             let body = closureObject["body"] ?? NSNull()
+            var closureSlots: [String: Int] = [:]
+            closureSlots.reserveCapacity(parameters.count)
+            for (slot, parameter) in parameters.enumerated() {
+                closureSlots[parameter] = slot
+            }
+            let bodyProgram = NexaDevExpressionProgram.compile(body, slots: closureSlots)
+            let bodyRunsSynchronously = bodyProgram?.canEvaluateSynchronously(
+                store: self,
+                visitingFunctions: []
+            ) ?? false
+            let closureFrame = bodyProgram.map {
+                _ in NexaDevProgramLocals(parent: locals, slots: closureSlots, capacity: parameters.count)
+            }
+            var closureLocals = locals
             func apply(_ item: Any, accumulator: Any? = nil) async throws -> Any {
-                var closureLocals = locals
+                if let bodyProgram, let closureFrame {
+                    if parameters.count > 1, let accumulator {
+                        closureFrame.bind(0, accumulator)
+                        closureFrame.bind(1, item)
+                    } else if !parameters.isEmpty {
+                        closureFrame.bind(0, item)
+                    }
+                    if bodyRunsSynchronously,
+                       let value = bodyProgram.evaluateSynchronously(
+                           store: self,
+                           locals: closureFrame,
+                           scope: scope
+                       ) {
+                        return value
+                    }
+                    return try await bodyProgram.evaluate(store: self, locals: closureFrame, scope: scope)
+                }
                 if parameters.count > 1, let accumulator {
                     closureLocals[parameters[0]] = accumulator
                     closureLocals[parameters[1]] = item
@@ -2194,8 +2620,9 @@ final class NexaDevStateStore: ObservableObject {
                 return try await evaluateAsync(body, locals: closureLocals, scope: scope)
             }
             switch fields["operation"] as? String {
-            case "Map":
+            case NexaDevExprKind.map:
                 var mapped: [Any] = []
+                mapped.reserveCapacity(items.count)
                 for item in items { mapped.append(try await apply(item)) }
                 return mapped
             case "FlatMap":
@@ -2243,7 +2670,7 @@ final class NexaDevStateStore: ObservableObject {
                 return groups
             default: return items
             }
-        case "CollectionUtility":
+        case NexaDevExprKind.collectionUtility:
             guard let fields = payload as? [String: Any],
                   let collectionExpression = fields["collection"],
                   let values = try await evaluateAsync(collectionExpression, locals: locals, scope: scope) as? [Any]
@@ -2264,35 +2691,35 @@ final class NexaDevStateStore: ObservableObject {
                 return Array(values[lower..<upper])
             default: return [Any]()
             }
-        case "BytesFromText":
+        case NexaDevExprKind.bytesFromText:
             let text = try await evaluateAsync((payload as? [String: Any])?["text"] ?? NSNull(), locals: locals, scope: scope)
             return Data((text as? String ?? "").utf8).base64EncodedString()
-        case "BytesFromArray":
+        case NexaDevExprKind.bytesFromArray:
             let values = try await evaluateAsync((payload as? [String: Any])?["values"] ?? NSNull(), locals: locals, scope: scope)
             let bytes = (values as? [Any] ?? []).map { UInt8(truncatingIfNeeded: Int64(stringify($0)) ?? 0) }
             return Data(bytes).base64EncodedString()
-        case "BytesCount":
+        case NexaDevExprKind.bytesCount:
             let bytes = try await evaluateAsync((payload as? [String: Any])?["bytes"] ?? NSNull(), locals: locals, scope: scope)
             guard let text = bytes as? String, let data = Data(base64Encoded: text) else { return 0 }
             return data.count
-        case "Coalesce":
+        case NexaDevExprKind.coalesce:
             let parts = payload as? [Any] ?? []
             guard parts.count >= 2 else { return NSNull() }
             let value = try await evaluateAsync(parts[0], locals: locals, scope: scope)
             if value is NSNull { return try await evaluateAsync(parts[1], locals: locals, scope: scope) }
             return value
-        case "ResultOk", "ResultErr":
-            let key = kind == "ResultOk" ? "value" : "error"
+        case NexaDevExprKind.resultOk, NexaDevExprKind.resultErr:
+            let key = kind == NexaDevExprKind.resultOk ? "value" : "error"
             let fields = payload as? [String: Any] ?? [:]
             let value = try await evaluateAsync(fields[key] ?? NSNull(), locals: locals, scope: scope)
-            return [kind == "ResultOk" ? "Ok" : "Err": value]
-        case "Try":
+            return [kind == NexaDevExprKind.resultOk ? "Ok" : "Err": value]
+        case NexaDevExprKind.tryExpr:
             let fields = payload as? [String: Any] ?? [:]
             let value = try await evaluateAsync(fields["expr"] ?? NSNull(), locals: locals, scope: scope)
             return (value as? [String: Any])?["Ok"] ?? NSNull()
-        case "IsRegularWidth", "IsCompactWidth", "IsRegularHeight", "IsCompactHeight":
+        case NexaDevExprKind.isRegularWidth, NexaDevExprKind.isCompactWidth, NexaDevExprKind.isRegularHeight, NexaDevExprKind.isCompactHeight:
             return evaluate(expression, locals: locals, scope: scope)
-        case "Conditional":
+        case NexaDevExprKind.conditional:
             guard let fields = payload as? [String: Any],
                   let conditionExpression = fields["condition"]
             else { return NSNull() }
@@ -2300,6 +2727,21 @@ final class NexaDevStateStore: ObservableObject {
             let branch = truthy(condition) ? fields["then_value"] : fields["else_value"]
             guard let branch else { return NSNull() }
             return try await evaluateAsync(branch, locals: locals, scope: scope)
+        case NexaDevExprKind.selection:
+            let fields = payload as? [String: Any] ?? [:]
+            guard let selectorExpression = fields["value"] else { return NSNull() }
+            let selector = try await evaluateAsync(selectorExpression, locals: locals, scope: scope)
+            for selectionCase in fields["cases"] as? [[String: Any]] ?? [] {
+                guard let caseExpression = selectionCase["value"],
+                      let result = selectionCase["result"]
+                else { continue }
+                let candidate = try await evaluateAsync(caseExpression, locals: locals, scope: scope)
+                if compare("Equal", selector, candidate) {
+                    return try await evaluateAsync(result, locals: locals, scope: scope)
+                }
+            }
+            guard let fallback = fields["else_value"] else { return NSNull() }
+            return try await evaluateAsync(fallback, locals: locals, scope: scope)
         default:
             return evaluate(expression, locals: locals, scope: scope)
         }
@@ -2347,13 +2789,35 @@ final class NexaDevStateStore: ObservableObject {
             }
             return makeUserClassInstance(classType, arguments: arguments, scope: scope)
         }
-        guard let name = call["name"] as? String,
-              let function = functions[name],
-              activeFunctions.insert(name).inserted
-        else { return NSNull() }
+        guard let name = call["name"] as? String, let function = functions[name] else { return NSNull() }
+        let arguments = call["arguments"] as? [Any] ?? []
+        if let program = compiledFunctionProgram(named: name), program.parameters.count == arguments.count {
+            var values: [Any] = []
+            values.reserveCapacity(arguments.count)
+            for argument in arguments {
+                values.append(try await evaluateAsync(argument, locals: locals, scope: scope))
+            }
+            let parent = NexaDevProgramLocals(parent: locals)
+            if program.canInvokeSynchronously(store: self, visitingFunctions: [name]),
+               let value = invokeProgramFunctionSynchronously(
+                   name,
+                   arguments: values,
+                   parent: parent,
+                   scope: scope
+               ) {
+                return value
+            }
+            return try await invokeProgramFunction(
+                name,
+                arguments: values,
+                call: call,
+                locals: parent,
+                scope: scope
+            )
+        }
+        guard activeFunctions.insert(name).inserted else { return NSNull() }
         defer { activeFunctions.remove(name) }
         let parameters = function["parameters"] as? [[String: Any]] ?? []
-        let arguments = call["arguments"] as? [Any] ?? []
         guard parameters.count == arguments.count else { return NSNull() }
         var functionScope = locals
         for (parameter, argument) in zip(parameters, arguments) {
@@ -2386,7 +2850,7 @@ final class NexaDevStateStore: ObservableObject {
         case "LessEqual": return number(lhs) <= number(rhs)
         case "Greater": return number(lhs) > number(rhs)
         case "GreaterEqual": return number(lhs) >= number(rhs)
-        case "Contains": return contains(lhs, in: rhs)
+        case NexaDevExprKind.contains: return contains(lhs, in: rhs)
         default: return false
         }
     }
@@ -2407,7 +2871,7 @@ final class NexaDevStateStore: ObservableObject {
     }
 
     func number(_ value: Any) -> Double {
-        if let number = value as? NSNumber { return number.doubleValue }
+        if let number = nexaDevNumericDouble(value) { return number }
         if let text = value as? String { return Double(text) ?? 0 }
         return 0
     }
@@ -2424,6 +2888,7 @@ final class NexaDevStateStore: ObservableObject {
             let left = Float(number(lhs))
             let right = Float(number(rhs))
             switch op {
+            case NexaDevExprKind.add: return left + right
             case "Subtract": return left - right
             case "Multiply": return left * right
             case "Divide": return left / right
@@ -2435,6 +2900,7 @@ final class NexaDevStateStore: ObservableObject {
             let left = number(lhs)
             let right = number(rhs)
             switch op {
+            case NexaDevExprKind.add: return left + right
             case "Subtract": return left - right
             case "Multiply": return left * right
             case "Divide": return left / right
@@ -2447,6 +2913,7 @@ final class NexaDevStateStore: ObservableObject {
             let right = unsignedInteger(rhs)
             let result: UInt64
             switch op {
+            case NexaDevExprKind.add: result = left &+ right
             case "Subtract": result = left &- right
             case "Multiply": result = left &* right
             case "Divide": result = right == 0 ? 0 : left / right
@@ -2464,6 +2931,7 @@ final class NexaDevStateStore: ObservableObject {
         let right = signedInteger(rhs)
         let result: Int64
         switch op {
+        case NexaDevExprKind.add: result = left &+ right
         case "Subtract": result = left &- right
         case "Multiply": result = left &* right
         case "Divide":

@@ -120,11 +120,11 @@ pub struct SafeAreaInsetPlan {
     pub scroll_owner: ScrollOwnerResolution,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScrollHeaderPlan {
     pub behavior: ScrollHeaderBehavior,
     /// Used by collapsing headers; measured in platform-independent logical units.
-    pub collapsed_height: Option<f32>,
+    pub collapsed_height: Option<crate::NumberExpression>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

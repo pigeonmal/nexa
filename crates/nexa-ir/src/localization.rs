@@ -267,7 +267,14 @@ pub fn extract(module: &Module) -> BTreeMap<String, TextEntry> {
             &mut |node| {
                 if let crate::Node::AppBottomBar { tabs, .. } = node {
                     for tab in tabs {
-                        insert_text(&mut entries, tab.label.clone(), tab.comment.clone());
+                        match &tab.label {
+                            crate::StringExpression::Static(text) => {
+                                insert_text(&mut entries, text.clone(), tab.comment.clone());
+                            }
+                            crate::StringExpression::Dynamic(expr) => {
+                                insert_localized_expression(&mut entries, expr);
+                            }
+                        }
                         if let Some(nav_title) = &tab.navigation_title {
                             for expr in [
                                 nav_title.title.as_ref(),

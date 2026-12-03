@@ -7,6 +7,7 @@ use nexa_dev_protocol::{
 fn client_hello_round_trips_with_the_session_token() {
     let message = ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
+        dev_ir_format_version: Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION),
         session_token: "ephemeral-session-secret".to_owned(),
         target: TargetPlatform::Ios,
         capabilities: None,
@@ -22,6 +23,7 @@ fn client_hello_round_trips_with_the_session_token() {
 fn client_hello_with_host_capabilities_round_trips() {
     let message = ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
+        dev_ir_format_version: Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION),
         session_token: "ephemeral-session-secret".to_owned(),
         target: TargetPlatform::Android,
         capabilities: Some(nexa_dev_protocol::NativeHostCapabilities {

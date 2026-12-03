@@ -23,6 +23,8 @@ CARGO_TARGET_DIR=/tmp/nexa-verification-target cargo test -p nexa-cli --test dep
 
 | Generator Schema | Architectural Change / IR Lowering |
 |---|---|
+| `build-v568` | Shares a factored `when` selector across typed properties and versions the Dev IR accordingly. |
+| `build-v567` | Supports dynamic Shape fills and factors structurally identical `when` branches into shared native views. |
 | `build-v566` | Applies native Shape offsets outside Compose size and background modifiers so the rendered shape moves with its layout node. |
 | `build-v565` | Adds typed Shape offsets in both AOT backends and DevRuntimes, enabling one positioned native shape per repeated item. |
 | `build-v564` | Subsets AOT icon font resources and lowers one-layer SVG icons to a single native glyph. |

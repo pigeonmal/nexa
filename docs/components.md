@@ -137,12 +137,30 @@ app WelcomeIndicator {
 | `shape` | `Capsule \| Circle \| Rounded(radius: Float64)` | Yes | — | `Circle` centers a circle within the requested frame. `Capsule` rounds the ends of the full frame. `Rounded` uses a logical-point radius. |
 | `width` | `Float64` | Yes | — | Frame width in logical units. Accepts a numeric expression. |
 | `height` | `Float64` | Yes | — | Frame height in logical units. Accepts a numeric expression. |
-| `fill` | `Color` | Yes | — | Static or adaptive fill color. |
+| `fill` | Static `Color` or `String` expression | Yes | — | A color literal or theme token is resolved at compile time. A dynamic expression must have type `String` and return `#RRGGBB` or `#RRGGBBAA`; ternaries and functions returning those hex strings are supported. |
 | `offsetX` | `Float64` | No | `0` | Physical horizontal displacement from the parent's start edge. Affects placement without changing the shape's layout size. |
 | `offsetY` | `Float64` | No | `0` | Vertical displacement from the parent's top edge. Affects placement without changing the shape's layout size. |
 | `animation` | Animation specification | No | No Shape animation | Animates changes to expression-driven dimensions with the authored timing. |
 
 `Shape` has no child block or component-specific dot modifiers. SwiftUI receives a concrete `Capsule`, `Circle`, or `RoundedRectangle`. Compose paints the matching outline inside the measured frame. Without a Shape animation, parent animation behavior follows the native platform.
+
+For a color that changes with state, keep the same native shape and calculate
+only its fill:
+
+```nx
+app DeliveryStatusDot {
+    state isDelivered: Bool = false
+
+    body {
+        Shape(
+            shape: Circle,
+            width: 12,
+            height: 12,
+            fill: isDelivered ? "#16A34A" : "#D97706"
+        )
+    }
+}
+```
 
 ### Spacer
 

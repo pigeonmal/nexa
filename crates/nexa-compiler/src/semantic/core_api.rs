@@ -148,6 +148,10 @@ impl ApiEffect {
             Self::TaskScheduling => "suspends the current foreground task",
         }
     }
+
+    pub(crate) const fn is_pure_sync_value(self) -> bool {
+        matches!(self, Self::Pure | Self::Environment | Self::Crypto)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -41,25 +41,29 @@ pub(super) fn lower_bottom_sheet_component(
     }
     let content_padding = args
         .remove("contentPadding")
-        .map(|value| number_value(&value, "BottomSheet contentPadding"))
+        .map(|value| {
+            super::super::properties::lower_number_property(
+                value,
+                "BottomSheet contentPadding",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
         .transpose()?
-        .unwrap_or(0.0);
-    if !content_padding.is_finite() || content_padding < 0.0 {
-        return Err(CompileError::new(
-            span,
-            "BottomSheet contentPadding must be a finite non-negative number",
-        ));
-    }
+        .unwrap_or(NumberExpression::Static(0.0));
     let corner_radius = args
         .remove("cornerRadius")
-        .map(|value| number_value(&value, "BottomSheet cornerRadius"))
+        .map(|value| {
+            super::super::properties::lower_number_property(
+                value,
+                "BottomSheet cornerRadius",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
-    if corner_radius.is_some_and(|radius| !radius.is_finite() || radius < 0.0) {
-        return Err(CompileError::new(
-            span,
-            "BottomSheet cornerRadius must be a finite non-negative number",
-        ));
-    }
     let content_sized = optional_bool(
         args.remove("contentSized"),
         false,
@@ -127,6 +131,13 @@ pub(super) fn lower_bottom_sheet_component(
     };
     let sheet_cx = cx.with_navigation(true, cx.allow_navigation_back);
     let lowered_children = lower_nodes(children, &sheet_cx)?;
+    let lower_sheet_bool = |expr: Option<ast::Expr>, default: bool, field: &str| {
+        expr.map(|value| {
+            super::super::properties::lower_bool_property(value, field, &cx.exprs(false))
+        })
+        .transpose()
+        .map(|value| value.unwrap_or(nexa_ir::BoolExpression::Static(default)))
+    };
     Ok(Node::BottomSheet {
         component_ref,
         is_presented,
@@ -135,18 +146,18 @@ pub(super) fn lower_bottom_sheet_component(
         corner_radius,
         detents,
         initial_detent,
-        show_drag_indicator: optional_bool(
+        show_drag_indicator: lower_sheet_bool(
             show_drag_indicator,
             true,
             "BottomSheet showDragIndicator",
         )?,
-        allows_dismissal: optional_bool(allows_dismissal, true, "BottomSheet allowsDismissal")?,
-        allows_background_interaction: optional_bool(
+        allows_dismissal: lower_sheet_bool(allows_dismissal, true, "BottomSheet allowsDismissal")?,
+        allows_background_interaction: lower_sheet_bool(
             allows_background_interaction,
             false,
             "BottomSheet allowsBackgroundInteraction",
         )?,
-        should_dismiss_on_back_press: optional_bool(
+        should_dismiss_on_back_press: lower_sheet_bool(
             should_dismiss_on_back_press,
             true,
             "BottomSheet shouldDismissOnBackPress",

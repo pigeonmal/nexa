@@ -1,11 +1,11 @@
 use nexa_diagnostics::{CompileError, Span};
 use nexa_ir::{
-    Alignment, AnimationEasing, AnimationSpec, Color, ColorValue, Dimension, EdgeInsets, Expr,
-    HorizontalArrangement, NumericType, Type, ViewEffects, ViewShadow, ViewStyle,
+    Alignment, AnimationEasing, AnimationSpec, Color, ColorExpression, ColorValue, Dimension,
+    EdgeInsets, HorizontalArrangement, NumberExpression, ViewEffects, ViewShadow, ViewStyle,
 };
 use nexa_syntax::ast;
 
-use super::{context::ExprContext, expressions::lower_expr, themes::ThemeSymbols};
+use super::{context::ExprContext, themes::ThemeSymbols};
 use crate::{Target, optimize::normalize_view_effects};
 
 pub(super) fn lower_style(
@@ -20,98 +20,138 @@ pub(super) fn lower_style(
     let max_width_span = style.max_width.as_ref().map(ast::Expr::span);
     let min_height_span = style.min_height.as_ref().map(ast::Expr::span);
     let max_height_span = style.max_height.as_ref().map(ast::Expr::span);
-    let width = optional_layout_dimension(style.width, "width", DimensionAxis::Width)?;
-    let height = optional_layout_dimension(style.height, "height", DimensionAxis::Height)?;
-    let min_width = optional_layout_dimension(style.min_width, "minWidth", DimensionAxis::Width)?;
-    let max_width = optional_layout_dimension(style.max_width, "maxWidth", DimensionAxis::Width)?;
-    let min_height =
-        optional_layout_dimension(style.min_height, "minHeight", DimensionAxis::Height)?;
-    let max_height =
-        optional_layout_dimension(style.max_height, "maxHeight", DimensionAxis::Height)?;
+    let width = style
+        .width
+        .map(|expr| {
+            super::properties::lower_dimension_property(
+                expr,
+                "width",
+                DimensionAxis::Width,
+                expr_context,
+            )
+        })
+        .transpose()?;
+    let height = style
+        .height
+        .map(|expr| {
+            super::properties::lower_dimension_property(
+                expr,
+                "height",
+                DimensionAxis::Height,
+                expr_context,
+            )
+        })
+        .transpose()?;
+    let min_width = style
+        .min_width
+        .map(|expr| {
+            super::properties::lower_dimension_property(
+                expr,
+                "minWidth",
+                DimensionAxis::Width,
+                expr_context,
+            )
+        })
+        .transpose()?;
+    let max_width = style
+        .max_width
+        .map(|expr| {
+            super::properties::lower_dimension_property(
+                expr,
+                "maxWidth",
+                DimensionAxis::Width,
+                expr_context,
+            )
+        })
+        .transpose()?;
+    let min_height = style
+        .min_height
+        .map(|expr| {
+            super::properties::lower_dimension_property(
+                expr,
+                "minHeight",
+                DimensionAxis::Height,
+                expr_context,
+            )
+        })
+        .transpose()?;
+    let max_height = style
+        .max_height
+        .map(|expr| {
+            super::properties::lower_dimension_property(
+                expr,
+                "maxHeight",
+                DimensionAxis::Height,
+                expr_context,
+            )
+        })
+        .transpose()?;
     validate_layout_bounds(
-        min_width,
-        max_width,
+        min_width.as_ref().and_then(|dim| dim.as_static().copied()),
+        max_width.as_ref().and_then(|dim| dim.as_static().copied()),
         min_width_span.or(max_width_span).unwrap_or_default(),
         "minWidth",
         "maxWidth",
     )?;
     validate_layout_bounds(
-        min_height,
-        max_height,
+        min_height.as_ref().and_then(|dim| dim.as_static().copied()),
+        max_height.as_ref().and_then(|dim| dim.as_static().copied()),
         min_height_span.or(max_height_span).unwrap_or_default(),
         "minHeight",
         "maxHeight",
     )?;
     validate_fixed_layout_dimension_bounds(
-        width,
-        min_width,
-        max_width,
+        width.as_ref().and_then(|dim| dim.as_static().copied()),
+        min_width.as_ref().and_then(|dim| dim.as_static().copied()),
+        max_width.as_ref().and_then(|dim| dim.as_static().copied()),
         width_span.unwrap_or_default(),
         "width",
         "minWidth",
         "maxWidth",
     )?;
     validate_fixed_layout_dimension_bounds(
-        height,
-        min_height,
-        max_height,
+        height.as_ref().and_then(|dim| dim.as_static().copied()),
+        min_height.as_ref().and_then(|dim| dim.as_static().copied()),
+        max_height.as_ref().and_then(|dim| dim.as_static().copied()),
         height_span.unwrap_or_default(),
         "height",
         "minHeight",
         "maxHeight",
     )?;
-    let dynamic_corner_radius = style.corner_radius.as_ref().is_some_and(|expr| {
-        !matches!(
-            expr,
-            ast::Expr::Number(_, _) | ast::Expr::Negate(_, _) | ast::Expr::ThemeToken(_, _)
-        )
-    });
-    let corner_radius_expression = if dynamic_corner_radius {
-        style
-            .corner_radius
-            .clone()
-            .map(|expr| {
-                lower_expr(
-                    &expr,
-                    Some(&Type::Numeric(NumericType::Float64)),
-                    expr_context,
-                )
-                .map(Box::new)
-            })
-            .transpose()?
-    } else {
-        None
+    let lower_radius = |expr: Option<ast::Expr>,
+                        field: &str|
+     -> Result<Option<NumberExpression>, CompileError> {
+        expr.map(|expr| match expr {
+            ast::Expr::ThemeToken(name, span) => themes
+                .metric(&name, span, ast::ThemeTokenKind::Radius, field)
+                .map(NumberExpression::Static),
+            other => {
+                super::properties::lower_number_property(other, field, false, None, expr_context)
+            }
+        })
+        .transpose()
     };
-    let corner_radius = if dynamic_corner_radius {
-        None
-    } else {
-        optional_dimension(
-            style.corner_radius,
-            "cornerRadius",
-            Some(ast::ThemeTokenKind::Radius),
-            themes,
-        )?
-    };
-    let corner_radius_bottom = optional_dimension(
-        style.corner_radius_bottom,
-        "cornerRadiusBottom",
-        Some(ast::ThemeTokenKind::Radius),
-        themes,
-    )?;
+    let corner_radius = lower_radius(style.corner_radius, "cornerRadius")?;
+    let corner_radius_bottom = lower_radius(style.corner_radius_bottom, "cornerRadiusBottom")?;
     let border_color_span = style.border_color.as_ref().map(ast::Expr::span);
     let border_width_span = style.border_width.as_ref().map(ast::Expr::span);
     let border_color = style
         .border_color
-        .map(|color| parse_color(color, themes, "borderColor"))
+        .map(|color| lower_color_expression(color, "borderColor", themes, expr_context))
         .transpose()?;
-    let border_width = optional_dimension(style.border_width, "borderWidth", None, themes)?;
+    let border_width = style
+        .border_width
+        .map(|expr| {
+            super::properties::lower_number_property(expr, "borderWidth", false, None, expr_context)
+        })
+        .transpose()?;
     if border_color.is_some() != border_width.is_some() {
         return Err(CompileError::new(
             border_color_span.or(border_width_span).unwrap_or_default(),
             "borderColor and borderWidth must be provided together",
         ));
     }
-    let (opacity, opacity_expression) = lower_style_opacity(style.opacity, expr_context)?;
+    let opacity = lower_opacity_expression(style.opacity, expr_context)?;
     let mut effects = lower_view_effects(
         style.scale,
         style.scale_y,
@@ -125,7 +165,6 @@ pub(super) fn lower_style(
         themes,
         expr_context,
     )?;
-    effects.opacity_expression = opacity_expression;
     normalize_view_effects(&mut effects, target);
     let alignment = style.alignment.map(parse_alignment).transpose()?;
     let horizontal_arrangement = style
@@ -135,7 +174,7 @@ pub(super) fn lower_style(
     let animation = style.animation.map(parse_animation).transpose()?;
     let background = style
         .background
-        .map(|color| parse_color(color, themes, "background"))
+        .map(|color| lower_color_expression(color, "background", themes, expr_context))
         .transpose()?;
     Ok(ViewStyle {
         alignment,
@@ -148,7 +187,6 @@ pub(super) fn lower_style(
         max_height,
         background,
         corner_radius,
-        corner_radius_expression,
         corner_radius_bottom,
         border_color,
         border_width,
@@ -165,17 +203,7 @@ pub(super) enum DimensionAxis {
     Height,
 }
 
-pub(super) fn optional_layout_dimension(
-    expression: Option<ast::Expr>,
-    field: &str,
-    axis: DimensionAxis,
-) -> Result<Option<Dimension>, CompileError> {
-    expression
-        .map(|expression| layout_dimension(&expression, field, axis))
-        .transpose()
-}
-
-fn layout_dimension(
+pub(super) fn layout_dimension(
     expression: &ast::Expr,
     field: &str,
     axis: DimensionAxis,
@@ -354,27 +382,8 @@ pub(super) fn lower_edge_insets(
     themes: &ThemeSymbols,
     expr_context: &ExprContext<'_>,
 ) -> Result<EdgeInsets, CompileError> {
-    let mut edges: [Option<Box<Expr>>; 4] = [None, None, None, None];
+    let mut edges: [Option<NumberExpression>; 4] = [None, None, None, None];
     match expression {
-        ast::Expr::Number(_, _) | ast::Expr::ThemeToken(_, _) => {
-            let value = match &expression {
-                ast::Expr::ThemeToken(name, span) => {
-                    let value = themes.metric(name, *span, ast::ThemeTokenKind::Spacing, field)?;
-                    Expr::Number {
-                        raw: value.to_string(),
-                        ty: NumericType::Float64,
-                    }
-                }
-                _ => lower_expr(
-                    &expression,
-                    Some(&Type::Numeric(NumericType::Float64)),
-                    expr_context,
-                )?,
-            };
-            for edge in &mut edges {
-                *edge = Some(Box::new(value.clone()));
-            }
-        }
         ast::Expr::CallNamed {
             name,
             type_arguments,
@@ -408,12 +417,21 @@ pub(super) fn lower_edge_insets(
                 let Some(value) = explicit.or_else(|| shorthand.cloned()) else {
                     continue;
                 };
-                let lowered = lower_expr(
-                    &value,
-                    Some(&Type::Numeric(NumericType::Float64)),
-                    expr_context,
-                )?;
-                edges[index] = Some(Box::new(lowered));
+                let lowered = match value {
+                    ast::Expr::ThemeToken(tok, tok_span) => {
+                        let resolved =
+                            themes.metric(&tok, tok_span, ast::ThemeTokenKind::Spacing, field)?;
+                        NumberExpression::Static(resolved)
+                    }
+                    other => super::properties::lower_number_property(
+                        other,
+                        field,
+                        false,
+                        None,
+                        expr_context,
+                    )?,
+                };
+                edges[index] = Some(lowered);
             }
             if let Some((unknown, value)) = arguments.into_iter().next() {
                 return Err(CompileError::new(
@@ -423,10 +441,23 @@ pub(super) fn lower_edge_insets(
             }
         }
         other => {
-            return Err(CompileError::new(
-                other.span(),
-                format!("`{field}` must be a number or `Insets(...)`"),
-            ));
+            let value = match other {
+                ast::Expr::ThemeToken(tok, tok_span) => {
+                    let resolved =
+                        themes.metric(&tok, tok_span, ast::ThemeTokenKind::Spacing, field)?;
+                    NumberExpression::Static(resolved)
+                }
+                expr => super::properties::lower_number_property(
+                    expr,
+                    field,
+                    false,
+                    None,
+                    expr_context,
+                )?,
+            };
+            for edge in &mut edges {
+                *edge = Some(value.clone());
+            }
         }
     }
     Ok(EdgeInsets {
@@ -437,36 +468,18 @@ pub(super) fn lower_edge_insets(
     })
 }
 
-fn lower_style_opacity(
+pub(super) fn lower_opacity_expression(
     expr: Option<ast::Expr>,
     expr_context: &ExprContext<'_>,
-) -> Result<(Option<f32>, Option<Box<Expr>>), CompileError> {
-    match expr {
-        Some(expr @ (ast::Expr::Number(_, _) | ast::Expr::Negate(_, _))) => {
-            Ok((lower_opacity(Some(expr))?, None))
-        }
-        Some(expr) => Ok((
-            None,
-            Some(Box::new(lower_expr(
-                &expr,
-                Some(&Type::Numeric(NumericType::Float64)),
-                expr_context,
-            )?)),
-        )),
-        None => Ok((None, None)),
-    }
-}
-
-pub(super) fn lower_opacity(expr: Option<ast::Expr>) -> Result<Option<f32>, CompileError> {
+) -> Result<Option<NumberExpression>, CompileError> {
     expr.map(|expr| {
-        let value = number_value(&expr, "opacity")?;
-        if !(0.0..=1.0).contains(&value) {
-            return Err(CompileError::new(
-                expr.span(),
-                "opacity must be between 0 and 1",
-            ));
-        }
-        Ok(value)
+        super::properties::lower_number_property(
+            expr,
+            "opacity",
+            false,
+            Some((0.0, 1.0, "opacity must be between 0 and 1")),
+            expr_context,
+        )
     })
     .transpose()
 }
@@ -485,61 +498,45 @@ pub(super) fn lower_view_effects(
     themes: &ThemeSymbols,
     expr_context: &ExprContext<'_>,
 ) -> Result<ViewEffects, CompileError> {
-    let (scale, scale_expression) = match scale {
-        Some(expr @ ast::Expr::Number(_, _)) | Some(expr @ ast::Expr::Negate(_, _)) => {
-            (Some(finite_number_value(&expr, "scale")?), None)
-        }
-        Some(expr) => (
-            None,
-            Some(Box::new(lower_expr(
-                &expr,
-                Some(&Type::Numeric(NumericType::Float64)),
-                expr_context,
-            )?)),
-        ),
-        None => (None, None),
-    };
-    let (scale_y, scale_y_expression) = match scale_y {
-        Some(expr @ ast::Expr::Number(_, _)) | Some(expr @ ast::Expr::Negate(_, _)) => {
-            (Some(finite_number_value(&expr, "scaleY")?), None)
-        }
-        Some(expr) => (
-            None,
-            Some(Box::new(lower_expr(
-                &expr,
-                Some(&Type::Numeric(NumericType::Float64)),
-                expr_context,
-            )?)),
-        ),
-        None => (None, None),
-    };
-    let rotation = rotation
-        .map(|expr| finite_number_value(&expr, "rotation"))
-        .transpose()?;
-    let offset_y_expression = offset_y
+    let scale = scale
         .map(|expr| {
-            lower_expr(
-                &expr,
-                Some(&Type::Numeric(NumericType::Float64)),
-                expr_context,
-            )
-            .map(Box::new)
+            super::properties::lower_number_property(expr, "scale", true, None, expr_context)
+        })
+        .transpose()?;
+    let scale_y = scale_y
+        .map(|expr| {
+            super::properties::lower_number_property(expr, "scaleY", true, None, expr_context)
+        })
+        .transpose()?;
+    let rotation = rotation
+        .map(|expr| {
+            super::properties::lower_number_property(expr, "rotation", true, None, expr_context)
+        })
+        .transpose()?;
+    let offset_y = offset_y
+        .map(|expr| {
+            super::properties::lower_number_property(expr, "offsetY", true, None, expr_context)
         })
         .transpose()?;
     let blur = blur
-        .map(|expr| number_value(&expr, "blur radius"))
+        .map(|expr| {
+            super::properties::lower_number_property(expr, "blur", false, None, expr_context)
+        })
         .transpose()?;
-    let shadow = shadow.map(|expr| lower_shadow(expr, themes)).transpose()?;
+    let shadow = shadow
+        .map(|expr| lower_shadow(expr, themes, expr_context))
+        .transpose()?;
     let clip_rounded = clip.map(lower_rounded_clip).transpose()?;
-    let z_index = z_index.map(lower_z_index).transpose()?;
-    let glass = glass.map(|expr| lower_glass(expr, themes)).transpose()?;
+    let z_index = z_index
+        .map(|expr| super::properties::lower_int_property(expr, "zIndex", None, expr_context))
+        .transpose()?;
+    let glass = glass
+        .map(|expr| lower_glass(expr, themes, expr_context))
+        .transpose()?;
     Ok(ViewEffects {
         scale,
-        scale_expression,
         scale_y,
-        scale_y_expression,
-        opacity_expression: None,
-        offset_y_expression,
+        offset_y,
         rotation,
         shadow,
         blur,
@@ -552,6 +549,7 @@ pub(super) fn lower_view_effects(
 pub(super) fn lower_glass(
     expr: ast::Expr,
     themes: &ThemeSymbols,
+    expr_context: &ExprContext<'_>,
 ) -> Result<nexa_ir::ViewGlass, CompileError> {
     match expr {
         ast::Expr::String(ref s, span) => {
@@ -575,7 +573,12 @@ pub(super) fn lower_glass(
                     };
                     shape = parse_glass_shape(value, *span)?;
                 } else {
-                    tint = Some(parse_color(arg.clone(), themes, "glass tint")?);
+                    tint = Some(lower_color_expression(
+                        arg.clone(),
+                        "glass tint",
+                        themes,
+                        expr_context,
+                    )?);
                 }
             }
             Ok(nexa_ir::ViewGlass { tint, shape })
@@ -598,7 +601,14 @@ pub(super) fn lower_glass(
                         };
                         shape = parse_glass_shape(&value, span)?;
                     }
-                    "tint" => tint = Some(parse_color(value_expr, themes, "glass tint")?),
+                    "tint" => {
+                        tint = Some(lower_color_expression(
+                            value_expr,
+                            "glass tint",
+                            themes,
+                            expr_context,
+                        )?);
+                    }
                     _ => {
                         return Err(CompileError::new(
                             value_expr.span(),
@@ -637,7 +647,11 @@ pub(super) fn parse_glass_shape(s: &str, span: Span) -> Result<nexa_ir::GlassSha
     }
 }
 
-fn lower_shadow(expr: ast::Expr, themes: &ThemeSymbols) -> Result<ViewShadow, CompileError> {
+fn lower_shadow(
+    expr: ast::Expr,
+    themes: &ThemeSymbols,
+    expr_context: &ExprContext<'_>,
+) -> Result<ViewShadow, CompileError> {
     let ast::Expr::Call(name, type_arguments, mut arguments, span) = expr else {
         return Err(CompileError::new(
             expr.span(),
@@ -663,11 +677,20 @@ fn lower_shadow(expr: ast::Expr, themes: &ThemeSymbols) -> Result<ViewShadow, Co
         .pop()
         .ok_or_else(|| CompileError::new(span, "shadow must use `Shadow(radius, x, y, color)`"))?;
     Ok(ViewShadow {
-        radius: number_value(&radius_expr, "shadow radius")?,
-        x: finite_number_value(&x_expr, "shadow x offset")?,
-        y: finite_number_value(&y_expr, "shadow y offset")?,
-        color: parse_color(color_expr, themes, "shadow color")?,
+        radius: lower_shadow_number(radius_expr, "shadow radius", true, expr_context)?,
+        x: lower_shadow_number(x_expr, "shadow x offset", false, expr_context)?,
+        y: lower_shadow_number(y_expr, "shadow y offset", false, expr_context)?,
+        color: lower_color_expression(color_expr, "shadow color", themes, expr_context)?,
     })
+}
+
+fn lower_shadow_number(
+    expression: ast::Expr,
+    field: &str,
+    non_negative: bool,
+    expr_context: &ExprContext<'_>,
+) -> Result<NumberExpression, CompileError> {
+    super::properties::lower_number_property(expression, field, !non_negative, None, expr_context)
 }
 
 fn lower_rounded_clip(expr: ast::Expr) -> Result<f32, CompileError> {
@@ -684,20 +707,6 @@ fn lower_rounded_clip(expr: ast::Expr) -> Result<f32, CompileError> {
         ));
     }
     number_value(&arguments[0], "clip radius")
-}
-
-fn lower_z_index(expr: ast::Expr) -> Result<i32, CompileError> {
-    let span = expr.span();
-    let value = match expr {
-        ast::Expr::Number(raw, _) => raw.parse::<i64>().ok(),
-        ast::Expr::Negate(inner, _) => match *inner {
-            ast::Expr::Number(raw, _) => raw.parse::<i64>().ok().and_then(i64::checked_neg),
-            _ => None,
-        },
-        _ => None,
-    }
-    .ok_or_else(|| CompileError::new(span, "zIndex must be an Int32 literal"))?;
-    i32::try_from(value).map_err(|_| CompileError::new(span, "zIndex is outside the Int32 range"))
 }
 
 fn finite_number_value(expr: &ast::Expr, field: &str) -> Result<f32, CompileError> {
@@ -1036,14 +1045,6 @@ fn parse_horizontal_arrangement(expr: ast::Expr) -> Result<HorizontalArrangement
     }
 }
 
-pub(super) fn optional_color(
-    expr: Option<ast::Expr>,
-    role: &str,
-    themes: &ThemeSymbols,
-) -> Result<Option<ColorValue>, CompileError> {
-    expr.map(|expr| parse_color(expr, themes, role)).transpose()
-}
-
 pub(super) fn optional_dimension(
     expr: Option<ast::Expr>,
     field: &str,
@@ -1130,6 +1131,24 @@ pub(super) fn parse_color(
         ast::Expr::ThemeToken(name, span) => themes.color(&name, span, role),
         literal => Ok(ColorValue::Static(parse_color_literal(literal, role)?)),
     }
+}
+
+pub(super) fn lower_color_expression(
+    expr: ast::Expr,
+    role: &str,
+    themes: &ThemeSymbols,
+    expr_context: &ExprContext<'_>,
+) -> Result<ColorExpression, CompileError> {
+    super::properties::lower_color_property(expr, role, themes, expr_context)
+}
+
+/// Lower a non-negative numeric UI property through the centralized property lowering path.
+pub(super) fn lower_number_expression(
+    expression: ast::Expr,
+    field: &str,
+    expr_context: &ExprContext<'_>,
+) -> Result<NumberExpression, CompileError> {
+    super::properties::lower_number_property(expression, field, false, None, expr_context)
 }
 
 pub(super) fn parse_color_literal(expr: ast::Expr, role: &str) -> Result<Color, CompileError> {

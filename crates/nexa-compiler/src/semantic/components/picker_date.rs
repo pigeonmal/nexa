@@ -118,9 +118,9 @@ pub(super) fn lower_picker_date_component(
     let minimum = args
         .remove("minimum")
         .map(|value| {
-            lower_expr(
-                &value,
-                Some(&Type::Numeric(NumericType::Int64)),
+            super::super::properties::lower_int64_property(
+                value,
+                "PickerDate minimum",
                 &cx.exprs(false),
             )
         })
@@ -128,9 +128,9 @@ pub(super) fn lower_picker_date_component(
     let maximum = args
         .remove("maximum")
         .map(|value| {
-            lower_expr(
-                &value,
-                Some(&Type::Numeric(NumericType::Int64)),
+            super::super::properties::lower_int64_property(
+                value,
+                "PickerDate maximum",
                 &cx.exprs(false),
             )
         })
@@ -157,33 +157,78 @@ pub(super) fn lower_picker_date_component(
         .transpose()?;
     let border_width = args
         .remove("borderWidth")
-        .map(|value| number_value(&value, "PickerDate borderWidth"))
+        .map(|value| {
+            super::super::properties::lower_number_property(
+                value,
+                "PickerDate borderWidth",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let corner_radius = args
         .remove("cornerRadius")
-        .map(|value| number_value(&value, "PickerDate cornerRadius"))
+        .map(|value| {
+            super::super::properties::lower_number_property(
+                value,
+                "PickerDate cornerRadius",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let locale = args
         .remove("locale")
-        .map(|value| lower_expr(&value, Some(&Type::String), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_string_property(
+                value,
+                "PickerDate locale",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let time_zone = args
         .remove("timeZone")
-        .map(|value| lower_expr(&value, Some(&Type::String), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_string_property(
+                value,
+                "PickerDate timeZone",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let is_24_hour = args
         .remove("is24Hour")
-        .map(|value| lower_expr(&value, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_bool_property(
+                value,
+                "PickerDate is24Hour",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let enabled = args
         .remove("enabled")
-        .map(|value| lower_expr(&value, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_bool_property(
+                value,
+                "PickerDate enabled",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let accessibility_label = args
         .remove("accessibilityLabel")
-        .map(|value| lower_expr(&value, Some(&Type::String), &cx.exprs(false)))
-        .transpose()?
-        .map(|value| localize_ui_text(value, None));
+        .map(|value| {
+            super::super::properties::lower_string_property(
+                value,
+                "PickerDate accessibilityLabel",
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
 
     Ok(Node::PickerDate {
         props: Box::new(nexa_ir::PickerDateProps {

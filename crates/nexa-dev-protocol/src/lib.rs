@@ -1,10 +1,10 @@
 //! Versioned messages exchanged by Nexa's development server and native
 //! development runtimes. This protocol is not linked into release app hosts.
 
-use nexa_dev_ir::DevModulePatch;
+use nexa_dev_ir::DevDelta;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 
 /// Template token for native DevRuntime protocol schemas.
 pub const PROTOCOL_VERSION_TOKEN: &str = "__NEXA_PROTOCOL_VERSION__";
@@ -18,7 +18,28 @@ fn render_protocol_version(source: &str) -> String {
 /// versions used by the Rust server.
 pub fn render_runtime_schema(source: &str) -> String {
     let with_format_version = nexa_dev_ir::render_dev_ir_format_version(source);
-    render_protocol_version(&with_format_version)
+    let with_protocol_version = render_protocol_version(&with_format_version)
+        .replace(
+            nexa_dev_ir::STABLE_IDENTITY_ID_TOKEN,
+            nexa_dev_ir::STABLE_IDENTITY_ID_KEY,
+        )
+        .replace(
+            nexa_dev_ir::STABLE_IDENTITY_KIND_TOKEN,
+            nexa_dev_ir::STABLE_IDENTITY_KIND_KEY,
+        )
+        .replace(
+            nexa_dev_ir::STABLE_IDENTITY_PATH_TOKEN,
+            nexa_dev_ir::STABLE_IDENTITY_PATH_KEY,
+        );
+    with_protocol_version
+        .replace(
+            "__NEXA_UI_SEMANTICS_SWIFT__",
+            &nexa_ir::ui_semantics::render_swift_kind_catalogs(),
+        )
+        .replace(
+            "__NEXA_UI_SEMANTICS_KOTLIN__",
+            &nexa_ir::ui_semantics::render_kotlin_kind_catalogs(),
+        )
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +69,8 @@ pub struct NativeHostCapabilities {
 pub enum ClientMessage {
     Hello {
         protocol_version: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dev_ir_format_version: Option<u16>,
         session_token: String,
         target: TargetPlatform,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,14 +103,16 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Welcome {
         protocol_version: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dev_ir_format_version: Option<u16>,
         revision: String,
     },
     FullModule {
         revision: String,
-        module: Box<nexa_dev_ir::DevModule>,
+        module: Box<nexa_dev_ir::DevProgram>,
     },
     Patch {
-        patch: Box<DevModulePatch>,
+        patch: Box<DevDelta>,
     },
     Diagnostics {
         diagnostics: Vec<Diagnostic>,

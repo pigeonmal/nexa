@@ -20,7 +20,15 @@ pub(super) fn lower_button_component(
     let disabled = options.get("disabled").cloned();
     let accessibility_label = options
         .remove("accessibilityLabel")
-        .map(|value| lower_expr(&value, Some(&Type::String), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_property_expr(
+                &value,
+                &Type::String,
+                "String",
+                "Button accessibilityLabel",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?
         .map(|value| localize_ui_text(value, None));
     let actions = match inv.children {
@@ -28,39 +36,32 @@ pub(super) fn lower_button_component(
         _ => return Err(child_mismatch(span)),
     };
     let label = localize_ui_text(
-        lower_expr(&label, Some(&Type::String), &cx.exprs(false))?,
+        super::super::properties::lower_property_expr(
+            &label,
+            &Type::String,
+            "String",
+            "Button label",
+            &cx.exprs(false),
+        )?,
         comment.clone(),
     );
-    if !matches!(
-        label,
-        Expr::String(_)
-            | Expr::Interpolation(_)
-            | Expr::LocalizedText { .. }
-            | Expr::State(_, Type::String)
-            | Expr::NativeCall {
-                return_type: Type::String,
-                ..
-            }
-            | Expr::Call {
-                return_type: Type::String,
-                ..
-            }
-            | Expr::Conditional {
-                value_type: Type::String,
-                ..
-            }
-    ) {
-        return Err(CompileError::new(span, "Button label must be a String"));
-    }
     let icon = icon
         .as_ref()
         .map(|value| lower_expr(value, Some(&Type::Icon), &cx.exprs(false)))
         .transpose()?;
     let loading = loading
-        .map(|value| lower_expr(&value, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_bool_property(value, "Button loading", &cx.exprs(false))
+        })
         .transpose()?;
     let disabled = disabled
-        .map(|value| lower_expr(&value, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|value| {
+            super::super::properties::lower_bool_property(
+                value,
+                "Button disabled",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let style = options
         .get("style")

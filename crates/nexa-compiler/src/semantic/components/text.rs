@@ -31,12 +31,16 @@ pub(super) fn lower_text_component(
         None
     };
     let number_flow = if is_number_flow {
-        let value_type = infer_expr_type(&value, cx.symbols, cx.functions)
-            .ok_or_else(|| CompileError::new(value.span(), "NumberFlow `value` must be numeric"))?;
+        let value_type = infer_expr_type(&value, cx.symbols, cx.functions).ok_or_else(|| {
+            CompileError::new(
+                value.span(),
+                "NumberFlow `value` must be numeric (for example, Float64)",
+            )
+        })?;
         if !matches!(value_type, Type::Numeric(_)) {
             return Err(CompileError::new(
                 value.span(),
-                "NumberFlow `value` must be numeric",
+                "NumberFlow `value` must be numeric (for example, Float64)",
             ));
         }
         Some(lower_number_flow(&mut args, inv.span)?)
@@ -60,22 +64,42 @@ pub(super) fn lower_text_component(
     let underline = args.remove("underline");
     let selectable = args.remove("selectable");
     let opacity = args.remove("opacity");
+    let value_span = value.span();
     let value = lower_expr(&value, None, &cx.exprs(false))?;
+    super::super::properties::validate_pure_sync_property_expr(
+        &value,
+        component_name,
+        if is_number_flow {
+            "Float64/Int"
+        } else {
+            "String"
+        },
+        &cx.exprs(false),
+        value_span,
+    )?;
+    let value = crate::optimize::fold_constant_expression(value);
     let value = if is_number_flow {
         value
     } else {
         localize_ui_text(value, comment.clone())
     };
-    let color = optional_color(color, "text color", themes)?;
-    let font_size = optional_dimension(
+    let color = color
+        .map(|value| super::lower_color_expression(value, "text color", cx))
+        .transpose()?;
+    let font_size = lower_text_number(
         font_size,
         "fontSize",
         Some(ast::ThemeTokenKind::FontSize),
         themes,
+        &cx.exprs(false),
     )?;
     let font_weight = lower_font_weight(font_weight)?;
     let theme_font_style = font_style.and_then(|font_style| themes.font_style(font_style));
-    let font_size = font_size.or_else(|| theme_font_style.and_then(|style| style.size));
+    let font_size = font_size.or_else(|| {
+        theme_font_style
+            .and_then(|style| style.size)
+            .map(NumberExpression::Static)
+    });
     let font_weight = font_weight.or_else(|| theme_font_style.and_then(|style| style.weight));
     let font_family = if has_explicit_font_family {
         font_family
@@ -84,14 +108,29 @@ pub(super) fn lower_text_component(
             .and_then(|style| style.family.clone())
             .or(font_family)
     };
-    let line_limit = lower_line_limit(line_limit)?;
-    let line_height = optional_dimension(line_height, "lineHeight", None, themes)?;
-    let letter_spacing = optional_tracking(letter_spacing)?;
-    let strikethrough = optional_bool(strikethrough, false, "strikethrough")?;
-    let italic = optional_bool(italic, false, "italic")?;
-    let underline = optional_bool(underline, false, "underline")?;
+    let line_limit = line_limit
+        .map(|expr| {
+            super::super::properties::lower_int_property(
+                expr,
+                "lineLimit",
+                Some((1, "lineLimit must be a positive integer")),
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
+    let line_height = lower_text_number(line_height, "lineHeight", None, themes, &cx.exprs(false))?;
+    let letter_spacing = lower_text_number(
+        letter_spacing,
+        "letterSpacing",
+        None,
+        themes,
+        &cx.exprs(false),
+    )?;
+    let strikethrough = lower_text_bool(strikethrough, "strikethrough", &cx.exprs(false))?;
+    let italic = lower_text_bool(italic, "italic", &cx.exprs(false))?;
+    let underline = lower_text_bool(underline, "underline", &cx.exprs(false))?;
     let selectable = optional_bool(selectable, false, "selectable")?;
-    let opacity = lower_opacity(opacity)?;
+    let opacity = lower_opacity_expression(opacity, &cx.exprs(false))?;
     let mut effects = lower_view_effects(
         args.remove("scale"),
         args.remove("scaleY"),
@@ -129,4 +168,54 @@ pub(super) fn lower_text_component(
             number_flow: number_flow.map(Box::new),
         },
     })
+}
+
+fn lower_text_bool(
+    expression: Option<ast::Expr>,
+    field: &str,
+    expr_context: &crate::semantic::context::ExprContext<'_>,
+) -> Result<nexa_ir::BoolExpression, CompileError> {
+    let Some(expression) = expression else {
+        return Ok(nexa_ir::BoolExpression::Static(false));
+    };
+    super::super::properties::lower_bool_property(expression, field, expr_context)
+}
+
+fn lower_text_number(
+    expression: Option<ast::Expr>,
+    field: &str,
+    theme_kind: Option<ast::ThemeTokenKind>,
+    themes: &ThemeSymbols,
+    expr_context: &crate::semantic::context::ExprContext<'_>,
+) -> Result<Option<NumberExpression>, CompileError> {
+    let Some(expression) = expression else {
+        return Ok(None);
+    };
+    if field == "letterSpacing"
+        && matches!(
+            expression,
+            ast::Expr::Number(_, _) | ast::Expr::Negate(_, _)
+        )
+    {
+        return optional_tracking(Some(expression)).map(|val| val.map(NumberExpression::Static));
+    }
+    if field == "letterSpacing" {
+        return super::super::properties::lower_number_property(
+            expression,
+            field,
+            true,
+            None,
+            expr_context,
+        )
+        .map(Some);
+    }
+    super::super::properties::lower_theme_or_number_property(
+        expression,
+        field,
+        theme_kind,
+        None,
+        themes,
+        expr_context,
+    )
+    .map(Some)
 }

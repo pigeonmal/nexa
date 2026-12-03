@@ -28,22 +28,60 @@ pub(super) fn lower_segmented_control_component(
         .remove("textColor")
         .map(|value| lower_color_expression(value, "SegmentedControl textColor", cx))
         .transpose()?;
-    let font_size = optional_dimension(
-        args.remove("fontSize"),
-        "fontSize",
-        Some(ast::ThemeTokenKind::FontSize),
-        cx.themes,
-    )?;
+    let font_size = args
+        .remove("fontSize")
+        .map(|expr| {
+            super::super::properties::lower_theme_or_number_property(
+                expr,
+                "fontSize",
+                Some(ast::ThemeTokenKind::FontSize),
+                None,
+                cx.themes,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     let font_weight = lower_font_weight(args.remove("fontWeight"))?;
-    let height = optional_dimension(args.remove("height"), "height", None, cx.themes)?;
-    let corner_radius =
-        optional_dimension(args.remove("cornerRadius"), "cornerRadius", None, cx.themes)?;
+    let height = args
+        .remove("height")
+        .map(|expr| {
+            super::super::properties::lower_number_property(
+                expr,
+                "height",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
+    let corner_radius = args
+        .remove("cornerRadius")
+        .map(|expr| {
+            super::super::properties::lower_number_property(
+                expr,
+                "cornerRadius",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     let border_color = args
         .remove("borderColor")
         .map(|value| lower_color_expression(value, "SegmentedControl borderColor", cx))
         .transpose()?;
-    let border_width =
-        optional_dimension(args.remove("borderWidth"), "borderWidth", None, cx.themes)?;
+    let border_width = args
+        .remove("borderWidth")
+        .map(|expr| {
+            super::super::properties::lower_number_property(
+                expr,
+                "borderWidth",
+                false,
+                None,
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     let items = take_required_arg(&mut args, &inv.name, "items", span)?;
     let selected = take_required_arg(&mut args, &inv.name, "selected", span)?;
     let state =

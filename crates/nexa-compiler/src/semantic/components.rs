@@ -31,14 +31,14 @@ use nexa_diagnostics::{CompileError, Span};
 use nexa_ir::walk::any_node;
 use nexa_ir::{
     AccessibilityRole, Action, AnimationSpec, AutofillType, BottomBarTab, ButtonShape, ButtonSize,
-    ButtonStyle, Capitalization, CollectionMutation, ColorExpression, ColorValue, DirectionConfig,
+    ButtonStyle, Capitalization, CollectionMutation, ColorExpression, DirectionConfig,
     DirectionStyle, Expr, FastListMove, FastListRefresh, FastListSwipeActions, FastListSwipeEdge,
     FontWeight, GradientDirection, HapticStyle, ImageScale, ImageSource, KeyboardDismissMode,
     KeyboardType, LayoutKind, ListAxis, ListCommon, ListPlan, NativeComponentEventHandler, Node,
-    NumberFlow, NumberFlowFormat, NumericType, PickerDateSelection, PickerDateStyle,
-    PickerDateType, ReturnKeyType, ScreenId, SectionedListCommon, StatusBarConfig, StatusBarStyle,
-    TaskExecutor as IrTaskExecutor, TextFontDesign, TextFontStyle, TextInputFont, TextStyle,
-    ToolbarPlacement, Type, ViewTransition as IrViewTransition, WhenCase,
+    NumberExpression, NumberFlow, NumberFlowFormat, NumericType, PickerDateSelection,
+    PickerDateStyle, PickerDateType, ReturnKeyType, ScreenId, SectionedListCommon, StatusBarConfig,
+    StatusBarStyle, TaskExecutor as IrTaskExecutor, TextFontDesign, TextFontStyle, TextInputFont,
+    TextStyle, ToolbarPlacement, Type, ViewTransition as IrViewTransition, WhenCase,
     adaptive_layout::{LayoutEdge, SafeAreaInsetPlan, ScrollHeaderBehavior, ScrollHeaderPlan},
 };
 use nexa_syntax::{ast, catalog};
@@ -51,8 +51,8 @@ use super::{
         resolve_value_type, type_name,
     },
     styles::{
-        lower_opacity, lower_style, lower_view_effects, number_value, optional_color,
-        optional_dimension, optional_tracking, parse_animation, parse_color, parse_color_literal,
+        lower_opacity_expression, lower_style, lower_view_effects, number_value,
+        optional_dimension, optional_tracking, parse_animation, parse_color_literal,
     },
     themes::{ThemeSymbols, parse_font_style_role, validate_font_family},
 };
@@ -279,14 +279,16 @@ fn lower_text_reveal(
     let segments = lower_expr(&segments_source, Some(&segments_type), &cx.exprs(false))?;
 
     let position_source = take_required_arg(args, component, "position", span)?;
-    let position = lower_expr(
+    let position = super::properties::lower_property_expr(
         &position_source,
-        Some(&Type::Numeric(NumericType::Float64)),
+        &Type::Numeric(NumericType::Float64),
+        "Float64",
+        "TextReveal position",
         &cx.exprs(false),
     )?;
     let bool_argument = |args: &mut BTreeMap<String, ast::Expr>, name: &str| {
         let source = take_required_arg(args, component, name, span)?;
-        lower_expr(&source, Some(&Type::Bool), &cx.exprs(false))
+        super::properties::lower_property_expr(&source, &Type::Bool, "Bool", name, &cx.exprs(false))
     };
     let is_active = bool_argument(args, "isActive")?;
     let is_playing = bool_argument(args, "isPlaying")?;
@@ -296,7 +298,7 @@ fn lower_text_reveal(
         .ok_or_else(|| {
             CompileError::new(
                 seek_revision_source.span(),
-                "`seekRevision` must be an integer value",
+                "`seekRevision` must be an integer value (for example, Int32)",
             )
         })?;
     if !matches!(
@@ -314,11 +316,38 @@ fn lower_text_reveal(
     ) {
         return Err(CompileError::new(
             seek_revision_source.span(),
-            "`seekRevision` must be an integer value",
+            "`seekRevision` must be an integer value (for example, Int32)",
         ));
     }
     let seek_revision = lower_expr(&seek_revision_source, None, &cx.exprs(false))?;
-    let dim_opacity = lower_opacity(args.remove("revealOpacity"))?.unwrap_or(0.38);
+    super::properties::validate_pure_sync_property_expr(
+        &seek_revision,
+        "TextReveal seekRevision",
+        "Int",
+        &cx.exprs(false),
+        seek_revision_source.span(),
+    )?;
+    let dim_opacity = match args.remove("revealOpacity") {
+        Some(opacity) => {
+            let span = opacity.span();
+            match super::properties::lower_number_property(
+                opacity,
+                "revealOpacity",
+                false,
+                Some((0.0, 1.0, "`revealOpacity` must be between 0 and 1")),
+                &cx.exprs(false),
+            )? {
+                NumberExpression::Static(value) => value,
+                NumberExpression::Dynamic(_) => {
+                    return Err(CompileError::new(
+                        span,
+                        "`revealOpacity` requires a compile-time Float64 value",
+                    ));
+                }
+            }
+        }
+        None => 0.38,
+    };
     let mut lower_timing = |name: &str, default: f32| -> Result<f32, CompileError> {
         args.remove(name)
             .map(|value| number_value(&value, name))
@@ -623,18 +652,11 @@ fn lower_color_expression(
     role: &str,
     cx: &SemanticContext<'_>,
 ) -> Result<ColorExpression, CompileError> {
-    if matches!(
-        &value,
-        ast::Expr::String(_, _) | ast::Expr::ThemeToken(_, _)
-    ) {
-        return parse_color(value, cx.themes, role).map(ColorExpression::Static);
-    }
-    lower_expr(&value, Some(&Type::String), &cx.exprs(false))
-        .map(|expression| ColorExpression::Dynamic(Box::new(expression)))
+    super::styles::lower_color_expression(value, role, cx.themes, &cx.exprs(false))
 }
 
 fn lower_progress_bar(
-    progress: Option<Expr>,
+    progress: Option<NumberExpression>,
     mut args: BTreeMap<String, ast::Expr>,
     cx: &SemanticContext<'_>,
 ) -> Result<Node, CompileError> {
@@ -646,21 +668,31 @@ fn lower_progress_bar(
         .remove("trackColor")
         .map(|value| lower_color_expression(value, "ProgressBar trackColor", cx))
         .transpose()?;
-    let thickness = optional_dimension(
-        args.remove("thickness"),
-        "ProgressBar thickness",
-        None,
-        cx.themes,
-    )?;
-    let corner_radius = optional_dimension(
-        args.remove("cornerRadius"),
-        "ProgressBar cornerRadius",
-        None,
-        cx.themes,
-    )?;
+    let thickness = args
+        .remove("thickness")
+        .map(|value| {
+            super::styles::lower_number_expression(value, "ProgressBar thickness", &cx.exprs(false))
+        })
+        .transpose()?;
+    let corner_radius = args
+        .remove("cornerRadius")
+        .map(|value| {
+            super::styles::lower_number_expression(
+                value,
+                "ProgressBar cornerRadius",
+                &cx.exprs(false),
+            )
+        })
+        .transpose()?;
     let android_wave = args
         .remove("androidWave")
-        .map(|value| lower_expr(&value, Some(&Type::Bool), &cx.exprs(false)))
+        .map(|value| {
+            super::properties::lower_bool_property(
+                value,
+                "ProgressBar androidWave",
+                &cx.exprs(false),
+            )
+        })
         .transpose()?;
     let style = if tint.is_some()
         || track_color.is_some()
@@ -819,17 +851,25 @@ fn apply_shared_view_modifiers(
                 let collapsed_height = modifier
                     .arguments
                     .remove("collapsedHeight")
-                    .map(|value| number_value(&value, "collapsedHeight"))
+                    .map(|value| {
+                        super::properties::lower_number_property(
+                            value,
+                            "collapsedHeight",
+                            false,
+                            Some((
+                                0.0001,
+                                f32::MAX,
+                                "`collapsedHeight` must be greater than zero",
+                            )),
+                            &cx.exprs(false),
+                        )
+                    })
                     .transpose()?;
-                if collapsed_height.is_some_and(|height| height <= 0.0) {
-                    return Err(CompileError::new(
-                        modifier.span,
-                        "`collapsedHeight` must be greater than zero",
-                    ));
-                }
                 let collapsed_height = match (behavior, collapsed_height) {
                     (ScrollHeaderBehavior::Collapse, Some(height)) => Some(height),
-                    (ScrollHeaderBehavior::Collapse, None) => Some(56.0),
+                    (ScrollHeaderBehavior::Collapse, None) => {
+                        Some(nexa_ir::NumberExpression::Static(56.0))
+                    }
                     (_, Some(_)) => {
                         return Err(CompileError::new(
                             modifier.span,
@@ -964,10 +1004,17 @@ fn take_accessibility_options(
             "accessibilityLabel is required when accessibility options are supplied",
         ));
     };
-    let lowered_label = localize_ui_text(
-        lower_expr(&label, Some(&Type::String), &cx.exprs(false))?,
-        None,
-    );
+    let lower_text = |expression: &ast::Expr, field: &str| {
+        super::properties::lower_property_expr(
+            expression,
+            &Type::String,
+            "String",
+            field,
+            &cx.exprs(false),
+        )
+        .map(|expression| localize_ui_text(expression, None))
+    };
+    let lowered_label = lower_text(&label, "accessibilityLabel")?;
     if matches!(&label, ast::Expr::String(value, _) if value.is_empty()) {
         return Err(CompileError::new(
             label.span(),
@@ -976,10 +1023,7 @@ fn take_accessibility_options(
     }
     let lowered_hint = hint
         .map(|hint| {
-            let lowered = localize_ui_text(
-                lower_expr(&hint, Some(&Type::String), &cx.exprs(false))?,
-                None,
-            );
+            let lowered = lower_text(&hint, "accessibilityHint")?;
             if matches!(&hint, ast::Expr::String(value, _) if value.is_empty()) {
                 return Err(CompileError::new(
                     hint.span(),
@@ -990,10 +1034,7 @@ fn take_accessibility_options(
         })
         .transpose()?;
     let lowered_value = value
-        .map(|value| {
-            lower_expr(&value, Some(&Type::String), &cx.exprs(false))
-                .map(|value| localize_ui_text(value, None))
-        })
+        .map(|value| lower_text(&value, "accessibilityValue"))
         .transpose()?;
     let role = match role {
         None => AccessibilityRole::None,
@@ -1277,7 +1318,7 @@ fn lower_node_raw(node: ast::Node, cx: &SemanticContext) -> Result<Node, Compile
             let lowered_else = has_else
                 .then(|| lower_nodes(else_body, &branch_cx))
                 .transpose()?;
-            Ok(Node::When {
+            let node = Node::When {
                 value: lowered_value,
                 cases: lowered_cases,
                 else_body: lowered_else,
@@ -1290,7 +1331,8 @@ fn lower_node_raw(node: ast::Node, cx: &SemanticContext) -> Result<Node, Compile
                     ast::ViewTransition::Scale => IrViewTransition::Scale,
                 }),
                 transition_animation: transition_animation.map(parse_animation).transpose()?,
-            })
+            };
+            Ok(crate::optimize::factor_when_node(&node, cx.pure_functions).unwrap_or(node))
         }
         ast::Node::ComponentCall {
             name,
@@ -1569,10 +1611,16 @@ fn lower_for_each_component(
         _ => return Err(child_mismatch(span)),
     };
     let ast::ListSource::Items(source) = rows.source else {
-        return Err(CompileError::new(span, "ForEach requires an array collection"));
+        return Err(CompileError::new(
+            span,
+            "ForEach requires an array collection",
+        ));
     };
     if source.span() != collection.span() {
-        return Err(CompileError::new(span, "ForEach collection binding is invalid"));
+        return Err(CompileError::new(
+            span,
+            "ForEach collection binding is invalid",
+        ));
     }
     let collection_type = infer_expr_type(&collection, cx.symbols, cx.functions)
         .ok_or_else(|| CompileError::new(collection.span(), "ForEach requires a typed Array<T>"))?;
@@ -1603,10 +1651,7 @@ fn lower_for_each_component(
     }
     let mut row_symbols = cx.symbols.clone();
     row_symbols.insert(item.clone(), ((**element_type).clone(), false));
-    row_symbols.insert(
-        index.clone(),
-        (Type::Numeric(NumericType::Int32), false),
-    );
+    row_symbols.insert(index.clone(), (Type::Numeric(NumericType::Int32), false));
     let children = lower_nodes(rows.children, &cx.with_symbols(&row_symbols))?;
     let collection = lower_expr(&collection, Some(&collection_type), &cx.exprs(false))?;
     Ok(Node::ForEach {
@@ -1919,28 +1964,6 @@ fn lower_text_font_family(
             "Text fontFamily must be a static string or a fontFamily theme token",
         )),
     }
-}
-
-fn lower_line_limit(value: Option<ast::Expr>) -> Result<Option<i32>, CompileError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let ast::Expr::Number(raw, span) = value else {
-        return Err(CompileError::new(
-            value.span(),
-            "Text lineLimit must be a positive integer literal",
-        ));
-    };
-    let limit = raw.parse::<i32>().map_err(|_| {
-        CompileError::new(span, "Text lineLimit must be a positive integer literal")
-    })?;
-    if limit <= 0 {
-        return Err(CompileError::new(
-            span,
-            "Text lineLimit must be greater than zero",
-        ));
-    }
-    Ok(Some(limit))
 }
 
 fn lower_positive_integer(
@@ -3884,35 +3907,6 @@ fn require_string_literal(expr: &ast::Expr, field: &str) -> Result<String, Compi
             format!("{field} must be a string literal"),
         )),
     }
-}
-
-fn require_f64_literal(expr: &ast::Expr, field: &str) -> Result<f64, CompileError> {
-    let (raw, span, sign) = match expr {
-        ast::Expr::Number(raw, span) => (raw, *span, 1.0),
-        ast::Expr::Negate(inner, span) => match inner.as_ref() {
-            ast::Expr::Number(raw, _) => (raw, *span, -1.0),
-            _ => {
-                return Err(CompileError::new(
-                    expr.span(),
-                    format!("{field} must be a Float64 literal"),
-                ));
-            }
-        },
-        _ => {
-            return Err(CompileError::new(
-                expr.span(),
-                format!("{field} must be a Float64 literal"),
-            ));
-        }
-    };
-    let value = raw
-        .parse::<f64>()
-        .map_err(|_| CompileError::new(span, format!("{field} must be a Float64 literal")))?
-        * sign;
-    if !value.is_finite() {
-        return Err(CompileError::new(span, format!("{field} must be finite")));
-    }
-    Ok(value)
 }
 
 fn optional_bool(
