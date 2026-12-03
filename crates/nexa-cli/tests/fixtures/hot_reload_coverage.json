@@ -1957,6 +1957,11 @@
         "android": "covered"
       },
       {
+        "name": "ElapsedSeconds",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
         "name": "Sleep",
         "ios": "covered",
         "android": "covered"

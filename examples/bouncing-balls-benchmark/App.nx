@@ -50,8 +50,7 @@ component BenchmarkScreen(arenaWidth: Float64, arenaHeight: Float64, topInset: F
     state isRunning: Bool = true
     state motionTask: TaskHandle? = null
     state isMounted: Bool = true
-    derived speedMultiplier: Float64 = speedPreset == "0.75×" ? 0.75 : speedPreset == "1.5×" ? 1.5 : 1.0
-
+    state lastFrameTime: Int64 = 0
     body {
         OnAppear {
             isMounted = true
@@ -63,14 +62,27 @@ component BenchmarkScreen(arenaWidth: Float64, arenaHeight: Float64, topInset: F
                 }
             }
             Task.launch(handle: motionTask, executor: TaskExecutor.Main) {
+                // Ball creation can be expensive in DevRuntime, especially at
+                // large counts. Start the clock only when the motion loop is
+                // ready so the setup time does not become the first frame's delta.
+                lastFrameTime = Time.monotonic()
                 while isMounted {
                     try {
                         await Time.sleep(milliseconds: 16)
                     } catch {
-                        isMounted = false
+                        // A replaced task is cancelled during hot reload. Do not let that old
+                        // task change the lifecycle state shared with its replacement.
+                        break
                     }
-                    if isMounted && isRunning {
-                        balls = balls.map { ball -> advanceBall(ball, arenaWidth, arenaHeight, speedMultiplier) }
+                    if isMounted {
+                        let elapsedSeconds: Float64 = Time.elapsedSeconds(since: lastFrameTime)
+                        lastFrameTime = Time.monotonic()
+                        if isRunning {
+                            let frameScale = elapsedSeconds * 60.0
+                            let speedPresetMultiplier = speedPreset == "0.75×" ? 0.75 : speedPreset == "1.5×" ? 1.5 : 1.0
+                            let speedMultiplier = speedPresetMultiplier * frameScale
+                            balls = balls.map { ball -> advanceBall(ball, arenaWidth, arenaHeight, speedMultiplier) }
+                        }
                     }
                 }
             }
@@ -107,7 +119,7 @@ component BenchmarkScreen(arenaWidth: Float64, arenaHeight: Float64, topInset: F
                 Column(width: Fill, gap: 10, background: "#F2F4F7") {
                     Row(alignment: Center) {
                         Column(gap: 2) {
-                            Text("\(balls.count)", fontSize: 24, fontWeight: Bold, color: "#20242E")
+                            Text("\(balls.count)", fontSize: 24, fontWeight: Bold, color: "#20242E", accessibilityLabel: "Ball count", accessibilityValue: "\(balls.count)")
                             Text("LIVE CIRCLE VIEWS", fontSize: 10, fontWeight: Semibold, letterSpacing: 1.1, color: "#81796F")
                         }
                         Spacer()

@@ -4158,6 +4158,10 @@ fn native_plan(
             nexa_ir::TimeMethod::Elapsed,
             vec![take("since")?],
         )),
+        "Time.elapsedSeconds" => Ok(time_call(
+            nexa_ir::TimeMethod::ElapsedSeconds,
+            vec![take("since")?],
+        )),
         "Time.sleep" => Ok(time_call(
             nexa_ir::TimeMethod::Sleep,
             vec![take("milliseconds")?],

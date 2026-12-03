@@ -2159,6 +2159,9 @@ final class NexaDevStateStore: ObservableObject {
             case "Elapsed":
                 let start = (first as? NSNumber)?.int64Value ?? 0
                 return Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) - start
+            case "ElapsedSeconds":
+                let start = (first as? NSNumber)?.int64Value ?? 0
+                return Double(Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) - start) / 1_000_000_000.0
             case "Sleep":
                 let milliseconds = (first as? NSNumber)?.int64Value ?? 0
                 let nanoseconds = UInt64(max(0, milliseconds)) &* 1_000_000
@@ -3028,6 +3031,9 @@ func evaluateTimeCall(_ call: [String: Any]?, locals: [String: Any], scope: Stri
     case "Elapsed":
         let start = (first as? NSNumber)?.int64Value ?? 0
         return Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) - start
+    case "ElapsedSeconds":
+        let start = (first as? NSNumber)?.int64Value ?? 0
+        return Double(Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) - start) / 1_000_000_000.0
     case "Sleep":
         // Sleep suspends, and a synchronous evaluator cannot suspend, so a
         // hot reload reports the request and moves on rather than blocking the

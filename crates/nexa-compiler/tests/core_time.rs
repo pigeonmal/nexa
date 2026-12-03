@@ -142,6 +142,28 @@ fn elapsed_measures_from_a_monotonic_reading() {
 }
 
 #[test]
+fn elapsed_seconds_returns_float64_for_time_based_motion() {
+    let module = compile_with(
+        "nexa-core-clock-elapsed-seconds",
+        "    state elapsed: Float64 = 0.0\n",
+        r#"        Column {
+            Button("Measure") {
+                elapsed = Time.elapsedSeconds(since: Time.monotonic())
+            }
+        }
+"#,
+    )
+    .expect("elapsed seconds should compile");
+
+    let calls = clock_calls(&module);
+    assert!(calls.iter().any(|(method, ty, is_async)| {
+        *method == TimeMethod::ElapsedSeconds
+            && *ty == Type::Numeric(NumericType::Float64)
+            && !is_async
+    }));
+}
+
+#[test]
 fn local_calendar_day_key_lowers_to_a_typed_time_call() {
     let module = compile_with(
         "nexa-local-calendar-date-formatting",

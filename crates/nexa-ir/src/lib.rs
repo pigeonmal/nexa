@@ -1948,6 +1948,8 @@ pub enum TimeMethod {
     Monotonic,
     /// `Time.elapsed(since:)`: nanoseconds elapsed since a monotonic reading.
     Elapsed,
+    /// `Time.elapsedSeconds(since:)`: seconds elapsed since a monotonic reading.
+    ElapsedSeconds,
     /// `Time.sleep(milliseconds:)`: suspends the caller.
     Sleep,
     /// `Time.iso8601(timestamp:)`: the UTC instant as an ISO 8601 string.
@@ -1988,6 +1990,7 @@ impl TimeMethod {
             TimeMethod::Now => "now",
             TimeMethod::Monotonic => "monotonic",
             TimeMethod::Elapsed => "elapsed",
+            TimeMethod::ElapsedSeconds => "elapsedSeconds",
             TimeMethod::Sleep => "sleep",
             TimeMethod::Iso8601 => "iso8601",
             TimeMethod::Iso8601ToMillis => "iso8601ToMillis",

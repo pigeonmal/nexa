@@ -678,6 +678,9 @@ fn time_call(method: TimeMethod, arguments: &[Expr], locals: &[String]) -> Strin
         TimeMethod::Now => "System.currentTimeMillis()".to_owned(),
         TimeMethod::Monotonic => "System.nanoTime()".to_owned(),
         TimeMethod::Elapsed => format!("(System.nanoTime() - {first})"),
+        TimeMethod::ElapsedSeconds => {
+            format!("((System.nanoTime() - {first}).toDouble() / 1_000_000_000.0)")
+        }
         TimeMethod::Sleep => format!("kotlinx.coroutines.delay({first})"),
         TimeMethod::Iso8601 => format!("nexaIso8601({first})"),
         TimeMethod::Iso8601ToMillis => format!("nexaIso8601ToMillis({first})"),
@@ -1916,6 +1919,18 @@ mod tests {
                 is_async: false,
             }),
             "System.nanoTime()"
+        );
+        assert_eq!(
+            expression(&Expr::TimeCall {
+                method: TimeMethod::ElapsedSeconds,
+                arguments: vec![Expr::State(
+                    "start".to_owned(),
+                    Type::Numeric(NumericType::Int64)
+                )],
+                return_type: Type::Numeric(NumericType::Float64),
+                is_async: false,
+            }),
+            "((System.nanoTime() - nexa_start).toDouble() / 1_000_000_000.0)"
         );
         // Kotlin's `await` is transparent, so a sleep is the bare call.
         assert_eq!(

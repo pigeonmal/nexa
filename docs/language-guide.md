@@ -731,7 +731,7 @@ app OrderSummary {
 }
 ```
 
-Time APIs use milliseconds for Unix timestamps. `Time.now()` is wall-clock time and may change when the system clock is corrected; use `Time.monotonic()` with `Time.elapsed(since:)` to measure durations.
+Time APIs use milliseconds for Unix timestamps. `Time.now()` is wall-clock time and may change when the system clock is corrected; use `Time.monotonic()` with `Time.elapsed(since:)` or `Time.elapsedSeconds(since:)` to measure durations. The seconds form returns `Float64` for time-based animation and motion.
 
 `Time.iso8601()` always formats UTC as `yyyy-MM-ddTHH:mm:ss.SSSZ`. `Time.iso8601ToMillis()` accepts that format or the same format without the fractional part; it requires `Z`, rejects numeric offsets, and returns `null` for invalid dates.
 
@@ -960,6 +960,7 @@ All callable built-in APIs below execute at runtime. Compile-time values come fr
 | `Time.now` | `() -> Int64` | reads device environment — Returns Unix time in milliseconds. |
 | `Time.monotonic` | `() -> Int64` | reads device environment — Returns a monotonic clock value in nanoseconds. |
 | `Time.elapsed` | `(since: Int64) -> Int64` | pure computation — Returns nanoseconds elapsed from a monotonic reading. |
+| `Time.elapsedSeconds` | `(since: Int64) -> Float64` | reads device environment — Returns seconds elapsed from a monotonic reading. |
 | `Time.sleep` | `async (milliseconds: Int64) -> Void` | suspends the current foreground task — Suspends the current task for the requested duration. |
 | `Time.iso8601` | `(timestamp: Int64) -> String` | pure computation — Formats a timestamp in UTC as yyyy-MM-ddTHH:mm:ss.SSSZ. |
 | `Time.iso8601ToMillis` | `(text: String) -> Int64?` | pure computation — Parses UTC yyyy-MM-ddTHH:mm:ssZ with a required Z and optional three-digit millisecond fraction; rejects offsets and invalid dates. |

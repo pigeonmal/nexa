@@ -99,6 +99,7 @@ fn every_core_api_has_full_dual_platform_and_dev_runtime_parity() {
                 "now" => "Now",
                 "monotonic" => "Monotonic",
                 "elapsed" => "Elapsed",
+                "elapsedSeconds" => "ElapsedSeconds",
                 "sleep" => "Sleep",
                 "iso8601" => "Iso8601",
                 "iso8601ToMillis" => "Iso8601ToMillis",

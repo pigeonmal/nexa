@@ -749,6 +749,10 @@ fn time_call(method: TimeMethod, arguments: &[Expr], locals: &[String]) -> Strin
             "(Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) - {})",
             rendered.first().cloned().unwrap_or_else(|| "0".to_owned())
         ),
+        TimeMethod::ElapsedSeconds => format!(
+            "(Double(Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) - {}) / 1_000_000_000.0)",
+            rendered.first().cloned().unwrap_or_else(|| "0".to_owned())
+        ),
         // The surrounding `Await` writes `try await`; a sleep is the one method
         // that needs it, because cancelling the task throws out of `Task.sleep`.
         TimeMethod::Sleep => {
@@ -2138,6 +2142,18 @@ mod tests {
                 is_async: false,
             }),
             "Int64(bitPattern: DispatchTime.now().uptimeNanoseconds)"
+        );
+        assert_eq!(
+            expression(&Expr::TimeCall {
+                method: TimeMethod::ElapsedSeconds,
+                arguments: vec![Expr::State(
+                    "start".to_owned(),
+                    Type::Numeric(NumericType::Int64)
+                )],
+                return_type: Type::Numeric(NumericType::Float64),
+                is_async: false,
+            }),
+            "(Double(Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) - nexa_start) / 1_000_000_000.0)"
         );
         // A sleep is the one clock call that can throw, so the `Await` node is
         // what writes `try`.

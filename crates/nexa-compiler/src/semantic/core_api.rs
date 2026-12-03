@@ -685,6 +685,15 @@ pub const CORE_APIS: &[CoreApiDefinition] = &[
         [arg!("since", Int64)]
     ),
     api!(
+        "Time.elapsedSeconds",
+        Float64,
+        false,
+        false,
+        Environment,
+        "Returns seconds elapsed from a monotonic reading.",
+        [arg!("since", Int64)]
+    ),
+    api!(
         "Time.sleep",
         Void,
         true,

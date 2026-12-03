@@ -2036,6 +2036,7 @@ internal class NexaDevStateStore(internal val context: Context) {
                     "Now" -> System.currentTimeMillis()
                     "Monotonic" -> System.nanoTime()
                     "Elapsed" -> System.nanoTime() - ((first as? Number)?.toLong() ?: 0L)
+                    "ElapsedSeconds" -> (System.nanoTime() - ((first as? Number)?.toLong() ?: 0L)).toDouble() / 1_000_000_000.0
                     "Sleep" -> {
                         kotlinx.coroutines.delay((first as? Number)?.toLong() ?: 0L)
                         JSONObject.NULL
@@ -2896,6 +2897,7 @@ private fun NexaDevStateStore.evaluateTimeCall(
         "Now" -> System.currentTimeMillis()
         "Monotonic" -> System.nanoTime()
         "Elapsed" -> System.nanoTime() - ((first as? Number)?.toLong() ?: 0L)
+        "ElapsedSeconds" -> (System.nanoTime() - ((first as? Number)?.toLong() ?: 0L)).toDouble() / 1_000_000_000.0
         // A synchronous evaluator cannot suspend. The async path handles a real
         // sleep; here the request is reported and evaluation moves on rather than
         // blocking the thread it runs on.
