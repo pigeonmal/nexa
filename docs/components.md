@@ -360,6 +360,8 @@ app StoryViewer {
 
 `safeAreaInset` attaches measured content to one safe edge with no additional gap. When one compatible scroll owner is inside its content, Nexa reserves the attachment in that scroll viewport; without an owner it overlays the body, and with ambiguous ownership it does not select an arbitrary list. The attachment does not change `SystemInsets` values.
 
+An attachment's layout background paints its own bounds. The device's safe area positions the attachment, so its distance from the physical screen edge can vary by device.
+
 | Concern | Contract |
 |---|---|
 | Window metrics | One root snapshot carries viewport size and visual insets. iOS reads the window safe-area values; Android unions system bars, display cutouts, and waterfall insets and converts pixels to `dp`. Resize, rotation, cutouts, and transient bars update the snapshot. |

@@ -58,9 +58,6 @@ import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyRow
@@ -4556,7 +4553,7 @@ private fun NexaDevRenderAppBottomBarNode(
                         renderSelectedTab()
                     }
                     if (!isHiddenByPush) {
-                        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)) {
+                        Column(Modifier.fillMaxWidth()) {
                             NexaDevNodeList(
                                 customBar,
                                 module,

@@ -156,18 +156,6 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
     );
     imports.add(
         features.uses_adaptive_tabs,
-        "androidx.compose.foundation.layout.WindowInsets",
-    );
-    imports.add(
-        features.uses_adaptive_tabs,
-        "androidx.compose.foundation.layout.windowInsetsPadding",
-    );
-    imports.add(
-        features.uses_adaptive_tabs,
-        "androidx.compose.foundation.layout.navigationBars",
-    );
-    imports.add(
-        features.uses_adaptive_tabs,
         "androidx.compose.foundation.layout.padding",
     );
     imports.add(
@@ -766,7 +754,7 @@ pub(crate) fn render_app_bottom_bar(
         out.line_at(
             depth + 1,
             format_args!(
-                "Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)) {{"
+                "Column(Modifier.fillMaxWidth()) {{"
             ),
         );
         if hide_when_pushed {
@@ -1605,25 +1593,12 @@ mod tests {
         assert!(output.contains("LocalNexaNavigationStackDepth.current == 0"));
         assert!(output.contains("Box(Modifier.weight(1f).fillMaxWidth())"));
         assert!(output.contains(
-            "Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)) {"
+            "Column(Modifier.fillMaxWidth()) {"
         ));
         assert!(output.contains("NexaTextPrimitive(text = \"Destination\")"));
         assert!(output.contains("NexaTextPrimitive(text = \"Custom bar\")"));
 
-        let features = Features::analyze(&module);
-        let mut generated_imports = crate::generator::engine::imports::ImportSet::default();
-        imports(&features, &mut generated_imports);
-        let rendered_imports = generated_imports.render();
-        assert!(
-            rendered_imports.contains("import androidx.compose.foundation.layout.WindowInsets")
-        );
-        assert!(
-            rendered_imports
-                .contains("import androidx.compose.foundation.layout.windowInsetsPadding")
-        );
-        assert!(
-            rendered_imports.contains("import androidx.compose.foundation.layout.navigationBars")
-        );
+        assert!(!output.contains("windowInsetsPadding"));
     }
 
     #[test]

@@ -444,25 +444,17 @@ extension EnvironmentValues {
 @MainActor
 private struct NexaHideTabBarModifier: ViewModifier {
     @Environment(\.nexaHideTabBarWhenPushed) private var hideTabBarWhenPushed
-    @Environment(\.nexaCustomTabBarPresent) private var customTabBarPresent
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if !hideTabBarWhenPushed && !customTabBarPresent {
+        if hideTabBarWhenPushed {
             if #available(iOS 18.0, *) {
-                content
-                    .toolbarVisibility(.visible, for: .tabBar)
-                    .toolbar(.visible, for: .tabBar)
+                content.toolbarVisibility(.hidden, for: .tabBar)
             } else {
-                content.toolbar(.visible, for: .tabBar)
+                content.toolbar(.hidden, for: .tabBar)
             }
-        } else if #available(iOS 18.0, *) {
-            content
-                .toolbarVisibility(.hidden, for: .tabBar)
-                .toolbar(.hidden, for: .tabBar)
         } else {
             content
-                .toolbar(.hidden, for: .tabBar)
         }
     }
 }
@@ -3443,6 +3435,12 @@ struct NexaFormPrimitive<Content: View>: View {
             ))
             .environment(\.nexaFormTopPadding, firstChildIsSection ? effectivePadding.top : 0)
 
+        formViewport(form)
+            .modifier(NexaFormTopSafeAreaModifier(ignoreTopSafeArea: ignoresTopSafeArea))
+    }
+
+    @ViewBuilder
+    private func formViewport<FormContent: View>(_ form: FormContent) -> some View {
         // Margin constrains and clips the Form viewport. Explicit padding remains
         // inside the full viewport and therefore scrolls with the Form's content.
         if margin.top == 0, margin.leading == 0, margin.bottom == 0, margin.trailing == 0 {
@@ -3458,17 +3456,13 @@ struct NexaFormPrimitive<Content: View>: View {
 
     @ViewBuilder
     private func configuredForm<FormContent: View>(_ form: FormContent) -> some View {
-        // At an edge-to-edge app root, Form must not add its own top safe-area
-        // padding. Nested Forms stay within the parent navigation viewport.
-        let edgeToEdgeForm = form.modifier(
-            NexaFormTopSafeAreaModifier(ignoreTopSafeArea: ignoresTopSafeArea)
-        )
         if #available(iOS 17.0, *) {
-            edgeToEdgeForm
+            form
+                .contentMargins(.vertical, 0, for: .scrollContent)
                 .contentMargins(.leading, effectivePadding.leading, for: .scrollContent)
                 .contentMargins(.trailing, effectivePadding.trailing, for: .scrollContent)
         } else {
-            edgeToEdgeForm.listRowInsets(EdgeInsets(
+            form.listRowInsets(EdgeInsets(
                 top: 0,
                 leading: effectivePadding.leading,
                 bottom: 0,
@@ -4613,6 +4607,7 @@ struct NexaNavigationScreenPrimitive<Content: View>: View {
         // below the screen instead of shifting earlier content under the bars.
         GeometryReader { proxy in
             content.frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+                .environment(\.nexaEdgeToEdgeRoot, false)
         }
         // Android navigation content uses zero Scaffold window insets and extends
         // beneath the system navigation area. Keep pushed iOS screens edge-to-edge
@@ -4749,6 +4744,59 @@ const NEXA_APP_BOTTOM_BAR_PRIMITIVE: &str = r#"struct NexaAppBottomBarPrimitive:
             content.tint(tint)
         } else {
             content
+        }
+    }
+}
+
+struct NexaCustomTabBarVisibilityPrimitive: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.toolbarVisibility(.hidden, for: .tabBar)
+        } else {
+            content.toolbar(.hidden, for: .tabBar)
+        }
+    }
+}
+
+// SwiftUI applies toolbar visibility after attaching the tab controller.
+// Hide its bar before it can draw during the push transition.
+struct NexaCustomTabBarAttachmentPrimitive: UIViewRepresentable {
+    func makeUIView(context: Context) -> AttachmentView {
+        let view = AttachmentView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: AttachmentView, context: Context) {
+        uiView.hideNativeBar()
+    }
+
+    final class AttachmentView: UIView {
+        override func willMove(toWindow newWindow: UIWindow?) {
+            super.willMove(toWindow: newWindow)
+            if newWindow != nil { hideNativeBar() }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { hideNativeBar() }
+        }
+
+        func hideNativeBar() {
+            var responder: UIResponder? = self
+            while let current = responder {
+                if let controller = current as? UIViewController {
+                    if let tabs = (controller as? UITabBarController) ?? controller.tabBarController {
+                        if #available(iOS 18.0, *), !tabs.isTabBarHidden {
+                            tabs.setTabBarHidden(true, animated: false)
+                        }
+                        tabs.tabBar.isHidden = true
+                    }
+                    return
+                }
+                responder = current.next
+            }
         }
     }
 }
@@ -6156,7 +6204,7 @@ mod tests {
         assert!(!form.contains("nexaFormTopMarginCompensation"));
         assert!(!form.contains("logicalWindowSafeAreaInsets"));
         assert!(!form.contains("NexaScrollContentSafeAreaModifier("));
-        assert!(!form.contains("form.contentMargins(.vertical, 0, for: .scrollContent)"));
+        assert!(form.contains(".contentMargins(.vertical, 0, for: .scrollContent)"));
         assert!(form.contains("if #available(iOS 17.0, *)"));
         assert!(form.contains("if !firstChildIsSection, effectivePadding.top != 0"));
         assert!(form.contains(".frame(height: effectivePadding.top)"));
@@ -6293,13 +6341,10 @@ mod tests {
         assert!(
             primitives.contains("struct NexaHideTabBarWhenPushedEnvironmentKey: EnvironmentKey")
         );
-        assert!(
-            primitives.contains("struct NexaCustomTabBarPresentEnvironmentKey: EnvironmentKey")
-        );
         assert!(primitives.contains("private struct NexaHideTabBarModifier: ViewModifier"));
         assert!(
             primitives.contains(
-                "@Environment(\\.nexaCustomTabBarPresent) private var customTabBarPresent"
+                "@Environment(\\.nexaHideTabBarWhenPushed) private var hideTabBarWhenPushed"
             )
         );
         assert!(
@@ -8023,7 +8068,7 @@ mod tests {
         assert!(!swift.contains(".modifier(NexaNavigationChromeModifier("));
         assert!(swift.contains("struct NexaNavigationScreenPrimitive<Content: View>: View"));
         assert!(swift.contains(
-            "GeometryReader { proxy in\n            content.frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)\n        }\n        // Android navigation content uses zero Scaffold window insets and extends\n        // beneath the system navigation area. Keep pushed iOS screens edge-to-edge\n        // at the bottom as well; otherwise SwiftUI leaves a safe-area-sized gap\n        // after the final scroll content.\n        .ignoresSafeArea(.container, edges: .bottom)\n        .navigationTitle"
+            "GeometryReader { proxy in\n            content.frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)\n                .environment(\\.nexaEdgeToEdgeRoot, false)\n        }\n        // Android navigation content uses zero Scaffold window insets and extends\n        // beneath the system navigation area. Keep pushed iOS screens edge-to-edge\n        // at the bottom as well; otherwise SwiftUI leaves a safe-area-sized gap\n        // after the final scroll content.\n        .ignoresSafeArea(.container, edges: .bottom)\n        .navigationTitle"
         ));
         assert!(swift.contains(".toolbar(.visible, for: .navigationBar)"));
         assert!(swift.contains(".modifier(NexaHideTabBarModifier())"));
@@ -8040,8 +8085,11 @@ mod tests {
             "titled route output: {titled_route_output}"
         );
         assert!(swift.contains("let hideTabBar = hideTabBarWhenPushed && !path.isEmpty"));
+        assert!(swift.contains("if hideTabBar {"));
+        assert!(swift.contains("host.toolbarVisibility(.hidden, for: .tabBar)"));
+        assert!(swift.contains("host.toolbar(.hidden, for: .tabBar)"));
         assert!(
-            swift.contains(".toolbarVisibility(hideTabBar ? .hidden : .visible, for: .tabBar)")
+            !swift.contains("toolbarVisibility(hideTabBar ? .hidden : .visible, for: .tabBar)")
         );
         assert!(swift.contains(".navigationTitle(title)"));
         assert!(swift.contains("NexaNavigationTitleDisplayModeModifier(inline: inline)"));

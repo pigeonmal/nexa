@@ -307,6 +307,10 @@
       ],
       "translations": {}
     },
+    "Apply all four system insets": {
+      "source": "Apply all four system insets",
+      "translations": {}
+    },
     "Appointment date and time": {
       "source": "Appointment date and time",
       "translations": {}
@@ -381,6 +385,10 @@
     },
     "Back": {
       "source": "Back",
+      "translations": {}
+    },
+    "Back to catalog": {
+      "source": "Back to catalog",
       "translations": {}
     },
     "Background action: {backgroundActionCount}": {
@@ -499,6 +507,16 @@
     },
     "Bottom trailing": {
       "source": "Bottom trailing",
+      "translations": {}
+    },
+    "Bottom · orange: {value1}": {
+      "source": "Bottom · orange: {value1}",
+      "arguments": [
+        "value1"
+      ],
+      "argument_types": [
+        "String"
+      ],
       "translations": {}
     },
     "BottomSheet": {
@@ -1074,6 +1092,10 @@
     },
     "Each changed digit rolls independently using the device locale.": {
       "source": "Each changed digit rolls independently using the device locale.",
+      "translations": {}
+    },
+    "Each colored band matches its system inset. A zero inset has no band.": {
+      "source": "Each colored band matches its system inset. A zero inset has no band.",
       "translations": {}
     },
     "EaseIn": {
@@ -1919,6 +1941,16 @@
     },
     "Leading toolbar item": {
       "source": "Leading toolbar item",
+      "translations": {}
+    },
+    "Leading · blue: {value1}": {
+      "source": "Leading · blue: {value1}",
+      "arguments": [
+        "value1"
+      ],
+      "argument_types": [
+        "String"
+      ],
       "translations": {}
     },
     "Letter spacing": {
@@ -2942,6 +2974,10 @@
       "source": "Rotate 12°",
       "translations": {}
     },
+    "Rotate the device to inspect side insets.": {
+      "source": "Rotate the device to inspect side insets.",
+      "translations": {}
+    },
     "Rounded": {
       "source": "Rounded",
       "translations": {}
@@ -3626,6 +3662,10 @@
       "source": "Show sidebar",
       "translations": {}
     },
+    "Show zero padding": {
+      "source": "Show zero padding",
+      "translations": {}
+    },
     "Shows upload completion": {
       "source": "Shows upload completion",
       "translations": {}
@@ -3840,6 +3880,14 @@
     },
     "System appearance surface": {
       "source": "System appearance surface",
+      "translations": {}
+    },
+    "System insets": {
+      "source": "System insets",
+      "translations": {}
+    },
+    "System insets · four edges": {
+      "source": "System insets · four edges",
       "translations": {}
     },
     "Tab search state: {searchText}": {
@@ -4285,6 +4333,16 @@
       "source": "Top start",
       "translations": {}
     },
+    "Top · red: {value1}": {
+      "source": "Top · red: {value1}",
+      "arguments": [
+        "value1"
+      ],
+      "argument_types": [
+        "String"
+      ],
+      "translations": {}
+    },
     "Track #E8EDF5 · selected #2563EB": {
       "source": "Track #E8EDF5 · selected #2563EB",
       "translations": {}
@@ -4307,6 +4365,16 @@
     },
     "Trailing toolbar action": {
       "source": "Trailing toolbar action",
+      "translations": {}
+    },
+    "Trailing · purple: {value1}": {
+      "source": "Trailing · purple: {value1}",
+      "arguments": [
+        "value1"
+      ],
+      "argument_types": [
+        "String"
+      ],
       "translations": {}
     },
     "Travel dates": {
@@ -4393,6 +4461,10 @@
       ],
       "translations": {}
     },
+    "Values use points on iOS and dp on Android.": {
+      "source": "Values use points on iOS and dp on Android.",
+      "translations": {}
+    },
     "Vertical alignment: Start / Center / End": {
       "source": "Vertical alignment: Start / Center / End",
       "translations": {}
@@ -4443,6 +4515,14 @@
     "When the music starts tonight": {
       "source": "When the music starts tonight",
       "comment": "Timed lyrics or transcript preview",
+      "translations": {}
+    },
+    "White border: explicit SystemInsets padding": {
+      "source": "White border: explicit SystemInsets padding",
+      "translations": {}
+    },
+    "White border: zero padding": {
+      "source": "White border: zero padding",
       "translations": {}
     },
     "Width + min/max height constraints": {

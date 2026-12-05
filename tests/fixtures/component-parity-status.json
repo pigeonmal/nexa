@@ -372,6 +372,7 @@
     "TitleCustomCases": "Pending",
     "BottomBarAutoCases": "Pending",
     "BottomBarDetailCases": "Pending",
-    "BottomBarCustomCases": "Pending"
+    "BottomBarCustomCases": "Pending",
+    "SystemInsetsCases": "Pending"
   }
 }

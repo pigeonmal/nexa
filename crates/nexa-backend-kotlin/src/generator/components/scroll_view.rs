@@ -79,3 +79,14 @@ pub(crate) fn render_scroll_view(
     out.line_at(depth + 1, format_args!("}},"));
     out.line_at(depth, format_args!(" )"));
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scroll_view_consumes_inherited_content_padding_once() {
+        let helper = include_str!("scroll_view.kt");
+
+        assert_eq!(helper.matches("NexaScrollContentPrimitive { padding ->").count(), 2);
+        assert!(!helper.contains("NexaScrollContentPrimitive(LocalNexaScrollContentPadding.current)"));
+    }
+}

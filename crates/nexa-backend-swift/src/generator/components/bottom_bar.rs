@@ -86,6 +86,9 @@ pub(crate) fn render_bottom_bar_helpers(
                     out.push_str(
                         "\n        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)",
                     );
+                    if tab.navigation_title.is_some() {
+                        out.push_str("\n            .environment(\\.nexaEdgeToEdgeRoot, false)");
+                    }
                     if tab_contains_grouped_surface(&tab.children) {
                         out.push_str(
                             "\n            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())",
@@ -275,9 +278,9 @@ pub(crate) fn render_app_bottom_bar(
     if let Some(custom_bar) = custom_bar {
         out.push_str(".modifier(NexaAppBottomBarSafeAreaPrimitive())");
         out.push_str(
-            ".modifier(NexaHideTabBarModifier()).safeAreaInset(edge: .bottom, spacing: 0) {",
+            ".modifier(NexaCustomTabBarVisibilityPrimitive()).safeAreaInset(edge: .bottom, spacing: 0) {",
         );
-        out.push('\n');
+        out.push_str("\nGroup {\n");
         for child in custom_bar {
             crate::generator::components::render_node(
                 child,
@@ -288,7 +291,11 @@ pub(crate) fn render_app_bottom_bar(
             );
             out.push('\n');
         }
-        out.line_at(inner_depth + 1, format_args!("}}"));
+        out.push_str("}.frame(maxWidth: .infinity).ignoresSafeArea(.container, edges: .horizontal)\n");
+        out.line_at(
+            inner_depth + 1,
+            format_args!("}}.ignoresSafeArea(.container, edges: .bottom)"),
+        );
     }
     render_app_tab_navigation_modifiers(
         &selected_value,
@@ -321,9 +328,9 @@ pub(crate) fn render_app_bottom_bar(
     if let Some(custom_bar) = custom_bar {
         out.push_str(".modifier(NexaAppBottomBarSafeAreaPrimitive())");
         out.push_str(
-            ".modifier(NexaHideTabBarModifier()).safeAreaInset(edge: .bottom, spacing: 0) {",
+            ".modifier(NexaCustomTabBarVisibilityPrimitive()).safeAreaInset(edge: .bottom, spacing: 0) {",
         );
-        out.push('\n');
+        out.push_str("\nGroup {\n");
         for child in custom_bar {
             crate::generator::components::render_node(
                 child,
@@ -334,7 +341,11 @@ pub(crate) fn render_app_bottom_bar(
             );
             out.push('\n');
         }
-        out.line_at(inner_depth + 1, format_args!("}}"));
+        out.push_str("}.frame(maxWidth: .infinity).ignoresSafeArea(.container, edges: .horizontal)\n");
+        out.line_at(
+            inner_depth + 1,
+            format_args!("}}.ignoresSafeArea(.container, edges: .bottom)"),
+        );
     }
     render_app_tab_navigation_modifiers(
         &selected_value,
@@ -547,15 +558,18 @@ fn render_modern_tab_ref(
     } else {
         ""
     };
-    let content = if has_custom_bar {
-        format!("{prefix}_{index}().modifier(NexaHideTabBarModifier())")
-    } else {
-        format!("{prefix}_{index}()")
-    };
+    let content = format!("{prefix}_{index}()");
     let content = format!(
         "{content}.environment(\\.nexaTabIndex, Int32({}))",
         tab.index
     );
+    if has_custom_bar {
+        out.push_str(&format!(
+            "{content}.background(NexaCustomTabBarAttachmentPrimitive().frame(width: 0, height: 0)).modifier(NexaCustomTabBarVisibilityPrimitive()).tag(Int32({}))\n",
+            tab.index
+        ));
+        return;
+    }
     out.push_str(&format!(
         "Tab(value: Int32({}){}) {{\n{}{content}\n{}}} label: {{\n{}{}\n{}}}",
         tab.index,
@@ -590,15 +604,19 @@ fn render_legacy_tab_ref(
     out: &mut SourceWriter,
 ) {
     indent(out, depth);
-    let content = if has_custom_bar {
-        format!("{prefix}_{index}().toolbar(.hidden, for: .tabBar)")
-    } else {
-        format!("{prefix}_{index}()")
-    };
+    let content = format!("{prefix}_{index}()");
     out.push_str(&format!(
         "{content}.environment(\\.nexaTabIndex, Int32({}))\n",
         tab.index
     ));
+    if has_custom_bar {
+        indent(out, depth);
+        out.push_str(&format!(
+            ".background(NexaCustomTabBarAttachmentPrimitive().frame(width: 0, height: 0)).modifier(NexaCustomTabBarVisibilityPrimitive()).tag(Int32({}))\n",
+            tab.index
+        ));
+        return;
+    }
     indent(out, depth + 1);
     out.push_str(".tabItem {\n");
     indent(out, depth + 2);
@@ -998,7 +1016,9 @@ mod tests {
                 .count(),
             2,
         );
-        assert!(output.contains(".modifier(NexaHideTabBarModifier()).safeAreaInset(edge: .bottom"));
+        assert!(output.contains(".modifier(NexaCustomTabBarVisibilityPrimitive()).safeAreaInset(edge: .bottom"));
+        assert!(output.contains(".modifier(NexaCustomTabBarVisibilityPrimitive()).tag(Int32(4))"));
+        assert!(output.contains("}.ignoresSafeArea(.container, edges: .bottom)"));
         assert!(output.contains("Text(\"Custom bar\")"));
         assert!(output.contains("adaptiveStyle: false"));
     }

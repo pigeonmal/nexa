@@ -45,7 +45,7 @@ internal fun NexaScrollViewPrimitive(
         androidx.compose.foundation.layout.Column(
             modifier = modifier.verticalScroll(scrollState),
         ) {
-            NexaScrollContentPrimitive(LocalNexaScrollContentPadding.current) { padding ->
+            NexaScrollContentPrimitive { padding ->
                 androidx.compose.foundation.layout.Box(
                     modifier = androidx.compose.ui.Modifier.padding(padding),
                 ) { content() }
@@ -55,7 +55,7 @@ internal fun NexaScrollViewPrimitive(
         androidx.compose.foundation.layout.Row(
             modifier = modifier.horizontalScroll(scrollState),
         ) {
-            NexaScrollContentPrimitive(LocalNexaScrollContentPadding.current) { padding ->
+            NexaScrollContentPrimitive { padding ->
                 androidx.compose.foundation.layout.Box(
                     modifier = androidx.compose.ui.Modifier.padding(padding),
                 ) { content() }

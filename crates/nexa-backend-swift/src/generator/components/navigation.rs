@@ -719,6 +719,7 @@ pub(crate) fn render_screen_view(
         out.push_str(
             "\n        }\n            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)\n",
         );
+        out.push_str("            .environment(\\.nexaEdgeToEdgeRoot, true)\n");
     }
     lifecycle::render_on_appear(screen.on_appear.as_deref(), screen.on_appear_async, 2, out);
     lifecycle::render_screen_focus_modifiers(

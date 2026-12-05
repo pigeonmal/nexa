@@ -1,6 +1,6 @@
 # Nexa Agent Review
 
-> **In progress** · 31 reviewed · 0 in progress · 18 pending · iOS + Android · native AOT + DevRuntime
+> **In progress** · 31 reviewed · 0 in progress · 19 pending · iOS + Android · native AOT + DevRuntime
 
 Review shared behavior and appearance across iOS and Android. Build success and sampled device checks do not establish exhaustive parity.
 
@@ -69,6 +69,7 @@ Active route: **NavigationCases**. Human approval also approves Agent Review; Ag
 
 | Route | Human review | Agent Review |
 |---|---|---|
+| SystemInsetsCases | Pending | Pending |
 | ColumnCases | Approved | Approved |
 | RowCases | Approved | Approved |
 | StackCases | Approved | Approved |

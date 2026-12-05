@@ -486,7 +486,10 @@ pub(crate) fn append_surface_and_effect_modifiers(
         append_modifier(
             out,
             depth,
-            &format!("background({})", colors::expression_for_color(color)),
+            &format!(
+                "background({}, ignoresSafeAreaEdges: [])",
+                colors::expression_for_color(color)
+            ),
         );
     }
     if style.corner_radius.is_some() || style.corner_radius_bottom.is_some() {
@@ -1015,6 +1018,7 @@ mod tests {
             .find(".modifier(NexaAnimateContentSizeModifier(animation: .timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.3)))")
             .unwrap();
         let background = generated.find(".background(").unwrap();
+        assert!(generated.contains(", ignoresSafeAreaEdges: [])"));
         assert!(minimum < animation && animation < background);
     }
 

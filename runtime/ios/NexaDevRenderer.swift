@@ -716,6 +716,11 @@ private func nexaDevContainsTabNavigationTitle(_ nodes: [Any]) -> Bool {
     return false
 }
 
+private func nexaDevScreenHasNavigationTitle(_ screen: [String: Any]) -> Bool {
+    screen["navigation_title"] is [String: Any]
+        || nexaDevContainsTabNavigationTitle(screen["body"] as? [Any] ?? [])
+}
+
 private extension View {
     @ViewBuilder
     func nexaDevGlass(tint: Color?, shape: NexaDevGlassShape) -> some View {
@@ -1304,6 +1309,7 @@ struct NexaDevNodeList: View {
     @Environment(\.nexaDevNavigationStackIdentity) private var navigationStackIdentity
     @Environment(\.nexaDevNavigationPath) private var navigationPath
     @Environment(\.nexaVisualSafeAreaInsets) private var visualSafeInsets
+    @Environment(\.nexaEdgeToEdgeRoot) private var isEdgeToEdgeRoot
     @Environment(\.nexaWindowMetrics) private var windowMetrics
     @Environment(\.layoutDirection) private var layoutDirection
 
@@ -1473,7 +1479,7 @@ struct NexaDevNodeList: View {
             styled = AnyView(styled.modifier(NexaDevAnimateContentSizeModifier(animation: value)))
         }
         if let background = nexaDevColorExpression(style["background"], isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) {
-            styled = AnyView(styled.background(background))
+            styled = AnyView(styled.background(background, ignoresSafeAreaEdges: []))
         }
         let cornerRadiusValue = nexaDevNumberExpression(style["corner_radius"], store: store, locals: locals, scope: scope)
         let bottomCornerRadius = nexaDevNumberExpression(style["corner_radius_bottom"], store: store, locals: locals, scope: scope)
@@ -3708,29 +3714,28 @@ struct NexaDevNodeList: View {
                 // AOT tab helpers fill the native TabView page and pin Nexa
                 // content to its top-leading corner. Keep the dynamic renderer's
                 // proposal identical so tab contents align the same on both hosts.
-                var finalView = AnyView(tabContent.frame(
+                return AnyView(tabContent.frame(
                     maxWidth: .infinity,
                     maxHeight: .infinity,
                     alignment: .topLeading
-                ))
-                if customBar != nil {
-                    if #available(iOS 18.0, *) {
-                        finalView = AnyView(
-                            finalView
-                                .toolbarVisibility(.hidden, for: .tabBar)
-                                .toolbar(.hidden, for: .tabBar)
-                        )
-                    } else {
-                        finalView = AnyView(
-                            finalView
-                                .toolbar(.hidden, for: .tabBar)
-                        )
-                    }
-                }
-                return finalView
+                ).environment(\.nexaEdgeToEdgeRoot, navTitle == nil ? isEdgeToEdgeRoot : false))
             }
             var tabView: AnyView
-            if #available(iOS 18.0, *) {
+            if customBar != nil {
+                tabView = AnyView(TabView(selection: selection) {
+                    ForEach(tabs.indices, id: \.self) { index in
+                        tabContent(index)
+                            .background(NexaCustomTabBarAttachmentPrimitive().frame(width: 0, height: 0))
+                            .modifier(NexaCustomTabBarVisibilityPrimitive())
+                            .tag(tabs[index]["index"] as? Int ?? index)
+                    }
+                }.modifier(NexaAppBottomBarPrimitive(
+                    tint: tint,
+                    adaptiveStyle: false,
+                    activatesSearchTab: false,
+                    minimizeOnScroll: minimizeOnScroll
+                )))
+            } else if #available(iOS 18.0, *) {
                 tabView = AnyView(TabView(selection: selection) {
                     ForEach(0..<tabs.count, id: \.self) { index in
                         let tab = tabs[index]
@@ -3830,14 +3835,9 @@ struct NexaDevNodeList: View {
                     .environment(\.nexaDevTabReselectToRoot, reselectToRoot)
             )
             if let customBar {
-                var barView: AnyView = tabView
-                if #available(iOS 18.0, *) {
-                    barView = AnyView(barView.toolbarVisibility(.hidden, for: .tabBar))
-                }
-                tabView = AnyView(barView
-                    .background(NexaDevTabBarHiddenProbe().frame(width: 1, height: 1).allowsHitTesting(false))
+                tabView = AnyView(tabView
+                    .modifier(NexaCustomTabBarVisibilityPrimitive())
                     .modifier(NexaAppBottomBarSafeAreaPrimitive())
-                    .toolbar(.hidden, for: .tabBar)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         NexaDevNodeList(
                             nodes: customBar,
@@ -3847,7 +3847,10 @@ struct NexaDevNodeList: View {
                             stateScope: scope
                         )
                         .environment(\.nexaDevNodeIdentity, "\(identity)/custom-bar")
-                    })
+                        .frame(maxWidth: .infinity)
+                        .ignoresSafeArea(.container, edges: .horizontal)
+                    }
+                    .ignoresSafeArea(.container, edges: .bottom))
             }
             let titledTabs = tabs.filter {
                 $0["navigation_title"] is [String: Any] || !nexaDevTabToolbars($0).isEmpty
@@ -4093,32 +4096,6 @@ struct NexaDevNodeList: View {
     }
 
 @MainActor
-private struct NexaDevTabBarHiddenProbe: UIViewRepresentable {
-    func makeUIView(context: Context) -> ProbeView { ProbeView() }
-    func updateUIView(_ view: ProbeView, context: Context) { view.hideTabBar() }
-
-    @MainActor
-    final class ProbeView: UIView {
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            DispatchQueue.main.async { [weak self] in
-                self?.hideTabBar()
-            }
-        }
-        func hideTabBar() {
-            var responder: UIResponder? = self
-            while let current = responder {
-                if let tab = current as? UITabBarController {
-                    tab.tabBar.isHidden = true
-                    return
-                }
-                responder = current.next
-            }
-        }
-    }
-}
-
-@MainActor
 private struct NexaDevNavigationBackSwipeModifier: ViewModifier {
     @Binding var path: [NexaDevRoute]
 
@@ -4222,25 +4199,17 @@ private struct NexaDevNavigationBackGestureProbe: UIViewRepresentable {
 
 private struct NexaHideTabBarModifier: ViewModifier {
     @Environment(\.nexaDevHideTabBarWhenPushed) private var hideTabBarWhenPushed
-    @Environment(\.nexaDevCustomTabBarPresent) private var customTabBarPresent
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if !hideTabBarWhenPushed && !customTabBarPresent {
+        if hideTabBarWhenPushed {
             if #available(iOS 18.0, *) {
-                content
-                    .toolbarVisibility(.visible, for: .tabBar)
-                    .toolbar(.visible, for: .tabBar)
+                content.toolbarVisibility(.hidden, for: .tabBar)
             } else {
-                content.toolbar(.visible, for: .tabBar)
+                content.toolbar(.hidden, for: .tabBar)
             }
-        } else if #available(iOS 18.0, *) {
-            content
-                .toolbarVisibility(.hidden, for: .tabBar)
-                .toolbar(.hidden, for: .tabBar)
         } else {
             content
-                .toolbar(.hidden, for: .tabBar)
         }
     }
 }
@@ -4371,7 +4340,7 @@ private struct NexaDevNavigationStackHostView: View {
             .environment(\.nexaDevNavigationStackIdentity, stackIdentity)
             .environment(\.nexaDevHideTabBarWhenPushed, hideTabBarWhenPushed)
 
-        if showNavigationBar, screen["navigation_title"] is [String: Any] {
+        if showNavigationBar, nexaDevScreenHasNavigationTitle(screen) {
             return AnyView(screenContent.modifier(NexaHideTabBarModifier()))
         }
         return AnyView(
@@ -4443,12 +4412,17 @@ private struct NexaDevNavigationStackHostView: View {
                 presentedContent(presented)
             }
         let hideTabBar = hideTabBarWhenPushed && !path.wrappedValue.isEmpty
-        let tabBarStyledStack: AnyView = if #available(iOS 18.0, *) {
-            AnyView(styledStack
-                .toolbarVisibility(hideTabBar ? .hidden : .visible, for: .tabBar)
-                .toolbar(hideTabBar ? .hidden : .visible, for: .tabBar))
+        let tabBarStyledStack: AnyView
+        if hideTabBar {
+            if #available(iOS 18.0, *) {
+                tabBarStyledStack = AnyView(styledStack.toolbarVisibility(.hidden, for: .tabBar))
+            } else {
+                tabBarStyledStack = AnyView(styledStack.toolbar(.hidden, for: .tabBar))
+            }
         } else {
-            AnyView(styledStack.toolbar(hideTabBar ? .hidden : .visible, for: .tabBar))
+            // Don't force visibility on every route; a nested custom bar must
+            // be able to hide its own native TabView chrome immediately.
+            tabBarStyledStack = AnyView(styledStack)
         }
 
         if !showNavigationBar {
@@ -4482,9 +4456,8 @@ private struct NexaDevNavigationStackHostView: View {
         let stackIdentity = "\(identity)/root/\(rootScreenName)"
         let rootValues = argumentValues(rootScreen, expressions: rootArguments, locals: locals, scope: scope)
         let content = renderScreen(rootScreen, parameters: rootValues, scope: "screen/\(rootScreenName)", entryId: "root", navigatorId: stackIdentity)
-        let hasRootHeader = rootScreen["navigation_title"] is [String: Any]
+        let hasRootHeader = nexaDevScreenHasNavigationTitle(rootScreen)
             || !nexaDevTabToolbars(rootScreen["body"] as? [Any] ?? []).isEmpty
-            || nexaDevContainsTabNavigationTitle(rootScreen["body"] as? [Any] ?? [])
         let rootContent: AnyView = if !showNavigationBar {
             AnyView(
                 content
@@ -4678,9 +4651,10 @@ private struct NexaDevNavigationStackHostView: View {
             let hasTabNavigationTitle = nexaDevContainsTabNavigationTitle(
                 currentScreen["body"] as? [Any] ?? []
             )
+            let edgeContent = screenContent.environment(\.nexaEdgeToEdgeRoot, true)
             decoratedScreen = hasTabNavigationTitle
-                ? AnyView(screenContent)
-                : AnyView(screenContent.toolbar(.hidden, for: .navigationBar))
+                ? AnyView(edgeContent)
+                : AnyView(edgeContent.toolbar(.hidden, for: .navigationBar))
         }
         let performRouteLifecycle: ([Any]?) -> Void = { actions in
             guard let actions, !actions.isEmpty else { return }

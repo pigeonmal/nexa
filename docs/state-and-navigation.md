@@ -113,6 +113,9 @@ When porting an existing custom tab shell, keep the responsibilities mapped like
 
 Use `Toolbar` for native navigation-bar actions at the top of a destination. It does not replace `TabBar`: a custom bottom toolbar belongs in `AppBottomBar` so Nexa keeps destination routing and the app's tab presentation together.
 
+The custom `TabBar` extends to the screen edges. Use explicit padding such as
+`padding: Insets(bottom: SystemInsets.bottom)` to keep controls clear of the system gesture area.
+
 The custom `TabBar` is a presentation slot; `Tab` metadata does not create or populate its visible controls. Bind each custom tab press to the same app-scoped selected-tab state passed to `AppBottomBar`, so navigation and the custom active state stay synchronized across destinations:
 
 ```nx
@@ -138,14 +141,30 @@ app BrandedTabs {
                 Row(gap: 24, alignment: Center, padding: 12, background: "#09090B") {
                     Pressable(accessibilityLabel: "Home tab", accessibilityRole: Button) {
                         Column(gap: 4, alignment: Center) {
-                            Icon(Icons.system.home, description: "Home", size: 20, color: "#FFFFFF")
-                            Text("Home", color: "#FFFFFF")
+                            Icon(
+                                Icons.system.home,
+                                description: "Home",
+                                size: 20,
+                                color: selectedTab == 0 ? "#E11D48" : "#A1A1AA"
+                            )
+                            Text(
+                                "Home",
+                                color: selectedTab == 0 ? "#E11D48" : "#A1A1AA"
+                            )
                         }
                     }.onTap { selectedTab = 0 }
                     Pressable(accessibilityLabel: "Profile tab", accessibilityRole: Button) {
                         Column(gap: 4, alignment: Center) {
-                            Icon(Icons.system.person, description: "Profile", size: 20, color: "#A1A1AA")
-                            Text("Profile", color: "#A1A1AA")
+                            Icon(
+                                Icons.system.person,
+                                description: "Profile",
+                                size: 20,
+                                color: selectedTab == 1 ? "#E11D48" : "#A1A1AA"
+                            )
+                            Text(
+                                "Profile",
+                                color: selectedTab == 1 ? "#E11D48" : "#A1A1AA"
+                            )
                         }
                     }.onTap { selectedTab = 1 }
                 }

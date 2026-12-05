@@ -61,6 +61,9 @@ app ComponentParity {
         } else {
           Form(padding: Insets(top: SystemInsets.top)) {
             Section(title: "Featured") {
+                NavigationLink(destination: SystemInsetsCases) {
+                    Text("System insets · four edges")
+                }
                 Button("Test hideWhenPushed from app root") {
                     showBottomBarRootAudit = true
                 }
@@ -234,6 +237,66 @@ app ComponentParity {
                 }
             }
           }
+        }
+    }
+
+    screen SystemInsetsCases {
+        state applyInsets: Bool = false
+        Stack(width: Fill, height: Fill, background: "#111827") {
+            Column(gap: 0, width: Fill, height: Fill) {
+                Row(width: Fill, height: SystemInsets.top, background: "#DC2626") { Spacer() }
+                Spacer()
+                Row(width: Fill, height: SystemInsets.bottom, background: "#D97706") { Spacer() }
+            }
+            Row(gap: 0, width: Fill, height: Fill) {
+                Column(width: SystemInsets.leading, height: Fill, background: "#2563EB") { Spacer() }
+                Spacer()
+                Column(width: SystemInsets.trailing, height: Fill, background: "#9333EA") { Spacer() }
+            }
+            Column(
+                width: Fill,
+                height: Fill,
+                padding: Insets(
+                    top: applyInsets ? SystemInsets.top : 0,
+                    bottom: applyInsets ? SystemInsets.bottom : 0,
+                    leading: applyInsets ? SystemInsets.leading : 0,
+                    trailing: applyInsets ? SystemInsets.trailing : 0
+                )
+            ) {
+                Column(width: Fill, height: Fill, borderColor: "#FFFFFF", borderWidth: 2) {
+                    Spacer()
+                }
+            }
+            ScrollView(
+                axis: Vertical,
+                width: Fill,
+                height: Fill,
+                padding: Insets(
+                    top: SystemInsets.top + 16,
+                    bottom: SystemInsets.bottom + 16,
+                    leading: SystemInsets.leading + 16,
+                    trailing: SystemInsets.trailing + 16
+                )
+            ) {
+                Column(gap: 16, width: Fill, alignment: Start) {
+                    Button("Back to catalog") { Navigation.back() }
+                    Text("System insets", fontSize: 28, fontWeight: Bold, color: "#FFFFFF")
+                    Text("Top · red: \\(SystemInsets.top)", color: "#FCA5A5")
+                    Text("Bottom · orange: \\(SystemInsets.bottom)", color: "#FCD34D")
+                    Text("Leading · blue: \\(SystemInsets.leading)", color: "#93C5FD")
+                    Text("Trailing · purple: \\(SystemInsets.trailing)", color: "#D8B4FE")
+                    Text("Values use points on iOS and dp on Android.", color: "#FFFFFF")
+                    Text("Each colored band matches its system inset. A zero inset has no band.", color: "#FFFFFF")
+                    Button(applyInsets ? "Show zero padding" : "Apply all four system insets") {
+                        applyInsets = !applyInsets
+                    }
+                    Text(
+                        applyInsets ? "White border: explicit SystemInsets padding" : "White border: zero padding",
+                        color: "#FFFFFF"
+                    )
+                    Text("Rotate the device to inspect side insets.", color: "#FFFFFF")
+                }
+            }
         }
     }
 
@@ -3096,18 +3159,34 @@ app ComponentParity {
                 Text("Saved tab content")
             }
             TabBar {
-                Row(gap: 8, padding: 12, background: "#242428") {
+                Row(background: "#242428") {
                     Pressable(accessibilityLabel: "Select Home tab", accessibilityRole: Button) {
                         Column(gap: 4, alignment: Center) {
-                            Icon(Icons.system.home, description: "Home", size: 20, color: "#FFFFFF")
-                            Text("Home", color: "#FFFFFF")
+                            Icon(
+                                Icons.system.home,
+                                description: "Home",
+                                size: 20,
+                                color: customBarSelected == 0 ? "#E11D48" : "#A1A1AA"
+                            )
+                            Text(
+                                "Home",
+                                color: customBarSelected == 0 ? "#E11D48" : "#A1A1AA"
+                            )
                         }
                     }.onTap { customBarSelected = 0 }
                     Spacer()
                     Pressable(accessibilityLabel: "Select Saved tab", accessibilityRole: Button) {
                         Column(gap: 4, alignment: Center) {
-                            Icon(Icons.system.bookmark, description: "Saved", size: 20, color: "#FFFFFF")
-                            Text("Saved", color: "#FFFFFF")
+                            Icon(
+                                Icons.system.bookmark,
+                                description: "Saved",
+                                size: 20,
+                                color: customBarSelected == 1 ? "#E11D48" : "#A1A1AA"
+                            )
+                            Text(
+                                "Saved",
+                                color: customBarSelected == 1 ? "#E11D48" : "#A1A1AA"
+                            )
                         }
                     }.onTap { customBarSelected = 1 }
                 }

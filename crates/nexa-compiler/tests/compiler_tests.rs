@@ -1629,7 +1629,7 @@ fn scroll_view_has_explicit_axis_content_extent_and_typed_scroll_refs() {
     assert!(kotlin.contains("NexaScrollViewRef()"));
     assert!(kotlin.contains(".scrollToOffset(120.0, false)"));
     assert!(kotlin.contains("modifier.verticalScroll(scrollState)"));
-    assert!(kotlin.contains("NexaScrollContentPrimitive(LocalNexaScrollContentPadding.current)"));
+    assert!(kotlin.contains("NexaScrollContentPrimitive { padding ->"));
 }
 
 #[test]

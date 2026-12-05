@@ -575,12 +575,17 @@ private struct NexaNavigationPathHost<Content: View>: View {
                 path.removeAll()
             }
         let hideTabBar = hideTabBarWhenPushed && !path.isEmpty
-        if #available(iOS 18.0, *) {
-            host
-                .toolbarVisibility(hideTabBar ? .hidden : .visible, for: .tabBar)
-                .toolbar(hideTabBar ? .hidden : .visible, for: .tabBar)
+        // Keep visibility automatic unless this stack must hide the bar. An
+        // explicit `.visible` preference can override a nested custom bar's
+        // `.hidden` preference while its destination is being pushed.
+        if hideTabBar {
+            if #available(iOS 18.0, *) {
+                host.toolbarVisibility(.hidden, for: .tabBar)
+            } else {
+                host.toolbar(.hidden, for: .tabBar)
+            }
         } else {
-            host.toolbar(hideTabBar ? .hidden : .visible, for: .tabBar)
+            host
         }
     }
 }
