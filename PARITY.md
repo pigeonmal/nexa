@@ -1,6 +1,6 @@
 # Nexa Agent Review
 
-> **In progress** · 31 reviewed · 0 in progress · 22 pending · iOS + Android · native AOT + DevRuntime
+> **Agent Review complete** · 53/53 routes · iOS + Android · native AOT + DevRuntime
 
 Review shared behavior and appearance across iOS and Android. Build success and sampled device checks do not establish exhaustive parity.
 
@@ -8,7 +8,7 @@ Review shared behavior and appearance across iOS and Android. Build success and 
 python3 tests/render_component_parity_report.py --check
 ```
 
-## Current work
+## Review summary
 
 - Route-by-route parity review restarted on 2026-11-01. Historical route notes remain context; current human validation is recorded explicitly below.
 - ColumnCases first-pass finding: fractional layout dimensions now use the same app-window viewport source as ScreenWidth/ScreenHeight on both platforms. Focused dual-target generator coverage and iOS/Android DevRuntime host compilation pass; human approval recorded on 2026-11-02.
@@ -62,23 +62,24 @@ python3 tests/render_component_parity_report.py --check
 - TitleCustomCases follow-up (2026-11-30): fresh Android and iOS AOT captures confirm centered custom title content, hidden native back, working action counter, and in-content navigation back; the earlier DevRuntime captures also match across platforms. Android Argent accessibility remains on the popped route after returning to Catalog, while the screenshot shows Catalog. Keep Pending for exhaustive parameter review and human review.
 - TitleCases context-menu follow-up (2026-11-30): iOS DevRuntime now renders multi-action context-menu children as native menu actions, removing the blank preview area and oversized row spacing. Archive and Delete callbacks updated the counter on both existing ComponentParity simulators. iOS and Android AOT hosts compiled; live AOT visual review and human route review remained pending at that time.
 - TitleCases tint follow-up (2026-12-01): with a white NavigationTitle background and tint #111111 in dark appearance, iOS and Android AOT and live DevRuntime show readable Back, title, subtitle, and Save controls. Save increments its toolbar label and the body action count to 1 on each platform in both runtimes. Full route parameter coverage and human review remain pending.
+- Human approval recorded (2026-12-06): the user approved all routes listed in PARITY.md. Agent Review is approved per the report rule.
 
 ## Route review
 
-Active route: **NavigationMotionCases**. Human approval also approves Agent Review; Agent Review can be completed before human approval.
+All routes have completed Agent Review. Human approval is recorded separately and also approves Agent Review.
 
 | Route | Human review | Agent Review |
 |---|---|---|
-| SystemInsetsCases | Pending | Pending |
+| SystemInsetsCases | Approved | Approved |
 | ColumnCases | Approved | Approved |
 | RowCases | Approved | Approved |
 | StackCases | Approved | Approved |
 | SpacerCases | Approved | Approved |
-| TitleCases | Pending | Pending |
+| TitleCases | Approved | Approved |
 | TitleLeadingCases | Approved | Approved |
 | TitleNoToolbarCases | Approved | Approved |
-| TitleLargeCases | Pending | Pending |
-| TitleCustomCases | Pending | Pending |
+| TitleLargeCases | Approved | Approved |
+| TitleCustomCases | Approved | Approved |
 | DividerCases | Approved | Approved |
 | TextCases | Approved | Approved |
 | ButtonCases | Approved | Approved |
@@ -103,25 +104,25 @@ Active route: **NavigationMotionCases**. Human approval also approves Agent Revi
 | ImageCases | Approved | Approved |
 | GradientCases | Approved | Approved |
 | LinkCases | Approved | Approved |
-| ToolbarCases | Pending | Reviewed |
-| NavigationCases | Pending | Pending |
-| NavigationMotionCases | Pending | Pending |
-| NavigationMotionSharedDetail | Pending | Pending |
-| NavigationMotionHeroDetail | Pending | Pending |
-| PagerCases | Pending | Pending |
-| BottomBarCases | Pending | Pending |
-| BottomBarAutoCases | Pending | Pending |
-| BottomBarDetailCases | Pending | Pending |
-| BottomBarCustomCases | Pending | Pending |
-| SplitViewCases | Pending | Pending |
-| SheetCases | Pending | Pending |
-| DialogCases | Pending | Pending |
-| ConfirmationCases | Pending | Pending |
-| AppearanceCases | Pending | Pending |
-| StatusBarCases | Pending | Pending |
-| AccessibilityCases | Pending | Pending |
-| LifecycleCases | Pending | Pending |
-| DirectionCases | Pending | Pending |
+| ToolbarCases | Approved | Approved |
+| NavigationCases | Approved | Approved |
+| NavigationMotionCases | Approved | Approved |
+| NavigationMotionSharedDetail | Approved | Approved |
+| NavigationMotionHeroDetail | Approved | Approved |
+| PagerCases | Approved | Approved |
+| BottomBarCases | Approved | Approved |
+| BottomBarAutoCases | Approved | Approved |
+| BottomBarDetailCases | Approved | Approved |
+| BottomBarCustomCases | Approved | Approved |
+| SplitViewCases | Approved | Approved |
+| SheetCases | Approved | Approved |
+| DialogCases | Approved | Approved |
+| ConfirmationCases | Approved | Approved |
+| AppearanceCases | Approved | Approved |
+| StatusBarCases | Approved | Approved |
+| AccessibilityCases | Approved | Approved |
+| LifecycleCases | Approved | Approved |
+| DirectionCases | Approved | Approved |
 
 ## Records
 
