@@ -63,17 +63,24 @@ label=iOS
 if [[ "$platform" == android ]]; then label=Android; fi
 wait_for_log() {
     local expected=$1
-    for _ in $(seq 1 180); do
+    local timeout=${2:-180}
+    for _ in $(seq 1 "$timeout"); do
         if grep -Fq "$expected" "$log_file"; then return 0; fi
         if ! kill -0 "$dev_pid" 2>/dev/null; then cat "$log_file" >&2; return 1; fi
         sleep 1
     done
+    if [[ "$platform" == "android" ]]; then
+        echo "Android device state at component DevRuntime connection timeout:" >&2
+        adb devices -l >&2 || true
+        adb reverse --list >&2 || true
+        adb logcat -d -t 300 >&2 || true
+    fi
     cat "$log_file" >&2
     echo "timed out waiting for: $expected" >&2
     return 1
 }
 
-wait_for_log "Nexa $label dev runtime connected."
+wait_for_log "Nexa $label dev runtime connected." 600
 wait_for_log "Nexa $label dev runtime applied module"
 patch_count=$(grep -Fc "Nexa $label dev runtime applied patch" "$log_file" || true)
 module_count=$(grep -Fc "Nexa $label dev runtime applied module" "$log_file" || true)
