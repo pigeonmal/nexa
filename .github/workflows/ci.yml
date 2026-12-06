@@ -275,6 +275,16 @@ jobs:
             echo "Android emulator definition was not created in $ANDROID_AVD_HOME" >&2
             exit 1
           fi
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+          else
+            echo "Android x86_64 emulator requires /dev/kvm on this runner" >&2
+            exit 1
+          fi
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo "Android emulator runner cannot access /dev/kvm" >&2
+            exit 1
+          fi
           "$emulator_bin" -avd nexa-ci -no-window -no-audio -no-boot-anim \
             -no-snapshot-save -gpu swiftshader_indirect >"$RUNNER_TEMP/nexa-emulator.log" 2>&1 &
           if ! timeout 120s adb wait-for-device; then
