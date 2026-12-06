@@ -115,6 +115,12 @@ hr_wait_for_log() {
         fi
         sleep 1
     done
+    if [[ "$HR_PLATFORM" == "android" ]]; then
+        echo "Android device state at DevRuntime connection timeout:" >&2
+        adb devices -l >&2 || true
+        adb reverse --list >&2 || true
+        adb logcat -d -t 300 >&2 || true
+    fi
     cat "$HR_LOG" >&2
     echo "timed out waiting for log pattern: $pattern" >&2
     return 1
