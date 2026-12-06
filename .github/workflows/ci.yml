@@ -260,9 +260,19 @@ jobs:
             echo "Android emulator binary not found at $emulator_bin" >&2
             exit 1
           fi
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager_log="$RUNNER_TEMP/nexa-avdmanager.log"
           if ! timeout 120s avdmanager create avd --force --name nexa-ci \
-            --package 'system-images;android-35;google_apis;x86_64' <<<"no"; then
+            --package 'system-images;android-35;google_apis;x86_64' <<<"no" >"$avdmanager_log" 2>&1; then
+            cat "$avdmanager_log" >&2
             echo "Could not create Android emulator within 120 seconds" >&2
+            exit 1
+          fi
+          if [[ ! -f "$ANDROID_AVD_HOME/nexa-ci.ini" ]]; then
+            cat "$avdmanager_log" >&2
+            avdmanager list avd >&2 || true
+            echo "Android emulator definition was not created in $ANDROID_AVD_HOME" >&2
             exit 1
           fi
           "$emulator_bin" -avd nexa-ci -no-window -no-audio -no-boot-anim \
