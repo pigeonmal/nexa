@@ -35,6 +35,9 @@ if int(match.group(2)) < 24:
 PY
 fi
 cp "$script_dir/fixtures/dev_component_initial.nx" "$project/App.nx"
+# Finish the cold native host build before starting the connection timer. The
+# live dev command can then install and connect without spending its budget on Gradle.
+(cd "$project" && "$nexa" dev "--$platform" --compile-only)
 rm -f "$project/dev-stdin"
 mkfifo "$project/dev-stdin"
 exec 3<>"$project/dev-stdin"
