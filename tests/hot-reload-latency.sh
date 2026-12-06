@@ -39,10 +39,10 @@ if [[ "$platform" == ios ]]; then
 fi
 hr_start_dev
 
-# The first DevRuntime launch compiles the complete native host. On CI's cold
-# Xcode/Gradle caches that build can take several minutes; don't report a
-# connection failure while the native build is still progressing.
-hr_wait_for_log "Nexa $HR_PLATFORM_LABEL dev runtime connected." 600
+# Allow cold builds their own deadline. The connection deadline starts once
+# Nexa has finished building, installing and launching the host.
+hr_wait_for_log "Watching .nx sources." 900
+hr_wait_for_log "Nexa $HR_PLATFORM_LABEL dev runtime connected." 60
 hr_wait_for_log "Nexa $HR_PLATFORM_LABEL dev runtime applied module"
 
 source_file="$project/App.nx"

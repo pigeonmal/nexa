@@ -25,9 +25,6 @@ fi
 
 "$nexa" create FastListSmoke --directory "$project"
 cp "$fixture" "$project/App.nx"
-# Complete the cold native host build before starting the connection timer. The
-# live dev command can then install and connect without spending its budget on Gradle or Xcode.
-(cd "$project" && "$nexa" dev "--$platform" --compile-only)
 mkdir -p "$artifacts"
 mkfifo "$project/dev-stdin"
 exec 3<>"$project/dev-stdin"
@@ -56,11 +53,17 @@ if [[ "$platform" == android ]]; then platform_label=Android; fi
 
 wait_for_log() {
     local pattern=$1
-    for _ in $(seq 1 180); do
+    local timeout=${2:-60}
+    for _ in $(seq 1 "$timeout"); do
         if grep -Fq "$pattern" "$log_file"; then return 0; fi
         if ! kill -0 "$dev_pid" 2>/dev/null; then cat "$log_file" >&2; return 1; fi
         sleep 1
     done
+    if [[ "$platform" == android ]]; then
+        adb devices -l >&2 || true
+        adb reverse --list >&2 || true
+        adb logcat -d -t 300 >&2 || true
+    fi
     cat "$log_file" >&2
     echo "timed out waiting for: $pattern" >&2
     return 1
@@ -115,6 +118,8 @@ wait_for_patch_after() {
     return 1
 }
 
+# This message follows the native build, install and launch.
+wait_for_log "Watching .nx sources." 900
 wait_for_log "Nexa $platform_label dev runtime connected."
 wait_for_log "Nexa $platform_label dev runtime applied module"
 if [[ "$platform" == "ios" ]]; then
@@ -133,8 +138,12 @@ devices = json.load(sys.stdin)["devices"]
 print(next((device["udid"] for group in devices.values() for device in group if device["state"] == "Booted"), ""))
 ')
     if [[ -z "$simulator_id" ]]; then echo "no booted iOS Simulator was found" >&2; exit 1; fi
+    # The shell reads synchronization markers from this simulator's test runner.
+    # Running on a clone puts those markers in a different device container.
     xcodebuild test -project "$ios_project" -scheme "$test_target" \
-        -destination "platform=iOS Simulator,id=$simulator_id" CODE_SIGNING_ALLOWED=NO \
+        -destination "platform=iOS Simulator,id=$simulator_id" -parallel-testing-enabled NO \
+        -derivedDataPath "$project/build/ios-derived" \
+        SWIFT_OPTIMIZATION_LEVEL=-O ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
         >"$xcode_log" 2>&1 &
     ui_pid=$!
     wait_for_ui_marker "$ready_marker"
