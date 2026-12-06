@@ -213,7 +213,7 @@ To build and verify the compiler suite locally:
 ```bash
 export CARGO_TARGET_DIR=/tmp/nexa-verification-target
 
-# 1. Type checking across all 15 crates
+# 1. Type checking across all 16 crates
 cargo check --workspace --all-targets
 
 # 2. Strict linter verification
