@@ -209,10 +209,8 @@ impl LspServer {
                         .and_then(|p| serde_json::from_value(p.clone()).ok())
                         .unwrap_or_default();
 
-                    let project_root = self
-                        .project_root
-                        .clone()
-                        .or_else(|| project_root_for_document(uri));
+                    let project_root =
+                        project_root_for_document(uri).or_else(|| self.project_root.clone());
                     if let Some(text) = self.get_document(uri) {
                         if let Some(project_root) = project_root {
                             get_project_document_completions(

@@ -6,6 +6,7 @@ const extensionRoot = path.resolve(__dirname, "..");
 const workspaceRoot = path.resolve(extensionRoot, "../..");
 const packageJson = require(path.join(extensionRoot, "package.json"));
 const target = `${process.platform}-${process.arch}`;
+const cargoTargetDir = path.resolve(workspaceRoot, process.env.CARGO_TARGET_DIR || "target");
 const binarySuffix = process.platform === "win32" ? ".exe" : "";
 const bundleDir = path.join(extensionRoot, "bin", target);
 const vsixPath = path.join(
@@ -33,7 +34,7 @@ try {
   for (const binary of ["nexa", "nexa-lsp"]) {
     const filename = `${binary}${binarySuffix}`;
     const bundledPath = path.join(bundleDir, filename);
-    fs.copyFileSync(path.join(workspaceRoot, "target", "release", filename), bundledPath);
+    fs.copyFileSync(path.join(cargoTargetDir, "release", filename), bundledPath);
     if (process.platform !== "win32") fs.chmodSync(bundledPath, 0o755);
   }
 

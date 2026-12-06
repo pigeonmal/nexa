@@ -1,4 +1,5 @@
 {
+  "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
   "comments": {
     "lineComment": "//",
     "blockComment": ["/*", "*/"]
@@ -19,6 +20,21 @@
     ["[", "]"],
     ["(", ")"],
     ["\"", "\""]
+  ],
+  "indentationRules": {
+    "increaseIndentPattern": "^.*(?:\\{|\\[|\\()\\s*(?://.*)?$",
+    "decreaseIndentPattern": "^\\s*[}\\])]"
+  },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*\\{[^}]*$",
+      "afterText": "^\\s*\\}",
+      "action": { "indent": "indentOutdent" }
+    },
+    {
+      "beforeText": "^.*\\{[^}]*$",
+      "action": { "indent": "indent" }
+    }
   ],
   "folding": {
     "markers": {

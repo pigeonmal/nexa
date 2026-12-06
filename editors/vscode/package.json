@@ -2,7 +2,7 @@
   "name": "nexa-vscode",
   "displayName": "Nexa Language Support",
   "description": "Language support and Language Server Protocol integration for Nexa (.nx)",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "license": "MPL-2.0",
   "publisher": "nexa-lang",
   "repository": {
@@ -11,7 +11,7 @@
     "directory": "editors/vscode"
   },
   "engines": {
-    "vscode": "^1.75.0"
+    "vscode": "^1.82.0"
   },
   "categories": [
     "Programming Languages",
@@ -29,10 +29,61 @@
   "activationEvents": [
     "onLanguage:nexa",
     "workspaceContains:nexa.config.nx",
-    "onCommand:nexa.dev.start"
+    "onCommand:nexa.createProject",
+    "onCommand:nexa.checkProject",
+    "onCommand:nexa.formatDocument",
+    "onCommand:nexa.auditFile",
+    "onCommand:nexa.doctor",
+    "onCommand:nexa.build",
+    "onCommand:nexa.test",
+    "onCommand:nexa.release",
+    "onCommand:nexa.dev.start",
+    "onCommand:nexa.dev.reload",
+    "onCommand:nexa.dev.hotRestart",
+    "onCommand:nexa.dev.rebuild",
+    "onCommand:nexa.dev.cycleDevice",
+    "onCommand:nexa.dev.toggleTrace",
+    "onCommand:nexa.dev.clearLogs",
+    "onCommand:nexa.dev.performanceOverlay",
+    "onCommand:nexa.dev.stop",
+    "onCommand:nexa.plugin.new",
+    "onCommand:nexa.plugin.check",
+    "onCommand:nexa.plugin.generate"
   ],
   "contributes": {
     "commands": [
+      {
+        "command": "nexa.createProject",
+        "title": "Nexa: Create Project"
+      },
+      {
+        "command": "nexa.checkProject",
+        "title": "Nexa: Check Project"
+      },
+      {
+        "command": "nexa.formatDocument",
+        "title": "Nexa: Format Document"
+      },
+      {
+        "command": "nexa.auditFile",
+        "title": "Nexa: Audit Current File"
+      },
+      {
+        "command": "nexa.doctor",
+        "title": "Nexa: Check Toolchain (Doctor)"
+      },
+      {
+        "command": "nexa.build",
+        "title": "Nexa: Build Native App"
+      },
+      {
+        "command": "nexa.test",
+        "title": "Nexa: Run Native Tests"
+      },
+      {
+        "command": "nexa.release",
+        "title": "Nexa: Create Release Build"
+      },
       {
         "command": "nexa.dev.start",
         "title": "Nexa: Start Dev"
@@ -54,8 +105,32 @@
         "title": "Nexa: Toggle Performance Overlay"
       },
       {
+        "command": "nexa.dev.cycleDevice",
+        "title": "Nexa: Switch Connected Device"
+      },
+      {
+        "command": "nexa.dev.toggleTrace",
+        "title": "Nexa: Toggle Runtime Trace"
+      },
+      {
+        "command": "nexa.dev.clearLogs",
+        "title": "Nexa: Clear Dev Logs"
+      },
+      {
         "command": "nexa.dev.stop",
         "title": "Nexa: Stop Dev"
+      },
+      {
+        "command": "nexa.plugin.new",
+        "title": "Nexa: Create Plugin Package"
+      },
+      {
+        "command": "nexa.plugin.check",
+        "title": "Nexa: Check Plugin Package"
+      },
+      {
+        "command": "nexa.plugin.generate",
+        "title": "Nexa: Generate Plugin Bindings"
       }
     ],
     "keybindings": [
@@ -81,6 +156,24 @@
         "command": "nexa.dev.performanceOverlay",
         "key": "ctrl+alt+p",
         "mac": "cmd+alt+p",
+        "when": "nexa.dev.running"
+      },
+      {
+        "command": "nexa.dev.cycleDevice",
+        "key": "ctrl+alt+d",
+        "mac": "cmd+alt+d",
+        "when": "nexa.dev.running"
+      },
+      {
+        "command": "nexa.dev.toggleTrace",
+        "key": "ctrl+alt+t",
+        "mac": "cmd+alt+t",
+        "when": "nexa.dev.running"
+      },
+      {
+        "command": "nexa.dev.clearLogs",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l",
         "when": "nexa.dev.running"
       }
     ],
@@ -133,8 +226,33 @@
           ],
           "default": "off",
           "description": "Traces the communication between VS Code and the Nexa language server."
+        },
+        "nexa.defaultPlatform": {
+          "type": "string",
+          "enum": ["all", "ios", "android"],
+          "default": "all",
+          "description": "Target shown first in Nexa build, test, release, audit, and dev choices."
         }
       }
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "nexa.formatDocument",
+          "when": "editorLangId == nexa",
+          "group": "navigation"
+        },
+        {
+          "command": "nexa.dev.start",
+          "when": "editorLangId == nexa && !nexa.dev.running",
+          "group": "navigation"
+        },
+        {
+          "command": "nexa.dev.reload",
+          "when": "editorLangId == nexa && nexa.dev.running",
+          "group": "navigation"
+        }
+      ]
     }
   },
   "scripts": {
@@ -148,7 +266,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "@types/vscode": "^1.75.0",
+    "@types/vscode": "^1.82.0",
     "@vscode/vsce": "^3.2.1",
     "typescript": "^5.3.3"
   }

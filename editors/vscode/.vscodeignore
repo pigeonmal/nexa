@@ -4,6 +4,7 @@
 src/**
 scripts/**
 bin/*.vsix
+*.vsix
 tsconfig.json
 tsconfig.tsbuildinfo
 package-lock.json

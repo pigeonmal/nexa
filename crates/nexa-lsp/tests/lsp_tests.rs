@@ -144,6 +144,51 @@ fn lsp_provides_rich_completions() {
 }
 
 #[test]
+fn project_completions_follow_the_document_root_in_multi_root_workspaces() {
+    let first_workspace = nexa_testkit::TestProject::new("nexa-lsp-first-workspace");
+    let second_workspace = nexa_testkit::TestProject::new("nexa-lsp-second-workspace");
+    let icon_set = second_workspace.join("assets/icons/Brand");
+    std::fs::create_dir_all(&icon_set).expect("create custom icon set");
+    std::fs::write(icon_set.join("heart.svg"), "<svg/>").expect("write custom icon");
+
+    let mut server = LspServer::new();
+    server.handle_request(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(json!(20)),
+        method: "initialize".to_string(),
+        params: Some(json!({
+            "workspaceFolders": [{
+                "uri": format!("file://{}", first_workspace.path().display()),
+                "name": "first"
+            }]
+        })),
+    });
+
+    let source = "app Gallery { body { Icon(Icons.Br) } }";
+    let uri = format!("file://{}", second_workspace.join("App.nx").display());
+    server.open_or_change_document(uri.clone(), source.to_owned());
+    let cursor = source.find("Br)").expect("completion prefix") + 2;
+    let position = LineIndex::new(source).to_position(source, cursor);
+    let (response, _) = server.handle_request(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(json!(21)),
+        method: "textDocument/completion".to_string(),
+        params: Some(json!({
+            "textDocument": { "uri": uri },
+            "position": position
+        })),
+    });
+    let items = response
+        .expect("completion response")
+        .result
+        .expect("completion result");
+    assert!(
+        items.as_array().expect("completion items").iter().any(|item| item["label"] == "Brand"),
+        "project-specific icon set should come from the document's workspace"
+    );
+}
+
+#[test]
 fn lsp_provides_hover_documentation() {
     let mut server = LspServer::new();
     let source = "app Demo {\n    body {\n        FastList(items) {}\n    }\n}\n";
