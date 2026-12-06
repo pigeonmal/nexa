@@ -357,13 +357,16 @@ android_scroll_to_label() {
 android_align_label_y() {
     local label=$1
     local target_y=$2
+    # Touch slop can leave the anchor a few pixels from its requested position.
+    # The comparator independently verifies a uniform content offset.
+    local tolerance=24
     for _ in $(seq 1 10); do
         local coordinates
         coordinates=$(android_label_center "$label") || return 1
         local x current_y
         read -r x current_y <<<"$coordinates"
         local delta=$((target_y - current_y))
-        if (( delta >= -2 && delta <= 2 )); then return 0; fi
+        if (( delta >= -tolerance && delta <= tolerance )); then return 0; fi
 
         local dimensions width height
         dimensions=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
@@ -384,10 +387,7 @@ android_align_label_y() {
     local coordinates x current_y
     coordinates=$(android_label_center "$label") || return 1
     read -r x current_y <<<"$coordinates"
-    # Android's touch slop can leave the anchor a few pixels from its requested
-    # position. The screenshot comparator verifies that any AOT/Dev difference
-    # is one uniform content offset and rejects changes to row geometry.
-    if (( current_y < target_y - 24 || current_y > target_y + 24 )); then
+    if (( current_y < target_y - tolerance || current_y > target_y + tolerance )); then
         echo "could not align Android control '$label' at y=$target_y (ended at y=$current_y)" >&2
         return 1
     fi
@@ -460,16 +460,11 @@ run_android_interactions() {
     android_tap_label "Dismiss keyboard"
     sleep 0.5
     android_tap_label "Back to previous screen"
-    android_swipe up
-    android_swipe up
-    android_swipe up
-    android_scroll_to_label "Open style parameters" down
-    android_align_label_y "Open style parameters" 400
+    android_scroll_to_label "Archived tasks appear here."
+    android_align_label_y "Archived tasks appear here." 400
     capture_android_phase "$variant" controls-scroll-3
-    android_swipe up
-    android_swipe up
-    android_scroll_to_label "Open text input screen" down
-    android_align_label_y "Open text input screen" 400
+    android_scroll_to_label "Input and controls"
+    android_align_label_y "Input and controls" 400
     capture_android_phase "$variant" controls-scroll-5
 
     android_scroll_to_label "Open detail screen" down
