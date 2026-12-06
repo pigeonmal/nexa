@@ -343,6 +343,10 @@ jobs:
         env:
           NEXA_DEV_FRAME_FENCE: 1
         run: |
+          # Keep screenshot anchors on a phone-sized viewport. The component
+          # smoke above needs a taller viewport in dp for its accessibility tree.
+          adb shell wm size 1080x2340
+          adb shell wm density 440
           bash tests/hot-reload-aot-parity.sh \
             "$GITHUB_WORKSPACE/target/debug/nexa" android "$RUNNER_TEMP/nexa-android-render-parity"
       - name: Upload Android parity failure triage bundle

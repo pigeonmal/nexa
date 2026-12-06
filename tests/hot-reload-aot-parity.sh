@@ -376,7 +376,8 @@ android_align_label_y() {
         # scrolling its parent.
         x=$((width * 94 / 100))
         local start_y=$((height / 2))
-        local distance=$delta
+        # A drag starts scrolling only after crossing the touch slop threshold.
+        local distance=$(( delta > 0 ? delta + 16 : delta - 16 ))
         if (( distance > 300 )); then distance=300; fi
         if (( distance < -300 )); then distance=-300; fi
         local end_y=$((start_y + distance))
@@ -521,7 +522,7 @@ run_android_interactions() {
     android_scroll_to_label "Open style parameters"
     android_tap_label "Open style parameters"
     android_wait_for_text "Text input parameters"
-    android_scroll_to_label "Column style parameters" down
+    android_scroll_to_label "Layout style parameters" down
     capture_android_phase "$variant" style-layout
     android_scroll_to_label "Typography style parameters"
     android_align_label_y "Typography style parameters" 400
