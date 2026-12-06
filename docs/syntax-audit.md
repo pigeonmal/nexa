@@ -61,7 +61,9 @@ Optional options: `gap`, `margin`, `alignment`, `padding`, `width`, `height`, `m
 
 Children: node block
 
-Modifiers: none
+Modifiers:
+
+- `.sharedContainer` (no block, optional)
 
 Reference: components.md#column
 
@@ -164,7 +166,9 @@ Optional options: `gap`, `margin`, `alignment`, `horizontalArrangement`, `paddin
 
 Children: node block
 
-Modifiers: none
+Modifiers:
+
+- `.sharedContainer` (no block, optional)
 
 Reference: components.md#row
 
@@ -208,7 +212,9 @@ Optional options: `offsetX`, `offsetY`, `animation`, `padding`, `margin`, `acces
 
 Children: none
 
-Modifiers: none
+Modifiers:
+
+- `.sharedElement` (no block, optional)
 
 Reference: components.md#shape
 
@@ -236,7 +242,9 @@ Optional options: `alignment`, `margin`, `padding`, `width`, `height`, `minWidth
 
 Children: node block
 
-Modifiers: none
+Modifiers:
+
+- `.sharedContainer` (no block, optional)
 
 Reference: components.md#stack
 
@@ -284,7 +292,9 @@ Optional options: `comment`, `color`, `alignment`, `fontSize`, `fontStyle`, `fon
 
 Children: none
 
-Modifiers: none
+Modifiers:
+
+- `.sharedElement` (no block, optional)
 
 Reference: components.md#text
 
@@ -503,7 +513,9 @@ Optional options: `description`, `size`, `color`, `padding`, `margin`, `accessib
 
 Children: none
 
-Modifiers: none
+Modifiers:
+
+- `.sharedElement` (no block, optional)
 
 Reference: components.md#icon
 
@@ -563,11 +575,11 @@ Reference: components.md#link
 
 Navigates to a declared screen destination
 
-Signature: `NavigationLink(destination, when:, presentation:, detents:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
+Signature: `NavigationLink(destination, when:, presentation:, detents:, transition:, animation:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
 
 Required options: `destination`
 
-Optional options: `when`, `presentation`, `detents`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
+Optional options: `when`, `presentation`, `detents`, `transition`, `animation`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
 
 Children: node block
 
@@ -595,11 +607,11 @@ Reference: components.md#navigationsplitview
 
 Navigation host rooted at a declared screen
 
-Signature: `NavigationStack(root, showNavigationBar:, titleMode:, titleAlignment:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:)`
+Signature: `NavigationStack(root, showNavigationBar:, titleMode:, titleAlignment:, transition:, animation:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:)`
 
 Required options: `root`
 
-Optional options: `showNavigationBar`, `titleMode`, `titleAlignment`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
+Optional options: `showNavigationBar`, `titleMode`, `titleAlignment`, `transition`, `animation`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
 
 Children: none
 

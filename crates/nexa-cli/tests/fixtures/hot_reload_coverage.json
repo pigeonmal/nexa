@@ -1568,6 +1568,11 @@
         "name": "ScrollView",
         "ios": "covered",
         "android": "covered"
+      },
+      {
+        "name": "SharedTransition",
+        "ios": "covered",
+        "android": "covered"
       }
     ],
     "NumberFlowFormat": [
@@ -2240,6 +2245,40 @@
       },
       {
         "name": "ScreenHeightFraction",
+        "ios": "covered",
+        "android": "covered"
+      }
+    ],
+    "NavigationTransitionPreset": [
+      {
+        "name": "Native",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Fade",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Slide",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Zoom",
+        "ios": "covered",
+        "android": "covered"
+      }
+    ],
+    "SharedTransitionKind": [
+      {
+        "name": "Element",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Container",
         "ios": "covered",
         "android": "covered"
       }

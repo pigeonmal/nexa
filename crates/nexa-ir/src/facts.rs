@@ -1149,6 +1149,10 @@ fn observe_node(
             ui.style.modifier = true;
         }
         Node::Appearance { .. } => ui.appearance = true,
+        Node::SharedTransition { .. } => {
+            ui.image.shared_element = true;
+            ui.style.modifier = true;
+        }
         Node::StatusBar { .. }
         | Node::Direction { .. }
         | Node::OnAppear { .. }

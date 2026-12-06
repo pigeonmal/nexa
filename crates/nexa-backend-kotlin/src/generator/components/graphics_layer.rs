@@ -16,10 +16,22 @@ impl CompositionValues {
     fn from_effects(effects: &ViewEffects) -> Self {
         let mut values = Self::default();
         for expression in [
-            effects.scale.as_ref().and_then(NumberExpression::dynamic_expr),
-            effects.scale_y.as_ref().and_then(NumberExpression::dynamic_expr),
-            effects.offset_y.as_ref().and_then(NumberExpression::dynamic_expr),
-            effects.rotation.as_ref().and_then(NumberExpression::dynamic_expr),
+            effects
+                .scale
+                .as_ref()
+                .and_then(NumberExpression::dynamic_expr),
+            effects
+                .scale_y
+                .as_ref()
+                .and_then(NumberExpression::dynamic_expr),
+            effects
+                .offset_y
+                .as_ref()
+                .and_then(NumberExpression::dynamic_expr),
+            effects
+                .rotation
+                .as_ref()
+                .and_then(NumberExpression::dynamic_expr),
         ]
         .into_iter()
         .flatten()

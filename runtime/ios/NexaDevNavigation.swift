@@ -7,6 +7,9 @@ struct NexaDevRoute: Hashable, Identifiable {
     let screen: String
     let navigatorId: String
     let values: [String: Any]
+    let transition: String?
+    let sourceID: NexaSharedZoomSource?
+    let animationData: String?
     var id: String { entryId }
 
     var token: String { entryId }
@@ -18,6 +21,113 @@ struct NexaDevRoute: Hashable, Identifiable {
     func hash(into hasher: inout Hasher) {
         hasher.combine(entryId)
     }
+}
+
+struct NexaDevNavigationTransitionModifier: ViewModifier {
+    let routeTransition: String?
+    let stackTransition: String?
+    let sourceID: NexaSharedZoomSource?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func fallbackTransition(_ preset: String) -> AnyTransition? {
+        switch preset {
+        case "Fade": return .opacity
+        case "Slide":
+            return .asymmetric(
+                insertion: .move(edge: .trailing),
+                removal: .move(edge: .leading)
+            )
+        case "Zoom":
+            return .asymmetric(
+                insertion: .scale(scale: 0.88).combined(with: .opacity),
+                removal: .scale(scale: 0.94).combined(with: .opacity)
+            )
+        default: return nil
+        }
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let preset = routeTransition ?? stackTransition ?? "Native"
+        if reduceMotion || preset == "Native" {
+            content
+        } else if #available(iOS 18.0, *) {
+            switch preset {
+            case "Fade": content.transition(.opacity)
+            case "Slide": content.navigationTransition(.automatic)
+            case "Zoom":
+                if let sourceID {
+                    sourceID.transition(for: content)
+                } else if let transition = fallbackTransition(preset) {
+                    content.transition(transition)
+                } else { content }
+            default: content
+            }
+        } else if let transition = fallbackTransition(preset) {
+            content.transition(transition)
+        } else {
+            content
+        }
+    }
+}
+
+func nexaDevAnimationData(_ raw: Any?) -> String? {
+    guard let raw, !(raw is NSNull),
+          let data = try? JSONSerialization.data(
+            withJSONObject: raw,
+            options: [.sortedKeys, .fragmentsAllowed]
+          )
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
+func nexaDevAnimation(_ animationData: String?) -> Animation? {
+    guard let animationData, let data = animationData.data(using: .utf8),
+          let raw = try? JSONSerialization.jsonObject(with: data)
+    else { return nil }
+    return nexaDevAnimation(raw)
+}
+
+func nexaDevSharedZoomKey(_ nodes: [Any]) -> String? {
+    var container: String?
+    var element: String?
+    var multipleContainers = false
+    var multipleElements = false
+
+    func visit(_ value: Any) {
+        if let tagged = value as? [String: Any] {
+            if tagged[NexaDevNodeKind.navigationLink] != nil { return }
+            if let fields = tagged[NexaDevNodeKind.sharedTransition] as? [String: Any],
+               fields["source"] as? Bool == true,
+               let key = nexaDevSharedAnchorKey(fields) {
+                switch fields["kind"] as? String {
+                case "Container":
+                    multipleContainers = container != nil
+                    container = key
+                case "Element":
+                    multipleElements = element != nil
+                    element = key
+                default: break
+                }
+            }
+            for nested in tagged.values { visit(nested) }
+        } else if let values = value as? [Any] {
+            for nested in values { visit(nested) }
+        }
+    }
+
+    visit(nodes)
+    if multipleContainers { return nil }
+    if let container { return container }
+    return multipleElements ? nil : element
+}
+
+func nexaDevSharedAnchorKey(_ fields: [String: Any]) -> String? {
+    guard let kind = fields["kind"] as? String,
+          let expression = fields["id"] as? [String: Any],
+          let id = expression[NexaDevExprKind.literalString] as? String
+    else { return nil }
+    return "\(kind):\(id)"
 }
 
 struct NexaDevPresentedRoute: Identifiable {
@@ -99,10 +209,21 @@ extension NexaDevStateStore {
         screen: String,
         values: [String: Any],
         navigatorId: String = "app/root",
-        entryId: String? = nil
+        entryId: String? = nil,
+        transition: String? = nil,
+        sourceID: NexaSharedZoomSource? = nil,
+        animation: Any? = nil
     ) -> NexaDevRoute {
         let entryId = entryId ?? "entry_\(UUID().uuidString)"
-        return NexaDevRoute(entryId: entryId, screen: screen, navigatorId: navigatorId, values: values)
+        return NexaDevRoute(
+            entryId: entryId,
+            screen: screen,
+            navigatorId: navigatorId,
+            values: values,
+            transition: transition,
+            sourceID: sourceID,
+            animationData: nexaDevAnimationData(animation)
+        )
     }
 
     func handleDeepLink(

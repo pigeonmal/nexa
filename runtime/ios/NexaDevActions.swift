@@ -274,7 +274,9 @@ extension NexaDevStateStore {
                     locals: actionLocals,
                     scope: scope,
                     presentation: navigation["presentation"] as? String ?? "Card",
-                    detents: (navigation["detents"] as? [NSNumber] ?? []).map(\.doubleValue)
+                    detents: (navigation["detents"] as? [NSNumber] ?? []).map(\.doubleValue),
+                    transition: navigation["transition"] as? String,
+                    animation: navigation["animation"]
                 )
                 continue
             }

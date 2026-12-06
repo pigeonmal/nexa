@@ -3524,9 +3524,12 @@ mod tests {
             "private const val nexaDevFormRowMinHeight = {}",
             nexa_codegen::design_system::ANDROID_FORM_ROW_MIN_HEIGHT
         )));
-        assert!(kotlin.contains(
-            "modifier = Modifier.size(22.dp),\n                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)"
+        assert!(kotlin.contains("isDisclosureLabel = fields.optString("));
+        assert!(kotlin_generated.contains("LocalNexaNavigationFormRow provides true"));
+        assert!(kotlin_generated.contains(
+            "modifier = androidx.compose.ui.Modifier.size(androidx.compose.ui.unit.Dp(22f))"
         ));
+        assert!(kotlin_generated.contains("onSurfaceVariant.copy(alpha = 0.5f)"));
         assert!(kotlin.contains("NexaFormRowPrimitive("));
         assert!(kotlin.contains("minHeight = nexaDevFormRowMinHeight.toFloat()"));
         assert!(!kotlin.contains("nexaDevFormButtonRowMinHeight"));
@@ -4032,7 +4035,7 @@ app VideoPlayerRouteSharing {{
                 .count(),
             1
         );
-        assert!(swift.contains("NexaNavigationRoute.screen1(UUID())"));
+        assert!(swift.contains("NexaNavigationRoute.screen1(UUID(), nil, nil, nil)"));
         assert!(swift.contains("nexa_sharedPlayer.play()"));
         assert!(swift.contains("nexa_sharedPlayer.pause()"));
         assert!(swift.contains("nexa_sharedPlayer.dispose()"));

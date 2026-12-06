@@ -1,6 +1,6 @@
 # Nexa Agent Review
 
-> **In progress** · 31 reviewed · 0 in progress · 19 pending · iOS + Android · native AOT + DevRuntime
+> **In progress** · 31 reviewed · 0 in progress · 22 pending · iOS + Android · native AOT + DevRuntime
 
 Review shared behavior and appearance across iOS and Android. Build success and sampled device checks do not establish exhaustive parity.
 
@@ -65,7 +65,7 @@ python3 tests/render_component_parity_report.py --check
 
 ## Route review
 
-Active route: **NavigationCases**. Human approval also approves Agent Review; Agent Review can be completed before human approval.
+Active route: **NavigationMotionCases**. Human approval also approves Agent Review; Agent Review can be completed before human approval.
 
 | Route | Human review | Agent Review |
 |---|---|---|
@@ -105,6 +105,9 @@ Active route: **NavigationCases**. Human approval also approves Agent Review; Ag
 | LinkCases | Approved | Approved |
 | ToolbarCases | Pending | Reviewed |
 | NavigationCases | Pending | Pending |
+| NavigationMotionCases | Pending | Pending |
+| NavigationMotionSharedDetail | Pending | Pending |
+| NavigationMotionHeroDetail | Pending | Pending |
 | PagerCases | Pending | Pending |
 | BottomBarCases | Pending | Pending |
 | BottomBarAutoCases | Pending | Pending |

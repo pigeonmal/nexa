@@ -339,7 +339,10 @@ pub(crate) fn render_virtualized_list(
         out.line_at(depth + 1, format_args!("}}"));
         out.line_at(
             depth + 1,
-            format_args!(".moveDisabled(!({}))", property_bool_expression(&on_move.enabled)),
+            format_args!(
+                ".moveDisabled(!({}))",
+                property_bool_expression(&on_move.enabled)
+            ),
         );
     }
     indent(out, depth);

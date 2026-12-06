@@ -388,9 +388,92 @@ public final class NexaBottomSheetRef {
 /// SwiftUI needs that identity to distinguish two pushes of the same screen
 /// with different arguments, which a payload-only enum cannot express.
 pub(crate) fn render_navigation_routes(module: &Module, out: &mut SourceWriter) {
+    out.push_str(
+        r#"struct NexaSharedZoomSource: Hashable {
+    let key: String
+    let namespace: Namespace.ID
+
+    @available(iOS 18.0, *)
+    func transition<V: View>(for content: V) -> some View {
+        content.navigationTransition(.zoom(sourceID: key, in: namespace))
+    }
+}
+
+"#,
+    );
     if module.screens.is_empty() {
         return;
     }
+    out.push_str("private enum NexaNavigationTransitionPreset: String, Hashable { case native, fade, slide, zoom\n    var anyTransition: AnyTransition? {\n        switch self {\n        case .native: return nil\n        case .fade: return .opacity\n        case .slide: return .asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading))\n        case .zoom: return .asymmetric(insertion: .scale(scale: 0.88).combined(with: .opacity), removal: .scale(scale: 0.94).combined(with: .opacity))\n        }\n    }\n}\n\n");
+    out.push_str(r#"private enum NexaNavigationAnimation: Hashable {
+    case spring(stiffness: Double, damping: Double)
+    case tween(duration: Double, delay: Double, x1: Double, y1: Double, x2: Double, y2: Double)
+
+    var value: Animation {
+        switch self {
+        case let .spring(stiffness, damping):
+            .interpolatingSpring(mass: 1, stiffness: stiffness, damping: damping, initialVelocity: 0)
+        case let .tween(duration, delay, x1, y1, x2, y2):
+            .timingCurve(x1, y1, x2, y2, duration: duration).delay(delay)
+        }
+    }
+}
+
+private struct NexaRouteAnimationModifier: ViewModifier {
+    let routeAnimation: NexaNavigationAnimation?
+    let stackAnimation: NexaNavigationAnimation?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.transaction { transaction in
+            if !reduceMotion, let animation = routeAnimation ?? stackAnimation {
+                transaction.animation = animation.value
+            }
+        }
+    }
+}
+
+"#);
+    out.push_str(
+        r#"private struct NexaRouteTransitionModifier: ViewModifier {
+    let routeTransition: NexaNavigationTransitionPreset?
+    let stackTransition: NexaNavigationTransitionPreset?
+    let sourceID: NexaSharedZoomSource?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder func body(content: Content) -> some View {
+        let selected = routeTransition ?? stackTransition
+        if reduceMotion {
+            content
+        } else if let selected, selected != .native {
+            if #available(iOS 18.0, *) {
+                switch selected {
+                case .fade:
+                    content.transition(.opacity)
+                case .slide:
+                    content.navigationTransition(.automatic)
+                case .zoom:
+                    if let sourceID {
+                        sourceID.transition(for: content)
+                    } else if let fallback = selected.anyTransition {
+                        content.transition(fallback)
+                    } else { content }
+                case .native:
+                    content
+                }
+            } else if let fallback = selected.anyTransition {
+                content.transition(fallback)
+            } else {
+                content
+            }
+        } else {
+            content
+        }
+    }
+}
+
+"#,
+    );
     out.push_str("private enum NexaNavigationRoute: Hashable {\n");
     for screen in &module.screens {
         let case_name = nexa_codegen::names::navigation_case_name(screen.id);
@@ -401,6 +484,9 @@ pub(crate) fn render_navigation_routes(module: &Module, out: &mut SourceWriter) 
                 .iter()
                 .map(|parameter| swift_type(&parameter.ty)),
         );
+        payload_types.push("NexaNavigationTransitionPreset?".to_owned());
+        payload_types.push("NexaSharedZoomSource?".to_owned());
+        payload_types.push("NexaNavigationAnimation?".to_owned());
         out.push_str(&format!(
             "    case {case_name}({})\n",
             payload_types.join(", ")
@@ -411,9 +497,11 @@ pub(crate) fn render_navigation_routes(module: &Module, out: &mut SourceWriter) 
     for screen in &module.screens {
         let case_name = nexa_codegen::names::navigation_case_name(screen.id);
         if screen.parameters.is_empty() {
-            out.push_str(&format!("        case let .{case_name}(id): return id\n"));
+            out.push_str(&format!(
+                "        case let .{case_name}(id, _, _, _): return id\n"
+            ));
         } else {
-            let wildcards = vec!["_"; screen.parameters.len()].join(", ");
+            let wildcards = vec!["_"; screen.parameters.len() + 3].join(", ");
             out.push_str(&format!(
                 "        case let .{case_name}(id, {wildcards}): return id\n"
             ));
@@ -429,7 +517,7 @@ pub(crate) fn render_navigation_routes(module: &Module, out: &mut SourceWriter) 
         if screen.parameters.is_empty() {
             out.push_str(&format!("        case .{case_name}: return {name_lit}\n"));
         } else {
-            let wildcards = vec!["_"; screen.parameters.len() + 1].join(", ");
+            let wildcards = vec!["_"; screen.parameters.len() + 4].join(", ");
             out.push_str(&format!(
                 "        case .{case_name}({wildcards}): return {name_lit}\n"
             ));

@@ -1303,7 +1303,6 @@ struct NexaDevNodeList: View {
     var firstFormSection = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.nexaSharedNamespace) private var nexaSharedNamespace
     @Environment(\.nexaDevContentSlot) private var contentSlot
     @Environment(\.nexaDevNodeIdentity) private var nodeIdentity
     @Environment(\.nexaDevNavigationStackIdentity) private var navigationStackIdentity
@@ -1625,6 +1624,18 @@ struct NexaDevNodeList: View {
             return AnyView(EmptyView())
         }
         switch kind {
+        case NexaDevNodeKind.sharedTransition:
+            guard let child = fields["child"] else { return AnyView(EmptyView()) }
+            let rendered = renderNodeContent(
+                child,
+                locals: locals,
+                scope: scope,
+                identity: identity
+            )
+            if fields["source"] as? Bool == true, let key = nexaDevSharedAnchorKey(fields) {
+                return AnyView(rendered.nexaSharedZoomAnchor(key: key))
+            }
+            return rendered
         case NexaDevNodeKind.viewInsets:
             func resolvedInsets(_ raw: Any?) -> EdgeInsets {
                 let values = raw as? [String: Any] ?? [:]
@@ -1988,7 +1999,6 @@ struct NexaDevNodeList: View {
                 let source = container
                     .environment(\.nexaDevContentSlot, contentSlot)
                     .environment(\.nexaDevNodeIdentity, nodeIdentity)
-                    .environment(\.nexaSharedNamespace, nexaSharedNamespace)
                 styled = AnyView(NexaMarqueePrimitive(
                     horizontal: (fields[NexaDevLayoutProperty.kind] as? String) == NexaDevLayoutKind.row,
                     fillsCrossAxis: nexaDevDimension(style[(fields[NexaDevLayoutProperty.kind] as? String) == NexaDevLayoutKind.row ? "height" : "width"]) != nil,
@@ -3346,7 +3356,6 @@ struct NexaDevNodeList: View {
             let showLoadingIndicator = fields["show_loading_indicator"] as? Bool ?? false
             let autoReplay = fields["auto_replay"] as? Bool ?? true
             let style = fields[NexaDevKeys.style] as? [String: Any] ?? [:]
-            let sharedExpression = fields["shared_element"] as? [String: Any]
             let fitHeight: CGFloat? = {
                 let h = nexaDevDimension(style["height"], store: store, locals: locals, scope: scope)
                     ?? nexaDevDimension(style["max_height"], store: store, locals: locals, scope: scope)
@@ -3380,8 +3389,7 @@ struct NexaDevNodeList: View {
                     autoReplay: autoReplay,
                     allowsFile: allowsFile,
                     description: description,
-                    fitHeight: fitHeight,
-                    usesSharedElement: sharedExpression != nil
+                    fitHeight: fitHeight
                 ))
             } else {
                 rendered = AnyView(NexaImagePlaceholderPrimitive(
@@ -3411,10 +3419,6 @@ struct NexaDevNodeList: View {
                     rendered = AnyView(rendered.frame(maxWidth: .infinity).clipped())
                 }
                 rendered = applyViewStyle(rendered, style: style, frameAlignment: .center, locals: locals, scope: scope)
-            }
-            if let sharedExpression, let namespace = nexaSharedNamespace {
-                let id = store.evaluate(sharedExpression, locals: locals, scope: scope) as? String ?? ""
-                rendered = AnyView(rendered.matchedGeometryEffect(id: id, in: namespace))
             }
             return rendered
         case NexaDevNodeKind.refreshControl:
@@ -4069,7 +4073,9 @@ struct NexaDevNodeList: View {
                 return AnyView(Button {
                     store.pushNavigation(
                         destination: screenIndex, expressions: arguments, locals: locals, scope: scope,
-                        presentation: presentation, detents: detents
+                        presentation: presentation, detents: detents,
+                        transition: fields["transition"] as? String,
+                        animation: fields["animation"]
                     )
                 } label: {
                     NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
@@ -4077,19 +4083,33 @@ struct NexaDevNodeList: View {
                 .buttonStyle(.plain)
                 .disabled(!enabled))
             }
-            return AnyView(Button {
-                store.pushNavigation(
-                    destination: screenIndex,
-                    expressions: arguments,
-                    locals: locals,
-                    scope: scope
-                )
-            } label: {
-                NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
+            let transition = fields["transition"] as? String
+            let isDisclosureLabel = children.count == 1
+                && (children.first as? [String: Any])?[NexaDevNodeKind.text] != nil
+            func link(source: NexaSharedZoomSource?) -> some View {
+                NexaNavigationLinkPrimitive(
+                    enabled: enabled,
+                    isDisclosureLabel: isDisclosureLabel,
+                    onClick: {
+                        store.pushNavigation(
+                            destination: screenIndex,
+                            expressions: arguments,
+                            locals: locals,
+                            scope: scope,
+                            transition: transition,
+                            sourceID: source,
+                            animation: fields["animation"]
+                        )
+                    }
+                ) {
+                    NexaDevNodeList(nodes: children, module: module, store: store, parameters: locals, stateScope: scope)
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(!enabled)
-            .accessibilityAddTraits(.isLink))
+            if #available(iOS 18.0, *), transition == nil || transition == "Zoom",
+               let key = nexaDevSharedZoomKey(children) {
+                return AnyView(NexaSharedZoomLink(key: key) { link(source: $0) })
+            }
+            return AnyView(link(source: nil))
         default:
             return AnyView(EmptyView())
         }
@@ -4269,6 +4289,8 @@ private struct NexaDevNavigationStackHostView: View {
     let showNavigationBar: Bool
     let titleMode: String
     let titleAlignment: String
+    let stackTransition: String?
+    let stackAnimationData: String?
     let rootContent: AnyView
     let screens: [[String: Any]]
     let renderScreen: ([String: Any], [String: Any], String, String, String) -> AnyView
@@ -4280,6 +4302,8 @@ private struct NexaDevNavigationStackHostView: View {
         showNavigationBar: Bool,
         titleMode: String,
         titleAlignment: String,
+        stackTransition: String? = nil,
+        stackAnimationData: String? = nil,
         rootContent: AnyView,
         screens: [[String: Any]],
         renderScreen: @escaping ([String: Any], [String: Any], String, String, String) -> AnyView
@@ -4291,6 +4315,8 @@ private struct NexaDevNavigationStackHostView: View {
         self.showNavigationBar = showNavigationBar
         self.titleMode = titleMode
         self.titleAlignment = titleAlignment
+        self.stackTransition = stackTransition
+        self.stackAnimationData = stackAnimationData
         self.rootContent = rootContent
         self.screens = screens
         self.renderScreen = renderScreen
@@ -4321,6 +4347,8 @@ private struct NexaDevNavigationStackHostView: View {
             showNavigationBar: true,
             titleMode: titleMode,
             titleAlignment: titleAlignment,
+            stackTransition: stackTransition,
+            stackAnimationData: stackAnimationData,
             rootContent: renderScreen(screen, destination.values, scope, presented.id, modalStack),
             screens: screens,
             renderScreen: renderScreen
@@ -4341,10 +4369,25 @@ private struct NexaDevNavigationStackHostView: View {
             .environment(\.nexaDevHideTabBarWhenPushed, hideTabBarWhenPushed)
 
         if showNavigationBar, nexaDevScreenHasNavigationTitle(screen) {
-            return AnyView(screenContent.modifier(NexaHideTabBarModifier()))
+            return AnyView(
+                screenContent
+                    .modifier(NexaDevNavigationTransitionModifier(
+                        routeTransition: route.transition,
+                        stackTransition: stackTransition,
+                        sourceID: route.sourceID
+                    ))
+                    .animation(nexaDevAnimation(route.animationData ?? stackAnimationData), value: path.wrappedValue.count)
+                    .modifier(NexaHideTabBarModifier())
+            )
         }
         return AnyView(
             screenContent
+                .modifier(NexaDevNavigationTransitionModifier(
+                    routeTransition: route.transition,
+                    stackTransition: stackTransition,
+                    sourceID: route.sourceID
+                ))
+                .animation(nexaDevAnimation(route.animationData ?? stackAnimationData), value: path.wrappedValue.count)
                 .toolbar(.hidden, for: .navigationBar)
                 .modifier(NexaHideTabBarModifier())
                 .ignoresSafeArea(.container, edges: .all)
@@ -4377,6 +4420,7 @@ private struct NexaDevNavigationStackHostView: View {
         let styledStack = stack
             .environment(\.nexaDevNavigationPath, path)
             .environment(\.nexaDevNavigationStackIdentity, stackIdentity)
+            .animation(nexaDevAnimation(stackAnimationData), value: path.wrappedValue.count)
             .environmentObject(navigationActivity)
             .onAppear {
                 navigationActivity.setActiveRouteEntryId(activeRouteEntryId)
@@ -4452,6 +4496,8 @@ private struct NexaDevNavigationStackHostView: View {
         let showNavigationBar = fields["show_navigation_bar"] as? Bool ?? true
         let titleMode = fields["title_mode"] as? String ?? "Inline"
         let titleAlignment = fields["title_alignment"] as? String ?? "Automatic"
+        let stackTransition = fields["transition"] as? String
+        let stackAnimationData = nexaDevAnimationData(fields["animation"])
         let rootScreenName = rootScreen["name"] as? String ?? ""
         let stackIdentity = "\(identity)/root/\(rootScreenName)"
         let rootValues = argumentValues(rootScreen, expressions: rootArguments, locals: locals, scope: scope)
@@ -4481,6 +4527,8 @@ private struct NexaDevNavigationStackHostView: View {
                 showNavigationBar: showNavigationBar,
                 titleMode: titleMode,
                 titleAlignment: titleAlignment,
+                stackTransition: stackTransition,
+                stackAnimationData: stackAnimationData,
                 rootContent: rootContent,
                 screens: screens,
                 renderScreen: { [self] screen, params, sc, entryId, navId in

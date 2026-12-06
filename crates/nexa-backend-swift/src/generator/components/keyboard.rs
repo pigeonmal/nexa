@@ -6,9 +6,7 @@ use nexa_ir::{
 
 use super::RenderScope;
 use crate::generator::{
-    components::render_children,
-    engine::expressions::property_number_expression,
-    utils::indent,
+    components::render_children, engine::expressions::property_number_expression, utils::indent,
 };
 
 pub(crate) struct KeyboardAwareOptions<'a> {

@@ -3553,6 +3553,7 @@ struct NexaFormRowPrimitive<Content: View>: View {
 
     var body: some View {
         content
+            .environment(\.nexaNavigationFormRow, true)
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
             .listRowInsets(EdgeInsets(top: 0, leading: horizontalInset, bottom: 0, trailing: horizontalInset))
@@ -4669,23 +4670,47 @@ struct NexaNavigationTitleDisplayModeModifier: ViewModifier {
     }
 }
 
-// nexa-codegen: NexaNavigationLinkPrimitive
-struct NexaNavigationLinkPrimitive<Value: Hashable, Label: View>: View {
-    let value: Value
-    let enabled: Bool
-    let label: Label
+// nexa-codegen: NexaNavigationFormRowKey
+private struct NexaNavigationFormRowKey: EnvironmentKey {
+    static let defaultValue = false
+}
 
-    init(value: Value, enabled: Bool, @ViewBuilder label: () -> Label) {
-        self.value = value
-        self.enabled = enabled
-        self.label = label()
+// nexa-codegen: nexaNavigationFormRow
+private extension EnvironmentValues {
+    var nexaNavigationFormRow: Bool {
+        get { self[NexaNavigationFormRowKey.self] }
+        set { self[NexaNavigationFormRowKey.self] = newValue }
     }
+}
+
+// nexa-codegen: NexaNavigationLinkPrimitive
+struct NexaNavigationLinkPrimitive<Label: View>: View {
+    @Environment(\.nexaNavigationFormRow) private var isFormRow
+    let enabled: Bool
+    let isDisclosureLabel: Bool
+    let onClick: () -> Void
+    @ViewBuilder let label: () -> Label
 
     var body: some View {
-        NavigationLink(value: value) {
-            label
+        Button(action: onClick) {
+            if isFormRow && isDisclosureLabel {
+                HStack(spacing: 0) {
+                    label()
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.forward")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            } else {
+                label()
+            }
         }
+        .buttonStyle(.plain)
         .disabled(!enabled)
+        .accessibilityAddTraits(.isLink)
     }
 }
 "#
@@ -5496,9 +5521,6 @@ fn generate_with_analysis_mode(
         if untracked_task_scopes.app {
             out.push_str("    @State private var nexaTaskScope = NexaTaskScope()\n");
         }
-        if features.uses_shared_elements {
-            out.push_str("    @Namespace private var nexaSharedNamespace\n");
-        }
         if features.facts.ui.app.window_metrics {
             out.push_str("    @Environment(\\.layoutDirection) private var layoutDirection\n");
         }
@@ -5578,10 +5600,6 @@ fn generate_with_analysis_mode(
         } else {
             out.push_str("    public init() {}\n\n    public var body: some View {\n");
         }
-        // A top-level conditional is already emitted as a concrete `Group` by
-        // the node renderer, so body modifiers (including task cleanup) can be
-        // applied to it directly without adding a redundant second wrapper.
-        let needs_group = features.uses_shared_elements;
         let root_owns_navigation_safe_area = matches!(
             module.body.first(),
             Some(Node::NavigationStack { .. } | Node::NavigationSplitView { .. })
@@ -5595,26 +5613,7 @@ fn generate_with_analysis_mode(
         };
         out.push_str(&format!("        {root}{arguments}\n"));
 
-        if needs_group {
-            out.push_str("            Group {\n");
-            if module.body.len() == 1 {
-                component_renderer::render_node(&module.body[0], module, &features, 4, out);
-            } else {
-                layout::render_layout(
-                    LayoutKind::Column,
-                    0.0,
-                    &ViewStyle::default(),
-                    &module.body,
-                    &components::RenderScope {
-                        module,
-                        features: &features,
-                    },
-                    4,
-                    out,
-                );
-            }
-            out.push_str("\n            }");
-        } else if module.body.len() == 1 {
+        if module.body.len() == 1 {
             component_renderer::render_node(&module.body[0], module, &features, 3, out);
         } else {
             layout::render_layout(
@@ -5650,9 +5649,6 @@ fn generate_with_analysis_mode(
             module.status_bar
         };
         status_bar::render(app_root_status_bar, 3, out);
-        if features.uses_shared_elements {
-            out.push_str("\n            .environment(\\.nexaSharedNamespace, nexaSharedNamespace)");
-        }
         if features.facts.uses_with_animation {
             out.push_str("\n            .modifier(NexaAnimationAccessibilityModifier())");
         }
@@ -6342,11 +6338,9 @@ mod tests {
             primitives.contains("struct NexaHideTabBarWhenPushedEnvironmentKey: EnvironmentKey")
         );
         assert!(primitives.contains("private struct NexaHideTabBarModifier: ViewModifier"));
-        assert!(
-            primitives.contains(
-                "@Environment(\\.nexaHideTabBarWhenPushed) private var hideTabBarWhenPushed"
-            )
-        );
+        assert!(primitives.contains(
+            "@Environment(\\.nexaHideTabBarWhenPushed) private var hideTabBarWhenPushed"
+        ));
         assert!(
             primitives
                 .contains("private struct NexaNavigationCanGoBackEnvironmentKey: EnvironmentKey")
@@ -7878,6 +7872,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -7949,6 +7945,8 @@ mod tests {
             show_navigation_bar: false,
             title_mode: nexa_ir::NavigationTitleMode::Inline,
             title_alignment: nexa_ir::NavigationTitleAlignment::Automatic,
+            transition: None,
+            animation: None,
         });
         let multiple_stack_swift = generate(&multiple_stack_module);
         let multiple_stack_app = multiple_stack_swift
@@ -8061,7 +8059,7 @@ mod tests {
             "a tab NavigationTitle must retain the toolbar's safe-area inset"
         );
         assert!(multiple_stack_app.contains(".ignoresSafeArea(.container, edges: .all)"));
-        assert!(swift.contains("@Namespace private var nexaSharedNamespace"));
+        assert!(swift.contains("@Namespace private var namespace"));
         assert!(
             swift.contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)")
         );
@@ -8073,13 +8071,13 @@ mod tests {
         assert!(swift.contains(".toolbar(.visible, for: .navigationBar)"));
         assert!(swift.contains(".modifier(NexaHideTabBarModifier())"));
         let titled_case = app_body
-            .find("case let .screen1(routeIdentity):")
+            .find("case let .screen1(routeIdentity, nexaRouteTransition, nexaRouteSourceID, nexaRouteAnimation):")
             .expect("details destination is emitted");
         let titled_route = titled_case
             + app_body[titled_case..]
                 .find(".id(routeIdentity).environment(\\.nexaRouteIdentity, routeIdentity)")
                 .expect("titled destination carries its route identity");
-        let titled_route_output = &app_body[titled_route..titled_route + 320];
+        let titled_route_output = &app_body[titled_route..titled_route + 520];
         assert!(
             titled_route_output.contains(".modifier(NexaHideTabBarModifier())"),
             "titled route output: {titled_route_output}"
@@ -8128,9 +8126,10 @@ mod tests {
         assert!(!swift.contains("NexaTitleBarModifier"));
         assert!(!swift.contains("NexaTitleBarScrollCoordinator"));
         assert!(!swift.contains("NexaTitleHeaderPrimitive"));
-        assert!(swift.contains(".nexaSharedElement(id: \"hero-image\")"));
-        assert!(swift.contains(".environment(\\.nexaSharedNamespace, nexaSharedNamespace)"));
-        assert!(swift.contains("matchedGeometryEffect(id: id, in: namespace)"));
+        assert!(!swift.contains("matchedGeometryEffect"));
+        assert!(
+            swift.contains("content.matchedTransitionSource(id: source.key, in: source.namespace)")
+        );
 
         let mut large_module = module.clone();
         large_module.screens[1]
@@ -8939,6 +8938,8 @@ mod tests {
                             guard: None,
                             presentation: nexa_ir::NavigationPresentation::Card,
                             detents: Vec::new(),
+                            transition: None,
+                            animation: None,
                             children: vec![Node::Text {
                                 value: Expr::String("Push another instance".to_owned()),
                                 style: TextStyle::default(),
@@ -9027,6 +9028,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -9064,11 +9067,15 @@ mod tests {
         assert!(app_source.contains("@State private var nexa_sharedCount: Int32 = 7"));
         assert!(screen_source.contains("@Binding private var nexa_sharedCount: Int32"));
         assert!(screen_source.contains("@State private var nexa_screenCount: Int32 = 1"));
-        assert!(swift.contains("case screen0(UUID)"));
-        assert!(swift.contains("case screen1(UUID)"));
-        assert!(swift.contains("NexaNavigationRoute.screen1(UUID())"));
-        assert!(swift.contains("case let .screen0(routeIdentity):"));
-        assert!(swift.contains("case let .screen1(routeIdentity):"));
+        assert!(swift.contains(
+            "case screen0(UUID, NexaNavigationTransitionPreset?, NexaSharedZoomSource?, NexaNavigationAnimation?)"
+        ));
+        assert!(swift.contains(
+            "case screen1(UUID, NexaNavigationTransitionPreset?, NexaSharedZoomSource?, NexaNavigationAnimation?)"
+        ));
+        assert!(swift.contains("NexaNavigationRoute.screen1(UUID(), nil, nil, nil)"));
+        assert!(swift.contains("case let .screen0(routeIdentity, nexaRouteTransition, nexaRouteSourceID, nexaRouteAnimation):"));
+        assert!(swift.contains("case let .screen1(routeIdentity, nexaRouteTransition, nexaRouteSourceID, nexaRouteAnimation):"));
         assert!(swift.contains("nexa_appPlayer.play()"));
         assert!(swift.contains(".id(routeIdentity)"));
     }

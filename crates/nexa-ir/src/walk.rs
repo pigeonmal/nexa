@@ -94,6 +94,14 @@ pub fn walk_ir(
     for node in nodes {
         visit_node(node);
         match node {
+            Node::SharedTransition { id, child, .. } => {
+                walk_expression(id, visit_expression);
+                walk_ir(
+                    std::slice::from_ref(child.as_ref()),
+                    visit_node,
+                    visit_expression,
+                );
+            }
             Node::ViewInsets {
                 padding,
                 margin,
@@ -1960,6 +1968,10 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             }
             visitor.visit_nodes(std::slice::from_ref(child.as_ref()));
         }
+        Node::SharedTransition { id, child, .. } => {
+            visitor.visit_expr(id);
+            visitor.visit_nodes(std::slice::from_ref(child.as_ref()));
+        }
         Node::ForEach {
             collection,
             children,
@@ -3337,6 +3349,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             guard,
             presentation,
             detents,
+            transition,
+            animation,
             children,
         } => Some(Node::NavigationLink {
             destination,
@@ -3347,6 +3361,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             guard: guard.map(|g| fold_bool_expression(g, folder)),
             presentation,
             detents,
+            transition,
+            animation,
             children: folder.fold_nodes(children),
         }),
         Node::NavigationSplitView {
@@ -3825,12 +3841,29 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             mode: folder.fold_expr(mode),
             children: folder.fold_nodes(children),
         }),
+        Node::SharedTransition {
+            kind,
+            id,
+            source,
+            child,
+        } => {
+            let mut children = folder.fold_nodes(vec![*child]);
+            let child = children.pop()?;
+            Some(Node::SharedTransition {
+                kind,
+                id: folder.fold_expr(id),
+                source,
+                child: Box::new(child),
+            })
+        }
         Node::NavigationStack {
             root,
             arguments,
             show_navigation_bar,
             title_mode,
             title_alignment,
+            transition,
+            animation,
         } => Some(Node::NavigationStack {
             root,
             arguments: arguments
@@ -3840,6 +3873,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             show_navigation_bar,
             title_mode,
             title_alignment,
+            transition,
+            animation,
         }),
         Node::Image {
             source,
@@ -4598,6 +4633,8 @@ pub fn fold_action_children<F: IrFolder>(action: Action, folder: &mut F) -> Opti
             arguments,
             presentation,
             detents,
+            transition,
+            animation,
         } => Some(Action::NavigationPush {
             destination,
             arguments: arguments
@@ -4606,6 +4643,8 @@ pub fn fold_action_children<F: IrFolder>(action: Action, folder: &mut F) -> Opti
                 .collect(),
             presentation,
             detents,
+            transition,
+            animation,
         }),
         Action::NavigationBack => Some(Action::NavigationBack),
         Action::NavigationBackWithResult { value } => Some(Action::NavigationBackWithResult {

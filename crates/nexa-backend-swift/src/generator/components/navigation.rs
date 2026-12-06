@@ -1,6 +1,9 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::navigation_case_name;
-use nexa_ir::{Expr, Module, Node, ScreenId, Type, walk::walk_ir};
+use nexa_ir::{
+    Expr, Module, Node, ScreenId, Type,
+    walk::{IrVisitor, walk_ir},
+};
 
 use crate::generator::engine::expressions::expression;
 use crate::generator::engine::types::swift_type;
@@ -26,6 +29,8 @@ pub(crate) fn render_link(
     guard: Option<&nexa_ir::BoolExpression>,
     presentation: nexa_ir::NavigationPresentation,
     detents: &[f32],
+    transition: Option<nexa_ir::NavigationTransitionPreset>,
+    animation: Option<nexa_ir::AnimationSpec>,
     children: &[Node],
     scope: &RenderScope<'_>,
     depth: usize,
@@ -39,17 +44,53 @@ pub(crate) fn render_link(
         || "true".to_owned(),
         crate::generator::engine::expressions::property_bool_expression,
     );
-    let route = route_value(destination, arguments);
+    let source_key = (presentation == nexa_ir::NavigationPresentation::Card
+        && matches!(
+            transition,
+            None | Some(nexa_ir::NavigationTransitionPreset::Zoom)
+        ))
+    .then(|| navigation_shared_source_id(children))
+    .flatten();
+    let route = route_value(
+        destination,
+        arguments,
+        transition,
+        source_key.as_ref().map(|_| "nexaZoomSource"),
+        animation,
+    );
     match presentation {
         nexa_ir::NavigationPresentation::Card => {
+            let link_depth = if let Some(key) = source_key {
+                out.line_at(
+                    depth,
+                    format_args!(
+                        "NexaSharedZoomLink(key: {}) {{ nexaZoomSource in",
+                        swift_string(&key)
+                    ),
+                );
+                depth + 1
+            } else {
+                depth
+            };
+            let is_disclosure_label = matches!(children, [Node::Text { .. }]);
             out.line_at(
-                depth,
-                format_args!("NexaNavigationLinkPrimitive(value: {route}, enabled: {enabled}) {{"),
+                link_depth,
+                format_args!("NexaNavigationLinkPrimitive(enabled: {enabled}, isDisclosureLabel: {is_disclosure_label}, onClick: {{ nexaNavigationPath.wrappedValue.append({route}) }}) {{"),
             );
-            render_children(children, scope.module, scope.features, depth + 1, out);
+            render_children(children, scope.module, scope.features, link_depth + 1, out);
             out.push('\n');
-            indent(out, depth);
+            indent(out, link_depth);
             out.push('}');
+            if let Some(animation) = animation {
+                out.push_str(&format!(
+                    ".modifier(NexaRouteAnimationModifier(routeAnimation: {}, stackAnimation: nil))",
+                    swift_navigation_animation(Some(animation))
+                ));
+            }
+            if link_depth != depth {
+                out.push('\n');
+                out.line_at(depth, format_args!("}}"));
+            }
         }
         nexa_ir::NavigationPresentation::Sheet | nexa_ir::NavigationPresentation::FullScreen => {
             let (binding, detents_lit) = match presentation {
@@ -81,13 +122,24 @@ pub(crate) fn render_link(
 }
 
 pub(crate) fn action_route_value(destination: ScreenId, arguments: &[Expr]) -> String {
-    route_value(destination, arguments)
+    route_value(destination, arguments, None, None, None)
+}
+
+pub(crate) fn action_route_value_with_transition(
+    destination: ScreenId,
+    arguments: &[Expr],
+    transition: Option<nexa_ir::NavigationTransitionPreset>,
+    animation: Option<nexa_ir::AnimationSpec>,
+) -> String {
+    route_value(destination, arguments, transition, None, animation)
 }
 
 pub(crate) struct NavigationTitleOptions {
     pub(crate) mode: nexa_ir::NavigationTitleMode,
     pub(crate) alignment: nexa_ir::NavigationTitleAlignment,
     pub(crate) show_native_bar: bool,
+    pub(crate) transition: Option<nexa_ir::NavigationTransitionPreset>,
+    pub(crate) animation: Option<nexa_ir::AnimationSpec>,
 }
 
 pub(crate) fn render_navigation_stack(
@@ -104,6 +156,8 @@ pub(crate) fn render_navigation_stack(
         mode: _default_mode,
         alignment: _default_alignment,
         show_native_bar,
+        transition,
+        animation,
     } = title;
     let app_appearance_mode = super::appearance::module_mode(module, root);
     if let Some(appearance_mode) = &app_appearance_mode {
@@ -162,7 +216,18 @@ pub(crate) fn render_navigation_stack(
     out.push('\n');
     indent(out, depth + 2);
     out.push_str(".navigationDestination(for: NexaNavigationRoute.self) { route in\n");
-    render_navigation_route_switch(module, features, show_native_bar, true, depth + 3, out);
+    render_navigation_route_switch(
+        module,
+        features,
+        RouteSwitchOptions {
+            show_native_bar,
+            hide_tab_bar_when_hidden: true,
+            transition,
+            animation,
+        },
+        depth + 3,
+        out,
+    );
     indent(out, depth + 2);
     out.push_str("}\n");
     indent(out, depth + 1);
@@ -173,7 +238,18 @@ pub(crate) fn render_navigation_stack(
     if !module.screens.is_empty() {
         indent(out, depth + 1);
         out.push_str(".modifier(NexaModalPresentationModifier { route in\n");
-        render_navigation_route_switch(module, features, true, false, depth + 2, out);
+        render_navigation_route_switch(
+            module,
+            features,
+            RouteSwitchOptions {
+                show_native_bar: true,
+                hide_tab_bar_when_hidden: false,
+                transition: None,
+                animation: None,
+            },
+            depth + 2,
+            out,
+        );
         indent(out, depth + 1);
         out.push_str("})\n");
     }
@@ -187,6 +263,12 @@ pub(crate) fn render_navigation_stack(
             ".toolbar(.hidden, for: .navigationBar).modifier(NexaHideTabBarModifier()).ignoresSafeArea(.container, edges: .all)",
         );
     }
+    if let Some(animation) = animation {
+        let animation = swift_navigation_animation(Some(animation));
+        out.push_str(&format!(
+            ".modifier(NexaRouteAnimationModifier(routeAnimation: nil, stackAnimation: {animation}))"
+        ));
+    }
     out.push('\n');
     indent(out, depth - 1);
     out.push('}');
@@ -197,26 +279,38 @@ pub(crate) fn render_navigation_stack(
     }
 }
 
+struct RouteSwitchOptions {
+    show_native_bar: bool,
+    hide_tab_bar_when_hidden: bool,
+    transition: Option<nexa_ir::NavigationTransitionPreset>,
+    animation: Option<nexa_ir::AnimationSpec>,
+}
+
 fn render_navigation_route_switch(
     module: &Module,
     features: &Features,
-    show_native_bar: bool,
-    hide_tab_bar_when_hidden: bool,
+    options: RouteSwitchOptions,
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let RouteSwitchOptions {
+        show_native_bar,
+        hide_tab_bar_when_hidden,
+        transition,
+        animation,
+    } = options;
     indent(out, depth);
     out.push_str("switch route {\n");
     for screen in &module.screens {
         indent(out, depth);
         if screen.parameters.is_empty() {
             out.push_str(&format!(
-                "case let .{}(routeIdentity):\n",
+                "case let .{}(routeIdentity, nexaRouteTransition, nexaRouteSourceID, nexaRouteAnimation):\n",
                 navigation_case_name(screen.id)
             ));
         } else {
             out.push_str(&format!(
-                "case let .{}(routeIdentity, {}):\n",
+                "case let .{}(routeIdentity, {}, nexaRouteTransition, nexaRouteSourceID, nexaRouteAnimation):\n",
                 navigation_case_name(screen.id),
                 screen
                     .parameters
@@ -239,6 +333,14 @@ fn render_navigation_route_switch(
             features,
         );
         out.push_str(&destination);
+        out.push_str(&format!(
+            ".modifier(NexaRouteTransitionModifier(routeTransition: nexaRouteTransition, stackTransition: {}, sourceID: nexaRouteSourceID))",
+            swift_transition_preset(transition)
+        ));
+        out.push_str(&format!(
+            ".modifier(NexaRouteAnimationModifier(routeAnimation: nexaRouteAnimation, stackAnimation: {}))",
+            swift_navigation_animation(animation)
+        ));
         let hides_native_bar = !(show_native_bar && screen_has_navigation_title(module, screen.id));
         if hides_native_bar {
             out.push('\n');
@@ -372,12 +474,16 @@ fn render_deep_link_dispatch(module: &Module, depth: usize, out: &mut SourceWrit
         }
         indent(out, depth + 2);
         out.push_str("__nexaNavigationPath.wrappedValue = []\n");
+        let mut route_arguments = arguments;
+        route_arguments.push("nil".to_owned());
+        route_arguments.push("nil".to_owned());
+        route_arguments.push("nil".to_owned());
         out.line_at(
             depth + 2,
             format_args!(
                 "__nexaNavigationPath.wrappedValue.append(NexaNavigationRoute.{}({}))",
                 navigation_case_name(screen.id),
-                arguments.join(", ")
+                route_arguments.join(", ")
             ),
         );
     }
@@ -753,11 +859,130 @@ fn screen_view_name(screen: ScreenId) -> String {
     format!("NexaScreen{}", screen.0)
 }
 
-fn route_value(destination: ScreenId, arguments: &[Expr]) -> String {
+fn route_value(
+    destination: ScreenId,
+    arguments: &[Expr],
+    transition: Option<nexa_ir::NavigationTransitionPreset>,
+    source_id: Option<&str>,
+    animation: Option<nexa_ir::AnimationSpec>,
+) -> String {
     let route = navigation_case_name(destination);
     let mut values = vec!["UUID()".to_owned()];
     values.extend(arguments.iter().map(expression));
+    values.push(match transition {
+        Some(nexa_ir::NavigationTransitionPreset::Native) => ".native".to_owned(),
+        Some(nexa_ir::NavigationTransitionPreset::Fade) => ".fade".to_owned(),
+        Some(nexa_ir::NavigationTransitionPreset::Slide) => ".slide".to_owned(),
+        Some(nexa_ir::NavigationTransitionPreset::Zoom) => ".zoom".to_owned(),
+        None => "nil".to_owned(),
+    });
+    values.push(
+        source_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| "nil".to_owned()),
+    );
+    values.push(swift_navigation_animation(animation));
     format!("NexaNavigationRoute.{route}({})", values.join(", "))
+}
+
+fn swift_navigation_animation(animation: Option<nexa_ir::AnimationSpec>) -> String {
+    use nexa_ir::{AnimationEasing, AnimationSpec};
+
+    let Some(animation) = animation else {
+        return "nil".to_owned();
+    };
+    match animation {
+        AnimationSpec::Spring { response, damping } => {
+            let physics = nexa_codegen::animation::spring_physics(response, damping);
+            format!(
+                ".spring(stiffness: {}, damping: {})",
+                physics.stiffness, physics.damping_coefficient
+            )
+        }
+        AnimationSpec::Tween {
+            duration,
+            delay,
+            easing,
+        } => {
+            let (x1, y1, x2, y2) = match easing {
+                AnimationEasing::Linear => (0.0, 0.0, 1.0, 1.0),
+                AnimationEasing::EaseIn => (0.4, 0.0, 1.0, 1.0),
+                AnimationEasing::EaseOut => (0.0, 0.0, 0.2, 1.0),
+                AnimationEasing::EaseInOut => (0.4, 0.0, 0.2, 1.0),
+                AnimationEasing::CubicBezier { x1, y1, x2, y2 } => {
+                    (x1 as f64, y1 as f64, x2 as f64, y2 as f64)
+                }
+            };
+            format!(
+                ".tween(duration: {duration}, delay: {delay}, x1: {x1}, y1: {y1}, x2: {x2}, y2: {y2})"
+            )
+        }
+        AnimationSpec::EaseIn => {
+            ".tween(duration: 0.3, delay: 0.0, x1: 0.4, y1: 0.0, x2: 1.0, y2: 1.0)".to_owned()
+        }
+        AnimationSpec::EaseOut => {
+            ".tween(duration: 0.3, delay: 0.0, x1: 0.0, y1: 0.0, x2: 0.2, y2: 1.0)".to_owned()
+        }
+        AnimationSpec::EaseInOut => {
+            ".tween(duration: 0.3, delay: 0.0, x1: 0.4, y1: 0.0, x2: 0.2, y2: 1.0)".to_owned()
+        }
+        AnimationSpec::Linear => {
+            ".tween(duration: 0.3, delay: 0.0, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0)".to_owned()
+        }
+    }
+}
+
+fn navigation_shared_source_id(children: &[Node]) -> Option<String> {
+    struct Sources(Vec<(nexa_ir::SharedTransitionKind, String)>);
+    impl nexa_ir::walk::IrVisitor for Sources {
+        fn visit_node(&mut self, node: &Node) {
+            if matches!(node, Node::NavigationLink { .. }) {
+                return;
+            }
+            if let Node::SharedTransition {
+                kind,
+                source: true,
+                id: Expr::String(id),
+                ..
+            } = node
+            {
+                self.0.push((*kind, id.clone()));
+            }
+            nexa_ir::walk::walk_node_children(node, self);
+        }
+    }
+    let mut sources = Sources(Vec::new());
+    sources.visit_nodes(children);
+    let containers = sources
+        .0
+        .iter()
+        .filter(|(kind, _)| *kind == nexa_ir::SharedTransitionKind::Container)
+        .collect::<Vec<_>>();
+    if containers.len() == 1 {
+        return Some(format!("Container:{}", containers[0].1));
+    }
+    if containers.is_empty() {
+        let elements = sources
+            .0
+            .iter()
+            .filter(|(kind, _)| *kind == nexa_ir::SharedTransitionKind::Element)
+            .collect::<Vec<_>>();
+        if elements.len() == 1 {
+            return Some(format!("Element:{}", elements[0].1));
+        }
+    }
+    None
+}
+
+fn swift_transition_preset(
+    transition: Option<nexa_ir::NavigationTransitionPreset>,
+) -> &'static str {
+    match transition {
+        Some(nexa_ir::NavigationTransitionPreset::Native) | None => "nil",
+        Some(nexa_ir::NavigationTransitionPreset::Fade) => ".fade",
+        Some(nexa_ir::NavigationTransitionPreset::Slide) => ".slide",
+        Some(nexa_ir::NavigationTransitionPreset::Zoom) => ".zoom",
+    }
 }
 
 fn screen_call(

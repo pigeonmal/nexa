@@ -37,13 +37,10 @@ pub(crate) fn render_scroll_header(
         ScrollHeaderBehavior::Collapse => "Collapse",
         ScrollHeaderBehavior::HideOnScroll => "HideOnScroll",
     };
-    let collapsed_height = plan
-        .collapsed_height
-        .as_ref()
-        .map_or_else(
-            || "56.0".to_owned(),
-            crate::generator::engine::expressions::property_number_expression,
-        );
+    let collapsed_height = plan.collapsed_height.as_ref().map_or_else(
+        || "56.0".to_owned(),
+        crate::generator::engine::expressions::property_number_expression,
+    );
     indent(out, depth);
     out.push_str(&format!(
         "NexaAdaptiveScrollHeaderPrimitive(behavior = \"{behavior}\", collapsedHeight = {collapsed_height}.dp, header = {{\n"

@@ -1,5 +1,6 @@
 //! Typed navigation component lowering. Keep recursive nodes in separate stack frames.
 use super::*;
+use nexa_ir::walk::{IrFolder, IrVisitor};
 
 #[inline(never)]
 pub(super) fn lower_toolbar_component(
@@ -252,6 +253,14 @@ pub(super) fn lower_navigation_stack_component(
         }
         None => nexa_ir::NavigationTitleAlignment::default(),
     };
+    let transition = args
+        .remove("transition")
+        .map(parse_navigation_transition)
+        .transpose()?;
+    let animation = args
+        .remove("animation")
+        .map(super::super::styles::parse_animation)
+        .transpose()?;
     let (root, arguments) = ast::split_navigation_target(root);
     if !allow_navigation_stack {
         return Err(CompileError::new(
@@ -274,7 +283,30 @@ pub(super) fn lower_navigation_stack_component(
         show_navigation_bar,
         title_mode,
         title_alignment,
+        transition,
+        animation,
     })
+}
+
+pub(super) fn parse_navigation_transition(
+    value: ast::Expr,
+) -> Result<nexa_ir::NavigationTransitionPreset, CompileError> {
+    let ast::Expr::Name(name, span) = value else {
+        return Err(CompileError::new(
+            value.span(),
+            "navigation transition must be `Native`, `Fade`, `Slide`, or `Zoom`",
+        ));
+    };
+    match name.as_str() {
+        "Native" => Ok(nexa_ir::NavigationTransitionPreset::Native),
+        "Fade" => Ok(nexa_ir::NavigationTransitionPreset::Fade),
+        "Slide" => Ok(nexa_ir::NavigationTransitionPreset::Slide),
+        "Zoom" => Ok(nexa_ir::NavigationTransitionPreset::Zoom),
+        _ => Err(CompileError::new(
+            span,
+            "navigation transition must be `Native`, `Fade`, `Slide`, or `Zoom`",
+        )),
+    }
 }
 
 #[inline(never)]
@@ -356,8 +388,24 @@ pub(super) fn lower_navigation_link_component(
     let guard = args.remove("when");
     let presentation_arg = args.remove("presentation");
     let detents_arg = args.remove("detents");
+    let transition = args
+        .remove("transition")
+        .map(parse_navigation_transition)
+        .transpose()?;
+    let animation = args
+        .remove("animation")
+        .map(super::super::styles::parse_animation)
+        .transpose()?;
     let (presentation, detents) =
         lower_navigation_presentation(presentation_arg, detents_arg, span, "NavigationLink")?;
+    if presentation != nexa_ir::NavigationPresentation::Card
+        && (transition.is_some() || animation.is_some())
+    {
+        return Err(CompileError::new(
+            span,
+            "NavigationLink `transition` and `animation` are only valid with `presentation: Card`",
+        ));
+    }
     let (destination, arguments) = ast::split_navigation_target(destination);
     let children = match inv.children {
         ast::ChildBody::Nodes(children) => children,
@@ -388,15 +436,252 @@ pub(super) fn lower_navigation_link_component(
             )
         })
         .transpose()?;
-    let lowered_children = lower_nodes(children, &child_cx)?;
+    let mut lowered_children = lower_nodes(children, &child_cx)?;
+    struct MarkNavigationSources;
+    impl IrFolder for MarkNavigationSources {
+        fn fold_node(&mut self, node: Node) -> Option<Node> {
+            match node {
+                Node::SharedTransition {
+                    kind, id, child, ..
+                } => Some(Node::SharedTransition {
+                    source: matches!(id, Expr::String(_)),
+                    kind,
+                    id: self.fold_expr(id),
+                    child: Box::new(self.fold_node(*child)?),
+                }),
+                Node::Image {
+                    source,
+                    description,
+                    fit,
+                    placeholder,
+                    show_loading_indicator,
+                    auto_replay,
+                    style,
+                    shared_element: Some(id @ Expr::String(_)),
+                } => Some(Node::SharedTransition {
+                    kind: nexa_ir::SharedTransitionKind::Element,
+                    id,
+                    source: true,
+                    child: Box::new(Node::Image {
+                        source,
+                        description,
+                        fit,
+                        placeholder,
+                        show_loading_indicator,
+                        auto_replay,
+                        style,
+                        shared_element: None,
+                    }),
+                }),
+                other => nexa_ir::walk::fold_node_children(other, self),
+            }
+        }
+    }
+    lowered_children = MarkNavigationSources.fold_nodes(lowered_children);
     Ok(Node::NavigationLink {
         destination: destination.0,
         arguments: destination.1,
         guard,
         presentation,
         detents,
+        transition,
+        animation,
         children: lowered_children,
     })
+}
+
+type SharedPair = (nexa_ir::SharedTransitionKind, String);
+
+/// Remove shared matches that cannot be paired one-to-one within a route.
+/// A normal route transition remains active when a shared match is absent or
+/// ambiguous, so the failure mode is a safe preset fallback instead of a bad
+/// native match.
+pub(super) fn normalize_shared_transition_pairs(module: &mut nexa_ir::Module) {
+    use std::collections::HashMap;
+
+    struct TargetCounts(HashMap<SharedPair, usize>);
+    impl IrVisitor for TargetCounts {
+        fn visit_node(&mut self, node: &Node) {
+            match node {
+                Node::SharedTransition {
+                    kind,
+                    id: Expr::String(id),
+                    source: false,
+                    ..
+                } => *self.0.entry((*kind, id.clone())).or_default() += 1,
+                Node::Image {
+                    shared_element: Some(Expr::String(id)),
+                    ..
+                } => {
+                    *self
+                        .0
+                        .entry((nexa_ir::SharedTransitionKind::Element, id.clone()))
+                        .or_default() += 1
+                }
+                _ => {}
+            }
+            nexa_ir::walk::walk_node_children(node, self);
+        }
+    }
+
+    struct RemoveAmbiguousTargets<'a> {
+        duplicates: &'a std::collections::HashSet<SharedPair>,
+    }
+    impl IrFolder for RemoveAmbiguousTargets<'_> {
+        fn fold_node(&mut self, node: Node) -> Option<Node> {
+            match node {
+                Node::SharedTransition {
+                    kind,
+                    id: Expr::String(id),
+                    source: false,
+                    child,
+                } if self.duplicates.contains(&(kind, id.clone())) => self.fold_node(*child),
+                Node::Image {
+                    source,
+                    description,
+                    fit,
+                    placeholder,
+                    show_loading_indicator,
+                    auto_replay,
+                    style,
+                    shared_element: Some(Expr::String(id)),
+                } if self
+                    .duplicates
+                    .contains(&(nexa_ir::SharedTransitionKind::Element, id.clone())) =>
+                {
+                    nexa_ir::walk::fold_node_children(
+                        Node::Image {
+                            source,
+                            description,
+                            fit,
+                            placeholder,
+                            show_loading_indicator,
+                            auto_replay,
+                            style,
+                            shared_element: None,
+                        },
+                        self,
+                    )
+                }
+                other => nexa_ir::walk::fold_node_children(other, self),
+            }
+        }
+    }
+
+    struct SourceCounts(HashMap<SharedPair, usize>);
+    impl IrVisitor for SourceCounts {
+        fn visit_node(&mut self, node: &Node) {
+            if matches!(node, Node::NavigationLink { .. }) {
+                return;
+            }
+            if let Node::SharedTransition {
+                kind,
+                id: Expr::String(id),
+                source: true,
+                ..
+            } = node
+            {
+                *self.0.entry((*kind, id.clone())).or_default() += 1;
+            }
+            nexa_ir::walk::walk_node_children(node, self);
+        }
+    }
+
+    struct RemoveInvalidNavigationSources<'a> {
+        valid_pairs: &'a std::collections::HashSet<SharedPair>,
+    }
+    impl IrFolder for RemoveInvalidNavigationSources<'_> {
+        fn fold_node(&mut self, node: Node) -> Option<Node> {
+            match node {
+                Node::SharedTransition {
+                    kind,
+                    id: Expr::String(id),
+                    source: true,
+                    child,
+                    ..
+                } if !self.valid_pairs.contains(&(kind, id.clone())) => self.fold_node(*child),
+                nested @ Node::NavigationLink { .. } => Some(nested),
+                other => nexa_ir::walk::fold_node_children(other, self),
+            }
+        }
+    }
+
+    struct ValidateLinkPairs<'a> {
+        target_counts: &'a [HashMap<SharedPair, usize>],
+    }
+    impl IrFolder for ValidateLinkPairs<'_> {
+        fn fold_node(&mut self, node: Node) -> Option<Node> {
+            match node {
+                Node::NavigationLink {
+                    destination,
+                    arguments,
+                    guard,
+                    presentation,
+                    detents,
+                    transition,
+                    animation,
+                    mut children,
+                } => {
+                    let mut sources = SourceCounts(HashMap::new());
+                    sources.visit_nodes(&children);
+                    let target_counts = self.target_counts.get(destination.0);
+                    let valid_pairs = sources
+                        .0
+                        .into_iter()
+                        .filter(|(pair, source_count)| {
+                            *source_count == 1
+                                && target_counts.and_then(|counts| counts.get(pair)) == Some(&1)
+                        })
+                        .map(|(pair, _)| pair)
+                        .collect::<std::collections::HashSet<_>>();
+                    children = RemoveInvalidNavigationSources {
+                        valid_pairs: &valid_pairs,
+                    }
+                    .fold_nodes(children);
+                    Some(Node::NavigationLink {
+                        destination,
+                        arguments,
+                        guard,
+                        presentation,
+                        detents,
+                        transition,
+                        animation,
+                        children: self.fold_nodes(children),
+                    })
+                }
+                other => nexa_ir::walk::fold_node_children(other, self),
+            }
+        }
+    }
+
+    let mut target_counts = Vec::with_capacity(module.screens.len());
+    for screen in &mut module.screens {
+        let mut counts = TargetCounts(HashMap::new());
+        counts.visit_nodes(&screen.body);
+        let duplicates = counts
+            .0
+            .iter()
+            .filter(|(_, count)| **count > 1)
+            .map(|(key, _)| key.clone())
+            .collect::<std::collections::HashSet<_>>();
+        if !duplicates.is_empty() {
+            screen.body = RemoveAmbiguousTargets {
+                duplicates: &duplicates,
+            }
+            .fold_nodes(std::mem::take(&mut screen.body));
+            counts = TargetCounts(HashMap::new());
+            counts.visit_nodes(&screen.body);
+        }
+        target_counts.push(counts.0);
+    }
+
+    let mut validator = ValidateLinkPairs {
+        target_counts: &target_counts,
+    };
+    module.body = validator.fold_nodes(std::mem::take(&mut module.body));
+    for screen in &mut module.screens {
+        screen.body = validator.fold_nodes(std::mem::take(&mut screen.body));
+    }
 }
 
 #[inline(never)]

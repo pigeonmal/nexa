@@ -2576,12 +2576,15 @@ internal object NexaNavigationResultRegistry {
     }
 }
 
+// nexa-codegen: LocalNexaNavigationFormRow
+internal val LocalNexaNavigationFormRow = androidx.compose.runtime.staticCompositionLocalOf { false }
+
 // nexa-codegen: NexaNavigationLinkPrimitive
 @androidx.compose.runtime.Composable
 internal fun NexaNavigationLinkPrimitive(
     enabled: Boolean,
     onClick: () -> Unit,
-    trailing: @androidx.compose.runtime.Composable () -> Unit,
+    isDisclosureLabel: Boolean,
     content: @androidx.compose.runtime.Composable () -> Unit,
 ) {
     androidx.compose.foundation.layout.Row(
@@ -2595,7 +2598,14 @@ internal fun NexaNavigationLinkPrimitive(
         ) {
             content()
         }
-        trailing()
+        if (isDisclosureLabel && LocalNexaNavigationFormRow.current) {
+            androidx.compose.material3.Icon(
+                imageVector = androidx.compose.material.icons.Icons.Filled.ChevronRight,
+                contentDescription = null,
+                modifier = androidx.compose.ui.Modifier.size(androidx.compose.ui.unit.Dp(22f)),
+                tint = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+            )
+        }
     }
 }
 
@@ -3620,6 +3630,7 @@ internal fun NexaFormRowPrimitive(
     content: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
 ) {
     androidx.compose.runtime.CompositionLocalProvider(
+        LocalNexaNavigationFormRow provides true,
         LocalNexaTextAlignment provides androidx.compose.ui.text.style.TextAlign.Start,
     ) {
         androidx.compose.foundation.layout.Box(
@@ -5411,6 +5422,9 @@ public class NexaBottomSheetRef {
     units.write("components", |out| {
         custom_components::render(module, features, out);
         out.push_str(COLLECTION_ITERATION_HELPERS);
+        if !module.screens.is_empty() {
+            components::navigation_motion::render_support(out);
+        }
         if features.uses_task_launch {
             out.push_str(
                 "\ninternal val nexaTaskExceptionHandler = CoroutineExceptionHandler { _, error ->\n    android.util.Log.e(\"Nexa\", \"Unhandled task failure\", error)\n}\n",
@@ -5701,6 +5715,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Automatic,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -7628,6 +7644,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -7786,6 +7804,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Automatic,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -8021,6 +8041,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Automatic,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -8059,6 +8081,8 @@ mod tests {
             show_navigation_bar: true,
             title_mode: nexa_ir::NavigationTitleMode::Inline,
             title_alignment: nexa_ir::NavigationTitleAlignment::Automatic,
+            transition: None,
+            animation: None,
         };
         let module = Module {
             widgets: Vec::new(),
@@ -8680,6 +8704,8 @@ mod tests {
                         guard: None,
                         presentation: nexa_ir::NavigationPresentation::Card,
                         detents: Vec::new(),
+                        transition: None,
+                        animation: None,
                         children: vec![Node::Text {
                             value: Expr::String("Push another instance".to_owned()),
                             style: TextStyle::default(),
@@ -8741,6 +8767,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -8786,9 +8814,10 @@ mod tests {
         assert!(kotlin.contains("nexa_appPlayer.play()"));
         assert!(kotlin.contains("NexaNavigationLinkPrimitive("));
         assert!(kotlin.contains("onClick = { navController.navigate(\"nexa_screen_1\") }"));
-        assert!(kotlin.contains("trailing = {"));
+        assert!(kotlin.contains("isDisclosureLabel = true"));
+        assert!(kotlin.contains("isDisclosureLabel && LocalNexaNavigationFormRow.current"));
         assert!(kotlin.contains("Icons.Filled.ChevronRight"));
-        assert!(kotlin.contains("Modifier.size(22.dp)"));
+        assert!(kotlin.contains("Modifier.size(androidx.compose.ui.unit.Dp(22f))"));
         assert!(kotlin.contains("onSurfaceVariant.copy(alpha = 0.5f)"));
     }
 
@@ -8941,6 +8970,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,
@@ -9180,6 +9211,8 @@ mod tests {
                 show_navigation_bar: true,
                 title_mode: nexa_ir::NavigationTitleMode::Inline,
                 title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+                transition: None,
+                animation: None,
             }],
             status_bar: None,
             direction: None,

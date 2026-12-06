@@ -925,6 +925,16 @@ pub enum Node {
         actions: Vec<Action>,
     },
     NavigationTitle(Box<NavigationTitleConfig>),
+    /// Marks a visual element or a container for native cross-route matching.
+    /// The wrapper retains the child's structural identity and contributes no
+    /// layout node on either platform.
+    SharedTransition {
+        kind: SharedTransitionKind,
+        id: Expr,
+        #[serde(default)]
+        source: bool,
+        child: Box<Node>,
+    },
     OnActive {
         actions: Vec<Action>,
     },
@@ -1244,6 +1254,12 @@ pub enum Node {
         /// the platform's centered inline title treatment.
         #[serde(default)]
         title_alignment: NavigationTitleAlignment,
+        /// Route animation preset inherited by destinations unless overridden.
+        #[serde(default)]
+        transition: Option<NavigationTransitionPreset>,
+        /// Native timing shared by pushes and their reversed pops.
+        #[serde(default)]
+        animation: Option<AnimationSpec>,
     },
     NavigationSplitView {
         detail_visible: String,
@@ -1258,6 +1274,12 @@ pub enum Node {
         presentation: NavigationPresentation,
         #[serde(default)]
         detents: Vec<f32>,
+        /// Destination-local route transition, overriding the stack default.
+        #[serde(default)]
+        transition: Option<NavigationTransitionPreset>,
+        /// Optional destination-local timing specification.
+        #[serde(default)]
+        animation: Option<AnimationSpec>,
         children: Vec<Node>,
     },
     Link {
@@ -2287,6 +2309,24 @@ pub enum AnimationSpec {
     Linear,
 }
 
+/// Route-level motion preset. `Native` explicitly restores platform behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigationTransitionPreset {
+    Native,
+    Fade,
+    Slide,
+    Zoom,
+}
+
+/// Matching semantics for a native shared transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SharedTransitionKind {
+    /// The same visual element moves between destinations.
+    Element,
+    /// Different content morphs within matching bounds.
+    Container,
+}
+
 /// Timing curve used by a fixed-duration native tween.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AnimationEasing {
@@ -2612,6 +2652,10 @@ pub enum Action {
         presentation: NavigationPresentation,
         #[serde(default)]
         detents: Vec<f32>,
+        #[serde(default)]
+        transition: Option<NavigationTransitionPreset>,
+        #[serde(default)]
+        animation: Option<AnimationSpec>,
     },
     /// Returns to the previous route when the current screen has one.
     NavigationBack,

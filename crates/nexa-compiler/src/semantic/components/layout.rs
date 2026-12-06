@@ -102,16 +102,12 @@ pub(super) fn lower_column_component(
         && style.marquee.is_none()
     {
         return Ok(Node::Spacer {
-            width: Some(
-                style
-                    .width
-                    .unwrap_or(nexa_ir::DimensionExpression::Static(nexa_ir::Dimension::Fixed(0.0))),
-            ),
-            height: Some(
-                style
-                    .height
-                    .unwrap_or(nexa_ir::DimensionExpression::Static(nexa_ir::Dimension::Fixed(0.0))),
-            ),
+            width: Some(style.width.unwrap_or(nexa_ir::DimensionExpression::Static(
+                nexa_ir::Dimension::Fixed(0.0),
+            ))),
+            height: Some(style.height.unwrap_or(nexa_ir::DimensionExpression::Static(
+                nexa_ir::Dimension::Fixed(0.0),
+            ))),
         });
     }
     Ok(Node::Layout {

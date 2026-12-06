@@ -987,13 +987,12 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
             nexa_ir::DimensionExpression::Static(Dimension::Fixed(width)) => {
                 out.push_str(&format!("\n{}.width({}.dp)", spaces(depth), number(*width)))
             }
-            nexa_ir::DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) => {
-                out.push_str(&format!(
+            nexa_ir::DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) => out
+                .push_str(&format!(
                     "\n{}.width((LocalNexaWindowMetrics.current.viewportWidthDp * {}f).dp)",
                     spaces(depth),
                     number(*fraction)
-                ))
-            }
+                )),
             nexa_ir::DimensionExpression::Static(Dimension::Fill) => {
                 out.push_str(&format!("\n{}.fillMaxWidth()", spaces(depth)))
             }
@@ -1009,18 +1008,15 @@ pub(crate) fn render_modifiers(style: &ViewStyle, depth: usize, out: &mut Source
     }
     if let Some(height) = &style.height {
         match height {
-            nexa_ir::DimensionExpression::Static(Dimension::Fixed(height)) => out.push_str(&format!(
-                "\n{}.height({}.dp)",
-                spaces(depth),
-                number(*height)
-            )),
-            nexa_ir::DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) => {
-                out.push_str(&format!(
+            nexa_ir::DimensionExpression::Static(Dimension::Fixed(height)) => out.push_str(
+                &format!("\n{}.height({}.dp)", spaces(depth), number(*height)),
+            ),
+            nexa_ir::DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) => out
+                .push_str(&format!(
                     "\n{}.height((LocalNexaWindowMetrics.current.viewportHeightDp * {}f).dp)",
                     spaces(depth),
                     number(*fraction)
-                ))
-            }
+                )),
             nexa_ir::DimensionExpression::Static(Dimension::Fill) => {
                 out.push_str(&format!("\n{}.fillMaxHeight()", spaces(depth)))
             }

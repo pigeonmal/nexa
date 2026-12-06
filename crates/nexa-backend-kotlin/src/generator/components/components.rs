@@ -127,6 +127,24 @@ pub(crate) fn render_node_with_linear_parent(
             render_children(children, module, features, depth + 2, out);
             appearance::render_theme_end(depth, out);
         }
+        Node::SharedTransition {
+            kind, id, child, ..
+        } => {
+            let shared_modifier = match kind {
+                nexa_ir::SharedTransitionKind::Element => "nexaSharedElementModifier",
+                nexa_ir::SharedTransitionKind::Container => "nexaSharedBoundsModifier",
+            };
+            out.line_at(
+                depth,
+                format_args!(
+                    "Box(modifier = {shared_modifier}({})) {{",
+                    crate::generator::engine::expressions::expression(id)
+                ),
+            );
+            render_node(child, module, features, depth + 1, out);
+            out.push('\n');
+            out.line_at(depth, format_args!("}}"));
+        }
         Node::StatusBar { .. }
         | Node::Direction { .. }
         | Node::OnAppear { .. }
@@ -592,6 +610,8 @@ pub(crate) fn render_node_with_linear_parent(
             show_navigation_bar,
             title_mode,
             title_alignment,
+            transition,
+            animation,
         } => {
             navigation::render_navigation_stack(
                 module,
@@ -601,6 +621,8 @@ pub(crate) fn render_node_with_linear_parent(
                     mode: *title_mode,
                     alignment: *title_alignment,
                     show_native_bar: *show_navigation_bar,
+                    transition: *transition,
+                    animation: *animation,
                 },
                 features,
                 depth,
@@ -620,6 +642,8 @@ pub(crate) fn render_node_with_linear_parent(
             guard,
             presentation,
             detents,
+            transition,
+            animation,
             children,
         } => navigation::render_link(
             *destination,
@@ -627,6 +651,8 @@ pub(crate) fn render_node_with_linear_parent(
             guard.as_ref(),
             *presentation,
             detents,
+            *transition,
+            *animation,
             children,
             &scope,
             depth,

@@ -1172,12 +1172,25 @@ failures without a platform-specific exception API.
 
 ## Navigation and modal content
 
+See the [Navigation Guide](navigation.md) for a beginner-friendly explanation of every navigation parameter, including presentation styles and sheet detents.
+
 Declare destinations as `screen` blocks and select the root with `NavigationStack(root: ...)`. A `NavigationLink` is a declarative link in the view tree; `Navigation.push(...)` and `Navigation.back()` are imperative actions that work in foreground action blocks, including button, lifecycle, list, and plugin event actions. App links configured with `deepLinks` route incoming URLs by screen slug and scalar arguments in the path or named query parameters; use `Link(url: ...)` to open an external URL.
 
 Pass route arguments positionally in the destination's declaration order. The
 compiler checks the destination and each argument type. A screen declared in
 the same `.nx` file is available directly. A screen declared in another source
 file is available after importing that file relative to the importing source.
+
+`NavigationLink` and `Navigation.push` accept the same optional `transition`
+and `animation` settings. They apply only to `presentation: Card`; `Sheet` and
+`FullScreen` keep their native presentation and dismissal motion. See the
+[navigation motion guide](navigation.md#choose-a-screen-transition) for
+presets, overrides, Back behavior, and shared matches.
+
+The `.sharedElement(id:)` modifier is supported by `Image`, `Text`,
+`TextReveal`, `Icon`, and `Shape`. `.sharedContainer(id:)` is supported by
+`Row`, `Column`, and `Stack`. Matching IDs must be unique within the navigation
+stack; missing or ambiguous matches fall back to the selected route transition.
 
 `NavigationStack` uses the platform's native inline title by default: SwiftUI's centered inline title on iOS and Material 3's centered top app bar on Android. Set `titleAlignment: Leading` to place the title beside Back; set `Center` to keep the centered layout. Set `titleMode: Large` for SwiftUI's large title and Material 3's expanding large top app bar. Set `showNavigationBar: false` when screens draw a custom header and back control; pushed screens then use the full content area without an extra native bar.
 
@@ -1187,6 +1200,8 @@ file is available after importing that file relative to the importing source.
 | `showNavigationBar` | `Bool` | `true` | Shows native navigation chrome on pushed screens. Set `false` when each screen supplies its own header and back control. |
 | `titleMode` | `Inline` or `Large` | `Inline` | Inline keeps the title in the back-control row. Large expands and collapses with scroll on both platforms. |
 | `titleAlignment` | `Automatic`, `Leading`, or `Center` | `Automatic` | Inline title placement. Automatic uses each platform's native centered title. Leading is an explicit layout beside the back button. Large titles keep their native leading alignment. |
+| `transition` | `Native`, `Fade`, `Slide`, or `Zoom` | Omitted | Default motion for `Card` pushes from this stack. Omitted preserves native platform behavior. A link or push can override it. |
+| `animation` | `Spring(...)` or `Tween(...)` | Omitted | Native timing for pushes and reversed pops. A route can override it. |
 
 ```nx
 app SupportCenter {

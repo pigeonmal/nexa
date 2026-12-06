@@ -1290,6 +1290,7 @@ fn node_name(node: &Node) -> &'static str {
         Node::OnInactive { .. } => "OnInactive",
         Node::OnBackground { .. } => "OnBackground",
         Node::NavigationTitle(_) => "NavigationTitle",
+        Node::SharedTransition { .. } => "SharedTransition",
         Node::Layout { .. }
         | Node::ScrollView { .. }
         | Node::ViewInsets { .. }

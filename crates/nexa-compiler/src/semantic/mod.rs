@@ -408,6 +408,7 @@ fn validate_widget_body(nodes: &[Node], span: nexa_diagnostics::Span) -> Result<
                 | Node::AppBottomBar { .. }
                 | Node::PagePager { .. }
                 | Node::Toolbar { .. }
+                | Node::SharedTransition { .. }
                 | Node::When { .. }
                 | Node::StatusBar { .. }
                 | Node::Direction { .. }
@@ -2197,6 +2198,7 @@ fn lower_with_warnings_in_mode(
         on_inactive,
         on_background,
     };
+    components::normalize_shared_transition_pairs(&mut module);
     if allow_nullable_generic_plugin_reads {
         eprintln!(
             "Nexa semantic {target:?} screens/widgets/app: {} ms",

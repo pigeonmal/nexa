@@ -1,0 +1,75 @@
+app NotesMotion {
+    screen Notes {
+        NavigationTitle("Notes", mode: Inline)
+        Column {
+            NavigationLink(
+                destination: NoteDetail,
+                transition: Zoom,
+                animation: Spring(response: 0.35, damping: 0.82)
+            ) {
+                Row {
+                    Image(
+                        url: "https://example.com/weekly-plan.png",
+                        description: "Weekly plan cover",
+                        fit: Fill,
+                        width: 72,
+                        height: 72
+                    ).sharedElement(id: "note-cover")
+                    Column {
+                        Text("Weekly plan").sharedElement(id: "note-title")
+                        Text("Edited today")
+                    }
+                }.sharedContainer(id: "note-card")
+            }
+            NavigationLink(destination: NoteDetail, transition: Native) {
+                Text("Open with native motion")
+            }
+            NavigationLink(destination: NoteDetail, transition: Fade) {
+                Text("Open with fade")
+            }
+            NavigationLink(destination: NoteDetail, transition: Slide) {
+                Text("Open with slide")
+            }
+            Button("Open with Navigation.push") {
+                Navigation.push(
+                    NoteDetail,
+                    transition: Slide,
+                    animation: Tween(duration: 0.22, easing: EaseInOut)
+                )
+            }
+            Button("Push with native motion") {
+                Navigation.push(NoteDetail, transition: Native)
+            }
+            Button("Push with fade") {
+                Navigation.push(NoteDetail, transition: Fade)
+            }
+            Button("Push with zoom") {
+                Navigation.push(NoteDetail, transition: Zoom)
+            }
+            Button("Push with stack default") {
+                Navigation.push(NoteDetail)
+            }
+        }
+    }
+
+    screen NoteDetail {
+        Column {
+            Image(
+                url: "https://example.com/weekly-plan.png",
+                description: "Weekly plan cover",
+                fit: Fill,
+                maxHeight: 280
+            ).sharedElement(id: "note-cover")
+            Text("Weekly plan").sharedElement(id: "note-title")
+            Text("Plan the next release and share progress with the team.")
+        }.sharedContainer(id: "note-card")
+    }
+
+    body {
+        NavigationStack(
+            root: Notes,
+            transition: Fade,
+            animation: Tween(duration: 0.28, easing: EaseInOut)
+        )
+    }
+}

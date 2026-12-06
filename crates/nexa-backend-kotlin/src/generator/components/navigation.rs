@@ -27,6 +27,7 @@ pub(crate) fn imports(context: &ImportContext<'_>, imports: &mut ImportSet) {
         context.has_navigation,
         "androidx.compose.runtime.LaunchedEffect",
     );
+    imports.add(context.has_navigation, "androidx.compose.runtime.getValue");
     imports.add(
         context.has_navigation,
         "androidx.compose.foundation.layout.Box",
@@ -140,6 +141,8 @@ pub(crate) fn render_link(
     guard: Option<&nexa_ir::BoolExpression>,
     presentation: nexa_ir::NavigationPresentation,
     detents: &[f32],
+    transition: Option<nexa_ir::NavigationTransitionPreset>,
+    animation: Option<nexa_ir::AnimationSpec>,
     children: &[Node],
     scope: &RenderScope<'_>,
     depth: usize,
@@ -155,7 +158,17 @@ pub(crate) fn render_link(
         crate::generator::engine::expressions::property_bool_expression,
     );
     let on_click = match presentation {
-        nexa_ir::NavigationPresentation::Card => format!("navController.navigate({route})"),
+        nexa_ir::NavigationPresentation::Card => {
+            let navigate = format!(
+                "navController.navigate({route}); nexaNavigationMotionRegistry?.recordTop(navController)"
+            );
+            if let Some(motion) = super::navigation_motion::motion_expression(transition, animation)
+            {
+                format!("run {{ nexaNavigationMotionRegistry?.pending = {motion}; {navigate} }}")
+            } else {
+                format!("navController.navigate({route})")
+            }
+        }
         nexa_ir::NavigationPresentation::Sheet => {
             let detents_lit = detents
                 .iter()
@@ -175,14 +188,12 @@ pub(crate) fn render_link(
     out.line_at(depth, format_args!("NexaNavigationLinkPrimitive("));
     out.line_at(depth + 1, format_args!("enabled = {enabled},"));
     out.line_at(depth + 1, format_args!("onClick = {{ {on_click} }},"));
-    out.line_at(depth + 1, format_args!("trailing = {{"));
+    let is_disclosure_label = presentation == nexa_ir::NavigationPresentation::Card
+        && matches!(children, [Node::Text { .. }]);
     out.line_at(
-        depth + 2,
-        format_args!(
-            "Icon(imageVector = Icons.Filled.ChevronRight, contentDescription = null, modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))"
-        ),
+        depth + 1,
+        format_args!("isDisclosureLabel = {is_disclosure_label},"),
     );
-    out.line_at(depth + 1, format_args!("}},"));
     out.line_at(depth, format_args!(") {{"));
     render_children(children, scope.module, scope.features, depth + 1, out);
     out.push('\n');
@@ -223,6 +234,8 @@ pub(crate) struct NavigationTitleOptions {
     pub(crate) mode: nexa_ir::NavigationTitleMode,
     pub(crate) alignment: nexa_ir::NavigationTitleAlignment,
     pub(crate) show_native_bar: bool,
+    pub(crate) transition: Option<nexa_ir::NavigationTransitionPreset>,
+    pub(crate) animation: Option<nexa_ir::AnimationSpec>,
 }
 
 pub(crate) fn render_navigation_stack(
@@ -238,6 +251,8 @@ pub(crate) fn render_navigation_stack(
         mode,
         alignment,
         show_native_bar,
+        transition,
+        animation,
     } = title;
     let app_appearance_mode = appearance::module_mode(module, root);
     indent(out, depth);
@@ -248,6 +263,7 @@ pub(crate) fn render_navigation_stack(
     out.push_str("val nexaTabResetRevision = LocalNexaTabResetRevision.current\n");
     indent(out, depth);
     out.push_str("val nexaModalRoute = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<NexaPresentedModalRoute?>(null) }\n");
+    out.line_at(depth, format_args!("val nexaNavigationMotionRegistry = androidx.compose.runtime.remember {{ NexaNavigationMotionRegistry() }}"));
     indent(out, depth);
     out.push_str("LaunchedEffect(nexaTabActive, navController) { navController.enableOnBackPressed(nexaTabActive) }\n");
     indent(out, depth);
@@ -266,6 +282,18 @@ pub(crate) fn render_navigation_stack(
         depth + 1,
         format_args!("LocalNexaNavigationStackDepth provides nexaNavigationStackDepth,"),
     );
+    out.line_at(
+        depth + 1,
+        format_args!("LocalNexaNavigationMotionRegistry provides nexaNavigationMotionRegistry,"),
+    );
+    if features.uses_shared_elements {
+        out.line_at(
+            depth + 1,
+            format_args!(
+                "LocalNexaSharedTransitionStackKey provides navController.hashCode().toString(),"
+            ),
+        );
+    }
     out.line_at(depth, format_args!(") {{"));
     indent(out, depth);
     out.push_str("NavHost(\n");
@@ -278,6 +306,7 @@ pub(crate) fn render_navigation_stack(
             route_value(module, root, arguments)
         ),
     );
+    super::navigation_motion::render_host_arguments(module, transition, animation, depth + 1, out);
     indent(out, depth);
     out.push_str(") {\n");
     for screen in &module.screens {
@@ -287,6 +316,10 @@ pub(crate) fn render_navigation_stack(
             "composable(route = {}) {{ backStackEntry ->\n",
             kotlin_string(&route)
         ));
+        out.line_at(
+            depth + 2,
+            format_args!("androidx.compose.runtime.DisposableEffect(backStackEntry.id) {{ onDispose {{ nexaNavigationMotionRegistry.forget(backStackEntry.id) }} }}"),
+        );
         let theme_depth = depth + 2;
         let themed_content_depth = if app_appearance_mode.is_some() {
             theme_depth + 2
@@ -354,11 +387,35 @@ pub(crate) fn render_navigation_stack(
             depth + 3,
             format_args!("LocalNexaModalDismiss provides {{ nexaModalRoute.value = null }},"),
         );
+        out.line_at(
+            depth + 3,
+            format_args!(
+                "LocalNexaNavigationMotionRegistry provides nexaNavigationMotionRegistry,"
+            ),
+        );
+        if features.uses_shared_elements {
+            out.line_at(
+                depth + 3,
+                format_args!("LocalNexaSharedTransitionStackKey provides modalNavController.hashCode().toString(),"),
+            );
+        }
         out.line_at(depth + 2, format_args!(") {{"));
         indent(out, depth + 3);
-        out.push_str(
-            "NavHost(navController = modalNavController, startDestination = modal.route) {\n",
+        out.push_str("NavHost(\n");
+        out.line_at(
+            depth + 4,
+            format_args!("navController = modalNavController,"),
         );
+        out.line_at(depth + 4, format_args!("startDestination = modal.route,"));
+        super::navigation_motion::render_host_arguments(
+            module,
+            transition,
+            animation,
+            depth + 4,
+            out,
+        );
+        indent(out, depth + 3);
+        out.push_str(") {\n");
         for screen in &module.screens {
             indent(out, depth + 4);
             let route = route_pattern(screen);
@@ -647,6 +704,12 @@ pub(crate) fn render_screen_functions(
             depth + 1,
             format_args!("val nexaModalDismiss = LocalNexaModalDismiss.current"),
         );
+        out.line_at(
+            depth + 1,
+            format_args!(
+                "val nexaNavigationMotionRegistry = LocalNexaNavigationMotionRegistry.current"
+            ),
+        );
         if screen.return_type.is_some() {
             out.line_at(
                 depth + 1,
@@ -806,7 +869,9 @@ fn render_navigation_screen_chrome(
     out.line_at(depth + 1, format_args!("leadingTitle = {is_leading},"));
     let hide_back_button = match &nav_title.hide_back_button {
         nexa_ir::BoolExpression::Static(value) => value.to_string(),
-        nexa_ir::BoolExpression::Dynamic(expr) => format!("({})", crate::generator::expressions::expression(expr)),
+        nexa_ir::BoolExpression::Dynamic(expr) => {
+            format!("({})", crate::generator::expressions::expression(expr))
+        }
     };
     out.line_at(
         depth + 1,

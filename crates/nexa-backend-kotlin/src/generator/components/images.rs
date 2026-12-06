@@ -43,7 +43,11 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
 }
 
 fn fixed_dp_pair(style: &ViewStyle) -> (Option<f32>, Option<f32>) {
-    let w = match style.width.as_ref().and_then(DimensionExpression::as_static) {
+    let w = match style
+        .width
+        .as_ref()
+        .and_then(DimensionExpression::as_static)
+    {
         Some(Dimension::Fixed(v)) => Some(*v),
         _ => None,
     };

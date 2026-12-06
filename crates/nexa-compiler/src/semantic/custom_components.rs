@@ -868,7 +868,9 @@ fn collect_ir_component_calls(node: &Node, calls: &mut HashSet<String>) {
         | Node::Divider { .. }
         | Node::Shape { .. }
         | Node::ContentUnavailable { .. } => {}
-        Node::ViewInsets { child, .. } => collect_ir_component_calls(child, calls),
+        Node::ViewInsets { child, .. } | Node::SharedTransition { child, .. } => {
+            collect_ir_component_calls(child, calls)
+        }
         Node::Layout { children, .. }
         | Node::ScrollView { children, .. }
         | Node::Form { children, .. }

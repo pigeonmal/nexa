@@ -55,6 +55,7 @@ define_kind_catalog! {
         OnInactive => ("OnInactive", "onInactive", "ON_INACTIVE"),
         OnBackground => ("OnBackground", "onBackground", "ON_BACKGROUND"),
         NavigationTitle => ("NavigationTitle", "navigationTitle", "NAVIGATION_TITLE"),
+        SharedTransition => ("SharedTransition", "sharedTransition", "SHARED_TRANSITION"),
         ScrollView => ("ScrollView", "scrollView", "SCROLL_VIEW"),
         Form => ("Form", "form", "FORM"),
         FormSection => ("FormSection", "formSection", "FORM_SECTION"),
@@ -444,13 +445,16 @@ pub const BUILTIN_PROPERTY_CONTRACTS: &[BuiltinPropertyContract] = contract_tabl
     @shared_text ["Text", "TextReveal", "NumberFlow"];
 
     // Layout containers
+    "Column"."id" => (String, CompileTime, ALL),
     "Column"."gap" => (Float64, StableValue, ALL),
     "Column"."alignment" => (EnumOption, Structural, ALL),
 
+    "Row"."id" => (String, CompileTime, ALL),
     "Row"."gap" => (Float64, StableValue, ALL),
     "Row"."alignment" => (EnumOption, Structural, ALL),
     "Row"."horizontalArrangement" => (EnumOption, Structural, ALL),
 
+    "Stack"."id" => (String, CompileTime, ALL),
     "Stack"."alignment" => (EnumOption, Structural, ALL),
 
     "ScrollView"."axis" => (EnumOption, Structural, ALL),
@@ -484,6 +488,7 @@ pub const BUILTIN_PROPERTY_CONTRACTS: &[BuiltinPropertyContract] = contract_tabl
     "Shape"."offsetX" => (Float64, StableValue, ALL),
     "Shape"."offsetY" => (Float64, StableValue, ALL),
     "Shape"."animation" => (Animation, CompileTime, ALL),
+    "Shape"."id" => (String, CompileTime, ALL),
 
     "LinearGradient"."startColor" => (Color, StableValue, ALL),
     "LinearGradient"."endColor" => (Color, StableValue, ALL),
@@ -503,9 +508,11 @@ pub const BUILTIN_PROPERTY_CONTRACTS: &[BuiltinPropertyContract] = contract_tabl
     "Icon"."description" => (String, CompileTime, ALL),
     "Icon"."size" => (Float64, StableValue, ALL),
     "Icon"."color" => (Color, StableValue, ALL),
+    "Icon"."id" => (String, CompileTime, ALL),
 
     // Text variants & empty state
     "Text"."selectable" => (Bool, Structural, ALL),
+    "Text"."id" => (String, CompileTime, ALL),
 
     "TextReveal"."segments" => (Collection, Structural, ALL),
     "TextReveal"."position" => (Float64, StableValue, ALL),
@@ -672,6 +679,8 @@ pub const BUILTIN_PROPERTY_CONTRACTS: &[BuiltinPropertyContract] = contract_tabl
     "NavigationStack"."showNavigationBar" => (Bool, Structural, ALL),
     "NavigationStack"."titleMode" => (EnumOption, Structural, ALL),
     "NavigationStack"."titleAlignment" => (EnumOption, Structural, ALL),
+    "NavigationStack"."transition" => (EnumOption, Structural, ALL),
+    "NavigationStack"."animation" => (Animation, CompileTime, ALL),
 
     "NavigationSplitView"."detailVisible" => (Bool, MutableBinding, ALL),
 
@@ -679,6 +688,8 @@ pub const BUILTIN_PROPERTY_CONTRACTS: &[BuiltinPropertyContract] = contract_tabl
     "NavigationLink"."when" => (Bool, StableValue, ALL),
     "NavigationLink"."presentation" => (EnumOption, Structural, ALL),
     "NavigationLink"."detents" => (Detents, Structural, ALL),
+    "NavigationLink"."transition" => (EnumOption, Structural, ALL),
+    "NavigationLink"."animation" => (Animation, CompileTime, ALL),
 
     "Link"."url" => (String, StableValue, ALL),
 
@@ -1386,6 +1397,7 @@ impl crate::Node {
             Node::OnInactive { .. } => NodeKind::OnInactive,
             Node::OnBackground { .. } => NodeKind::OnBackground,
             Node::NavigationTitle(_) => NodeKind::NavigationTitle,
+            Node::SharedTransition { .. } => NodeKind::SharedTransition,
             Node::Layout { .. } => NodeKind::Layout,
             Node::ScrollView { .. } => NodeKind::ScrollView,
             Node::Form { .. } => NodeKind::Form,

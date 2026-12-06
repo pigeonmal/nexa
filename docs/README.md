@@ -34,7 +34,8 @@ app ReadingQueue {
 | **Language** | 📖 [**Language Guide**](language-guide.md) | All Developers | Types, collections, functions, async/await, `Result<T, E>`, and in-language tests |
 | **UI System** | 🧩 [**Component Guide**](components.md) | UI & UX Engineers | Native component composition patterns and styling |
 | **UI Grammar** | 🧾 [**Syntax Audit**](syntax-audit.md) | App and framework authors | Compiler-generated inventory of accepted components, options, child blocks, and modifiers |
-| **Navigation** | 🧭 [**State & Navigation**](state-and-navigation.md) | Application Architects | State scopes, `NavigationStack`, `AppBottomBar`, `NavigationSplitView`, `Signal<T>` |
+| **Navigation** | 🧭 [**Navigation Guide**](navigation.md) | Beginners & App Developers | Screens, route arguments, `NavigationStack`, links, sheets, detents, titles, and back navigation |
+| **State** | 🧭 [**State & Navigation**](state-and-navigation.md) | Application Architects | State scopes, `AppBottomBar`, `NavigationSplitView`, `Signal<T>` |
 | **Plugins** | 🔌 [**Native Plugins Guide**](plugins.md) | Systems & Plugin Authors | Local plugin workflow, `.nxid` contracts, native targets, manifest, and analyzer hooks |
 | **Widgets** | 📱 [**Native Widgets Reference**](widgets.md) | Mobile Developers | iOS WidgetKit, Android Glance/RemoteViews, timelines, shared App Group storage |
 | **Design** | 🎨 [**System Icons Catalog**](system-icons.md) | Designers & Developers | Cross-platform icon catalog: Apple SF Symbols & Google Material Symbols |

@@ -2,6 +2,8 @@
 
 Nexa state is declared with `state` and checked at compile time. Screens compile to native navigation destinations in SwiftUI and Jetpack Compose; use `NavigationStack` for a stack or `AppBottomBar` for tab navigation.
 
+For a beginner-friendly, parameter-by-parameter explanation of screen navigation—including `presentation`, sheet `detents`, screen titles, and navigation actions—see the [Navigation Guide](navigation.md).
+
 | **Scope**: state, screens, and navigation | **Targets**: iOS and Android | **Reactive data**: `Signal<T>` |
 
 ## Quick start: product list and detail

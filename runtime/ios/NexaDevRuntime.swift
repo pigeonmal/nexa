@@ -130,7 +130,6 @@ private struct NexaDevFrameFenceProbe: View {
 public struct NexaDevRuntimeRoot: View {
     @StateObject private var runtime: NexaDevRuntime
     @StateObject private var performance = NexaDevPerformanceMonitor()
-    @Namespace private var nexaSharedNamespace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var inheritedLayoutDirection
     @Environment(\.scenePhase) private var scenePhase
@@ -268,7 +267,6 @@ public struct NexaDevRuntimeRoot: View {
         }
         .environment(\.locale, configuredLocale)
         .environment(\.layoutDirection, configuredLayoutDirection)
-        .environment(\.nexaSharedNamespace, nexaSharedNamespace)
         .modifier(NexaDevStatusBarConfigurationModifier(
             config: rootStatusBar,
             safeInsets: visualSafeInsets,

@@ -93,7 +93,13 @@ private fun NexaDevStateStore.performNavigationAction(
                 values.put(name, evaluate(arguments.opt(argumentIndex), locals, scope))
             }
         }
-        val route = encodeScreenRoute(destination.optString("name"), values, navigatorId = navId)
+        val route = encodeScreenRoute(
+            destination.optString("name"),
+            values,
+            navigatorId = navId,
+            transition = push.optString("transition").takeIf { it.isNotEmpty() && it != "null" },
+            animation = push.opt("animation"),
+        )
         navigate(controller, navId, route, push.optString("presentation", "Card"), push.optJSONArray("detents"))
         return true
     }

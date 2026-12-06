@@ -2027,6 +2027,8 @@ impl IrFolder for IrOptimizer<'_> {
                 guard,
                 presentation,
                 detents,
+                transition,
+                animation,
                 children,
             } => Some(Node::NavigationLink {
                 destination,
@@ -2047,6 +2049,8 @@ impl IrFolder for IrOptimizer<'_> {
                 }),
                 presentation,
                 detents,
+                transition,
+                animation,
                 children: self.fold_nodes(children),
             }),
             Node::NavigationSplitView {

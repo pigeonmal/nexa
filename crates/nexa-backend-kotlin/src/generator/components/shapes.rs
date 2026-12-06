@@ -1,7 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{
-    AnimationSpec, ButtonShape, ColorExpression, NumberExpression, ShapeMeasurement,
-};
+use nexa_ir::{AnimationSpec, ButtonShape, ColorExpression, NumberExpression, ShapeMeasurement};
 
 use crate::generator::{colors, engine::expressions::expression, utils::number};
 

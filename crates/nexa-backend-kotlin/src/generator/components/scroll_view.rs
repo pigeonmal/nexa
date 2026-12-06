@@ -86,7 +86,14 @@ mod tests {
     fn scroll_view_consumes_inherited_content_padding_once() {
         let helper = include_str!("scroll_view.kt");
 
-        assert_eq!(helper.matches("NexaScrollContentPrimitive { padding ->").count(), 2);
-        assert!(!helper.contains("NexaScrollContentPrimitive(LocalNexaScrollContentPadding.current)"));
+        assert_eq!(
+            helper
+                .matches("NexaScrollContentPrimitive { padding ->")
+                .count(),
+            2
+        );
+        assert!(
+            !helper.contains("NexaScrollContentPrimitive(LocalNexaScrollContentPadding.current)")
+        );
     }
 }

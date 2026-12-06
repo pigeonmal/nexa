@@ -15,6 +15,170 @@ use nexa_compiler::{IncrementalProjectCompiler, Target};
 use nexa_testkit::TestProject;
 
 #[test]
+fn navigation_motion_and_shared_transition_contract_reaches_both_backends() {
+    let project = TestProject::new("navigation_motion_contract");
+    let entry = project.write_app(include_str!("../../../tests/fixtures/navigation-motion.nx"));
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::All)
+        .expect("compile the navigation motion contract for both platforms");
+    let ir = serde_json::to_value(&module).expect("serialize typed navigation options");
+    let ir_text = ir.to_string();
+    assert!(ir_text.contains("Fade"));
+    assert!(ir_text.contains("Zoom"));
+    assert!(ir_text.contains("SharedTransition"));
+    assert!(ir_text.contains("Container"));
+    assert!(ir_text.contains("Element"));
+    assert!(ir_text.contains("\"source\":true"));
+    assert!(
+        ir_text.matches("\"source\":true").count() >= 3,
+        "the card, image, and title pairs should all survive together"
+    );
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains("NexaRouteTransitionModifier(routeTransition: nexaRouteTransition, stackTransition: .fade, sourceID: nexaRouteSourceID)"));
+    assert!(swift.contains("UUID(), .zoom, nexaZoomSource, .spring(stiffness:"));
+    assert!(swift.contains("UUID(), .slide, nil, .tween(duration: 0.22, delay: 0"));
+    assert!(swift.contains(".nexaSharedZoomAnchor(key: \"Container:note-card\")"));
+    assert!(swift.contains(".nexaSharedZoomAnchor(key: \"Element:note-cover\")"));
+    assert!(swift.contains(".nexaSharedZoomAnchor(key: \"Element:note-title\")"));
+    assert!(swift.contains("NexaRouteTransitionModifier(routeTransition: nexaRouteTransition, stackTransition: .fade, sourceID: nexaRouteSourceID)"));
+    assert!(swift.contains("NexaSharedZoomLink(key: \"Container:note-card\")"));
+    assert!(swift.contains("@Namespace private var namespace"));
+    assert!(swift.contains("isDisclosureLabel: false, onClick:"));
+    assert!(swift.contains("isDisclosureLabel: true, onClick:"));
+    assert!(swift.contains("if isFormRow && isDisclosureLabel"));
+    assert!(!swift.contains("matchedGeometryEffect"));
+    assert!(swift.contains("UUID(), .native, nil"));
+    assert!(swift.contains("UUID(), .fade, nil"));
+    assert!(swift.contains("UUID(), .slide, nil"));
+    assert!(swift.contains("NexaRouteAnimationModifier(routeAnimation: nil, stackAnimation: .tween(duration: 0.28, delay: 0"));
+    assert!(swift.contains("NexaRouteAnimationModifier(routeAnimation: nexaRouteAnimation, stackAnimation: .tween(duration: 0.28"));
+
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("androidx.compose.animation.fadeIn"));
+    assert!(kotlin.contains("androidx.compose.animation.fadeOut"));
+    assert!(kotlin.contains("NexaNavigationMotion(preset = \"Zoom\", spring = true"));
+    assert!(kotlin.contains("NexaNavigationMotion(preset = \"Slide\", durationMillis = 220"));
+    assert!(kotlin.contains("NexaNavigationMotion(preset = \"Native\")"));
+    assert!(kotlin.contains("NexaNavigationMotion(preset = \"Fade\")"));
+    assert!(kotlin.contains("NexaNavigationMotion(preset = \"Zoom\")"));
+    assert!(kotlin.contains(
+        "LocalNexaSharedTransitionStackKey provides navController.hashCode().toString()"
+    ));
+    assert!(kotlin.contains("Triple(LocalNexaSharedTransitionStackKey.current, false, key)"));
+    assert!(kotlin.contains("motionFor(initialState)"));
+    assert!(
+        kotlin.contains("LocalNexaNavigationMotionRegistry provides nexaNavigationMotionRegistry")
+    );
+    assert!(kotlin.contains("isDisclosureLabel = false"));
+    assert!(kotlin.contains("isDisclosureLabel = true"));
+    assert!(kotlin.contains("if (isDisclosureLabel && LocalNexaNavigationFormRow.current)"));
+    assert!(kotlin.contains("nexaSharedBoundsModifier(\"note-card\")"));
+    assert!(kotlin.contains("nexaSharedElementModifier(\"note-title\")"));
+
+    let (_, dev_ir) = compile_both_modes(
+        include_str!("../../../tests/fixtures/navigation-motion.nx"),
+        "navigation_motion_dev_runtime",
+    );
+    let dev_ir = dev_ir.to_string();
+    assert!(dev_ir.contains("\"source\":true"));
+    assert!(dev_ir.contains("\"transition\":\"Zoom\""));
+    assert!(dev_ir.contains("\"kind\":\"Container\""));
+    assert!(dev_ir.contains("\"kind\":\"Element\""));
+    assert!(dev_ir.contains("\"id\":{\"String\":\"note-card\"}"));
+}
+
+#[test]
+fn unmatched_and_ambiguous_shared_pairs_fall_back_to_the_route_preset() {
+    let cases = [
+        (
+            "navigation_motion_missing_shared_target",
+            r#"
+            app MissingSharedTarget {
+                screen Home {
+                    NavigationLink(destination: Detail, transition: Zoom) {
+                        Text("Open note").sharedElement(id: "note-cover")
+                    }
+                }
+                screen Detail { Text("Note details") }
+                body { NavigationStack(root: Home) }
+            }
+            "#,
+            "note-cover",
+        ),
+        (
+            "navigation_motion_ambiguous_shared_target",
+            r#"
+            app AmbiguousSharedTarget {
+                screen Home {
+                    NavigationLink(destination: Detail, transition: Zoom) {
+                        Text("Open note").sharedElement(id: "note-cover")
+                    }
+                }
+                screen Detail {
+                    Column {
+                        Text("First image title").sharedElement(id: "note-cover")
+                        Text("Duplicate image title").sharedElement(id: "note-cover")
+                    }
+                }
+                body { NavigationStack(root: Home) }
+            }
+            "#,
+            "note-cover",
+        ),
+    ];
+
+    for (name, source, shared_id) in cases {
+        let project = TestProject::new(name);
+        let entry = project.write_app(source);
+        let module = nexa_compiler::compile_file_for_target(&entry, Target::All)
+            .expect("compile routes with an unavailable shared pair");
+        let json = serde_json::to_string(&module).expect("serialize normalized IR");
+        assert!(
+            !json.contains(shared_id),
+            "the ambiguous or unmatched identifier should be removed from active shared modifiers"
+        );
+        let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+        assert!(swift.contains("UUID(), .zoom, nil"));
+        let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+        assert!(!kotlin.contains(&format!("nexaSharedElementModifier(\"{shared_id}\")")));
+    }
+}
+
+#[test]
+fn one_unmatched_shared_pair_does_not_disable_other_matches() {
+    let project = TestProject::new("navigation_motion_independent_pairs");
+    let entry = project.write_app(
+        r#"
+        app IndependentSharedPairs {
+            screen Home {
+                NavigationLink(destination: Detail, transition: Zoom) {
+                    Row { Text("Weekly plan") }.sharedContainer(id: "weekly-card")
+                    Text("Unmatched source").sharedElement(id: "missing-title")
+                }
+            }
+            screen Detail {
+                Column { Text("Weekly plan details") }.sharedContainer(id: "weekly-card")
+            }
+            body { NavigationStack(root: Home) }
+        }
+        "#,
+    );
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::All)
+        .expect("compile routes with one valid and one unavailable match");
+    let json = serde_json::to_string(&module).expect("serialize normalized IR");
+    assert!(json.contains("weekly-card"));
+    assert!(!json.contains("missing-title"));
+    assert_eq!(json.matches("\"source\":true").count(), 1);
+
+    let swift = nexa_backend_swift::SwiftBackend.generate(&module);
+    assert!(swift.contains(".nexaSharedZoomAnchor(key: \"Container:weekly-card\")"));
+    assert!(!swift.contains("missing-title"));
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("nexaSharedBoundsModifier(\"weekly-card\")"));
+    assert!(!kotlin.contains("missing-title"));
+}
+
+#[test]
 fn navigation_sheet_keeps_fractional_detents_without_a_bottom_sheet_component() {
     let project = TestProject::new("navigation_sheet_detents");
     let entry = project.write_app(
@@ -96,6 +260,8 @@ fn navigation_sheet_in_component_lifecycle_enables_modal_host() {
         arguments: Vec::new(),
         presentation: nexa_ir::NavigationPresentation::Sheet,
         detents: vec![0.4, 0.8],
+        transition: None,
+        animation: None,
     }]);
 
     let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
@@ -933,6 +1099,8 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
             show_navigation_bar: false,
             title_mode: nexa_ir::NavigationTitleMode::Inline,
             title_alignment: nexa_ir::NavigationTitleAlignment::Automatic,
+            transition: None,
+            animation: None,
         }],
         status_bar: None,
         direction: None,
@@ -946,7 +1114,7 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
 
     let swift_code = nexa_backend_swift::SwiftBackend.generate(&module);
     assert!(swift_code.contains(
-        "nexaNavigationPath.wrappedValue.append(NexaNavigationRoute.screen1(UUID(), \"item_123\"))"
+        "nexaNavigationPath.wrappedValue.append(NexaNavigationRoute.screen1(UUID(), \"item_123\", nil, nil, nil))"
     ));
     assert!(swift_code.contains("if !nexaNavigationPath.wrappedValue.isEmpty { nexaNavigationPath.wrappedValue.removeLast() }"));
     assert!(swift_code.contains("let nexaPopCount = min(Int(max(0,"));

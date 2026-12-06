@@ -291,7 +291,9 @@ pub(crate) fn render_app_bottom_bar(
             );
             out.push('\n');
         }
-        out.push_str("}.frame(maxWidth: .infinity).ignoresSafeArea(.container, edges: .horizontal)\n");
+        out.push_str(
+            "}.frame(maxWidth: .infinity).ignoresSafeArea(.container, edges: .horizontal)\n",
+        );
         out.line_at(
             inner_depth + 1,
             format_args!("}}.ignoresSafeArea(.container, edges: .bottom)"),
@@ -341,7 +343,9 @@ pub(crate) fn render_app_bottom_bar(
             );
             out.push('\n');
         }
-        out.push_str("}.frame(maxWidth: .infinity).ignoresSafeArea(.container, edges: .horizontal)\n");
+        out.push_str(
+            "}.frame(maxWidth: .infinity).ignoresSafeArea(.container, edges: .horizontal)\n",
+        );
         out.line_at(
             inner_depth + 1,
             format_args!("}}.ignoresSafeArea(.container, edges: .bottom)"),
@@ -895,10 +899,12 @@ mod tests {
         let Node::AppBottomBar { tabs, .. } = &mut module.body[0] else {
             unreachable!("test module contains an app bottom bar")
         };
-        tabs[0].badge = Some(nexa_ir::StringExpression::Dynamic(Box::new(nexa_ir::Expr::State(
-            "badge".to_owned(),
-            nexa_ir::Type::Optional(Box::new(nexa_ir::Type::String)),
-        ))));
+        tabs[0].badge = Some(nexa_ir::StringExpression::Dynamic(Box::new(
+            nexa_ir::Expr::State(
+                "badge".to_owned(),
+                nexa_ir::Type::Optional(Box::new(nexa_ir::Type::String)),
+            ),
+        )));
 
         let Node::AppBottomBar {
             state,
@@ -1016,7 +1022,9 @@ mod tests {
                 .count(),
             2,
         );
-        assert!(output.contains(".modifier(NexaCustomTabBarVisibilityPrimitive()).safeAreaInset(edge: .bottom"));
+        assert!(output.contains(
+            ".modifier(NexaCustomTabBarVisibilityPrimitive()).safeAreaInset(edge: .bottom"
+        ));
         assert!(output.contains(".modifier(NexaCustomTabBarVisibilityPrimitive()).tag(Int32(4))"));
         assert!(output.contains("}.ignoresSafeArea(.container, edges: .bottom)"));
         assert!(output.contains("Text(\"Custom bar\")"));

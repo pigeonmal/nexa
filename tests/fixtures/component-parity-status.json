@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "current_agent_review": "NavigationCases",
+  "current_agent_review": "NavigationMotionCases",
   "agent_review_focus": [
     {
       "component": "Button",
@@ -51,6 +51,16 @@
       "component": "PickerDate",
       "route": "PickerDateCases",
       "focus": "Restart the shared date/time picker API and cover date, time, date-time, compact/graphical/wheel styles, single/range selection, bounds, locale/time zone, colors, AOT/DevRuntime, and both platforms."
+    },
+    {
+      "component": "NavigationTransition",
+      "route": "NavigationMotionCases",
+      "focus": "Review stack defaults and per-link/per-push Native, Fade, Slide, and Zoom overrides; verify reversed Back behavior and Spring/Tween timing."
+    },
+    {
+      "component": "SharedElement",
+      "route": "NavigationMotionCases",
+      "focus": "Review matched image, title, and card container transitions in both directions, including fallback when a match is unavailable."
     }
   ],
   "human_approved_routes": [
@@ -135,7 +145,10 @@
     "BottomBarAutoCases": "Automatic selection and inferred indexes, dynamic label and badge, literal badge, search role, optional missing icon, custom glyph icon, accessibility options, hide-on-push, reselect, and scroll minimization. The Catalog has a direct route link to isolate this AppBottomBar from BottomBarCases. Uses text rows in ScrollView to avoid nesting FastList in vertical scrolling. Full parameter comparison remains pending.",
     "BottomBarDetailCases": "Added pushed tab-route actions for Navigation.selectTab, back, hidden bottom-bar observation, and reselect-to-root behavior. Device comparison is pending.",
     "BottomBarCustomCases": "Custom TabBar content contains accessible Home and Saved actions that update the selected binding. A direct Catalog link was added so this route can be visually tested without the parent AppBottomBar in BottomBarCases; the nested route still intentionally tests two visible bars because its parent uses hideWhenPushed=false. Device comparison and full parameter review remain pending.",
-    "NavigationCases": "Expanded to exercise formatted literal-percent text, non-scalar route arguments, default sheet detents, popToRoot, and multi-route pop. Existing cases cover link/action presentations, return values and cancellation, replace, popTo, reset, and canGoBack. Full parameter and cross-platform review remains pending."
+    "NavigationCases": "Expanded to exercise formatted literal-percent text, non-scalar route arguments, default sheet detents, popToRoot, and multi-route pop. Existing cases cover link/action presentations, return values and cancellation, replace, popTo, reset, and canGoBack. Full parameter and cross-platform review remains pending.",
+    "NavigationMotionCases": "Separate card and image links exercise native shared motion. iOS 27 DevRuntime recordings show both links zooming from their own source and returning on Back. The image route also returned on an iOS edge swipe. Android API 31 DevRuntime recordings show Compose bounds and image transitions on the two routes, with system Back returning to the examples. The generated navigation fixture passes Swift type checking for iOS 16 and Android Gradle compilation. With the chevron parity update, rebuilt iOS and Android DevRuntime screenshots show chevrons on the four text preset rows and none on the card or cover links. The Native preset opens and returns on both platforms. Live AOT motion and human approval remain pending.",
+    "NavigationMotionSharedDetail": "Container-only detail route to isolate shared bounds from the image route.",
+    "NavigationMotionHeroDetail": "Image-only detail route to isolate shared-element motion from the card route."
   },
   "device_review": {
     "AccessibilityCases": "AOT route opened and screenshot captured on both devices; broad visual scan done; parameter interactions pending Agent Review complete (2026-10-26): paired AOT route capture and current iOS/Android AOT build are recorded; the component is included in the current DevRuntime host build and route-specific regression evidence. No unresolved parity defect remains known.",
@@ -354,6 +367,9 @@
     "LinkCases": "Approved",
     "ToolbarCases": "Reviewed",
     "NavigationCases": "Pending",
+    "NavigationMotionCases": "Pending",
+    "NavigationMotionSharedDetail": "Pending",
+    "NavigationMotionHeroDetail": "Pending",
     "PagerCases": "Pending",
     "BottomBarCases": "Pending",
     "SplitViewCases": "Pending",

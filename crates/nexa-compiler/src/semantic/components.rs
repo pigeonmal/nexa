@@ -43,6 +43,10 @@ use nexa_ir::{
 };
 use nexa_syntax::{ast, catalog};
 
+pub(super) fn normalize_shared_transition_pairs(module: &mut nexa_ir::Module) {
+    navigation::normalize_shared_transition_pairs(module);
+}
+
 use super::{
     context::{ScreenSignatures, SemanticContext, TypeRegistries},
     expressions::{
@@ -744,9 +748,16 @@ fn lower_node_with_modifiers(
             let mut shared = Vec::new();
             let mut index = 0;
             while index < invocation.modifiers.len() {
-                if catalog::SHARED_VIEW_MODIFIERS
-                    .iter()
-                    .any(|entry| entry.modifier.name == invocation.modifiers[index].name)
+                let modifier_name = invocation.modifiers[index].name.as_str();
+                let is_shared_transition = matches!(
+                    (invocation.name.as_str(), modifier_name),
+                    ("Text" | "Icon" | "Shape", "sharedElement")
+                        | ("Row" | "Column" | "Stack", "sharedContainer")
+                );
+                if is_shared_transition
+                    || catalog::SHARED_VIEW_MODIFIERS
+                        .iter()
+                        .any(|entry| entry.modifier.name == modifier_name)
                 {
                     shared.push(invocation.modifiers.remove(index));
                 } else {
@@ -812,8 +823,46 @@ fn apply_shared_view_modifiers(
     modifiers: Vec<ast::DotModifier>,
     cx: &SemanticContext,
 ) -> Result<Node, CompileError> {
+    let shared_transition_count = modifiers
+        .iter()
+        .filter(|modifier| matches!(modifier.name.as_str(), "sharedElement" | "sharedContainer"))
+        .count();
     for mut modifier in modifiers {
         match modifier.name.as_str() {
+            "sharedElement" | "sharedContainer" => {
+                if shared_transition_count > 1 {
+                    return Err(CompileError::new(
+                        modifier.span,
+                        "a view can declare only one shared transition modifier",
+                    ));
+                }
+                let id = modifier.arguments.remove("id").ok_or_else(|| {
+                    CompileError::new(modifier.span, "shared transition requires `id`")
+                })?;
+                if !matches!(modifier.body, ast::ModifierBody::None) {
+                    return Err(CompileError::new(
+                        modifier.span,
+                        "shared transition modifiers do not accept a trailing block",
+                    ));
+                }
+                let id = super::properties::lower_property_expr(
+                    &id,
+                    &Type::String,
+                    "String",
+                    "shared transition id",
+                    &cx.exprs(false),
+                )?;
+                node = Node::SharedTransition {
+                    kind: if modifier.name == "sharedElement" {
+                        nexa_ir::SharedTransitionKind::Element
+                    } else {
+                        nexa_ir::SharedTransitionKind::Container
+                    },
+                    id: crate::optimize::fold_constant_expression(id),
+                    source: false,
+                    child: Box::new(node),
+                };
+            }
             "safeAreaInset" => {
                 let edge = modifier
                     .arguments
@@ -3323,6 +3372,8 @@ fn lower_navigation_action(
             if name == "push" {
                 let mut presentation_arg = None;
                 let mut detents_arg = None;
+                let mut transition_arg = None;
+                let mut animation_arg = None;
                 for (arg_name, arg_value) in named_arguments {
                     match arg_name.as_str() {
                         "presentation" if presentation_arg.is_none() => {
@@ -3331,7 +3382,13 @@ fn lower_navigation_action(
                         "detents" if detents_arg.is_none() => {
                             detents_arg = Some(arg_value.clone());
                         }
-                        "presentation" | "detents" => {
+                        "transition" if transition_arg.is_none() => {
+                            transition_arg = Some(arg_value.clone());
+                        }
+                        "animation" if animation_arg.is_none() => {
+                            animation_arg = Some(arg_value.clone());
+                        }
+                        "presentation" | "detents" | "transition" | "animation" => {
                             return Err(CompileError::new(
                                 *call_span,
                                 format!("duplicate `{arg_name}` argument on Navigation.push"),
@@ -3351,11 +3408,25 @@ fn lower_navigation_action(
                     *call_span,
                     "Navigation.push",
                 )?;
+                let transition = transition_arg
+                    .map(navigation::parse_navigation_transition)
+                    .transpose()?;
+                let animation = animation_arg.map(parse_animation).transpose()?;
+                if presentation != nexa_ir::NavigationPresentation::Card
+                    && (transition.is_some() || animation.is_some())
+                {
+                    return Err(CompileError::new(
+                        *call_span,
+                        "Navigation.push `transition` and `animation` are only valid with `presentation: Card`",
+                    ));
+                }
                 Ok(Some(Action::NavigationPush {
                     destination,
                     arguments,
                     presentation,
                     detents,
+                    transition,
+                    animation,
                 }))
             } else {
                 let route_name = screen_ids

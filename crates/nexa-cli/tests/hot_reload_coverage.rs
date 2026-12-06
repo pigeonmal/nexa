@@ -3619,17 +3619,25 @@ fn shared_element_image_fields_have_dev_renderers_on_both_platforms() {
         .expect("read iOS dev renderer");
     let kotlin = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android dev renderer");
-    let swift_root = fs::read_to_string(root.join("../../runtime/ios/NexaDevRuntime.swift"))
-        .expect("read iOS dev root");
     let kotlin_root = fs::read_to_string(root.join("../../runtime/android/NexaDevRuntime.kt"))
         .expect("read Android dev root");
 
-    assert!(swift.contains("fields[\"shared_element\"]"));
-    assert!(swift.contains("matchedGeometryEffect(id: id, in: namespace)"));
-    assert!(swift_root.contains(".environment(\\.nexaSharedNamespace, nexaSharedNamespace)"));
+    assert!(swift.contains("rendered.nexaSharedZoomAnchor(key: key)"));
+    assert!(!swift.contains("matchedGeometryEffect"));
     assert!(kotlin.contains("fields.opt(\"shared_element\")"));
     assert!(kotlin.contains("nexaSharedElementModifier("));
     assert!(kotlin_root.contains("NexaSharedTransitionContent {"));
+}
+
+#[test]
+fn ios_dev_shared_zoom_prefers_the_unique_container_source() {
+    let (root, _) = fixture();
+    let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevNavigation.swift"))
+        .expect("read iOS dev navigation runtime");
+    assert!(swift.contains("expression[NexaDevExprKind.literalString]"));
+    assert!(swift.contains("if multipleContainers { return nil }"));
+    assert!(swift.contains("if let container { return container }"));
+    assert!(swift.contains("return multipleElements ? nil : element"));
 }
 
 #[test]
@@ -6491,6 +6499,8 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
         show_navigation_bar: true,
         title_mode: nexa_ir::NavigationTitleMode::Inline,
         title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+        transition: None,
+        animation: None,
     }]);
     module.screens = vec![
         Screen {
@@ -6559,6 +6569,8 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
         )))),
         presentation: nexa_ir::NavigationPresentation::Card,
         detents: Vec::new(),
+        transition: None,
+        animation: None,
         children: vec![Node::Text {
             value: Expr::String("Open details".to_owned()),
             style: nexa_ir::TextStyle::default(),
@@ -6588,8 +6600,8 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
     assert!(swift.contains("ToolbarItem(placement: .principal)"));
     assert!(!swift.contains(".offset(x: -13)"));
     assert!(swift.contains(".navigationBarTitleDisplayMode(inline ? .inline : .large)"));
-    assert!(swift.contains("struct NexaNavigationLinkPrimitive<Value: Hashable, Label: View>"));
-    assert!(swift.contains("NexaNavigationLinkPrimitive(value:"));
+    assert!(swift.contains("struct NexaNavigationLinkPrimitive<Label: View>"));
+    assert!(swift.contains("NexaNavigationLinkPrimitive(enabled:"));
     assert!(swift_runtime.contains("inline: inline"));
     assert!(
         swift_runtime.contains("let leading = (navTitle[\"alignment\"] as? String) == \"Leading\"")
@@ -6603,11 +6615,9 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
         )
     );
     assert!(!swift_runtime.contains("NexaNavigationTitlePrimitive("));
-    assert!(
-        swift_runtime
-            .contains("store.pushNavigation(\n                    destination: screenIndex,")
-    );
-    assert!(swift_runtime.contains(".accessibilityAddTraits(.isLink)"));
+    assert!(swift_runtime.contains("NexaNavigationLinkPrimitive("));
+    assert!(swift_runtime.contains("destination: screenIndex,"));
+    assert!(swift.contains(".accessibilityAddTraits(.isLink)"));
     assert!(swift_runtime.contains("staticallyDisabled"));
     let swift_install = swift_state
         .split_once("func install(module: [String: Any], identities: [[String: Any]]? = nil) {")

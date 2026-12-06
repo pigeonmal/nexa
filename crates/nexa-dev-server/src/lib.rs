@@ -527,8 +527,8 @@ fn serve_client(
                         return;
                     }
                     let protocol_ok = protocol_version == PROTOCOL_VERSION;
-                    let format_ok = dev_ir_format_version
-                        == Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION);
+                    let format_ok =
+                        dev_ir_format_version == Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION);
                     if protocol_ok && format_ok {
                         break target;
                     }

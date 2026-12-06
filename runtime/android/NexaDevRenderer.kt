@@ -1000,6 +1000,18 @@ private fun NexaDevNodeContent(
     val kind = node.keys().asSequence().firstOrNull() ?: return
     val fields = node.optJSONObject(kind) ?: JSONObject()
     when (kind) {
+        NexaDevNodeKind.SHARED_TRANSITION -> {
+            val child = fields.optJSONObject("child") ?: return
+            val id = store.stringify(store.evaluatePresented(fields.opt("id"), locals, scope))
+            val sharedModifier = if (fields.optString("kind") == "Container") {
+                nexaSharedBoundsModifier(id)
+            } else {
+                nexaSharedElementModifier(id)
+            }
+            Box(modifier = modifier.then(sharedModifier)) {
+                NexaDevNode(child, module, store, locals, scope, Modifier)
+            }
+        }
         NexaDevNodeKind.VIEW_INSETS -> {
             val padding = fields.optJSONObject("padding") ?: JSONObject()
             val margin = fields.optJSONObject("margin") ?: JSONObject()
@@ -3066,20 +3078,17 @@ private fun NexaDevRenderNavigationNode(
                             locals,
                             scope,
                             navigatorId = navId,
+                            transition = fields.optString("transition").takeIf { it.isNotEmpty() },
+                            animation = fields.opt("animation"),
                         )
                         store.navigate(
                             controller, navId, route, fields.optString("presentation", "Card"),
                             fields.optJSONArray("detents"),
                         )
                     },
-                    trailing = {
-                        Icon(
-                            imageVector = Icons.Filled.ChevronRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                        )
-                    },
+                    isDisclosureLabel = fields.optString("presentation", "Card") == "Card" &&
+                        children.length() == 1 &&
+                        children.optJSONObject(0)?.has(NexaDevNodeKind.TEXT) == true,
                 ) {
                     RenderChildren(children, module, store, locals, scope)
                 }

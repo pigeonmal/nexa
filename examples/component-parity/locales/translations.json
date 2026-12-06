@@ -391,6 +391,10 @@
       "source": "Back to catalog",
       "translations": {}
     },
+    "Back to motion examples": {
+      "source": "Back to motion examples",
+      "translations": {}
+    },
     "Background action: {backgroundActionCount}": {
       "source": "Background action: {backgroundActionCount}",
       "arguments": [
@@ -591,6 +595,10 @@
     },
     "Caption2": {
       "source": "Caption2",
+      "translations": {}
+    },
+    "Card container": {
+      "source": "Card container",
       "translations": {}
     },
     "Card one": {
@@ -1224,6 +1232,10 @@
     },
     "Extra content": {
       "source": "Extra content",
+      "translations": {}
+    },
+    "Fade": {
+      "source": "Fade",
       "translations": {}
     },
     "FastList callback rows": {
@@ -2232,6 +2244,10 @@
       "source": "Music news",
       "translations": {}
     },
+    "Native": {
+      "source": "Native",
+      "translations": {}
+    },
     "Native default range": {
       "source": "Native default range",
       "translations": {}
@@ -2250,6 +2266,14 @@
     },
     "Navigate back": {
       "source": "Navigate back",
+      "translations": {}
+    },
+    "Navigation Motion": {
+      "source": "Navigation Motion",
+      "translations": {}
+    },
+    "Navigation motion & shared matches": {
+      "source": "Navigation motion & shared matches",
       "translations": {}
     },
     "Navigation title system": {
@@ -2280,12 +2304,20 @@
       "source": "Navigation.popToRoot()",
       "translations": {}
     },
+    "Navigation.push presets": {
+      "source": "Navigation.push presets",
+      "translations": {}
+    },
     "Navigation.reset(Catalog)": {
       "source": "Navigation.reset(Catalog)",
       "translations": {}
     },
     "NavigationCases": {
       "source": "NavigationCases",
+      "translations": {}
+    },
+    "NavigationLink presets": {
+      "source": "NavigationLink presets",
       "translations": {}
     },
     "Nested quick actions": {
@@ -2461,6 +2493,10 @@
       "source": "Open content-sized sheet",
       "translations": {}
     },
+    "Open cover as shared element": {
+      "source": "Open cover as shared element",
+      "translations": {}
+    },
     "Open custom map sheet": {
       "source": "Open custom map sheet",
       "translations": {}
@@ -2508,6 +2544,10 @@
     },
     "Open sheet with more content padding": {
       "source": "Open sheet with more content padding",
+      "translations": {}
+    },
+    "Open the card or the cover to try each shared transition.": {
+      "source": "Open the card or the cover to try each shared transition.",
       "translations": {}
     },
     "Outer 4": {
@@ -2794,6 +2834,26 @@
     },
     "Push nested detail, then pop two": {
       "source": "Push nested detail, then pop two",
+      "translations": {}
+    },
+    "Push · Fade": {
+      "source": "Push · Fade",
+      "translations": {}
+    },
+    "Push · Native": {
+      "source": "Push · Native",
+      "translations": {}
+    },
+    "Push · Slide": {
+      "source": "Push · Slide",
+      "translations": {}
+    },
+    "Push · Stack default": {
+      "source": "Push · Stack default",
+      "translations": {}
+    },
+    "Push · Zoom": {
+      "source": "Push · Zoom",
       "translations": {}
     },
     "Pushed tab route": {
@@ -3630,6 +3690,10 @@
       "source": "Shadow radius 8, offset 4 × 6",
       "translations": {}
     },
+    "Shared image hero and card container": {
+      "source": "Shared image hero and card container",
+      "translations": {}
+    },
     "Sheet child button": {
       "source": "Sheet child button",
       "translations": {}
@@ -3690,6 +3754,10 @@
     },
     "Size and bounds tests": {
       "source": "Size and bounds tests",
+      "translations": {}
+    },
+    "Slide": {
+      "source": "Slide",
       "translations": {}
     },
     "Slider": {
@@ -4010,6 +4078,10 @@
     },
     "The centered title view is supplied as custom NavigationTitle content.": {
       "source": "The centered title view is supplied as custom NavigationTitle content.",
+      "translations": {}
+    },
+    "The detail layout expands from the card.": {
+      "source": "The detail layout expands from the card.",
       "translations": {}
     },
     "The drag handle, Back, and outside dismissal are disabled.": {
@@ -4447,6 +4519,10 @@
       "source": "Use boundary values",
       "translations": {}
     },
+    "Use the native Back control or system Back to inspect the reverse motion.": {
+      "source": "Use the native Back control or system Back to inspect the reverse motion.",
+      "translations": {}
+    },
     "Value: {shortText} · last change: {lastChanged} · edits: {changeCount}": {
       "source": "Value: {shortText} · last change: {lastChanged} · edits: {changeCount}",
       "arguments": [
@@ -4504,6 +4580,14 @@
       "comment": "Switch the visible date range",
       "translations": {}
     },
+    "Weekly plan": {
+      "source": "Weekly plan",
+      "translations": {}
+    },
+    "Weekly plan cover": {
+      "source": "Weekly plan cover",
+      "translations": {}
+    },
     "Wheel date": {
       "source": "Wheel date",
       "translations": {}
@@ -4547,6 +4631,10 @@
     },
     "Zero · 0 dp": {
       "source": "Zero · 0 dp",
+      "translations": {}
+    },
+    "Zoom": {
+      "source": "Zoom",
       "translations": {}
     },
     "gap 0 · padding 0": {

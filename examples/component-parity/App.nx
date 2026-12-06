@@ -70,8 +70,15 @@ app ComponentParity {
                 NavigationLink(destination: ToolbarCases) {
                     Text("Toolbar placement")
                 }
-                NavigationLink(destination: NavigationCases) {
+                NavigationLink(
+                    destination: NavigationCases,
+                    transition: Zoom,
+                    animation: Spring(response: 0.35, damping: 0.82)
+                ) {
                     Text("Navigation, modals & results")
+                }
+                NavigationLink(destination: NavigationMotionCases) {
+                    Text("Navigation motion & shared matches")
                 }
                 NavigationLink(destination: LifecycleCases) {
                     Text("Lifecycle focus and blur")
@@ -2807,7 +2814,11 @@ app ComponentParity {
                 }
             }
             Section(title: "Non-scalar route arguments") {
-                NavigationLink(destination: NavigationPayloadCases(SheetAuditItem(7, "Route payload"))) {
+                NavigationLink(
+                    destination: NavigationPayloadCases(SheetAuditItem(7, "Route payload")),
+                    transition: Native,
+                    animation: Tween(duration: 0.24, easing: EaseInOut)
+                ) {
                     Text("Open detail with a struct argument")
                 }
             }
@@ -2830,7 +2841,9 @@ app ComponentParity {
                 NavigationLink(
                     destination: NavigationDetailCases("42", "Card Push"),
                     presentation: Card,
-                    when: enableConditionalLink
+                    when: enableConditionalLink,
+                    transition: Slide,
+                    animation: Tween(duration: 0.28, easing: EaseInOut)
                 ) {
                     Text("Push Card (NavigationLink)")
                 }
@@ -2878,6 +2891,138 @@ app ComponentParity {
                 Button("Replace with Detail") {
                     Navigation.replace(NavigationDetailCases("10", "Replaced"))
                 }
+            }
+        }
+    }
+
+    screen NavigationMotionCases {
+        NavigationTitle("Navigation Motion", mode: Inline)
+        Form {
+            Section(title: "Shared image hero and card container") {
+                Text("Open the card or the cover to try each shared transition.")
+                NavigationLink(
+                    destination: NavigationMotionSharedDetail,
+                    transition: Zoom,
+                    animation: Spring(response: 0.38, damping: 0.84)
+                ) {
+                    Row(gap: 12, padding: 12, background: "#1C1C1E", cornerRadius: 16) {
+                        Image(
+                            asset: "parity_sample.png",
+                            description: "Weekly plan cover",
+                            fit: Fill,
+                            width: 68,
+                            height: 68,
+                            cornerRadius: 10
+                        )
+                        Column(gap: 4) {
+                            Text("Weekly plan", fontSize: 16, fontWeight: Semibold)
+                            Text("Card container", fontSize: 12, color: "#A1A1AA")
+                        }
+                    }.sharedContainer(id: "parity-navigation-card")
+                }
+                NavigationLink(destination: NavigationMotionHeroDetail, transition: Zoom) {
+                    Row(gap: 12) {
+                        Image(
+                            asset: "parity_sample.png",
+                            description: "Weekly plan hero cover",
+                            fit: Fill,
+                            width: 68,
+                            height: 68,
+                            cornerRadius: 10
+                        ).sharedElement(id: "parity-navigation-cover")
+                        Text("Open cover as shared element")
+                    }
+                }
+            }
+            Section(title: "NavigationLink presets") {
+                NavigationLink(destination: NavigationMotionDetail("Native link"), transition: Native) {
+                    Text("Native")
+                }
+                NavigationLink(
+                    destination: NavigationMotionDetail("Fade link"),
+                    transition: Fade,
+                    animation: Tween(duration: 0.22, easing: EaseInOut)
+                ) {
+                    Text("Fade")
+                }
+                NavigationLink(
+                    destination: NavigationMotionDetail("Slide link"),
+                    transition: Slide,
+                    animation: Spring(response: 0.34, damping: 0.86)
+                ) {
+                    Text("Slide")
+                }
+                NavigationLink(
+                    destination: NavigationMotionDetail("Zoom link"),
+                    transition: Zoom,
+                    animation: Tween(duration: 0.28, easing: EaseOut)
+                ) {
+                    Text("Zoom")
+                }
+            }
+            Section(title: "Navigation.push presets") {
+                Button("Push · Native") {
+                    Navigation.push(NavigationMotionDetail("Native push"), transition: Native)
+                }
+                Button("Push · Fade") {
+                    Navigation.push(NavigationMotionDetail("Fade push"), transition: Fade)
+                }
+                Button("Push · Slide") {
+                    Navigation.push(NavigationMotionDetail("Slide push"), transition: Slide)
+                }
+                Button("Push · Zoom") {
+                    Navigation.push(NavigationMotionDetail("Zoom push"), transition: Zoom)
+                }
+                Button("Push · Stack default") {
+                    Navigation.push(NavigationMotionDetail("Stack default"))
+                }
+            }
+        }
+    }
+
+    screen NavigationMotionSharedDetail {
+        NavigationTitle("Weekly plan", mode: Inline)
+        Column(gap: 12, padding: 16) {
+            Image(
+                asset: "parity_sample.png",
+                description: "Weekly plan cover",
+                fit: Fill,
+                width: Fill,
+                height: 260,
+                cornerRadius: 18
+            )
+            Text("Weekly plan", fontSize: 24, fontWeight: Semibold)
+            Text("The detail layout expands from the card.")
+            Button("Back to motion examples") {
+                Navigation.back()
+            }
+        }.sharedContainer(id: "parity-navigation-card")
+    }
+
+    screen NavigationMotionHeroDetail {
+        NavigationTitle("Weekly plan cover", mode: Inline)
+        Column(gap: 12, padding: 16) {
+            Image(
+                asset: "parity_sample.png",
+                description: "Weekly plan cover",
+                fit: Fill,
+                width: Fill,
+                height: 260,
+                cornerRadius: 18
+            ).sharedElement(id: "parity-navigation-cover")
+            Button("Back to motion examples") {
+                Navigation.back()
+            }
+        }
+    }
+
+    screen NavigationMotionDetail(title: String) {
+        NavigationTitle(title, mode: Inline)
+        Column(gap: 12, padding: 16) {
+            Text(title, fontSize: 22, fontWeight: Semibold)
+            Text("Use the native Back control or system Back to inspect the reverse motion.")
+            Button("Back to motion examples") {
+                Navigation.back()
             }
         }
     }
@@ -3875,6 +4020,13 @@ app ComponentParity {
             appBackgroundEntries = appBackgroundEntries + 1
         }
         Direction(value: LTR)
-        NavigationStack(root: Catalog, titleMode: Inline, titleAlignment: Automatic, showNavigationBar: true)
+        NavigationStack(
+            root: Catalog,
+            titleMode: Inline,
+            titleAlignment: Automatic,
+            showNavigationBar: true,
+            transition: Fade,
+            animation: Tween(duration: 0.3, easing: EaseInOut)
+        )
     }
 }

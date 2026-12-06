@@ -121,6 +121,28 @@ pub(crate) fn render_node(
             render_children(children, module, features, depth + 1, out);
             out.line_at(depth, format_args!("}}"));
         }
+        Node::SharedTransition {
+            kind,
+            id,
+            source,
+            child,
+        } => {
+            if let (true, nexa_ir::Expr::String(id)) = (*source, id) {
+                let key = format!("{}{id}", super::shared_elements::key_prefix(*kind));
+                out.line_at(depth, format_args!("Group {{"));
+                render_node(child, module, features, depth + 1, out);
+                out.push('\n');
+                out.line_at(
+                    depth,
+                    format_args!(
+                        "}}.nexaSharedZoomAnchor(key: {})",
+                        crate::generator::utils::swift_string(&key)
+                    ),
+                );
+            } else {
+                render_node(child, module, features, depth, out);
+            }
+        }
         Node::StatusBar { .. }
         | Node::Direction { .. }
         | Node::OnAppear { .. }
@@ -716,6 +738,8 @@ pub(crate) fn render_node(
             show_navigation_bar,
             title_mode,
             title_alignment,
+            transition,
+            animation,
         } => {
             navigation::render_navigation_stack(
                 module,
@@ -725,6 +749,8 @@ pub(crate) fn render_node(
                     mode: *title_mode,
                     alignment: *title_alignment,
                     show_native_bar: *show_navigation_bar,
+                    transition: *transition,
+                    animation: *animation,
                 },
                 features,
                 depth,
@@ -744,6 +770,8 @@ pub(crate) fn render_node(
             guard,
             presentation,
             detents,
+            transition,
+            animation,
             children,
         } => navigation::render_link(
             *destination,
@@ -751,6 +779,8 @@ pub(crate) fn render_node(
             guard.as_ref(),
             *presentation,
             detents,
+            *transition,
+            *animation,
             children,
             &scope,
             depth,

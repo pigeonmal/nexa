@@ -1026,7 +1026,8 @@ final class NexaDevStateStore: ObservableObject {
     @discardableResult
     func pushNavigation(
         destination: Int, expressions: [Any], locals: [String: Any], scope: String,
-        entryId: String? = nil, presentation: String = "Card", detents: [Double] = []
+        entryId: String? = nil, presentation: String = "Card", detents: [Double] = [],
+        transition: String? = nil, sourceID: NexaSharedZoomSource? = nil, animation: Any? = nil
     ) -> NexaDevRoute? {
         let screens = currentModule["screens"] as? [[String: Any]] ?? []
         guard screens.indices.contains(destination),
@@ -1047,7 +1048,15 @@ final class NexaDevStateStore: ObservableObject {
             scope: scope
         )
         guard !stackIdentity.isEmpty else { return nil }
-        let route = navigationRoute(screen: screenName, values: values, navigatorId: stackIdentity, entryId: entryId)
+        let route = navigationRoute(
+            screen: screenName,
+            values: values,
+            navigatorId: stackIdentity,
+            entryId: entryId,
+            transition: transition,
+            sourceID: sourceID,
+            animation: animation
+        )
         if presentation != "Card" {
             presentNavigationRoute(route, presentation: presentation, detents: detents)
             return route

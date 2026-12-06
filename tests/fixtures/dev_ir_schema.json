@@ -4,7 +4,17 @@
   "description": "Canonical schema definitions for Nexa dynamic Dev IR protocol, operations, and interpreter keys",
   "protocol_version": 16,
 
-  "dev_ir_format_version": 96,
+  "dev_ir_format_version": 97,
+  "navigation_transition_presets": [
+    "Native",
+    "Fade",
+    "Slide",
+    "Zoom"
+  ],
+  "shared_transition_kinds": [
+    "Element",
+    "Container"
+  ],
   "view_transitions": [
     "Fade",
     "SlideFromBottom",
@@ -86,6 +96,7 @@
     "NavigationStack",
     "NavigationSplitView",
     "NavigationLink",
+    "SharedTransition",
     "Content",
     "ComponentCall"
   ],

@@ -1,9 +1,9 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    Action, AnimationEasing, AnimationSpec, BoolExpression, CollectionMutation, ErrorCatchArm, Expr,
-    Float64Expression, HapticStyle, Int64Expression, IntExpression, Module, Node, NumberExpression,
-    ScreenId, StringExpression, TaskExecutor, Type,
+    Action, AnimationEasing, AnimationSpec, BoolExpression, CollectionMutation, ErrorCatchArm,
+    Expr, Float64Expression, HapticStyle, Int64Expression, IntExpression, Module, Node,
+    NumberExpression, ScreenId, StringExpression, TaskExecutor, Type,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -226,7 +226,10 @@ pub(crate) fn render_confirmation_action_button(
     indent(out, depth);
     out.push('}');
     if let Some(disabled) = disabled {
-        out.push_str(&format!(".disabled({})", property_bool_expression(disabled)));
+        out.push_str(&format!(
+            ".disabled({})",
+            property_bool_expression(disabled)
+        ));
     }
     if let Some(accessibility_label) = accessibility_label {
         out.push_str(&format!(
@@ -859,7 +862,10 @@ pub(crate) fn render_picker_date(node: &Node, depth: usize, out: &mut SourceWrit
     );
     out.line_at(
         depth + 1,
-        format_args!("timeZoneIdentifier: {},", optional_string(time_zone.as_ref())),
+        format_args!(
+            "timeZoneIdentifier: {},",
+            optional_string(time_zone.as_ref())
+        ),
     );
     out.line_at(
         depth + 1,
@@ -962,7 +968,10 @@ pub(crate) fn render_pressable(
         indent(out, root_depth);
         out.push_str("NexaPressableContextMenuWrapper(\n");
         indent(out, root_depth + 1);
-        out.push_str(&format!("disabled: {},\n", property_bool_expression(disabled)));
+        out.push_str(&format!(
+            "disabled: {},\n",
+            property_bool_expression(disabled)
+        ));
         indent(out, root_depth + 1);
         out.push_str(&format!("hasTapAction: {has_tap},\n"));
         indent(out, root_depth + 1);
@@ -1591,14 +1600,29 @@ fn render_actions_with_cancellation(
                 arguments,
                 presentation,
                 detents,
+                transition,
+                animation,
             } => {
-                let route = super::navigation::action_route_value(*destination, arguments);
+                let route = super::navigation::action_route_value_with_transition(
+                    *destination,
+                    arguments,
+                    *transition,
+                    *animation,
+                );
                 match presentation {
                     nexa_ir::NavigationPresentation::Card => {
-                        out.line_at(
-                            depth,
-                            format_args!("nexaNavigationPath.wrappedValue.append({route})"),
-                        );
+                        let route_push = format!("nexaNavigationPath.wrappedValue.append({route})");
+                        if let Some(animation) = animation {
+                            out.line_at(
+                                depth,
+                                format_args!(
+                                    "withAnimation({}) {{ {route_push} }}",
+                                    swift_animation(*animation)
+                                ),
+                            );
+                        } else {
+                            out.line_at(depth, format_args!("{route_push}"));
+                        }
                     }
                     nexa_ir::NavigationPresentation::Sheet => {
                         let detents_lit = detents
@@ -1657,6 +1681,9 @@ fn render_actions_with_cancellation(
                     } else {
                         let mut values = vec!["UUID()".to_owned()];
                         values.extend(arguments.iter().map(expression));
+                        values.push("nil".to_owned());
+                        values.push("nil".to_owned());
+                        values.push("nil".to_owned());
                         format!("NexaNavigationRoute.{dest}({})", values.join(", "))
                     };
                     match presentation {
@@ -1753,6 +1780,9 @@ fn render_actions_with_cancellation(
                     } else {
                         let mut values = vec!["UUID()".to_owned()];
                         values.extend(arguments.iter().map(expression));
+                        values.push("nil".to_owned());
+                        values.push("nil".to_owned());
+                        values.push("nil".to_owned());
                         out.line_at(
                             depth,
                             format_args!(
@@ -1782,6 +1812,9 @@ fn render_actions_with_cancellation(
                     } else {
                         let mut values = vec!["UUID()".to_owned()];
                         values.extend(arguments.iter().map(expression));
+                        values.push("nil".to_owned());
+                        values.push("nil".to_owned());
+                        values.push("nil".to_owned());
                         out.line_at(
                             depth,
                             format_args!(

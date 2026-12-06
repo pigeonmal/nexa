@@ -1,9 +1,9 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    Action, AnimationEasing, AnimationSpec, BoolExpression, CollectionMutation, ErrorCatchArm, Expr,
-    Float64Expression, HapticStyle, Int64Expression, Module, Node, NumberExpression, ScreenId,
-    StringExpression, TaskExecutor,
+    Action, AnimationEasing, AnimationSpec, BoolExpression, CollectionMutation, ErrorCatchArm,
+    Expr, Float64Expression, HapticStyle, Int64Expression, Module, Node, NumberExpression,
+    ScreenId, StringExpression, TaskExecutor,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1630,11 +1630,19 @@ pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceW
                 arguments,
                 presentation,
                 detents,
+                transition,
+                animation,
             } => {
                 let route = super::navigation::action_route_value(*destination, arguments);
                 match presentation {
                     nexa_ir::NavigationPresentation::Card => {
-                        out.line_at(depth, format_args!("navController.navigate({route})"));
+                        if let Some(motion) =
+                            super::navigation_motion::motion_expression(*transition, *animation)
+                        {
+                            out.line_at(depth, format_args!("run {{ nexaNavigationMotionRegistry?.pending = {motion}; navController.navigate({route}); nexaNavigationMotionRegistry?.recordTop(navController) }}"));
+                        } else {
+                            out.line_at(depth, format_args!("navController.navigate({route})"));
+                        }
                     }
                     nexa_ir::NavigationPresentation::Sheet => {
                         let detents_lit = detents
@@ -2196,7 +2204,7 @@ fn kotlin_tween(easing: &str) -> String {
     )
 }
 
-fn kotlin_easing(easing: AnimationEasing) -> String {
+pub(crate) fn kotlin_easing(easing: AnimationEasing) -> String {
     match easing {
         AnimationEasing::Linear => "androidx.compose.animation.core.LinearEasing".to_owned(),
         AnimationEasing::EaseIn => {

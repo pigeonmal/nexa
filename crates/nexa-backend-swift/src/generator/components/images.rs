@@ -9,7 +9,11 @@ use crate::generator::{
 use super::layout;
 
 fn image_decode_height(style: &ViewStyle) -> Option<f32> {
-    let height = match style.height.as_ref().and_then(DimensionExpression::as_static) {
+    let height = match style
+        .height
+        .as_ref()
+        .and_then(DimensionExpression::as_static)
+    {
         Some(Dimension::Fixed(h)) => Some(*h),
         _ => match style
             .max_height
@@ -20,7 +24,11 @@ fn image_decode_height(style: &ViewStyle) -> Option<f32> {
             _ => None,
         },
     };
-    let width = match style.width.as_ref().and_then(DimensionExpression::as_static) {
+    let width = match style
+        .width
+        .as_ref()
+        .and_then(DimensionExpression::as_static)
+    {
         Some(Dimension::Fixed(w)) => Some(*w),
         _ => None,
     };
@@ -151,9 +159,6 @@ pub(crate) fn render_image(
             ));
         }
         layout::append_style(out, depth, style, ".center");
-    }
-    if let Some(id) = shared_element {
-        out.push_str(&format!(".nexaSharedElement(id: {})", expression(id)));
     }
 }
 

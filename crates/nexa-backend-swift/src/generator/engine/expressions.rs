@@ -117,6 +117,9 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             let route_case = nexa_codegen::names::navigation_case_name(*destination);
             let mut values = vec!["nexaResultRouteId".to_owned()];
             values.extend(arguments.iter().map(render));
+            values.push("nil".to_owned());
+            values.push("nil".to_owned());
+            values.push("nil".to_owned());
             let target_type = crate::generator::engine::types::swift_type(result_type);
             format!(
                 "((await withCheckedContinuation {{ (nexaContinuation: CheckedContinuation<NexaNavigationResultBox, Never>) in let nexaResultRouteId = UUID(); NexaNavigationResultRegistry.shared.register(id: nexaResultRouteId, continuation: nexaContinuation); nexaNavigationPath.wrappedValue.append(NexaNavigationRoute.{route_case}({})) }}).value as? {target_type})",

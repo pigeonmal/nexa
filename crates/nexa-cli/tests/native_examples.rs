@@ -392,6 +392,42 @@ fn build_android_debug_if_available(android_project: &Path, host: &str) {
 }
 
 #[test]
+fn shared_navigation_aot_hosts_compile_when_native_toolchains_are_available() {
+    let temp = TestProject::new("nexa-shared-navigation-aot");
+    let entry = temp.write_app(include_str!("../../../tests/fixtures/navigation-motion.nx"));
+
+    if let Some(sdk) = Toolchain::ios_simulator_sdk_path() {
+        let ios = temp.join("shared-navigation-ios");
+        nexa_cli::generate_project(&entry, "ios", &ios, "NotesMotion")
+            .expect("generate iOS shared navigation host");
+        let output = Command::new("xcrun")
+            .args([
+                "--sdk",
+                "iphonesimulator",
+                "swiftc",
+                "-typecheck",
+                "-sdk",
+                sdk,
+                "-target",
+                "arm64-apple-ios16.0-simulator",
+            ])
+            .args(swift_sources(&ios.join("ios/NotesMotion")))
+            .output()
+            .expect("start Swift compiler for shared navigation");
+        assert!(
+            output.status.success(),
+            "iOS shared navigation host failed to type-check:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let android = temp.join("shared-navigation-android");
+    nexa_cli::generate_project(&entry, "android", &android, "NotesMotion")
+        .expect("generate Android shared navigation host");
+    build_android_debug_if_available(&android, "Android shared navigation host");
+}
+
+#[test]
 fn animations_and_segmented_control_aot_hosts_compile_when_native_toolchains_are_available() {
     let temp = TestProject::new("nexa-imperative-animation-aot");
     let entry = temp.join("AnimatedProgress.nx");

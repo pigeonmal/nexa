@@ -51,6 +51,8 @@ internal fun NexaDevStateStore.encodeScreenRoute(
     scope: String,
     navigatorId: String? = null,
     entryId: String? = null,
+    transition: String? = null,
+    animation: Any? = null,
 ): String {
     val parameters = screen.optJSONArray("parameters") ?: JSONArray()
     val values = JSONObject()
@@ -67,6 +69,8 @@ internal fun NexaDevStateStore.encodeScreenRoute(
         values,
         entryId = entryId,
         navigatorId = navId,
+        transition = transition,
+        animation = animation,
     )
 }
 
@@ -75,6 +79,8 @@ internal fun NexaDevStateStore.encodeScreenRoute(
     values: JSONObject = JSONObject(),
     entryId: String? = null,
     navigatorId: String? = null,
+    transition: String? = null,
+    animation: Any? = null,
 ): String {
     val id = entryId ?: ("entry_" + java.util.UUID.randomUUID().toString().take(8))
     val jsonValues = JSONObject()
@@ -89,6 +95,10 @@ internal fun NexaDevStateStore.encodeScreenRoute(
         .put("entryId", id)
     if (navigatorId != null) {
         payload.put("navigatorId", navigatorId)
+    }
+    transition?.let { payload.put("transition", it) }
+    if (animation != null && animation !== JSONObject.NULL) {
+        payload.put("animation", nexaDevRouteJsonValue(animation))
     }
     val encoded = Base64.encodeToString(
         payload.toString().toByteArray(Charsets.UTF_8),
@@ -117,6 +127,99 @@ internal fun nexaDevRouteValue(value: Any?): Any = when {
     }
     value is JSONArray -> List(value.length()) { index -> nexaDevRouteValue(value.opt(index)) }
     else -> value
+}
+
+private data class NexaDevNavigationMotion(
+    val preset: String,
+    val animation: Any?,
+) {
+    private fun floatSpec(store: NexaDevStateStore) = animation?.let {
+        store.devAnimationSpec<Float>(it)
+    }
+
+    private fun offsetSpec(store: NexaDevStateStore) = animation?.let {
+        store.devAnimationSpec<androidx.compose.ui.unit.IntOffset>(it)
+    }
+
+    fun enter(pop: Boolean, store: NexaDevStateStore): androidx.compose.animation.EnterTransition {
+        val floatAnimation = floatSpec(store)
+        val offsetAnimation = offsetSpec(store)
+        if (preset == "Native") {
+            return androidx.compose.animation.fadeIn(
+                animationSpec = floatAnimation ?: androidx.compose.animation.core.tween(durationMillis = 700),
+            )
+        }
+        return when (preset) {
+            "Slide" -> if (pop) {
+                androidx.compose.animation.slideInHorizontally(
+                    initialOffsetX = { -it },
+                    animationSpec = offsetAnimation ?: androidx.compose.animation.core.tween(),
+                )
+            } else {
+                androidx.compose.animation.slideInHorizontally(
+                    initialOffsetX = { it },
+                    animationSpec = offsetAnimation ?: androidx.compose.animation.core.tween(),
+                )
+            }
+            "Zoom" -> androidx.compose.animation.fadeIn(
+                animationSpec = floatAnimation ?: androidx.compose.animation.core.tween(),
+            ) + androidx.compose.animation.scaleIn(
+                initialScale = if (pop) 0.94f else 0.88f,
+                animationSpec = floatAnimation ?: androidx.compose.animation.core.tween(),
+            )
+            else -> if (floatAnimation != null) {
+                androidx.compose.animation.fadeIn(animationSpec = floatAnimation)
+            } else {
+                androidx.compose.animation.fadeIn()
+            }
+        }
+    }
+
+    fun exit(pop: Boolean, store: NexaDevStateStore): androidx.compose.animation.ExitTransition {
+        val floatAnimation = floatSpec(store)
+        val offsetAnimation = offsetSpec(store)
+        if (preset == "Native") {
+            return androidx.compose.animation.fadeOut(
+                animationSpec = floatAnimation ?: androidx.compose.animation.core.tween(durationMillis = 700),
+            )
+        }
+        return when (preset) {
+            "Slide" -> if (pop) {
+                androidx.compose.animation.slideOutHorizontally(
+                    targetOffsetX = { it },
+                    animationSpec = offsetAnimation ?: androidx.compose.animation.core.tween(),
+                )
+            } else {
+                androidx.compose.animation.slideOutHorizontally(
+                    targetOffsetX = { -it },
+                    animationSpec = offsetAnimation ?: androidx.compose.animation.core.tween(),
+                )
+            }
+            "Zoom" -> androidx.compose.animation.fadeOut(
+                animationSpec = floatAnimation ?: androidx.compose.animation.core.tween(),
+            ) + androidx.compose.animation.scaleOut(
+                targetScale = if (pop) 0.88f else 0.94f,
+                animationSpec = floatAnimation ?: androidx.compose.animation.core.tween(),
+            )
+            else -> if (floatAnimation != null) {
+                androidx.compose.animation.fadeOut(animationSpec = floatAnimation)
+            } else {
+                androidx.compose.animation.fadeOut()
+            }
+        }
+    }
+}
+
+private fun NexaDevStateStore.navigationMotion(
+    entry: androidx.navigation.NavBackStackEntry,
+    stackPreset: String,
+    stackAnimation: Any?,
+): NexaDevNavigationMotion {
+    val route = entry.arguments?.getString("routeData")?.let(::decodeScreenRoute)
+    val routePreset = route?.optString("transition")?.takeIf(String::isNotEmpty)
+    val routeAnimation = route?.opt("animation")?.takeUnless { it === JSONObject.NULL }
+    val preset = routePreset ?: stackPreset
+    return NexaDevNavigationMotion(preset, routeAnimation ?: stackAnimation)
 }
 
 /** Convert interpreter values into JSON values without stringifying Map/List. */
@@ -411,11 +514,35 @@ internal fun RenderNavigationStack(
             }
         }
         NexaDevStatusBarContent(activeStatusBar, isSystemInDarkTheme()) {
-            CompositionLocalProvider(LocalNexaNavigationStackDepth provides navigationStackDepth) {
+            CompositionLocalProvider(
+                LocalNexaNavigationStackDepth provides navigationStackDepth,
+                LocalNexaSharedTransitionStackKey provides stackIdentity,
+            ) {
+                val stackTransition = fields.optString("transition")
+                    .takeIf { it in setOf("Native", "Fade", "Slide", "Zoom") }
+                    ?: "Native"
+                val stackAnimation = fields.opt("animation")
+                    ?.takeUnless { it === JSONObject.NULL }
                 NavHost(
                     navController = navController,
                     startDestination = route,
                     modifier = modifier.fillMaxSize(),
+                    enterTransition = {
+                        store.navigationMotion(targetState, stackTransition, stackAnimation)
+                            .enter(pop = false, store = store)
+                    },
+                    exitTransition = {
+                        store.navigationMotion(targetState, stackTransition, stackAnimation)
+                            .exit(pop = false, store = store)
+                    },
+                    popEnterTransition = {
+                        store.navigationMotion(initialState, stackTransition, stackAnimation)
+                            .enter(pop = true, store = store)
+                    },
+                    popExitTransition = {
+                        store.navigationMotion(initialState, stackTransition, stackAnimation)
+                            .exit(pop = true, store = store)
+                    },
                 ) {
             composable("nexa/{routeData}") { backStackEntry ->
                 val routeData = backStackEntry.arguments?.getString("routeData")

@@ -30,6 +30,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod links;
 pub(crate) mod lists;
 pub(crate) mod navigation;
+pub(crate) mod navigation_motion;
 #[path = "components.rs"]
 pub(crate) mod node_renderer;
 pub(crate) mod refresh;

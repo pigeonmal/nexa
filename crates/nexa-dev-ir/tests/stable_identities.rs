@@ -230,6 +230,37 @@ fn conditional_transition_changes_are_carried_by_a_hot_reload_patch() {
     assert_eq!(patch.operations[0].value, Some(serde_json::json!("Fade")));
 }
 
+#[test]
+fn navigation_transition_updates_preserve_the_navigation_node_identity() {
+    let stack = |transition| Node::NavigationStack {
+        root: nexa_ir::ScreenId(0),
+        arguments: Vec::new(),
+        show_navigation_bar: true,
+        title_mode: nexa_ir::NavigationTitleMode::Inline,
+        title_alignment: nexa_ir::NavigationTitleAlignment::Leading,
+        transition,
+        animation: None,
+    };
+    let original = lower(&module(vec![stack(None)], Type::Bool), "revision-1");
+    let updated = lower(
+        &module(
+            vec![stack(Some(nexa_ir::NavigationTransitionPreset::Fade))],
+            Type::Bool,
+        ),
+        "revision-2",
+    );
+
+    assert_eq!(original.identities, updated.identities);
+    let patch = nexa_dev_ir::diff(&original, &updated)
+        .expect("a transition edit should patch the existing stack node");
+    assert_eq!(patch.operations.len(), 1);
+    assert_eq!(
+        patch.operations[0].path,
+        "/body/0/NavigationStack/transition"
+    );
+    assert_eq!(patch.operations[0].value, Some(serde_json::json!("Fade")));
+}
+
 fn component_call(name: &str) -> Node {
     Node::ComponentCall {
         name: name.to_owned(),

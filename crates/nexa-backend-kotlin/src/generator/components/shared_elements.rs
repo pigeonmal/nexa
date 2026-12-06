@@ -35,6 +35,10 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         features.uses_shared_elements,
         "androidx.compose.ui.Modifier",
     );
+    imports.add(
+        features.uses_shared_elements,
+        "androidx.compose.foundation.layout.Box",
+    );
 }
 
 pub(crate) fn render(out: &mut SourceWriter) {
@@ -44,6 +48,8 @@ internal val LocalNexaSharedTransitionScope = staticCompositionLocalOf<SharedTra
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 internal val LocalNexaAnimatedVisibilityScope = staticCompositionLocalOf<AnimatedVisibilityScope?> { null }
+
+internal val LocalNexaSharedTransitionStackKey = staticCompositionLocalOf { "nexa-root" }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -69,7 +75,20 @@ internal fun nexaSharedElementModifier(key: Any): Modifier {
     val visibilityScope = LocalNexaAnimatedVisibilityScope.current ?: return Modifier
     return with(sharedScope) {
         Modifier.sharedElement(
-            sharedContentState = rememberSharedContentState(key = key),
+            sharedContentState = rememberSharedContentState(key = Triple(LocalNexaSharedTransitionStackKey.current, false, key)),
+            animatedVisibilityScope = visibilityScope,
+        )
+    }
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+internal fun nexaSharedBoundsModifier(key: Any): Modifier {
+    val sharedScope = LocalNexaSharedTransitionScope.current ?: return Modifier
+    val visibilityScope = LocalNexaAnimatedVisibilityScope.current ?: return Modifier
+    return with(sharedScope) {
+        Modifier.sharedBounds(
+            sharedContentState = rememberSharedContentState(key = Triple(LocalNexaSharedTransitionStackKey.current, true, key)),
             animatedVisibilityScope = visibilityScope,
         )
     }

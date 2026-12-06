@@ -149,6 +149,7 @@ fn dot_modifiers_match_parser_accepted_names() {
             "safeAreaInset",
             "scrollHeader",
             "sectionHeader",
+            "sharedContainer",
             "sharedElement",
             "stickyHeader",
             "swipeActions",
@@ -162,6 +163,7 @@ fn shared_view_modifier_probes_parse_and_format() {
         "app InsetsProbe { body { Stack(padding: Insets(top: SystemInsets.top, leading: 12)) { Text(\"Profile\") } } }",
         r#"app AttachedProbe { body { Column { FastList(count: 24) { index in Text("Article \(index)") } }.safeAreaInset(edge: Bottom) { Button("Compose") { } } } }"#,
         r#"app HeaderProbe { body { Form { Text("Account") }.scrollHeader(behavior: Collapse, collapsedHeight: 56) { Text("Settings") } } }"#,
+        r#"app SharedContainerProbe { body { Row { Text("Order #583") }.sharedContainer(id: "order-card") } }"#,
     ];
     for probe in probes {
         nexa_syntax::parse_program(probe).expect("shared view modifier probe should parse");

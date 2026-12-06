@@ -560,7 +560,13 @@ pub(crate) fn append_size_modifiers(
     frame_alignment: &str,
 ) {
     let mut bounds = Vec::with_capacity(6);
-    append_swift_dimension_bound(&mut bounds, "minWidth", style.min_width.as_ref(), true, true);
+    append_swift_dimension_bound(
+        &mut bounds,
+        "minWidth",
+        style.min_width.as_ref(),
+        true,
+        true,
+    );
     append_swift_dimension_bound(
         &mut bounds,
         "maxWidth",
@@ -569,14 +575,20 @@ pub(crate) fn append_size_modifiers(
         false,
     );
     if matches!(
-        style.width.as_ref().and_then(DimensionExpression::as_static),
+        style
+            .width
+            .as_ref()
+            .and_then(DimensionExpression::as_static),
         Some(Dimension::Fill)
     ) && style.min_width.is_none()
     {
         bounds.push("minWidth: 0".to_owned());
     }
     if matches!(
-        style.width.as_ref().and_then(DimensionExpression::as_static),
+        style
+            .width
+            .as_ref()
+            .and_then(DimensionExpression::as_static),
         Some(Dimension::Fill)
     ) && style.max_width.is_none()
     {
@@ -597,14 +609,20 @@ pub(crate) fn append_size_modifiers(
         false,
     );
     if matches!(
-        style.height.as_ref().and_then(DimensionExpression::as_static),
+        style
+            .height
+            .as_ref()
+            .and_then(DimensionExpression::as_static),
         Some(Dimension::Fill)
     ) && style.min_height.is_none()
     {
         bounds.push("minHeight: 0".to_owned());
     }
     if matches!(
-        style.height.as_ref().and_then(DimensionExpression::as_static),
+        style
+            .height
+            .as_ref()
+            .and_then(DimensionExpression::as_static),
         Some(Dimension::Fill)
     ) && style.max_height.is_none()
     {
@@ -653,14 +671,14 @@ pub(crate) fn append_size_modifiers(
         ("maxHeight", style.max_height.as_ref()),
     ]
     .into_iter()
-    .filter_map(|(name, dimension)| {
-        match dimension.and_then(DimensionExpression::as_static) {
+    .filter_map(
+        |(name, dimension)| match dimension.and_then(DimensionExpression::as_static) {
             Some(Dimension::ParentFraction(fraction)) => {
                 Some(format!("{name}: {}", number(*fraction)))
             }
             _ => None,
-        }
-    })
+        },
+    )
     .collect::<Vec<_>>();
     if !relative_args.is_empty() {
         append_modifier(
@@ -693,7 +711,10 @@ fn append_swift_dimension_bound(
             }
         }
         DimensionExpression::Static(Dimension::ScreenWidthFraction(fraction)) if width_axis => {
-            format!("nexaWindowMetrics.viewportSize.width * {}", number(*fraction))
+            format!(
+                "nexaWindowMetrics.viewportSize.width * {}",
+                number(*fraction)
+            )
         }
         DimensionExpression::Static(Dimension::ScreenHeightFraction(fraction)) if !width_axis => {
             format!(
@@ -703,7 +724,10 @@ fn append_swift_dimension_bound(
         }
         DimensionExpression::Static(_) => return,
         DimensionExpression::Dynamic(expr) => {
-            format!("CGFloat({})", crate::generator::engine::expressions::expression(expr))
+            format!(
+                "CGFloat({})",
+                crate::generator::engine::expressions::expression(expr)
+            )
         }
     };
     bounds.push(format!("{name}: {value}"));
@@ -726,9 +750,10 @@ fn swift_dimension_value(dimension: &DimensionExpression, width_axis: bool) -> O
         }
         DimensionExpression::Static(Dimension::Fill | Dimension::ParentFraction(_)) => None,
         DimensionExpression::Static(_) => None,
-        DimensionExpression::Dynamic(expr) => {
-            Some(format!("CGFloat({})", crate::generator::engine::expressions::expression(expr)))
-        }
+        DimensionExpression::Dynamic(expr) => Some(format!(
+            "CGFloat({})",
+            crate::generator::engine::expressions::expression(expr)
+        )),
     }
 }
 
@@ -797,7 +822,10 @@ pub(crate) fn append_visual_effects(
         let degrees = match rotation {
             NumberExpression::Static(value) => number(*value),
             NumberExpression::Dynamic(expr) => {
-                format!("Double({})", crate::generator::engine::expressions::expression(expr))
+                format!(
+                    "Double({})",
+                    crate::generator::engine::expressions::expression(expr)
+                )
             }
         };
         append_modifier(out, depth, &format!("rotationEffect(.degrees({degrees}))"));
@@ -829,14 +857,20 @@ pub(crate) fn append_visual_effects(
         append_modifier(
             out,
             depth,
-            &format!("clipShape(RoundedRectangle(cornerRadius: {}))", number(radius)),
+            &format!(
+                "clipShape(RoundedRectangle(cornerRadius: {}))",
+                number(radius)
+            ),
         );
     }
     if let Some(z_index) = &effects.z_index {
         let z_str = match z_index {
             nexa_ir::IntExpression::Static(value) => value.to_string(),
             nexa_ir::IntExpression::Dynamic(expr) => {
-                format!("Double({})", crate::generator::engine::expressions::expression(expr))
+                format!(
+                    "Double({})",
+                    crate::generator::engine::expressions::expression(expr)
+                )
             }
         };
         append_modifier(out, depth, &format!("zIndex({z_str})"));

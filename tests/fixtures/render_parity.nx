@@ -79,7 +79,12 @@ app RenderParity {
                         Text("Toolbar actions: $toolbarActionCount", fontSize: 12)
                         Form(showDividers: true, hideHorizontalScrollbar: false, hideVerticalScrollbar: false, background: "#FFFFFF") {
                             Text("Parity heading", fontSize: 20, fontWeight: Semibold)
-                            NavigationLink(destination: Detail, when: canNavigate) {
+                            NavigationLink(
+                                destination: Detail,
+                                when: canNavigate,
+                                transition: Zoom,
+                                animation: Spring(response: 0.35, damping: 0.82)
+                            ) {
                                 Text("Open detail screen")
                             }
                             NavigationLink(destination: TextEntry) {
@@ -104,6 +109,7 @@ app RenderParity {
                                     Text("Row layout")
                                     Icon(Icons.system.check_circle, size: 24, color: "#E11D48", description: "Completed")
                                 }
+                                .sharedContainer(id: "parity-card")
                                 Row(horizontalArrangement: Center) {
                                     Text("Horizontally centered row")
                                 }
@@ -895,6 +901,13 @@ app RenderParity {
             count = count
         }
         Direction(value: LTR)
-        NavigationStack(root: Main, titleMode: Inline, titleAlignment: Automatic, showNavigationBar: true)
+        NavigationStack(
+            root: Main,
+            titleMode: Inline,
+            titleAlignment: Automatic,
+            showNavigationBar: true,
+            transition: Fade,
+            animation: Tween(duration: 0.28, easing: EaseInOut)
+        )
     }
 }

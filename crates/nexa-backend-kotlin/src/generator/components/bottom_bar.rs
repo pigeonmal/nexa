@@ -419,7 +419,11 @@ pub(crate) fn render_app_bottom_bar(
                 format!("{selected} = {}", tab.index)
             };
             let badge_name = format!("nexaTabBadge{}", tab.index);
-            if let Some(badge_expr) = tab.badge.as_ref().and_then(nexa_ir::StringExpression::dynamic_expr) {
+            if let Some(badge_expr) = tab
+                .badge
+                .as_ref()
+                .and_then(nexa_ir::StringExpression::dynamic_expr)
+            {
                 let expr_str = crate::generator::expressions::expression(badge_expr);
                 out.line_at(
                     content_depth + 2,
@@ -753,9 +757,7 @@ pub(crate) fn render_app_bottom_bar(
         out.line_at(depth + 1, format_args!("}}"));
         out.line_at(
             depth + 1,
-            format_args!(
-                "Column(Modifier.fillMaxWidth()) {{"
-            ),
+            format_args!("Column(Modifier.fillMaxWidth()) {{"),
         );
         if hide_when_pushed {
             out.line_at(
@@ -1274,6 +1276,8 @@ mod tests {
                         guard: None,
                         presentation: nexa_ir::NavigationPresentation::Card,
                         detents: Vec::new(),
+                        transition: None,
+                        animation: None,
                         children: Vec::new(),
                     }],
                 }],
@@ -1592,9 +1596,7 @@ mod tests {
         assert!(output.contains("hideWhenPushed = true"));
         assert!(output.contains("LocalNexaNavigationStackDepth.current == 0"));
         assert!(output.contains("Box(Modifier.weight(1f).fillMaxWidth())"));
-        assert!(output.contains(
-            "Column(Modifier.fillMaxWidth()) {"
-        ));
+        assert!(output.contains("Column(Modifier.fillMaxWidth()) {"));
         assert!(output.contains("NexaTextPrimitive(text = \"Destination\")"));
         assert!(output.contains("NexaTextPrimitive(text = \"Custom bar\")"));
 
