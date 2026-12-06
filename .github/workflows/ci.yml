@@ -310,7 +310,10 @@ jobs:
       - name: Run Android DevRuntime JVM patch tests
         shell: bash
         run: |
-          "$GITHUB_WORKSPACE/target/debug/nexa" create "$RUNNER_TEMP/nexa-patch-test" --name PatchTest
+          project="$RUNNER_TEMP/nexa-patch-test"
+          "$GITHUB_WORKSPACE/target/debug/nexa" create PatchTest --directory "$project"
+          cd "$project"
+          "$GITHUB_WORKSPACE/target/debug/nexa" dev --android --compile-only
           cd "$RUNNER_TEMP/nexa-patch-test/android" && ./gradlew testDebugUnitTest
       - name: Run the Android hot-reload latency gate
         shell: bash
