@@ -314,7 +314,7 @@ jobs:
           "$GITHUB_WORKSPACE/target/debug/nexa" create PatchTest --directory "$project"
           cd "$project"
           "$GITHUB_WORKSPACE/target/debug/nexa" dev --android --compile-only
-          cd "$RUNNER_TEMP/nexa-patch-test/android" && ./gradlew testDebugUnitTest
+          cd "$project/build/android" && ./gradlew testDebugUnitTest
       - name: Run the Android hot-reload latency gate
         shell: bash
         run: |
