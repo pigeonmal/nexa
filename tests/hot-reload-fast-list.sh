@@ -12,6 +12,7 @@ platform=$2
 project=$3
 log_file=$4
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/lib/hot_reload.sh"
 fixture="$script_dir/../crates/nexa-cli/tests/fixtures/dev_fast_list.nx"
 artifacts="$project/build/test-artifacts"
 test_target=NexaHotReloadFastListUITests
@@ -54,9 +55,13 @@ if [[ "$platform" == android ]]; then platform_label=Android; fi
 wait_for_log() {
     local pattern=$1
     local timeout=${2:-60}
-    for _ in $(seq 1 "$timeout"); do
+    local attempt
+    for attempt in $(seq 1 "$timeout"); do
         if grep -Fq "$pattern" "$log_file"; then return 0; fi
         if ! kill -0 "$dev_pid" 2>/dev/null; then cat "$log_file" >&2; return 1; fi
+        if [[ "$platform" == android && "$pattern" == "Nexa Android dev runtime connected." ]] && (( (attempt - 1) % 5 == 0 )); then
+            hr_restore_android_dev_forward "$log_file"
+        fi
         sleep 1
     done
     if [[ "$platform" == android ]]; then

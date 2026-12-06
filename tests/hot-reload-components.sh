@@ -11,6 +11,7 @@ nexa="$(cd -- "$(dirname -- "$nexa")" && pwd)/$(basename -- "$nexa")"
 platform=$2
 project=$3
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/lib/hot_reload.sh"
 log_file="$project/dev.log"
 
 if [[ "$platform" != ios && "$platform" != android ]]; then
@@ -67,8 +68,12 @@ if [[ "$platform" == android ]]; then label=Android; fi
 wait_for_log() {
     local expected=$1
     local timeout=${2:-180}
-    for _ in $(seq 1 "$timeout"); do
+    local attempt
+    for attempt in $(seq 1 "$timeout"); do
         if grep -Fq "$expected" "$log_file"; then return 0; fi
+        if [[ "$platform" == android && "$expected" == "Nexa Android dev runtime connected." ]] && (( (attempt - 1) % 5 == 0 )); then
+            hr_restore_android_dev_forward "$log_file"
+        fi
         if ! kill -0 "$dev_pid" 2>/dev/null; then cat "$log_file" >&2; return 1; fi
         sleep 1
     done

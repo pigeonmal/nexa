@@ -12,6 +12,7 @@ platform=$2
 project=$3
 app_id=dev.nexa.renderparity
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/lib/hot_reload.sh"
 artifacts="$project/parity-captures"
 dev_log="$project/dev.log"
 dev_pid=
@@ -154,8 +155,12 @@ PY
 
 wait_for_dev_log() {
     local expected=$1
-    for _ in $(seq 1 240); do
+    local attempt
+    for attempt in $(seq 1 240); do
         if grep -Fq "$expected" "$dev_log"; then return 0; fi
+        if [[ "$platform" == android && "$expected" == "Nexa Android dev runtime connected." ]] && (( (attempt - 1) % 5 == 0 )); then
+            hr_restore_android_dev_forward "$dev_log"
+        fi
         if [[ -n "$dev_pid" ]] && ! kill -0 "$dev_pid" 2>/dev/null; then
             cat "$dev_log" >&2
             return 1

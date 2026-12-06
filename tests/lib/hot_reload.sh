@@ -101,10 +101,28 @@ hr_send_input() {
     fi
 }
 
+hr_restore_android_dev_forward() {
+    local log_file=$1
+    grep -Fq "Watching .nx sources." "$log_file" || return 0
+    local port
+    port=$(sed -n 's/^Nexa dev server listening at ws:\/\/127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$log_file" | tail -n 1)
+    [[ -n "$port" ]] || return 0
+
+    local endpoint="tcp:$port"
+    local mappings
+    mappings=$(adb reverse --list 2>/dev/null) || return 0
+    if ! awk -v endpoint="$endpoint" '$2 == endpoint && $3 == endpoint { found = 1 } END { exit !found }' <<<"$mappings"; then
+        if adb reverse "$endpoint" "$endpoint" >/dev/null 2>&1; then
+            echo "Restored Android DevRuntime port forwarding on $endpoint"
+        fi
+    fi
+}
+
 hr_wait_for_log() {
     local pattern=$1
     local timeout=${2:-180}
-    for _ in $(seq 1 "$timeout"); do
+    local attempt
+    for attempt in $(seq 1 "$timeout"); do
         if grep -Fq "$pattern" "$HR_LOG"; then
             return 0
         fi
@@ -112,6 +130,9 @@ hr_wait_for_log() {
             cat "$HR_LOG" >&2
             echo "nexa dev exited before logging: $pattern" >&2
             return 1
+        fi
+        if [[ "$HR_PLATFORM" == "android" && "$pattern" == "Nexa Android dev runtime connected." ]] && (( (attempt - 1) % 5 == 0 )); then
+            hr_restore_android_dev_forward "$HR_LOG"
         fi
         sleep 1
     done
