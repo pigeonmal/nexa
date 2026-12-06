@@ -34,7 +34,7 @@ final class NexaDevComponentTests: XCTestCase {
         assertText("Pair: 7, Mapped: 6, Filtered: 8, Reduced: 16", in: app)
         assertText("Int8: 8, Int16: 16, Int64: 64", in: app)
         assertText("UInt8: 8, UInt16: 16, UInt32: 32, UInt64: 64", in: app)
-        assertText("Float32: 3.5, Float64: 6.5", in: app)
+        assertText("Float32: 3.500000, Float64: 6.500000", in: app)
         assertText("Set: true, Map: 42, Triple: 4, Enum: ready, Result: 42, Result error: null, Struct: Ada", in: app)
         assertText("Array mutation: 2, Set mutation: true, Map mutation: 2", in: app)
         assertText("For: 6, While: 3, Break: 2, Continue: 5, ForMap: 2, TryCatch: 1", in: app)

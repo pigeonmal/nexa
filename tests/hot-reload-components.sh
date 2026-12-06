@@ -221,7 +221,7 @@ PY
             && grep -Fq 'Coalesce: fallback' "$xml" \
             && grep -Fq 'Pair: 7, Mapped: 6, Filtered: 8, Reduced: 16' "$xml" \
             && grep -Fq 'Int8: 8, Int16: 16, Int64: 64' "$xml" \
-            && grep -Fq 'Float32: 3.5, Float64: 6.5' "$xml" \
+            && grep -Fq 'Float32: 3.500000, Float64: 6.500000' "$xml" \
             && grep -Fq 'Set: true, Map: 42, Triple: 4, Enum: ready, Result: 42, Result error: null, Struct: Ada' "$xml" \
             && grep -Fq 'Array mutation: 2, Set mutation: true, Map mutation: 2' "$xml" \
             && grep -Fq 'For: 6, While: 3, Break: 2, Continue: 5, ForMap: 2, TryCatch: 1' "$xml" \

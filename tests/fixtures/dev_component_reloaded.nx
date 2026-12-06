@@ -153,12 +153,12 @@ app ComponentSmoke {
             TextInput(value: keyboardEmail, placeholder: "Keyboard email", keyboardType: Email, capitalization: Words)
             TextInput(value: keyboardPhone, placeholder: "Keyboard phone", keyboardType: Phone, capitalization: Characters)
             TextInput(value: keyboardUrl, placeholder: "Keyboard url", keyboardType: Url, capitalization: None)
-            KeyboardAware(dismiss: Never) { Text("Never dismiss", fontSize: 8) }
             Row {
                 Pressable(disabled: false, haptic: Light) { Text("Haptic light") }.onTap {}
                 Pressable(disabled: false, haptic: Medium) { Text("Haptic medium") }.onTap {}
                 Pressable(disabled: false, haptic: Heavy) { Text("Haptic heavy") }.onTap {}
             }
+            KeyboardAware(dismiss: Never) { Text("Never dismiss", fontSize: 8) }
         }
     }
 }
