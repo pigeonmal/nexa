@@ -254,13 +254,27 @@ jobs:
       - name: Start Android emulator
         shell: bash
         run: |
-          echo no | avdmanager create avd --force --name nexa-ci \
-            --package 'system-images;android-35;google_apis;x86_64'
-          emulator -avd nexa-ci -no-window -no-audio -no-boot-anim \
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          emulator_bin="$sdk_root/emulator/emulator"
+          if [[ -z "$sdk_root" || ! -x "$emulator_bin" ]]; then
+            echo "Android emulator binary not found at $emulator_bin" >&2
+            exit 1
+          fi
+          if ! timeout 120s avdmanager create avd --force --name nexa-ci \
+            --package 'system-images;android-35;google_apis;x86_64' <<<"no"; then
+            echo "Could not create Android emulator within 120 seconds" >&2
+            exit 1
+          fi
+          "$emulator_bin" -avd nexa-ci -no-window -no-audio -no-boot-anim \
             -no-snapshot-save -gpu swiftshader_indirect >"$RUNNER_TEMP/nexa-emulator.log" 2>&1 &
-          adb wait-for-device
-          for _ in $(seq 1 300); do
-            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; then
+          if ! timeout 120s adb wait-for-device; then
+            cat "$RUNNER_TEMP/nexa-emulator.log" >&2
+            echo "Android emulator did not become visible to adb within 120 seconds" >&2
+            exit 1
+          fi
+          boot_deadline=$((SECONDS + 300))
+          while (( SECONDS < boot_deadline )); do
+            if [[ "$(timeout 10s adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == "1" ]]; then
               adb shell input keyevent 82 >/dev/null 2>&1 || true
               # Give the exhaustive component accessibility fixture enough
               # vertical space on AVDs that default to a tiny 320x640 display.

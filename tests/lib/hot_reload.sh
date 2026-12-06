@@ -148,6 +148,7 @@ hr_wait_for_patch_after() {
 hr_wait_for_visible_text() {
     local expected=$1
     local timeout=${2:-60}
+    local recognition_level=${3:-accurate}
     for _ in $(seq 1 "$timeout"); do
         if [[ "$HR_PLATFORM" == "android" ]]; then
             adb shell uiautomator dump /sdcard/nexa-window.xml >/dev/null 2>&1 || true
@@ -157,7 +158,11 @@ hr_wait_for_visible_text() {
             fi
         else
             xcrun simctl io booted screenshot "$HR_ARTIFACTS/screen.png" >/dev/null 2>&1 || true
-            "$HR_PROJECT/read-screenshot-text" "$HR_ARTIFACTS/screen.png" >"$HR_ARTIFACTS/screen-text.txt" 2>/dev/null || true
+            if [[ "$recognition_level" == "fast" ]]; then
+                "$HR_PROJECT/read-screenshot-text" --fast "$HR_ARTIFACTS/screen.png" >"$HR_ARTIFACTS/screen-text.txt" 2>/dev/null || true
+            else
+                "$HR_PROJECT/read-screenshot-text" "$HR_ARTIFACTS/screen.png" >"$HR_ARTIFACTS/screen-text.txt" 2>/dev/null || true
+            fi
             if grep -Fq "$expected" "$HR_ARTIFACTS/screen-text.txt"; then
                 return 0
             fi

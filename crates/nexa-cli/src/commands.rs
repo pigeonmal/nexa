@@ -2833,6 +2833,9 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
             // but optimize that always-on hot path so Dev animation does not
             // inherit the cost of compiling the host with `-Onone`.
             command.arg("SWIFT_OPTIMIZATION_LEVEL=-O");
+            // Simulator DevRuntime hosts need only the active simulator CPU
+            // architecture. Avoid compiling both arm64 and x86_64 on CI.
+            command.arg("ONLY_ACTIVE_ARCH=YES");
             command
                 .arg("-derivedDataPath")
                 .arg(root.join("ios-derived"));

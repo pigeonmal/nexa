@@ -107,5 +107,5 @@ PY
     fi
 done
 
-hr_wait_for_visible_text "Reload 3" 30
+hr_wait_for_visible_text "Reload 3" 30 fast
 echo "Nexa $HR_PLATFORM_LABEL hot-reload latency smoke passed."
