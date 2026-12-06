@@ -25,6 +25,9 @@ fi
 
 "$nexa" create FastListSmoke --directory "$project"
 cp "$fixture" "$project/App.nx"
+# Complete the cold native host build before starting the connection timer. The
+# live dev command can then install and connect without spending its budget on Gradle or Xcode.
+(cd "$project" && "$nexa" dev "--$platform" --compile-only)
 mkdir -p "$artifacts"
 mkfifo "$project/dev-stdin"
 exec 3<>"$project/dev-stdin"
