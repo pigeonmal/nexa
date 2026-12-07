@@ -7,6 +7,10 @@ const workspaceRoot = path.resolve(extensionRoot, "../..");
 const packageJson = require(path.join(extensionRoot, "package.json"));
 const target = `${process.platform}-${process.arch}`;
 const cargoTargetDir = path.resolve(workspaceRoot, process.env.CARGO_TARGET_DIR || "target");
+const prebuiltBinDir = process.env.NEXA_PREBUILT_BIN_DIR;
+const releaseBinDir = prebuiltBinDir
+  ? path.resolve(workspaceRoot, prebuiltBinDir)
+  : path.join(cargoTargetDir, "release");
 const binarySuffix = process.platform === "win32" ? ".exe" : "";
 const bundleDir = path.join(extensionRoot, "bin", target);
 const vsixPath = path.join(
@@ -51,14 +55,16 @@ function assertVersionAlignment() {
 
 try {
   assertVersionAlignment();
-  run("cargo", ["build", "--release", "--locked", "-p", "nexa-cli", "-p", "nexa-lsp"], workspaceRoot);
+  if (!prebuiltBinDir) {
+    run("cargo", ["build", "--release", "--locked", "-p", "nexa-cli", "-p", "nexa-lsp"], workspaceRoot);
+  }
 
   fs.rmSync(bundleDir, { recursive: true, force: true });
   fs.mkdirSync(bundleDir, { recursive: true });
   for (const binary of ["nexa", "nexa-lsp"]) {
     const filename = `${binary}${binarySuffix}`;
     const bundledPath = path.join(bundleDir, filename);
-    fs.copyFileSync(path.join(cargoTargetDir, "release", filename), bundledPath);
+    fs.copyFileSync(path.join(releaseBinDir, filename), bundledPath);
     if (process.platform !== "win32") fs.chmodSync(bundledPath, 0o755);
   }
 

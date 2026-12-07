@@ -67,6 +67,8 @@ jobs:
           "$PYTHON" scripts/write-sha256.py release-assets/nexa-"${version}"-"${{ matrix.target }}"${suffix}
       - name: Package VS Code extension
         shell: bash
+        env:
+          NEXA_PREBUILT_BIN_DIR: target/${{ matrix.target }}/release
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
