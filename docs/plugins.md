@@ -347,7 +347,7 @@ Swift packages and Maven artifacts the plugin generator links into the generated
 | **Maps** | `—` | `com.google.maps.android:maps-compose:8.6.0` | `MapKit` | `—` |
 | **Media Picker** | `—` | `—` | `PhotosUI`, `UniformTypeIdentifiers` | `—` |
 | **MMKV** | `https://github.com/Tencent/MMKV.git` (from `2.4.2`) | `io.github.zhongwuzw:mmkv:2.4.2` | `—` | `—` |
-| **Music Player** | `—` | `androidx.media3:media3-exoplayer:1.11.1`, `androidx.media3:media3-exoplayer-hls:1.11.1`, `androidx.media3:media3-session:1.11.1`, `androidx.media3:media3-datasource-cronet:1.11.1` | `AVFoundation`, `MediaPlayer`, `Network`, `CryptoKit` | `—` |
+| **Music Player** | `—` | `androidx.media3:media3-exoplayer:1.11.1`, `androidx.media3:media3-exoplayer-hls:1.11.1`, `androidx.media3:media3-session:1.11.1`, `androidx.media3:media3-datasource-cronet:1.11.1` | `AVFoundation`, `MediaPlayer`, `MediaToolbox`, `Network`, `CryptoKit` | `—` |
 | **Notifications** | `—` | `androidx.work:work-runtime-ktx:2.11.2`, `androidx.core:core-ktx:1.17.0`, `com.google.firebase:firebase-messaging:25.1.3` | `UserNotifications`, `UIKit` | `—` |
 | **Sensors** | `—` | `—` | `CoreMotion` | `—` |
 | **Share Sheet** | `—` | `—` | `UIKit` | `—` |
