@@ -307,6 +307,51 @@ android_swipe() {
     fi
 }
 
+android_scroll_viewport_bounds() {
+    python3 - "$1" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+
+def parse_bounds(node):
+    match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.attrib.get("bounds", ""))
+    return tuple(map(int, match.groups())) if match else None
+
+viewports = [(node, parse_bounds(node)) for node in root.iter("node") if node.attrib.get("scrollable") == "true"]
+viewports = [(node, bounds) for node, bounds in viewports if bounds is not None]
+if viewports:
+    _, bounds = max(
+        viewports,
+        key=lambda viewport: (viewport[1][2] - viewport[1][0]) * (viewport[1][3] - viewport[1][1]),
+    )
+else:
+    node = root.find("./node")
+    bounds = parse_bounds(node) if node is not None else None
+if bounds is None or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+    raise SystemExit("Android hierarchy has no valid scroll viewport")
+print(*bounds)
+PY
+}
+
+android_window_bounds() {
+    python3 - "$1" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+node = root.find("./node")
+if node is None:
+    raise SystemExit("Android hierarchy has no window bounds")
+match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.attrib.get("bounds", ""))
+if match is None:
+    raise SystemExit("Android hierarchy has invalid window bounds")
+print(*map(int, match.groups()))
+PY
+}
+
 android_nudge_up() {
     local size
     size=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
@@ -319,16 +364,19 @@ android_nudge_up() {
 android_scroll_nudge() {
     local direction=$1
     local x_fraction=${2:-98}
-    local size
-    size=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
-    read -r width height <<<"$size"
-    # Keep vertical drags in a side gutter so native controls cannot consume them.
-    local x=$((width * x_fraction / 100))
-    local start=$((height * 7 / 10))
-    local end=$((height * 5 / 10))
+    local bounds xml="$project/build/android-current.xml"
+    bounds=$(android_scroll_viewport_bounds "$xml")
+    local left top right bottom width height
+    read -r left top right bottom <<<"$bounds"
+    width=$((right - left))
+    height=$((bottom - top))
+    # Keep vertical drags in a side gutter and within the live scroll bounds.
+    local x=$((left + width * x_fraction / 100))
+    local start=$((top + height * 8 / 10))
+    local end=$((top + height * 3 / 10))
     if [[ "$direction" == down ]]; then
-        start=$((height * 4 / 10))
-        end=$((height * 5 / 10))
+        start=$((top + height * 2 / 10))
+        end=$((top + height * 7 / 10))
     fi
     adb shell input swipe "$x" "$start" "$x" "$end" 700 >/dev/null
     sleep 0.2
@@ -359,9 +407,9 @@ android_scroll_to_label() {
 android_align_label_y() {
     local label=$1
     local target_y=$2
+    local tolerance=${3:-24}
     # Touch slop can leave the anchor a few pixels from its requested position.
     # The comparator independently verifies a uniform content offset.
-    local tolerance=24
     for _ in $(seq 1 10); do
         local coordinates
         coordinates=$(android_label_center "$label") || return 1
@@ -370,14 +418,15 @@ android_align_label_y() {
         local delta=$((target_y - current_y))
         if (( delta >= -tolerance && delta <= tolerance )); then return 0; fi
 
-        local dimensions width height
-        dimensions=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
-        read -r width height <<<"$dimensions"
-        # Stay in the empty right gutter. Centering the swipe can land on a
-        # Button/Switch in the fixture, which consumes the drag instead of
-        # scrolling its parent.
-        x=$((width * 98 / 100))
-        local start_y=$((height / 2))
+        local bounds left top right bottom width height
+        bounds=$(android_scroll_viewport_bounds "$project/build/android-current.xml")
+        read -r left top right bottom <<<"$bounds"
+        width=$((right - left))
+        height=$((bottom - top))
+        # Stay in the empty left gutter; a full-width native control can
+        # consume drags at the right edge of the date picker.
+        x=$((left + width * 2 / 100))
+        local start_y=$((top + height / 2))
         # A drag starts scrolling only after crossing the touch slop threshold.
         local distance=$(( delta > 0 ? delta + 16 : delta - 16 ))
         if (( distance > 300 )); then distance=300; fi
@@ -398,13 +447,14 @@ android_align_label_y() {
 
 android_align_label_fraction() {
     local label=$1
-    local height
-    height=$(adb shell wm size | sed -n 's/.*: [0-9][0-9]*x\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-    if [[ -z "$height" ]]; then
-        echo "could not read Android screen height" >&2
-        return 1
-    fi
-    android_align_label_y "$label" "$((height * $2 / 100))"
+    local xml="$project/build/android-current.xml" bounds top bottom height
+    android_dump_hierarchy "$xml"
+    bounds=$(android_window_bounds "$xml")
+    read -r _ top _ bottom <<<"$bounds"
+    height=$((bottom - top))
+    # Near the end of long screens, the platform may be unable to scroll the
+    # anchor to the requested fraction because the page has reached its limit.
+    android_align_label_y "$label" "$((top + height * $2 / 100))" 192
 }
 
 capture_android_phase() {
