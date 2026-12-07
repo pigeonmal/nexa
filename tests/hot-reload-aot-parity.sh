@@ -549,9 +549,10 @@ run_android_interactions() {
     android_align_label_y "Image and icon parameters" 400
     capture_android_phase "$variant" style-images
     android_scroll_to_label "Pressable parameters"
-    # This scroll container bottoms out with the heading around y=1076 on the
-    # emulator's unchanged display profile; center-alignment is unreachable.
-    android_align_label_y "Pressable parameters" 1076
+    # This scroll container bottoms out with the heading just below the
+    # midpoint of the current phone-sized viewport; center-alignment is
+    # unreachable, so keep the anchor proportional to the active display size.
+    android_align_label_fraction "Pressable parameters" 55
     capture_android_phase "$variant" style-pressable
     android_scroll_to_label "Long press parity target"
     android_long_press_label "Long press parity target"
