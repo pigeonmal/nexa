@@ -19,6 +19,7 @@ fn lsp_initialization_reports_capabilities() {
     assert!(resp.error.is_none());
 
     let result = resp.result.expect("result should exist");
+    assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(result["capabilities"]["textDocumentSync"], 1);
     assert!(result["capabilities"]["completionProvider"].is_object());
     assert_eq!(result["capabilities"]["hoverProvider"], true);
@@ -183,7 +184,11 @@ fn project_completions_follow_the_document_root_in_multi_root_workspaces() {
         .result
         .expect("completion result");
     assert!(
-        items.as_array().expect("completion items").iter().any(|item| item["label"] == "Brand"),
+        items
+            .as_array()
+            .expect("completion items")
+            .iter()
+            .any(|item| item["label"] == "Brand"),
         "project-specific icon set should come from the document's workspace"
     );
 }

@@ -80,6 +80,10 @@ fn create(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&root).map_err(|error| format!("{}: {error}", root.display()))?;
     write(&root.join("App.nx"), &starter_source(&project_name))?;
     write(&root.join("nexa.config.nx"), &starter_config(&project_name))?;
+    write(
+        &root.join(crate::toolchain::PIN_FILE),
+        &format!("{}\n", env!("CARGO_PKG_VERSION")),
+    )?;
     fs::create_dir_all(root.join(".nexa"))
         .map_err(|error| format!("{}: {error}", root.join(".nexa").display()))?;
     write(
@@ -4039,7 +4043,7 @@ fn ensure_success(status: ExitStatus, label: &str) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "Nexa — native iOS and Android apps from one .nx project\n\nUsage:\n  nexa create <ProjectName>\n  nexa check [--ios | --android] [--json] [--audit] [--locked]\n  nexa audit <source.nx> [--target <ios|android|all>] [--release-sizes] [--optimization-report] [--out <path>]\n  nexa fmt [<file-or-directory> ...] [--check]\n  nexa dev [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test --unit-only [--ios | --android] [--dry-run] [--locked]\n  nexa release [--ios | --android | --all] [--dry-run] [--locked]\n  nexa doctor\n  nexa plugin new | check | generate | doc\n\nRun `nexa <command> --help` for command options."
+        "Nexa — native iOS and Android apps from one .nx project\n\nUsage:\n  nexa create <ProjectName>\n  nexa check [--ios | --android] [--json] [--audit] [--locked]\n  nexa audit <source.nx> [--target <ios|android|all>] [--release-sizes] [--optimization-report] [--out <path>]\n  nexa fmt [<file-or-directory> ...] [--check]\n  nexa dev [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test --unit-only [--ios | --android] [--dry-run] [--locked]\n  nexa release [--ios | --android | --all] [--dry-run] [--locked]\n  nexa update\n  nexa upgrade [VERSION]\n  nexa doctor\n  nexa plugin new | check | generate | doc\n\nRun `nexa <command> --help` for command options."
     );
 }
 

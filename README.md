@@ -50,11 +50,11 @@ graph TD
 ### 1. Installation
 
 ```bash
-git clone --recurse-submodules https://github.com/pigeonmal/nexa.git
-cd nexa
-cargo build --release -p nexa-cli
-sudo cp target/release/nexa /usr/local/bin/
+curl -fsSL https://raw.githubusercontent.com/pigeonmal/nexa/main/install.sh | sh
+nexa --version
 ```
+
+Windows PowerShell: `irm https://raw.githubusercontent.com/pigeonmal/nexa/main/install.ps1 | iex`.
 
 ### 2. Create & Launch an App
 
@@ -73,6 +73,8 @@ nexa dev
 | **Live Development** | `nexa dev [--ios \| --android]` | Boots simulator/emulator with live DevRuntime hot reload. |
 | **Run Tests** | `nexa test [--unit-only]` | Executes all in-language `.nx` `test` blocks and native test runners. |
 | **Release Build** | `nexa build --release` | Emits signed Android AABs and iOS production IPA archives. |
+| **Update CLI** | `nexa update` | Installs the latest CLI as the user-wide default without changing app pins. |
+| **Upgrade App** | `nexa upgrade [VERSION]` | Checks a candidate toolchain, then updates only this app's version pin. |
 | **Health Check** | `nexa doctor` | Checks native toolchains, Android SDK, and configured plugin dependencies without fetching packages. |
 | **Plugin Authoring**| `nexa plugin new\|check\|generate` | Scaffolds, validates, and generates local plugin contracts. There is no registry install command. |
 

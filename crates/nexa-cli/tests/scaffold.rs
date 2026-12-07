@@ -20,6 +20,10 @@ fn scaffold_writes_valid_source_and_default_config() {
     let android = config.android.expect("android config");
     assert_eq!(android.min_sdk, Some(24));
     assert_eq!(android.target_sdk, Some(36));
+    assert_eq!(
+        fs::read_to_string(root.join(".nexa-version")).expect("scaffold toolchain pin"),
+        format!("{}\n", env!("CARGO_PKG_VERSION"))
+    );
     let signing = fs::read_to_string(root.join(".nexa/signing.properties"))
         .expect("scaffold local signing settings");
     assert!(signing.contains("NEXA_ANDROID_KEYSTORE="));

@@ -10,6 +10,7 @@ pub mod docs;
 mod plugin;
 mod plugin_cli;
 mod project;
+mod toolchain;
 
 /// The deterministic model behind native project generation, and the writers
 /// that materialize it.
@@ -30,7 +31,18 @@ pub fn cache_version() -> &'static str {
 
 /// Run the Nexa command-line interface.
 pub fn run() -> Result<(), String> {
-    commands::run(std::env::args().skip(1).collect())
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let update_command = matches!(args.first().map(String::as_str), Some("update" | "upgrade"));
+    let version_selection_enabled = !cfg!(debug_assertions)
+        || update_command
+        || std::env::var_os(toolchain::ENABLE_ENV).is_some();
+    if std::env::var_os(toolchain::BYPASS_ENV).is_none()
+        && version_selection_enabled
+        && let Some(result) = toolchain::dispatch(&args)?
+    {
+        return result;
+    }
+    commands::run(args)
 }
 
 /// Generate a native host project through Nexa's project pipeline.

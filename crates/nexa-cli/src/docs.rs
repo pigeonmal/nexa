@@ -721,6 +721,16 @@ const COMMANDS: &[CommandDoc] = &[
         summary: "Checks Rust, Xcode and simulator tools, Java, ADB, Clang, the Android SDK, and configured plugin dependencies without fetching or editing files.",
     },
     CommandDoc {
+        command: "`nexa update`",
+        flags: &[],
+        summary: "Installs the latest Nexa toolchain as the global default; app-specific pins stay unchanged.",
+    },
+    CommandDoc {
+        command: "`nexa upgrade [VERSION]`",
+        flags: &[],
+        summary: "Checks a candidate toolchain and updates only the current project's `.nexa-version` pin when validation succeeds.",
+    },
+    CommandDoc {
         command: "`nexa audit <file>`",
         flags: &[
             "`--target <ios\\|android\\|all>`",

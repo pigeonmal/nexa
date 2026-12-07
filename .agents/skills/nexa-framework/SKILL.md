@@ -44,6 +44,30 @@ Put each `render_*` in the crate that owns the data. Never generate prose: an ed
 lives in a `&'static` table next to the code, with a test that fails when a real item has no entry.
 CI runs these gates in the `docs` job.
 
+## Rule 3: toolchain versions move together
+
+The Nexa CLI, Rust framework crates, LSP, and VS Code extension share one release version. Use
+`python3 scripts/version.py MAJOR.MINOR.PATCH` to update the workspace, Cargo lockfile, extension
+manifest and extension README together. CI runs `python3 scripts/version.py --check` to reject
+drift. App versions in `nexa.config.nx`, plugin package versions, and third-party dependency
+versions have their own lifecycle.
+
+To publish, commit the versioned release on `main`, push it, wait for CI, then run
+`./scripts/publish-release.sh`. The script requires a clean working tree and verifies that the
+release commit matches `origin/main` before pushing the version tag. The release workflow packages
+the CLI and VS Code extension together and lists every commit subject and body since the previous
+version tag in the GitHub release log.
+
+Every app uses the exact version in its tracked `.nexa-version` file. New scaffolds write the
+current version; the first command in a legacy unpinned app records the selected toolchain.
+`nexa update` changes only the user-wide default. `nexa upgrade [VERSION]` checks the candidate
+with `nexa check --locked` and changes the app pin only after validation succeeds. Do not silently
+rewrite app pins during an ordinary framework release.
+
+Release binaries select project pins automatically. Debug binaries stay isolated from the user's
+installed toolchains unless `NEXA_TOOLCHAIN_ENABLE=1` is set, so framework development and tests do
+not unexpectedly download or switch compiler versions.
+
 ## Typed UI values are dynamic by default
 
 Do not keep a value static just because a component currently has a literal-only

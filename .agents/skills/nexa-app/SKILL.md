@@ -26,6 +26,11 @@ nexa check            # type-checks both targets and reports grammar and type er
 `nexa check` is the arbiter. If it passes, the syntax is real; if it fails, the error names the
 exact option or value that is wrong. Never claim a construct works without having run it.
 
+Each project tracks an exact Nexa compiler in `.nexa-version`. `nexa update` changes the
+developer's global default, while `nexa upgrade [VERSION]` validates and changes only the current
+app's pin. Keep `.nexa-version` in source control so teammates and CI use the same compiler; do
+not hand-edit it to bypass the upgrade check.
+
 ## Cross-platform parity is implicit
 
 Treat every shared `.nx` feature and component as an iOS/Android feature by default. Its behavior,

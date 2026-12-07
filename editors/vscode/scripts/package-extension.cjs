@@ -26,7 +26,31 @@ function run(command, args, cwd) {
   }
 }
 
+function assertVersionAlignment() {
+  const result = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+    cwd: workspaceRoot,
+    encoding: "utf8",
+    shell: process.platform === "win32",
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`cargo metadata exited with status ${result.status}`);
+  }
+  const metadata = JSON.parse(result.stdout);
+  const workspaceMembers = new Set(metadata.workspace_members);
+  const mismatches = metadata.packages
+    .filter((entry) => workspaceMembers.has(entry.id))
+    .filter((entry) => entry.version !== packageJson.version)
+    .map((entry) => `${entry.name} ${entry.version}`);
+  if (mismatches.length > 0) {
+    throw new Error(
+      `VS Code extension ${packageJson.version} does not match Cargo workspace: ${mismatches.join(", ")}`
+    );
+  }
+}
+
 try {
+  assertVersionAlignment();
   run("cargo", ["build", "--release", "--locked", "-p", "nexa-cli", "-p", "nexa-lsp"], workspaceRoot);
 
   fs.rmSync(bundleDir, { recursive: true, force: true });

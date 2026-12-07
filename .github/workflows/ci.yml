@@ -77,6 +77,8 @@ jobs:
               sys.exit(1)
           print(f"license metadata consistent (MPL-2.0, {len(members)} crates)")
           EOF
+      - name: Check Nexa toolchain versions
+        run: python3 scripts/version.py --check
 
   docs:
     name: Generated documentation is current

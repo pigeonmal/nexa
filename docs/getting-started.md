@@ -2,7 +2,7 @@
 
 This guide walks you through setting up your environment, creating a new project, configuring app metadata, and mastering the live development workflow.
 
-| **Scope**: install, create, configure, and run | **Targets**: iOS and Android | **Prerequisite**: Rust 1.85+ |
+| **Scope**: install, create, configure, and run | **Targets**: iOS and Android | **Prerequisite**: Xcode or Android SDK; Rust only for source builds |
 
 ## Quick start
 
@@ -29,7 +29,7 @@ app ReadingQueue {
 
 | Toolchain | Minimum Version | Required For | Verification Command |
 |---|---|---|---|
-| **Rust** | `1.85.0+` | Nexa compiler & CLI | `rustc --version` |
+| **Rust** | `1.85.0+` | Building Nexa from source | `rustc --version` |
 | **macOS & Xcode** | `macOS 14+`, `Xcode 15+` | iOS builds & simulators | `xcodebuild -version` |
 <!-- nexadoc:begin android-sdk-requirement -->
 | **Android SDK & JDK** | `JDK 17+`, `Android SDK Platform 37` | Android builds & emulators | `javac -version`, `adb --version` |
@@ -44,15 +44,20 @@ Generated Android projects compile against the Android SDK Platform listed above
 
 ## 2. Installation
 
-Install the Nexa CLI directly from the source repository:
+Install the latest Nexa CLI for your user account. The installer verifies the release SHA-256
+checksum, adds Nexa to your user PATH, and does not require administrator access.
 
 ```bash
-git clone --recurse-submodules https://github.com/pigeonmal/nexa.git
-cd nexa
-cargo build --release -p nexa-cli
-sudo cp target/release/nexa /usr/local/bin/
+curl -fsSL https://raw.githubusercontent.com/pigeonmal/nexa/main/install.sh | sh
 nexa --version
 ```
+
+On Windows PowerShell, run `irm https://raw.githubusercontent.com/pigeonmal/nexa/main/install.ps1 | iex`.
+
+`nexa update` changes the user-wide default. Each app keeps its exact compiler in the tracked
+`.nexa-version` file. `nexa upgrade [VERSION]` checks a candidate with `nexa check --locked`
+before changing that app's pin. New apps are pinned at creation, and an existing unpinned app
+adopts the selected toolchain on its first Nexa command.
 
 ---
 
@@ -71,6 +76,7 @@ cd Pulse
 Pulse/
 ├── App.nx                   # Application UI, state, and behavior
 ├── nexa.config.nx           # App identity, platform floors, and permissions
+├── .nexa-version            # Exact Nexa compiler version used by this app
 ├── .nexa/                   # Local signing settings; ignored by Git
 └── build/                   # Native output created by dev, test, or release
 ```
@@ -185,6 +191,8 @@ nexa dev --android
 | `nexa test` | `--unit-only`, `--ios`, `--android`, `--all`, `--platform <ios\|android\|all>`, `--arch <arch>`, `--flavor <name>`, `--staging`, `--dry-run`, `--out <directory>`, `--locked` | Runs app tests; `--unit-only` skips native test hosts and `--dry-run` prints the build plan. |
 | `nexa release` | `--ios`, `--android`, `--all`, `--platform <ios\|android\|all>`, `--arch <arch>`, `--flavor <name>`, `--staging`, `--dry-run`, `--out <directory>`, `--locked` | Builds an iOS archive or Android AAB using platform signing credentials; `--dry-run` prints the plan. |
 | `nexa doctor` | `—` | Checks Rust, Xcode and simulator tools, Java, ADB, Clang, the Android SDK, and configured plugin dependencies without fetching or editing files. |
+| `nexa update` | `—` | Installs the latest Nexa toolchain as the global default; app-specific pins stay unchanged. |
+| `nexa upgrade [VERSION]` | `—` | Checks a candidate toolchain and updates only the current project's `.nexa-version` pin when validation succeeds. |
 | `nexa audit <file>` | `--target <ios\|android\|all>`, `--release-sizes`, `--optimization-report`, `--out <path>` | Reports dependency resolution, compiler and codegen timings, generated source size, reachable features, permissions, and optional optimizer or native release measurements. |
 | `nexa plugin <subcommand>` | `init <plugin.id> --out <directory>`, `check <package-directory\|native.nxid>`, `generate <package-directory\|native.nxid> --target <swift\|kotlin\|cpp>`, `doc <package-directory\|native.nxid> [--out <file>]` | Scaffolds and validates plugin packages, generates native bindings, and writes a typed API reference from `.nxid`. |
 <!-- nexadoc:end cli-commands -->
