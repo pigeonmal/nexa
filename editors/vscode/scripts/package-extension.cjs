@@ -68,7 +68,7 @@ try {
     if (process.platform !== "win32") fs.chmodSync(bundledPath, 0o755);
   }
 
-  run("npm", ["run", "compile"], extensionRoot);
+  // vsce package compiles the extension via vscode:prepublish.
   const vsce = path.join(
     extensionRoot,
     "node_modules",
