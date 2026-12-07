@@ -772,9 +772,6 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
             BuildMode::Dev,
             Some(server.address().port()),
         )?;
-        if !interactive_terminal {
-            println!("Watching .nx sources. Press Ctrl-C to stop.");
-        }
         let watch_context = DevWatchContext {
             root: &root,
             entry: &entry,
@@ -1054,6 +1051,9 @@ fn watch_sources(
     let (command_sender, console_commands, _raw_terminal) = start_dev_console_input();
     let _source_watcher =
         start_dev_source_watcher(context.root, plugin_roots, command_sender.clone())?;
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        println!("Watching .nx sources. Press Ctrl-C to stop.");
+    }
     let translation_catalog_path = context.root.join("locales/translations.json");
     let mut translation_catalog_snapshot = read_translation_catalog(&translation_catalog_path);
     let mut pending_commands = VecDeque::new();

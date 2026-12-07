@@ -90,6 +90,7 @@ wait_for_log() {
 
 wait_for_log "Nexa $label dev runtime connected." 600
 wait_for_log "Nexa $label dev runtime applied module"
+wait_for_log "Watching .nx sources."
 patch_count=$(grep -Fc "Nexa $label dev runtime applied patch" "$log_file" || true)
 module_count=$(grep -Fc "Nexa $label dev runtime applied module" "$log_file" || true)
 cp "$script_dir/fixtures/dev_component_reloaded.nx" "$project/App.nx.reload-tmp"

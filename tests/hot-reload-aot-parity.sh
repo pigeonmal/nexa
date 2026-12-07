@@ -299,7 +299,7 @@ android_swipe() {
     read -r width height <<<"$size"
     # Keep vertical gestures in the empty right gutter. Center swipes can land
     # on scrollable sample controls in DevRuntime and be consumed by the child.
-    local x=$((width * 94 / 100))
+    local x=$((width * 98 / 100))
     if [[ "$direction" == up ]]; then
         adb shell input swipe "$x" "$((height * 3 / 4))" "$x" "$((height / 4))" 220 >/dev/null
     else
@@ -312,7 +312,7 @@ android_nudge_up() {
     size=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
     read -r width height <<<"$size"
     # Avoid sample buttons and sliders that can consume a center-screen swipe.
-    local x=$((width * 94 / 100))
+    local x=$((width * 98 / 100))
     adb shell input swipe "$x" "$((height * 3 / 4))" "$x" "$((height / 2))" 220 >/dev/null
 }
 
@@ -322,7 +322,7 @@ android_scroll_nudge() {
     size=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
     read -r width height <<<"$size"
     # The right gutter avoids controls that intercept vertical drags.
-    local x=$((width * 94 / 100))
+    local x=$((width * 98 / 100))
     local start=$((height * 7 / 10))
     local end=$((height * 5 / 10))
     if [[ "$direction" == down ]]; then
@@ -374,7 +374,7 @@ android_align_label_y() {
         # Stay in the empty right gutter. Centering the swipe can land on a
         # Button/Switch in the fixture, which consumes the drag instead of
         # scrolling its parent.
-        x=$((width * 94 / 100))
+        x=$((width * 98 / 100))
         local start_y=$((height / 2))
         # A drag starts scrolling only after crossing the touch slop threshold.
         local distance=$(( delta > 0 ? delta + 16 : delta - 16 ))
