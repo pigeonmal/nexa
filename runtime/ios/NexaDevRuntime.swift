@@ -125,6 +125,11 @@ private struct NexaDevFrameFenceProbe: View {
     }
 }
 
+private struct NexaDevAppAppearanceTaskID: Equatable {
+    let lifecycleEpoch: Int
+    let onAppearRevision: Int
+}
+
 /// Debug-only root view backed by the authenticated Nexa Dev IR stream.
 @MainActor
 public struct NexaDevRuntimeRoot: View {
@@ -216,18 +221,19 @@ public struct NexaDevRuntimeRoot: View {
         .overlay {
             NexaDevFrameFenceProbe(store: runtime.store, fence: runtime.frameFence)
         }
-        .onChange(of: runtime.store.appLifecycleEpoch) { _ in
+        .task(id: NexaDevAppAppearanceTaskID(
+            lifecycleEpoch: runtime.store.appLifecycleEpoch,
+            onAppearRevision: runtime.store.appOnAppearRevision
+        )) {
             guard let module = runtime.module else { return }
             let actions = module["on_appear"] as? [Any] ?? []
             if module["on_appear_async"] as? Bool == true {
-                Task { @MainActor in
-                    do {
-                        _ = try await runtime.store.performAsync(actions, scope: "app", locals: [:])
-                    } catch is CancellationError {
-                        return
-                    } catch {
-                        runtime.store.reportRuntimeFailure(error)
-                    }
+                do {
+                    _ = try await runtime.store.performAsync(actions, scope: "app", locals: [:])
+                } catch is CancellationError {
+                    return
+                } catch {
+                    runtime.store.reportRuntimeFailure(error)
                 }
             } else {
                 runtime.store.perform(actions, scope: "app", locals: [:])

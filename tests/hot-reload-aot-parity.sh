@@ -299,7 +299,7 @@ android_swipe() {
     read -r width height <<<"$size"
     # Keep vertical gestures in the empty right gutter. Center swipes can land
     # on scrollable sample controls in DevRuntime and be consumed by the child.
-    local x=$((width * 98 / 100))
+    local x=$((width * 94 / 100))
     if [[ "$direction" == up ]]; then
         adb shell input swipe "$x" "$((height * 3 / 4))" "$x" "$((height / 4))" 220 >/dev/null
     else
@@ -312,17 +312,18 @@ android_nudge_up() {
     size=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
     read -r width height <<<"$size"
     # Avoid sample buttons and sliders that can consume a center-screen swipe.
-    local x=$((width * 98 / 100))
+    local x=$((width * 94 / 100))
     adb shell input swipe "$x" "$((height * 3 / 4))" "$x" "$((height / 2))" 220 >/dev/null
 }
 
 android_scroll_nudge() {
     local direction=$1
+    local x_fraction=${2:-98}
     local size
     size=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
     read -r width height <<<"$size"
     # The right gutter avoids controls that intercept vertical drags.
-    local x=$((width * 98 / 100))
+    local x=$((width * x_fraction / 100))
     local start=$((height * 7 / 10))
     local end=$((height * 5 / 10))
     if [[ "$direction" == down ]]; then
@@ -336,6 +337,7 @@ android_scroll_nudge() {
 android_scroll_to_label() {
     local label=$1
     local direction=${2:-up}
+    local nudge_x_fraction=${3:-98}
     local xml="$project/build/android-current.xml"
     for _ in $(seq 1 24); do
         android_dump_hierarchy "$xml"
@@ -346,7 +348,7 @@ android_scroll_to_label() {
             android_swipe down
             sleep 0.35
         else
-            android_scroll_nudge up
+            android_scroll_nudge up "$nudge_x_fraction"
         fi
     done
     cat "$xml" >&2
@@ -549,12 +551,12 @@ run_android_interactions() {
     android_align_label_y "Image and icon parameters" 400
     capture_android_phase "$variant" style-images
     android_scroll_to_label "Pressable parameters"
-    # This scroll container bottoms out with the heading around two thirds of
-    # the current phone-sized viewport; center-alignment is unreachable, so
+    # This scroll container bottoms out with the heading around 73% of the
+    # current phone-sized viewport; center-alignment is unreachable, so
     # keep the anchor proportional to the active display size.
-    android_align_label_fraction "Pressable parameters" 67
+    android_align_label_fraction "Pressable parameters" 73
     capture_android_phase "$variant" style-pressable
-    android_scroll_to_label "Long press parity target"
+    android_scroll_to_label "Long press parity target" up 94
     android_long_press_label "Long press parity target"
     android_wait_for_text "Pressable result: tap=0, long=1"
     capture_android_phase "$variant" pressable-long

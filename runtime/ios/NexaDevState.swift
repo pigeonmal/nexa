@@ -142,6 +142,8 @@ final class NexaDevStateStore: ObservableObject {
     /// rendered module update.
     @Published private(set) var moduleGeneration = 0
     @Published private(set) var appLifecycleEpoch = 0
+    /// Advances on full module replacements so app-level OnAppear can run for the new module.
+    @Published private(set) var appOnAppearRevision = 0
     @Published var languageOverride: String? = UserDefaults.standard.string(forKey: "dev.nexa.locale.override")
     @Published private var presentedRoutes: [String: NexaDevPresentedRoute] = [:]
     @Published private var navigationPaths: [String: [NexaDevRoute]] = [:]
@@ -811,6 +813,7 @@ final class NexaDevStateStore: ObservableObject {
     }
 
     func install(module: [String: Any], identities: [[String: Any]]? = nil) {
+        appOnAppearRevision += 1
         currentModule = module
         installNodeIdentityIndex(module: module, identities: identities ?? stableIdentities)
         let isHotReplacement = hasInstalledModule

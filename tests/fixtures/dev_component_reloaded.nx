@@ -110,7 +110,7 @@ app ComponentSmoke {
             Switch(value: switchEnabled, label: "Reload switch")
             if switchEnabled { Text("If branch: enabled") }
             when mode {
-                Mode.ready: { Text("When branch: ready") }
+                Mode.ready: { Text("When branch: reloaded") }
                 else: { Text("When branch: busy") }
             }
             Stack(alignment: Center) { Text("Stack layout") }

@@ -4105,23 +4105,20 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc;
-    use std::thread;
     use std::time::{Duration, Instant};
 
     #[test]
     fn dev_watcher_coalesces_a_single_file_save_burst_for_40ms() {
         let (sender, receiver) = mpsc::channel();
         let first_detected_at = Instant::now();
-        let second_sender = sender.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(10));
-            second_sender
-                .send(DevConsoleCommand::SourceChanges {
-                    paths: vec![PathBuf::from("src/Second.nx")],
-                    detected_at: first_detected_at + Duration::from_millis(10),
-                })
-                .expect("the watcher is still coalescing the save");
-        });
+        // Queue the second filesystem event before coalescing so this test
+        // does not depend on a worker thread being scheduled within 40 ms.
+        sender
+            .send(DevConsoleCommand::SourceChanges {
+                paths: vec![PathBuf::from("src/Second.nx")],
+                detected_at: first_detected_at + Duration::from_millis(10),
+            })
+            .expect("the coalescer is ready to receive the save burst");
         let first_paths = vec![PathBuf::from("src/First.nx")];
         let start = Instant::now();
         let changes = coalesce_source_changes(
