@@ -322,7 +322,7 @@ android_scroll_nudge() {
     local size
     size=$(adb shell wm size | sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | tail -n 1)
     read -r width height <<<"$size"
-    # The right gutter avoids controls that intercept vertical drags.
+    # Keep vertical drags in a side gutter so native controls cannot consume them.
     local x=$((width * x_fraction / 100))
     local start=$((height * 7 / 10))
     local end=$((height * 5 / 10))
@@ -564,7 +564,7 @@ run_android_interactions() {
     android_tap_label "Back to catalog"
 
     android_tap_label "Controls"
-    android_scroll_to_label "Open bottom sheet" up
+    android_scroll_to_label "Open bottom sheet" up 2
     # Keep the shared content behind the native sheet at the same scroll
     # anchor for AOT and DevRuntime captures.
     android_align_label_fraction "Open bottom sheet" 83
@@ -573,7 +573,7 @@ run_android_interactions() {
     android_wait_for_text "Sheet content"
     capture_android_phase "$variant" bottom-sheet
     android_tap_label "Close sheet"
-    android_scroll_to_label "Open dialog" up
+    android_scroll_to_label "Open dialog" up 2
     # Keep capture anchors above the NavigationSuite bottom bar. Higher values
     # put the target under native navigation chrome and make it unhittable.
     android_align_label_fraction "Open dialog" 80
@@ -582,7 +582,7 @@ run_android_interactions() {
     android_wait_for_text "Parity dialog"
     capture_android_phase "$variant" dialog
     android_tap_label "Dismiss dialog"
-    android_scroll_to_label "Open confirmation" up
+    android_scroll_to_label "Open confirmation" up 2
     android_align_label_fraction "Open confirmation" 83
     capture_android_phase "$variant" confirmation-underlay
     android_tap_label "Open confirmation"
@@ -594,21 +594,21 @@ run_android_interactions() {
 run_android_modal_interactions() {
     local variant=$1
     android_tap_label "Controls"
-    android_scroll_to_label "Open bottom sheet" up
+    android_scroll_to_label "Open bottom sheet" up 2
     android_align_label_fraction "Open bottom sheet" 83
     capture_android_phase "$variant" bottom-sheet-underlay
     android_tap_label "Open bottom sheet"
     android_wait_for_text "Sheet content"
     capture_android_phase "$variant" bottom-sheet
     android_tap_label "Close sheet"
-    android_scroll_to_label "Open dialog" up
+    android_scroll_to_label "Open dialog" up 2
     android_align_label_fraction "Open dialog" 80
     capture_android_phase "$variant" dialog-underlay
     android_tap_label "Open dialog"
     android_wait_for_text "Parity dialog"
     capture_android_phase "$variant" dialog
     android_tap_label "Dismiss dialog"
-    android_scroll_to_label "Open confirmation" up
+    android_scroll_to_label "Open confirmation" up 2
     android_align_label_fraction "Open confirmation" 83
     capture_android_phase "$variant" confirmation-underlay
     android_tap_label "Open confirmation"
@@ -623,13 +623,18 @@ if [[ "$platform" == ios ]]; then
     if [[ -z "$simulator_id" ]]; then echo "no booted iOS Simulator was found" >&2; exit 1; fi
 fi
 if [[ "$modal_only" == 1 ]]; then
+    local_apk="build/parity-aot/android/app/build/outputs/apk/debug/app-debug.apk"
     app_id=$(sed -n 's/.*applicationId = "\([^"]*\)".*/\1/p' \
         build/parity-aot/android/app/build.gradle.kts | head -n 1)
-    if [[ -z "$app_id" ]]; then
-        echo "Android AOT build does not include an application id" >&2
+    if [[ ! -f "$local_apk" || -z "$app_id" ]]; then
+        echo "Android AOT build did not produce the expected APK and application id" >&2
         exit 1
     fi
+    adb install -r "$local_apk" >/dev/null
+    adb shell am force-stop "$app_id"
+    adb shell pm clear "$app_id" >/dev/null
     adb shell am start -n "$app_id/.MainActivity" >/dev/null
+    android_wait_for_text "Controls"
     run_android_modal_interactions aot
     exit 0
 fi
