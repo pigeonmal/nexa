@@ -26,6 +26,26 @@ def tag_version(tag: str) -> tuple[int, int, int] | None:
     return tuple(map(int, match.groups()))
 
 
+def backtick_delimiter(message: str, minimum: int) -> str:
+    """Choose a Markdown code delimiter that the commit text cannot close."""
+    longest = max((len(run) for run in re.findall(r"`+", message)), default=0)
+    return "`" * max(minimum, longest + 1)
+
+
+def render_commit(reference: str, subject: str, body: str) -> str:
+    # GitHub credits @mentions in release notes. Render commit messages as
+    # literal text so annotations and usernames cannot become mentions.
+    subject = subject.strip()
+    delimiter = backtick_delimiter(subject, 1)
+    lines = [f"- {reference} {delimiter} {subject} {delimiter}"]
+    if body := body.rstrip():
+        fence = backtick_delimiter(body, 3)
+        lines.extend(["", f"  {fence}text"])
+        lines.extend(f"  {line}" for line in body.splitlines())
+        lines.extend([f"  {fence}", ""])
+    return "\n".join(lines)
+
+
 def previous_release(target: str, target_version: tuple[int, int, int]) -> str | None:
     tags = git("tag", "--list", "v*").stdout.splitlines()
     candidates: list[tuple[tuple[int, int, int], str]] = []
@@ -73,16 +93,13 @@ def main() -> int:
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
     for commit_hash in hashes:
         details = git("show", "-s", "--format=%s%x00%b", commit_hash).stdout
-        subject, separator, body = details.partition("\x00")
+        subject, _, body = details.partition("\x00")
         short_hash = commit_hash[:7]
         if repository:
             reference = f"[`{short_hash}`]({server}/{repository}/commit/{commit_hash})"
         else:
             reference = f"`{short_hash}`"
-        print(f"- {reference} {subject.strip()}")
-        if separator and body.strip():
-            for line in body.rstrip().splitlines():
-                print(f"  > {line}" if line else "  >")
+        print(render_commit(reference, subject, body))
 
     if not hashes:
         print("No commits were found since the previous release.")
