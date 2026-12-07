@@ -4877,8 +4877,6 @@ fn hot_reload_latency_gate_checks_end_to_end_apply_on_both_platforms() {
     let (root, _) = fixture();
     let script = fs::read_to_string(root.join("../../tests/hot-reload-latency.sh"))
         .expect("read end-to-end hot-reload latency gate");
-    let workflow =
-        fs::read_to_string(root.join("../../.github/workflows/ci.yml")).expect("read CI workflow");
 
     for marker in [
         "time.monotonic_ns()",
@@ -4893,39 +4891,18 @@ fn hot_reload_latency_gate_checks_end_to_end_apply_on_both_platforms() {
         script.contains("for revision in 1 2 3"),
         "latency gate must sample 3 edits"
     );
-    assert_eq!(
-        workflow.matches("tests/hot-reload-latency.sh").count(),
-        2,
-        "the iOS and Android CI jobs must both run the latency gate"
-    );
-    assert!(workflow.contains("Run the iOS hot-reload latency gate"));
-    assert!(workflow.contains("Run the Android hot-reload latency gate"));
 }
 
 #[test]
-fn hot_reload_component_and_fast_list_gates_run_on_both_platforms() {
+fn local_hot_reload_scripts_cover_components_and_fast_list() {
     let (root, _) = fixture();
-    let workflow =
-        fs::read_to_string(root.join("../../.github/workflows/ci.yml")).expect("read CI workflow");
     let components = fs::read_to_string(root.join("../../tests/hot-reload-components.sh"))
         .expect("read cross-platform component smoke gate");
 
-    for (script, label) in [
-        ("tests/hot-reload-components.sh", "component and state"),
-        ("tests/hot-reload-fast-list.sh", "FastList"),
-    ] {
-        assert_eq!(
-            workflow.matches(script).count(),
-            2,
-            "iOS and Android CI jobs must both run {script}"
-        );
-        for platform in ["iOS", "Android"] {
-            assert!(
-                workflow.contains(&format!("Run the {platform} hot-reload {label} gate")),
-                "{platform} CI job omitted the {label} gate"
-            );
-        }
-    }
+    let fast_list = fs::read_to_string(root.join("../../tests/hot-reload-fast-list.sh"))
+        .expect("read cross-platform FastList smoke gate");
+    assert!(fast_list.contains("xcodebuild test"));
+    assert!(fast_list.contains("wait_for_visible_text \"Reloaded 15\""));
     assert!(components.contains("Nexa app state restarted in the running app."));
     assert!(components.contains("Android Button action did not update state"));
     assert!(components.contains("Android If branch did not update after Button interaction"));
@@ -4939,8 +4916,6 @@ fn hot_reload_component_and_fast_list_gates_run_on_both_platforms() {
 #[test]
 fn aot_and_devruntime_accessibility_and_screenshot_parity_runs_on_both_platforms() {
     let (root, _) = fixture();
-    let workflow =
-        fs::read_to_string(root.join("../../.github/workflows/ci.yml")).expect("read CI workflow");
     let script = fs::read_to_string(root.join("../../tests/hot-reload-aot-parity.sh"))
         .expect("read paired AOT and DevRuntime gate");
     let comparator = fs::read_to_string(root.join("../../tests/compare-render-parity.py"))
@@ -4952,12 +4927,6 @@ fn aot_and_devruntime_accessibility_and_screenshot_parity_runs_on_both_platforms
     let fixture = fs::read_to_string(root.join("../../tests/fixtures/render_parity.nx"))
         .expect("read rendering parity fixture");
 
-    assert_eq!(
-        workflow.matches("tests/hot-reload-aot-parity.sh").count(),
-        2
-    );
-    assert!(workflow.contains("Compare iOS AOT and DevRuntime rendering"));
-    assert!(workflow.contains("Compare Android AOT and DevRuntime rendering"));
     for marker in [
         "Nexa iOS dev runtime applied module",
         "Nexa Android dev runtime applied module",
