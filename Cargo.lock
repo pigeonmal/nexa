@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-backend-kotlin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-codegen",
  "nexa-ir",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-backend-swift"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-codegen",
  "nexa-ir",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "crossterm",
  "image",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-codegen"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-ir",
  "nexa-plugin-idl",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-compiler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-backend-kotlin",
  "nexa-backend-swift",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-dev-ir"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-ir",
  "serde",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-dev-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-dev-ir",
  "nexa-ir",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-dev-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-dev-ir",
  "nexa-dev-protocol",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-diagnostics"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-testkit",
  "serde",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-icon-font"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-testkit",
  "roxmltree",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-ir"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-diagnostics",
  "nexa-testkit",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-lsp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-compiler",
  "nexa-diagnostics",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-plugin-compiler-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-diagnostics",
  "nexa-ir",
@@ -1028,11 +1028,11 @@ dependencies = [
 
 [[package]]
 name = "nexa-plugin-idl"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "nexa-syntax"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nexa-diagnostics",
  "nexa-plugin-idl",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "nexa-testkit"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "notify"

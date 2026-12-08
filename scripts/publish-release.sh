@@ -4,13 +4,25 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
-  echo "publish-release requires git and Python 3" >&2
+if ! command -v git >/dev/null 2>&1; then
+  echo "publish-release requires git" >&2
   exit 1
 fi
 
-python3 scripts/version.py --check
-version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+python_bin=""
+for candidate in python3 python3.12 python3.11; do
+  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import tomllib' >/dev/null 2>&1; then
+    python_bin="$candidate"
+    break
+  fi
+done
+if [[ -z "$python_bin" ]]; then
+  echo "publish-release requires Python 3.11+ (tomllib)" >&2
+  exit 1
+fi
+
+"$python_bin" scripts/version.py --check
+version="$("$python_bin" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
 tag="v${version}"
 
 branch="$(git branch --show-current)"

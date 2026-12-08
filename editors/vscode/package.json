@@ -2,7 +2,7 @@
   "name": "nexa-vscode",
   "displayName": "Nexa Language Support",
   "description": "Language support and Language Server Protocol integration for Nexa (.nx)",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "MPL-2.0",
   "publisher": "nexa-lang",
   "repository": {

@@ -2,7 +2,7 @@
 
 [![Release scope](https://img.shields.io/badge/scope-compiler%20%7C%20iOS%20%7C%20Android-blue.svg)](../README.md)
 
-| **Scope**: CLI, Rust framework, LSP, and VS Code extension | **Current release**: `0.3.0` | **Tag format**: `vMAJOR.MINOR.PATCH` |
+| **Scope**: CLI, Rust framework, LSP, and VS Code extension | **Current release**: `0.3.1` | **Tag format**: `vMAJOR.MINOR.PATCH` |
 
 Run this checklist before publishing a Nexa release. It covers compiler behavior, both native targets, plugins, DevRuntime, generated references, and migration notes.
 
