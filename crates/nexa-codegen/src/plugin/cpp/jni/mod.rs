@@ -1158,7 +1158,16 @@ fn android_kotlin_event_callback_type(event: &BridgeEvent) -> String {
         .map(|parameter| android_kotlin_type(&parameter.ty, false))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("(({parameters}) -> Unit)")
+    if let Some(ref return_type) = event.return_type {
+        let ret = android_kotlin_type(return_type, false);
+        if event.is_async {
+            format!("(suspend ({parameters}) -> {ret})")
+        } else {
+            format!("(({parameters}) -> {ret})")
+        }
+    } else {
+        format!("(({parameters}) -> Unit)")
+    }
 }
 
 fn render_jni_service_method(

@@ -2156,6 +2156,7 @@ pub(super) fn lower_actions_with_aliases(
         allow_await,
         native_aliases,
         0,
+        None,
         registries,
     )
 }
@@ -2226,10 +2227,24 @@ fn lower_actions_with_depth(
         allow_await,
         &HashMap::new(),
         loop_depth,
+        None,
         registries,
     )
 }
 
+fn actions_terminate(actions: &[Action]) -> bool {
+    match actions.last() {
+        Some(Action::Return { .. }) => true,
+        Some(Action::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        }) => actions_terminate(then_branch) && actions_terminate(else_branch),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_actions_with_aliases_depth(
     actions: Vec<ast::Stmt>,
     symbols: &HashMap<String, (Type, bool)>,
@@ -2237,6 +2252,7 @@ fn lower_actions_with_aliases_depth(
     allow_await: bool,
     native_aliases: &HashMap<String, String>,
     loop_depth: usize,
+    expected_return_type: Option<&Type>,
     registries: TypeRegistries<'_>,
 ) -> Result<Vec<Action>, CompileError> {
     let mut disposed_instances = HashSet::new();
@@ -2247,6 +2263,7 @@ fn lower_actions_with_aliases_depth(
         allow_await,
         native_aliases,
         loop_depth,
+        expected_return_type,
         &mut disposed_instances,
         registries,
     )
@@ -2260,6 +2277,7 @@ fn lower_actions_with_disposal_state(
     allow_await: bool,
     native_aliases: &HashMap<String, String>,
     loop_depth: usize,
+    expected_return_type: Option<&Type>,
     disposed_instances: &mut HashSet<String>,
     registries: TypeRegistries<'_>,
 ) -> Result<Vec<Action>, CompileError> {
@@ -2517,6 +2535,7 @@ fn lower_actions_with_disposal_state(
                         false,
                         native_aliases,
                         0,
+                        None,
                         registries,
                     )?;
                     lowered.push(Action::NetworkStatusSubscribe {
@@ -2592,15 +2611,32 @@ fn lower_actions_with_disposal_state(
                     span,
                 )?;
                 let callback_functions = functions_with_error_handling(functions, false);
+                let expected_return_type = if signature.return_type != Type::Void {
+                    Some(&signature.return_type)
+                } else {
+                    None
+                };
                 let actions = lower_actions_with_aliases_depth(
                     actions,
                     &event_symbols,
                     &callback_functions,
-                    false,
+                    signature.is_async,
                     native_aliases,
                     0,
+                    expected_return_type,
                     registries,
                 )?;
+                if let Some(expected_type) = expected_return_type
+                    && !actions_terminate(&actions)
+                {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "native event handler `{class}.{event}` must return a value of type `{}`",
+                            type_name(expected_type)
+                        ),
+                    ));
+                }
                 lowered.push(Action::NativeEventSubscribe {
                     receiver,
                     property: nexa_plugin_idl::event_callback_property(&event),
@@ -2870,6 +2906,7 @@ fn lower_actions_with_disposal_state(
                     allow_await,
                     native_aliases,
                     loop_depth,
+                    expected_return_type,
                     &mut then_disposed,
                     registries,
                 )?;
@@ -2883,6 +2920,7 @@ fn lower_actions_with_disposal_state(
                             allow_await,
                             native_aliases,
                             loop_depth,
+                            expected_return_type,
                             &mut else_disposed,
                             registries,
                         )
@@ -2933,6 +2971,7 @@ fn lower_actions_with_disposal_state(
                     allow_await,
                     native_aliases,
                     loop_depth + 1,
+                    expected_return_type,
                     &mut body_disposed,
                     registries,
                 )?;
@@ -2988,6 +3027,7 @@ fn lower_actions_with_disposal_state(
                     allow_await,
                     native_aliases,
                     loop_depth + 1,
+                    expected_return_type,
                     &mut body_disposed,
                     registries,
                 )?;
@@ -3024,6 +3064,7 @@ fn lower_actions_with_disposal_state(
                     allow_await,
                     native_aliases,
                     loop_depth + 1,
+                    expected_return_type,
                     &mut body_disposed,
                     registries,
                 )?;
@@ -3045,6 +3086,7 @@ fn lower_actions_with_disposal_state(
                     allow_await,
                     native_aliases,
                     loop_depth,
+                    expected_return_type,
                     &mut body_disposed,
                     registries,
                 )?;
@@ -3116,6 +3158,7 @@ fn lower_actions_with_disposal_state(
                         allow_await,
                         native_aliases,
                         loop_depth,
+                        expected_return_type,
                         &mut arm_disposed,
                         registries,
                     )?;
@@ -3138,6 +3181,7 @@ fn lower_actions_with_disposal_state(
                             allow_await,
                             native_aliases,
                             loop_depth,
+                            expected_return_type,
                             &mut catch_disposed,
                             registries,
                         )?;
@@ -3176,11 +3220,19 @@ fn lower_actions_with_disposal_state(
                 }
                 lowered.push(Action::Continue);
             }
-            ast::Stmt::Return { span, .. } => {
-                return Err(CompileError::new(
-                    span,
-                    "`return` is only valid inside a function",
-                ));
+            ast::Stmt::Return { value, span } => {
+                let Some(target_type) = expected_return_type else {
+                    return Err(CompileError::new(
+                        span,
+                        "`return` is only valid inside a function or returning callback",
+                    ));
+                };
+                let lowered_value = lower_expr(
+                    &value,
+                    Some(target_type),
+                    &registries.expr_context(symbols, functions, allow_await),
+                )?;
+                lowered.push(Action::Return { value: lowered_value });
             }
         }
     }

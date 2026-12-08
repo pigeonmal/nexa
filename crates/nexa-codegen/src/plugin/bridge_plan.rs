@@ -342,6 +342,8 @@ pub struct BridgeProperty {
 pub struct BridgeEvent {
     pub name: String,
     pub parameters: Vec<BridgeParameter>,
+    pub return_type: Option<BridgeType>,
+    pub is_async: bool,
 }
 
 /// A validated constructor.
@@ -743,9 +745,15 @@ impl<'a> Resolver<'a> {
         }
         let mut events = Vec::with_capacity(interface.events.len());
         for event in &interface.events {
+            let return_type = match &event.return_type {
+                Some(ty) => Some(self.resolve(ty, &event.name, Position::MethodReturn, &[])?),
+                None => None,
+            };
             events.push(BridgeEvent {
                 name: event.name.clone(),
                 parameters: self.parameters(&event.parameters, &[])?,
+                return_type,
+                is_async: event.is_async,
             });
         }
         Ok(BridgeInterface {

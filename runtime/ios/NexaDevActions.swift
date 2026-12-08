@@ -483,6 +483,33 @@ extension NexaDevStateStore {
         }
     }
 
+    func devReturningNativeEventHandler(
+        _ actions: [Any],
+        parameters: [String],
+        scope: String,
+        locals: [String: Any]
+    ) -> (@Sendable ([Any]) async throws -> Any?) {
+        { [weak self] arguments in
+            guard let self else { return nil }
+            let task = Task { @MainActor [weak self] () -> Any? in
+                guard let self else { return nil }
+                var eventLocals = locals
+                for (name, value) in zip(parameters, arguments) { eventLocals[name] = value }
+                do {
+                    let flow = try await self.performFunctionAsync(actions, scope: scope, locals: eventLocals)
+                    if case .returned(let value) = flow {
+                        return value
+                    }
+                } catch {
+                    NSLog("NexaDevRuntime native returning event action failed: %@", String(describing: error))
+                    self.reportRuntimeFailure(error)
+                }
+                return nil
+            }
+            return await task.value
+        }
+    }
+
     @discardableResult
     func subscribeNativeEvent(
         receiver: Any,
@@ -493,6 +520,24 @@ extension NexaDevStateStore {
         locals: [String: Any]
     ) -> Bool {
         let nativeReceiver = receiver as AnyObject
+        let returningCallback = devReturningNativeEventHandler(actions, parameters: parameters, scope: scope, locals: locals)
+        if NexaDevPluginBridge.subscribeReturningInstanceEvent(
+            receiver: receiver,
+            property: property,
+            handler: returningCallback
+        ) {
+            nativeEventSubscriptions.removeAll { $0.receiver === nativeReceiver && $0.property == property }
+            nativeEventSubscriptions.append(NexaDevNativeEventSubscription(
+                receiver: nativeReceiver,
+                property: property,
+                actions: actions,
+                parameters: parameters,
+                scope: scope,
+                locals: locals
+            ))
+            return true
+        }
+
         let callback = devNativeEventHandler(actions, parameters: parameters, scope: scope, locals: locals)
         guard NexaDevPluginBridge.subscribeInstanceEvent(
             receiver: receiver,

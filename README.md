@@ -183,7 +183,6 @@ Nexa maintains a first-party native plugin ecosystem under [`plugins/`](https://
 <!-- nexadoc:begin plugin-index -->
 | Plugin | Package ID | Key Capabilities | Supported Platforms |
 |---|---|---|---|
-| **Audio Player** | `dev.nexa.audio-player` | Background audio streaming, lock screen playback controls | iOS 16.0+ \| Android 24+ |
 | **Biometrics** | `dev.nexa.biometrics` | Face ID, Touch ID, and Android BiometricPrompt | iOS 13.0+ \| Android 28+ |
 | **Browser** | `dev.nexa.browser` | In-app Safari and Chrome Custom Tabs for OAuth flows | iOS 16.0+ \| Android 23+ |
 | **Camera** | `dev.nexa.camera` | Native camera preview, photo capture, video recording | iOS 17.0+ \| Android 23+ |
@@ -194,6 +193,7 @@ Nexa maintains a first-party native plugin ecosystem under [`plugins/`](https://
 | **Maps** | `dev.nexa.maps` | Interactive MapKit and Google Maps views with pins | iOS 17.0+ \| Android 23+ |
 | **Media Picker** | `dev.nexa.media-picker` | System photo and video picker without privacy permissions | iOS 16.0+ \| Android 23+ |
 | **MMKV** | `dev.nexa.mmkv` | High-speed memory-mapped key-value storage | iOS 13.0+ \| Android 21+ |
+| **Music Player** | `dev.nexa.music-player` | Background audio playback, queue management, lock screen controls | iOS 16.0+ \| Android 24+ |
 | **Notifications** | `dev.nexa.notifications` | Scheduled local notifications, badge counts, actions | iOS 13.0+ \| Android 23+ |
 | **Sensors** | `dev.nexa.sensors` | Accelerometer, gyroscope, and magnetometer telemetry | iOS 17.0+ \| Android 26+ |
 | **Share Sheet** | `dev.nexa.share-sheet` | Native sharing for text and links | iOS 16.0+ \| Android 23+ |

@@ -2712,6 +2712,32 @@ mod tests {
     }
 
     #[test]
+    fn renders_returning_native_event_handler_on_its_instance() {
+        let actions = [Action::NativeEventSubscribe {
+            receiver: Expr::State(
+                "player".to_owned(),
+                Type::Plugin {
+                    namespace: "MusicPlayer".to_owned(),
+                    name: "MusicPlayer".to_owned(),
+                },
+            ),
+            property: "onResolveStream".to_owned(),
+            parameters: vec!["trackId".to_owned()],
+            actions: vec![Action::Return {
+                value: Expr::String("https://example.com/audio.mp3".to_owned()),
+            }],
+        }];
+        let mut output = SourceWriter::new();
+
+        render_actions(&actions, 0, &mut output);
+
+        assert_eq!(
+            output.as_str(),
+            "nexa_player.onResolveStream = { nexa_trackId in\n    return \"https://example.com/audio.mp3\"\n}\n"
+        );
+    }
+
+    #[test]
     fn renders_network_status_subscription_as_a_native_callback() {
         let actions = [Action::NetworkStatusSubscribe {
             parameter: "online".to_owned(),

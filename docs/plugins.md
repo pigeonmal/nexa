@@ -276,7 +276,6 @@ which means the app's store listing and `Info.plist` need a matching user-facing
 <!-- nexadoc:begin native-requirements -->
 | Plugin | iOS minimum | Android `minSdk` | Android permissions | iOS usage descriptions |
 |---|---|---|---|---|
-| **Audio Player** | `16.0` | `24` (API 24) | `android.permission.INTERNET`, `android.permission.WAKE_LOCK` | `—` |
 | **Biometrics** | `13.0` | `28` (API 28) | `android.permission.USE_BIOMETRIC` | `NSFaceIDUsageDescription`: Use Face ID to confirm your identity. |
 | **Browser** | `16.0` | `23` (API 23) | `—` | `—` |
 | **Camera** | `17.0` | `23` (API 23) | `android.permission.CAMERA`, `android.permission.RECORD_AUDIO` | `NSCameraUsageDescription`: Use the camera features you open in this app.<br>`NSMicrophoneUsageDescription`: Record audio when you start a camera video recording with audio enabled. |
@@ -287,6 +286,7 @@ which means the app's store listing and `Info.plist` need a matching user-facing
 | **Maps** | `17.0` | `23` (API 23) | `android.permission.INTERNET` | `—` |
 | **Media Picker** | `16.0` | `23` (API 23) | `—` | `—` |
 | **MMKV** | `13.0` | `21` (API 21) | `—` | `—` |
+| **Music Player** | `16.0` | `24` (API 24) | `android.permission.INTERNET`, `android.permission.WAKE_LOCK` | `—` |
 | **Notifications** | `13.0` | `23` (API 23) | `android.permission.INTERNET`, `android.permission.ACCESS_NETWORK_STATE`, `android.permission.POST_NOTIFICATIONS` | `—` |
 | **Sensors** | `17.0` | `26` (API 26) | `android.permission.ACTIVITY_RECOGNITION` | `NSMotionUsageDescription`: Motion and barometer data is used only for the sensor features you start. |
 | **Share Sheet** | `16.0` | `23` (API 23) | `—` | `—` |
@@ -307,7 +307,6 @@ background mode is a launch-time failure on the platform, not a compile error.
 <!-- nexadoc:begin native-integration -->
 | Plugin | Host capabilities | iOS entitlements | iOS background modes | App delegate | Android services | Android metadata |
 |---|---|---|---|---|---|---|
-| **Audio Player** | `network` | `—` | `audio` | `—` | `dev.nexa.audio.AudioPlaybackService` | `—` |
 | **Biometrics** | `—` | `—` | `—` | `—` | `—` | `—` |
 | **Browser** | `—` | `—` | `—` | `—` | `—` | `—` |
 | **Camera** | `—` | `—` | `—` | `—` | `—` | `—` |
@@ -318,6 +317,7 @@ background mode is a launch-time failure on the platform, not a compile error.
 | **Maps** | `—` | `—` | `—` | `—` | `—` | `com.google.android.geo.API_KEY`: ${NEXA_MAPS_API_KEY} |
 | **Media Picker** | `—` | `—` | `—` | `—` | `—` | `—` |
 | **MMKV** | `—` | `—` | `—` | `—` | `—` | `—` |
+| **Music Player** | `network` | `—` | `audio` | `—` | `dev.nexa.music.MusicEngine` | `—` |
 | **Notifications** | `—` | `aps-environment`: development | `—` | `NotificationsAppDelegate` | `dev.nexa.notifications.NotificationsFirebaseMessagingService` | `—` |
 | **Sensors** | `—` | `—` | `—` | `—` | `—` | `—` |
 | **Share Sheet** | `—` | `—` | `—` | `—` | `—` | `—` |
@@ -337,7 +337,6 @@ Swift packages and Maven artifacts the plugin generator links into the generated
 <!-- nexadoc:begin native-dependencies -->
 | Plugin | Swift packages | Maven dependencies | iOS frameworks | Linker flags |
 |---|---|---|---|---|
-| **Audio Player** | `—` | `androidx.media3:media3-exoplayer:1.11.1`, `androidx.media3:media3-exoplayer-hls:1.11.1`, `androidx.media3:media3-session:1.11.1`, `androidx.media3:media3-datasource-cronet:1.11.1` | `AVFoundation`, `MediaPlayer` | `—` |
 | **Biometrics** | `—` | `—` | `LocalAuthentication` | `—` |
 | **Browser** | `—` | `androidx.browser:browser:1.10.0` | `SafariServices`, `UIKit` | `—` |
 | **Camera** | `—` | `androidx.camera:camera-camera2:1.6.2`, `androidx.camera:camera-lifecycle:1.6.2`, `androidx.camera:camera-view:1.6.2`, `androidx.camera:camera-video:1.6.2`, `com.google.mlkit:barcode-scanning:17.3.0` | `AVFoundation` | `—` |
@@ -348,6 +347,7 @@ Swift packages and Maven artifacts the plugin generator links into the generated
 | **Maps** | `—` | `com.google.maps.android:maps-compose:8.6.0` | `MapKit` | `—` |
 | **Media Picker** | `—` | `—` | `PhotosUI`, `UniformTypeIdentifiers` | `—` |
 | **MMKV** | `https://github.com/Tencent/MMKV.git` (from `2.4.2`) | `io.github.zhongwuzw:mmkv:2.4.2` | `—` | `—` |
+| **Music Player** | `—` | `androidx.media3:media3-exoplayer:1.11.1`, `androidx.media3:media3-exoplayer-hls:1.11.1`, `androidx.media3:media3-session:1.11.1`, `androidx.media3:media3-datasource-cronet:1.11.1` | `AVFoundation`, `MediaPlayer`, `MediaToolbox`, `Network`, `CryptoKit` | `—` |
 | **Notifications** | `—` | `androidx.work:work-runtime-ktx:2.11.2`, `androidx.core:core-ktx:1.17.0`, `com.google.firebase:firebase-messaging:25.1.3` | `UserNotifications`, `UIKit` | `—` |
 | **Sensors** | `—` | `—` | `CoreMotion` | `—` |
 | **Share Sheet** | `—` | `—` | `UIKit` | `—` |

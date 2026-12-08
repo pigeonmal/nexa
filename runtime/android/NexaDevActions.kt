@@ -744,6 +744,32 @@ internal fun NexaDevStateStore.subscribeNativeEvent(
     scope: String,
     locals: Map<String, Any>,
 ): Boolean {
+    val returningHandler: suspend (List<Any>) -> Any? = { arguments ->
+        val eventLocals = locals.toMutableMap()
+        for (i in 0 until minOf(parameterNames.length(), arguments.size)) {
+            val name = parameterNames.optString(i)
+            if (name.isNotEmpty()) {
+                eventLocals[name] = arguments[i]
+            }
+        }
+        when (val flow = performFunctionAsync(actions, scope, eventLocals)) {
+            is NexaDevFunctionFlow.Returned -> flow.value
+            else -> null
+        }
+    }
+    if (NexaDevPluginBridge.subscribeReturningInstanceEvent(receiver, property, returningHandler)) {
+        nativeEventSubscriptions.removeAll { it.receiver === receiver && it.property == property }
+        nativeEventSubscriptions += NexaDevNativeEventSubscription(
+            receiver = receiver,
+            property = property,
+            actions = actions,
+            parameters = parameterNames,
+            scope = scope,
+            locals = locals.toMap(),
+        )
+        return true
+    }
+
     val handler = devNativeEventHandler(actions, parameterNames, scope, locals)
     if (!NexaDevPluginBridge.subscribeInstanceEvent(receiver, property, handler)) return false
     nativeEventSubscriptions.removeAll { it.receiver === receiver && it.property == property }
