@@ -207,6 +207,8 @@ The manifest uses schema version `2` and records package identity, declared sour
 
 An iOS Swift package under `ios.dependencies` declares `url`, `products`, optional `extensionProducts`, and exactly one version selector: `from`, `branch`, or `revision`. Android Maven dependencies use `android.dependencies`; they are not app-level registry package identifiers.
 
+Use `android.optionalNativeLibraries: ["libOpenCL.so"]` to request access to a vendor library exposed by Android. Nexa emits an optional `<uses-native-library>` entry under `<application>`, so devices without the library can still install the app.
+
 Starter manifest:
 
 ```nexa-manifest
@@ -234,7 +236,7 @@ The code generator emits typed Swift and Kotlin contracts and uses direct plugin
 
 | Concern | iOS | Android |
 |---|---|---|
-| Call boundary | Generated Swift contract; native classes are main-actor isolated. | Generated Kotlin contract; method work stays on the caller's coroutine dispatcher. |
+| Call boundary | Generated Swift contract; native classes are main-actor isolated by default. `threadsafe native class` opts out and emits an unchecked-Sendable, nonisolated wrapper; it cannot declare events. | Generated Kotlin contract; method work stays on the caller's coroutine dispatcher. |
 | Async work | Swift concurrency; cancellation follows the caller's task. | Kotlin suspend functions; cancellation follows the caller's coroutine, and Nexa does not silently move plugin work to another dispatcher. |
 | Ownership | Clear component-ref callbacks when the view is released. Give long-lived native classes an explicit `dispose()` contract when needed. | Clear component-ref callbacks when the composable leaves composition. Release listeners, callbacks, and resources from the same explicit lifecycle. |
 | C++ | Optional Objective-C++/Swift adapter for supported signatures. | Optional generated JNI adapter for supported signatures. |
@@ -243,7 +245,7 @@ Do not assume all Swift/Kotlin method signatures map to C++. The generated C++ a
 
 ### Borrowed C++ byte inputs
 
-Use `BufferView` for a large read-only byte input that a synchronous C++ method consumes before returning:
+Use `BufferView` for a large read-only byte input that a native method consumes before returning:
 
 ```nxid
 service FrameDecoder {
@@ -251,14 +253,14 @@ service FrameDecoder {
 }
 ```
 
-`BufferView` is valid only as a direct parameter on a synchronous method. The compiler rejects it in stored fields, properties, events, asynchronous methods, and return values because the pointer cannot outlive the call. The Nexa app still passes its ordinary `Bytes` value.
+`BufferView` is valid only as a direct, non-optional method parameter. The compiler rejects it in stored fields, properties, events, nested parameters, and return values because the pointer cannot outlive the call. An asynchronous C++ method must copy the bytes into owned storage before returning its future; it must not capture or retain the view. The Nexa app still passes its ordinary `Bytes` value.
 
 | Target | Generated boundary | Copy behavior |
 |---|---|---|
-| iOS | Swift holds `Data.withUnsafeBytes` for the duration of the call; C++ receives `{data, size}`. | No intermediate `std::vector` allocation. |
-| Android | Kotlin stages the `ByteArray` into a direct `ByteBuffer`; JNI reads its direct address and capacity; C++ receives `{data, size}`. | One copy into direct memory; no `jbyteArray` extraction into a second C++ vector. |
+| iOS | Swift holds `Data.withUnsafeBytes` while the native method copies or consumes `{data, size}`. | No intermediate `std::vector` allocation; an async implementation copies once into its reusable owned frame slot. |
+| Android | Kotlin stages the `ByteArray` into a direct `ByteBuffer`; JNI reads its direct address and capacity; C++ receives `{data, size}`. | One copy into direct memory; the async implementation copies into its reusable owned frame slot before returning. |
 
-Treat the view as read-only, do not retain its pointer, and finish all access before the method returns. The Android staging copy is required because Nexa's source-level `Bytes` is an owned `ByteArray`; a future native producer that already owns direct memory can avoid that copy.
+Treat the view as read-only and finish access before the method returns. The Android staging copy is required because Nexa's source-level `Bytes` is an owned `ByteArray`; a future native producer that already owns direct memory can avoid that copy.
 
 ## First-party platform requirements
 
@@ -339,7 +341,7 @@ Swift packages and Maven artifacts the plugin generator links into the generated
 |---|---|---|---|---|
 | **Biometrics** | `—` | `—` | `LocalAuthentication` | `—` |
 | **Browser** | `—` | `androidx.browser:browser:1.10.0` | `SafariServices`, `UIKit` | `—` |
-| **Camera** | `—` | `androidx.camera:camera-camera2:1.6.2`, `androidx.camera:camera-lifecycle:1.6.2`, `androidx.camera:camera-view:1.6.2`, `androidx.camera:camera-video:1.6.2`, `com.google.mlkit:barcode-scanning:17.3.0` | `AVFoundation` | `—` |
+| **Camera** | `—` | `androidx.camera:camera-camera2:1.6.2`, `androidx.camera:camera-lifecycle:1.6.2`, `androidx.camera:camera-view:1.6.2`, `androidx.camera:camera-video:1.6.2`, `com.google.mlkit:barcode-scanning:17.3.0` | `AVFoundation`, `Accelerate` | `—` |
 | **Data Extractor** | `—` | `—` | `—` | `—` |
 | **Download Manager** | `—` | `—` | `—` | `—` |
 | **In-App Purchases** | `—` | `com.android.billingclient:billing:9.1.0` | `StoreKit` | `—` |

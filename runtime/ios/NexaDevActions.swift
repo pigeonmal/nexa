@@ -30,6 +30,12 @@ private struct NexaDevTaskPayload: @unchecked Sendable {
     let locals: [String: Any]
 }
 
+/// Swift's task result must be `Sendable`, while dev runtime values are
+/// dynamically typed and are consumed on the main actor.
+private struct NexaDevDynamicValue: @unchecked Sendable {
+    let value: Any?
+}
+
 @MainActor
 extension NexaDevStateStore {
     private func resolveCommandStackIdentity(
@@ -489,24 +495,34 @@ extension NexaDevStateStore {
         scope: String,
         locals: [String: Any]
     ) -> (@Sendable ([Any]) async throws -> Any?) {
-        { [weak self] arguments in
+        let payload = NexaDevTaskPayload(actions: actions, scope: scope, locals: locals)
+        return { [weak self, payload, parameters] arguments in
             guard let self else { return nil }
-            let task = Task { @MainActor [weak self] () -> Any? in
-                guard let self else { return nil }
-                var eventLocals = locals
-                for (name, value) in zip(parameters, arguments) { eventLocals[name] = value }
+            var eventLocals = payload.locals
+            for (name, value) in zip(parameters, arguments) { eventLocals[name] = value }
+            let eventPayload = NexaDevTaskPayload(
+                actions: payload.actions,
+                scope: payload.scope,
+                locals: eventLocals
+            )
+            let task = Task { @MainActor [weak self, eventPayload] () -> NexaDevDynamicValue in
+                guard let self else { return NexaDevDynamicValue(value: nil) }
                 do {
-                    let flow = try await self.performFunctionAsync(actions, scope: scope, locals: eventLocals)
+                    let flow = try await self.performFunctionAsync(
+                        eventPayload.actions,
+                        scope: eventPayload.scope,
+                        locals: eventPayload.locals
+                    )
                     if case .returned(let value) = flow {
-                        return value
+                        return NexaDevDynamicValue(value: value)
                     }
                 } catch {
                     NSLog("NexaDevRuntime native returning event action failed: %@", String(describing: error))
                     self.reportRuntimeFailure(error)
                 }
-                return nil
+                return NexaDevDynamicValue(value: nil)
             }
-            return await task.value
+            return await task.value.value
         }
     }
 

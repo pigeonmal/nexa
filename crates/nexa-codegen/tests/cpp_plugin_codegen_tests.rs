@@ -42,8 +42,10 @@ fn cpp_contract_maps_native_values_and_typed_async_errors() {
 
 #[test]
 fn borrowed_buffer_views_use_call_scoped_swift_and_direct_jni_bridges() {
-    let idl = nexa_plugin_idl::parse("service Decoder { fn decode(frame: BufferView) -> Int32 }")
-        .expect("borrowed input contract should parse");
+    let idl = nexa_plugin_idl::parse(
+        "service Decoder { fn decode(frame: BufferView) -> Int32 async fn decodeAsync(frame: BufferView) -> Int32 }",
+    )
+    .expect("borrowed input contract should parse");
     let cpp = render(
         &BridgePlan::validate_contract(&idl).expect("contract should validate"),
         "dev.example.decoder",
@@ -67,15 +69,16 @@ fn borrowed_buffer_views_use_call_scoped_swift_and_direct_jni_bridges() {
         .expect("direct Kotlin contract should retain the owned app boundary");
 
     assert!(swift_contract.contains("_ frame: Data"));
+    assert!(swift.contains("decodeAsync(_ frame: Data) async -> Int32"));
+    assert!(swift.contains("Task.detached(priority: .userInitiated)"));
     assert!(kotlin_contract.contains("frame: ByteArray"));
     assert!(cpp.contains("struct BufferView"));
     assert!(cpp.contains("nexa_buffer_view::BufferView frame"));
     assert!(swift.contains("frame.withUnsafeBytes { nexaBufferView0 in"));
-    assert!(swift.contains("nexa_buffer_view.make(data: nexaBufferView0.baseAddress"));
-    assert!(kotlin.contains("ByteBuffer.allocateDirect(frame.size)"));
-    assert!(kotlin.contains("frame: java.nio.ByteBuffer"));
-    assert!(jni.contains("GetDirectBufferAddress(value)"));
-    assert!(jni.contains("nexa_buffer_view::BufferView fromJniBufferView"));
+    assert!(swift.contains("nexa_buffer_view.make(nexaBufferView0.baseAddress"));
+    assert!(kotlin.contains("frame: ByteArray"));
+    assert!(jni.contains("GetByteArrayElements(value_, nullptr)"));
+    assert!(jni.contains("nexaJniBufferViewStorage0.view()"));
     assert!(!cpp.contains("std::vector<std::uint8_t> frame"));
 }
 
@@ -96,7 +99,8 @@ fn swift_cpp_byte_alias_avoids_plugin_type_names() {
     .expect("byte adapter should generate");
     assert!(cpp.contains("using NexaCppByteBuffer2 = std::vector<std::uint8_t>;"));
     assert!(
-        swift.contains("plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppByteBuffer2(data)")
+        swift.contains("private func nexaSwiftToCppBytes(_ value: Data) -> plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppByteBuffer2")
+            && swift.contains("nexaSwiftToCppBytes(data)")
     );
 }
 
@@ -170,15 +174,15 @@ fn swift_cpp_adapters_bridge_async_scalar_string_and_byte_methods() {
     assert!(adapters.contains("get { String(nexaCppObject.getLabel()) }"));
     assert!(adapters.contains("set { nexaCppObject.setLabel(std.string(newValue)) }"));
     assert!(adapters.contains("payload: Data"));
-    assert!(adapters.contains("get { Data(nexaCppObject.getPayload()) }"));
+    assert!(adapters.contains("get { nexaSwiftFromCppBytes(nexaCppObject.getPayload()) }"));
     assert!(adapters.contains(
-            "set { nexaCppObject.setPayload(plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppByteBuffer(newValue)) }"
+            "set { nexaCppObject.setPayload(nexaSwiftToCppBytes(newValue)) }"
         ));
     assert!(adapters.contains(
-            "return Data(plugin_dev.plugin_example.plugin_cpp_dash_plugin.Counter.echoBytes(plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppByteBuffer(value)))"
+            "return nexaSwiftFromCppBytes(plugin_dev.plugin_example.plugin_cpp_dash_plugin.Counter.echoBytes(nexaSwiftToCppBytes(value)))"
         ));
     assert!(adapters.contains(
-            "return Data(nexaCppObject.echoBytes(plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppByteBuffer(value)))"
+            "return nexaSwiftFromCppBytes(nexaCppObject.echoBytes(nexaSwiftToCppBytes(value)))"
         ));
     assert!(adapters.contains(
             "return String(plugin_dev.plugin_example.plugin_cpp_dash_plugin.Counter.echoText(std.string(value)))"
@@ -192,7 +196,8 @@ fn swift_cpp_adapters_bridge_async_scalar_string_and_byte_methods() {
     assert!(adapters.contains("public func echoTextAsync(_ value: String) async -> String"));
     assert!(adapters.contains("public func echoBytesAsync(_ value: Data) async -> Data"));
     assert!(adapters.contains("public func flush() async -> Void"));
-    assert!(adapters.contains("return await withCheckedContinuation"));
+    assert!(adapters.contains("Task.detached(priority: .userInitiated)"));
+    assert!(!adapters.contains("DispatchQueue.global(qos: .userInitiated)"));
     assert!(adapters.contains("public func currentValue() async -> Int32"));
 
     let synchronous = nexa_plugin_idl::parse("service Clock { fn now() -> Int64 }")
@@ -225,8 +230,8 @@ fn swift_cpp_adapters_bridge_async_scalar_string_and_byte_methods() {
     assert!(adapters.contains("public func read() async throws(Failure) -> Void"));
     assert!(adapters.contains("public func readValue() async throws(Failure) -> Int32"));
     assert!(adapters.contains("Failure.malformed(message: String("));
-    assert!(adapters.contains("payload: Data("));
-    assert!(adapters.contains("return try nexaCppTypedResult.get()"));
+    assert!(adapters.contains("payload: nexaSwiftFromCppBytes("));
+    assert!(adapters.contains("return try nexaCppFutureValue.value.get()"));
 
     let throwing_collection = nexa_plugin_idl::parse(
             "error Failure { rejected } service Clock { async fn values() -> Result<Array<Int32>, Failure> }",
@@ -312,8 +317,8 @@ fn swift_cpp_adapters_bridge_optional_scalars_strings_and_bytes() {
             "Optional(fromCxx: plugin_dev.plugin_example.plugin_cpp_dash_plugin.Lookup.maybeText("
         ) && adapters.contains(".map { String($0) }")
     );
-    assert!(adapters.contains("value.map { plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppOptionalBridge.someBytes(plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppByteBuffer($0)) }"));
-    assert!(adapters.contains(".map { Data($0) }"));
+    assert!(adapters.contains("value.map { plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppOptionalBridge.someBytes(nexaSwiftToCppBytes($0)) }"));
+    assert!(adapters.contains(".map { nexaSwiftFromCppBytes($0) }"));
     assert!(adapters.contains("required public init(_ initial: Int32?)"));
     assert!(cpp.contains("using NexaCppArrayInt32 = std::vector<std::int32_t>;"));
     assert!(adapters.contains("public func echoValues(_ values: [Int32]) -> [Int32]"));
@@ -336,7 +341,7 @@ fn swift_cpp_adapters_bridge_optional_scalars_strings_and_bytes() {
     assert!(adapters.contains("public var maybePayload: Data?"));
     assert!(
         adapters.contains(
-            "get { Optional(fromCxx: nexaCppObject.getMaybePayload()).map { Data($0) } }"
+            "get { Optional(fromCxx: nexaCppObject.getMaybePayload()).map { nexaSwiftFromCppBytes($0) } }"
         )
     );
 }
@@ -392,15 +397,13 @@ fn swift_cpp_adapters_bridge_compatible_sets_through_vector_facades() {
         "return Set(Array(plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppArrayInt32("
     ));
     assert!(adapters.contains("public func payloads(_ values: Set<Data>) -> Set<Data>"));
-    assert!(adapters.contains(
-        "values.map { plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppByteBuffer($0) }"
-    ));
+    assert!(adapters.contains("values.map { nexaSwiftToCppBytes($0) }"));
     assert!(
         adapters.contains(
             "Set(Array(plugin_dev.plugin_example.plugin_cpp_dash_plugin.NexaCppArrayBytes("
         )
     );
-    assert!(adapters.contains(".map { Data($0) }"));
+    assert!(adapters.contains(".map { nexaSwiftFromCppBytes($0) }"));
     assert!(adapters.contains("required public init(_ values: Set<Int32>)"));
     assert!(adapters.contains("nexaCppObject.nexaSwiftAdapterGetvalues()"));
     assert!(adapters.contains("nexaCppObject.nexaSwiftAdapterSetvalues("));
@@ -532,16 +535,16 @@ fn android_cpp_adapters_generate_typed_kotlin_jni_and_owned_native_classes() {
     assert!(jni.contains("nexaCppFuture.get()"));
     assert!(kotlin.contains("public class MeterImpl"));
     assert!(kotlin.contains("java.lang.AutoCloseable"));
-    assert!(kotlin.contains("private var nativeHandle: Long"));
+    assert!(kotlin.contains("private val nativeHandle = java.util.concurrent.atomic.AtomicLong("));
     assert!(kotlin.contains("value: Double"));
     assert!(kotlin.contains("override fun dispose()"));
     assert!(kotlin.contains("override fun close() = dispose()"));
     assert!(jni.contains("Java_dev_example_app_NexaPlugin2_1CppBindings_service_1Counter_1echo"));
     assert!(jni.contains(
-        "std::unique_ptr<plugin_dev::plugin_example::plugin_cpp_dash_plugin::MeterSpec>"
+        "takeHandle<plugin_dev::plugin_example::plugin_cpp_dash_plugin::MeterSpec>"
     ));
     assert!(jni.contains("instance->dispose();"));
-    assert!(jni.contains("static_cast<jdouble>((*handle)->add"));
+    assert!(jni.contains("static_cast<jdouble>(handle->add"));
     assert!(kotlin.contains("external fun service_Counter_echoText(value: String): String"));
     assert!(kotlin.contains("external fun service_Counter_echoBytes(value: ByteArray): ByteArray"));
     assert!(
@@ -565,7 +568,7 @@ fn android_cpp_adapters_generate_typed_kotlin_jni_and_owned_native_classes() {
         ));
     assert!(kotlin.contains("override fun echoBytes(value: ByteArray): ByteArray"));
     assert!(kotlin.contains(
-            "override suspend fun currentValue(): Int = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { synchronized(this) { NexaPlugin2_CppBindings.call_Meter_currentValue(requireNativeHandle()) } }"
+            "override suspend fun currentValue(): Int = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NexaPlugin2_CppBindings.call_Meter_currentValue(requireNativeHandle()) }"
         ));
     assert!(kotlin.contains("external fun service_Counter_maybeInt(value: Int?): Int?"));
     assert!(kotlin.contains("external fun service_Counter_maybeText(value: String?): String?"));
@@ -581,15 +584,15 @@ fn android_cpp_adapters_generate_typed_kotlin_jni_and_owned_native_classes() {
         ));
     assert!(jni.contains("fromJniString(env, value)"));
     assert!(jni.contains("return toJniString(env, Counter::echoText("));
-    assert!(jni.contains("return toJniString(env, (*handle)->echo("));
+    assert!(jni.contains("return toJniString(env, handle->echo("));
     assert!(jni.contains("ReleaseStringChars(value, characters)"));
     assert!(jni.contains("fromJniBytes(env, value)"));
     assert!(jni.contains("return toJniBytes(env, Counter::echoBytes("));
-    assert!(jni.contains("return toJniBytes(env, (*handle)->echoBytes("));
+    assert!(jni.contains("return toJniBytes(env, handle->echoBytes("));
     assert!(jni.contains("GetByteArrayRegion"));
     assert!(jni.contains("SetByteArrayRegion"));
     assert!(jni.contains(
-        "return std::bit_cast<jlong>(static_cast<std::uint64_t>((*handle)->echoUnsigned"
+        "return std::bit_cast<jlong>(static_cast<std::uint64_t>(handle->echoUnsigned"
     ));
 }
 
@@ -628,15 +631,29 @@ fn android_cpp_adapters_bridge_named_values_and_reject_unimplemented_shapes() {
     assert!(jni.contains("getPayload"));
     assert!(jni.contains("ordinal"));
 
-    for unsupported in ["MediaMode?", "Array<MediaMode>"] {
-        let unsupported_idl = nexa_plugin_idl::parse(&format!(
-                "enum MediaMode {{ idle playing }} service Media {{ fn echo(value: {unsupported}) -> {unsupported} }}"
-            ))
-            .expect("unsupported named-value shape should parse as IDL");
-        let error = BridgePlan::validate_android(&unsupported_idl)
-            .expect_err("unimplemented named-value shapes must be rejected");
-        assert!(error.contains("unsupported type"));
-    }
+    let optional_enum = nexa_plugin_idl::parse(
+        "enum MediaMode { idle playing } service Media { fn echo(value: MediaMode?) -> MediaMode? }",
+    )
+    .expect("optional enum IDL should parse");
+    let error = BridgePlan::validate_android(&optional_enum)
+        .expect_err("unimplemented optional enum shapes must be rejected");
+    assert!(error.contains("unsupported type"));
+
+    let enum_array = nexa_plugin_idl::parse(
+        "enum MediaMode { idle playing } service Media { fn echo(value: Array<MediaMode>) -> Array<MediaMode> }",
+    )
+    .expect("enum collection IDL should parse");
+    let (kotlin, jni) = render_android_adapters(
+        &BridgePlan::validate_android(&enum_array).expect("Android should bridge enum arrays"),
+        "dev.example.media",
+        "Media",
+        "dev.example.app",
+        0,
+    )
+    .expect("Android enum arrays should generate adapters");
+    assert!(kotlin.contains("override fun echo(value: List<MediaMode>): List<MediaMode>"));
+    assert!(jni.contains("nexaFromJniMediaMode"));
+    assert!(jni.contains("nexaToJniMediaMode"));
 
     let optional_field = nexa_plugin_idl::parse(
             "enum MediaMode { idle playing } struct MediaStats { mode: MediaMode? } service Media { fn echo(value: MediaStats) -> MediaStats }",

@@ -1778,7 +1778,7 @@ std::unique_ptr<MeterSpec> makeMeterImpl(double initial, std::string label, std:
     ));
     assert!(bindings.contains("kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO)"));
     assert!(bindings.contains(
-        "override suspend fun currentValue(): Double = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { synchronized(this) { NexaPlugin0_CppBindings.call_Meter_currentValue(requireNativeHandle()) } }"
+        "override suspend fun currentValue(): Double = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NexaPlugin0_CppBindings.call_Meter_currentValue(requireNativeHandle()) }"
     ));
     assert!(
         bindings.contains("external fun service_Counter_echoIntegers(values: IntArray): IntArray")

@@ -269,7 +269,7 @@ pub(crate) fn render_swift_cpp_typed_error_call(
             )
         };
         out.push_str(&format!(
-            "{indent}    let nexaCppFutureWork = NexaCppFutureWork<{result_type}> {{ {work_body} }}\n{indent}    let nexaCppTypedResult = await withCheckedContinuation {{ (continuation: CheckedContinuation<{result_type}, Never>) in\n{indent}        DispatchQueue.global(qos: .userInitiated).async {{\n{indent}            continuation.resume(returning: nexaCppFutureWork.run())\n{indent}        }}\n{indent}    }}\n{indent}    return try nexaCppTypedResult.get()\n"
+            "{indent}    let nexaCppFutureWork = NexaCppFutureWork<{result_type}> {{ {work_body} }}\n{indent}    let nexaCppFutureValue = await Task.detached(priority: .userInitiated) {{ NexaCppFutureValue(nexaCppFutureWork.run()) }}.value\n{indent}    return try nexaCppFutureValue.value.get()\n"
         ));
         return;
     }

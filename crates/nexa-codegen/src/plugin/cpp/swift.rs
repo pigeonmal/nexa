@@ -38,7 +38,6 @@ use nexa_plugin_idl::{self, InterfaceKind};
 pub(crate) struct SwiftAdapterContext<'a> {
     pub plan: &'a BridgePlan,
     pub namespace: &'a str,
-    pub byte_buffer_type: &'a str,
     pub optional_bridge: &'a str,
 }
 
@@ -54,11 +53,13 @@ pub fn render_swift_adapters(plan: &BridgePlan, plugin_id: &str) -> Result<Strin
     let ctx = SwiftAdapterContext {
         plan,
         namespace: &namespace,
-        byte_buffer_type: &byte_buffer_type,
         optional_bridge: &optional_bridge,
     };
     let mut out = SourceWriter::new();
     out.push_str("import CxxStdlib\nimport Foundation\n\n");
+    out.push_str(&format!(
+        "private func nexaSwiftToCppBytes(_ value: Data) -> {byte_buffer_type} {{\n    value.withUnsafeBytes {{ raw in\n        {namespace}.nexa_buffer_view.copyToVector(raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count)\n    }}\n}}\n\nprivate func nexaSwiftFromCppBytes(_ value: borrowing {byte_buffer_type}) -> Data {{\n    let view = {namespace}.nexa_buffer_view.viewVector(value)\n    guard let base = view.data, view.size > 0 else {{ return Data() }}\n    return Data(bytes: base, count: view.size)\n}}\n\n"
+    ));
     render_swift_cpp_named_value_helpers(&mut out, &ctx);
     if plan
         .interfaces
@@ -68,6 +69,9 @@ pub fn render_swift_adapters(plan: &BridgePlan, plugin_id: &str) -> Result<Strin
     {
         out.push_str(
             "private final class NexaCppFutureWork<Output>: @unchecked Sendable {\n    private let operation: () -> Output\n    init(_ operation: @escaping () -> Output) { self.operation = operation }\n    func run() -> Output { operation() }\n}\n\n",
+        );
+        out.push_str(
+            "private final class NexaCppFutureValue<Output>: @unchecked Sendable {\n    let value: Output\n    init(_ value: Output) { self.value = value }\n}\n\n",
         );
     }
     render_swift_cpp_error_converters(&mut out, &ctx);
@@ -116,10 +120,17 @@ pub fn render_swift_adapters(plan: &BridgePlan, plugin_id: &str) -> Result<Strin
             InterfaceKind::NativeClass => {
                 generated = true;
                 let cpp_type = format!("{namespace}.{}Spec", cpp_identifier(&interface.name));
-                out.push_str(&format!(
-                    "@MainActor\npublic final class {0}Impl: {0}Spec {{\n    private let nexaCppObject: {cpp_type}\n",
-                    interface.name
-                ));
+                if interface.threadsafe {
+                    out.push_str(&format!(
+                        "public final class {0}Impl: {0}Spec, @unchecked Sendable {{\n    private let nexaCppObject: {cpp_type}\n",
+                        interface.name
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "@MainActor\npublic final class {0}Impl: {0}Spec {{\n    private let nexaCppObject: {cpp_type}\n",
+                        interface.name
+                    ));
+                }
                 for event in &interface.events {
                     let context = swift_cpp_event_context_name(plugin_id, interface, event);
                     let backing = swift_cpp_event_backing_name(interface, event);
@@ -529,10 +540,7 @@ pub(crate) fn swift_cpp_argument_value(
     context: &SwiftAdapterContext<'_>,
 ) -> String {
     let SwiftAdapterContext {
-        plan,
-        namespace,
-        byte_buffer_type,
-        ..
+        plan, namespace, ..
     } = context;
     match bridge_type_name(ty) {
         "Map" if swift_cpp_map_types(ty).is_some() => {
@@ -544,7 +552,7 @@ pub(crate) fn swift_cpp_argument_value(
             format!("{entries}({value}.map {{ {entry}({key_value}, {mapped_value}) }})")
         }
         "String" => format!("std.string({value})"),
-        "Bytes" => format!("{byte_buffer_type}({value})"),
+        "Bytes" => format!("nexaSwiftToCppBytes({value})"),
         "BufferView" => format!(
             "{namespace}.nexa_buffer_view.make({value}.baseAddress?.assumingMemoryBound(to: UInt8.self), {value}.count)"
         ),
@@ -558,7 +566,7 @@ pub(crate) fn swift_cpp_argument_value(
             let converted = match bridge_type_name(element) {
                 "Bool" => format!("{value}.map {{ UInt8($0 ? 1 : 0) }}"),
                 "String" => format!("{value}.map {{ std.string($0) }}"),
-                "Bytes" => format!("{value}.map {{ {byte_buffer_type}($0) }}"),
+                "Bytes" => format!("{value}.map {{ nexaSwiftToCppBytes($0) }}"),
                 _ if swift_cpp_named_value_type(plan, element).is_some() => format!(
                     "{value}.map {{ nexaSwiftToCpp{}($0) }}",
                     cpp_identifier(bridge_type_name(element))
@@ -576,7 +584,7 @@ pub(crate) fn swift_cpp_argument_value(
             };
             let converted = match bridge_type_name(element) {
                 "Bool" => format!("Array({value}).map {{ UInt8($0 ? 1 : 0) }}"),
-                "Bytes" => format!("{value}.map {{ {byte_buffer_type}($0) }}"),
+                "Bytes" => format!("{value}.map {{ nexaSwiftToCppBytes($0) }}"),
                 _ => format!("Array({value})"),
             };
             format!(
@@ -607,7 +615,16 @@ fn render_swift_cpp_method(
     let arguments = swift_cpp_arguments(&method.parameters, context);
     let success_type = method.success_type();
     let return_type = swift_cpp_value_type(success_type).expect("validated method return type");
-    let call_on_worker = method.is_async && adapter_method.is_some();
+    let has_bytes_param = method
+        .parameters
+        .iter()
+        .any(|parameter| matches!(parameter.ty, BridgeType::Scalar(BridgeScalar::Bytes)));
+    let has_buffer_view = method
+        .parameters
+        .iter()
+        .any(|parameter| matches!(parameter.ty, BridgeType::Scalar(BridgeScalar::BufferView)));
+    let call_on_worker =
+        method.is_async && (adapter_method.is_some() || has_bytes_param || has_buffer_view);
     let async_modifier = if method.is_async { " async" } else { "" };
     let throws_modifier = method
         .error_type()
@@ -679,11 +696,11 @@ fn render_swift_cpp_method(
         ));
         if return_type == "Void" {
             out.push_str(&format!(
-                "{indent}    await withCheckedContinuation {{ (continuation: CheckedContinuation<Void, Never>) in\n{indent}        DispatchQueue.global(qos: .userInitiated).async {{\n{indent}            nexaCppFutureWork.run()\n{indent}            continuation.resume()\n{indent}        }}\n{indent}    }}\n"
+                "{indent}    await Task.detached(priority: .userInitiated) {{ nexaCppFutureWork.run() }}.value\n"
             ));
         } else {
             out.push_str(&format!(
-                "{indent}    return await withCheckedContinuation {{ (continuation: CheckedContinuation<{return_type}, Never>) in\n{indent}        DispatchQueue.global(qos: .userInitiated).async {{\n{indent}            continuation.resume(returning: nexaCppFutureWork.run())\n{indent}        }}\n{indent}    }}\n"
+                "{indent}    let nexaCppFutureValue = await Task.detached(priority: .userInitiated) {{ NexaCppFutureValue(nexaCppFutureWork.run()) }}.value\n{indent}    return nexaCppFutureValue.value\n"
             ));
         }
         out.push_str(&format!("{indent}}}\n"));

@@ -1331,6 +1331,7 @@ impl Parser {
             ios_background_modes: Vec::new(),
             ios_linker_flags: Vec::new(),
             android_permissions: Vec::new(),
+            android_optional_native_libraries: Vec::new(),
             android_application_metadata: Vec::new(),
             android_firebase_messaging_service: None,
             android_picture_in_picture: false,

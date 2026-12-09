@@ -54,7 +54,9 @@ pub fn swift(plan: &BridgePlan) -> String {
             continue;
         }
         let contract_name = swift_contract_name(interface);
-        let inheritance = if matches!(
+        let inheritance = if interface.kind == InterfaceKind::NativeClass && interface.threadsafe {
+            ": AnyObject, Sendable"
+        } else if matches!(
             interface.kind,
             InterfaceKind::NativeClass | InterfaceKind::NativeComponent
         ) {
@@ -62,7 +64,7 @@ pub fn swift(plan: &BridgePlan) -> String {
         } else {
             ""
         };
-        if interface.kind == InterfaceKind::NativeClass {
+        if interface.kind == InterfaceKind::NativeClass && !interface.threadsafe {
             out.push_str("@MainActor\n");
         }
         out.push_str(&format!(
@@ -90,8 +92,13 @@ pub fn swift(plan: &BridgePlan) -> String {
         }
         out.push_str("}\n\n");
         if interface.kind == InterfaceKind::NativeClass {
+            let check_actor = if interface.threadsafe {
+                ""
+            } else {
+                "@MainActor "
+            };
             out.push_str(&format!(
-                "public typealias {} = {}Impl\n\n@MainActor private func _nexaCheck{}Implementation(_ value: {}Impl) -> any {} {{ value }}\n\n",
+                "public typealias {} = {}Impl\n\n{check_actor}private func _nexaCheck{}Implementation(_ value: {}Impl) -> any {} {{ value }}\n\n",
                 interface.name,
                 interface.name,
                 interface.name,
@@ -1352,6 +1359,24 @@ mod tests {
         assert!(kotlin.contains(
             "private fun _nexaConstructVideoPlayer(): VideoPlayerSpec = VideoPlayerImpl()"
         ));
+    }
+
+    #[test]
+    fn threadsafe_native_classes_omit_main_actor_and_require_sendable() {
+        let plan = validate(
+            r#"
+            threadsafe native class FastEngine {
+                init()
+                fn step() -> Int32
+                fn dispose()
+            }
+            "#,
+        );
+        let swift = swift(&plan);
+        assert!(!swift.contains("@MainActor\npublic protocol FastEngineSpec"));
+        assert!(swift.contains("public protocol FastEngineSpec: AnyObject, Sendable"));
+        assert!(swift.contains("private func _nexaCheckFastEngineImplementation"));
+        assert!(!swift.contains("@MainActor private func _nexaCheckFastEngineImplementation"));
     }
 
     #[test]

@@ -254,15 +254,18 @@ fn render_android_jni_prelude(plugin_id: &str) -> String {
     const PRELUDE: &str = r#"#include <jni.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -458,18 +461,127 @@ jstring toJniString(JNIEnv* env, const std::string& value) {
     return env->NewString(output.empty() ? &empty : output.data(), static_cast<jsize>(output.size()));
 }
 
+struct NativeHandleRegistry {
+    std::mutex mutex;
+    std::atomic<jlong> nextId{1};
+    std::unordered_map<jlong, std::shared_ptr<void>> handles;
+};
+
+NativeHandleRegistry& nativeHandleRegistry() {
+    static NativeHandleRegistry registry;
+    return registry;
+}
+
 template <class T>
-std::unique_ptr<T>* requireHandle(JNIEnv* env, jlong rawHandle) {
-    if (rawHandle == 0) {
+jlong registerHandle(std::unique_ptr<T> instance) {
+    if (!instance) throw std::runtime_error("native plugin factory returned null");
+    std::shared_ptr<T> shared(std::move(instance));
+    auto& registry = nativeHandleRegistry();
+    const jlong id = registry.nextId.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.handles.emplace(id, std::move(shared));
+    return id;
+}
+
+template <class T>
+std::shared_ptr<T> requireHandle(JNIEnv* env, jlong rawHandle) {
+    if (rawHandle <= 0) {
         throwIllegalState(env, "native plugin object is disposed");
         return nullptr;
     }
-    auto* handle = reinterpret_cast<std::unique_ptr<T>*>(static_cast<std::uintptr_t>(rawHandle));
-    if (handle == nullptr || !*handle) {
-        throwIllegalState(env, "native plugin object handle is invalid");
+    auto& registry = nativeHandleRegistry();
+    std::shared_ptr<void> entry;
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto iterator = registry.handles.find(rawHandle);
+        if (iterator != registry.handles.end()) entry = iterator->second;
+    }
+    if (!entry) {
+        throwIllegalState(env, "native plugin object is disposed");
         return nullptr;
     }
-    return handle;
+    return std::static_pointer_cast<T>(std::move(entry));
+}
+
+template <class T>
+std::shared_ptr<T> takeHandle(JNIEnv* env, jlong rawHandle) {
+    if (rawHandle <= 0) {
+        throwIllegalState(env, "native plugin object is disposed");
+        return nullptr;
+    }
+    auto& registry = nativeHandleRegistry();
+    std::shared_ptr<void> entry;
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto iterator = registry.handles.find(rawHandle);
+        if (iterator != registry.handles.end()) {
+            entry = std::move(iterator->second);
+            registry.handles.erase(iterator);
+        }
+    }
+    if (!entry) {
+        throwIllegalState(env, "native plugin object is disposed");
+        return nullptr;
+    }
+    return std::static_pointer_cast<T>(std::move(entry));
+}
+
+struct ArrayListJniCache {
+    jclass clazz{nullptr};
+    jmethodID constructor{nullptr};
+    jmethodID add{nullptr};
+};
+
+const ArrayListJniCache* ensureArrayListJniCache(JNIEnv* env) noexcept {
+    static ArrayListJniCache cache{};
+    static std::atomic<bool> ready{false};
+    static std::mutex mutex;
+    if (ready.load(std::memory_order_acquire)) return &cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (ready.load(std::memory_order_relaxed)) return &cache;
+    jclass localClass = env->FindClass("java/util/ArrayList");
+    if (localClass == nullptr) return nullptr;
+    jclass globalClass = static_cast<jclass>(env->NewGlobalRef(localClass));
+    env->DeleteLocalRef(localClass);
+    if (globalClass == nullptr) return nullptr;
+    jmethodID constructor = env->GetMethodID(globalClass, "<init>", "(I)V");
+    jmethodID add = env->GetMethodID(globalClass, "add", "(Ljava/lang/Object;)Z");
+    if (constructor == nullptr || add == nullptr || env->ExceptionCheck()) {
+        env->DeleteGlobalRef(globalClass);
+        return nullptr;
+    }
+    cache = ArrayListJniCache{globalClass, constructor, add};
+    ready.store(true, std::memory_order_release);
+    return &cache;
+}
+
+struct ListJniCache {
+    jclass clazz{nullptr};
+    jmethodID size{nullptr};
+    jmethodID get{nullptr};
+};
+
+const ListJniCache* ensureListJniCache(JNIEnv* env) noexcept {
+    static ListJniCache cache{};
+    static std::atomic<bool> ready{false};
+    static std::mutex mutex;
+    if (ready.load(std::memory_order_acquire)) return &cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (ready.load(std::memory_order_relaxed)) return &cache;
+    jclass localClass = env->FindClass("java/util/List");
+    if (localClass == nullptr) return nullptr;
+    jclass globalClass = static_cast<jclass>(env->NewGlobalRef(localClass));
+    env->DeleteLocalRef(localClass);
+    if (globalClass == nullptr) return nullptr;
+    jmethodID size = env->GetMethodID(globalClass, "size", "()I");
+    jmethodID get = env->GetMethodID(globalClass, "get", "(I)Ljava/lang/Object;");
+    if (size == nullptr || get == nullptr || env->ExceptionCheck()) {
+        env->DeleteGlobalRef(globalClass);
+        return nullptr;
+    }
+    cache = ListJniCache{globalClass, size, get};
+    ready.store(true, std::memory_order_release);
+    return &cache;
 }
 
 template <class T>
@@ -1012,7 +1124,7 @@ fn render_kotlin_cpp_class(
                 .join(", ")
         })
         .unwrap_or_default();
-    out.push_str(&format!("\npublic class {}Impl private constructor(private var nativeHandle: Long) : {}Spec, java.lang.AutoCloseable {{\n    public constructor({parameters}) : this(NexaPlugin{plugin_index}_CppBindings.create_{}({arguments}))\n    private fun requireNativeHandle(): Long = checkNotNull(nativeHandle.takeIf {{ it != 0L }}) {{ \"{} is disposed\" }}\n", interface.name, interface.name, interface.name, interface.name));
+    out.push_str(&format!("\npublic class {}Impl private constructor(initialNativeHandle: Long) : {}Spec, java.lang.AutoCloseable {{\n    private val nativeHandle = java.util.concurrent.atomic.AtomicLong(initialNativeHandle)\n    private val eventLock = Any()\n    public constructor({parameters}) : this(NexaPlugin{plugin_index}_CppBindings.create_{}({arguments}))\n    private fun requireNativeHandle(): Long = checkNotNull(nativeHandle.get().takeIf {{ it != 0L }}) {{ \"{} is disposed\" }}\n", interface.name, interface.name, interface.name, interface.name));
     for property in &interface.properties {
         let value_type = android_kotlin_type(&property.ty, false);
         let getter = format!("get_{}_{}", interface.name, property.name);
@@ -1020,14 +1132,14 @@ fn render_kotlin_cpp_class(
             format!("NexaPlugin{plugin_index}_CppBindings.{getter}(requireNativeHandle())");
         let getter_value = kotlin_from_jni_expression(getter_call, &property.ty);
         out.push_str(&format!(
-            "    override {} {}: {value_type}\n        @Synchronized\n        get() = {getter_value}",
+            "    override {} {}: {value_type}\n        get() = {getter_value}",
             if property.mutable { "var" } else { "val" },
             property.name
         ));
         if property.mutable {
             let value = kotlin_to_jni_expression("value", &property.ty);
             out.push_str(&format!(
-                "\n        @Synchronized\n        set(value) = NexaPlugin{plugin_index}_CppBindings.set_{}_{}(requireNativeHandle(), {value})",
+                "\n        set(value) = NexaPlugin{plugin_index}_CppBindings.set_{}_{}(requireNativeHandle(), {value})",
                 interface.name,
                 property.name
             ));
@@ -1041,7 +1153,7 @@ fn render_kotlin_cpp_class(
         let callback_type = android_kotlin_event_callback_type(event);
         let backing = android_cpp_event_backing_name(interface, event);
         out.push_str(&format!(
-            "    private var {backing}: {bridge}? = null\n    override var {property}: {callback_type}?\n        @Synchronized get() = {backing}?.callback\n        @Synchronized set(value) {{\n            val previous = {backing}\n            previous?.deactivate()\n            val next = value?.let {{ {bridge}(it) }}\n            NexaPlugin{plugin_index}_CppBindings.{setter}(requireNativeHandle(), next)\n            {backing} = next\n        }}\n"
+            "    private var {backing}: {bridge}? = null\n    override var {property}: {callback_type}?\n        get() = synchronized(eventLock) {{ {backing}?.callback }}\n        set(value) = synchronized(eventLock) {{\n            val previous = {backing}\n            previous?.deactivate()\n            val next = value?.let {{ {bridge}(it) }}\n            NexaPlugin{plugin_index}_CppBindings.{setter}(requireNativeHandle(), next)\n            {backing} = next\n        }}\n"
         ));
     }
     for method in &interface.methods {
@@ -1081,14 +1193,12 @@ fn render_kotlin_cpp_class(
                 kotlin_from_jni_expression(native_call, success_type)
             };
             out.push_str(&format!(
-                "    override suspend fun {}({parameters}): {return_type} = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {{ synchronized(this) {{ {call} }} }}\n",
+                "    override suspend fun {}({parameters}): {return_type} = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {{ {call} }}\n",
                 method.name
             ));
         } else if return_type == "Unit" {
-            out.push_str("    @Synchronized\n");
             out.push_str(&format!("    override fun {}({parameters}) {{ NexaPlugin{plugin_index}_CppBindings.{native_name}({arguments}) }}\n", method.name));
         } else {
-            out.push_str("    @Synchronized\n");
             let native_call =
                 format!("NexaPlugin{plugin_index}_CppBindings.{native_name}({arguments})");
             let result = kotlin_from_jni_expression(native_call, success_type);
@@ -1098,15 +1208,15 @@ fn render_kotlin_cpp_class(
             ));
         }
     }
-    out.push_str("    @Synchronized\n    override fun dispose() {\n        val handle = nativeHandle\n        if (handle == 0L) return\n        nativeHandle = 0L\n");
+    out.push_str("    override fun dispose() {\n        val handle = nativeHandle.getAndSet(0L)\n        if (handle == 0L) return\n        synchronized(eventLock) {\n");
     for event in &interface.events {
         let backing = android_cpp_event_backing_name(interface, event);
         out.push_str(&format!(
-            "        {backing}?.deactivate()\n        {backing} = null\n"
+            "            {backing}?.deactivate()\n            {backing} = null\n"
         ));
     }
     out.push_str(&format!(
-        "        NexaPlugin{plugin_index}_CppBindings.dispose_{}(handle)\n    }}\n    override fun close() = dispose()\n    @Suppress(\"DEPRECATION\")\n    protected fun finalize() {{\n        if (nativeHandle != 0L) dispose()\n    }}\n}}\n",
+        "        }}\n        NexaPlugin{plugin_index}_CppBindings.dispose_{}(handle)\n    }}\n    override fun close() = dispose()\n    @Suppress(\"DEPRECATION\")\n    protected fun finalize() {{\n        if (nativeHandle.get() != 0L) dispose()\n    }}\n}}\n",
         interface.name
     ));
 }
@@ -1286,11 +1396,6 @@ fn render_jni_constructor(
     } else {
         format!(", {parameters}")
     };
-    let cpp_type_name = format!(
-        "{}::{}Spec",
-        cpp_namespace(plugin_id),
-        cpp_identifier(&interface.name)
-    );
     out.push_str(&format!(
         "extern \"C\" JNIEXPORT jlong JNICALL {symbol}(JNIEnv* env, jobject thiz{prefix}) {{\n    (void)thiz;\n"
     ));
@@ -1301,7 +1406,7 @@ fn render_jni_constructor(
         })
         .unwrap_or_default();
     out.push_str(&format!(
-        "        auto instance = {}::{}({});\n        if (!instance) throw std::runtime_error(\"native plugin factory returned null\");\n        auto* handle = new std::unique_ptr<{cpp_type_name}>(std::move(instance));\n        return static_cast<jlong>(reinterpret_cast<std::uintptr_t>(handle));\n",
+        "        auto instance = {}::{}({});\n        return registerHandle(std::move(instance));\n",
         cpp_namespace(plugin_id),
         cpp_factory_name(&interface.name),
         arguments.join(", ")
@@ -1331,13 +1436,13 @@ fn render_jni_property(
     ));
     render_jni_boundary_start(out, &return_type);
     out.push_str(&format!(
-        "        auto* handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (handle == nullptr) {}\n",
+        "        auto handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (!handle) {}\n",
         jni_failure_return(&return_type)
     ));
     render_jni_return(
         out,
         &property.ty,
-        &format!("(*handle)->{}()", cpp_getter_name(&property.name)),
+        &format!("handle->{}()", cpp_getter_name(&property.name)),
         package,
     );
     render_jni_boundary_end(out);
@@ -1351,7 +1456,7 @@ fn render_jni_property(
         ));
         render_jni_boundary_start(out, "void");
         out.push_str(&format!(
-            "        auto* handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (handle == nullptr) return;\n"
+            "        auto handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (!handle) return;\n"
         ));
         let value = if matches!(bridge_strip_optional(&property.ty), BridgeType::Map(..)) {
             render_jni_map_argument_conversion(
@@ -1404,7 +1509,7 @@ fn render_jni_property(
             "std::move(nexaJniNamedProperty)".to_owned()
         };
         out.push_str(&format!(
-            "        (*handle)->{}({value});\n",
+            "        handle->{}({value});\n",
             cpp_setter_name(&property.name)
         ));
         render_jni_boundary_end(out);
@@ -1445,12 +1550,12 @@ fn render_jni_class_method(
     ));
     render_jni_boundary_start(out, &return_type);
     out.push_str(&format!(
-        "        auto* {component_handle_name} = requireHandle<{cpp_type_name}>(env, {raw_handle_name});\n        if ({component_handle_name} == nullptr) {failure_return}\n"
+        "        auto {component_handle_name} = requireHandle<{cpp_type_name}>(env, {raw_handle_name});\n        if (!{component_handle_name}) {failure_return}\n"
     ));
     let arguments =
         render_jni_argument_conversions(out, &method.parameters, failure_return, package);
     let call = format!(
-        "(*{component_handle_name})->{}({})",
+        "{component_handle_name}->{}({})",
         cpp_identifier(&method.name),
         arguments.join(", ")
     );
@@ -1517,7 +1622,7 @@ fn render_jni_dispose(
     ));
     render_jni_boundary_start(out, "void");
     out.push_str(&format!(
-        "        auto* handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (handle == nullptr) return;\n        std::unique_ptr<{cpp_type_name}> instance = std::move(*handle);\n        delete handle;\n"
+        "        auto instance = takeHandle<{cpp_type_name}>(env, rawHandle);\n        if (!instance) return;\n"
     ));
     for event in &interface.events {
         out.push_str(&format!(
@@ -1556,7 +1661,7 @@ fn render_jni_event_setter(
     ));
     render_jni_boundary_start(out, "void");
     out.push_str(&format!(
-        "        auto* handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (handle == nullptr) return;\n"
+        "        auto handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (!handle) return;\n"
     ));
     out.push_str(
         "        jmethodID nexaDispatch = nullptr;\n        std::shared_ptr<JniGlobalReference> nexaCallback;\n",
@@ -1565,7 +1670,7 @@ fn render_jni_event_setter(
         "        if (callback != nullptr) {\n            ScopedLocalRef<jclass> nexaCallbackClass(env, env->GetObjectClass(callback));\n            if (nexaCallbackClass.get() == nullptr) return;\n",
     );
     out.push_str(&format!(
-        "            nexaDispatch = env->GetMethodID(nexaCallbackClass.get(), \"nexaDispatch\", \"({descriptor})V\");\n            if (nexaDispatch == nullptr) return;\n            nexaCallback = std::make_shared<JniGlobalReference>(env, callback);\n            if (nexaCallback->get() == nullptr) return;\n        }}\n        if (callback == nullptr) {{ (*handle)->{setter}({{}}); return; }}\n"
+        "            nexaDispatch = env->GetMethodID(nexaCallbackClass.get(), \"nexaDispatch\", \"({descriptor})V\");\n            if (nexaDispatch == nullptr) return;\n            nexaCallback = std::make_shared<JniGlobalReference>(env, callback);\n            if (nexaCallback->get() == nullptr) return;\n        }}\n        if (callback == nullptr) {{ handle->{setter}({{}}); return; }}\n"
     ));
     let lambda_parameters = event
         .parameters
@@ -1575,7 +1680,7 @@ fn render_jni_event_setter(
         .collect::<Vec<_>>()
         .join(", ");
     out.push_str(&format!(
-        "        (*handle)->{setter}([nexaCallback, nexaDispatch]({lambda_parameters}) noexcept {{\n            try {{\n                ScopedJniEnvironment nexaEnvironment(nexaCallback->vm());\n                JNIEnv* nexaEnv = nexaEnvironment.get();\n                if (nexaEnv == nullptr) return;\n                JNIEnv* env = nexaEnv;\n                ScopedJniLocalFrame nexaLocalFrame(nexaEnv, {});\n                if (!nexaLocalFrame.active()) {{ if (nexaEnv->ExceptionCheck()) nexaEnv->ExceptionClear(); return; }}\n                ScopedLocalRef<jobject> nexaCallbackLocal(nexaEnv, nexaEnv->NewLocalRef(nexaCallback->get()));\n                if (nexaCallbackLocal.get() == nullptr || nexaEnv->ExceptionCheck()) {{ if (nexaEnv->ExceptionCheck()) nexaEnv->ExceptionClear(); return; }}\n                std::array<jvalue, {}> nexaArguments{{}};\n",
+        "        handle->{setter}([nexaCallback, nexaDispatch]({lambda_parameters}) noexcept {{\n            try {{\n                ScopedJniEnvironment nexaEnvironment(nexaCallback->vm());\n                JNIEnv* nexaEnv = nexaEnvironment.get();\n                if (nexaEnv == nullptr) return;\n                JNIEnv* env = nexaEnv;\n                ScopedJniLocalFrame nexaLocalFrame(nexaEnv, {});\n                if (!nexaLocalFrame.active()) {{ if (nexaEnv->ExceptionCheck()) nexaEnv->ExceptionClear(); return; }}\n                ScopedLocalRef<jobject> nexaCallbackLocal(nexaEnv, nexaEnv->NewLocalRef(nexaCallback->get()));\n                if (nexaCallbackLocal.get() == nullptr || nexaEnv->ExceptionCheck()) {{ if (nexaEnv->ExceptionCheck()) nexaEnv->ExceptionClear(); return; }}\n                std::array<jvalue, {}> nexaArguments{{}};\n",
         (event.parameters.len() * 4 + 8).max(16),
         event.parameters.len(),
     ));
@@ -1737,7 +1842,7 @@ fn render_android_jni_named_value_helpers(
             BridgeTypeKind::Enum => {
                 let values_descriptor = format!("()[L{};", class_name);
                 out.push_str(&format!(
-                    "{name} nexaFromJni{name}(JNIEnv* env, jobject raw) {{\n    if (raw == nullptr) {{ throwIllegalState(env, \"non-null Nexa enum was null at the JNI boundary\"); throw std::runtime_error(\"null JNI enum\"); }}\n    ScopedLocalRef<jclass> enumClass(env, env->FindClass(\"{class_name}\"));\n    if (enumClass.get() == nullptr) throw std::runtime_error(\"unable to resolve Kotlin enum class\");\n    jmethodID ordinalMethod = env->GetMethodID(enumClass.get(), \"ordinal\", \"()I\");\n    if (ordinalMethod == nullptr) throw std::runtime_error(\"unable to resolve Kotlin enum ordinal\");\n    const jint ordinal = env->CallIntMethod(raw, ordinalMethod);\n    if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read Kotlin enum ordinal\");\n    if (ordinal < 0 || ordinal >= {}) {{ throwIllegalState(env, \"Kotlin enum ordinal is outside the IDL definition\"); throw std::runtime_error(\"invalid JNI enum ordinal\"); }}\n    return static_cast<{name}>(ordinal);\n}}\n\njobject nexaToJni{name}(JNIEnv* env, const {name}& value) {{\n    const auto ordinal = static_cast<std::uint8_t>(value);\n    if (ordinal >= {}) {{ throwIllegalState(env, \"native enum value is outside the IDL definition\"); return nullptr; }}\n    ScopedLocalRef<jclass> enumClass(env, env->FindClass(\"{class_name}\"));\n    if (enumClass.get() == nullptr) return nullptr;\n    jmethodID valuesMethod = env->GetStaticMethodID(enumClass.get(), \"values\", \"{values_descriptor}\");\n    if (valuesMethod == nullptr) return nullptr;\n    ScopedLocalRef<jobjectArray> values(env, static_cast<jobjectArray>(env->CallStaticObjectMethod(enumClass.get(), valuesMethod)));\n    if (values.get() == nullptr || env->ExceptionCheck()) return nullptr;\n    return env->GetObjectArrayElement(values.get(), static_cast<jsize>(ordinal));\n}}\n\n",
+                    "struct {name}JniCache {{\n    std::mutex mutex;\n    std::atomic<bool> ready{{false}};\n    jclass clazz{{nullptr}};\n    jmethodID ordinalMethod{{nullptr}};\n    jobjectArray values{{nullptr}};\n}};\n\nconst {name}JniCache* ensure{name}JniCache(JNIEnv* env) noexcept {{\n    static {name}JniCache cache{{}};\n    if (cache.ready.load(std::memory_order_acquire)) return &cache;\n    std::lock_guard<std::mutex> lock(cache.mutex);\n    if (cache.ready.load(std::memory_order_relaxed)) return &cache;\n    jclass localClass = env->FindClass(\"{class_name}\");\n    if (localClass == nullptr) return nullptr;\n    jclass globalClass = static_cast<jclass>(env->NewGlobalRef(localClass));\n    env->DeleteLocalRef(localClass);\n    if (globalClass == nullptr) return nullptr;\n    jmethodID ordinalMethod = env->GetMethodID(globalClass, \"ordinal\", \"()I\");\n    jmethodID valuesMethod = env->GetStaticMethodID(globalClass, \"values\", \"{values_descriptor}\");\n    if (ordinalMethod == nullptr || valuesMethod == nullptr || env->ExceptionCheck()) {{\n        env->DeleteGlobalRef(globalClass);\n        return nullptr;\n    }}\n    jobjectArray localValues = static_cast<jobjectArray>(env->CallStaticObjectMethod(globalClass, valuesMethod));\n    if (localValues == nullptr || env->ExceptionCheck()) {{\n        env->DeleteGlobalRef(globalClass);\n        return nullptr;\n    }}\n    jobjectArray globalValues = static_cast<jobjectArray>(env->NewGlobalRef(localValues));\n    env->DeleteLocalRef(localValues);\n    if (globalValues == nullptr) {{\n        env->DeleteGlobalRef(globalClass);\n        return nullptr;\n    }}\n    cache.clazz = globalClass;\n    cache.ordinalMethod = ordinalMethod;\n    cache.values = globalValues;\n    cache.ready.store(true, std::memory_order_release);\n    return &cache;\n}}\n\n{name} nexaFromJni{name}(JNIEnv* env, jobject raw) {{\n    if (raw == nullptr) {{ throwIllegalState(env, \"non-null Nexa enum was null at the JNI boundary\"); throw std::runtime_error(\"null JNI enum\"); }}\n    const auto* cache = ensure{name}JniCache(env);\n    if (cache == nullptr) throw std::runtime_error(\"unable to resolve Kotlin enum class\");\n    const jint ordinal = env->CallIntMethod(raw, cache->ordinalMethod);\n    if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read Kotlin enum ordinal\");\n    if (ordinal < 0 || ordinal >= {}) {{ throwIllegalState(env, \"Kotlin enum ordinal is outside the IDL definition\"); throw std::runtime_error(\"invalid JNI enum ordinal\"); }}\n    return static_cast<{name}>(ordinal);\n}}\n\njobject nexaToJni{name}(JNIEnv* env, const {name}& value) {{\n    const auto ordinal = static_cast<std::uint8_t>(value);\n    if (ordinal >= {}) {{ throwIllegalState(env, \"native enum value is outside the IDL definition\"); return nullptr; }}\n    const auto* cache = ensure{name}JniCache(env);\n    if (cache == nullptr) return nullptr;\n    return env->GetObjectArrayElement(cache->values, static_cast<jsize>(ordinal));\n}}\n\n",
                     ty.cases.len(),
                     ty.cases.len()
                 ));
@@ -1753,24 +1858,42 @@ fn render_android_jni_named_value_helpers(
                     constructor_descriptor = "()V".to_owned();
                 }
                 out.push_str(&format!(
-                    "{name} nexaFromJni{name}(JNIEnv* env, jobject raw) {{\n    if (raw == nullptr) {{ throwIllegalState(env, \"non-null Nexa struct was null at the JNI boundary\"); throw std::runtime_error(\"null JNI struct\"); }}\n    ScopedLocalRef<jclass> valueClass(env, env->FindClass(\"{class_name}\"));\n    if (valueClass.get() == nullptr) throw std::runtime_error(\"unable to resolve Kotlin data class\");\n    {name} result{{}};\n"
+                    "struct {name}JniCache {{\n    std::mutex mutex;\n    std::atomic<bool> ready{{false}};\n    jclass clazz{{nullptr}};\n    jmethodID constructor{{nullptr}};\n"
+                ));
+                for index in 0..ty.fields.len() {
+                    out.push_str(&format!("    jmethodID getter{index}{{nullptr}};\n"));
+                }
+                out.push_str(&format!(
+                    "}};\n\nconst {name}JniCache* ensure{name}JniCache(JNIEnv* env) noexcept {{\n    static {name}JniCache cache{{}};\n    if (cache.ready.load(std::memory_order_acquire)) return &cache;\n    std::lock_guard<std::mutex> lock(cache.mutex);\n    if (cache.ready.load(std::memory_order_relaxed)) return &cache;\n    jclass localClass = env->FindClass(\"{class_name}\");\n    if (localClass == nullptr) return nullptr;\n    jclass globalClass = static_cast<jclass>(env->NewGlobalRef(localClass));\n    env->DeleteLocalRef(localClass);\n    if (globalClass == nullptr) return nullptr;\n    jmethodID constructor = env->GetMethodID(globalClass, \"<init>\", \"{constructor_descriptor}\");\n    if (constructor == nullptr || env->ExceptionCheck()) {{\n        env->DeleteGlobalRef(globalClass);\n        return nullptr;\n    }}\n"
+                ));
+                for (index, field) in ty.fields.iter().enumerate() {
+                    let getter = android_kotlin_getter_name(&field.name);
+                    let signature = android_jni_struct_field_descriptor(&field.ty, package);
+                    out.push_str(&format!(
+                        "    jmethodID getter{index} = env->GetMethodID(globalClass, \"{getter}\", \"(){signature}\");\n    if (getter{index} == nullptr || env->ExceptionCheck()) {{\n        env->DeleteGlobalRef(globalClass);\n        return nullptr;\n    }}\n"
+                    ));
+                }
+                out.push_str("    cache.clazz = globalClass;\n    cache.constructor = constructor;\n");
+                for index in 0..ty.fields.len() {
+                    out.push_str(&format!("    cache.getter{index} = getter{index};\n"));
+                }
+                out.push_str(
+                    "    cache.ready.store(true, std::memory_order_release);\n    return &cache;\n}\n\n",
+                );
+                out.push_str(&format!(
+                    "{name} nexaFromJni{name}(JNIEnv* env, jobject raw) {{\n    if (raw == nullptr) {{ throwIllegalState(env, \"non-null Nexa struct was null at the JNI boundary\"); throw std::runtime_error(\"null JNI struct\"); }}\n    const auto* cache = ensure{name}JniCache(env);\n    if (cache == nullptr) throw std::runtime_error(\"unable to resolve Kotlin data class\");\n    {name} result{{}};\n"
                 ));
                 for (index, field) in ty.fields.iter().enumerate() {
                     let field_name = cpp_identifier(&field.name);
-                    let getter = android_kotlin_getter_name(&field.name);
-                    let signature = android_jni_struct_field_descriptor(&field.ty, package);
                     let jni_type = android_jni_struct_field_type(&field.ty);
                     let method = android_jni_call_method(&jni_type);
-                    out.push_str(&format!(
-                        "    jmethodID getter{index} = env->GetMethodID(valueClass.get(), \"{getter}\", \"(){signature}\");\n    if (getter{index} == nullptr) throw std::runtime_error(\"unable to resolve Kotlin data-class getter\");\n"
-                    ));
                     if android_jni_type_is_reference(&jni_type) {
                         out.push_str(&format!(
-                            "    ScopedLocalRef<jobject> field{index}(env, env->{method}(raw, getter{index}));\n    if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read Kotlin data-class field\");\n"
+                            "    ScopedLocalRef<jobject> field{index}(env, env->{method}(raw, cache->getter{index}));\n    if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read Kotlin data-class field\");\n"
                         ));
                     } else {
                         out.push_str(&format!(
-                            "    const {jni_type} field{index} = env->{method}(raw, getter{index});\n    if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read Kotlin data-class field\");\n"
+                            "    const {jni_type} field{index} = env->{method}(raw, cache->getter{index});\n    if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read Kotlin data-class field\");\n"
                         ));
                     }
                     let conversion = match bridge_strip_optional(&field.ty) {
@@ -1794,7 +1917,7 @@ fn render_android_jni_named_value_helpers(
                 }
                 out.push_str("    return result;\n}\n\n");
                 out.push_str(&format!(
-                    "jobject nexaToJni{name}(JNIEnv* env, const {name}& value) {{\n    ScopedLocalRef<jclass> valueClass(env, env->FindClass(\"{class_name}\"));\n    if (valueClass.get() == nullptr) return nullptr;\n    jmethodID constructor = env->GetMethodID(valueClass.get(), \"<init>\", \"{constructor_descriptor}\");\n    if (constructor == nullptr) return nullptr;\n    std::array<jvalue, {}> arguments{{}};\n",
+                    "jobject nexaToJni{name}(JNIEnv* env, const {name}& value) {{\n    const auto* cache = ensure{name}JniCache(env);\n    if (cache == nullptr) return nullptr;\n    std::array<jvalue, {}> arguments{{}};\n",
                     ty.fields.len()
                 ));
                 for (index, field) in ty.fields.iter().enumerate() {
@@ -1840,7 +1963,7 @@ fn render_android_jni_named_value_helpers(
                         }
                     }
                 }
-                out.push_str("    return env->NewObjectA(valueClass.get(), constructor, arguments.data());\n}\n\n");
+                out.push_str("    return env->NewObjectA(cache->clazz, cache->constructor, arguments.data());\n}\n\n");
             }
             BridgeTypeKind::Error => unreachable!("errors are not Android value types"),
         }
@@ -1904,10 +2027,10 @@ fn render_jni_list_field_to_cpp(
 ) -> String {
     let element_cpp = android_cpp_type(element);
     out.push_str(&format!(
-        "    if (field{field_index}.get() == nullptr) {{ throwIllegalState(env, \"non-null Kotlin list field was null\"); throw std::runtime_error(\"null JNI list field\"); }}\n    ScopedLocalRef<jclass> {local}ListClass(env, env->FindClass(\"java/util/List\"));\n    if ({local}ListClass.get() == nullptr) throw std::runtime_error(\"unable to resolve Kotlin List class\");\n    jmethodID {local}Size = env->GetMethodID({local}ListClass.get(), \"size\", \"()I\");\n    jmethodID {local}Get = env->GetMethodID({local}ListClass.get(), \"get\", \"(I)Ljava/lang/Object;\");\n    if ({local}Size == nullptr || {local}Get == nullptr) throw std::runtime_error(\"unable to resolve Kotlin List accessors\");\n    const jint {local}Length = env->CallIntMethod(field{field_index}.get(), {local}Size);\n    if (env->ExceptionCheck() || {local}Length < 0) throw std::runtime_error(\"unable to read Kotlin List size\");\n    std::vector<{element_cpp}> {local};\n    {local}.reserve(static_cast<std::size_t>({local}Length));\n"
+        "    if (field{field_index}.get() == nullptr) {{ throwIllegalState(env, \"non-null Kotlin list field was null\"); throw std::runtime_error(\"null JNI list field\"); }}\n    const auto* {local}ListCache = ensureListJniCache(env);\n    if ({local}ListCache == nullptr) throw std::runtime_error(\"unable to resolve Kotlin List accessors\");\n    const jint {local}Length = env->CallIntMethod(field{field_index}.get(), {local}ListCache->size);\n    if (env->ExceptionCheck() || {local}Length < 0) throw std::runtime_error(\"unable to read Kotlin List size\");\n    std::vector<{element_cpp}> {local};\n    {local}.reserve(static_cast<std::size_t>({local}Length));\n"
     ));
     out.push_str(&format!(
-        "    for (jint {local}Index = 0; {local}Index < {local}Length; ++{local}Index) {{\n        ScopedLocalRef<jobject> {local}Item(env, env->CallObjectMethod(field{field_index}.get(), {local}Get, {local}Index));\n        if (env->ExceptionCheck() || {local}Item.get() == nullptr) throw std::runtime_error(\"unable to read non-null Kotlin List element\");\n"
+        "    for (jint {local}Index = 0; {local}Index < {local}Length; ++{local}Index) {{\n        ScopedLocalRef<jobject> {local}Item(env, env->CallObjectMethod(field{field_index}.get(), {local}ListCache->get, {local}Index));\n        if (env->ExceptionCheck() || {local}Item.get() == nullptr) throw std::runtime_error(\"unable to read non-null Kotlin List element\");\n"
     ));
     let expression = match element {
         BridgeType::Scalar(BridgeScalar::String) => {
@@ -1966,7 +2089,7 @@ fn render_jni_list_field_to_java(
         return;
     };
     out.push_str(&format!(
-        "        if ({expression}.size() > static_cast<std::size_t>(std::numeric_limits<jint>::max())) throw std::length_error(\"native plugin list is too large for Kotlin\");\n        ScopedLocalRef<jclass> nexaListClass{field_index}(env, env->FindClass(\"java/util/ArrayList\"));\n        if (nexaListClass{field_index}.get() == nullptr) return nullptr;\n        jmethodID nexaListConstructor{field_index} = env->GetMethodID(nexaListClass{field_index}.get(), \"<init>\", \"(I)V\");\n        jmethodID nexaListAdd{field_index} = env->GetMethodID(nexaListClass{field_index}.get(), \"add\", \"(Ljava/lang/Object;)Z\");\n        if (nexaListConstructor{field_index} == nullptr || nexaListAdd{field_index} == nullptr) return nullptr;\n        ScopedLocalRef<jobject> nexaList{field_index}(env, env->NewObject(nexaListClass{field_index}.get(), nexaListConstructor{field_index}, static_cast<jint>({expression}.size())));\n        if (nexaList{field_index}.get() == nullptr) return nullptr;\n"
+        "        if ({expression}.size() > static_cast<std::size_t>(std::numeric_limits<jint>::max())) throw std::length_error(\"native plugin list is too large for Kotlin\");\n        const auto* nexaListCache{field_index} = ensureArrayListJniCache(env);\n        if (nexaListCache{field_index} == nullptr) return nullptr;\n        ScopedLocalRef<jobject> nexaList{field_index}(env, env->NewObject(nexaListCache{field_index}->clazz, nexaListCache{field_index}->constructor, static_cast<jint>({expression}.size())));\n        if (nexaList{field_index}.get() == nullptr) return nullptr;\n"
     ));
     if !matches!(
         element.as_ref(),
@@ -1976,7 +2099,7 @@ fn render_jni_list_field_to_java(
         let boxed = android_boxed_primitive(bridge_type_name(element))
             .expect("validated list primitive field has a boxed JVM carrier");
         out.push_str(&format!(
-            "        ScopedLocalRef<jclass> nexaListElementClass{field_index}(env, env->FindClass(\"{}\"));\n        if (nexaListElementClass{field_index}.get() == nullptr) return nullptr;\n        jmethodID nexaListValueOf{field_index} = env->GetStaticMethodID(nexaListElementClass{field_index}.get(), \"valueOf\", \"{}\");\n        if (nexaListValueOf{field_index} == nullptr) return nullptr;\n",
+            "        static std::atomic<jmethodID> nexaListValueOf{field_index}{{nullptr}};\n        static std::atomic<jclass> nexaListElementClass{field_index}{{nullptr}};\n        static std::mutex nexaListBoxMutex{field_index};\n        jclass nexaBoxClass{field_index} = nexaListElementClass{field_index}.load(std::memory_order_acquire);\n        jmethodID nexaValueOf{field_index} = nexaListValueOf{field_index}.load(std::memory_order_acquire);\n        if (nexaBoxClass{field_index} == nullptr || nexaValueOf{field_index} == nullptr) {{\n            std::lock_guard<std::mutex> boxLock(nexaListBoxMutex{field_index});\n            nexaBoxClass{field_index} = nexaListElementClass{field_index}.load(std::memory_order_relaxed);\n            nexaValueOf{field_index} = nexaListValueOf{field_index}.load(std::memory_order_relaxed);\n            if (nexaBoxClass{field_index} == nullptr || nexaValueOf{field_index} == nullptr) {{\n                ScopedLocalRef<jclass> localBoxClass(env, env->FindClass(\"{}\"));\n                if (localBoxClass.get() == nullptr) return nullptr;\n                jclass globalBoxClass = static_cast<jclass>(env->NewGlobalRef(localBoxClass.get()));\n                if (globalBoxClass == nullptr) return nullptr;\n                jmethodID resolvedValueOf = env->GetStaticMethodID(globalBoxClass, \"valueOf\", \"{}\");\n                if (resolvedValueOf == nullptr || env->ExceptionCheck()) {{ env->DeleteGlobalRef(globalBoxClass); return nullptr; }}\n                nexaBoxClass{field_index} = globalBoxClass;\n                nexaValueOf{field_index} = resolvedValueOf;\n                nexaListElementClass{field_index}.store(globalBoxClass, std::memory_order_release);\n                nexaListValueOf{field_index}.store(resolvedValueOf, std::memory_order_release);\n            }}\n        }}\n",
             boxed.class_name, boxed.value_of_signature
         ));
     }
@@ -2006,7 +2129,7 @@ fn render_jni_list_field_to_java(
                 format!("static_cast<{}>(nexaListValue{field_index})", value.jni)
             };
             format!(
-                "env->CallStaticObjectMethod(nexaListElementClass{field_index}.get(), nexaListValueOf{field_index}, {carrier})"
+                "env->CallStaticObjectMethod(nexaBoxClass{field_index}, nexaValueOf{field_index}, {carrier})"
             )
         }
         _ => {
@@ -2018,7 +2141,7 @@ fn render_jni_list_field_to_java(
         }
     };
     out.push_str(&format!(
-        "            ScopedLocalRef<jobject> nexaListElement{field_index}(env, {conversion});\n            if (nexaListElement{field_index}.get() == nullptr || env->ExceptionCheck()) return nullptr;\n            env->CallBooleanMethod(nexaList{field_index}.get(), nexaListAdd{field_index}, nexaListElement{field_index}.get());\n            if (env->ExceptionCheck()) return nullptr;\n        }}\n        return nexaList{field_index}.release();\n"
+        "            ScopedLocalRef<jobject> nexaListElement{field_index}(env, {conversion});\n            if (nexaListElement{field_index}.get() == nullptr || env->ExceptionCheck()) return nullptr;\n            env->CallBooleanMethod(nexaList{field_index}.get(), nexaListCache{field_index}->add, nexaListElement{field_index}.get());\n            if (env->ExceptionCheck()) return nullptr;\n        }}\n        return nexaList{field_index}.release();\n"
     ));
 }
 
@@ -2860,12 +2983,24 @@ pub(crate) fn render_jni_return(
             "        if (nexaArrayValues.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max())) throw std::length_error(\"native plugin array is too large for JNI\");\n        const auto nexaArrayLength = static_cast<jsize>(nexaArrayValues.size());\n        auto nexaArrayOutput = env->New{}Array(nexaArrayLength);\n        if (nexaArrayOutput == nullptr) return nullptr;\n",
             array.kotlin_array.trim_end_matches("Array"),
         ));
-        out.push_str(&format!(
-            "        if (nexaArrayLength > 0) {{\n            std::vector<{}> nexaArrayCarrier(nexaArrayValues.size());\n            for (jsize index = 0; index < nexaArrayLength; ++index) nexaArrayCarrier[index] = static_cast<{}>(nexaArrayValues[index]);\n            env->{}(nexaArrayOutput, 0, nexaArrayLength, nexaArrayCarrier.data());\n            if (env->ExceptionCheck()) return nullptr;\n        }}\n        return nexaArrayOutput;\n",
-            array.element_jni,
-            array.element_jni,
-            array.set_region,
-        ));
+        let direct_copy = matches!(
+            &**element,
+            BridgeType::Scalar(BridgeScalar::Float32 | BridgeScalar::Float64)
+        );
+        if direct_copy {
+            out.push_str(&format!(
+                "        if (nexaArrayLength > 0) {{\n            static_assert(std::is_same_v<typename std::decay_t<decltype(nexaArrayValues)>::value_type, {}>, \"direct JNI buffer copy requires matching element types\");\n            env->{}(nexaArrayOutput, 0, nexaArrayLength, nexaArrayValues.data());\n            if (env->ExceptionCheck()) return nullptr;\n        }}\n        return nexaArrayOutput;\n",
+                array.element_jni,
+                array.set_region,
+            ));
+        } else {
+            out.push_str(&format!(
+                "        if (nexaArrayLength > 0) {{\n            std::vector<{}> nexaArrayCarrier(nexaArrayValues.size());\n            for (jsize index = 0; index < nexaArrayLength; ++index) nexaArrayCarrier[index] = static_cast<{}>(nexaArrayValues[index]);\n            env->{}(nexaArrayOutput, 0, nexaArrayLength, nexaArrayCarrier.data());\n            if (env->ExceptionCheck()) return nullptr;\n        }}\n        return nexaArrayOutput;\n",
+                array.element_jni,
+                array.element_jni,
+                array.set_region,
+            ));
+        }
         return;
     }
     let Some(scalar) = android_cpp_value(ty) else {

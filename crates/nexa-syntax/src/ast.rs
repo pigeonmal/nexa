@@ -82,6 +82,7 @@ pub struct PluginDecl {
     pub ios_background_modes: Vec<String>,
     pub ios_linker_flags: Vec<String>,
     pub android_permissions: Vec<String>,
+    pub android_optional_native_libraries: Vec<String>,
     pub android_application_metadata: Vec<(String, String)>,
     pub android_firebase_messaging_service: Option<String>,
     /// The generated Android activity opts into PiP for video playback plugins.

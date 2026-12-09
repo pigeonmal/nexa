@@ -1281,6 +1281,7 @@ mod template_generation {
             "android.permission.CAMERA".to_owned(),
             "android.permission.RECORD_AUDIO".to_owned(),
         ];
+        plugin.artifacts.android_optional_native_libraries = vec!["libOpenCL.so".to_owned()];
         let config = ProjectConfig::from_defaults(&[], "Demo").expect("empty project config");
 
         let plist = ios_info_plist("Demo", &config, &[plugin.clone()])
@@ -1296,6 +1297,9 @@ mod template_generation {
                 .expect("Android manifest should generate");
         assert!(manifest.contains("android.permission.CAMERA"));
         assert!(manifest.contains("android.permission.RECORD_AUDIO"));
+        assert!(manifest.contains(
+            r#"<uses-native-library android:name="libOpenCL.so" android:required="false" />"#
+        ));
         assert!(manifest.contains("android:theme=\"@style/NexaAppTheme\""));
     }
 

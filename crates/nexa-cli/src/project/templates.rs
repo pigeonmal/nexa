@@ -1203,6 +1203,17 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
     // `set` above rather than an omission here.
     target_release.merge(&target_common);
     target_debug.merge(&target_common);
+    let mut arc_configurations = [
+        &mut project_release,
+        &mut project_debug,
+        &mut target_release,
+        &mut target_debug,
+    ];
+    BuildSettings::apply_to(
+        &mut arc_configurations,
+        "CLANG_ENABLE_OBJC_ARC",
+        SettingValue::bare("YES"),
+    );
 
     if !cpp_sources.is_empty() {
         let mut include_paths = cpp_sources
@@ -1919,6 +1930,19 @@ pub(super) fn android_manifest_with_widgets(
             )
         })
         .collect::<String>();
+    let optional_native_libraries = plugins
+        .iter()
+        .flat_map(|plugin| &plugin.artifacts.android_optional_native_libraries)
+        .collect::<std::collections::BTreeSet<_>>();
+    let optional_native_libraries_xml = optional_native_libraries
+        .into_iter()
+        .map(|name| {
+            format!(
+                "        <uses-native-library android:name=\"{}\" android:required=\"false\" />\n",
+                xml_escape(name)
+            )
+        })
+        .collect::<String>();
     let mut permissions = std::collections::BTreeSet::new();
     if options.remote {
         permissions.insert("android.permission.INTERNET".to_owned());
@@ -2095,7 +2119,7 @@ pub(super) fn android_manifest_with_widgets(
         })
         .collect::<String>();
     Ok(format!(
-        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n{declared}    <application android:label=\"{}\"{icon_attribute} android:theme=\"{app_theme}\" android:enableOnBackInvokedCallback=\"true\"{large_heap_attribute}>\n        <meta-data android:name=\"dev.nexa.orientationPolicy\" android:value=\"{}\" />\n        <activity android:name=\"{package}.MainActivity\" android:exported=\"true\" android:screenOrientation=\"{orientation_policy}\"{config_changes}{picture_in_picture_attributes} android:windowSoftInputMode=\"adjustNothing\">\n{launcher_filter}{deep_link_filters}        </activity>\n{icon_aliases}{widget_declarations}{media_playback_service_declarations}{firebase_messaging_service_declarations}{application_metadata_xml}    </application>\n</manifest>\n",
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n{declared}    <application android:label=\"{}\"{icon_attribute} android:theme=\"{app_theme}\" android:enableOnBackInvokedCallback=\"true\"{large_heap_attribute}>\n        <meta-data android:name=\"dev.nexa.orientationPolicy\" android:value=\"{}\" />\n        <activity android:name=\"{package}.MainActivity\" android:exported=\"true\" android:screenOrientation=\"{orientation_policy}\"{config_changes}{picture_in_picture_attributes} android:windowSoftInputMode=\"adjustNothing\">\n{launcher_filter}{deep_link_filters}        </activity>\n{icon_aliases}{widget_declarations}{media_playback_service_declarations}{firebase_messaging_service_declarations}{application_metadata_xml}{optional_native_libraries_xml}    </application>\n</manifest>\n",
         xml_escape(&config.display_name),
         xml_escape(&config.orientation),
     ))
@@ -2312,7 +2336,7 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
         ));
     }
     let cpp_native_build = if plugins.iter().any(super::plugins::plugin_has_cpp_sources) {
-        "\n    externalNativeBuild { cmake { path = file(\"src/main/cpp/CMakeLists.txt\"); version = \"3.22.1\" } }"
+        "\n    androidResources { noCompress += listOf(\"tflite\", \"lite\") }\n    externalNativeBuild { cmake { path = file(\"src/main/cpp/CMakeLists.txt\"); version = \"3.22.1\" } }"
     } else {
         ""
     };

@@ -96,6 +96,8 @@ pub struct PlatformManifest {
     pub linker_flags: Vec<String>,
     /// Android manifest permissions required by the plugin.
     pub permissions: Vec<String>,
+    /// Optional Android system libraries exposed to the app linker namespace.
+    pub optional_native_libraries: Vec<String>,
     /// Android `<application>` metadata entries contributed by the plugin.
     /// Values may be literal strings or a complete `${ENV_VAR}` placeholder.
     pub application_metadata: Vec<(String, String)>,
@@ -568,6 +570,11 @@ impl Parser {
                     platform.permissions = self.parse_string_array_field("permissions")?;
                     validate_android_permissions(&platform.permissions)?;
                 }
+                Some("optionalNativeLibraries") if android => {
+                    platform.optional_native_libraries =
+                        self.parse_string_array_field("optionalNativeLibraries")?;
+                    validate_android_native_library_names(&platform.optional_native_libraries)?;
+                }
                 Some("applicationMetadata") if android => {
                     platform.application_metadata = self.parse_application_metadata()?;
                     validate_android_application_metadata(&platform.application_metadata)?;
@@ -902,6 +909,7 @@ impl Parser {
         validate_ios_background_modes(&manifest.ios.background_modes)?;
         validate_ios_linker_flags(&manifest.ios.linker_flags)?;
         validate_android_permissions(&manifest.android.permissions)?;
+        validate_android_native_library_names(&manifest.android.optional_native_libraries)?;
         validate_android_application_metadata(&manifest.android.application_metadata)?;
         if let Some(service) = &manifest.android.firebase_messaging_service {
             validate_android_class_name(service, "Firebase messaging service")?;
@@ -1418,6 +1426,30 @@ fn validate_android_class_name(name: &str, kind: &str) -> Result<(), String> {
         return Err(format!(
             "{kind} name `{name}` must be a fully qualified Java/Kotlin class name"
         ));
+    }
+    Ok(())
+}
+
+fn validate_android_native_library_names(values: &[String]) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for name in values {
+        let valid = name
+            .strip_prefix("lib")
+            .and_then(|name| name.strip_suffix(".so"))
+            .is_some_and(|stem| {
+                !stem.is_empty()
+                    && stem.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+            });
+        if !valid {
+            return Err(format!(
+                "Android native library `{name}` must be a libNAME.so filename"
+            ));
+        }
+        if !names.insert(name) {
+            return Err(format!("Android native library `{name}` is declared twice"));
+        }
     }
     Ok(())
 }

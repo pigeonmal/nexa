@@ -1284,6 +1284,8 @@ fn load_file(
                     .collect();
                 plugin.ios_linker_flags = manifest.ios.linker_flags.clone();
                 plugin.android_permissions = manifest.android.permissions.clone();
+                plugin.android_optional_native_libraries =
+                    manifest.android.optional_native_libraries.clone();
                 plugin.android_application_metadata = manifest.android.application_metadata.clone();
                 plugin.ios_application_delegate = manifest.ios.application_delegate.clone();
                 plugin.android_firebase_messaging_service =

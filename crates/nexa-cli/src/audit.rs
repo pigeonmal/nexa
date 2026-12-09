@@ -496,6 +496,7 @@ mod tests {
                     "Scan a receipt".to_owned(),
                 )],
                 android_permissions: vec!["android.permission.CAMERA".to_owned()],
+                android_optional_native_libraries: vec![],
                 ..PluginArtifacts::default()
             },
         }];

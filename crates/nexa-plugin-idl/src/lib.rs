@@ -60,6 +60,7 @@ pub struct Field {
 pub struct Interface {
     pub name: String,
     pub kind: InterfaceKind,
+    pub threadsafe: bool,
     pub has_content_slot: bool,
     pub constructors: Vec<Constructor>,
     pub methods: Vec<Method>,
@@ -750,7 +751,10 @@ impl Parser {
                 Some("error") => result.types.push(self.parse_error_type()?),
                 Some("interface") => result.interfaces.push(self.parse_interface()?),
                 Some("service") => result.interfaces.push(self.parse_service()?),
-                Some("native") => result.interfaces.push(self.parse_native_declaration()?),
+                Some("threadsafe") => {
+                    result.interfaces.push(self.parse_threadsafe_native_declaration()?)
+                }
+                Some("native") => result.interfaces.push(self.parse_native_declaration(false)?),
                 Some("config") => {
                     if has_config {
                         return self.error("plugin IDL can declare only one `config` block");
@@ -759,7 +763,7 @@ impl Parser {
                     result.config = self.parse_config()?;
                 }
                 _ => return self.error(
-                    "expected `struct`, `enum`, `error`, `interface`, `service`, `native`, or `config`",
+                    "expected `struct`, `enum`, `error`, `interface`, `service`, `threadsafe`, `native`, or `config`",
                 ),
             }
         }
@@ -876,7 +880,7 @@ impl Parser {
         self.expect_identifier("interface")?;
         let name = self.expect_name("interface name")?;
         self.record_documentation(format!("interface:{name}"), documentation);
-        self.parse_interface_body(name, InterfaceKind::Interface)
+        self.parse_interface_body(name, InterfaceKind::Interface, false)
     }
 
     fn parse_service(&mut self) -> Result<Interface, String> {
@@ -884,11 +888,32 @@ impl Parser {
         self.expect_identifier("service")?;
         let name = self.expect_name("service name")?;
         self.record_documentation(format!("interface:{name}"), documentation);
-        self.parse_interface_body(name, InterfaceKind::Service)
+        self.parse_interface_body(name, InterfaceKind::Service, false)
     }
 
-    fn parse_native_declaration(&mut self) -> Result<Interface, String> {
+    fn parse_threadsafe_native_declaration(&mut self) -> Result<Interface, String> {
         let documentation = self.take_documentation();
+        self.expect_identifier("threadsafe")?;
+        let interface = self.parse_native_declaration_with_doc(documentation, true)?;
+        if interface.kind != InterfaceKind::NativeClass {
+            return self.error("`threadsafe` is supported only on `native class` declarations");
+        }
+        if !interface.events.is_empty() {
+            return self.error("`threadsafe native class` declarations cannot declare mutable `event` callbacks");
+        }
+        Ok(interface)
+    }
+
+    fn parse_native_declaration(&mut self, threadsafe: bool) -> Result<Interface, String> {
+        let documentation = self.take_documentation();
+        self.parse_native_declaration_with_doc(documentation, threadsafe)
+    }
+
+    fn parse_native_declaration_with_doc(
+        &mut self,
+        documentation: Option<String>,
+        threadsafe: bool,
+    ) -> Result<Interface, String> {
         self.expect_identifier("native")?;
         let kind = match self.peek_identifier() {
             Some("class") => {
@@ -903,13 +928,14 @@ impl Parser {
         };
         let name = self.expect_name("native declaration name")?;
         self.record_documentation(format!("interface:{name}"), documentation);
-        self.parse_interface_body(name, kind)
+        self.parse_interface_body(name, kind, threadsafe)
     }
 
     fn parse_interface_body(
         &mut self,
         name: String,
         kind: InterfaceKind,
+        threadsafe: bool,
     ) -> Result<Interface, String> {
         self.expect(TokenKind::LeftBrace, "`{`")?;
         let mut constructors = Vec::new();
@@ -946,6 +972,7 @@ impl Parser {
         Ok(Interface {
             name,
             kind,
+            threadsafe,
             has_content_slot,
             constructors,
             methods,
@@ -1458,11 +1485,10 @@ impl Parser {
                     if contains_buffer_view(&parameter.ty)
                         && (parameter.ty.name != "BufferView"
                             || !parameter.ty.arguments.is_empty()
-                            || parameter.ty.optional
-                            || method.is_async)
+                            || parameter.ty.optional)
                     {
                         return Err(format!(
-                            "`BufferView` in method `{}` must be a non-optional direct parameter of a synchronous method",
+                            "`BufferView` in method `{}` must be a non-optional direct parameter consumed before the method returns",
                             method.name
                         ));
                     }
@@ -2071,6 +2097,7 @@ mod tests {
         assert_eq!(idl.types[2].cases[1].parameters[0].ty.name, "String");
         assert_eq!(idl.interfaces[0].kind, InterfaceKind::Service);
         assert_eq!(idl.interfaces[1].kind, InterfaceKind::NativeClass);
+        assert!(!idl.interfaces[1].threadsafe);
         assert_eq!(idl.interfaces[1].constructors.len(), 1);
         assert_eq!(idl.interfaces[1].properties.len(), 2);
         assert_eq!(idl.interfaces[1].events.len(), 1);
@@ -2155,18 +2182,20 @@ mod tests {
     }
 
     #[test]
-    fn buffer_views_are_borrowed_sync_method_inputs_only() {
+    fn buffer_views_are_borrowed_direct_method_inputs_only() {
         let idl = parse("service Decoder { fn decode(frame: BufferView) -> Int32 }")
-            .expect("a sync method may borrow an input frame");
+            .expect("a method may borrow an input frame");
         assert_eq!(
             idl.interfaces[0].methods[0].parameters[0].ty.name,
             "BufferView"
         );
 
+        parse("service Decoder { async fn decode(frame: BufferView) -> Int32 }")
+            .expect("an async method may borrow a frame when the implementation consumes it before returning");
+
         for invalid in [
             "struct Frame { bytes: BufferView }",
             "service Decoder { fn decode(frame: BufferView?) -> Int32 }",
-            "service Decoder { async fn decode(frame: BufferView) -> Int32 }",
             "service Decoder { fn decode() -> BufferView }",
             "native class Decoder { event decoded(frame: BufferView) }",
         ] {

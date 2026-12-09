@@ -34,7 +34,7 @@ pub enum BridgeScalar {
     String,
     Bytes,
     /// A call-scoped, non-owning byte span. Validation permits it only as a
-    /// direct parameter of synchronous methods.
+    /// direct parameter of methods that consume it before returning.
     BufferView,
 }
 
@@ -357,6 +357,7 @@ pub struct BridgeConstructor {
 pub struct BridgeInterface {
     pub name: String,
     pub kind: InterfaceKind,
+    pub threadsafe: bool,
     pub has_content_slot: bool,
     pub constructors: Vec<BridgeConstructor>,
     pub methods: Vec<BridgeMethod>,
@@ -556,11 +557,10 @@ fn check_buffer_view_positions(plan: &BridgePlan) -> Result<(), String> {
             }
             for parameter in &method.parameters {
                 if contains_view(&parameter.ty)
-                    && (parameter.ty != BridgeType::Scalar(BridgeScalar::BufferView)
-                        || method.is_async)
+                    && parameter.ty != BridgeType::Scalar(BridgeScalar::BufferView)
                 {
                     return Err(format!(
-                        "`BufferView` in method `{}.{}` must be a direct parameter of a synchronous method",
+                        "`BufferView` in method `{}.{}` must be a direct parameter consumed before the method returns",
                         interface.name, method.name
                     ));
                 }
@@ -759,6 +759,7 @@ impl<'a> Resolver<'a> {
         Ok(BridgeInterface {
             name: interface.name.clone(),
             kind: interface.kind,
+            threadsafe: interface.threadsafe,
             has_content_slot: interface.has_content_slot,
             constructors,
             methods,

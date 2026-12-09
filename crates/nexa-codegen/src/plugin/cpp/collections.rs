@@ -212,10 +212,7 @@ pub(crate) fn swift_cpp_array_argument_expression(
     context: &SwiftAdapterContext<'_>,
 ) -> String {
     let SwiftAdapterContext {
-        plan,
-        namespace,
-        byte_buffer_type,
-        ..
+        plan, namespace, ..
     } = context;
     let BridgeType::Array(element) = bridge_strip_optional(ty) else {
         return format!(
@@ -237,7 +234,7 @@ pub(crate) fn swift_cpp_array_argument_expression(
         match bridge_type_name(element) {
             "Bool" => format!("{value}.map {{ UInt8($0 ? 1 : 0) }}"),
             "String" => format!("{value}.map {{ std.string($0) }}"),
-            "Bytes" => format!("{value}.map {{ {byte_buffer_type}($0) }}"),
+            "Bytes" => format!("{value}.map {{ nexaSwiftToCppBytes($0) }}"),
             _ if swift_cpp_named_value_type(plan, element).is_some() => format!(
                 "{value}.map {{ nexaSwiftToCpp{}($0) }}",
                 cpp_identifier(bridge_type_name(element))
@@ -253,14 +250,10 @@ pub(crate) fn swift_cpp_map_value_argument(
     value: &str,
     context: &SwiftAdapterContext<'_>,
 ) -> String {
-    let SwiftAdapterContext {
-        plan,
-        byte_buffer_type,
-        ..
-    } = context;
+    let SwiftAdapterContext { plan, .. } = context;
     match bridge_type_name(ty) {
         "String" => format!("std.string({value})"),
-        "Bytes" => format!("{byte_buffer_type}({value})"),
+        "Bytes" => format!("nexaSwiftToCppBytes({value})"),
         _ if swift_cpp_named_value_type(plan, ty).is_some() => {
             format!(
                 "nexaSwiftToCpp{}({value})",
@@ -282,7 +275,7 @@ pub(crate) fn swift_cpp_result_expression(
     if ty.is_optional() {
         let converted = match bridge_type_name(ty) {
             "String" => "String($0)",
-            "Bytes" => "Data($0)",
+            "Bytes" => "nexaSwiftFromCppBytes($0)",
             _ if swift_cpp_named_value_type(plan, ty).is_some() => {
                 return format!(
                     "Optional(fromCxx: {call}).map {{ nexaSwiftFromCpp{}($0) }}",
@@ -312,7 +305,7 @@ pub(crate) fn swift_cpp_result_expression(
                 )
             }
             "String" => format!("String({call})"),
-            "Bytes" => format!("Data({call})"),
+            "Bytes" => format!("nexaSwiftFromCppBytes({call})"),
             "Array" if swift_cpp_nested_array_supported(ty) => {
                 swift_cpp_array_result_expression(ty, call, context)
             }
@@ -327,7 +320,7 @@ pub(crate) fn swift_cpp_result_expression(
                 match bridge_type_name(element) {
                     "Bool" => format!("{copied}.map {{ $0 != 0 }}"),
                     "String" => format!("{copied}.map {{ String($0) }}"),
-                    "Bytes" => format!("{copied}.map {{ Data($0) }}"),
+                    "Bytes" => format!("{copied}.map {{ nexaSwiftFromCppBytes($0) }}"),
                     _ if swift_cpp_named_value_type(plan, element).is_some() => format!(
                         "{copied}.map {{ nexaSwiftFromCpp{}($0) }}",
                         cpp_identifier(bridge_type_name(element))
@@ -345,7 +338,7 @@ pub(crate) fn swift_cpp_result_expression(
                 );
                 let converted = match bridge_type_name(element) {
                     "Bool" => format!("{copied}.map {{ $0 != 0 }}"),
-                    "Bytes" => format!("{copied}.map {{ Data($0) }}"),
+                    "Bytes" => format!("{copied}.map {{ nexaSwiftFromCppBytes($0) }}"),
                     _ if swift_cpp_named_value_type(plan, element).is_some() => format!(
                         "{copied}.map {{ nexaSwiftFromCpp{}($0) }}",
                         cpp_identifier(bridge_type_name(element))
@@ -385,7 +378,7 @@ fn swift_cpp_array_result_expression(
         match bridge_type_name(element) {
             "Bool" => format!("{copied}.map {{ $0 != 0 }}"),
             "String" => format!("{copied}.map {{ String($0) }}"),
-            "Bytes" => format!("{copied}.map {{ Data($0) }}"),
+            "Bytes" => format!("{copied}.map {{ nexaSwiftFromCppBytes($0) }}"),
             _ if swift_cpp_named_value_type(plan, element).is_some() => format!(
                 "{copied}.map {{ nexaSwiftFromCpp{}($0) }}",
                 cpp_identifier(bridge_type_name(element))
@@ -398,7 +391,7 @@ fn swift_cpp_array_result_expression(
 fn swift_cpp_map_key_result(ty: &BridgeType, value: &str) -> String {
     match bridge_type_name(ty) {
         "String" => format!("String({value})"),
-        "Bytes" => format!("Data({value})"),
+        "Bytes" => format!("nexaSwiftFromCppBytes({value})"),
         _ => value.to_owned(),
     }
 }

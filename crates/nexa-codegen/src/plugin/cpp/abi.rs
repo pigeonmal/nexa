@@ -32,7 +32,7 @@ pub fn render(plan: &BridgePlan, plugin_id: &str) -> String {
     );
     out.push_str(&format!("namespace {} {{\n\n", cpp_namespace(plugin_id)));
     render_forward_declarations(&mut out, plan);
-    out.push_str("namespace nexa_buffer_view {\nstruct BufferView {\n    const std::uint8_t* data;\n    std::size_t size;\n};\n\ninline BufferView make(const std::uint8_t* data, std::size_t size) noexcept {\n    return BufferView{data, size};\n}\n} // namespace nexa_buffer_view\n\n");
+    out.push_str("namespace nexa_buffer_view {\nstruct BufferView {\n    const std::uint8_t* data;\n    std::size_t size;\n};\n\ninline BufferView make(const std::uint8_t* data, std::size_t size) noexcept {\n    return BufferView{data, size};\n}\n\ninline std::vector<std::uint8_t> copyToVector(const std::uint8_t* data, std::size_t size) {\n    if (data == nullptr || size == 0) {\n        return {};\n    }\n    return std::vector<std::uint8_t>(data, data + size);\n}\n\ninline BufferView viewVector(const std::vector<std::uint8_t>& value) noexcept {\n    return BufferView{value.data(), value.size()};\n}\n} // namespace nexa_buffer_view\n\n");
     if plan.interfaces.iter().any(|interface| {
         interface.kind == InterfaceKind::NativeClass && !interface.events.is_empty()
     }) {
