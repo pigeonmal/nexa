@@ -514,15 +514,21 @@ fn arrays_with_nested_set_facades(plan: &BridgePlan) -> Vec<BridgeType> {
 /// as the equivalent `Array` shape; every other shape is skipped, and plan
 /// validation has already proven each visited array is adapter-supported.
 fn for_each_array_shape(plan: &BridgePlan, visit: &mut impl FnMut(&BridgeType)) {
+    let mut visit_shape = |ty: &BridgeType| match ty {
+        BridgeType::Set(element) if swift_cpp_supported_set(ty) => {
+            visit(&BridgeType::Array(element.clone()))
+        }
+        BridgeType::Array(_) => visit(ty),
+        _ => {}
+    };
     for_each_value_type(plan, &mut |root| {
-        walk_type(root, Order::OuterFirst, &mut |ty| match ty {
-            BridgeType::Set(element) if swift_cpp_supported_set(ty) => {
-                visit(&BridgeType::Array(element.clone()))
-            }
-            BridgeType::Array(_) => visit(ty),
-            _ => {}
-        })
+        walk_type(root, Order::OuterFirst, &mut visit_shape);
     });
+    for named in &plan.types {
+        for field in &named.fields {
+            walk_type(&field.ty, Order::OuterFirst, &mut visit_shape);
+        }
+    }
 }
 
 fn render_swift_array_conversion_adapters(
