@@ -590,12 +590,12 @@ fn multipart_upload_generates_native_streaming_calls() {
                     maxResponseBytes: 1048576,
                     certificatePins: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
                 )).statusCode
-                let downloaded: Bool = await Network.download(
+                let downloaded = await Network.download(
                     url: "https://example.com/receipt.pdf",
                     destinationPath: "/tmp/receipt.pdf",
                     maxResponseBytes: 1048576
                 )
-                if downloaded { statusCode = 1 } else { statusCode = 0 }
+                statusCode = downloaded.statusCode
             } catch {
                 statusCode = -1
             }

@@ -9330,7 +9330,7 @@ mod tests {
 
         let swift = generate(&module);
         assert!(swift.contains("enum NexaAppError: Int, Error {"));
-        assert!(swift.contains("Result<Int32, NexaAppError>"));
+        assert!(swift.contains("NexaResult<Int32, NexaAppError>"));
         assert!(swift.contains(".success(42)"));
         assert!(swift.contains("try nexa_fn_fetchCode().get()"));
     }

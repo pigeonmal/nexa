@@ -647,6 +647,7 @@ pub enum Expr {
     NetworkDownload {
         destination: Box<Expr>,
         request: Box<NetworkRequest>,
+        append_on_206: Box<Expr>,
     },
     /// Validated `Path.join` call.
     PathJoin {
@@ -830,6 +831,7 @@ pub enum CollectionUtilityKind {
     Reverse,
     Slice,
     Take,
+    Appending,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

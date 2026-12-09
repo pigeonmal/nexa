@@ -249,9 +249,26 @@ fn fingerprint_plugins(
                         plugin_roots,
                     )?;
                 }
-                for input in manifest.cpp.sources.iter().chain(&manifest.cpp.headers) {
+                for input in manifest
+                    .cpp
+                    .sources
+                    .iter()
+                    .chain(&manifest.cpp.headers)
+                    .chain(&manifest.ios.objective_cpp_sources)
+                    .chain(&manifest.android.cpp_sources)
+                {
                     fingerprint_declared_pattern(
                         &declared.join(input),
+                        include_plugin_sources,
+                        visited,
+                        hasher,
+                        plugin_roots,
+                    )?;
+                }
+                if let Some(fragment) = &manifest.android.cpp_cmake {
+                    fingerprint_file(
+                        &declared.join(fragment),
+                        false,
                         include_plugin_sources,
                         visited,
                         hasher,

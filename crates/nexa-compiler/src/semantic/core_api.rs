@@ -454,11 +454,11 @@ pub const CORE_APIS: &[CoreApiDefinition] = &[
     ),
     api!(
         "Network.download",
-        Bool,
+        NetworkResponse,
         true,
         true,
         Network,
-        "Downloads to temporary storage and replaces the destination only for a 2xx response; other HTTP statuses throw and preserve the destination. `timeoutSeconds` is measured in seconds. `cachePolicy` defaults to `Default` (honor HTTP cache headers); `Reload` skips the local cache; `CacheOnly` uses a cached response without contacting the server and fails on a cache miss.",
+        "Streams the response to `destinationPath` and returns status and headers for inspection. Partial bytes remain on transfer failure; set `appendOn206` when a `206 Partial Content` response should append to the existing file. HTTP error statuses are returned rather than thrown. `timeoutSeconds` is measured in seconds. `cachePolicy` defaults to `Reload`.",
         [
             arg!("url", String),
             arg!("destinationPath", String),
@@ -469,12 +469,13 @@ pub const CORE_APIS: &[CoreApiDefinition] = &[
             arg!(
                 "cachePolicy",
                 String,
-                String("Default"),
+                String("Reload"),
                 values(NETWORK_CACHE_POLICIES)
             ),
-            arg!("followRedirects", Bool, Bool(true)),
+            arg!("followRedirects", Bool, Bool(false)),
             arg!("maxResponseBytes", Int64, Number("67108864")),
             arg!("certificatePins", StringSet, EmptySet),
+            arg!("appendOn206", Bool, Bool(false)),
         ]
     ),
     api!(

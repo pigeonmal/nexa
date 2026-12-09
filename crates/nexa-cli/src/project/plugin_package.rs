@@ -32,8 +32,19 @@ pub struct PluginArtifacts {
     pub ios_sources: Vec<String>,
     /// Absolute Swift sources declared safe for app-extension targets.
     pub ios_extension_sources: Vec<String>,
+    /// Absolute Objective-C++ source globs declared by the iOS plugin manifest.
+    pub ios_objective_cpp_sources: Vec<String>,
     /// Absolute conventional Android source roots/globs.
     pub android_sources: Vec<String>,
+    /// Absolute Android-specific C++ source globs.
+    pub android_cpp_sources: Vec<String>,
+    /// Absolute Android CMake fragment.
+    pub android_cpp_cmake: Option<String>,
+    /// Fully qualified C++ function called from generated Android JNI_OnLoad.
+    pub android_jni_initialize: Option<String>,
+    /// App config JSON selectors whose referenced files are bundled per platform.
+    pub ios_app_resources_from: Vec<String>,
+    pub android_app_resources_from: Vec<String>,
     /// Absolute optional C++ implementation source globs.
     pub cpp_sources: Vec<String>,
     /// Absolute optional C++ header globs.
@@ -78,7 +89,13 @@ impl PluginPackage {
         let artifacts = PluginArtifacts {
             ios_sources: decl.ios_sources.clone(),
             ios_extension_sources: decl.ios_extension_sources.clone(),
+            ios_objective_cpp_sources: decl.ios_objective_cpp_sources.clone(),
             android_sources: decl.android_sources.clone(),
+            android_cpp_sources: decl.android_cpp_sources.clone(),
+            android_cpp_cmake: decl.android_cpp_cmake.clone(),
+            android_jni_initialize: decl.android_jni_initialize.clone(),
+            ios_app_resources_from: decl.ios_app_resources_from.clone(),
+            android_app_resources_from: decl.android_app_resources_from.clone(),
             cpp_sources: decl.cpp_sources.clone(),
             cpp_headers: decl.cpp_headers.clone(),
             cpp_standard: decl.cpp_standard,
@@ -154,7 +171,16 @@ impl PluginPackage {
         let artifacts = PluginArtifacts {
             ios_sources: absolute_paths(&manifest.ios.sources),
             ios_extension_sources: absolute_paths(&manifest.ios.extension_sources),
+            ios_objective_cpp_sources: absolute_paths(&manifest.ios.objective_cpp_sources),
             android_sources: absolute_paths(&manifest.android.sources),
+            android_cpp_sources: absolute_paths(&manifest.android.cpp_sources),
+            android_cpp_cmake: manifest
+                .android
+                .cpp_cmake
+                .map(|path| root.join(path).display().to_string()),
+            android_jni_initialize: manifest.android.jni_initialize,
+            ios_app_resources_from: manifest.ios.app_resources_from,
+            android_app_resources_from: manifest.android.app_resources_from,
             cpp_sources: absolute_paths(&manifest.cpp.sources),
             cpp_headers: absolute_paths(&manifest.cpp.headers),
             cpp_standard: manifest.cpp.standard,
@@ -285,7 +311,13 @@ mod tests {
             assets_path: None,
             ios_sources: vec![format!("/{namespace}/ios")],
             ios_extension_sources: vec![format!("/{namespace}/ios/WidgetSafe.swift")],
+            ios_objective_cpp_sources: Vec::new(),
             android_sources: Vec::new(),
+            android_cpp_sources: Vec::new(),
+            android_cpp_cmake: None,
+            android_jni_initialize: None,
+            ios_app_resources_from: Vec::new(),
+            android_app_resources_from: Vec::new(),
             cpp_sources: vec![format!("/{namespace}/cpp/**")],
             cpp_headers: Vec::new(),
             cpp_standard: Some(20),

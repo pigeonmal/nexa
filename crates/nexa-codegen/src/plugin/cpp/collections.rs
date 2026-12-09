@@ -328,6 +328,10 @@ pub(crate) fn swift_cpp_result_expression(
                     "Bool" => format!("{copied}.map {{ $0 != 0 }}"),
                     "String" => format!("{copied}.map {{ String($0) }}"),
                     "Bytes" => format!("{copied}.map {{ Data($0) }}"),
+                    _ if swift_cpp_named_value_type(plan, element).is_some() => format!(
+                        "{copied}.map {{ nexaSwiftFromCpp{}($0) }}",
+                        cpp_identifier(bridge_type_name(element))
+                    ),
                     _ => copied,
                 }
             }
@@ -342,6 +346,10 @@ pub(crate) fn swift_cpp_result_expression(
                 let converted = match bridge_type_name(element) {
                     "Bool" => format!("{copied}.map {{ $0 != 0 }}"),
                     "Bytes" => format!("{copied}.map {{ Data($0) }}"),
+                    _ if swift_cpp_named_value_type(plan, element).is_some() => format!(
+                        "{copied}.map {{ nexaSwiftFromCpp{}($0) }}",
+                        cpp_identifier(bridge_type_name(element))
+                    ),
                     _ => copied,
                 };
                 format!("Set({converted})")

@@ -58,6 +58,16 @@ pub struct PlatformManifest {
     /// targets. This is an explicit subset/selection, separate from app
     /// sources because extension targets have stricter API availability.
     pub extension_sources: Vec<String>,
+    /// Objective-C++ implementation sources compiled into the iOS host.
+    pub objective_cpp_sources: Vec<String>,
+    /// C++ implementation sources compiled into the Android host.
+    pub cpp_sources: Vec<String>,
+    /// Optional Android CMake fragment included after the generated plugin target.
+    pub cpp_cmake: Option<String>,
+    /// Optional C++ initializer called by Nexa's single generated JNI_OnLoad.
+    pub jni_initialize: Option<String>,
+    /// JSON config paths whose app-owned files are staged with the native host.
+    pub app_resources_from: Vec<String>,
     /// iOS system frameworks linked by the generated Xcode target.
     pub frameworks: Vec<String>,
     /// Local iOS XCFramework bundles copied into the generated Xcode project.
@@ -464,6 +474,29 @@ impl Parser {
                     platform.min_sdk = Some(self.parse_u32_field("minSdk")?)
                 }
                 Some("sources") => platform.sources = self.parse_string_array_field("sources")?,
+                Some("objectiveCppSources") if !android => {
+                    platform.objective_cpp_sources =
+                        self.parse_string_array_field("objectiveCppSources")?;
+                    validate_unique_paths(&platform.objective_cpp_sources, "iOS Objective-C++ source")?;
+                }
+                Some("cppSources") if android => {
+                    platform.cpp_sources = self.parse_string_array_field("cppSources")?;
+                    validate_unique_paths(&platform.cpp_sources, "Android C++ source")?;
+                }
+                Some("cppCmake") if android => {
+                    let path = self.parse_string_field("cppCmake")?;
+                    validate_relative_path(&path)?;
+                    platform.cpp_cmake = Some(path);
+                }
+                Some("jniInitialize") if android => {
+                    let symbol = self.parse_string_field("jniInitialize")?;
+                    validate_cpp_function_symbol(&symbol)?;
+                    platform.jni_initialize = Some(symbol);
+                }
+                Some("appResourcesFrom") => {
+                    platform.app_resources_from = self.parse_string_array_field("appResourcesFrom")?;
+                    validate_resource_selectors(&platform.app_resources_from)?;
+                }
                 Some("extensionSources") if !android => {
                     platform.extension_sources =
                         self.parse_string_array_field("extensionSources")?;
@@ -837,7 +870,10 @@ impl Parser {
             .chain(manifest.assets.iter())
             .chain(manifest.ios.sources.iter())
             .chain(manifest.ios.extension_sources.iter())
+            .chain(manifest.ios.objective_cpp_sources.iter())
             .chain(manifest.android.sources.iter())
+            .chain(manifest.android.cpp_sources.iter())
+            .chain(manifest.android.cpp_cmake.iter())
             .chain(manifest.cpp.sources.iter())
             .chain(manifest.cpp.headers.iter())
             .chain(manifest.ios.xcframeworks.iter())
@@ -848,6 +884,9 @@ impl Parser {
             .chain(manifest.android.proguard_rules.iter())
         {
             validate_relative_path(path)?;
+        }
+        if let Some(symbol) = &manifest.android.jni_initialize {
+            validate_cpp_function_symbol(symbol)?;
         }
         if let Some(version) = &manifest.ios.min_version {
             validate_numeric_version(version, "iOS minVersion", 2, 3)?;
@@ -873,7 +912,11 @@ impl Parser {
         validate_native_artifacts(&manifest.ios.xcframeworks, "iOS XCFramework", "xcframework")?;
         validate_native_artifacts(&manifest.android.aars, "Android AAR", "aar")?;
         validate_unique_paths(&manifest.ios.resources, "iOS platform resource")?;
+        validate_resource_selectors(&manifest.ios.app_resources_from)?;
+        validate_resource_selectors(&manifest.android.app_resources_from)?;
         validate_unique_paths(&manifest.ios.extension_sources, "iOS extension source")?;
+        validate_unique_paths(&manifest.ios.objective_cpp_sources, "iOS Objective-C++ source")?;
+        validate_unique_paths(&manifest.android.cpp_sources, "Android C++ source")?;
         validate_unique_paths(&manifest.android.resources, "Android platform resource")?;
         validate_unique_paths(&manifest.cpp.sources, "C++ source")?;
         validate_unique_paths(&manifest.cpp.headers, "C++ header")?;
@@ -1101,6 +1144,44 @@ fn validate_unique_paths(paths: &[String], kind: &str) -> Result<(), String> {
         }
         if !seen.insert(path) {
             return Err(format!("{kind} `{path}` is declared more than once"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cpp_function_symbol(symbol: &str) -> Result<(), String> {
+    let valid_identifier = |value: &str| {
+        let mut characters = value.chars();
+        characters
+            .next()
+            .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+            && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
+    };
+    if symbol
+        .split("::")
+        .all(valid_identifier)
+        && symbol.contains("::")
+    {
+        Ok(())
+    } else {
+        Err("Android `jniInitialize` must be a fully qualified C++ function name".to_owned())
+    }
+}
+
+fn validate_resource_selectors(selectors: &[String]) -> Result<(), String> {
+    validate_unique_paths(selectors, "app resource selector")?;
+    for selector in selectors {
+        let valid = selector.split('.').all(|segment| {
+            segment == "*"
+                || (!segment.is_empty()
+                    && segment.chars().all(|character| {
+                        character == '_' || character == '-' || character.is_ascii_alphanumeric()
+                    }))
+        }) && selector.contains('.');
+        if !valid {
+            return Err(format!(
+                "app resource selector `{selector}` must use `configOption.json.path` syntax"
+            ));
         }
     }
     Ok(())

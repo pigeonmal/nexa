@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use nexa_ir::{Widget, WidgetFamily};
 use nexa_plugin_idl::manifest::{EntitlementValue, SwiftPackage};
+use nexa_syntax::ast::ConfigValue;
 
 use crate::config;
 
@@ -355,7 +356,7 @@ fn ios_entitlements_for_environment(
     aps_environment: Option<&str>,
 ) -> Result<Option<String>, String> {
     let mut values = std::collections::BTreeMap::<String, EntitlementValue>::new();
-    let mut owners = std::collections::HashMap::<String, &str>::new();
+    let mut owners = std::collections::HashMap::<String, String>::new();
     for plugin in plugins {
         for (key, value) in &plugin.artifacts.ios_entitlements {
             if let Some(existing) = values.get(key)
@@ -363,13 +364,27 @@ fn ios_entitlements_for_environment(
             {
                 return Err(format!(
                     "plugins `{}` and `{}` declare conflicting values for iOS entitlement `{key}`",
-                    owners.get(key).copied().unwrap_or("<unknown>"),
+                    owners.get(key).map(String::as_str).unwrap_or("<unknown>"),
                     plugin.namespace
                 ));
             }
             values.entry(key.clone()).or_insert_with(|| value.clone());
-            owners.entry(key.clone()).or_insert(&plugin.namespace);
+            owners
+                .entry(key.clone())
+                .or_insert_with(|| plugin.namespace.clone());
         }
+    }
+    for (key, value, namespace) in configured_app_attest_entitlements(config)? {
+        if let Some(existing) = values.get(&key)
+            && existing != &value
+        {
+            return Err(format!(
+                "plugin `{namespace}` config conflicts with `{}` for iOS entitlement `{key}`",
+                owners.get(&key).map(String::as_str).unwrap_or("<unknown>")
+            ));
+        }
+        values.entry(key.clone()).or_insert(value);
+        owners.entry(key).or_insert(namespace);
     }
     if let Some(identifier) = &config.ios_app_group_identifier {
         let key = "com.apple.security.application-groups";
@@ -390,7 +405,7 @@ fn ios_entitlements_for_environment(
                     key.to_owned(),
                     EntitlementValue::Strings(vec![identifier.clone()]),
                 );
-                owners.insert(key.to_owned(), "app config");
+                owners.insert(key.to_owned(), "app config".to_owned());
             }
         }
     }
@@ -458,6 +473,64 @@ fn ios_entitlements_for_environment(
     Ok(Some(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>{entries}</dict></plist>\n"
     )))
+}
+
+fn configured_app_attest_entitlements(
+    config: &ProjectConfig,
+) -> Result<Vec<(String, EntitlementValue, String)>, String> {
+    let mut entitlements = Vec::new();
+    for plugin in config.plugins() {
+        let Some(environment_option) = plugin
+            .options
+            .iter()
+            .find(|option| option.name == "iosAppAttestEnvironment")
+        else {
+            continue;
+        };
+        let ConfigValue::String(environment) = &environment_option.value else {
+            continue;
+        };
+        if !matches!(environment.as_str(), "development" | "production") {
+            return Err(format!(
+                "plugin `{}` option `iosAppAttestEnvironment` must be `development` or `production` (found `{environment}`)",
+                plugin.namespace
+            ));
+        }
+        let Some(server_option) = plugin
+            .options
+            .iter()
+            .find(|option| option.name == "modelServerConfigJson")
+        else {
+            continue;
+        };
+        let ConfigValue::String(server_json) = &server_option.value else {
+            continue;
+        };
+        let root: serde_json::Value = serde_json::from_str(server_json).map_err(|error| {
+            format!(
+                "plugin `{}` option `modelServerConfigJson` must contain valid JSON: {error}",
+                plugin.namespace
+            )
+        })?;
+        let Some(server) = root.get("server") else {
+            continue;
+        };
+        if server.is_null() {
+            continue;
+        }
+        if !server.is_object() {
+            return Err(format!(
+                "plugin `{}` option `modelServerConfigJson.server` must be an object",
+                plugin.namespace
+            ));
+        }
+        entitlements.push((
+            "com.apple.developer.devicecheck.appattest-environment".to_owned(),
+            EntitlementValue::String(environment.clone()),
+            plugin.namespace.clone(),
+        ));
+    }
+    Ok(entitlements)
 }
 
 fn merge_swift_packages(plugins: &[PluginPackage]) -> Result<Vec<SwiftPackage>, String> {
@@ -552,10 +625,7 @@ pub(super) fn minimum_ios_version(
             minimum = parts;
         }
     }
-    if plugins
-        .iter()
-        .any(|plugin| !plugin.artifacts.cpp_sources.is_empty())
-    {
+    if plugins.iter().any(super::plugins::plugin_has_cpp_sources) {
         let cpp_interop_minimum = [16, 4];
         let width = minimum.len().max(cpp_interop_minimum.len());
         let greater = (0..width)
@@ -1049,14 +1119,7 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
             .iter()
             .any(|(key, _)| key == "aps-environment")
     });
-    let has_code_sign_entitlements = config.ios_app_group_identifier.is_some()
-        || plugins
-            .iter()
-            .any(|plugin| !plugin.artifacts.ios_entitlements.is_empty())
-        || config
-            .deep_links
-            .iter()
-            .any(|value| value.starts_with("https://"));
+    let has_code_sign_entitlements = ios_entitlements(config, plugins)?.is_some();
     if has_code_sign_entitlements && !has_aps_environment {
         target_common.set(
             "CODE_SIGN_ENTITLEMENTS",
@@ -1148,7 +1211,7 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect::<std::collections::BTreeSet<_>>();
         for (index, plugin) in plugins.iter().enumerate() {
-            if plugin.artifacts.cpp_sources.is_empty() {
+            if !super::plugins::plugin_has_cpp_sources(plugin) {
                 continue;
             }
             include_paths.extend(super::plugins::cpp_header_include_roots(plugin, index)?);
@@ -1484,7 +1547,11 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
         pbx.insert(
             file_id.clone(),
             file_reference_object(
-                "sourcecode.cpp.cpp",
+                if source.ends_with(".mm") {
+                    "sourcecode.cpp.objcpp"
+                } else {
+                    "sourcecode.cpp.cpp"
+                },
                 &pbx_quote(&format!("NexaPluginCpp/{source}")),
                 "\"<group>\"",
                 None,
@@ -2244,10 +2311,7 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
             config.android_target_sdk
         ));
     }
-    let cpp_native_build = if plugins
-        .iter()
-        .any(|plugin| !plugin.artifacts.cpp_sources.is_empty())
-    {
+    let cpp_native_build = if plugins.iter().any(super::plugins::plugin_has_cpp_sources) {
         "\n    externalNativeBuild { cmake { path = file(\"src/main/cpp/CMakeLists.txt\"); version = \"3.22.1\" } }"
     } else {
         ""

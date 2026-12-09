@@ -1221,8 +1221,21 @@ fn load_file(
                     resolve_manifest_sources(&declared_path, &manifest.ios.sources);
                 plugin.ios_extension_sources =
                     resolve_manifest_sources(&declared_path, &manifest.ios.extension_sources);
+                plugin.ios_objective_cpp_sources =
+                    resolve_manifest_sources(&declared_path, &manifest.ios.objective_cpp_sources);
                 plugin.android_sources =
                     resolve_manifest_sources(&declared_path, &manifest.android.sources);
+                plugin.android_cpp_sources =
+                    resolve_manifest_sources(&declared_path, &manifest.android.cpp_sources);
+                plugin.android_cpp_cmake = manifest
+                    .android
+                    .cpp_cmake
+                    .as_ref()
+                    .map(|path| declared_path.join(path).display().to_string());
+                plugin.android_jni_initialize = manifest.android.jni_initialize.clone();
+                plugin.ios_app_resources_from = manifest.ios.app_resources_from.clone();
+                plugin.android_app_resources_from =
+                    manifest.android.app_resources_from.clone();
                 plugin.cpp_sources =
                     resolve_manifest_sources(&declared_path, &manifest.cpp.sources);
                 plugin.cpp_headers =

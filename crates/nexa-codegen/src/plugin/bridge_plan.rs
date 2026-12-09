@@ -1582,15 +1582,12 @@ fn swift_cpp_error_payload_supported(ty: &BridgeType) -> bool {
 /// through the value table, optional collections are rejected, and
 /// optional named values fail the named-declaration rule.
 fn android_member_supported(plan: &BridgePlan, ty: &BridgeType, allow_void: bool) -> bool {
-    let named_scalar = android_named_supported(plan, ty).is_some();
-    let collections_with_named = !named_scalar && android_contains_named(plan, ty);
     let named_ok = !android_requires_named(ty)
         || android_named_supported(plan, ty).is_some_and(|named| {
             !ty.is_optional() && android_named_declaration_supported(plan, named)
         });
     android_cpp_type_supported(plan, ty)
         && named_ok
-        && !collections_with_named
         && (allow_void || !android_cpp_is_void(ty))
 }
 
@@ -1638,40 +1635,38 @@ fn android_named_supported<'p>(
 fn android_named_declaration_supported(plan: &BridgePlan, named: &BridgeNamedType) -> bool {
     match named.kind {
         BridgeTypeKind::Enum => !named.cases.is_empty() && named.cases.len() <= 256,
-        BridgeTypeKind::Struct => named.fields.iter().all(|field| {
-            if android_scalar_supported(&field.ty) && !field.ty.is_optional() {
-                return true;
-            }
-            !field.ty.is_optional()
-                && android_named_supported(plan, &field.ty)
-                    .is_some_and(|nested| android_named_declaration_supported(plan, nested))
-        }),
+        BridgeTypeKind::Struct => named
+            .fields
+            .iter()
+            .all(|field| android_named_field_supported(plan, &field.ty)),
         BridgeTypeKind::Error => false,
     }
 }
 
-/// Whether any nested generic argument references a declared struct/enum
-/// value. Optional wrappers are transparent here because the lookup
-/// matches on the inner name.
-fn android_contains_named(plan: &BridgePlan, ty: &BridgeType) -> bool {
-    if android_named_supported(plan, ty).is_some() {
-        return true;
-    }
+fn android_named_field_supported(plan: &BridgePlan, ty: &BridgeType) -> bool {
     match ty {
-        BridgeType::Array(element)
-        | BridgeType::Set(element)
-        | BridgeType::Signal(element)
-        | BridgeType::Optional(element) => android_contains_named(plan, element),
-        BridgeType::Map(key, value) | BridgeType::Pair(key, value) => {
-            android_contains_named(plan, key) || android_contains_named(plan, value)
+        BridgeType::Optional(inner) => android_scalar_supported(inner),
+        BridgeType::Array(element) => !ty.is_optional() && {
+            android_cpp_type_supported(plan, ty)
+                && android_named_collection_element_supported(plan, element)
+        },
+        BridgeType::Set(element) => {
+            !ty.is_optional() && android_set_element_supported(element)
         }
-        BridgeType::Triple(first, second, third) => {
-            android_contains_named(plan, first)
-                || android_contains_named(plan, second)
-                || android_contains_named(plan, third)
-        }
-        BridgeType::Result { success, .. } => android_contains_named(plan, success),
-        BridgeType::Scalar(_) | BridgeType::Named { .. } | BridgeType::TypeParameter(_) => false,
+        BridgeType::Scalar(_) => android_scalar_supported(ty),
+        BridgeType::Named { .. } => android_named_supported(plan, ty)
+            .is_some_and(|nested| android_named_declaration_supported(plan, nested)),
+        _ => false,
+    }
+}
+
+fn android_named_collection_element_supported(plan: &BridgePlan, ty: &BridgeType) -> bool {
+    match ty {
+        BridgeType::Scalar(_) => android_scalar_supported(ty),
+        BridgeType::Named { .. } => android_named_supported(plan, ty)
+            .is_some_and(|nested| android_named_declaration_supported(plan, nested)),
+        BridgeType::Array(element) => android_named_collection_element_supported(plan, element),
+        _ => false,
     }
 }
 

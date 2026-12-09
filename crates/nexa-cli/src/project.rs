@@ -1498,7 +1498,7 @@ fn prepare_ios(
         .iter()
         .map(|artifact| artifact.name.clone())
         .collect::<Vec<_>>();
-    let resources = plugins::stage_ios_plugin_resources(root, app_name, plugins)?;
+    let resources = plugins::stage_ios_plugin_resources(root, source_root, app_name, plugins, generation.config)?;
     let translations = localization::synchronize(source_root, module)?;
     let localization_catalog = if translations.strings.is_empty() {
         None
@@ -1899,7 +1899,7 @@ fn generate_android(
     project_features.uses_coroutines |= plugin_uses_coroutines;
     plugins::copy_android_plugin_cpp_sources(root, plugins, &package)?;
     let local_aars = plugins::copy_android_plugin_artifacts(root, plugins)?;
-    let resources = plugins::stage_android_plugin_resources(root, plugins)?;
+    let resources = plugins::stage_android_plugin_resources(root, source_root, plugins, generation.config)?;
     copy_config_icons(root, app_name, generation.config)?;
     plugins::copy_plugin_assets(root, app_name, module)?;
     assets::copy_android_project_images(&project_images, root)?;
@@ -2093,11 +2093,12 @@ public object NexaNetwork {{
         body: ByteArray? = null,
         headers: Map<String, String> = emptyMap(),
         timeoutMillis: Long = 30_000L,
-        cachePolicy: String = "Default",
-        followRedirects: Boolean = true,
+        cachePolicy: String = "Reload",
+        followRedirects: Boolean = false,
         maxResponseBytes: Long = 64L * 1024L * 1024L,
         certificatePins: Set<String> = emptySet(),
-    ): Boolean = {app_package}.NexaNetwork.download(
+        appendOn206: Boolean = false,
+    ): NexaNetworkResponse = {app_package}.NexaNetwork.download(
         context,
         url,
         destinationPath,
@@ -2109,6 +2110,7 @@ public object NexaNetwork {{
         followRedirects,
         maxResponseBytes,
         certificatePins,
+        appendOn206,
     )
 }}
 "#

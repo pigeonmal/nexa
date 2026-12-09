@@ -28,6 +28,12 @@ mod plugins {
             .max()
             .unwrap_or(20)
     }
+
+    pub(super) fn plugin_has_cpp_sources(plugin: &crate::plugin_package::PluginPackage) -> bool {
+        !plugin.artifacts.cpp_sources.is_empty()
+            || !plugin.artifacts.ios_objective_cpp_sources.is_empty()
+            || !plugin.artifacts.android_cpp_sources.is_empty()
+    }
 }
 
 #[allow(dead_code)]

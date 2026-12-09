@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Function, Module};
+use nexa_ir::{Function, Module, Type};
 
 use super::{expressions, utils::indent};
 use crate::generator::controls;
@@ -247,10 +247,17 @@ fn render_function(function: &Function, out: &mut SourceWriter) {
     out.push_str(" -> ");
     out.push_str(&swift_type(&function.return_type));
     out.push_str(" {\n");
+    let result_unwrap_error = result_unwrap_error_type(function);
+    let body_depth = if result_unwrap_error.is_some() {
+        out.line_at(1, format_args!("do {{"));
+        2
+    } else {
+        1
+    };
     if let Some(actions) = &function.body_actions {
         controls::render_function_actions(
             actions,
-            1,
+            body_depth,
             out,
             function.is_throwing,
             &function.return_type,
@@ -258,7 +265,7 @@ fn render_function(function: &Function, out: &mut SourceWriter) {
     } else {
         for local in &function.locals {
             out.line_at(
-                1,
+                body_depth,
                 format_args!(
                     "let {}: {} = {}",
                     nexa_codegen::names::state_name(&local.name),
@@ -267,12 +274,62 @@ fn render_function(function: &Function, out: &mut SourceWriter) {
                 ),
             );
         }
-        indent(out, 1);
+        indent(out, body_depth);
         out.push_str("return ");
         out.push_str(&expressions::expression(&function.body));
         out.push('\n');
     }
+    if let Some(error_type) = result_unwrap_error {
+        out.line_at(
+            1,
+            format_args!(
+                "}} catch let nexaResultFailure as NexaResultUnwrapError<{error_type}> {{"
+            ),
+        );
+        out.line_at(
+            2,
+            format_args!("return .failure(nexaResultFailure.failure)"),
+        );
+        if function.is_throwing {
+            out.line_at(1, format_args!("}} catch {{"));
+            out.line_at(2, format_args!("throw error"));
+        } else {
+            out.line_at(1, format_args!("}} catch is CancellationError {{"));
+            out.line_at(
+                2,
+                format_args!("fatalError(\"cancelled while producing a value without a default\")"),
+            );
+            out.line_at(1, format_args!("}} catch {{"));
+            out.line_at(
+                2,
+                format_args!("fatalError(\"unexpected error escaped Nexa Result propagation\")"),
+            );
+        }
+        out.line_at(1, format_args!("}}"));
+    }
     out.push_str("}\n");
+}
+
+fn result_unwrap_error_type(function: &Function) -> Option<String> {
+    let Type::Result(_, failure) = &function.return_type else {
+        return None;
+    };
+    let mut uses_result_unwrap = false;
+    for local in &function.locals {
+        nexa_ir::walk::walk_expression(&local.initial, &mut |expression| {
+            uses_result_unwrap |= matches!(expression, nexa_ir::Expr::Try { .. });
+        });
+    }
+    if let Some(actions) = &function.body_actions {
+        nexa_ir::walk::walk_actions(actions, &mut |expression| {
+            uses_result_unwrap |= matches!(expression, nexa_ir::Expr::Try { .. });
+        });
+    } else {
+        nexa_ir::walk::walk_expression(&function.body, &mut |expression| {
+            uses_result_unwrap |= matches!(expression, nexa_ir::Expr::Try { .. });
+        });
+    }
+    uses_result_unwrap.then(|| swift_type(failure))
 }
 
 #[cfg(test)]

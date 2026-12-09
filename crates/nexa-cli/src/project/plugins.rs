@@ -281,8 +281,10 @@ pub struct StagedResources {
 /// so a resource that fails validation leaves the previous build intact.
 pub(super) fn stage_ios_plugin_resources(
     root: &Path,
+    source_root: &Path,
     app_name: &str,
     plugins: &[PluginPackage],
+    config: &ProjectConfig,
 ) -> Result<StagedResources, String> {
     let directory = format!("ios/{app_name}/NexaPluginResources");
     let mut copies = Vec::new();
@@ -296,6 +298,21 @@ pub(super) fn stage_ios_plugin_resources(
                 copy: CopyAction::file(source, format!("{directory}/{relative}")),
                 relative,
             });
+        }
+        for (source, resource_path) in selected_app_resource_paths(
+            source_root,
+            config,
+            &plugin.namespace,
+            &plugin.artifacts.ios_app_resources_from,
+        )? {
+            let relative = format!("{}/{resource_path}", plugin.namespace);
+            let destination = format!("{directory}/{relative}");
+            let copy = if source.is_dir() {
+                CopyAction::directory(source, destination)
+            } else {
+                CopyAction::file(source, destination)
+            };
+            copies.push(StagedResource { copy, relative });
         }
         if let Some(privacy_manifest) = &plugin.artifacts.ios_privacy_manifest {
             let source =
@@ -336,7 +353,9 @@ pub(super) fn stage_ios_plugin_resources(
 /// Stages the resources plugins contribute to the Android asset directory.
 pub(super) fn stage_android_plugin_resources(
     root: &Path,
+    source_root: &Path,
     plugins: &[PluginPackage],
+    config: &ProjectConfig,
 ) -> Result<StagedResources, String> {
     let directory = ANDROID_RESOURCE_DIRECTORY;
     let mut copies = Vec::new();
@@ -351,6 +370,21 @@ pub(super) fn stage_android_plugin_resources(
                 relative,
             });
         }
+        for (source, resource_path) in selected_app_resource_paths(
+            source_root,
+            config,
+            &plugin.namespace,
+            &plugin.artifacts.android_app_resources_from,
+        )? {
+            let relative = format!("{}/{resource_path}", plugin.namespace);
+            let destination = format!("{directory}/{relative}");
+            let copy = if source.is_dir() {
+                CopyAction::directory(source, destination)
+            } else {
+                CopyAction::file(source, destination)
+            };
+            copies.push(StagedResource { copy, relative });
+        }
     }
     copies.sort_by(|left, right| left.relative.cmp(&right.relative));
     let present = !copies.is_empty();
@@ -360,6 +394,100 @@ pub(super) fn stage_android_plugin_resources(
         previous: read_staged_names(&root.join(directory).join(RESOURCE_MARKER)),
         present,
     })
+}
+
+fn selected_app_resource_paths(
+    project_root: &Path,
+    config: &ProjectConfig,
+    namespace: &str,
+    selectors: &[String],
+) -> Result<Vec<(PathBuf, String)>, String> {
+    fn select(value: &serde_json::Value, path: &[&str], output: &mut Vec<String>) {
+        let Some((head, tail)) = path.split_first() else {
+            if let Some(value) = value.as_str() {
+                output.push(value.to_owned());
+            }
+            return;
+        };
+        if *head == "*" {
+            match value {
+                serde_json::Value::Object(values) => {
+                    for child in values.values() {
+                        select(child, tail, output);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for child in values {
+                        select(child, tail, output);
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(child) = value.get(*head) {
+            select(child, tail, output);
+        }
+    }
+
+    let canonical_root = fs::canonicalize(project_root)
+        .map_err(|error| format!("{}: {error}", project_root.display()))?;
+    let plugin_config = config
+        .plugins()
+        .find(|plugin| plugin.namespace == namespace);
+    let mut selected = std::collections::BTreeMap::<String, PathBuf>::new();
+    for selector in selectors {
+        let mut segments = selector.split('.');
+        let option_name = segments
+            .next()
+            .ok_or_else(|| format!("invalid app resource selector `{selector}`"))?;
+        let json_path = segments.collect::<Vec<_>>();
+        let raw = plugin_config
+            .and_then(|plugin| plugin.options.iter().find(|option| option.name == option_name))
+            .and_then(|option| match &option.value {
+                ConfigValue::String(value) => Some(value.as_str()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                format!(
+                    "plugin `{namespace}` app resource selector `{selector}` requires a String JSON config option `{option_name}`"
+                )
+            })?;
+        let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
+            format!("plugin `{namespace}` config option `{option_name}` is invalid JSON: {error}")
+        })?;
+        let mut paths = Vec::new();
+        select(&value, &json_path, &mut paths);
+        for raw_path in paths {
+            let relative_path = raw_path.strip_prefix("file://").unwrap_or(&raw_path);
+            let declared = Path::new(relative_path);
+            if declared.is_absolute()
+                || declared
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            {
+                return Err(format!(
+                    "plugin `{namespace}` config resource `{raw_path}` must be a relative app path without `..`"
+                ));
+            }
+            let source = fs::canonicalize(project_root.join(declared)).map_err(|error| {
+                format!(
+                    "plugin `{namespace}` app resource `{raw_path}` does not exist: {error}"
+                )
+            })?;
+            if !source.starts_with(&canonical_root) {
+                return Err(format!(
+                    "plugin `{namespace}` app resource `{raw_path}` resolves outside the app project"
+                ));
+            }
+            selected.insert(
+                declared.to_string_lossy().replace('\\', "/"),
+                source,
+            );
+        }
+    }
+    Ok(selected
+        .into_iter()
+        .map(|(relative, source)| (source, relative))
+        .collect())
 }
 
 /// Where the Android app keeps plugin resources.
@@ -429,7 +557,7 @@ pub(super) fn android_plugin_proguard_rules(
     );
     for (plugin_index, plugin) in plugins.iter().enumerate() {
         let package_root = plugin_package_root(plugin)?;
-        if !plugin.artifacts.cpp_sources.is_empty() {
+        if plugin_has_cpp_sources(plugin) {
             let package = android_plugin_package(plugin, app_package)?;
             output.push_str(&format!(
                 "\n# Keep JNI lookup names for C++ plugin `{}` ({plugin_index}).\n-keep class {package}.NexaPlugin{plugin_index}_CppBindings {{ *; }}\n",
@@ -752,6 +880,13 @@ pub(super) fn copy_android_plugin_sources(
             })?;
             let contents = fs::read_to_string(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
+            let contents = contents.replace(
+                "NexaPluginConfig.__NEXA_PLUGIN_CONFIG__",
+                &format!("NexaPluginConfig.{}", plugin.namespace),
+            ).replace(
+                "__NEXA_PLUGIN_ASSET_DIRECTORY__",
+                &format!("nexa/plugins/{}/", plugin.namespace),
+            );
             if let Some(package) = kotlin_package(&contents) {
                 plugin_packages.insert(package);
             }
@@ -765,7 +900,7 @@ pub(super) fn copy_android_plugin_sources(
         }
         let package = match plugin_packages.iter().next().cloned() {
             Some(package) => package,
-            None if !has_kotlin_sources && !plugin.artifacts.cpp_sources.is_empty() => {
+            None if !has_kotlin_sources && plugin_has_cpp_sources(plugin) => {
                 app_package.to_owned()
             }
             None => {
@@ -782,7 +917,7 @@ pub(super) fn copy_android_plugin_sources(
             ));
         }
         let contract = nexa_plugin_idl::parse_file(Path::new(&plugin.idl_path))?;
-        uses_coroutines |= !plugin.artifacts.cpp_sources.is_empty()
+        uses_coroutines |= plugin_has_cpp_sources(plugin)
             && contract
                 .interfaces
                 .iter()
@@ -793,7 +928,7 @@ pub(super) fn copy_android_plugin_sources(
             .join(package.replace('.', "/"))
             .join(&binding_name);
         let mut bindings = crate::plugin::render_kotlin_bindings(&contract, &package)?;
-        if !plugin.artifacts.cpp_sources.is_empty() {
+        if plugin_has_cpp_sources(plugin) {
             let package_root = Path::new(&plugin.idl_path)
                 .parent()
                 .ok_or_else(|| format!("invalid plugin IDL path `{}`", plugin.idl_path))?;
@@ -991,6 +1126,13 @@ pub(super) fn copy_ios_plugin_sources(
             let output_name = format!("{output_name}.swift");
             let contents = fs::read_to_string(&source)
                 .map_err(|error| format!("{}: {error}", source.display()))?;
+            let contents = contents.replace(
+                "NexaPluginConfig.__NEXA_PLUGIN_CONFIG__",
+                &format!("NexaPluginConfig.{}", plugin.namespace),
+            ).replace(
+                "__NEXA_PLUGIN_RESOURCE_DIRECTORY__",
+                &format!("NexaPluginResources/{}/", plugin.namespace),
+            );
             write_if_changed(&destination.join(&output_name), &contents)?;
             names.push(output_name);
         }
@@ -1001,7 +1143,7 @@ pub(super) fn copy_ios_plugin_sources(
             &crate::plugin::render_swift_bindings(&contract)?,
         )?;
         names.push(binding_name);
-        if !plugin.artifacts.cpp_sources.is_empty() {
+        if plugin_has_cpp_sources(plugin) {
             let package_root = Path::new(&plugin.idl_path)
                 .parent()
                 .ok_or_else(|| format!("invalid plugin IDL path `{}`", plugin.idl_path))?;
@@ -1047,16 +1189,50 @@ pub(super) fn copy_ios_plugin_cpp_sources(
     plugins: &[PluginPackage],
 ) -> Result<Vec<String>, String> {
     let app_directory = root.join("ios").join(app_name);
-    let copied = copy_plugin_cpp_sources(
+    let mut copied = copy_plugin_cpp_sources(
         app_directory.join("NexaPluginCpp"),
         root.join("ios").join(app_name).join(".nexa-plugin-cpp"),
         plugins,
     )?;
 
+    for (plugin_index, plugin) in plugins.iter().enumerate() {
+        if plugin.artifacts.ios_objective_cpp_sources.is_empty() {
+            continue;
+        }
+        let package_root = Path::new(&plugin.idl_path)
+            .parent()
+            .ok_or_else(|| format!("invalid plugin IDL path `{}`", plugin.idl_path))?;
+        for path in declared_cpp_files(
+            package_root,
+            &plugin.artifacts.ios_objective_cpp_sources,
+            &["mm"],
+            "iOS Objective-C++ source",
+        )? {
+            let relative = cpp_package_relative_path(plugin, &path)?;
+            let output_path = app_directory
+                .join("NexaPluginCpp")
+                .join(format!("Plugin{plugin_index}"))
+                .join(&relative);
+            let contents = fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?
+                .replace(
+                    "__NEXA_PLUGIN_RESOURCE_DIRECTORY__",
+                    &format!("NexaPluginResources/{}/", plugin.namespace),
+                );
+            write_if_changed(&output_path, &contents)?;
+            copied.push(
+                Path::new(&format!("Plugin{plugin_index}"))
+                    .join(relative)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+
     let includes = plugins
         .iter()
         .enumerate()
-        .filter(|(_, plugin)| !plugin.artifacts.cpp_sources.is_empty())
+        .filter(|(_, plugin)| plugin_has_cpp_sources(plugin))
         .map(|(plugin_index, _)| {
             format!("#include \"NexaPluginCpp/Plugin{plugin_index}/NexaPluginBindings.hpp\"\n")
         })
@@ -1084,10 +1260,47 @@ pub(super) fn copy_android_plugin_cpp_sources(
     let destination = root.join("android/app/src/main/cpp");
     let marker = root.join("android/app/.nexa-plugin-cpp");
     let mut sources = copy_plugin_cpp_sources(destination.clone(), marker, plugins)?;
+    let mut cmake_fragments = Vec::new();
+    for (plugin_index, plugin) in plugins.iter().enumerate() {
+        if !plugin.artifacts.android_cpp_sources.is_empty() {
+            let package_root = Path::new(&plugin.idl_path)
+                .parent()
+                .ok_or_else(|| format!("invalid plugin IDL path `{}`", plugin.idl_path))?;
+            for path in declared_cpp_files(
+                package_root,
+                &plugin.artifacts.android_cpp_sources,
+                &["cpp", "cc", "cxx"],
+                "Android C++ source",
+            )? {
+                let relative = cpp_package_relative_path(plugin, &path)?;
+                let project_relative = Path::new(&format!("Plugin{plugin_index}"))
+                    .join(&relative)
+                    .to_string_lossy()
+                    .into_owned();
+                copy_if_changed(&path, &destination.join(&project_relative))?;
+                sources.push(project_relative);
+            }
+        }
+        if let Some(fragment) = &plugin.artifacts.android_cpp_cmake {
+            let package_root = Path::new(&plugin.idl_path)
+                .parent()
+                .ok_or_else(|| format!("invalid plugin IDL path `{}`", plugin.idl_path))?;
+            let fragment = Path::new(fragment);
+            if !fragment.starts_with(package_root) {
+                return Err(format!(
+                    "Android CMake fragment is outside plugin package: {}",
+                    fragment.display()
+                ));
+            }
+            let relative = format!("Plugin{plugin_index}/NexaPluginCMake.cmake");
+            copy_if_changed(fragment, &destination.join(&relative))?;
+            cmake_fragments.push(relative);
+        }
+    }
     let jni_marker = root.join("android/app/.nexa-plugin-cpp-jni");
     let mut generated_jni = Vec::new();
     for (plugin_index, plugin) in plugins.iter().enumerate() {
-        if plugin.artifacts.cpp_sources.is_empty() {
+        if !plugin_has_cpp_sources(plugin) {
             continue;
         }
         let package_root = Path::new(&plugin.idl_path)
@@ -1133,6 +1346,50 @@ pub(super) fn copy_android_plugin_cpp_sources(
         fs::write(&jni_marker, generated_jni.join("\n") + "\n")
             .map_err(|error| format!("{}: {error}", jni_marker.display()))?;
     }
+
+    let mut initializers = std::collections::BTreeSet::new();
+    for plugin in plugins {
+        if let Some(symbol) = &plugin.artifacts.android_jni_initialize {
+            if !plugin_has_cpp_sources(plugin) {
+                return Err(format!(
+                    "Android JNI initializer for `{}` requires declared C++ sources",
+                    plugin.namespace
+                ));
+            }
+            initializers.insert(symbol.clone());
+        }
+    }
+    let init_marker = root.join("android/app/.nexa-plugin-cpp-init");
+    let init_source = "NexaPluginJniOnLoad.cpp";
+    if initializers.is_empty() {
+        if init_marker.is_file() {
+            fs::remove_file(&init_marker)
+                .map_err(|error| format!("{}: {error}", init_marker.display()))?;
+        }
+        let stale = destination.join(init_source);
+        if stale.is_file() {
+            fs::remove_file(&stale).map_err(|error| format!("{}: {error}", stale.display()))?;
+        }
+    } else {
+        let mut output = String::from("#include <jni.h>\n\n");
+        for symbol in &initializers {
+            let (namespace, function) = symbol
+                .rsplit_once("::")
+                .expect("manifest parser validates qualified C++ symbols");
+            output.push_str(&format!(
+                "namespace {namespace} {{ void {function}(JavaVM*, JNIEnv*); }}\n"
+            ));
+        }
+        output.push_str("\nextern \"C\" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {\n    JNIEnv* env = nullptr;\n    if (vm == nullptr || vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || env == nullptr) return JNI_ERR;\n    try {\n");
+        for symbol in &initializers {
+            output.push_str(&format!("        {symbol}(vm, env);\n"));
+        }
+        output.push_str("    } catch (...) { return JNI_ERR; }\n    return JNI_VERSION_1_6;\n}\n");
+        write_if_changed(&destination.join(init_source), &output)?;
+        fs::write(&init_marker, format!("{init_source}\n"))
+            .map_err(|error| format!("{}: {error}", init_marker.display()))?;
+        sources.push(init_source.to_owned());
+    }
     sources.sort();
     let cmake = destination.join("CMakeLists.txt");
     if sources.is_empty() {
@@ -1150,8 +1407,13 @@ pub(super) fn copy_android_plugin_cpp_sources(
         output.push_str(&format!("    \"${{CMAKE_CURRENT_SOURCE_DIR}}/{source}\"\n"));
     }
     output.push_str(")\n\nfind_library(android_log log)\ntarget_link_libraries(nexa_plugins PRIVATE ${android_log})\n");
+    for fragment in cmake_fragments {
+        output.push_str(&format!(
+            "\ninclude(\"${{CMAKE_CURRENT_SOURCE_DIR}}/{fragment}\")\n"
+        ));
+    }
     for (index, plugin) in plugins.iter().enumerate() {
-        if plugin.artifacts.cpp_sources.is_empty() {
+        if !plugin_has_cpp_sources(plugin) {
             continue;
         }
         let plugin_root = format!("${{CMAKE_CURRENT_SOURCE_DIR}}/Plugin{index}");
@@ -1197,10 +1459,16 @@ fn android_plugin_package(plugin: &PluginPackage, default_package: &str) -> Resu
 pub(super) fn minimum_cpp_standard(plugins: &[PluginPackage]) -> u8 {
     plugins
         .iter()
-        .filter(|plugin| !plugin.artifacts.cpp_sources.is_empty())
+        .filter(|plugin| plugin_has_cpp_sources(plugin))
         .filter_map(|plugin| plugin.artifacts.cpp_standard)
         .max()
         .unwrap_or(20)
+}
+
+pub(super) fn plugin_has_cpp_sources(plugin: &PluginPackage) -> bool {
+    !plugin.artifacts.cpp_sources.is_empty()
+        || !plugin.artifacts.ios_objective_cpp_sources.is_empty()
+        || !plugin.artifacts.android_cpp_sources.is_empty()
 }
 
 fn copy_plugin_cpp_sources(
@@ -1902,6 +2170,7 @@ mod tests {
         wildcard_matches,
     };
     use crate::project::plugin_package::{PluginArtifacts, PluginPackage};
+    use crate::project::ProjectConfig;
 
     /// Writes a fixture file, reporting the path if the write fails.
     fn write_fixture(path: &std::path::Path, contents: &[u8]) {
@@ -2205,7 +2474,7 @@ mod tests {
                 .to_string(),
         ];
         // Resources are staged as data and written by the plan.
-        let staged = stage_ios_plugin_resources(&temporary.0, "Demo", &packages)
+        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &packages, &ProjectConfig::default())
             .expect("iOS resources should be staged");
         assert!(staged.present);
         assert_eq!(
@@ -2252,7 +2521,7 @@ mod tests {
                 .is_file()
         );
 
-        let android = stage_android_plugin_resources(&temporary.0, &packages)
+        let android = stage_android_plugin_resources(&temporary.0, &temporary.0, &packages, &ProjectConfig::default())
             .expect("Android resources should be staged");
         let mut android_plan = crate::project::plan::ProjectPlan::android("Demo");
         for resource in &android.copies {
@@ -2327,7 +2596,7 @@ mod tests {
         // validating anything, so one malformed resource destroyed a working app.
         let temporary = TempProject::new();
         let good = resource_package(&temporary.0.join("good"), &["ios/Resources/model.dat"]);
-        let staged = stage_ios_plugin_resources(&temporary.0, "Demo", std::slice::from_ref(&good))
+        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", std::slice::from_ref(&good), &ProjectConfig::default())
             .expect("the valid resource stages");
         assert_eq!(
             staged.copies[0].relative, "Plugin0/ios/Resources/model.dat",
@@ -2351,7 +2620,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let result = stage_ios_plugin_resources(&temporary.0, "Demo", &[good, broken]);
+        let result = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &[good, broken], &ProjectConfig::default());
         assert!(result.is_err(), "a resource outside the package must fail");
         assert!(
             resource.is_file(),
@@ -2372,7 +2641,7 @@ mod tests {
     fn a_resource_that_moves_within_its_package_is_removed_from_its_old_path() {
         let temporary = TempProject::new();
         let before = resource_package(&temporary.0.join("pkg"), &["ios/Resources/old/model.dat"]);
-        let staged = stage_ios_plugin_resources(&temporary.0, "Demo", &[before]).expect("staging");
+        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &[before], &ProjectConfig::default()).expect("staging");
         materialize_ios(&temporary.0, &staged);
         let old_path = temporary
             .0
@@ -2383,7 +2652,7 @@ mod tests {
         let mut after =
             resource_package(&temporary.0.join("pkg"), &["ios/Resources/new/model.dat"]);
         after.artifacts.ios_resources = vec!["ios/Resources/new/model.dat".to_owned()];
-        let staged = stage_ios_plugin_resources(&temporary.0, "Demo", &[after]).expect("staging");
+        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &[after], &ProjectConfig::default()).expect("staging");
         assert_eq!(staged.previous, vec!["Plugin0/ios/Resources/old/model.dat"]);
         materialize_ios(&temporary.0, &staged);
 
@@ -2403,7 +2672,7 @@ mod tests {
     fn android_resources_stage_under_the_asset_directory() {
         let temporary = TempProject::new();
         let plugin = resource_package(&temporary.0.join("pkg"), &["android/res/model.dat"]);
-        let staged = stage_android_plugin_resources(&temporary.0, &[plugin]).expect("staging");
+        let staged = stage_android_plugin_resources(&temporary.0, &temporary.0, &[plugin], &ProjectConfig::default()).expect("staging");
         assert_eq!(staged.copies.len(), 1);
         assert_eq!(
             staged.copies[0].copy.destination,
@@ -2457,6 +2726,7 @@ mod tests {
                 android_picture_in_picture: false,
                 android_media_playback_service: None,
                 requires_network: false,
+                ..Default::default()
             },
         };
         fs::write(package.join("native.nxid"), "namespace demo {}").expect("idl written");
@@ -2512,6 +2782,7 @@ mod tests {
                 android_picture_in_picture: false,
                 android_media_playback_service: None,
                 requires_network: false,
+                ..Default::default()
             },
         };
 

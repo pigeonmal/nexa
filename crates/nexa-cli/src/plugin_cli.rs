@@ -672,6 +672,25 @@ fn native_typecheck_notes(package: &ResolvedPackage) -> Result<Vec<String>, Stri
         return Ok(Vec::new());
     };
     let mut notes = Vec::new();
+    // C++-backed native classes receive generated Swift and Kotlin adapters in
+    // the consuming host project. The package check has neither the generated
+    // C++ module map nor its platform build graph, so type-checking the raw
+    // IDL contract against `*Impl` classes would report a false failure.
+    if !manifest.cpp.sources.is_empty() {
+        if !manifest.ios.sources.is_empty() {
+            notes.push(
+                "ios type-check skipped (native classes are backed by generated C++ adapters)"
+                    .to_owned(),
+            );
+        }
+        if !manifest.android.sources.is_empty() {
+            notes.push(
+                "android type-check skipped (native classes are backed by generated C++ adapters)"
+                    .to_owned(),
+            );
+        }
+        return Ok(notes);
+    }
     if !manifest.ios.sources.is_empty() && manifest.ios.swift_packages.is_empty() {
         match typecheck_swift(package) {
             Some(note) => notes.push(note),

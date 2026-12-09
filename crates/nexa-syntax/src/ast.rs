@@ -47,7 +47,18 @@ pub struct PluginDecl {
     pub ios_sources: Vec<String>,
     /// Absolute Swift sources explicitly declared safe for app-extension targets.
     pub ios_extension_sources: Vec<String>,
+    /// Absolute Objective-C++ source globs declared by the plugin manifest.
+    pub ios_objective_cpp_sources: Vec<String>,
     pub android_sources: Vec<String>,
+    /// Absolute Android-specific C++ source globs declared by the plugin manifest.
+    pub android_cpp_sources: Vec<String>,
+    /// Absolute Android CMake fragment declared by the plugin manifest.
+    pub android_cpp_cmake: Option<String>,
+    /// Fully qualified C++ function called from generated Android JNI_OnLoad.
+    pub android_jni_initialize: Option<String>,
+    /// App config JSON selectors whose referenced files are bundled per platform.
+    pub ios_app_resources_from: Vec<String>,
+    pub android_app_resources_from: Vec<String>,
     /// Absolute C++ source and header globs declared by `plugin.config.nx`.
     pub cpp_sources: Vec<String>,
     pub cpp_headers: Vec<String>,

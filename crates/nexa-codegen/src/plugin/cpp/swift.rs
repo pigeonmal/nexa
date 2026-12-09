@@ -546,7 +546,7 @@ pub(crate) fn swift_cpp_argument_value(
         "String" => format!("std.string({value})"),
         "Bytes" => format!("{byte_buffer_type}({value})"),
         "BufferView" => format!(
-            "{namespace}.nexa_buffer_view.make(data: {value}.baseAddress?.assumingMemoryBound(to: UInt8.self), size: UInt({value}.count))"
+            "{namespace}.nexa_buffer_view.make({value}.baseAddress?.assumingMemoryBound(to: UInt8.self), {value}.count)"
         ),
         "Array" if swift_cpp_nested_array_supported(ty) => {
             swift_cpp_array_argument_expression(ty, value, context)
@@ -711,9 +711,10 @@ fn render_swift_cpp_named_value_helpers(out: &mut SourceWriter, context: &SwiftA
                     "private func nexaSwiftToCpp{name}(_ value: {name}) -> {cxx_type} {{\n    switch value {{\n"
                 ));
                 for case in &ty.cases {
-                    let case_name = cpp_identifier(&case.name);
+                    let swift_case_name = &case.name;
+                    let cpp_case_name = cpp_identifier(&case.name);
                     out.push_str(&format!(
-                        "    case .{case_name}: return {cxx_type}.{case_name}\n"
+                        "    case .{swift_case_name}: return {cxx_type}.{cpp_case_name}\n"
                     ));
                 }
                 out.push_str("    }\n}\n");
@@ -721,8 +722,11 @@ fn render_swift_cpp_named_value_helpers(out: &mut SourceWriter, context: &SwiftA
                     "private func nexaSwiftFromCpp{name}(_ value: {cxx_type}) -> {name} {{\n    switch value {{\n"
                 ));
                 for case in &ty.cases {
-                    let case_name = cpp_identifier(&case.name);
-                    out.push_str(&format!("    case .{case_name}: return .{case_name}\n"));
+                    let swift_case_name = &case.name;
+                    let cpp_case_name = cpp_identifier(&case.name);
+                    out.push_str(&format!(
+                        "    case .{cpp_case_name}: return .{swift_case_name}\n"
+                    ));
                 }
                 out.push_str(&format!(
                     "    @unknown default: preconditionFailure(\"invalid C++ {name} case\")\n    }}\n}}\n\n"

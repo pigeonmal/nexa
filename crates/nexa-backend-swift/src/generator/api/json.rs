@@ -44,7 +44,7 @@ fn render_api(uses_storage_api: bool, out: &mut SourceWriter) {
         r#"func nexaJsonParse<Codec: NexaJsonValueCodec>(
     _ raw: String,
     using codec: Codec.Type
-) -> Result<Codec.Value, NexaJsonError> {
+) -> NexaResult<Codec.Value, NexaJsonError> {
     let decoder = JSONDecoder()
     decoder.nonConformingFloatDecodingStrategy = .convertFromString(
         positiveInfinity: "Infinity",
@@ -495,8 +495,8 @@ struct NexaJsonTripleCodec<First: NexaJsonValueCodec, Second: NexaJsonValueCodec
     }
 }
 
-struct NexaJsonResultCodec<Success: NexaJsonValueCodec, Failure: NexaJsonValueCodec>: NexaJsonValueCodec where Failure.Value: Error {
-    typealias Value = Result<Success.Value, Failure.Value>
+struct NexaJsonResultCodec<Success: NexaJsonValueCodec, Failure: NexaJsonValueCodec>: NexaJsonValueCodec {
+    typealias Value = NexaResult<Success.Value, Failure.Value>
     private enum Keys: String, CodingKey { case success, failure }
     static func decode(from decoder: Decoder) throws -> Value {
         let container = try decoder.container(keyedBy: Keys.self)
@@ -579,7 +579,7 @@ mod tests {
         assert!(generated.contains("enum NexaJsonError: Error {"));
         assert!(generated.contains("return .failure(.missingField)"));
         assert!(generated.contains("return .failure(.typeMismatch)"));
-        assert!(generated.contains("Result<Codec.Value, NexaJsonError>"));
+        assert!(generated.contains("NexaResult<Codec.Value, NexaJsonError>"));
         assert!(generated.contains("positiveInfinity: \"Infinity\""));
         assert!(generated.contains("static func encodeJSON(_ value: Double"));
         assert!(generated.contains("NexaJsonWriter"));

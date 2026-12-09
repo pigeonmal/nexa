@@ -14,12 +14,15 @@ private final class NexaBoundedDownloadFile: @unchecked Sendable {
     let url: URL
     private let state: OSAllocatedUnfairLock<State>
 
-    init(url: URL) throws {
-        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown)
+    init(url: URL, append: Bool = false) throws {
+        if !append || !FileManager.default.fileExists(atPath: url.path) {
+            guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
         }
         do {
             let handle = try FileHandle(forWritingTo: url)
+            if append { try handle.seekToEnd() }
             self.url = url
             state = OSAllocatedUnfairLock(initialState: State(handle: handle))
         } catch {
@@ -68,16 +71,21 @@ private final class NexaBoundedDataDelegate: NSObject, URLSessionDataDelegate {
     private struct PendingDownload: Sendable {
         let continuation: CheckedContinuation<(URL, URLResponse), Error>
         let limit: Int
-        let file: NexaBoundedDownloadFile
+        var file: NexaBoundedDownloadFile?
+        let destinationURL: URL
+        let appendOn206: Bool
+        let preservePartialOnError: Bool
         var response: URLResponse?
     }
     private let pending = OSAllocatedUnfairLock(initialState: [Int: Pending]())
     private let downloads = OSAllocatedUnfairLock(initialState: [Int: PendingDownload]())
 
     func download(for request: URLRequest, in session: URLSession, limit: Int,
-                  destinationURL: URL) async throws -> (URL, URLResponse) {
+                  destinationURL: URL, appendOn206: Bool = false,
+                  preservePartialOnError: Bool = false,
+                  deferFileCreation: Bool = false) async throws -> (URL, URLResponse) {
         guard limit >= 0 else { throw NexaBoundedResponseError.responseTooLarge }
-        let file = try NexaBoundedDownloadFile(url: destinationURL)
+        let file = try deferFileCreation ? nil : NexaBoundedDownloadFile(url: destinationURL)
         let control = OSAllocatedUnfairLock(initialState: Control())
         do {
             return try await withTaskCancellationHandler {
@@ -86,7 +94,9 @@ private final class NexaBoundedDataDelegate: NSObject, URLSessionDataDelegate {
                     let task = session.dataTask(with: request)
                     downloads.withLock {
                         $0[task.taskIdentifier] = PendingDownload(
-                            continuation: continuation, limit: limit, file: file
+                            continuation: continuation, limit: limit, file: file,
+                            destinationURL: destinationURL, appendOn206: appendOn206,
+                            preservePartialOnError: preservePartialOnError
                         )
                     }
                     let shouldStart = control.withLock { value in
@@ -105,7 +115,7 @@ private final class NexaBoundedDataDelegate: NSObject, URLSessionDataDelegate {
                 if let task { self.cancel(task) }
             }
         } catch {
-            file.discard()
+            file?.discard()
             throw error
         }
     }
@@ -141,7 +151,11 @@ private final class NexaBoundedDataDelegate: NSObject, URLSessionDataDelegate {
         let download = downloads.withLock { $0.removeValue(forKey: task.taskIdentifier) }
         if let download {
             task.cancel()
-            download.file.discard()
+            if download.preservePartialOnError {
+                try? download.file?.close()
+            } else {
+                download.file?.discard()
+            }
             download.continuation.resume(throwing: CancellationError())
             return
         }
@@ -154,23 +168,33 @@ private final class NexaBoundedDataDelegate: NSObject, URLSessionDataDelegate {
         let download = downloads.withLock { $0.removeValue(forKey: task.taskIdentifier) }
         guard let download else { return }
         task.cancel()
-        download.file.discard()
+        download.file?.discard()
         download.continuation.resume(throwing: error)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let downloadResult = downloads.withLock { entries -> (Bool, Bool) in
-            guard let request = entries[dataTask.taskIdentifier] else { return (false, false) }
-            guard response.expectedContentLength <= Int64(request.limit) else { return (true, true) }
+        let downloadResult = downloads.withLock { entries -> (Bool, Bool, Error?) in
+            guard let request = entries[dataTask.taskIdentifier] else { return (false, false, nil) }
+            guard response.expectedContentLength <= Int64(request.limit) else { return (true, true, nil) }
+            if request.file == nil {
+                do {
+                    entries[dataTask.taskIdentifier]?.file = try NexaBoundedDownloadFile(
+                        url: request.destinationURL,
+                        append: request.appendOn206 && (response as? HTTPURLResponse)?.statusCode == 206
+                    )
+                } catch {
+                    return (true, true, error)
+                }
+            }
             entries[dataTask.taskIdentifier]?.response = response
-            return (true, false)
+            return (true, false, nil)
         }
         if downloadResult.0 {
             completionHandler(downloadResult.1 ? .cancel : .allow)
             if downloadResult.1 {
-                failDownload(dataTask, error: NexaBoundedResponseError.responseTooLarge)
+                failDownload(dataTask, error: downloadResult.2 ?? NexaBoundedResponseError.responseTooLarge)
             }
             return
         }
@@ -189,7 +213,11 @@ private final class NexaBoundedDataDelegate: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         if let download = downloads.withLock({ $0[dataTask.taskIdentifier] }) {
             do {
-                if try !download.file.append(data, limit: download.limit) {
+                guard let file = download.file else {
+                    failDownload(dataTask, error: URLError(.badServerResponse))
+                    return
+                }
+                if try !file.append(data, limit: download.limit) {
                     failDownload(dataTask, error: NexaBoundedResponseError.responseTooLarge)
                 }
             } catch {
@@ -218,18 +246,22 @@ private final class NexaBoundedDataDelegate: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let download = downloads.withLock({ $0.removeValue(forKey: task.taskIdentifier) }) {
             if let error {
-                download.file.discard()
+                if download.preservePartialOnError {
+                    try? download.file?.close()
+                } else {
+                    download.file?.discard()
+                }
                 download.continuation.resume(throwing: error)
-            } else if let response = download.response {
+            } else if let response = download.response, let file = download.file {
                 do {
-                    try download.file.close()
-                    download.continuation.resume(returning: (download.file.url, response))
+                    try file.close()
+                    download.continuation.resume(returning: (file.url, response))
                 } catch {
-                    download.file.discard()
+                    file.discard()
                     download.continuation.resume(throwing: error)
                 }
             } else {
-                download.file.discard()
+                download.file?.discard()
                 download.continuation.resume(throwing: URLError(.badServerResponse))
             }
             return

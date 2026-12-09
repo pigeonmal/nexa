@@ -1197,9 +1197,11 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
         Expr::NetworkDownload {
             destination,
             request,
+            append_on_206,
         } => {
             walk_expression(destination, visit);
             walk_network_request(request, visit);
+            walk_expression(append_on_206, visit);
         }
         Expr::PathJoin { path, component } => {
             walk_expression(path, visit);
@@ -2848,9 +2850,11 @@ pub fn walk_expr_children<V: IrVisitor>(expr: &Expr, visitor: &mut V) {
         Expr::NetworkDownload {
             destination,
             request,
+            append_on_206,
         } => {
             visitor.visit_expr(destination);
             walk_network_request_children(request, &mut |e| visitor.visit_expr(e));
+            visitor.visit_expr(append_on_206);
         }
         Expr::PathJoin { path, component } => {
             visitor.visit_expr(path);
@@ -4424,9 +4428,11 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
         Expr::NetworkDownload {
             destination,
             request,
+            append_on_206,
         } => Expr::NetworkDownload {
             destination: Box::new(folder.fold_expr(*destination)),
             request: Box::new(fold_network_request(*request, folder)),
+            append_on_206: Box::new(folder.fold_expr(*append_on_206)),
         },
         Expr::PathJoin { path, component } => Expr::PathJoin {
             path: Box::new(folder.fold_expr(*path)),

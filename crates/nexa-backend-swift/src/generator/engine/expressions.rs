@@ -449,6 +449,13 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
                     let count = end.as_deref().map(render).unwrap_or_else(|| "0".to_owned());
                     format!("Array({collection}.prefix(max(0, Int({count}))))")
                 }
+                CollectionUtilityKind::Appending => {
+                    let value = end
+                        .as_deref()
+                        .map(render)
+                        .unwrap_or_else(|| "nil".to_owned());
+                    format!("{collection} + [{value}]")
+                }
             }
         }
         Expr::Conditional {
@@ -520,11 +527,12 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             *is_async,
             *is_throwing,
         ),
-        Expr::NetworkFetch(request) => render_network_request(request, None, locals),
+        Expr::NetworkFetch(request) => render_network_request(request, None, None, locals),
         Expr::NetworkDownload {
             destination,
             request,
-        } => render_network_request(request, Some(destination), locals),
+            append_on_206,
+        } => render_network_request(request, Some(destination), Some(append_on_206), locals),
         Expr::PathJoin { path, component } => {
             format!("NexaPath.join({}, {})", render(path), render(component))
         }
@@ -760,7 +768,7 @@ fn time_call(method: TimeMethod, arguments: &[Expr], locals: &[String]) -> Strin
         // that needs it, because cancelling the task throws out of `Task.sleep`.
         TimeMethod::Sleep => {
             let milliseconds = rendered.first().cloned().unwrap_or_else(|| "0".to_owned());
-            format!("Task.sleep(nanoseconds: {milliseconds} &* 1_000_000)")
+            format!("Task.sleep(nanoseconds: UInt64(max(0, {milliseconds})) &* 1_000_000)")
         }
         TimeMethod::Iso8601 => {
             format!(
@@ -1300,6 +1308,7 @@ fn capitalize_ascii(value: &str) -> String {
 fn render_network_request(
     request: &NetworkRequest,
     destination: Option<&Expr>,
+    append_on_206: Option<&Expr>,
     locals: &[String],
 ) -> String {
     let render = |value: &Expr| expression_with_locals(value, locals);
@@ -1318,9 +1327,12 @@ fn render_network_request(
     let follow_redirects = render(&request.follow_redirects);
     let max_response_bytes = render(&request.max_response_bytes);
     let certificate_pins = render(&request.certificate_pins);
+    let append_on_206 = append_on_206
+        .map(render)
+        .unwrap_or_else(|| "false".to_owned());
     match destination {
         Some(destination) => format!(
-            "NexaNetwork.download(url: {url}, destinationPath: {}, method: {method}, body: {body}, headers: {headers}, timeout: {timeout}, cachePolicy: {cache_policy}, followRedirects: {follow_redirects}, maxResponseBytes: Int({max_response_bytes}), certificatePins: {certificate_pins})",
+            "NexaNetwork.download(url: {url}, destinationPath: {}, method: {method}, body: {body}, headers: {headers}, timeout: {timeout}, cachePolicy: {cache_policy}, followRedirects: {follow_redirects}, maxResponseBytes: Int({max_response_bytes}), certificatePins: {certificate_pins}, appendOn206: {append_on_206})",
             render(destination),
         ),
         None => format!(

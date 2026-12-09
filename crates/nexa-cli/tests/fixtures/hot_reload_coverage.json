@@ -517,6 +517,11 @@
         "name": "Take",
         "ios": "covered",
         "android": "covered"
+      },
+      {
+        "name": "Appending",
+        "ios": "covered",
+        "android": "covered"
       }
     ],
     "PropertyValue<T>": [

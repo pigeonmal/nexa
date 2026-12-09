@@ -388,6 +388,13 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
                     let count = end.as_deref().map(render).unwrap_or_else(|| "0".to_owned());
                     format!("{collection}.take({count}.coerceAtLeast(0))")
                 }
+                CollectionUtilityKind::Appending => {
+                    let value = end
+                        .as_deref()
+                        .map(render)
+                        .unwrap_or_else(|| "null".to_owned());
+                    format!("{collection} + listOf({value})")
+                }
             }
         }
         Expr::Conditional {
@@ -451,11 +458,12 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             codecs,
             locals,
         ),
-        Expr::NetworkFetch(request) => render_network_request(request, None, locals),
+        Expr::NetworkFetch(request) => render_network_request(request, None, None, locals),
         Expr::NetworkDownload {
             destination,
             request,
-        } => render_network_request(request, Some(destination), locals),
+            append_on_206,
+        } => render_network_request(request, Some(destination), Some(append_on_206), locals),
         Expr::PathJoin { path, component } => {
             format!("NexaPath.join({}, {})", render(path), render(component))
         }
@@ -1179,6 +1187,7 @@ fn capitalize_ascii(value: &str) -> String {
 fn render_network_request(
     request: &NetworkRequest,
     destination: Option<&Expr>,
+    append_on_206: Option<&Expr>,
     locals: &[String],
 ) -> String {
     let render = |value: &Expr| expression_with_locals(value, locals);
@@ -1197,9 +1206,12 @@ fn render_network_request(
     let follow_redirects = render(&request.follow_redirects);
     let max_response_bytes = render(&request.max_response_bytes);
     let certificate_pins = render(&request.certificate_pins);
+    let append_on_206 = append_on_206
+        .map(render)
+        .unwrap_or_else(|| "false".to_owned());
     match destination {
         Some(destination) => format!(
-            "NexaNetwork.download(NexaRuntime.context(), {url}, {}, {method}, {body}, {headers}, ({timeout} * 1000.0).toLong(), {cache_policy}, {follow_redirects}, {max_response_bytes}, {certificate_pins})",
+            "NexaNetwork.download(NexaRuntime.context(), {url}, {}, {method}, {body}, {headers}, ({timeout} * 1000.0).toLong(), {cache_policy}, {follow_redirects}, {max_response_bytes}, {certificate_pins}, {append_on_206})",
             render(destination),
         ),
         None => format!(

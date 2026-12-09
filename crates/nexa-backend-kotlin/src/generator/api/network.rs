@@ -362,20 +362,22 @@ private class NexaCronetRequestClient(
         followRedirects: Boolean,
         cachePolicy: String = "Default",
         sink: OutputStream? = null,
+        sinkFactory: ((Int, List<Pair<String, String>>) -> OutputStream)? = null,
         uploadProvider: UploadDataProvider? = null,
     ): NexaNetworkResponse = suspendCancellableCoroutine { continuation ->
         // NetworkResponse exposes a ByteArray, so cap the in-memory builder to
         // the largest JVM array representation even if callers configure more.
-        val responseByteLimit = if (sink == null) {
+        val responseByteLimit = if (sink == null && sinkFactory == null) {
             minOf(maxResponseBytes, Int.MAX_VALUE.toLong() - 8L)
         } else {
             maxResponseBytes
         }
-        val output = if (sink == null) {
+        val output = if (sink == null && sinkFactory == null) {
             NexaByteArrayBuilder(responseByteLimit.coerceAtLeast(0L).toInt())
         } else {
             null
         }
+        val activeSink = java.util.concurrent.atomic.AtomicReference(sink)
         // Cronet permits one read at a time. Reuse a single transfer buffer for
         // fetch accumulation and for the serialized file-sink write path.
         val chunkBytes = ByteArray(32 * 1024)
@@ -385,6 +387,7 @@ private class NexaCronetRequestClient(
         fun fail(error: Throwable) {
             if (completed.compareAndSet(false, true)) {
                 output?.clear()
+                if (sinkFactory != null) runCatching { activeSink.getAndSet(null)?.close() }
                 continuation.resumeWithException(error)
             }
         }
@@ -404,6 +407,18 @@ private class NexaCronetRequestClient(
                     request.cancel()
                     return
                 }
+                if (sinkFactory != null) {
+                    try {
+                        val responseHeaders = info.allHeaders.flatMap { (name, values) ->
+                            values.map { name to it }
+                        }
+                        activeSink.set(sinkFactory(info.httpStatusCode, responseHeaders))
+                    } catch (error: Throwable) {
+                        fail(error)
+                        request.cancel()
+                        return
+                    }
+                }
                 request.read(ByteBuffer.allocateDirect(32 * 1024))
             }
 
@@ -419,10 +434,11 @@ private class NexaCronetRequestClient(
                 }
                 byteBuffer.get(chunkBytes, 0, chunkSize)
                 receivedBytes += chunkSize.toLong()
-                if (sink != null) {
+                val responseSink = activeSink.get()
+                if (responseSink != null) {
                     NexaCronetRuntime.ioExecutor().execute {
                         try {
-                            sink.write(chunkBytes, 0, chunkSize)
+                            responseSink.write(chunkBytes, 0, chunkSize)
                             byteBuffer.clear()
                             request.read(byteBuffer)
                         } catch (error: Throwable) {
@@ -438,6 +454,14 @@ private class NexaCronetRequestClient(
             }
 
             override fun onSucceeded(request: UrlRequest, info: UrlResponseInfo) {
+                if (sinkFactory != null) {
+                    try {
+                        activeSink.getAndSet(null)?.close()
+                    } catch (error: Throwable) {
+                        fail(error)
+                        return
+                    }
+                }
                 if (completed.compareAndSet(false, true)) continuation.resume(
                     NexaNetworkResponse(info.httpStatusCode, info.allHeaders.flatMap { (name, values) -> values.map { name to it } }, output?.take() ?: ByteArray(0))
                 )
@@ -474,6 +498,7 @@ private class NexaCronetRequestClient(
         continuation.invokeOnCancellation {
             if (completed.compareAndSet(false, true)) {
                 output?.clear()
+                if (sinkFactory != null) runCatching { activeSink.getAndSet(null)?.close() }
                 request?.cancel()
             }
         }
@@ -592,12 +617,6 @@ public object NexaNetwork {
     /** Shared Cronet callback executor for native streaming plugins in this app. */
     public fun cronetExecutor(): Executor = NexaCronetRuntime.executor()
 
-    private fun requireSuccessful(response: NexaNetworkResponse) {
-        if (response.statusCode !in 200..299) {
-            throw NexaNetworkException("HTTP ${response.statusCode}")
-        }
-    }
-
 "#,
         );
         if include_network_connectivity {
@@ -637,6 +656,7 @@ public object NexaNetwork {
         return response
     }
 
+    /** Streams to a file and returns response metadata, preserving partial bytes on failure. */
     public suspend fun download(
         context: Context,
         url: String,
@@ -645,49 +665,38 @@ public object NexaNetwork {
         body: ByteArray? = null,
         headers: Map<String, String> = emptyMap(),
         timeoutMillis: Long = 30_000L,
-        cachePolicy: String = "Default",
-        followRedirects: Boolean = true,
+        cachePolicy: String = "Reload",
+        followRedirects: Boolean = false,
         maxResponseBytes: Long = 64L * 1024L * 1024L,
         certificatePins: Set<String> = emptySet(),
-    ): Boolean {
-        withContext(Dispatchers.IO) {
-            val destination = File(destinationPath)
-            val parent = destination.absoluteFile.parentFile ?: File(".")
-            if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
-                throw java.io.IOException("could not create download directory")
-            }
-            val temporaryFile = File.createTempFile("nexa-download-", ".tmp", parent)
-            try {
-                NexaSerializedOutputStream(FileOutputStream(temporaryFile)).use { output ->
-                    val host = Uri.parse(url).host
-                    val pins = if (host != null && certificatePins.isNotEmpty()) {
-                        mapOf(host to certificatePins.map(::hexPin).toSet())
-                    } else {
-                        emptyMap()
-                    }
-                    val engine = NexaCronetRuntime.engine(context, pins)
-                    val response = withTimeout(timeoutMillis) {
-                        NexaCronetRequestClient(engine).execute(
-                            url,
-                            method,
-                            headers,
-                            body,
-                            maxResponseBytes,
-                            followRedirects,
-                            cachePolicy,
-                            output,
-                        )
-                    }
-                    requireSuccessful(response)
-                }
-                // The temporary file is a sibling, so rename replaces an
-                // existing destination atomically on the same filesystem.
-                android.system.Os.rename(temporaryFile.absolutePath, destination.absolutePath)
-            } finally {
-                temporaryFile.delete()
-            }
+        appendOn206: Boolean = false,
+    ): NexaNetworkResponse = withContext(Dispatchers.IO) {
+        val destination = File(destinationPath)
+        val parent = destination.absoluteFile.parentFile ?: File(".")
+        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
+            throw java.io.IOException("could not create download directory")
         }
-        return true
+        val host = Uri.parse(url).host
+        val pins = if (host != null && certificatePins.isNotEmpty()) {
+            mapOf(host to certificatePins.map(::hexPin).toSet())
+        } else {
+            emptyMap()
+        }
+        val engine = NexaCronetRuntime.engine(context, pins)
+        withTimeout(timeoutMillis) {
+            NexaCronetRequestClient(engine).execute(
+                url = url,
+                method = method,
+                headers = headers,
+                body = body,
+                maxResponseBytes = maxResponseBytes,
+                followRedirects = followRedirects,
+                cachePolicy = cachePolicy,
+                sinkFactory = { statusCode, _ ->
+                    NexaSerializedOutputStream(FileOutputStream(destination, appendOn206 && statusCode == 206))
+                },
+            )
+        }
     }
 
     public suspend fun upload(
@@ -946,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn downloads_stream_to_a_temporary_sibling_before_replacing_the_destination() {
+    fn downloads_stream_to_the_destination_and_return_response_metadata() {
         let mut output = SourceWriter::new();
         render(&mut output, true, false, false, false, false, false, false);
         let download = output
@@ -958,24 +967,15 @@ mod tests {
             .expect("find end of generated download helper")
             .0;
 
-        assert!(download.contains("File.createTempFile(\"nexa-download-\", \".tmp\", parent)"));
-        assert!(download.contains(
-            "NexaSerializedOutputStream(FileOutputStream(temporaryFile)).use { output ->"
-        ));
-        assert!(download.contains(
-            "android.system.Os.rename(temporaryFile.absolutePath, destination.absolutePath)"
-        ));
-        assert!(download.contains("finally {\n                temporaryFile.delete()"));
-        assert!(!download.contains("FileOutputStream(destination)"));
+        assert!(download.contains("public suspend fun download("));
+        assert!(download.contains("): NexaNetworkResponse = withContext(Dispatchers.IO)"));
         assert!(
-            download
-                .find("requireSuccessful(response)")
-                .expect("validate HTTP result")
-                < download
-                    .find("android.system.Os.rename(")
-                    .expect("commit completed download"),
-            "failed HTTP responses must not replace the destination"
+            download.contains("FileOutputStream(destination, appendOn206 && statusCode == 206)")
         );
+        assert!(download.contains("appendOn206: Boolean = false"));
+        assert!(!download.contains("nexa-download-"));
+        assert!(!download.contains("android.system.Os.rename("));
+        assert!(!download.contains("requireSuccessful(response)"));
     }
 
     #[test]
@@ -1083,7 +1083,7 @@ mod tests {
         assert!(!output.contains("import java.io.ByteArrayOutputStream"));
         assert!(!client.contains("ByteArrayOutputStream()"));
         assert!(output.contains("private class NexaSerializedOutputStream"));
-        assert!(output.contains("NexaSerializedOutputStream(FileOutputStream(temporaryFile)).use"));
+        assert!(output.contains("NexaSerializedOutputStream(FileOutputStream(destination, appendOn206 && statusCode == 206))"));
     }
 
     #[test]
@@ -1104,21 +1104,8 @@ mod tests {
         let mut output = SourceWriter::new();
         render(&mut output, true, false, false, false, false, false, false);
 
-        assert!(output.contains("private fun requireSuccessful(response: NexaNetworkResponse)"));
-        assert_eq!(
-            output
-                .as_str()
-                .matches("requireSuccessful(response)")
-                .count(),
-            1
-        );
-        assert_eq!(
-            output
-                .as_str()
-                .matches("response.statusCode !in 200..299")
-                .count(),
-            1
-        );
+        assert!(!output.contains("requireSuccessful(response)"));
+        assert!(!output.contains("response.statusCode !in 200..299"));
         let fetch = output
             .as_str()
             .split_once("public suspend fun fetch(")

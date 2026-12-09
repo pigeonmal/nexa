@@ -2567,7 +2567,7 @@ fn lower_map_method(
 fn is_collection_utility(name: &str) -> bool {
     matches!(
         name,
-        "random" | "first" | "last" | "shuffled" | "reverse" | "slice" | "take"
+        "random" | "first" | "last" | "shuffled" | "reverse" | "slice" | "take" | "appending"
     )
 }
 
@@ -2587,6 +2587,7 @@ fn lower_collection_utility(
         "reverse" => CollectionUtilityKind::Reverse,
         "slice" => CollectionUtilityKind::Slice,
         "take" => CollectionUtilityKind::Take,
+        "appending" => CollectionUtilityKind::Appending,
         _ => {
             return Err(CompileError::new(
                 span,
@@ -2623,6 +2624,16 @@ fn lower_collection_utility(
             (
                 None,
                 Some(Box::new(lower_expr(&arguments[0], Some(&int32), ctx)?)),
+                false,
+            )
+        }
+        CollectionUtilityKind::Appending => {
+            if arguments.len() != 1 {
+                return Err(CompileError::new(span, "`appending` expects one item"));
+            }
+            (
+                None,
+                Some(Box::new(lower_expr(&arguments[0], Some(&element_type), ctx)?)),
                 false,
             )
         }
@@ -2685,6 +2696,7 @@ fn infer_collection_utility_type(
         "reverse" => CollectionUtilityKind::Reverse,
         "slice" => CollectionUtilityKind::Slice,
         "take" => CollectionUtilityKind::Take,
+        "appending" => CollectionUtilityKind::Appending,
         _ => return None,
     };
     let Type::Array(element_type) = infer_expr_type(base, symbols, functions)? else {
@@ -2709,6 +2721,7 @@ fn infer_collection_utility_type(
             Some(Type::Array(element_type))
         }
         CollectionUtilityKind::Take if arguments.len() == 1 => Some(Type::Array(element_type)),
+        CollectionUtilityKind::Appending if arguments.len() == 1 => Some(Type::Array(element_type)),
         _ => None,
     }
 }
@@ -2723,6 +2736,7 @@ fn collection_utility_result_type(operation: CollectionUtilityKind, element_type
         | CollectionUtilityKind::Reverse
         | CollectionUtilityKind::Slice
         | CollectionUtilityKind::Take => Type::Array(Box::new(element_type.clone())),
+        CollectionUtilityKind::Appending => Type::Array(Box::new(element_type.clone())),
     }
 }
 
@@ -4107,6 +4121,7 @@ fn native_plan(
         "Network.download" => Ok(Expr::NetworkDownload {
             destination: Box::new(take("destinationPath")?),
             request: Box::new(network_request()?),
+            append_on_206: Box::new(take("appendOn206")?),
         }),
         "Path.join" => Ok(Expr::PathJoin {
             path: Box::new(take("path")?),
@@ -6623,7 +6638,13 @@ mod tests {
             assets_path: None,
             ios_sources: Vec::new(),
             ios_extension_sources: Vec::new(),
+            ios_objective_cpp_sources: Vec::new(),
             android_sources: Vec::new(),
+            android_cpp_sources: Vec::new(),
+            android_cpp_cmake: None,
+            android_jni_initialize: None,
+            ios_app_resources_from: Vec::new(),
+            android_app_resources_from: Vec::new(),
             cpp_sources: Vec::new(),
             cpp_headers: Vec::new(),
             cpp_standard: None,

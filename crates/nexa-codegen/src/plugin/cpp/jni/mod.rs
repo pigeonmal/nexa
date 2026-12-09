@@ -13,8 +13,9 @@ pub(crate) mod values;
 
 use self::values::{
     android_boxed_primitive, android_cpp_type, android_cpp_value, android_jni_class_descriptor,
-    android_jni_map_boxed_primitive, android_jni_type, android_kotlin_type,
-    android_primitive_array, android_primitive_descriptor, android_reference_array_element,
+    android_jni_class_descriptor_with_package, android_jni_map_boxed_primitive, android_jni_type,
+    android_kotlin_type, android_primitive_array, android_primitive_descriptor,
+    android_reference_array_element,
 };
 use super::abi::{
     bridge_strip_optional, bridge_type_name, cpp_factory_name, cpp_getter_name, cpp_identifier,
@@ -363,19 +364,37 @@ std::vector<std::uint8_t> fromJniBytes(JNIEnv* env, jbyteArray value) {
     return output;
 }
 
-nexa_buffer_view::BufferView fromJniBufferView(JNIEnv* env, jobject value) {
-    if (value == nullptr) {
-        throwIllegalState(env, "non-null Nexa BufferView was null at the JNI boundary");
-        return {nullptr, 0};
+class ScopedJniBufferView {
+public:
+    ScopedJniBufferView(JNIEnv* env, jbyteArray value) : env_(env), value_(value) {
+        if (value_ == nullptr) {
+            throwIllegalState(env_, "non-null Nexa BufferView was null at the JNI boundary");
+            return;
+        }
+        const jsize length = env_->GetArrayLength(value_);
+        if (length < 0) throw std::runtime_error("Nexa BufferView has an invalid length");
+        size_ = static_cast<std::size_t>(length);
+        if (size_ > 0) {
+            bytes_ = env_->GetByteArrayElements(value_, nullptr);
+            if (bytes_ == nullptr && !env_->ExceptionCheck()) {
+                throw std::bad_alloc();
+            }
+        }
     }
-    const jlong capacity = env->GetDirectBufferCapacity(value);
-    auto* address = env->GetDirectBufferAddress(value);
-    if (capacity < 0 || (capacity > 0 && address == nullptr)) {
-        throwIllegalState(env, "Nexa BufferView requires a direct ByteBuffer");
-        return {nullptr, 0};
+    ScopedJniBufferView(const ScopedJniBufferView&) = delete;
+    ScopedJniBufferView& operator=(const ScopedJniBufferView&) = delete;
+    ~ScopedJniBufferView() {
+        if (bytes_ != nullptr) env_->ReleaseByteArrayElements(value_, bytes_, JNI_ABORT);
     }
-    return {static_cast<const std::uint8_t*>(address), static_cast<std::size_t>(capacity)};
-}
+    nexa_buffer_view::BufferView view() const noexcept {
+        return {reinterpret_cast<const std::uint8_t*>(bytes_), size_};
+    }
+private:
+    JNIEnv* env_;
+    jbyteArray value_;
+    jbyte* bytes_{};
+    std::size_t size_{};
+};
 
 jbyteArray toJniBytes(JNIEnv* env, const std::vector<std::uint8_t>& value) {
     if (value.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max())) {
@@ -663,7 +682,8 @@ fn render_kotlin_class_native_declaration(
     method: &BridgeMethod,
     native_name: &str,
 ) {
-    let mut parameters = vec!["handle: Long".to_owned()];
+    let receiver_name = android_kotlin_class_receiver_parameter_name(method);
+    let mut parameters = vec![format!("{receiver_name}: Long")];
     parameters.extend(method.parameters.iter().map(|parameter| {
         format!(
             "{}: {}",
@@ -676,6 +696,25 @@ fn render_kotlin_class_native_declaration(
         "    external fun {native_name}({}): {return_type}\n",
         parameters.join(", ")
     ));
+}
+
+fn android_kotlin_class_receiver_parameter_name(method: &BridgeMethod) -> String {
+    let occupied = method
+        .parameters
+        .iter()
+        .map(|parameter| parameter.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if !occupied.contains("handle") {
+        return "handle".to_owned();
+    }
+
+    let mut candidate = "nexaHandle".to_owned();
+    let mut suffix = 1usize;
+    while occupied.contains(candidate.as_str()) {
+        candidate = format!("nexaHandle{suffix}");
+        suffix += 1;
+    }
+    candidate
 }
 
 fn render_kotlin_property_native_declarations(
@@ -767,11 +806,6 @@ fn kotlin_to_jni_expression(value: &str, ty: &BridgeType) -> String {
         BridgeType::Optional(inner) => (inner.as_ref(), true),
         other => (other, false),
     };
-    if matches!(shape, BridgeType::Scalar(BridgeScalar::BufferView)) {
-        return format!(
-            "java.nio.ByteBuffer.allocateDirect({value}.size).apply {{ put({value}); flip() }}"
-        );
-    }
     if let BridgeType::Map(key, map_value) = shape {
         let mut expression = if optional {
             "nexaOptionalMap".to_owned()
@@ -807,7 +841,10 @@ fn kotlin_to_jni_expression(value: &str, ty: &BridgeType) -> String {
             );
         }
         let Some(array) = android_primitive_array(element) else {
-            debug_assert!(android_reference_array_element(element).is_some());
+            debug_assert!(
+                android_reference_array_element(element).is_some()
+                    || matches!(element.as_ref(), BridgeType::Named { .. })
+            );
             return format!("{value}.toTypedArray()");
         };
         if is_set {
@@ -898,7 +935,10 @@ fn kotlin_from_jni_expression(expression: String, ty: &BridgeType) -> String {
             };
         }
         let Some(_array) = android_primitive_array(element) else {
-            debug_assert!(android_reference_array_element(element).is_some());
+            debug_assert!(
+                android_reference_array_element(element).is_some()
+                    || matches!(element.as_ref(), BridgeType::Named { .. })
+            );
             return if is_set {
                 format!("{expression}.toSet()")
             } else {
@@ -1192,8 +1232,12 @@ fn render_jni_service_method(
         "extern \"C\" JNIEXPORT {return_type} JNICALL {symbol}(JNIEnv* env, jobject thiz{prefix}) {{\n    (void)thiz;\n",
     ));
     render_jni_boundary_start(out, &return_type);
-    let arguments =
-        render_jni_argument_conversions(out, &method.parameters, jni_failure_return(&return_type));
+    let arguments = render_jni_argument_conversions(
+        out,
+        &method.parameters,
+        jni_failure_return(&return_type),
+        package,
+    );
     let call = format!(
         "{}::{}({})",
         cpp_identifier(interface_name),
@@ -1213,11 +1257,12 @@ fn render_jni_service_method(
             error_name,
             &call,
             jni_failure_return(&return_type),
+            package,
         );
     } else if success_type.is_void() {
         out.push_str(&format!("        {call};\n"));
     } else {
-        render_jni_return(out, success_type, &call);
+        render_jni_return(out, success_type, &call, package);
     }
     render_jni_boundary_end(out);
     out.push_str("}\n\n");
@@ -1252,7 +1297,7 @@ fn render_jni_constructor(
     render_jni_boundary_start(out, "jlong");
     let arguments = constructor
         .map(|constructor| {
-            render_jni_argument_conversions(out, &constructor.parameters, "return 0;")
+            render_jni_argument_conversions(out, &constructor.parameters, "return 0;", package)
         })
         .unwrap_or_default();
     out.push_str(&format!(
@@ -1293,6 +1338,7 @@ fn render_jni_property(
         out,
         &property.ty,
         &format!("(*handle)->{}()", cpp_getter_name(&property.name)),
+        package,
     );
     render_jni_boundary_end(out);
     out.push_str("}\n\n");
@@ -1322,6 +1368,7 @@ fn render_jni_property(
                 "value",
                 "return;",
                 "nexaJniArrayProperty",
+                package,
             )
         } else if let Some(scalar) = android_cpp_value(&property.ty) {
             if scalar.optional {
@@ -1383,7 +1430,9 @@ fn render_jni_class_method(
     let return_type = android_jni_type(success_type);
     let failure_return = jni_failure_return(&return_type);
     let symbol = jni_symbol(package, class_name, native_name);
-    let mut parameters = String::from("jlong rawHandle");
+    let raw_handle_name = android_jni_unique_method_name(method, "rawHandle");
+    let component_handle_name = android_jni_unique_method_name(method, "handle");
+    let mut parameters = format!("jlong {raw_handle_name}");
     for parameter in &method.parameters {
         parameters.push_str(&format!(
             ", {} {}",
@@ -1396,11 +1445,12 @@ fn render_jni_class_method(
     ));
     render_jni_boundary_start(out, &return_type);
     out.push_str(&format!(
-        "        auto* handle = requireHandle<{cpp_type_name}>(env, rawHandle);\n        if (handle == nullptr) {failure_return}\n"
+        "        auto* {component_handle_name} = requireHandle<{cpp_type_name}>(env, {raw_handle_name});\n        if ({component_handle_name} == nullptr) {failure_return}\n"
     ));
-    let arguments = render_jni_argument_conversions(out, &method.parameters, failure_return);
+    let arguments =
+        render_jni_argument_conversions(out, &method.parameters, failure_return, package);
     let call = format!(
-        "(*handle)->{}({})",
+        "(*{component_handle_name})->{}({})",
         cpp_identifier(&method.name),
         arguments.join(", ")
     );
@@ -1411,14 +1461,41 @@ fn render_jni_class_method(
         call
     };
     if let Some(error_name) = method.error_type() {
-        render_jni_typed_error_result(out, success_type, error_name, &call, failure_return);
+        render_jni_typed_error_result(
+            out,
+            success_type,
+            error_name,
+            &call,
+            failure_return,
+            package,
+        );
     } else if success_type.is_void() {
         out.push_str(&format!("        {call};\n"));
     } else {
-        render_jni_return(out, success_type, &call);
+        render_jni_return(out, success_type, &call, package);
     }
     render_jni_boundary_end(out);
     out.push_str("}\n\n");
+}
+
+fn android_jni_unique_method_name(method: &BridgeMethod, preferred: &str) -> String {
+    let occupied = method
+        .parameters
+        .iter()
+        .map(|parameter| parameter.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if !occupied.contains(preferred) {
+        return preferred.to_owned();
+    }
+
+    let mut suffix = 0usize;
+    loop {
+        let candidate = format!("{preferred}{suffix}");
+        if !occupied.contains(candidate.as_str()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 fn render_jni_dispose(
@@ -1507,7 +1584,7 @@ fn render_jni_event_setter(
         out.push_str(&format!(
             "                auto nexaArgument{index} = [&]() -> {jni_type} {{\n"
         ));
-        render_jni_return(out, &parameter.ty, &format!("nexaValue{index}"));
+        render_jni_return(out, &parameter.ty, &format!("nexaValue{index}"), package);
         out.push_str("                }();\n                if (nexaEnv->ExceptionCheck()) { nexaEnv->ExceptionClear(); return; }\n");
         let field = match jni_type.as_str() {
             "jboolean" => "z",
@@ -1599,6 +1676,26 @@ fn android_jni_callback_descriptor(ty: &BridgeType, package: &str) -> String {
     }
 }
 
+fn android_jni_struct_field_descriptor(ty: &BridgeType, package: &str) -> String {
+    match bridge_strip_optional(ty) {
+        BridgeType::Array(_) => "Ljava/util/List;".to_owned(),
+        BridgeType::Set(_) => "Ljava/util/Set;".to_owned(),
+        BridgeType::Map(..) => "Ljava/util/Map;".to_owned(),
+        _ => android_jni_callback_descriptor(ty, package),
+    }
+}
+
+fn android_jni_struct_field_type(ty: &BridgeType) -> String {
+    if matches!(
+        bridge_strip_optional(ty),
+        BridgeType::Array(_) | BridgeType::Set(_) | BridgeType::Map(..)
+    ) {
+        "jobject".to_owned()
+    } else {
+        android_jni_type(ty)
+    }
+}
+
 fn render_jni_boundary_start(out: &mut SourceWriter, return_type: &str) {
     out.push_str(&format!(
         "    return withJniExceptions(env, [&]() -> {return_type} {{\n"
@@ -1649,7 +1746,7 @@ fn render_android_jni_named_value_helpers(
                 let descriptor = ty
                     .fields
                     .iter()
-                    .map(|field| android_jni_callback_descriptor(&field.ty, package))
+                    .map(|field| android_jni_struct_field_descriptor(&field.ty, package))
                     .collect::<String>();
                 let mut constructor_descriptor = format!("({descriptor})V");
                 if ty.fields.is_empty() {
@@ -1661,8 +1758,8 @@ fn render_android_jni_named_value_helpers(
                 for (index, field) in ty.fields.iter().enumerate() {
                     let field_name = cpp_identifier(&field.name);
                     let getter = android_kotlin_getter_name(&field.name);
-                    let signature = android_jni_callback_descriptor(&field.ty, package);
-                    let jni_type = android_jni_type(&field.ty);
+                    let signature = android_jni_struct_field_descriptor(&field.ty, package);
+                    let jni_type = android_jni_struct_field_type(&field.ty);
                     let method = android_jni_call_method(&jni_type);
                     out.push_str(&format!(
                         "    jmethodID getter{index} = env->GetMethodID(valueClass.get(), \"{getter}\", \"(){signature}\");\n    if (getter{index} == nullptr) throw std::runtime_error(\"unable to resolve Kotlin data-class getter\");\n"
@@ -1676,7 +1773,23 @@ fn render_android_jni_named_value_helpers(
                             "    const {jni_type} field{index} = env->{method}(raw, getter{index});\n    if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read Kotlin data-class field\");\n"
                         ));
                     }
-                    let conversion = android_jni_to_cpp_field(&field.ty, index);
+                    let conversion = match bridge_strip_optional(&field.ty) {
+                        BridgeType::Array(element) => render_jni_list_field_to_cpp(
+                            out,
+                            element,
+                            index,
+                            &format!("nexaJni{name}Field{index}"),
+                            package,
+                        ),
+                        _ if field.ty.is_optional() => render_jni_optional_argument_conversion(
+                            out,
+                            &field.ty,
+                            &format!("field{index}.get()"),
+                            "throw std::runtime_error(\"unable to convert optional Kotlin struct field\");",
+                            &format!("nexaJni{name}OptionalField{index}"),
+                        ),
+                        _ => android_jni_to_cpp_field(&field.ty, index),
+                    };
                     out.push_str(&format!("    result.{field_name} = {conversion};\n"));
                 }
                 out.push_str("    return result;\n}\n\n");
@@ -1686,16 +1799,45 @@ fn render_android_jni_named_value_helpers(
                 ));
                 for (index, field) in ty.fields.iter().enumerate() {
                     let field_name = cpp_identifier(&field.name);
-                    let jni_type = android_jni_type(&field.ty);
-                    let conversion =
-                        android_cpp_to_jni_field(&field.ty, &format!("value.{field_name}"));
-                    if android_jni_type_is_reference(&jni_type) {
+                    let jni_type = android_jni_struct_field_type(&field.ty);
+                    if matches!(bridge_strip_optional(&field.ty), BridgeType::Array(element) if !element.is_optional())
+                    {
                         out.push_str(&format!(
-                            "    ScopedLocalRef<jobject> argument{index}(env, {conversion});\n    if (env->ExceptionCheck()) return nullptr;\n    arguments[{index}].l = argument{index}.get();\n"
+                            "    ScopedLocalRef<jobject> argument{index}(env, [&]() -> jobject {{\n"
+                        ));
+                        render_jni_list_field_to_java(
+                            out,
+                            &field.ty,
+                            &format!("value.{field_name}"),
+                            index,
+                            package,
+                        );
+                        out.push_str("    }());\n    if (env->ExceptionCheck()) return nullptr;\n");
+                        out.push_str(&format!(
+                            "    arguments[{index}].l = argument{index}.get();\n"
+                        ));
+                    } else if field.ty.is_optional() {
+                        out.push_str(&format!(
+                            "    ScopedLocalRef<jobject> argument{index}(env, [&]() -> jobject {{\n"
+                        ));
+                        render_jni_return(out, &field.ty, &format!("value.{field_name}"), package);
+                        out.push_str("    }());\n    if (env->ExceptionCheck()) return nullptr;\n");
+                        out.push_str(&format!(
+                            "    arguments[{index}].l = argument{index}.get();\n"
                         ));
                     } else {
-                        let field = android_jvalue_field(&jni_type);
-                        out.push_str(&format!("    arguments[{index}].{field} = {conversion};\n"));
+                        let conversion =
+                            android_cpp_to_jni_field(&field.ty, &format!("value.{field_name}"));
+                        if android_jni_type_is_reference(&jni_type) {
+                            out.push_str(&format!(
+                            "    ScopedLocalRef<jobject> argument{index}(env, {conversion});\n    if (env->ExceptionCheck()) return nullptr;\n    arguments[{index}].l = argument{index}.get();\n"
+                        ));
+                        } else {
+                            let field = android_jvalue_field(&jni_type);
+                            out.push_str(&format!(
+                                "    arguments[{index}].{field} = {conversion};\n"
+                            ));
+                        }
                     }
                 }
                 out.push_str("    return env->NewObjectA(valueClass.get(), constructor, arguments.data());\n}\n\n");
@@ -1750,7 +1892,134 @@ fn android_jni_call_method(jni_type: &str) -> &'static str {
 }
 
 fn android_jni_type_is_reference(jni_type: &str) -> bool {
-    matches!(jni_type, "jobject" | "jstring" | "jbyteArray")
+    jni_type == "jobject" || jni_type == "jstring" || jni_type.ends_with("Array")
+}
+
+fn render_jni_list_field_to_cpp(
+    out: &mut SourceWriter,
+    element: &BridgeType,
+    field_index: usize,
+    local: &str,
+    _package: &str,
+) -> String {
+    let element_cpp = android_cpp_type(element);
+    out.push_str(&format!(
+        "    if (field{field_index}.get() == nullptr) {{ throwIllegalState(env, \"non-null Kotlin list field was null\"); throw std::runtime_error(\"null JNI list field\"); }}\n    ScopedLocalRef<jclass> {local}ListClass(env, env->FindClass(\"java/util/List\"));\n    if ({local}ListClass.get() == nullptr) throw std::runtime_error(\"unable to resolve Kotlin List class\");\n    jmethodID {local}Size = env->GetMethodID({local}ListClass.get(), \"size\", \"()I\");\n    jmethodID {local}Get = env->GetMethodID({local}ListClass.get(), \"get\", \"(I)Ljava/lang/Object;\");\n    if ({local}Size == nullptr || {local}Get == nullptr) throw std::runtime_error(\"unable to resolve Kotlin List accessors\");\n    const jint {local}Length = env->CallIntMethod(field{field_index}.get(), {local}Size);\n    if (env->ExceptionCheck() || {local}Length < 0) throw std::runtime_error(\"unable to read Kotlin List size\");\n    std::vector<{element_cpp}> {local};\n    {local}.reserve(static_cast<std::size_t>({local}Length));\n"
+    ));
+    out.push_str(&format!(
+        "    for (jint {local}Index = 0; {local}Index < {local}Length; ++{local}Index) {{\n        ScopedLocalRef<jobject> {local}Item(env, env->CallObjectMethod(field{field_index}.get(), {local}Get, {local}Index));\n        if (env->ExceptionCheck() || {local}Item.get() == nullptr) throw std::runtime_error(\"unable to read non-null Kotlin List element\");\n"
+    ));
+    let expression = match element {
+        BridgeType::Scalar(BridgeScalar::String) => {
+            format!("fromJniString(env, static_cast<jstring>({local}Item.get()))")
+        }
+        BridgeType::Scalar(BridgeScalar::Bytes) => {
+            format!("fromJniBytes(env, static_cast<jbyteArray>({local}Item.get()))")
+        }
+        BridgeType::Named { name, .. } => {
+            format!(
+                "nexaFromJni{}(env, {local}Item.get())",
+                cpp_identifier(name)
+            )
+        }
+        BridgeType::Scalar(scalar) => {
+            let scalar = android_cpp_value(&BridgeType::Scalar(*scalar))
+                .expect("validated list scalar field has an Android mapping");
+            let boxed = android_boxed_primitive(bridge_type_name(element))
+                .expect("validated list primitive field has a boxed JVM carrier");
+            let call = android_jni_call_method(scalar.jni);
+            let field = format!("{local}ItemValue");
+            let class = format!("{local}ItemClass");
+            let method = format!("{local}ItemUnbox");
+            out.push_str(&format!(
+                "        ScopedLocalRef<jclass> {class}(env, env->FindClass(\"{}\"));\n        if ({class}.get() == nullptr) throw std::runtime_error(\"unable to resolve boxed Kotlin List value\");\n        jmethodID {method} = env->GetMethodID({class}.get(), \"{}\", \"{}\");\n        if ({method} == nullptr) throw std::runtime_error(\"unable to resolve boxed Kotlin List accessor\");\n        const {} {field} = env->{call}({local}Item.get(), {method});\n        if (env->ExceptionCheck()) throw std::runtime_error(\"unable to read boxed Kotlin List value\");\n",
+                boxed.class_name,
+                boxed.unbox_method,
+                boxed.unbox_signature,
+                scalar.jni,
+            ));
+            format!("static_cast<{}>({field})", scalar.cpp)
+        }
+        _ => {
+            debug_assert!(
+                false,
+                "validated Kotlin List fields use supported scalar or named elements"
+            );
+            "0".to_owned()
+        }
+    };
+    out.push_str(&format!(
+        "        {local}.push_back({expression});\n    }}\n"
+    ));
+    format!("std::move({local})")
+}
+
+fn render_jni_list_field_to_java(
+    out: &mut SourceWriter,
+    ty: &BridgeType,
+    expression: &str,
+    field_index: usize,
+    _package: &str,
+) {
+    let BridgeType::Array(element) = bridge_strip_optional(ty) else {
+        debug_assert!(false, "Kotlin List field conversion requires an array type");
+        return;
+    };
+    out.push_str(&format!(
+        "        if ({expression}.size() > static_cast<std::size_t>(std::numeric_limits<jint>::max())) throw std::length_error(\"native plugin list is too large for Kotlin\");\n        ScopedLocalRef<jclass> nexaListClass{field_index}(env, env->FindClass(\"java/util/ArrayList\"));\n        if (nexaListClass{field_index}.get() == nullptr) return nullptr;\n        jmethodID nexaListConstructor{field_index} = env->GetMethodID(nexaListClass{field_index}.get(), \"<init>\", \"(I)V\");\n        jmethodID nexaListAdd{field_index} = env->GetMethodID(nexaListClass{field_index}.get(), \"add\", \"(Ljava/lang/Object;)Z\");\n        if (nexaListConstructor{field_index} == nullptr || nexaListAdd{field_index} == nullptr) return nullptr;\n        ScopedLocalRef<jobject> nexaList{field_index}(env, env->NewObject(nexaListClass{field_index}.get(), nexaListConstructor{field_index}, static_cast<jint>({expression}.size())));\n        if (nexaList{field_index}.get() == nullptr) return nullptr;\n"
+    ));
+    if !matches!(
+        element.as_ref(),
+        BridgeType::Scalar(BridgeScalar::String | BridgeScalar::Bytes) | BridgeType::Named { .. }
+    ) && let Some(_) = android_cpp_value(element)
+    {
+        let boxed = android_boxed_primitive(bridge_type_name(element))
+            .expect("validated list primitive field has a boxed JVM carrier");
+        out.push_str(&format!(
+            "        ScopedLocalRef<jclass> nexaListElementClass{field_index}(env, env->FindClass(\"{}\"));\n        if (nexaListElementClass{field_index}.get() == nullptr) return nullptr;\n        jmethodID nexaListValueOf{field_index} = env->GetStaticMethodID(nexaListElementClass{field_index}.get(), \"valueOf\", \"{}\");\n        if (nexaListValueOf{field_index} == nullptr) return nullptr;\n",
+            boxed.class_name, boxed.value_of_signature
+        ));
+    }
+    out.push_str(&format!(
+        "        for (const auto& nexaListValue{field_index} : {expression}) {{\n"
+    ));
+    let conversion = match element.as_ref() {
+        BridgeType::Scalar(BridgeScalar::String) => {
+            format!("toJniString(env, nexaListValue{field_index})")
+        }
+        BridgeType::Scalar(BridgeScalar::Bytes) => {
+            format!("toJniBytes(env, nexaListValue{field_index})")
+        }
+        BridgeType::Named { name, .. } => format!(
+            "nexaToJni{}(env, nexaListValue{field_index})",
+            cpp_identifier(name)
+        ),
+        BridgeType::Scalar(scalar) => {
+            let value = android_cpp_value(&BridgeType::Scalar(*scalar))
+                .expect("validated list scalar field has an Android mapping");
+            let carrier = if value.unsigned {
+                format!(
+                    "std::bit_cast<{}>(static_cast<{}>(nexaListValue{field_index}))",
+                    value.jni, value.cpp
+                )
+            } else {
+                format!("static_cast<{}>(nexaListValue{field_index})", value.jni)
+            };
+            format!(
+                "env->CallStaticObjectMethod(nexaListElementClass{field_index}.get(), nexaListValueOf{field_index}, {carrier})"
+            )
+        }
+        _ => {
+            debug_assert!(
+                false,
+                "validated Kotlin List fields use supported scalar or named elements"
+            );
+            "nullptr".to_owned()
+        }
+    };
+    out.push_str(&format!(
+        "            ScopedLocalRef<jobject> nexaListElement{field_index}(env, {conversion});\n            if (nexaListElement{field_index}.get() == nullptr || env->ExceptionCheck()) return nullptr;\n            env->CallBooleanMethod(nexaList{field_index}.get(), nexaListAdd{field_index}, nexaListElement{field_index}.get());\n            if (env->ExceptionCheck()) return nullptr;\n        }}\n        return nexaList{field_index}.release();\n"
+    ));
 }
 
 fn android_jvalue_field(jni_type: &str) -> &'static str {
@@ -1805,6 +2074,7 @@ fn render_jni_argument_conversions(
     out: &mut SourceWriter,
     parameters: &[BridgeParameter],
     failure_return: &str,
+    package: &str,
 ) -> Vec<String> {
     parameters
         .iter()
@@ -1812,8 +2082,9 @@ fn render_jni_argument_conversions(
         .map(|(index, parameter)| {
             if matches!(parameter.ty, BridgeType::Scalar(BridgeScalar::BufferView)) {
                 let local = format!("nexaJniBufferViewArgument{index}");
+                let storage = format!("nexaJniBufferViewStorage{index}");
                 out.push_str(&format!(
-                    "        auto {local} = fromJniBufferView(env, {});\n        if (env->ExceptionCheck()) {failure_return}\n",
+                    "        ScopedJniBufferView {storage}(env, {});\n        if (env->ExceptionCheck()) {failure_return}\n        auto {local} = {storage}.view();\n",
                     parameter.name
                 ));
                 return local;
@@ -1848,6 +2119,7 @@ fn render_jni_argument_conversions(
                     &parameter.name,
                     failure_return,
                     &local,
+                    package,
                 );
             }
             let Some(scalar) = android_cpp_value(&parameter.ty) else {
@@ -1900,6 +2172,7 @@ fn render_jni_array_argument_conversion(
     value: &str,
     failure_return: &str,
     local: &str,
+    package: &str,
 ) -> String {
     let element = match ty {
         BridgeType::Array(element) | BridgeType::Set(element) => element,
@@ -1919,9 +2192,16 @@ fn render_jni_array_argument_conversion(
         ))
         || element.is_optional()
     {
-        return render_jni_nested_array_argument_conversion(out, ty, value, failure_return, local);
+        return render_jni_nested_array_argument_conversion(
+            out,
+            ty,
+            value,
+            failure_return,
+            local,
+            package,
+        );
     }
-    render_jni_array_argument_conversion_flat(out, ty, value, failure_return, local)
+    render_jni_array_argument_conversion_flat(out, ty, value, failure_return, local, package)
 }
 
 fn render_jni_nested_array_argument_conversion(
@@ -1930,6 +2210,7 @@ fn render_jni_nested_array_argument_conversion(
     value: &str,
     failure_return: &str,
     local: &str,
+    package: &str,
 ) -> String {
     // Optional collections are rejected by plan validation; the dispatch
     // above only routes non-optional arrays and sets here.
@@ -1979,6 +2260,7 @@ fn render_jni_nested_array_argument_conversion(
             &format!("{local}Element"),
             failure_return,
             &element_local,
+            package,
         )
     } else {
         render_jni_optional_argument_conversion(
@@ -2006,6 +2288,7 @@ fn render_jni_array_argument_conversion_flat(
     value: &str,
     failure_return: &str,
     local: &str,
+    package: &str,
 ) -> String {
     let element = match ty {
         BridgeType::Array(element) | BridgeType::Set(element) => element,
@@ -2019,28 +2302,41 @@ fn render_jni_array_argument_conversion_flat(
     };
     let is_set = matches!(ty, BridgeType::Set(_));
     if android_primitive_array(element).is_none() {
-        let Some(scalar) = android_reference_array_element(element) else {
-            debug_assert!(
-                false,
-                "validated reference array elements map to an Android value"
-            );
-            return String::new();
+        let (jni_type, conversion, cpp_type, element_class) = match element.as_ref() {
+            BridgeType::Scalar(BridgeScalar::String) => (
+                "jstring",
+                "fromJniString".to_owned(),
+                "std::string".to_owned(),
+                "java/lang/String".to_owned(),
+            ),
+            BridgeType::Scalar(BridgeScalar::Bytes) => (
+                "jbyteArray",
+                "fromJniBytes".to_owned(),
+                "std::vector<std::uint8_t>".to_owned(),
+                "[B".to_owned(),
+            ),
+            BridgeType::Named { name, .. } if !is_set => (
+                "jobject",
+                format!("nexaFromJni{}", cpp_identifier(name)),
+                android_cpp_type(element),
+                format!("{}/{}", package.replace('.', "/"), name),
+            ),
+            _ => {
+                debug_assert!(
+                    false,
+                    "validated reference array elements map to an Android value"
+                );
+                return String::new();
+            }
         };
-        let (jni_type, conversion) =
-            if matches!(element.as_ref(), BridgeType::Scalar(BridgeScalar::String)) {
-                ("jstring", "fromJniString")
-            } else {
-                ("jbyteArray", "fromJniBytes")
-            };
         if is_set {
             out.push_str(&format!(
                 "        if ({value} == nullptr) {{\n            throwIllegalState(env, \"non-null Nexa set was null at the JNI boundary\");\n            {failure_return}\n        }}\n        const jsize {local}Length = env->GetArrayLength(static_cast<jobjectArray>({value}));\n        if (env->ExceptionCheck()) {failure_return}\n        std::set<{}> {local};\n        for (jsize index = 0; index < {local}Length; ++index) {{\n            auto {local}Element = static_cast<{jni_type}>(env->GetObjectArrayElement(static_cast<jobjectArray>({value}), index));\n            if (env->ExceptionCheck()) {failure_return}\n            auto {local}Value = {conversion}(env, {local}Element);\n            if ({local}Element != nullptr) env->DeleteLocalRef({local}Element);\n            if (env->ExceptionCheck()) {failure_return}\n            {local}.insert(std::move({local}Value));\n        }}\n",
-                scalar.cpp,
+                cpp_type,
             ));
         } else {
             out.push_str(&format!(
-                "        if ({value} == nullptr) {{\n            throwIllegalState(env, \"non-null Nexa array was null at the JNI boundary\");\n            {failure_return}\n        }}\n        const jsize {local}Length = env->GetArrayLength(static_cast<jobjectArray>({value}));\n        if (env->ExceptionCheck()) {failure_return}\n        std::vector<{}> {local};\n        {local}.reserve(static_cast<std::size_t>({local}Length));\n        for (jsize index = 0; index < {local}Length; ++index) {{\n            auto {local}Element = static_cast<{jni_type}>(env->GetObjectArrayElement(static_cast<jobjectArray>({value}), index));\n            if (env->ExceptionCheck()) {failure_return}\n            auto {local}Value = {conversion}(env, {local}Element);\n            if ({local}Element != nullptr) env->DeleteLocalRef({local}Element);\n            if (env->ExceptionCheck()) {failure_return}\n            {local}.push_back(std::move({local}Value));\n        }}\n",
-                scalar.cpp,
+                "        if ({value} == nullptr) {{\n            throwIllegalState(env, \"non-null Nexa array was null at the JNI boundary\");\n            {failure_return}\n        }}\n        const jsize {local}Length = env->GetArrayLength(static_cast<jobjectArray>({value}));\n        if (env->ExceptionCheck()) {failure_return}\n        ScopedLocalRef<jclass> {local}ElementClass(env, env->FindClass(\"{element_class}\"));\n        if ({local}ElementClass.get() == nullptr) {failure_return}\n        std::vector<{cpp_type}> {local};\n        {local}.reserve(static_cast<std::size_t>({local}Length));\n        for (jsize index = 0; index < {local}Length; ++index) {{\n            auto {local}Element = static_cast<{jni_type}>(env->GetObjectArrayElement(static_cast<jobjectArray>({value}), index));\n            if (env->ExceptionCheck()) {failure_return}\n            if ({local}Element == nullptr) {{ throwIllegalState(env, \"non-null Nexa array contained null\"); {failure_return} }}\n            auto {local}Value = {conversion}(env, {local}Element);\n            env->DeleteLocalRef({local}Element);\n            if (env->ExceptionCheck()) {failure_return}\n            {local}.push_back(std::move({local}Value));\n        }}\n",
             ));
         }
         return format!("std::move({local})");
@@ -2471,7 +2767,12 @@ fn render_jni_optional_argument_conversion(
     format!("std::move({local})")
 }
 
-pub(crate) fn render_jni_return(out: &mut SourceWriter, ty: &BridgeType, expression: &str) {
+pub(crate) fn render_jni_return(
+    out: &mut SourceWriter,
+    ty: &BridgeType,
+    expression: &str,
+    package: &str,
+) {
     // Optional wrappers are transparent to shape dispatch, mirroring how
     // the historical renderer matched on the inner type name.
     let shape = bridge_strip_optional(ty);
@@ -2512,7 +2813,7 @@ pub(crate) fn render_jni_return(out: &mut SourceWriter, ty: &BridgeType, express
             ))
             || element.is_optional()
         {
-            render_jni_nested_array_return(out, ty, expression);
+            render_jni_nested_array_return(out, ty, expression, package);
             return;
         }
         let cpp_element = android_cpp_type(element);
@@ -2524,19 +2825,25 @@ pub(crate) fn render_jni_return(out: &mut SourceWriter, ty: &BridgeType, express
             out.push_str(&format!("        auto nexaArrayValues = {expression};\n"));
         }
         if android_primitive_array(element).is_none() {
-            let Some(_) = android_reference_array_element(element) else {
-                debug_assert!(
-                    false,
-                    "validated reference array elements map to an Android value"
-                );
-                return;
+            let (element_class, conversion) = match element.as_ref() {
+                BridgeType::Scalar(BridgeScalar::String) => {
+                    ("java/lang/String".to_owned(), "toJniString".to_owned())
+                }
+                BridgeType::Scalar(BridgeScalar::Bytes) => {
+                    ("[B".to_owned(), "toJniBytes".to_owned())
+                }
+                BridgeType::Named { name, .. } if !is_set => (
+                    format!("{}/{}", package.replace('.', "/"), name),
+                    format!("nexaToJni{}", cpp_identifier(name)),
+                ),
+                _ => {
+                    debug_assert!(
+                        false,
+                        "validated reference array elements map to an Android value"
+                    );
+                    return;
+                }
             };
-            let (element_class, conversion) =
-                if matches!(element.as_ref(), BridgeType::Scalar(BridgeScalar::String)) {
-                    ("java/lang/String", "toJniString")
-                } else {
-                    ("[B", "toJniBytes")
-                };
             out.push_str(&format!(
                 "        if (nexaArrayValues.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max())) throw std::length_error(\"native plugin array is too large for JNI\");\n        const auto nexaArrayLength = static_cast<jsize>(nexaArrayValues.size());\n        jclass nexaArrayElementClass = env->FindClass(\"{element_class}\");\n        if (nexaArrayElementClass == nullptr) return nullptr;\n        auto nexaArrayOutput = env->NewObjectArray(nexaArrayLength, nexaArrayElementClass, nullptr);\n        if (nexaArrayOutput == nullptr) return nullptr;\n        for (jsize index = 0; index < nexaArrayLength; ++index) {{\n            auto nexaArrayElement = {conversion}(env, nexaArrayValues[index]);\n            if (env->ExceptionCheck()) return nullptr;\n            env->SetObjectArrayElement(nexaArrayOutput, index, nexaArrayElement);\n            if (nexaArrayElement != nullptr) env->DeleteLocalRef(nexaArrayElement);\n            if (env->ExceptionCheck()) return nullptr;\n        }}\n        env->DeleteLocalRef(nexaArrayElementClass);\n        return nexaArrayOutput;\n"
             ));
@@ -2618,7 +2925,12 @@ pub(crate) fn render_jni_return(out: &mut SourceWriter, ty: &BridgeType, express
     }
 }
 
-fn render_jni_nested_array_return(out: &mut SourceWriter, ty: &BridgeType, expression: &str) {
+fn render_jni_nested_array_return(
+    out: &mut SourceWriter,
+    ty: &BridgeType,
+    expression: &str,
+    package: &str,
+) {
     let element: &BridgeType = match ty {
         BridgeType::Array(element) | BridgeType::Set(element) => element,
         _ => {
@@ -2626,7 +2938,7 @@ fn render_jni_nested_array_return(out: &mut SourceWriter, ty: &BridgeType, expre
             return;
         }
     };
-    let Some(element_class) = android_jni_class_descriptor(element) else {
+    let Some(element_class) = android_jni_class_descriptor_with_package(element, package) else {
         debug_assert!(
             false,
             "validated nested array element has a JNI array class"
@@ -2650,6 +2962,7 @@ fn render_jni_nested_array_return(out: &mut SourceWriter, ty: &BridgeType, expre
         out,
         element,
         "nexaNestedArrayValues[static_cast<std::size_t>(nexaNestedArrayIndex)]",
+        package,
     );
     out.push_str(
         "            }();\n            if (env->ExceptionCheck()) return nullptr;\n            env->SetObjectArrayElement(nexaNestedArrayOutput, nexaNestedArrayIndex, nexaNestedArrayElement);\n            if (nexaNestedArrayElement != nullptr) env->DeleteLocalRef(nexaNestedArrayElement);\n            if (env->ExceptionCheck()) return nullptr;\n        }\n        return nexaNestedArrayOutput;\n",

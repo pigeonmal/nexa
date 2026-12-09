@@ -36,7 +36,7 @@ pub(crate) fn swift_type(ty: &Type) -> String {
         Type::Numeric(numeric) => swift_numeric(*numeric).to_owned(),
         Type::Optional(inner) => format!("{}?", swift_type(inner)),
         Type::Result(value, error) => {
-            format!("Result<{}, {}>", swift_type(value), swift_type(error))
+            format!("NexaResult<{}, {}>", swift_type(value), swift_type(error))
         }
         Type::Array(element) => format!("[{}]", swift_type(element)),
         Type::Set(element) => format!("Set<{}>", swift_type(element)),
@@ -157,6 +157,48 @@ public extension Result {
         case .failure(let error): return error
         }
     }
+}
+
+/// A value result whose failure type is not required to conform to `Error`.
+/// Nexa's `Result<T, E>` has no such constraint, so Swift needs its own carrier
+/// instead of the standard library's `Result`.
+public enum NexaResult<Success, Failure> {
+    case success(Success)
+    case failure(Failure)
+
+    public var isFailure: Bool { !isSuccess }
+
+    public var isSuccess: Bool {
+        if case .success = self { return true }
+        return false
+    }
+
+    public var value: Success? {
+        guard case .success(let value) = self else { return nil }
+        return value
+    }
+
+    public var error: Failure? {
+        guard case .failure(let error) = self else { return nil }
+        return error
+    }
+
+    public func get() throws -> Success {
+        switch self {
+        case .success(let value): return value
+        case .failure(let error):
+            throw NexaResultUnwrapError(failure: error)
+        }
+    }
+}
+
+extension NexaResult: Equatable where Success: Equatable, Failure: Equatable {}
+extension NexaResult: Hashable where Success: Hashable, Failure: Hashable {}
+extension NexaResult: Sendable where Success: Sendable, Failure: Sendable {}
+
+public struct NexaResultUnwrapError<Failure>: Error, @unchecked Sendable {
+    public let failure: Failure
+    public init(failure: Failure) { self.failure = failure }
 }
 
 public enum NexaComponentRefError<Failure: Error>: Error {

@@ -99,8 +99,8 @@ pub(crate) fn android_cpp_value(ty: &BridgeType) -> Option<AndroidValue> {
         ),
         BridgeScalar::BufferView => (
             "ByteArray",
-            "java.nio.ByteBuffer",
-            "jobject",
+            "ByteArray",
+            "jbyteArray",
             "nexa_buffer_view::BufferView",
             None,
             None,
@@ -144,7 +144,7 @@ pub(crate) fn android_jni_class_descriptor(ty: &BridgeType) -> Option<String> {
                 BridgeScalar::Float64 => "D",
                 BridgeScalar::String => "Ljava/lang/String;",
                 BridgeScalar::Bytes => "[B",
-                BridgeScalar::BufferView => "Ljava/nio/ByteBuffer;",
+                BridgeScalar::BufferView => "[B",
                 BridgeScalar::Void => return None,
             }
             .to_owned(),
@@ -182,6 +182,40 @@ pub(crate) fn android_jni_class_descriptor(ty: &BridgeType) -> Option<String> {
         | BridgeType::Triple(..)
         | BridgeType::Result { .. }
         | BridgeType::Signal(..) => None,
+    }
+}
+
+pub(crate) fn android_jni_class_descriptor_with_package(
+    ty: &BridgeType,
+    package: &str,
+) -> Option<String> {
+    match ty {
+        BridgeType::Named { name, .. } => {
+            Some(format!("L{}/{};", package.replace('.', "/"), name))
+        }
+        BridgeType::Optional(inner) => {
+            android_jni_class_descriptor_with_package(inner, package)
+        }
+        BridgeType::Array(element) | BridgeType::Set(element) => {
+            if android_primitive_array(element).is_some() {
+                let descriptor = match element.as_ref() {
+                    BridgeType::Scalar(BridgeScalar::Bool) => "Z",
+                    BridgeType::Scalar(BridgeScalar::Int8 | BridgeScalar::UInt8) => "B",
+                    BridgeType::Scalar(BridgeScalar::Int16 | BridgeScalar::UInt16) => "S",
+                    BridgeType::Scalar(BridgeScalar::Int32 | BridgeScalar::UInt32) => "I",
+                    BridgeType::Scalar(BridgeScalar::Int64 | BridgeScalar::UInt64) => "J",
+                    BridgeType::Scalar(BridgeScalar::Float32) => "F",
+                    BridgeType::Scalar(BridgeScalar::Float64) => "D",
+                    _ => return None,
+                };
+                return Some(format!("[{descriptor}"));
+            }
+            Some(format!(
+                "[{}",
+                android_jni_class_descriptor_with_package(element, package)?
+            ))
+        }
+        _ => android_jni_class_descriptor(ty),
     }
 }
 pub(crate) fn android_primitive_descriptor(ty: &BridgeType) -> &'static str {
@@ -648,8 +682,8 @@ pub(crate) fn android_scalar_value(scalar: BridgeScalar, optional: bool) -> Andr
         ),
         BridgeScalar::BufferView => (
             "ByteArray",
-            "java.nio.ByteBuffer",
-            "jobject",
+            "ByteArray",
+            "jbyteArray",
             "nexa_buffer_view::BufferView",
             None,
             None,

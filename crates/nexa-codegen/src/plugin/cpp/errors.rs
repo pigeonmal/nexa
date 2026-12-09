@@ -22,6 +22,7 @@ pub(crate) fn render_jni_typed_error_result(
     error_name: &str,
     expression: &str,
     failure_return: &str,
+    package: &str,
 ) {
     let error_name = cpp_identifier(error_name);
     out.push_str(&format!(
@@ -30,7 +31,7 @@ pub(crate) fn render_jni_typed_error_result(
     if success_type.is_void() {
         return;
     }
-    render_jni_return(out, success_type, "nexaCppTypedResult.value()");
+    render_jni_return(out, success_type, "nexaCppTypedResult.value()", package);
 }
 
 pub(crate) fn render_android_error_factory(

@@ -97,7 +97,6 @@ private final class NexaNetworkPathStatus: @unchecked Sendable {
 public enum NexaNetworkError: Error {
     case invalidURL
     case invalidResponse
-    case httpStatus(Int)
     case responseTooLarge
     case invalidUploadField
 }
@@ -353,6 +352,7 @@ public enum NexaNetwork {
         }
     }
 
+    /// Streams a response to disk and returns its headers. Partial bytes remain on transfer failure.
     public static func download(
         url: String,
         destinationPath: String,
@@ -360,11 +360,12 @@ public enum NexaNetwork {
         body: Data? = nil,
         headers: [String: String] = [:],
         timeout: TimeInterval = 30,
-        cachePolicy: String = "Default",
-        followRedirects: Bool = true,
+        cachePolicy: String = "Reload",
+        followRedirects: Bool = false,
         maxResponseBytes: Int = 64 * 1024 * 1024,
-        certificatePins: Set<String> = []
-    ) async throws -> Bool {
+        certificatePins: Set<String> = [],
+        appendOn206: Bool = false
+    ) async throws -> NexaNetworkResponse {
         guard let url = URL(string: url) else { throw NexaNetworkError.invalidURL }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -391,9 +392,6 @@ public enum NexaNetwork {
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        let temporaryURL = destination.deletingLastPathComponent()
-            .appendingPathComponent(".nexa-download-\(UUID().uuidString).tmp")
-        defer { try? FileManager.default.removeItem(at: temporaryURL) }
         let collector = delegate?.collector ?? NexaURLSessionSupport.collector
         let response: URLResponse
         do {
@@ -401,23 +399,15 @@ public enum NexaNetwork {
                 for: request,
                 in: session,
                 limit: maxResponseBytes,
-                destinationURL: temporaryURL
+                destinationURL: destination,
+                appendOn206: appendOn206,
+                preservePartialOnError: true,
+                deferFileCreation: true
             )
         } catch NexaBoundedResponseError.responseTooLarge {
             throw NexaNetworkError.responseTooLarge
         }
-        guard let response = response as? HTTPURLResponse else {
-            throw NexaNetworkError.invalidResponse
-        }
-        guard (200..<300).contains(response.statusCode) else {
-            throw NexaNetworkError.httpStatus(response.statusCode)
-        }
-        if FileManager.default.fileExists(atPath: destination.path) {
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporaryURL)
-        } else {
-            try FileManager.default.moveItem(at: temporaryURL, to: destination)
-        }
-        return true
+        return try makeResponse(data: Data(), response: response, maxResponseBytes: maxResponseBytes)
     }
 
     public static func upload(
@@ -756,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn downloads_validate_before_replacing_an_existing_file() {
+    fn downloads_stream_to_the_destination_and_return_response_metadata() {
         let mut output = SourceWriter::new();
         render(&mut output, true, false, false, false, false, false);
         let download = output
@@ -770,20 +760,16 @@ mod tests {
 
         assert!(download.contains("try await collector.download("));
         assert!(download.contains("limit: maxResponseBytes"));
-        assert!(download.contains("destinationURL: temporaryURL"));
+        assert!(download.contains("destinationURL: destination"));
+        assert!(download.contains("appendOn206: appendOn206"));
+        assert!(download.contains("preservePartialOnError: true"));
+        assert!(download.contains("deferFileCreation: true"));
+        assert!(download.contains("async throws -> NexaNetworkResponse"));
+        assert!(download.contains("return try makeResponse(data: Data(), response: response"));
         assert!(!download.contains("session.download(for: request)"));
-        assert!(download.contains("replaceItemAt(destination, withItemAt: temporaryURL)"));
-        assert!(download.contains("moveItem(at: temporaryURL, to: destination)"));
-        assert!(!download.contains("removeItem(at: destination)"));
-        assert!(
-            download
-                .find("guard (200..<300)")
-                .expect("validate HTTP status")
-                < download
-                    .find("replaceItemAt(destination")
-                    .expect("replace after validation"),
-            "failed HTTP responses must not replace the destination"
-        );
+        assert!(!download.contains("temporaryURL"));
+        assert!(!download.contains("replaceItemAt(destination"));
+        assert!(!download.contains("guard (200..<300)"));
     }
 
     #[test]
@@ -858,6 +844,9 @@ mod tests {
             .split_once("public static func upload(")
             .expect("find end of download helper")
             .0;
-        assert!(download.contains("guard (200..<300).contains(response.statusCode)"));
+        assert!(download.contains("async throws -> NexaNetworkResponse"));
+        assert!(download.contains("appendOn206: Bool = false"));
+        assert!(download.contains("return try makeResponse(data: Data(), response: response"));
+        assert!(!download.contains("guard (200..<300).contains(response.statusCode)"));
     }
 }

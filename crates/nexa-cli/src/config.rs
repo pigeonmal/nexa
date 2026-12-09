@@ -165,7 +165,8 @@ impl ProjectConfig {
             permission_spans.insert(permission, declaration.span);
             permissions.push((permission, declaration.message));
         }
-        let plugins = resolve_plugins(path, &config.plugins, plugin_definitions)?;
+        let mut plugins = resolve_plugins(path, &config.plugins, plugin_definitions)?;
+        apply_app_attest_environment(path, &mut plugins)?;
         let flavors = config.flavors;
         let app = config.app;
         let ios = config.ios;
@@ -1186,6 +1187,76 @@ fn resolve_options(
         }
     }
     Ok(options)
+}
+
+fn apply_app_attest_environment(
+    path: &Path,
+    plugins: &mut [PluginConfig],
+) -> Result<(), String> {
+    for plugin in plugins {
+        let environment = plugin
+            .options
+            .iter()
+            .find(|option| option.name == "iosAppAttestEnvironment")
+            .and_then(|option| match &option.value {
+                ConfigValue::String(value) => Some(value.clone()),
+                _ => None,
+            });
+        let Some(environment) = environment else {
+            continue;
+        };
+        if !matches!(environment.as_str(), "development" | "production") {
+            return Err(format!(
+                "{}: plugin `{}` option `iosAppAttestEnvironment` must be `development` or `production` (found `{environment}`)",
+                path.display(),
+                plugin.namespace
+            ));
+        }
+        let Some(option) = plugin
+            .options
+            .iter_mut()
+            .find(|option| option.name == "modelServerConfigJson")
+        else {
+            continue;
+        };
+        let ConfigValue::String(server_json) = &mut option.value else {
+            continue;
+        };
+        let mut root: serde_json::Value = serde_json::from_str(server_json).map_err(|error| {
+            format!(
+                "{}: plugin `{}` option `modelServerConfigJson` must contain valid JSON: {error}",
+                path.display(),
+                plugin.namespace
+            )
+        })?;
+        let Some(server) = root.get_mut("server") else {
+            continue;
+        };
+        if server.is_null() {
+            continue;
+        }
+        let Some(server) = server.as_object_mut() else {
+            return Err(format!(
+                "{}: plugin `{}` option `modelServerConfigJson.server` must be an object",
+                path.display(),
+                plugin.namespace
+            ));
+        };
+        if environment == "development" {
+            server.insert(
+                "allowDevelopmentAttestationFallback".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+            *server_json = serde_json::to_string(&root).map_err(|error| {
+                format!(
+                    "{}: could not normalize plugin `{}` model server config: {error}",
+                    path.display(),
+                    plugin.namespace
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_value(

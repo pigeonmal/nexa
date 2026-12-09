@@ -2039,6 +2039,12 @@ fn eval_expr(
                     let count = usize::try_from(count).unwrap_or(0);
                     Ok(Value::Array(values.into_iter().take(count).collect()))
                 }
+                CollectionUtilityKind::Appending => {
+                    let value = end.as_deref().ok_or_else(|| "headless append utility requires an item".to_owned())?;
+                    let appended = eval_expr(value, environment, functions, depth + 1)?;
+                    values.push(appended);
+                    Ok(Value::Array(values))
+                }
                 CollectionUtilityKind::Random | CollectionUtilityKind::Shuffled => Err(
                     "randomized collection utilities are not deterministic in headless tests"
                         .to_owned(),

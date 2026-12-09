@@ -606,8 +606,8 @@ extension NexaDevStateStore {
         let url = stringOption("url")
         let method = stringOption("method", "GET")
         let timeout = numberOption("timeout", 30)
-        let cachePolicy = options["cachePolicy"] as? String ?? "Default"
-        let followRedirects = options["followRedirects"] as? Bool ?? true
+        let cachePolicy = options["cachePolicy"] as? String ?? (name == "download" ? "Reload" : "Default")
+        let followRedirects = options["followRedirects"] as? Bool ?? (name != "download")
         let maxResponseBytes = Int(numberOption("maxResponseBytes", 67_108_864))
         if name == "upload" {
             let rawFields = options["fields"] as? [String: String] ?? [:]
@@ -628,7 +628,7 @@ extension NexaDevStateStore {
             ]
         }
         if name == "download" {
-            return try await NexaNetwork.download(
+            let response = try await NexaNetwork.download(
                 url: url,
                 destinationPath: stringOption("destinationPath"),
                 method: method,
@@ -638,8 +638,14 @@ extension NexaDevStateStore {
                 cachePolicy: cachePolicy,
                 followRedirects: followRedirects,
                 maxResponseBytes: maxResponseBytes,
-                certificatePins: pins
+                certificatePins: pins,
+                appendOn206: options["appendOn206"] as? Bool ?? false
             )
+            return [
+                "statusCode": response.statusCode,
+                "headers": response.headers.map { ["name": $0.0, "value": $0.1] },
+                "body": response.text
+            ]
         }
         let response = try await NexaNetwork.fetch(
             url: url,

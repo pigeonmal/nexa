@@ -31,6 +31,7 @@ pub fn render(plan: &BridgePlan, plugin_id: &str) -> String {
         "#pragma once\n\n#include <atomic>\n#include <cstddef>\n#include <cstdint>\n#include <exception>\n#include <functional>\n#include <future>\n#include <map>\n#include <memory>\n#include <optional>\n#include <set>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n#if __has_include(<swift/bridging>)\n#include <swift/bridging>\n#define NEXA_CXX_SWIFT_SHARED_REFERENCE(...) SWIFT_SHARED_REFERENCE(__VA_ARGS__)\n#define NEXA_CXX_SWIFT_RETURNS_RETAINED SWIFT_RETURNS_RETAINED\n#define NEXA_CXX_SWIFT_NONNULL _Nonnull\n#define NEXA_CXX_SWIFT_NULLABLE _Nullable\n#else\n#define NEXA_CXX_SWIFT_SHARED_REFERENCE(...)\n#define NEXA_CXX_SWIFT_RETURNS_RETAINED\n#define NEXA_CXX_SWIFT_NONNULL\n#define NEXA_CXX_SWIFT_NULLABLE\n#endif\n\n",
     );
     out.push_str(&format!("namespace {} {{\n\n", cpp_namespace(plugin_id)));
+    render_forward_declarations(&mut out, plan);
     out.push_str("namespace nexa_buffer_view {\nstruct BufferView {\n    const std::uint8_t* data;\n    std::size_t size;\n};\n\ninline BufferView make(const std::uint8_t* data, std::size_t size) noexcept {\n    return BufferView{data, size};\n}\n} // namespace nexa_buffer_view\n\n");
     if plan.interfaces.iter().any(|interface| {
         interface.kind == InterfaceKind::NativeClass && !interface.events.is_empty()
@@ -47,27 +48,6 @@ pub fn render(plan: &BridgePlan, plugin_id: &str) -> String {
     render_swift_array_aliases(&mut out, plan);
     render_swift_map_adapters(&mut out, plan);
     render_result_type(&mut out);
-
-    for_each_named_type(plan, &mut |ty| {
-        let declaration = match ty.kind {
-            BridgeTypeKind::Struct | BridgeTypeKind::Error => {
-                format!("struct {};\n", cpp_identifier(&ty.name))
-            }
-            BridgeTypeKind::Enum => {
-                format!("enum class {} : std::uint8_t;\n", cpp_identifier(&ty.name))
-            }
-        };
-        out.push_str(&declaration);
-    });
-    for interface in &plan.interfaces {
-        if matches!(
-            interface.kind,
-            InterfaceKind::Interface | InterfaceKind::NativeClass
-        ) {
-            out.push_str(&format!("class {}Spec;\n", cpp_identifier(&interface.name)));
-        }
-    }
-    out.push('\n');
 
     for_each_named_type(plan, &mut |ty| {
         render_named_type(&mut out, ty);
@@ -112,6 +92,29 @@ pub fn render(plan: &BridgePlan, plugin_id: &str) -> String {
         "\n\n#undef NEXA_CXX_SWIFT_SHARED_REFERENCE\n#undef NEXA_CXX_SWIFT_RETURNS_RETAINED\n#undef NEXA_CXX_SWIFT_NONNULL\n#undef NEXA_CXX_SWIFT_NULLABLE\n",
     );
     out.finish()
+}
+
+fn render_forward_declarations(out: &mut SourceWriter, plan: &BridgePlan) {
+    for_each_named_type(plan, &mut |ty| {
+        let declaration = match ty.kind {
+            BridgeTypeKind::Struct | BridgeTypeKind::Error => {
+                format!("struct {};\n", cpp_identifier(&ty.name))
+            }
+            BridgeTypeKind::Enum => {
+                format!("enum class {} : std::uint8_t;\n", cpp_identifier(&ty.name))
+            }
+        };
+        out.push_str(&declaration);
+    });
+    for interface in &plan.interfaces {
+        if matches!(
+            interface.kind,
+            InterfaceKind::Interface | InterfaceKind::NativeClass
+        ) {
+            out.push_str(&format!("class {}Spec;\n", cpp_identifier(&interface.name)));
+        }
+    }
+    out.push('\n');
 }
 
 /// Strips one optional layer, mirroring how the historical renderers
@@ -1053,6 +1056,16 @@ fn optional_swift_cpp_types(plan: &BridgePlan) -> Vec<BridgeType> {
         }
     };
     for_each_value_type(plan, &mut add);
+    for_each_named_type(plan, &mut |named| {
+        for field in &named.fields {
+            add(&field.ty);
+        }
+        for case in &named.cases {
+            for parameter in &case.parameters {
+                add(&parameter.ty);
+            }
+        }
+    });
     collected
 }
 

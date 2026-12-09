@@ -635,8 +635,9 @@ internal suspend fun NexaDevStateStore.invokeNativeAsync(
     val url = stringOption("url")
     val method = stringOption("method", "GET")
     val timeout = numberOption("timeout", 30.0)
-    val cachePolicy = options["cachePolicy"] as? String ?: "Default"
-    val followRedirects = options["followRedirects"] as? Boolean ?: true
+    val cachePolicy = options["cachePolicy"] as? String
+        ?: if (name == "download") "Reload" else "Default"
+    val followRedirects = options["followRedirects"] as? Boolean ?: (name != "download")
     val maxResponseBytes = numberOption("maxResponseBytes", 67_108_864.0).toLong()
     if (name == "upload") {
         val rawFields = options["fields"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
@@ -659,7 +660,7 @@ internal suspend fun NexaDevStateStore.invokeNativeAsync(
         )
     }
     if (name == "download") {
-        return NexaNetwork.download(
+        val response = NexaNetwork.download(
             context = context,
             url = url,
             destinationPath = stringOption("destinationPath"),
@@ -671,6 +672,12 @@ internal suspend fun NexaDevStateStore.invokeNativeAsync(
             followRedirects = followRedirects,
             maxResponseBytes = maxResponseBytes,
             certificatePins = pins,
+            appendOn206 = options["appendOn206"] as? Boolean ?: false,
+        )
+        return mapOf(
+            "statusCode" to response.statusCode,
+            "headers" to response.headers.map { mapOf("name" to it.first, "value" to it.second) },
+            "body" to response.text,
         )
     }
     val response = NexaNetwork.fetch(
