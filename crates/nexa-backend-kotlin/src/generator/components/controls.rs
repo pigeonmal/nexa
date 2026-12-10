@@ -2164,7 +2164,13 @@ pub(crate) fn render_actions_with_label(
                 indent(out, depth);
                 out.push_str("try {\n");
                 render_actions_with_label(body, depth + 1, return_label, out);
-                render_kotlin_error_catches(error_catches, catch_body.as_deref(), depth, return_label, out);
+                render_kotlin_error_catches(
+                    error_catches,
+                    catch_body.as_deref(),
+                    depth,
+                    return_label,
+                    out,
+                );
             }
             Action::Break => {
                 indent(out, depth);

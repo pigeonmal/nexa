@@ -1,6 +1,6 @@
 # Nexa VS Code Extension
 
-**VS Code:** 1.82+ · **Language:** `.nx` · **License:** MPL-2.0 · **Extension:** 0.3.1
+**VS Code:** 1.82+ · **Language:** `.nx` · **License:** MPL-2.0 · **Extension:** 0.3.2
 
 Build native iOS and Android apps with Nexa (`.nx`) in Visual Studio Code. The platform package includes the Nexa CLI and language server, so editor support does not need a separate Rust toolchain.
 

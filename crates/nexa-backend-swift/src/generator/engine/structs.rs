@@ -65,20 +65,14 @@ fn is_swift_equatable(ty: &nexa_ir::Type) -> bool {
         | nexa_ir::Type::Numeric(_)
         | nexa_ir::Type::Enum(_)
         | nexa_ir::Type::Icon => true,
-        nexa_ir::Type::Optional(inner) | nexa_ir::Type::Array(inner) => {
-            is_swift_equatable(inner)
-        }
+        nexa_ir::Type::Optional(inner) | nexa_ir::Type::Array(inner) => is_swift_equatable(inner),
         nexa_ir::Type::Set(inner) => is_swift_hashable(inner),
-        nexa_ir::Type::Map(key, value) => {
-            is_swift_hashable(key) && is_swift_equatable(value)
-        }
+        nexa_ir::Type::Map(key, value) => is_swift_hashable(key) && is_swift_equatable(value),
         nexa_ir::Type::Pair(first, second) => {
             is_swift_equatable(first) && is_swift_equatable(second)
         }
         nexa_ir::Type::Triple(first, second, third) => {
-            is_swift_equatable(first)
-                && is_swift_equatable(second)
-                && is_swift_equatable(third)
+            is_swift_equatable(first) && is_swift_equatable(second) && is_swift_equatable(third)
         }
         nexa_ir::Type::Result(success, failure) => {
             is_swift_equatable(success) && is_swift_equatable(failure)
