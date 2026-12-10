@@ -722,9 +722,10 @@ mod tests {
         render(&mut output, true, false, false, false, false, false);
 
         assert!(output.contains("private static func makeResponse("));
+        // Fetch, download, and upload all use the shared response metadata builder.
         assert_eq!(
             output.as_str().matches("return try makeResponse(").count(),
-            2
+            3
         );
         assert_eq!(
             output

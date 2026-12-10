@@ -35,7 +35,7 @@ extension NexaBoundedDataDelegate {
     var testBufferedBytes: Int { pending.withLock { $0.values.reduce(0) { $0 + $1.data.count } } }
     var testPendingDownloadCount: Int { downloads.withLock { $0.count } }
     var testDownloadBytesWritten: Int {
-        downloads.withLock { $0.values.reduce(0) { $0 + $1.file.writtenByteCount } }
+        downloads.withLock { $0.values.reduce(0) { $0 + ($1.file?.writtenByteCount ?? 0) } }
     }
 }
 

@@ -1325,7 +1325,9 @@ fn development_async_network_calls_use_release_native_adapters() {
     assert!(generated_swift.contains("let headers: [(String, String)]"));
     assert!(!generated_swift.contains("NexaHttpHeader"));
     assert!(swift.contains("options[\"headers\"] as? [String: String] ?? [:]"));
-    assert!(swift.contains("options[\"cachePolicy\"] as? String ?? \"Default\""));
+    assert!(swift.contains(
+        "options[\"cachePolicy\"] as? String ?? (name == \"download\" ? \"Reload\" : \"Default\")"
+    ));
     assert!(swift.contains("[\"cachePolicy\", request[\"cache_policy\"] ?? NSNull()]"));
     assert!(
         swift.contains("name == \"getHeader\" || name == \"getHeaders\" || name == \"getCookie\"")
@@ -1371,7 +1373,8 @@ fn development_async_network_calls_use_release_native_adapters() {
     assert!(generated_kotlin.contains("internal val headers: List<Pair<String, String>>"));
     assert!(!generated_kotlin.contains("NexaHttpHeader"));
     assert!(kotlin.contains("val headers = nexaDevStringMap(options[\"headers\"])"));
-    assert!(kotlin.contains("options[\"cachePolicy\"] as? String ?: \"Default\""));
+    assert!(kotlin.contains("val cachePolicy = options[\"cachePolicy\"] as? String"));
+    assert!(kotlin.contains("?: if (name == \"download\") \"Reload\" else \"Default\""));
     assert!(kotlin.contains("argument(\"cachePolicy\", request.opt(\"cache_policy\"))"));
     assert!(
         kotlin.contains("name == \"getHeader\" || name == \"getHeaders\" || name == \"getCookie\"")

@@ -2182,7 +2182,7 @@ mod tests {
                 return_type: Type::Void,
                 is_async: true,
             }))),
-            "(try await Task.sleep(nanoseconds: 5 &* 1_000_000))"
+            "(try await Task.sleep(nanoseconds: UInt64(max(0, 5)) &* 1_000_000))"
         );
         assert_eq!(
             expression(&Expr::TimeCall {

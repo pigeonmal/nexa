@@ -617,7 +617,7 @@ fn multipart_upload_generates_native_streaming_calls() {
     assert!(swift.contains("try await NexaNetwork.download("));
     assert!(swift.contains("try await collector.download("));
     assert!(swift.contains("limit: maxResponseBytes"));
-    assert!(swift.contains("destinationURL: temporaryURL"));
+    assert!(swift.contains("destinationURL: destination"));
     assert!(swift.contains("uploadFile: uploadURL"));
     assert!(swift.contains("session.uploadTask(with: request, fromFile: $0)"));
     for option in [

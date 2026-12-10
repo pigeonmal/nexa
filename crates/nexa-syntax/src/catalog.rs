@@ -3896,14 +3896,12 @@ pub fn render_syntax_audit() -> String {
         ```nx\n\
         app SyntaxAuditQuickStart {\n\
             state savedItems: Int32 = 0\n\n\
-            \n\
                 Column(gap: 8, padding: 16) {\n\
                     Text(\"Saved items: \\(savedItems)\")\n\
                     Button(\"Save an item\") {\n\
                         savedItems = savedItems + 1\n\
                     }\n\
                 }\n\
-            \n\
         }\n\
         ```\n\n",
     );

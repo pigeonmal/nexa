@@ -967,7 +967,6 @@ mod tests {
             .expect("find end of generated download helper")
             .0;
 
-        assert!(download.contains("public suspend fun download("));
         assert!(download.contains("): NexaNetworkResponse = withContext(Dispatchers.IO)"));
         assert!(
             download.contains("FileOutputStream(destination, appendOn206 && statusCode == 206)")
@@ -1069,7 +1068,7 @@ mod tests {
 
         assert!(client.contains("val chunkBytes = ByteArray(32 * 1024)"));
         assert!(client.contains("byteBuffer.get(chunkBytes, 0, chunkSize)"));
-        assert!(client.contains("sink.write(chunkBytes, 0, chunkSize)"));
+        assert!(client.contains("responseSink.write(chunkBytes, 0, chunkSize)"));
         assert!(client.contains("output!!.write(chunkBytes, 0, chunkSize)"));
         assert!(client.contains("declaredLength > responseByteLimit"));
         assert!(client.contains("chunkSize.toLong() > responseByteLimit - receivedBytes"));

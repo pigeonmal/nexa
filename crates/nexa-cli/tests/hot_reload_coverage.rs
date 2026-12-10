@@ -5027,10 +5027,10 @@ fn aot_and_devruntime_accessibility_and_screenshot_parity_runs_on_both_platforms
             .contains("screen TextEntry {\n        let titleInputRef = ComponentRef<TextInput>()\n        NavigationTitle(\"Text entry\")\n        KeyboardAware(dismiss: Never, behavior: Stay, hideHorizontalScrollbar: false, hideVerticalScrollbar: false, focusedInputOffset: 4)")
     );
     assert!(fixture.contains(
-        "            KeyboardToolbar {\n                Button(\"Dismiss keyboard\") { titleInputRef.blur() }"
+        "            KeyboardToolbar {\n                Button(\"Dismiss keyboard\") {\n                    titleInputRef.blur()\n                }\n            }"
     ));
-    assert!(fixture.contains("        }.onShow { event ->"));
-    assert!(fixture.contains("        }.onHide { event ->"));
+    assert!(fixture.contains("        }.onShow {\n            event ->"));
+    assert!(fixture.contains("        }.onHide {\n            event ->"));
     for style_modifier in [
         ".fontSize(",
         ".bold()",
