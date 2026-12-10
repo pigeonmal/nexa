@@ -2,20 +2,19 @@ app PressableDrag {
     state offsetX: Float64 = 0.0
     state velocityX: Float64 = 0.0
 
-    body {
-        Column(gap: 12) {
-            Text("Horizontal offset: $offsetX")
-            Text("Horizontal velocity: $velocityX")
+    Column(gap: 12) {
+        Text("Horizontal offset: $offsetX")
+        Text("Horizontal velocity: $velocityX")
 
-            Pressable() {
-                Text("Drag me")
-            }.onTap {
-                offsetX = 0.0
-                velocityX = 0.0
-            }.onDrag { translationX, translationY, dragVelocityX, dragVelocityY ->
-                offsetX = translationX
-                velocityX = dragVelocityX
-            }
+        Pressable() {
+            Text("Drag me")
+        }.onTap {
+            offsetX = 0.0
+            velocityX = 0.0
+        }.onDrag {
+            translationX, translationY, dragVelocityX, dragVelocityY ->
+            offsetX = translationX
+            velocityX = dragVelocityX
         }
     }
 }

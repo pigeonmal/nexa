@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn ascii_positions_round_trip() {
-        let source = "app Demo {\n    body {\n        Text(\"x\")\n    }\n}\n";
+        let source = "app Demo {\n    \n        Text(\"x\")\n    \n}\n";
         let index = LineIndex::new(source);
         assert_eq!(index.line_count(), 6);
         let offset = source.find("Text").expect("probe");

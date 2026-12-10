@@ -1283,13 +1283,13 @@ fn node_name(node: &Node) -> &'static str {
         Node::Appearance { .. } => "Appearance",
         Node::Form { .. } => "Form",
         Node::FormSection { .. } => "Section",
-        Node::OnAppear { .. } => "OnAppear",
-        Node::OnDisappear { .. } => "OnDisappear",
-        Node::OnFocus { .. } => "OnFocus",
-        Node::OnBlur { .. } => "OnBlur",
-        Node::OnActive { .. } => "OnActive",
-        Node::OnInactive { .. } => "OnInactive",
-        Node::OnBackground { .. } => "OnBackground",
+        Node::OnAppear { .. } => "onAppear",
+        Node::OnDisappear { .. } => "onDisappear",
+        Node::OnFocus { .. } => "onFocus",
+        Node::OnBlur { .. } => "onBlur",
+        Node::OnActive { .. } => "onActive",
+        Node::OnInactive { .. } => "onInactive",
+        Node::OnBackground { .. } => "onBackground",
         Node::NavigationTitle(_) => "NavigationTitle",
         Node::SharedTransition { .. } => "SharedTransition",
         Node::Canvas { .. } => "Canvas",
@@ -2042,7 +2042,9 @@ fn eval_expr(
                     Ok(Value::Array(values.into_iter().take(count).collect()))
                 }
                 CollectionUtilityKind::Appending => {
-                    let value = end.as_deref().ok_or_else(|| "headless append utility requires an item".to_owned())?;
+                    let value = end
+                        .as_deref()
+                        .ok_or_else(|| "headless append utility requires an item".to_owned())?;
                     let appended = eval_expr(value, environment, functions, depth + 1)?;
                     values.push(appended);
                     Ok(Value::Array(values))

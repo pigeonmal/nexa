@@ -2,7 +2,7 @@ use nexa_testkit::{TestProject, assert_output_failure, assert_output_success, ne
 
 fn setup_project() -> TestProject {
     let project = TestProject::new("nexa-config-validation");
-    project.write_app("app Demo { body { Text(\"ready\") } }\n");
+    project.write_app("app Demo {  Text(\"ready\")  }\n");
     project
 }
 
@@ -34,7 +34,7 @@ fn check_identifies_android_components_that_require_a_newer_minimum_sdk() {
     project.write_app(
         r#"app Demo {
             state selected: String = "Medium"
-            body { Picker(items: ["Small", "Medium"], selected: selected) }
+             Picker(items: ["Small", "Medium"], selected: selected)
         }
         "#,
     );

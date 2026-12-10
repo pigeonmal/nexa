@@ -175,15 +175,13 @@ fn swift_cpp_adapters_bridge_async_scalar_string_and_byte_methods() {
     assert!(adapters.contains("set { nexaCppObject.setLabel(std.string(newValue)) }"));
     assert!(adapters.contains("payload: Data"));
     assert!(adapters.contains("get { nexaSwiftFromCppBytes(nexaCppObject.getPayload()) }"));
-    assert!(adapters.contains(
-            "set { nexaCppObject.setPayload(nexaSwiftToCppBytes(newValue)) }"
-        ));
+    assert!(adapters.contains("set { nexaCppObject.setPayload(nexaSwiftToCppBytes(newValue)) }"));
     assert!(adapters.contains(
             "return nexaSwiftFromCppBytes(plugin_dev.plugin_example.plugin_cpp_dash_plugin.Counter.echoBytes(nexaSwiftToCppBytes(value)))"
         ));
     assert!(adapters.contains(
-            "return nexaSwiftFromCppBytes(nexaCppObject.echoBytes(nexaSwiftToCppBytes(value)))"
-        ));
+        "return nexaSwiftFromCppBytes(nexaCppObject.echoBytes(nexaSwiftToCppBytes(value)))"
+    ));
     assert!(adapters.contains(
             "return String(plugin_dev.plugin_example.plugin_cpp_dash_plugin.Counter.echoText(std.string(value)))"
         ));
@@ -540,9 +538,9 @@ fn android_cpp_adapters_generate_typed_kotlin_jni_and_owned_native_classes() {
     assert!(kotlin.contains("override fun dispose()"));
     assert!(kotlin.contains("override fun close() = dispose()"));
     assert!(jni.contains("Java_dev_example_app_NexaPlugin2_1CppBindings_service_1Counter_1echo"));
-    assert!(jni.contains(
-        "takeHandle<plugin_dev::plugin_example::plugin_cpp_dash_plugin::MeterSpec>"
-    ));
+    assert!(
+        jni.contains("takeHandle<plugin_dev::plugin_example::plugin_cpp_dash_plugin::MeterSpec>")
+    );
     assert!(jni.contains("instance->dispose();"));
     assert!(jni.contains("static_cast<jdouble>(handle->add"));
     assert!(kotlin.contains("external fun service_Counter_echoText(value: String): String"));
@@ -591,9 +589,9 @@ fn android_cpp_adapters_generate_typed_kotlin_jni_and_owned_native_classes() {
     assert!(jni.contains("return toJniBytes(env, handle->echoBytes("));
     assert!(jni.contains("GetByteArrayRegion"));
     assert!(jni.contains("SetByteArrayRegion"));
-    assert!(jni.contains(
-        "return std::bit_cast<jlong>(static_cast<std::uint64_t>(handle->echoUnsigned"
-    ));
+    assert!(
+        jni.contains("return std::bit_cast<jlong>(static_cast<std::uint64_t>(handle->echoUnsigned")
+    );
 }
 
 #[test]

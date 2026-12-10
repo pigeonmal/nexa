@@ -1,7 +1,5 @@
 component TaskListRow() {
-    body {
-        Column(padding: 8) {
-            Content()
-        }
+    Column(padding: 8) {
+        Content()
     }
 }

@@ -7,17 +7,17 @@ fn test_command_runs_headless_custom_component_behavior_without_a_native_host() 
         r#"
 component Counter() {
     state count: Int32 = 0
-    body {
+
         Text("Count: $count")
         Button("Increment") { count += 1 }
         if count > 0 {
             Text("Updated")
         }
-    }
+
 }
 
 app CounterDemo {
-    body { Counter() }
+     Counter()
 }
 
 test "increments the counter" for Counter() {

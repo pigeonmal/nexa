@@ -100,7 +100,7 @@ fn unmatched_and_ambiguous_shared_pairs_fall_back_to_the_route_preset() {
                     }
                 }
                 screen Detail { Text("Note details") }
-                body { NavigationStack(root: Home) }
+                 NavigationStack(root: Home)
             }
             "#,
             "note-cover",
@@ -120,7 +120,7 @@ fn unmatched_and_ambiguous_shared_pairs_fall_back_to_the_route_preset() {
                         Text("Duplicate image title").sharedElement(id: "note-cover")
                     }
                 }
-                body { NavigationStack(root: Home) }
+                 NavigationStack(root: Home)
             }
             "#,
             "note-cover",
@@ -159,7 +159,7 @@ fn one_unmatched_shared_pair_does_not_disable_other_matches() {
             screen Detail {
                 Column { Text("Weekly plan details") }.sharedContainer(id: "weekly-card")
             }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
         "#,
     );
@@ -190,7 +190,7 @@ fn navigation_sheet_keeps_fractional_detents_without_a_bottom_sheet_component() 
                 }
             }
             screen Detail { Text("Details") }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#,
     );
@@ -220,7 +220,7 @@ fn navigation_sheet_in_a_screen_toolbar_enables_modal_host() {
                 Text("Orders")
             }
             screen Detail { Text("Details") }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#,
     );
@@ -237,13 +237,13 @@ fn navigation_sheet_in_component_lifecycle_enables_modal_host() {
     let entry = project.write_app(
         r#"
         component SheetLauncher() {
-            body { Text("Launcher") }
+             Text("Launcher")
         }
 
         app ComponentLifecycleSheet {
             screen Home { SheetLauncher() }
             screen Detail { Text("Details") }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#,
     );
@@ -1215,9 +1215,9 @@ fn phase1_navigation_optimizations_and_imperative_api_lower_across_targets() {
                 }
             }
 
-            body {
+
                 NavigationStack(root: MainTabs)
-            }
+
         }
     "#;
 
@@ -1311,9 +1311,9 @@ fn deep_links_and_platform_specific_custom_tab_bar_work_in_new_navigation() {
                 Text("Payload #${payload.id}")
             }
 
-            body {
+
                 NavigationStack(root: Home)
-            }
+
         }
     "#;
 
@@ -1373,9 +1373,9 @@ fn navigation_title_i18n_toolbar_searchable_and_no_implicit_title() {
                 Text("Items for $query")
             }
 
-            body {
+
                 NavigationStack(root: Home)
-            }
+
         }
     "##;
 
@@ -1428,7 +1428,7 @@ fn navigation_title_back_title_is_rendered_on_both_native_back_controls() {
                 NavigationTitle("Details", backTitle: "Back")
                 Text("Details")
             }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#;
     let project = TestProject::new("navigation_title_back_title");
@@ -1467,9 +1467,9 @@ fn standalone_toolbar_outside_navigation_title_or_tab_is_rejected() {
                 }
                 Text("Home")
             }
-            body {
+
                 NavigationStack(root: Home)
-            }
+
         }
     "#;
     let project = TestProject::new("standalone_toolbar_rejected");
@@ -1489,22 +1489,22 @@ fn on_focus_and_on_blur_lower_and_codegen_for_both_targets() {
         app FocusLifecycleApp {
             screen Home {
                 state focusCount: Int32 = 0
-                OnFocus {
+                onFocus {
                     focusCount = focusCount + 1
                 }
-                OnBlur {
+                onBlur {
                     focusCount = focusCount + 10
                 }
                 Text("Count: $focusCount")
             }
-            body {
+
                 NavigationStack(root: Home)
-            }
+
         }
     "#;
     let project = TestProject::new("focus_blur_lifecycle");
     let entry = project.write_app(source);
-    let module = nexa_compiler::compile_file(&entry).expect("compile OnFocus/OnBlur");
+    let module = nexa_compiler::compile_file(&entry).expect("compile onFocus/onBlur");
     assert!(module.screens[0].on_focus.is_some());
     assert!(module.screens[0].on_blur.is_some());
 
@@ -1571,7 +1571,7 @@ fn phase3_modal_presentations_inline_bottom_sheet_and_bottom_bar_behaviors() {
                 }
             }
 
-            body {
+
                 AppBottomBar(
                     hideWhenPushed: true,
                     reselectToRoot: true,
@@ -1581,7 +1581,7 @@ fn phase3_modal_presentations_inline_bottom_sheet_and_bottom_bar_behaviors() {
                         NavigationStack(root: Library)
                     }
                 }
-            }
+
         }
     "#;
 
@@ -1632,9 +1632,9 @@ fn native_overlay_callbacks_keep_write_only_state_and_capture_screen_bindings() 
                 }
             }
 
-            body {
+
                 NavigationStack(root: Details)
-            }
+
         }
     "##;
     let project = TestProject::new("overlay_callback_bindings");
@@ -1674,7 +1674,7 @@ fn phase3_validation_rejects_detents_without_sheet_and_empty_bottom_sheet() {
                 }
             }
             screen Details { Text("Details") }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#;
     let project1 = TestProject::new("bad_detents");
@@ -1684,11 +1684,11 @@ fn phase3_validation_rejects_detents_without_sheet_and_empty_bottom_sheet() {
 
     let empty_sheet = r#"
         app EmptySheet {
-            body {
+
                 BottomSheet(contentSized: true) {
                     Text("Missing binding")
                 }
-            }
+
         }
     "#;
     let project2 = TestProject::new("empty_sheet");
@@ -1716,7 +1716,7 @@ fn phase4_derived_state_and_push_for_result_lower_and_codegen() {
                     Text(selectedContact)
                     Text("Matches: \(filtered.count)")
                 }
-                OnAppear async {
+                onAppear async {
                     let picked = await Navigation.pushForResult(ContactPicker)
                     if picked != null {
                         selectedContact = picked ?? ""
@@ -1735,9 +1735,9 @@ fn phase4_derived_state_and_push_for_result_lower_and_codegen() {
                 }
             }
 
-            body {
+
                 NavigationStack(root: Home)
-            }
+
         }
     "#;
     let project = TestProject::new("phase4_derived_and_result");
@@ -1808,7 +1808,7 @@ fn phase4_validation_rejects_unawaited_push_for_result_and_missing_screen_return
             screen Picker -> String {
                 Button("Done") { Navigation.back(result: "ok") }
             }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#;
     let project1 = TestProject::new("unawaited_result");
@@ -1819,7 +1819,7 @@ fn phase4_validation_rejects_unawaited_push_for_result_and_missing_screen_return
     let missing_return = r#"
         app MissingReturnType {
             screen Home {
-                OnAppear async {
+                onAppear async {
                     let x = await Navigation.pushForResult(Picker)
                 }
                 Text("Home")
@@ -1827,7 +1827,7 @@ fn phase4_validation_rejects_unawaited_push_for_result_and_missing_screen_return
             screen Picker {
                 Text("No return type")
             }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#;
     let project2 = TestProject::new("missing_return_type");
@@ -1843,7 +1843,7 @@ fn phase4_validation_rejects_unawaited_push_for_result_and_missing_screen_return
                     Navigation.back(result: "unexpected")
                 }
             }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
     "#;
     let project3 = TestProject::new("bad_back_result");
@@ -1861,7 +1861,7 @@ fn tab_uses_navigation_title_and_toolbar_just_like_screen() {
             state searchQuery: String = ""
             state added: Int32 = 0
 
-            body {
+
                 AppBottomBar(selected: selectedTab) {
                     Tab(index: 0, label: "Inbox", icon: Icons.system.inbox) {
                         NavigationTitle("Inbox", mode: Large, searchable: searchQuery, searchPrompt: "Filter") {
@@ -1881,7 +1881,7 @@ fn tab_uses_navigation_title_and_toolbar_just_like_screen() {
                         }
                     }
                 }
-            }
+
         }
     "#;
     let project = TestProject::new("unified_tabs");
@@ -1903,13 +1903,13 @@ fn tab_uses_navigation_title_and_toolbar_just_like_screen() {
     let old_tab_title = r#"
         app OldTabTitle {
             state selectedTab: Int32 = 0
-            body {
+
                 AppBottomBar(selected: selectedTab) {
                     Tab(index: 0, label: "Inbox", title: "Inbox") {
                         Text("Old")
                     }
                 }
-            }
+
         }
     "#;
     let project2 = TestProject::new("old_tab_title");
@@ -1922,7 +1922,7 @@ fn tab_uses_navigation_title_and_toolbar_just_like_screen() {
     let standalone_toolbar_in_tab = r#"
         app StandaloneToolbarInTab {
             state selectedTab: Int32 = 0
-            body {
+
                 AppBottomBar(selected: selectedTab) {
                     Tab(index: 0, label: "Inbox") {
                         Toolbar(placement: Trailing) {
@@ -1931,7 +1931,7 @@ fn tab_uses_navigation_title_and_toolbar_just_like_screen() {
                         Text("Body")
                     }
                 }
-            }
+
         }
     "#;
     let project3 = TestProject::new("standalone_toolbar_in_tab");
@@ -1946,13 +1946,13 @@ fn tab_custom_icon_renders_image_on_ios_and_compose_on_android() {
     let source = r#"
         app CustomTabIconApp {
             state selectedTab: Int32 = 0
-            body {
+
                 AppBottomBar(selected: selectedTab) {
                     Tab(index: 0, label: "Brand", icon: Icons.system.inbox) {
                         Text("Home")
                     }
                 }
-            }
+
         }
     "#;
     let project = TestProject::new("custom_tab_icon");

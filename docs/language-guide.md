@@ -5,18 +5,16 @@
 
 | **Scope**: language and standard APIs | **Targets**: iOS and Android | **Errors**: typed `Result` and `throws` |
 
-**Quick start:** A Nexa app declares typed state and a `body`; UI values and actions compile to native SwiftUI and Jetpack Compose.
+**Quick start:** A Nexa app declares typed state and places UI directly in its declaration block; UI values and actions compile to native SwiftUI and Jetpack Compose.
 
 ```nexa
 app ReadingQueue {
     state count: Int32 = 0
 
-    body {
-        Column {
-            Text("Books read: \(count)", fontSize: 24, fontWeight: Bold)
-            Button("Finish a book") {
-                count = count + 1
-            }
+    Column {
+        Text("Books read: \(count)", fontSize: 24, fontWeight: Bold)
+        Button("Finish a book") {
+            count = count + 1
         }
     }
 }
@@ -92,14 +90,12 @@ app ProfileSummary {
     let user = UserProfile(1, "Alex", null, true, 4.95)
     let hasAvatar = user.avatarUrl != null
 
-    body {
-        Column {
-            Text(user.name)
-            if hasAvatar {
-                Text("Profile photo available")
-            } else {
-                Text("No profile photo")
-            }
+    Column {
+        Text(user.name)
+        if hasAvatar {
+            Text("Profile photo available")
+        } else {
+            Text("No profile photo")
         }
     }
 }
@@ -119,10 +115,8 @@ enum Status {
 app SubscriptionStatus {
     let current = Status.active
 
-    body {
-        if current == Status.active {
-            Text("Subscription is active")
-        }
+    if current == Status.active {
+        Text("Subscription is active")
     }
 }
 ```
@@ -143,9 +137,7 @@ class GreetingRepository(val prefix: String) {
 app Welcome {
     let repository = GreetingRepository("Welcome, ")
 
-    body {
-        Text(repository.greeting("Ari"))
-    }
+    Text(repository.greeting("Ari"))
 }
 ```
 
@@ -167,11 +159,9 @@ app CounterApp {
     state counter: Int32 = 0
     let maxLimit: Int32 = 100
 
-    body {
-        Button("Add") {
-            if counter < maxLimit {
-                counter = counter + 1
-            }
+    Button("Add") {
+        if counter < maxLimit {
+            counter = counter + 1
         }
     }
 }
@@ -200,9 +190,7 @@ app DeliveryQueue {
     ]
     let nextDelivery = firstPendingDelivery(deliveries)
 
-    body {
-        Text(nextDelivery?.title ?? "All deliveries are complete")
-    }
+    Text(nextDelivery?.title ?? "All deliveries are complete")
 }
 ```
 
@@ -213,17 +201,15 @@ app WeatherRefresh {
     state message: String = "Not refreshed"
     state refreshTask: TaskHandle? = null
 
-    body {
-        Column {
-            Text(message)
-            Button("Refresh order status") {
-                Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
-                    try {
-                        let response = await Network.fetch(url: "https://api.open-meteo.com/v1/forecast?latitude=48.8566&longitude=2.3522&current=temperature_2m")
-                        message = "Weather service responded with HTTP \(response.statusCode)"
-                    } catch {
-                        message = "Could not refresh. Check your connection."
-                    }
+    Column {
+        Text(message)
+        Button("Refresh order status") {
+            Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
+                try {
+                    let response = await Network.fetch(url: "https://api.open-meteo.com/v1/forecast?latitude=48.8566&longitude=2.3522&current=temperature_2m")
+                    message = "Weather service responded with HTTP \(response.statusCode)"
+                } catch {
+                    message = "Could not refresh. Check your connection."
                 }
             }
         }
@@ -255,12 +241,10 @@ enum DeliveryStatus { preparing, shipped, delivered }
 app DeliveryStatusCard {
     state status: DeliveryStatus = DeliveryStatus.preparing
 
-    body {
-        when status {
-            DeliveryStatus.preparing: { Text("Your order is being packed") }
-            DeliveryStatus.shipped: { Text("Your order is on the way") }
-            DeliveryStatus.delivered: { Text("Your order arrived") }
-        }
+    when status {
+        DeliveryStatus.preparing: { Text("Your order is being packed") }
+        DeliveryStatus.shipped: { Text("Your order is on the way") }
+        DeliveryStatus.delivered: { Text("Your order arrived") }
     }
 }
 ```
@@ -281,9 +265,7 @@ Ordered, dynamic sequence of values:
 app QuizResults {
     let scores: Array<Int32> = [95, 88, 72, 100]
 
-    body {
-        Text("Scores recorded: \(scores.count)")
-    }
+    Text("Scores recorded: \(scores.count)")
 }
 ```
 
@@ -326,15 +308,13 @@ Unordered collection of unique values:
 app TopicPicker {
     state tags: Set<String> = ["swift", "kotlin", "nexa"]
 
-    body {
-        Column {
-            Text(if ("nexa" in tags) { "Nexa selected" } else { "Select Nexa" })
-            Button("Add mobile") {
-                tags.insert("mobile")
-            }
-            Button("Remove Swift") {
-                tags.remove("swift")
-            }
+    Column {
+        Text(if ("nexa" in tags) { "Nexa selected" } else { "Select Nexa" })
+        Button("Add mobile") {
+            tags.insert("mobile")
+        }
+        Button("Remove Swift") {
+            tags.remove("swift")
         }
     }
 }
@@ -348,16 +328,14 @@ Key-value dictionary where keys must be hashable scalars:
 app CartQuantities {
     state quantities: Map<String, Int32> = ["sku-441": 2, "sku-807": 1]
 
-    body {
-        Column {
-            Text("Insulated Bottle")
-            Text(quantities["sku-441"] ?? 0)
-            Button("Add one bottle") {
-                quantities.set("sku-441", (quantities["sku-441"] ?? 0) + 1)
-            }
-            Button("Remove travel mug") {
-                quantities.remove("sku-807")
-            }
+    Column {
+        Text("Insulated Bottle")
+        Text(quantities["sku-441"] ?? 0)
+        Button("Add one bottle") {
+            quantities.set("sku-441", (quantities["sku-441"] ?? 0) + 1)
+        }
+        Button("Remove travel mug") {
+            quantities.remove("sku-807")
         }
     }
 }
@@ -405,18 +383,16 @@ app OrderReferenceSearch {
     state references: Array<RegexMatch> = []
     state summary: String = "Search has not run"
 
-    body {
-        Column(gap: 12) {
-            Text(summary)
-            Button("Find order references") {
-                let receipt = "Packed orders: AB-1042 and CD-7715"
-                first = expression.find(text: receipt)
-                references = expression.findAll(receipt)
-                summary = "Found \(references.count) order references"
-            }
-            if first != null {
-                Text("First reference: \(first?.value ?? "No order found")")
-            }
+    Column(gap: 12) {
+        Text(summary)
+        Button("Find order references") {
+            let receipt = "Packed orders: AB-1042 and CD-7715"
+            first = expression.find(text: receipt)
+            references = expression.findAll(receipt)
+            summary = "Found \(references.count) order references"
+        }
+        if first != null {
+            Text("First reference: \(first?.value ?? "No order found")")
         }
     }
 }
@@ -448,12 +424,10 @@ app OrderReceipt {
     let item: Triple<String, Int32, Bool> = Triple("Order #10", 42, true)
     let isPaid = item.third
 
-    body {
-        Column {
-            Text("\(item.first): \(item.second) items")
-            Text("Pickup latitude: \(coordinate.first)")
-            if isPaid { Text("Payment complete") }
-        }
+    Column {
+        Text("\(item.first): \(item.second) items")
+        Text("Pickup latitude: \(coordinate.first)")
+        if isPaid { Text("Payment complete") }
     }
 }
 ```
@@ -468,9 +442,7 @@ All types in Nexa are non-nullable by default. Append `?` to declare an optional
 app OptionalName {
     state username: String? = null
 
-    body {
-        Text(username ?? "Guest")
-    }
+    Text(username ?? "Guest")
 }
 ```
 
@@ -483,12 +455,10 @@ app ProfileHeader {
     state reader: Reader? = Reader("Mina")
     state username: String? = null
 
-    body {
-        Column {
-            Text(reader?.name ?? "Guest reader")
-            Text(username ?? "Guest")
-            if username != null { Text(username ?? "") }
-        }
+    Column {
+        Text(reader?.name ?? "Guest reader")
+        Text(username ?? "Guest")
+        if username != null { Text(username ?? "") }
     }
 }
 ```
@@ -530,17 +500,15 @@ fn processPayment(amount: Float64, balance: Float64) -> Result<Float64, PaymentE
 app CheckoutPolicy {
     state paymentResult: String = "No payment checked"
 
-    body {
-        Column {
-            Text(paymentResult)
-            Button("Validate $25 order") {
-                let result = processPayment(125.0, 100.0)
-                paymentResult = result.isSuccess
-                    ? "Paid: $\(result.value ?? 0.0)"
-                    : (result.error == PaymentError.insufficientFunds
-                        ? "Payment declined: insufficient funds"
-                        : "Payment declined")
-            }
+    Column {
+        Text(paymentResult)
+        Button("Validate $25 order") {
+            let result = processPayment(125.0, 100.0)
+            paymentResult = result.isSuccess
+                ? "Paid: $\(result.value ?? 0.0)"
+                : (result.error == PaymentError.insufficientFunds
+                    ? "Payment declined: insufficient funds"
+                    : "Payment declined")
         }
     }
 }
@@ -567,12 +535,10 @@ fn executeOrder(cost: Float64, balance: Float64) -> Result<Float64, PaymentError
 app OrderPayment {
     state orderResult: String = "Ready to validate order"
 
-    body {
-        Column {
-            Text(orderResult)
-            Button("Submit $25 order") {
-                orderResult = Json.stringify(value: executeOrder(25.0, 100.0))
-            }
+    Column {
+        Text(orderResult)
+        Button("Submit $25 order") {
+            orderResult = Json.stringify(value: executeOrder(25.0, 100.0))
         }
     }
 }
@@ -591,20 +557,18 @@ app ProfileRefresh {
     state refreshTask: TaskHandle? = null
     state profileText: String = "Profile is ready to refresh"
 
-    body {
-        Column {
-            Button("Refresh profile") {
-                Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
-                    try {
-                        let response = await Network.fetch(url: "https://api.example.com/profile")
-                        profileText = response.body
-                    } catch {
-                        profileText = "Profile could not be loaded. Try again."
-                    }
+    Column {
+        Button("Refresh profile") {
+            Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
+                try {
+                    let response = await Network.fetch(url: "https://api.example.com/profile")
+                    profileText = response.body
+                } catch {
+                    profileText = "Profile could not be loaded. Try again."
                 }
             }
-            Text(profileText)
         }
+        Text(profileText)
     }
 }
 ```
@@ -623,16 +587,14 @@ Nexa maps these typed APIs to platform services. Calls that can fail are marked 
 
 ```nx
 app ArtistHero {
-    body {
-        Stack(width: 100%, height: screenHeightFraction(0.5), background: "#171717") {
-            Image(
-                url: "https://cdn.example.com/artists/artist-842/header.jpg",
-                description: "Artist header artwork",
-                fit: Fill,
-                width: Fill,
-                height: Fill
-            )
-        }
+    Stack(width: 100%, height: screenHeightFraction(0.5), background: "#171717") {
+        Image(
+            url: "https://cdn.example.com/artists/artist-842/header.jpg",
+            description: "Artist header artwork",
+            fit: Fill,
+            width: Fill,
+            height: Fill
+        )
     }
 }
 ```
@@ -645,18 +607,16 @@ Use `width: screenWidthFraction(0.5)` or `height: screenHeightFraction(0.5)` for
 app SearchOverlay {
     state progress: Float64 = 1.0
 
-    body {
-        Column(
-            width: Fill,
-            height: Fill,
-            padding: Insets(top: SystemInsets.top + 16, horizontal: 20),
-            gap: 12,
-            cornerRadius: (1.0 - progress) * 35.1,
-            scaleY: (70.2 + progress * (Layout.screenHeight - 70.2)) / Layout.screenHeight,
-            offsetY: (1.0 - progress) * (SystemInsets.top - (Layout.screenHeight - 70.2) / 2.0)
-        ) {
-            Text("Search results")
-        }
+    Column(
+        width: Fill,
+        height: Fill,
+        padding: Insets(top: SystemInsets.top + 16, horizontal: 20),
+        gap: 12,
+        cornerRadius: (1.0 - progress) * 35.1,
+        scaleY: (70.2 + progress * (Layout.screenHeight - 70.2)) / Layout.screenHeight,
+        offsetY: (1.0 - progress) * (SystemInsets.top - (Layout.screenHeight - 70.2) / 2.0)
+    ) {
+        Text("Search results")
     }
 }
 ```
@@ -676,15 +636,13 @@ app ReceiptFingerprint {
     state fingerprint: String = "Not generated"
     state payloadByteCount: Int32 = 0
 
-    body {
-        Column {
-            Text(fingerprint)
-            Text("Receipt bytes: \(payloadByteCount)")
-            Button("Fingerprint receipt text") {
-                let payload: Bytes = Bytes.fromText(text: "Order 4481: 2 travel mugs")
-                fingerprint = Crypto.sha256(text: "Order 4481: 2 travel mugs")
-                payloadByteCount = Bytes.count(bytes: payload)
-            }
+    Column {
+        Text(fingerprint)
+        Text("Receipt bytes: \(payloadByteCount)")
+        Button("Fingerprint receipt text") {
+            let payload: Bytes = Bytes.fromText(text: "Order 4481: 2 travel mugs")
+            fingerprint = Crypto.sha256(text: "Order 4481: 2 travel mugs")
+            payloadByteCount = Bytes.count(bytes: payload)
         }
     }
 }
@@ -696,13 +654,11 @@ app ReceiptFingerprint {
 app ShareInvite {
     state copiedText: String = "Nothing copied yet"
 
-    body {
-        Column {
-            Text(copiedText)
-            Button("Copy reading group invite") {
-                Clipboard.setText(text: "https://example.com/reading-group/7F2A")
-                copiedText = Clipboard.getText() ?? "Clipboard is empty"
-            }
+    Column {
+        Text(copiedText)
+        Button("Copy reading group invite") {
+            Clipboard.setText(text: "https://example.com/reading-group/7F2A")
+            copiedText = Clipboard.getText() ?? "Clipboard is empty"
         }
     }
 }
@@ -719,14 +675,12 @@ app OrderSummary {
     let trackLength: String = Time.formatDuration(seconds: 202.75)
     let total: String = Number.formatCurrency(amount: 1234.50, currencyCode: "USD")
 
-    body {
-        Column {
-            Text("Order placed: \(formattedDate)")
-            Text("Track length: \(trackLength)")
-            Text("Total: \(total)")
-            Text("Local date: \(Time.localizedDate(timestamp: placedAt))")
-            Text("Announcement date: \(announcementDate)")
-        }
+    Column {
+        Text("Order placed: \(formattedDate)")
+        Text("Track length: \(trackLength)")
+        Text("Total: \(total)")
+        Text("Local date: \(Time.localizedDate(timestamp: placedAt))")
+        Text("Announcement date: \(announcementDate)")
     }
 }
 ```
@@ -751,29 +705,27 @@ app SessionVault {
     state secureTask: TaskHandle? = null
     state sessionToken: String = ""
 
-    body {
-        Column {
-            TextInput(value: sessionToken, placeholder: "Token returned by sign-in")
-            Text(status)
-            Button("Save session token") {
-                Task.launch(handle: secureTask, executor: TaskExecutor.Main) {
-                    try {
-                        await SecureStorage.set(key: "refresh-token", value: sessionToken, scope: "auth")
-                        status = "Session token saved securely"
-                    } catch {
-                        status = "Secure storage is unavailable on this device"
-                    }
+    Column {
+        TextInput(value: sessionToken, placeholder: "Token returned by sign-in")
+        Text(status)
+        Button("Save session token") {
+            Task.launch(handle: secureTask, executor: TaskExecutor.Main) {
+                try {
+                    await SecureStorage.set(key: "refresh-token", value: sessionToken, scope: "auth")
+                    status = "Session token saved securely"
+                } catch {
+                    status = "Secure storage is unavailable on this device"
                 }
             }
-            Button("Sign out") {
-                Task.launch(handle: secureTask, executor: TaskExecutor.Main) {
-                    try {
-                        await SecureStorage.clear(scope: "auth")
-                        sessionToken = ""
-                        status = "Authentication data removed"
-                    } catch {
-                        status = "Authentication data could not be removed"
-                    }
+        }
+        Button("Sign out") {
+            Task.launch(handle: secureTask, executor: TaskExecutor.Main) {
+                try {
+                    await SecureStorage.clear(scope: "auth")
+                    sessionToken = ""
+                    status = "Authentication data removed"
+                } catch {
+                    status = "Authentication data could not be removed"
                 }
             }
         }
@@ -791,24 +743,22 @@ app ReadingNotes {
     state status: String = "No local note loaded"
     state saveTask: TaskHandle? = null
 
-    body {
-        Column(gap: 12) {
-            Text(status)
-            Text(notes)
-            Button("Save today's reading note") {
-                Task.launch(handle: saveTask, executor: TaskExecutor.Main) {
-                    try {
-                        let path = Path.join(Path.documents(), "reading-note.txt")
-                        let saved = await File.writeText(path: path, contents: "Next up: finish chapter 8")
-                        if saved {
-                            notes = await File.readText(path: path)
-                            status = "Reading note saved"
-                        } else {
-                            status = "Could not save the note"
-                        }
-                    } catch {
-                        status = "Could not read or write the note"
+    Column(gap: 12) {
+        Text(status)
+        Text(notes)
+        Button("Save today's reading note") {
+            Task.launch(handle: saveTask, executor: TaskExecutor.Main) {
+                try {
+                    let path = Path.join(Path.documents(), "reading-note.txt")
+                    let saved = await File.writeText(path: path, contents: "Next up: finish chapter 8")
+                    if saved {
+                        notes = await File.readText(path: path)
+                        status = "Reading note saved"
+                    } else {
+                        status = "Could not save the note"
                     }
+                } catch {
+                    status = "Could not read or write the note"
                 }
             }
         }
@@ -821,18 +771,16 @@ app CameraPermissionPrompt {
     state permissionStatus: PermissionStatus = PermissionStatus.notDetermined
     state permissionTask: TaskHandle? = null
 
-    body {
-        Column(gap: 12) {
-            Button("Enable order-label scanning") {
-                Task.launch(handle: permissionTask, executor: TaskExecutor.Main) {
-                    permissionStatus = await Permissions.request(permission: Camera)
-                }
+    Column(gap: 12) {
+        Button("Enable order-label scanning") {
+            Task.launch(handle: permissionTask, executor: TaskExecutor.Main) {
+                permissionStatus = await Permissions.request(permission: Camera)
             }
-            if permissionStatus == PermissionStatus.granted {
-                Text("Camera access granted")
-            } else {
-                Text("Camera access is not available")
-            }
+        }
+        if permissionStatus == PermissionStatus.granted {
+            Text("Camera access granted")
+        } else {
+            Text("Camera access is not available")
         }
     }
 }
@@ -865,14 +813,12 @@ app SettingsBackup {
     state raw: String = "{\"theme\":\"dark\",\"dailyGoal\":30}"
     state status: String = "Ready to validate settings"
 
-    body {
-        Column(gap: 12) {
-            Text(status)
-            Button("Validate and re-encode") {
-                let parsed: Result<ReaderSettings, JsonError> = Json.parse<ReaderSettings>(raw: raw)
-                raw = Json.stringify(value: parsed)
-                status = "Typed parse result encoded as JSON"
-            }
+    Column(gap: 12) {
+        Text(status)
+        Button("Validate and re-encode") {
+            let parsed: Result<ReaderSettings, JsonError> = Json.parse<ReaderSettings>(raw: raw)
+            raw = Json.stringify(value: parsed)
+            status = "Typed parse result encoded as JSON"
         }
     }
 }
@@ -896,30 +842,28 @@ app ProfileScreen {
     state contentType: String? = null
     state refreshTask: TaskHandle? = null
 
-    body {
-        Column {
-            Button("Refresh profile") {
-                Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
-                    try {
-                        let requestHeaders: Map<String, String> = [
-                            "Authorization": "Bearer \(accessToken)",
-                            "Accept": "application/json"
-                        ]
-                        let response = await Network.fetch(
-                            url: "https://api.example.com/v1/profile",
-                            headers: requestHeaders
-                        )
-                        profileJson = "HTTP \(response.statusCode): \(response.body)"
-                        contentType = response.getHeader(name: "Content-Type")
-                        cookieHeader = response.getCookie()
-                    } catch {
-                        profileJson = "Could not load profile"
-                    }
+    Column {
+        Button("Refresh profile") {
+            Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
+                try {
+                    let requestHeaders: Map<String, String> = [
+                        "Authorization": "Bearer \(accessToken)",
+                        "Accept": "application/json"
+                    ]
+                    let response = await Network.fetch(
+                        url: "https://api.example.com/v1/profile",
+                        headers: requestHeaders
+                    )
+                    profileJson = "HTTP \(response.statusCode): \(response.body)"
+                    contentType = response.getHeader(name: "Content-Type")
+                    cookieHeader = response.getCookie()
+                } catch {
+                    profileJson = "Could not load profile"
                 }
             }
-            Text(profileJson)
-            Text(contentType ?? "No content type")
         }
+        Text(profileJson)
+        Text(contentType ?? "No content type")
     }
 }
 ```
@@ -1068,9 +1012,7 @@ test "cart discount calculation" {
 }
 
 app DiscountCalculator {
-    body {
-        Text("Checkout applies the verified discount calculation")
-    }
+    Text("Checkout applies the verified discount calculation")
 }
 ```
 
@@ -1080,16 +1022,14 @@ app DiscountCalculator {
 component CounterControl() {
     state count: Int32 = 0
 
-    body {
-        Column {
-            Text("Count: \(count)")
-            Button("Add") { count = count + 1 }
-        }
+    Column {
+        Text("Count: \(count)")
+        Button("Add") { count = count + 1 }
     }
 }
 
 app CounterDemo {
-    body { CounterControl() }
+     CounterControl()
 }
 
 test "increment button increases state" for CounterControl() {

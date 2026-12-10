@@ -23,11 +23,11 @@ fn compile(name: &str, source: &str) -> Result<nexa_ir::Module, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Compiles an app declaring `states`, with `body` as the body block's content.
+/// Compiles an app with state declarations and UI nodes in its app block.
 fn compile_with(name: &str, states: &str, body: &str) -> Result<nexa_ir::Module, String> {
     compile(
         name,
-        &format!("app ClockApp {{\n{states}    body {{\n{body}\n    }}\n}}\n"),
+        &format!("app ClockApp {{\n{states}    \n{body}\n    \n}}\n"),
     )
 }
 
@@ -73,7 +73,7 @@ fn the_two_clocks_are_separate_readings_of_one_api() {
          \x20           Text(stamp)\n\
          \x20           Button(\"Wait\") { stamp = Time.iso8601(timestamp: Time.monotonic()) }\n\
          \x20       }\n\
-         \x20       OnAppear async {\n\
+         \x20       onAppear async {\n\
          \x20           try {\n\
          \x20               await Time.sleep(milliseconds: 10)\n\
          \x20           } catch {\n\
@@ -415,13 +415,13 @@ fn clock_diagnostics_name_the_offending_call() {
         (
             "nexa-core-clock-sleep-not-awaited",
             int_state,
-            "        OnAppear async { try { Time.sleep(milliseconds: 10) } catch { } }\n",
+            "        onAppear async { try { Time.sleep(milliseconds: 10) } catch { } }\n",
             "must be awaited",
         ),
         (
             "nexa-core-clock-awaiting-a-reading",
             int_state,
-            "        OnAppear async { stamp = await Time.now() }\n",
+            "        onAppear async { stamp = await Time.now() }\n",
             "native call `Time.now` is not async and cannot be awaited",
         ),
         (

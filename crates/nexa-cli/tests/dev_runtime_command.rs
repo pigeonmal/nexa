@@ -505,7 +505,7 @@ fn development_runtime_generates_typed_bridges_for_declared_plugin_services() {
     );
     project.write(
         "App.nx",
-        "plugin \"dev.nexa.fast-math\" as FastMath\napp PluginBridge { state result: Int64 = 0 state sum: Int32 = 0 body { OnAppear async { result = await FastMath.heavyCalculation(7) } Button(\"Compute\") { sum = FastMath.add(10, 20) } } }\n",
+        "plugin \"dev.nexa.fast-math\" as FastMath\napp PluginBridge { state result: Int64 = 0 state sum: Int32 = 0  onAppear async { result = await FastMath.heavyCalculation(7) } Button(\"Compute\") { sum = FastMath.add(10, 20) }  }\n",
     );
 
     let entry = project.path().join("App.nx");
@@ -575,7 +575,7 @@ fn optional_generic_compound_values_generate_aot_and_dev_codecs() {
     );
     project.write(
         "App.nx",
-        "plugin \"dev.nexa.codec-probe\" as CodecProbe\napp OptionalCodec { enum CodecError { Missing } state maybe: String? = null state values: Array<String?> = [\"one\", null] state outcome: Result<String?, CodecError> = Ok(if true { \"present\" } else { null }) body { Button(\"Save\") { CodecProbe.store<String?>(maybe)\n values = CodecProbe.load<Array<String?>>(\"values\") ?? []\n CodecProbe.store<Result<String?, CodecError>>(outcome)\n CodecProbe.load<Result<String?, CodecError>>(\"outcome\") } } }\n",
+        "plugin \"dev.nexa.codec-probe\" as CodecProbe\napp OptionalCodec { enum CodecError { Missing } state maybe: String? = null state values: Array<String?> = [\"one\", null] state outcome: Result<String?, CodecError> = Ok(if true { \"present\" } else { null })  Button(\"Save\") { CodecProbe.store<String?>(maybe)\n values = CodecProbe.load<Array<String?>>(\"values\") ?? []\n CodecProbe.store<Result<String?, CodecError>>(outcome)\n CodecProbe.load<Result<String?, CodecError>>(\"outcome\") }  }\n",
     );
 
     let entry = project.path().join("App.nx");
@@ -763,7 +763,7 @@ fn hot_reload_can_add_a_module_and_use_a_preconfigured_plugin_after_host_build()
     );
     project.write(
         "App.nx",
-        "app PluginBridge { body { Text(\"Before plugin use\") } }\n",
+        "app PluginBridge {  Text(\"Before plugin use\")  }\n",
     );
 
     let entry = project.path().join("App.nx");
@@ -806,11 +806,11 @@ fn hot_reload_can_add_a_module_and_use_a_preconfigured_plugin_after_host_build()
 
     project.write(
         "AddedMath.nx",
-        "component AddedMath() { state sum: Int32 = 0 body { Button(\"Compute\") { sum = FastMath.add(10, 20) } } }\n",
+        "component AddedMath() { state sum: Int32 = 0  Button(\"Compute\") { sum = FastMath.add(10, 20) }  }\n",
     );
     project.write(
         "App.nx",
-        "plugin \"dev.nexa.fast-math\" as FastMath\nimport \"AddedMath.nx\"\napp PluginBridge { body { AddedMath() } }\n",
+        "plugin \"dev.nexa.fast-math\" as FastMath\nimport \"AddedMath.nx\"\napp PluginBridge {  AddedMath()  }\n",
     );
 
     compiler
@@ -872,7 +872,7 @@ fn hot_reload_can_add_preconfigured_plugin_classes_events_properties_and_compone
     );
     project.write(
         "App.nx",
-        "app VideoPluginBridge { body { Text(\"Before plugin use\") } }\n",
+        "app VideoPluginBridge {  Text(\"Before plugin use\")  }\n",
     );
 
     let entry = project.path().join("App.nx");
@@ -942,11 +942,11 @@ fn hot_reload_can_add_preconfigured_plugin_classes_events_properties_and_compone
 
     project.write(
         "AddedPlayer.nx",
-        "plugin \"dev.nexa.video-player\" as VideoPlayer\ncomponent AddedPlayer(player: VideoPlayer.VideoPlayer) { body { Pressable() { VideoPlayer.VideoView(player: player) { Text(\"Loaded\") } }.onTap { player.volume = 0.5 } } }\n",
+        "plugin \"dev.nexa.video-player\" as VideoPlayer\ncomponent AddedPlayer(player: VideoPlayer.VideoPlayer) {  Pressable() { VideoPlayer.VideoView(player: player) { Text(\"Loaded\") } }.onTap { player.volume = 0.5 }  }\n",
     );
     project.write(
         "App.nx",
-        "import \"AddedPlayer.nx\"\napp VideoPluginBridge { let player = VideoPlayer() state ended = false body { OnAppear { player.ended { ended = true } } AddedPlayer(player: player) Button(\"Play\") { player.play() } if ended { Text(\"Ended\") } } }\n",
+        "import \"AddedPlayer.nx\"\napp VideoPluginBridge { let player = VideoPlayer() state ended = false  onAppear { player.ended { ended = true } } AddedPlayer(player: player) Button(\"Play\") { player.play() } if ended { Text(\"Ended\") }  }\n",
     );
 
     let compilations = compiler
@@ -1040,8 +1040,7 @@ fn android_cronet_config_selects_provider_and_cache_for_dev_and_aot_hosts() {
 fn android_aot_generation_removes_unused_dev_cronet_adapter() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(&entry, "app RuntimeSmoke { body { Text(\"AOT\") } }")
-        .expect("write simple app source");
+    fs::write(&entry, "app RuntimeSmoke {  Text(\"AOT\")  }").expect("write simple app source");
     let output = root.join("build");
     let source_directory = output.join("android/app/src/main/java/dev/nexa/runtimesmoke");
 
@@ -1095,7 +1094,7 @@ fn aot_plugin_hosts_include_value_runtime_when_unused_generic_methods_exist() {
     );
     project.write(
         "App.nx",
-        "plugin \"dev.nexa.codec-probe\" as CodecProbe\napp CodecRuntimeSmoke { state ready: Bool = false body { OnAppear { ready = CodecProbe.ready() } Text(\"ready\") } }\n",
+        "plugin \"dev.nexa.codec-probe\" as CodecProbe\napp CodecRuntimeSmoke { state ready: Bool = false  onAppear { ready = CodecProbe.ready() } Text(\"ready\")  }\n",
     );
 
     let entry = project.path().join("App.nx");
@@ -1409,7 +1408,7 @@ fn development_runtime_handles_locale_currency_formatting_on_both_platforms() {
         &entry,
         r#"app CurrencyFormatting {
             state price: String = Number.formatCurrency(amount: 1234.5, currencyCode: "EUR")
-            body { Text(price) }
+             Text(price)
         }
         "#,
     )
@@ -1440,7 +1439,7 @@ fn development_runtime_handles_locale_currency_formatting_on_both_platforms() {
 fn core_crypto_helpers_are_ready_for_hot_reload_on_both_platforms() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(&entry, "app CryptoHotReload { body { Text(\"ready\") } }\n")
+    fs::write(&entry, "app CryptoHotReload {  Text(\"ready\")  }\n")
         .expect("write app without crypto calls");
     let output = root.join("build");
 
@@ -1492,7 +1491,7 @@ fn core_crypto_helpers_are_ready_for_hot_reload_on_both_platforms() {
 fn core_json_codecs_are_ready_for_hot_reload_on_both_platforms() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(&entry, "app JsonHotReload { body { Text(\"ready\") } }\n")
+    fs::write(&entry, "app JsonHotReload {  Text(\"ready\")  }\n")
         .expect("write app without JSON calls");
     let output = root.join("build");
 
@@ -1530,11 +1529,8 @@ fn core_json_codecs_are_ready_for_hot_reload_on_both_platforms() {
 fn native_clipboard_calls_are_ready_for_hot_reload_on_both_platforms() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(
-        &entry,
-        "app ClipboardHotReload { body { Text(\"ready\") } }\n",
-    )
-    .expect("write app without clipboard calls");
+    fs::write(&entry, "app ClipboardHotReload {  Text(\"ready\")  }\n")
+        .expect("write app without clipboard calls");
     let output = root.join("build");
 
     nexa_cli::generate_dev_project(
@@ -1562,11 +1558,8 @@ fn native_clipboard_calls_are_ready_for_hot_reload_on_both_platforms() {
 fn native_haptics_calls_are_ready_for_hot_reload_on_both_platforms() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(
-        &entry,
-        "app HapticsHotReload { body { Text(\"ready\") } }\n",
-    )
-    .expect("write app without haptics calls");
+    fs::write(&entry, "app HapticsHotReload {  Text(\"ready\")  }\n")
+        .expect("write app without haptics calls");
     let output = root.join("build");
 
     nexa_cli::generate_dev_project(
@@ -1604,11 +1597,8 @@ fn native_haptics_calls_are_ready_for_hot_reload_on_both_platforms() {
 fn screen_orientation_calls_are_ready_for_hot_reload_on_both_platforms() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(
-        &entry,
-        "app OrientationHotReload { body { Text(\"ready\") } }\n",
-    )
-    .expect("write app without orientation calls");
+    fs::write(&entry, "app OrientationHotReload {  Text(\"ready\")  }\n")
+        .expect("write app without orientation calls");
     let output = root.join("build");
 
     nexa_cli::generate_dev_project(
@@ -1640,11 +1630,8 @@ fn screen_orientation_calls_are_ready_for_hot_reload_on_both_platforms() {
 fn native_storage_calls_are_ready_for_hot_reload_on_both_platforms() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(
-        &entry,
-        "app StorageHotReload { body { Text(\"ready\") } }\n",
-    )
-    .expect("write app without storage calls");
+    fs::write(&entry, "app StorageHotReload {  Text(\"ready\")  }\n")
+        .expect("write app without storage calls");
     let output = root.join("build");
 
     nexa_cli::generate_dev_project(
@@ -1710,11 +1697,8 @@ fn native_storage_calls_are_ready_for_hot_reload_on_both_platforms() {
 fn network_status_calls_are_ready_for_hot_reload_on_both_platforms() {
     let root = temporary_project();
     let entry = root.join("App.nx");
-    fs::write(
-        &entry,
-        "app NetworkStatusHotReload { body { Text(\"ready\") } }\n",
-    )
-    .expect("write app without network status calls");
+    fs::write(&entry, "app NetworkStatusHotReload {  Text(\"ready\")  }\n")
+        .expect("write app without network status calls");
     let output = root.join("build");
 
     nexa_cli::generate_dev_project(
@@ -2211,11 +2195,8 @@ fn android_aot_root_is_fully_edge_to_edge() {
     let source = root.path().join("edge-to-edge-app");
     fs::create_dir(&source).expect("create isolated app source directory");
     let entry = source.join("App.nx");
-    fs::write(
-        &entry,
-        "app EdgeToEdgeProbe { body { Text(\"Edge to edge\") } }",
-    )
-    .expect("write a simple Android app");
+    fs::write(&entry, "app EdgeToEdgeProbe {  Text(\"Edge to edge\")  }")
+        .expect("write a simple Android app");
     let output = source.join("build");
 
     nexa_cli::generate_project(&entry, "android", &output, "EdgeToEdgeProbe")

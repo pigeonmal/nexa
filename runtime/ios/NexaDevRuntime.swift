@@ -185,7 +185,7 @@ public struct NexaDevRuntimeRoot: View {
                     store: runtime.store
                 )
                 // A hot restart resets interpreted state and cancels native
-                // tasks. Recreate the mounted tree so component OnAppear
+                // tasks. Recreate the mounted tree so component onAppear
                 // handlers can seed state and relaunch those tasks.
                 appBody.id(runtime.store.appLifecycleEpoch)
             } else {

@@ -1,9 +1,7 @@
 component ParityCard(title: String) {
-    body {
-        Column(gap: 6, padding: 12, background: "#252525", cornerRadius: 10) {
-            Text(title, fontWeight: Semibold)
-            Content()
-        }
+    Column(gap: 6, padding: 12, background: "#252525", cornerRadius: 10) {
+        Text(title, fontWeight: Semibold)
+        Content()
     }
 }
 
@@ -32,178 +30,207 @@ app RenderParityCatalog {
         Appearance(mode: "dark") {
             Column {
                 AppBottomBar(selected: selectedTab, tint: "#E11D48") {
-                Tab(index: 0, label: "Controls", icon: Icons.system.tune) {
-                    NavigationTitle("Controls") {
-                        Toolbar(placement: Trailing) {
-                            Button("Toolbar action", accessibilityLabel: "Toolbar action") {
-                                count = count + 1
-                            }
-                            NavigationLink(destination: Detail) {
-                                Text("Open detail screen")
-                            }
-                        }
-                    }
-                    Form {
-                        Section(title: "Layout and content", footer: "Native form section footer") {
-                            Text("Parity catalog", fontSize: 20, fontWeight: Semibold)
-                            ParityCard(title: "Custom component") {
-                                Text("Projected content", fontSize: 12, color: "#A0A0A0")
-                            }
-                            Row(gap: 8, alignment: Center) {
-                                Text("Row layout")
-                                Icon(Icons.system.check_circle, size: 24, color: "#E11D48", description: "Completed")
-                            }
-                            Stack(alignment: Center, width: 120, height: 44, background: "#303030", cornerRadius: 8) {
-                                Text("Stack layout")
-                            }
-                            Divider(color: "#606060", thickness: 1)
-                            Shape(shape: Capsule, width: 28, height: 4, fill: "#E11D48")
-                            Shape(shape: Circle, width: 8, height: 8, fill: "#2563EB")
-                            Shape(shape: Rounded(3), width: 16, height: 8, fill: "#7C3AED")
-                            Canvas(width: 160, height: 100, coordinateWidth: 160, coordinateHeight: 100, background: "#0F172A", padding: 4, margin: 2, accessibilityLabel: "Weekly activity chart", accessibilityHint: "Shows activity by day", accessibilityValue: "Five of seven days complete", accessibilityRole: Image) {
-                                Circle(centerX: 16, centerY: 16, radius: 5, fill: "#2563EB", stroke: "#FFFFFF", strokeWidth: 1)
-                                Rectangle(x: 28, y: 12, width: 40, height: 18, cornerRadius: 4, fill: "#16A34A", stroke: "#14532D", strokeWidth: 1)
-                                Line(startX: 4, startY: 48, endX: 152, endY: 48, color: "#CBD5E1", width: 2)
-                                Path(fill: "#DBEAFE", stroke: "#1D4ED8", strokeWidth: 2) {
-                                    MoveTo(x: 4, y: 84)
-                                    LineTo(x: 28, y: 60)
-                                    QuadraticTo(controlX: 48, controlY: 84, x: 72, y: 64)
-                                    CubicTo(control1X: 96, control1Y: 42, control2X: 120, control2Y: 84, x: 152, y: 58)
-                                    ClosePath()
+                    Tab(index: 0, label: "Controls", icon: Icons.system.tune) {
+                        NavigationTitle("Controls") {
+                            Toolbar(placement: Trailing) {
+                                Button("Toolbar action", accessibilityLabel: "Toolbar action") {
+                                    count = count + 1
+                                }
+                                NavigationLink(destination: Detail) {
+                                    Text("Open detail screen")
                                 }
                             }
-                            Spacer(width: 8, height: 8)
-                            Row {
-                                Text("Flexible row")
-                                Spacer()
-                            }
-                            ContentUnavailable(title: "No archived tasks", icon: Icons.system.inbox, description: "Archived tasks appear here.", titleColor: "#222222", descriptionColor: "#666666", iconTint: "#0088FF", background: "#F4F4F8")
-                            Text("Conditional content", fontSize: 12)
-                            if enabled {
-                                Text("If branch enabled", accessibilityLabel: "If branch enabled")
-                            } else {
-                                Text("If branch disabled", accessibilityLabel: "If branch disabled")
-                            }
-                            when period {
-                                "Day": { Text("When branch: day") }
-                                else: { Text("When branch: other") }
-                            }
                         }
-                        Section(title: "Input and controls") {
-                            Button("Increment: $count") {
-                                count = count + 1
+                        Form {
+                            Section(title: "Layout and content", footer: "Native form section footer") {
+                                Text("Parity catalog", fontSize: 20, fontWeight: Semibold)
+                                ParityCard(title: "Custom component") {
+                                    Text("Projected content", fontSize: 12, color: "#A0A0A0")
+                                }
+                                Row(gap: 8, alignment: Center) {
+                                    Text("Row layout")
+                                    Icon(Icons.system.check_circle, size: 24, color: "#E11D48", description: "Completed")
+                                }
+                                Stack(alignment: Center, width: 120, height: 44, background: "#303030", cornerRadius: 8) {
+                                    Text("Stack layout")
+                                }
+                                Divider(color: "#606060", thickness: 1)
+                                Shape(shape: Capsule, width: 28, height: 4, fill: "#E11D48")
+                                Shape(shape: Circle, width: 8, height: 8, fill: "#2563EB")
+                                Shape(shape: Rounded(3), width: 16, height: 8, fill: "#7C3AED")
+                                Canvas(width: 160, height: 100, coordinateWidth: 160, coordinateHeight: 100, background: "#0F172A", padding: 4, margin: 2, accessibilityLabel: "Weekly activity chart", accessibilityHint: "Shows activity by day", accessibilityValue: "Five of seven days complete", accessibilityRole: Image) {
+                                    Circle(centerX: 16, centerY: 16, radius: 5, fill: "#2563EB", stroke: "#FFFFFF", strokeWidth: 1)
+                                    Rectangle(x: 28, y: 12, width: 40, height: 18, cornerRadius: 4, fill: "#16A34A", stroke: "#14532D", strokeWidth: 1)
+                                    Line(startX: 4, startY: 48, endX: 152, endY: 48, color: "#CBD5E1", width: 2)
+                                    Path(fill: "#DBEAFE", stroke: "#1D4ED8", strokeWidth: 2) {
+                                        MoveTo(x: 4, y: 84)
+                                        LineTo(x: 28, y: 60)
+                                        QuadraticTo(controlX: 48, controlY: 84, x: 72, y: 64)
+                                        CubicTo(control1X: 96, control1Y: 42, control2X: 120, control2Y: 84, x: 152, y: 58)
+                                        ClosePath()
+                                    }
+                                }
+                                Spacer(width: 8, height: 8)
+                                Row {
+                                    Text("Flexible row")
+                                    Spacer()
+                                }
+                                ContentUnavailable(title: "No archived tasks", icon: Icons.system.inbox, description: "Archived tasks appear here.", titleColor: "#222222", descriptionColor: "#666666", iconTint: "#0088FF", background: "#F4F4F8")
+                                Text("Conditional content", fontSize: 12)
+                                if enabled {
+                                    Text("If branch enabled", accessibilityLabel: "If branch enabled")
+                                } else {
+                                    Text("If branch disabled", accessibilityLabel: "If branch disabled")
+                                }
+                                when period {
+                                    "Day": {
+                                        Text("When branch: day")
+                                    } else: {
+                                        Text("When branch: other")
+                                    }
+                                }
                             }
-                            Switch(value: enabled, label: "Enabled")
-                            Text("Enabled: $enabled", fontSize: 12)
-                            TextInput(value: title, placeholder: "Task title", keyboardType: Text, capitalization: None)
-                            Text("Title: $title", fontSize: 12)
-                            Slider(value: sliderValue, min: 0, max: 1, step: 0.05, tint: "#CA2828", trackColor: "#424242", thumbColor: "#FFFFFF", trackHeight: 3.51, thumbSize: 14.04, hitSlop: 18.72, showStepIndicators: false, accessibilityLabel: "Progress slider")
-                                .onEditingChanged { editing ->
+                            Section(title: "Input and controls") {
+                                Button("Increment: $count") {
+                                    count = count + 1
+                                }
+                                Switch(value: enabled, label: "Enabled")
+                                Text("Enabled: $enabled", fontSize: 12)
+                                TextInput(value: title, placeholder: "Task title", keyboardType: Text, capitalization: None)
+                                Text("Title: $title", fontSize: 12)
+                                Slider(value: sliderValue, min: 0, max: 1, step: 0.05, tint: "#CA2828", trackColor: "#424242", thumbColor: "#FFFFFF", trackHeight: 3.51, thumbSize: 14.04, hitSlop: 18.72, showStepIndicators: false, accessibilityLabel: "Progress slider")
+                                .onEditingChanged {
+                                    editing ->
                                     enabled = editing
                                 }
-                            ProgressBar(progress: progress, accessibilityLabel: "Task progress")
-                            ProgressRing(progress: progress, tint: "#2563EB", trackColor: "#DBEAFE", size: 48, thickness: 5, androidWave: true, accessibilityLabel: "Circular task progress")
-                            ProgressRing()
-                            SegmentedControl(items: periods, selected: period, accessibilityLabel: "Period")
-                            Picker(items: sortOptions, selected: sort, icon: Icons.system.sort, label: "Sort tasks", accessibilityLabel: "Sort tasks")
-                            Pressable(accessibilityLabel: "Pressable action", accessibilityRole: Button) {
-                                Text("Pressable region")
-                            }.onTap {
-                                count = count + 1
+                                ProgressBar(progress: progress, accessibilityLabel: "Task progress")
+                                ProgressRing(progress: progress, tint: "#2563EB", trackColor: "#DBEAFE", size: 48, thickness: 5, androidWave: true, accessibilityLabel: "Circular task progress")
+                                ProgressRing()
+                                SegmentedControl(items: periods, selected: period, accessibilityLabel: "Period")
+                                Picker(items: sortOptions, selected: sort, icon: Icons.system.sort, label: "Sort tasks", accessibilityLabel: "Sort tasks")
+                                Pressable(accessibilityLabel: "Pressable action", accessibilityRole: Button) {
+                                    Text("Pressable region")
+                                }.onTap {
+                                    count = count + 1
+                                }
+                                Text("Accessible header", accessibilityLabel: "Parity section", accessibilityRole: Header)
                             }
-                            Text("Accessible header", accessibilityLabel: "Parity section", accessibilityRole: Header)
-                        }
-                        Section(title: "Images and links") {
-                            Image(asset: "parity_sample.png", description: "Parity sample image", fit: Fit, maxHeight: 64)
-                            Icon(Icons.system.star, size: 24, color: "#E11D48", description: "Favorite")
-                            LinearGradient(startColor: "#E11D48", endColor: "#2563EB", direction: TopToBottom, height: 32)
-                            Link(url: "https://example.com") {
-                                Text("External documentation link")
+                            Section(title: "Images and links") {
+                                Image(asset: "parity_sample.png", description: "Parity sample image", fit: Fit, maxHeight: 64)
+                                Icon(Icons.system.star, size: 24, color: "#E11D48", description: "Favorite")
+                                LinearGradient(startColor: "#E11D48", endColor: "#2563EB", direction: TopToBottom, height: 32)
+                                Link(url: "https://example.com") {
+                                    Text("External documentation link")
+                                }
                             }
-                        }
-                        Section(title: "Presentations") {
-                            Button("Open bottom sheet") { sheetRef.present() }
-                            Button("Open dialog") { dialogPresented = true }
-                            Button("Open confirmation") { confirmationPresented = true }
+                            Section(title: "Presentations") {
+                                Button("Open bottom sheet") {
+                                    sheetRef.present()
+                                }
+                                Button("Open dialog") {
+                                    dialogPresented = true
+                                }
+                                Button("Open confirmation") {
+                                    confirmationPresented = true
+                                }
+                            }
                         }
                     }
-                }
 
-                Tab(index: 1, label: "Lists", icon: Icons.system.list) {
-                    NavigationTitle("Lists")
-                    Column(gap: 8) {
-                        Text("Virtualized list", fontSize: 20, fontWeight: Semibold)
-                        Text("Refresh count: $refreshCount", accessibilityLabel: "Refresh count")
-                        RefreshControl(isRefreshing: refreshing) {
-                            Column(gap: 8, padding: 12) {
-                                Text("Pull to refresh")
-                                Button("Refresh now") { refreshCount = refreshCount + 1 }
+                    Tab(index: 1, label: "Lists", icon: Icons.system.list) {
+                        NavigationTitle("Lists")
+                        Column(gap: 8) {
+                            Text("Virtualized list", fontSize: 20, fontWeight: Semibold)
+                            Text("Refresh count: $refreshCount", accessibilityLabel: "Refresh count")
+                            RefreshControl(isRefreshing: refreshing) {
+                                Column(gap: 8, padding: 12) {
+                                    Text("Pull to refresh")
+                                    Button("Refresh now") {
+                                        refreshCount = refreshCount + 1
+                                    }
+                                }
+                            }.onRefresh {
+                                refreshing = false
+                                refreshCount = refreshCount + 1
                             }
-                        }.onRefresh {
-                            refreshing = false
-                            refreshCount = refreshCount + 1
-                        }
-                        FastList(count: 24, rowHeight: 56, accessibilityLabel: "Parity task list") { index in
-                            Row(gap: 8, padding: 8) {
-                                Icon(Icons.system.check_circle, size: 20, color: "#E11D48", description: "Task")
-                                Text("Virtual row \(index)")
+                            FastList(count: 24, rowHeight: 56, accessibilityLabel: "Parity task list") {
+                                index in
+                                Row(gap: 8, padding: 8) {
+                                    Icon(Icons.system.check_circle, size: 20, color: "#E11D48", description: "Task")
+                                    Text("Virtual row \(index)")
+                                }
+                            }.onScroll {
+                                progress = progress
                             }
-                        }.onScroll {
-                            progress = progress
                         }
                     }
-                }
 
-                Tab(index: 2, label: "Workspace", icon: Icons.system.folder) {
-                    NavigationTitle("Workspace")
-                    NavigationSplitView(detailVisible: detailVisible) {
-                        Sidebar {
-                            Column(gap: 12, padding: 16) {
-                                Text("Workspace sidebar")
-                                Button("Show detail") { detailVisible = true }
-                                NavigationLink(destination: Detail) { Text("Open detail") }
+                    Tab(index: 2, label: "Workspace", icon: Icons.system.folder) {
+                        NavigationTitle("Workspace")
+                        NavigationSplitView(detailVisible: detailVisible) {
+                            Sidebar {
+                                Column(gap: 12, padding: 16) {
+                                    Text("Workspace sidebar")
+                                    Button("Show detail") {
+                                        detailVisible = true
+                                    }
+                                    NavigationLink(destination: Detail) {
+                                        Text("Open detail")
+                                    }
+                                }
                             }
-                        }
-                        Detail {
-                            Column(gap: 12, padding: 16) {
-                                Text("Workspace detail")
-                                Button("Show sidebar") { detailVisible = false }
+                            Detail {
+                                Column(gap: 12, padding: 16) {
+                                    Text("Workspace detail")
+                                    Button("Show sidebar") {
+                                        detailVisible = false
+                                    }
+                                }
                             }
                         }
                     }
-                }
 
-                Tab(index: 3, label: "Pages", icon: Icons.system.calendar) {
-                    NavigationTitle("Pages")
-                    PagePager(selected: selectedPage) {
-                        Tab(index: 0) {
-                            Column(gap: 16, padding: 24) {
-                                Text("Pager page one")
-                                Button("Next page") { selectedPage = 1 }
+                    Tab(index: 3, label: "Pages", icon: Icons.system.calendar) {
+                        NavigationTitle("Pages")
+                        PagePager(selected: selectedPage) {
+                            Tab(index: 0) {
+                                Column(gap: 16, padding: 24) {
+                                    Text("Pager page one")
+                                    Button("Next page") {
+                                        selectedPage = 1
+                                    }
+                                }
                             }
-                        }
-                        Tab(index: 1) {
-                            Column(gap: 16, padding: 24) {
-                                Text("Pager page two")
-                                Button("Previous page") { selectedPage = 0 }
+                            Tab(index: 1) {
+                                Column(gap: 16, padding: 24) {
+                                    Text("Pager page two")
+                                    Button("Previous page") {
+                                        selectedPage = 0
+                                    }
+                                }
                             }
                         }
                     }
-                }
                 }
 
                 BottomSheet(ref: sheetRef, detents: [0.5, 1.0]) {
                     Column(gap: 12, padding: 24) {
                         Text("Parity sheet")
                         Text("Sheet content", accessibilityLabel: "Sheet content")
-                        Button("Close sheet") { sheetRef.dismiss() }
+                        Button("Close sheet") {
+                            sheetRef.dismiss()
+                        }
                     }
                 }
                 Dialog(isPresented: dialogPresented, title: "Parity dialog", message: "Dialog content") {
-                    Button("Dismiss dialog") { dialogPresented = false }
+                    Button("Dismiss dialog") {
+                        dialogPresented = false
+                    }
                 }
                 ConfirmationDialog(isPresented: confirmationPresented, title: "Confirm parity") {
-                    Button("Confirm action") { confirmationPresented = false }
+                    Button("Confirm action") {
+                        confirmationPresented = false
+                    }
                 }
             }
         }
@@ -212,16 +239,18 @@ app RenderParityCatalog {
     screen Detail {
         KeyboardAware(dismiss: Never) {
             Column(gap: 12, padding: 16) {
-                Button("Back to catalog", style: Plain) { Navigation.back() }
+                Button("Back to catalog", style: Plain) {
+                    Navigation.back()
+                }
                 Text("Navigation destination", accessibilityLabel: "Navigation destination")
                 Text("Keyboard-aware content")
             }
         }
     }
 
-    body {
-        OnAppear { count = count }
-        Direction(value: LTR)
-        NavigationStack(root: Main)
+    onAppear {
+        count = count
     }
+    Direction(value: LTR)
+    NavigationStack(root: Main)
 }

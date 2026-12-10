@@ -190,12 +190,8 @@ pub(crate) fn android_jni_class_descriptor_with_package(
     package: &str,
 ) -> Option<String> {
     match ty {
-        BridgeType::Named { name, .. } => {
-            Some(format!("L{}/{};", package.replace('.', "/"), name))
-        }
-        BridgeType::Optional(inner) => {
-            android_jni_class_descriptor_with_package(inner, package)
-        }
+        BridgeType::Named { name, .. } => Some(format!("L{}/{};", package.replace('.', "/"), name)),
+        BridgeType::Optional(inner) => android_jni_class_descriptor_with_package(inner, package),
         BridgeType::Array(element) | BridgeType::Set(element) => {
             if android_primitive_array(element).is_some() {
                 let descriptor = match element.as_ref() {

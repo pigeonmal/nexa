@@ -94,7 +94,7 @@ app ScrollCallbacks {
     state reversePosition: Int32 = 0
     state scrollCount: Int32 = 0
     state endCount: Int32 = 0
-    body {
+
         Column {
             FastList(count: 24, scrollPosition: scrollPosition) { index in
                 Text("Vertical row \(index)")
@@ -134,7 +134,7 @@ app ScrollCallbacks {
                 endCount += 1
             }
         }
-    }
+
 }
 
 "#,
@@ -481,13 +481,13 @@ fn fast_list_begin_drag_reports_only_user_drags_on_both_targets() {
         r#"
 app FastListBeginDrag {
     state dragCount: Int32 = 0
-    body {
+
         FastList(count: 8) { index in
             Text("Timed lyric row \(index)")
         }.onScrollBeginDrag {
             dragCount = dragCount + 1
         }
-    }
+
 }
 "#,
     )

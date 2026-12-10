@@ -27,7 +27,7 @@ fn check_json_emits_typed_warning_fields_and_success_status() {
     let project = TestProject::new("nexa-check-json-warning");
     let output = check(
         &project,
-        "app JsonWarning { state unusedCount: Int32 = 0 body { Text(\"Ready\") } }\n",
+        "app JsonWarning { state unusedCount: Int32 = 0  Text(\"Ready\")  }\n",
         &["--json"],
     );
     assert!(
@@ -56,7 +56,7 @@ fn check_json_emits_source_location_for_compile_errors() {
     let project = TestProject::new("nexa-check-json-error");
     let output = check(
         &project,
-        "app JsonError { body { Text(missingValue) } }\n",
+        "app JsonError {  Text(missingValue)  }\n",
         &["--json", "--ios"],
     );
     assert!(!output.status.success());
@@ -79,7 +79,7 @@ fn check_json_returns_nonzero_when_warnings_are_denied() {
     let project = TestProject::new("nexa-check-json-denied-warning");
     let output = check(
         &project,
-        "app JsonWarning { state unusedCount: Int32 = 0 body { Text(\"Ready\") } }\n",
+        "app JsonWarning { state unusedCount: Int32 = 0  Text(\"Ready\")  }\n",
         &["--json", "--deny-warnings"],
     );
     assert!(!output.status.success());
@@ -98,7 +98,7 @@ fn check_json_rejects_combining_text_audit_output() {
     let project = TestProject::new("nexa-check-json-audit");
     let output = check(
         &project,
-        "app JsonAudit { body { Text(\"Ready\") } }\n",
+        "app JsonAudit {  Text(\"Ready\")  }\n",
         &["--json", "--audit"],
     );
     assert!(!output.status.success());

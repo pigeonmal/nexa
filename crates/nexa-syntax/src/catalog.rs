@@ -65,379 +65,379 @@ pub const COMPONENTS: &[ComponentEntry] = &[
         name: "Appearance",
         summary: "Selects system, light, or dark appearance for its native content",
         snippet: "Appearance(mode: \"${1:system}\") {\n    $0\n}",
-        probe: "app P { state mode: String = \"system\"\n body { Appearance(mode: mode) { Text(\"Hello\") } } }",
+        probe: "app P { state mode: String = \"system\"\n  Appearance(mode: mode) { Text(\"Hello\") }  }",
     },
     ComponentEntry {
         name: "Column",
         summary: "Vertical layout container with configurable gap, padding, margin, and native Marquee motion",
         snippet: "Column(gap: ${1:0}, padding: ${2:16}) {\n    $0\n}",
-        probe: "app P { body { Column(gap: 8, padding: Insets(top: 16)) { Text(\"a\") } } }",
+        probe: "app P {  Column(gap: 8, padding: Insets(top: 16)) { Text(\"a\") }  }",
     },
     ComponentEntry {
         name: "ScrollView",
         summary: "Explicit native scroll container for content that does not fit in its viewport",
         snippet: "ScrollView(axis: ${1|Vertical,Horizontal|}, hideVerticalScrollbar: ${2|true,false|}) {\n    $0\n}",
-        probe: "app P { body { ScrollView(axis: Vertical, hideVerticalScrollbar: true, width: Fill, height: Fill, padding: Insets(top: 8), margin: Insets(bottom: 12)) { Column(gap: 8) { Text(\"Scrollable content\") } } } }",
+        probe: "app P {  ScrollView(axis: Vertical, hideVerticalScrollbar: true, width: Fill, height: Fill, padding: Insets(top: 8), margin: Insets(bottom: 12)) { Column(gap: 8) { Text(\"Scrollable content\") } }  }",
     },
     ComponentEntry {
         name: "Row",
         summary: "Horizontal layout container with configurable gap, padding, margin, and native Marquee motion",
         snippet: "Row(gap: ${1:0}, horizontalArrangement: ${2:Start}) {\n    $0\n}",
-        probe: "app P { body { Row(gap: 8, horizontalArrangement: Center) { Text(\"a\") } } }",
+        probe: "app P {  Row(gap: 8, horizontalArrangement: Center) { Text(\"a\") }  }",
     },
     ComponentEntry {
         name: "Stack",
         summary: "Overlapping layout container",
         snippet: "Stack(height: screenHeightFraction(${1:0.5}), cornerRadiusBottom: ${2:24}) {\n    $0\n}",
-        probe: "app P { body { Stack(height: screenHeightFraction(0.5), cornerRadiusBottom: 24) { Text(\"a\") } } }",
+        probe: "app P {  Stack(height: screenHeightFraction(0.5), cornerRadiusBottom: 24) { Text(\"a\") }  }",
     },
     ComponentEntry {
         name: "Form",
         summary: "Native settings form with optional background and configurable row dividers",
         snippet: "Form(showDividers: false) {\n    Section(title: \"${1:General}\") {\n        $0\n    }\n}",
-        probe: "app P { body { Form(showDividers: false, background: \"#FFFFFF\") { Section(title: \"General\", background: \"#F5F5F5\") { Text(\"Setting\") } } } }",
+        probe: "app P {  Form(showDividers: false, background: \"#FFFFFF\") { Section(title: \"General\", background: \"#F5F5F5\") { Text(\"Setting\") } }  }",
     },
     ComponentEntry {
         name: "Section",
         summary: "A titled or footnoted group with optional background and divider override",
         snippet: "Section(title: \"${1:General}\", showDividers: false) {\n    $0\n}",
-        probe: "app P { body { Form { Section(title: \"General\", footer: \"Details\", showDividers: false, background: \"#FFFFFF\") { Text(\"Setting\") } } } }",
+        probe: "app P {  Form { Section(title: \"General\", footer: \"Details\", showDividers: false, background: \"#FFFFFF\") { Text(\"Setting\") } }  }",
     },
     ComponentEntry {
         name: "Spacer",
         summary: "Expands along the parent layout axis or creates a fixed gap",
         snippet: "Spacer(height: ${1:16})",
-        probe: "app P { body { Column { Text(\"a\") Spacer(height: 16) Text(\"b\") } } }",
+        probe: "app P {  Column { Text(\"a\") Spacer(height: 16) Text(\"b\") }  }",
     },
     ComponentEntry {
         name: "Divider",
         summary: "Separates content with a native divider",
         snippet: "Divider(color: \"#808080\", thickness: 1)",
-        probe: "app P { body { Column { Text(\"a\") Divider(color: \"#808080\", thickness: 1) Text(\"b\") } } }",
+        probe: "app P {  Column { Text(\"a\") Divider(color: \"#808080\", thickness: 1) Text(\"b\") }  }",
     },
     ComponentEntry {
         name: "Shape",
         summary: "Draws a filled native shape at an explicit size and position",
         snippet: "Shape(shape: Capsule, width: ${1:32}, height: ${2:4}, fill: \"#FFFFFF\")",
-        probe: "app P { state expanded: Bool = false body { Column { Shape(shape: Capsule, width: expanded ? 32 : 4, height: 4, fill: \"#FFFFFF\", animation: Tween(duration: 0.2, easing: Linear)) Shape(shape: Rounded(8), width: 24, height: 24, fill: \"#FF0000\", offsetX: 12, offsetY: 8) } } }",
+        probe: "app P { state expanded: Bool = false  Column { Shape(shape: Capsule, width: expanded ? 32 : 4, height: 4, fill: \"#FFFFFF\", animation: Tween(duration: 0.2, easing: Linear)) Shape(shape: Rounded(8), width: 24, height: 24, fill: \"#FF0000\", offsetX: 12, offsetY: 8) }  }",
     },
     ComponentEntry {
         name: "Canvas",
         summary: "Draws ordered vector primitives with the native SwiftUI or Compose canvas",
         snippet: "Canvas(width: ${1:320}, height: ${2:180}) {\n    Circle(centerX: 48, centerY: 48, radius: 24, fill: \"#4F7DFF\")\n    $0\n}",
-        probe: "app P { body { Canvas(width: 320, height: 180, coordinateWidth: 320, coordinateHeight: 180, background: \"#FFFFFF\") { Circle(centerX: 40, centerY: 40, radius: 18, fill: \"#4F7DFF\") Rectangle(x: 72, y: 24, width: 80, height: 48, cornerRadius: 8, fill: \"#26A69A\") Line(startX: 8, startY: 88, endX: 180, endY: 120, color: \"#222222\", width: 3) Path(fill: \"#FF7043\") { MoveTo(x: 12, y: 144) LineTo(x: 52, y: 112) QuadraticTo(controlX: 84, controlY: 164, x: 120, y: 132) CubicTo(control1X: 150, control1Y: 104, control2X: 190, control2Y: 166, x: 220, y: 132) ClosePath() } } } }",
+        probe: "app P {  Canvas(width: 320, height: 180, coordinateWidth: 320, coordinateHeight: 180, background: \"#FFFFFF\") { Circle(centerX: 40, centerY: 40, radius: 18, fill: \"#4F7DFF\") Rectangle(x: 72, y: 24, width: 80, height: 48, cornerRadius: 8, fill: \"#26A69A\") Line(startX: 8, startY: 88, endX: 180, endY: 120, color: \"#222222\", width: 3) Path(fill: \"#FF7043\") { MoveTo(x: 12, y: 144) LineTo(x: 52, y: 112) QuadraticTo(controlX: 84, controlY: 164, x: 120, y: 132) CubicTo(control1X: 150, control1Y: 104, control2X: 190, control2Y: 166, x: 220, y: 132) ClosePath() } }  }",
     },
     ComponentEntry {
         name: "Circle",
         summary: "Draws a positioned circle inside Canvas",
         snippet: "Circle(centerX: ${1:48}, centerY: ${2:48}, radius: ${3:24}, fill: \"${4:#4F7DFF}\")",
-        probe: "app P { body { Canvas(width: 160, height: 120) { Circle(centerX: 48, centerY: 48, radius: 24, fill: \"#4F7DFF\", stroke: \"#173A9B\", strokeWidth: 2) } } }",
+        probe: "app P {  Canvas(width: 160, height: 120) { Circle(centerX: 48, centerY: 48, radius: 24, fill: \"#4F7DFF\", stroke: \"#173A9B\", strokeWidth: 2) }  }",
     },
     ComponentEntry {
         name: "Rectangle",
         summary: "Draws a positioned rectangle or rounded rectangle inside Canvas",
         snippet: "Rectangle(x: ${1:16}, y: ${2:16}, width: ${3:96}, height: ${4:48}, fill: \"${5:#26A69A}\")",
-        probe: "app P { body { Canvas(width: 160, height: 120) { Rectangle(x: 16, y: 16, width: 96, height: 48, cornerRadius: 8, fill: \"#26A69A\", stroke: \"#155F58\", strokeWidth: 2) } } }",
+        probe: "app P {  Canvas(width: 160, height: 120) { Rectangle(x: 16, y: 16, width: 96, height: 48, cornerRadius: 8, fill: \"#26A69A\", stroke: \"#155F58\", strokeWidth: 2) }  }",
     },
     ComponentEntry {
         name: "Line",
         summary: "Draws a stroked line segment inside Canvas",
         snippet: "Line(startX: ${1:8}, startY: ${2:8}, endX: ${3:120}, endY: ${4:72}, color: \"${5:#222222}\", width: 2)",
-        probe: "app P { body { Canvas(width: 160, height: 120) { Line(startX: 8, startY: 8, endX: 120, endY: 72, color: \"#222222\", width: 2) } } }",
+        probe: "app P {  Canvas(width: 160, height: 120) { Line(startX: 8, startY: 8, endX: 120, endY: 72, color: \"#222222\", width: 2) }  }",
     },
     ComponentEntry {
         name: "Path",
         summary: "Draws a filled path assembled from typed line and Bézier commands inside Canvas",
         snippet: "Path(fill: \"${1:#FF7043}\") {\n    MoveTo(x: ${2:0}, y: ${3:0})\n    LineTo(x: ${4:48}, y: ${5:0})\n    LineTo(x: ${6:24}, y: ${7:40})\n    ClosePath()\n}",
-        probe: "app P { body { Canvas(width: 160, height: 120) { Path(fill: \"#FF7043\", stroke: \"#B63F20\", strokeWidth: 2) { MoveTo(x: 8, y: 8) LineTo(x: 64, y: 8) QuadraticTo(controlX: 96, controlY: 64, x: 64, y: 96) CubicTo(control1X: 48, control1Y: 112, control2X: 16, control2Y: 96, x: 8, y: 64) ClosePath() } } } }",
+        probe: "app P {  Canvas(width: 160, height: 120) { Path(fill: \"#FF7043\", stroke: \"#B63F20\", strokeWidth: 2) { MoveTo(x: 8, y: 8) LineTo(x: 64, y: 8) QuadraticTo(controlX: 96, controlY: 64, x: 64, y: 96) CubicTo(control1X: 48, control1Y: 112, control2X: 16, control2Y: 96, x: 8, y: 64) ClosePath() } }  }",
     },
     ComponentEntry {
         name: "MoveTo",
         summary: "Starts a new Canvas path contour at a point",
         snippet: "MoveTo(x: ${1:0}, y: ${2:0})",
-        probe: "app P { body { Canvas(width: 40, height: 40) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) } } } }",
+        probe: "app P {  Canvas(width: 40, height: 40) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) } }  }",
     },
     ComponentEntry {
         name: "LineTo",
         summary: "Adds a straight segment to the current Canvas path",
         snippet: "LineTo(x: ${1:48}, y: ${2:48})",
-        probe: "app P { body { Canvas(width: 40, height: 40) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) LineTo(x: 48, y: 48) } } } }",
+        probe: "app P {  Canvas(width: 40, height: 40) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) LineTo(x: 48, y: 48) } }  }",
     },
     ComponentEntry {
         name: "QuadraticTo",
         summary: "Adds a quadratic Bézier segment to the current Canvas path",
         snippet: "QuadraticTo(controlX: ${1:32}, controlY: ${2:0}, x: ${3:64}, y: ${4:32})",
-        probe: "app P { body { Canvas(width: 80, height: 80) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) QuadraticTo(controlX: 32, controlY: 0, x: 64, y: 32) } } } }",
+        probe: "app P {  Canvas(width: 80, height: 80) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) QuadraticTo(controlX: 32, controlY: 0, x: 64, y: 32) } }  }",
     },
     ComponentEntry {
         name: "CubicTo",
         summary: "Adds a cubic Bézier segment to the current Canvas path",
         snippet: "CubicTo(control1X: ${1:16}, control1Y: ${2:0}, control2X: ${3:48}, control2Y: ${4:32}, x: ${5:64}, y: ${6:32})",
-        probe: "app P { body { Canvas(width: 80, height: 80) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) CubicTo(control1X: 16, control1Y: 0, control2X: 48, control2Y: 32, x: 64, y: 32) } } } }",
+        probe: "app P {  Canvas(width: 80, height: 80) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) CubicTo(control1X: 16, control1Y: 0, control2X: 48, control2Y: 32, x: 64, y: 32) } }  }",
     },
     ComponentEntry {
         name: "ClosePath",
         summary: "Closes the current Canvas path contour",
         snippet: "ClosePath()",
-        probe: "app P { body { Canvas(width: 40, height: 40) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) LineTo(x: 40, y: 0) ClosePath() } } } }",
+        probe: "app P {  Canvas(width: 40, height: 40) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) LineTo(x: 40, y: 0) ClosePath() } }  }",
     },
     ComponentEntry {
         name: "Text",
         summary: "Displays formatted text",
         snippet: "Text(\"${1:Label}\")",
-        probe: "app P { theme { fontFamily Default: \"Gilroy\" fontStyle Headline(size: 18, weight: Bold, family: \"Inter\") } body { Text(\"a\", fontStyle: Subheadline, fontDesign: Serif, fontFamily: \"Gilroy\", accessibilityLabel: \"a label\", accessibilityHint: \"more detail\", accessibilityValue: \"Ready\", accessibilityRole: Image) } }",
+        probe: "app P { theme { fontFamily Default: \"Gilroy\" fontStyle Headline(size: 18, weight: Bold, family: \"Inter\") }  Text(\"a\", fontStyle: Subheadline, fontDesign: Serif, fontFamily: \"Gilroy\", accessibilityLabel: \"a label\", accessibilityHint: \"more detail\", accessibilityValue: \"Ready\", accessibilityRole: Image)  }",
     },
     ComponentEntry {
         name: "TextReveal",
         summary: "Reveals timed text segments using native text layout and animation",
         snippet: "TextReveal(\"${1:Timed text}\", segments: ${2:segments}, position: ${3:playbackPosition}, isActive: ${4:isActive}, isPlaying: ${5:isPlaying}, revealEnabled: ${6:true}, seekRevision: ${7:seekRevision})",
-        probe: "app P { body { TextReveal(\"Stay\", segments: [], position: 0.0, isActive: true, isPlaying: true, revealEnabled: true, seekRevision: 0) } }",
+        probe: "app P {  TextReveal(\"Stay\", segments: [], position: 0.0, isActive: true, isPlaying: true, revealEnabled: true, seekRevision: 0)  }",
     },
     ComponentEntry {
         name: "NumberFlow",
         summary: "Formats a number and rolls each changing digit natively",
         snippet: "NumberFlow(value: ${1:price}, format: ${2:Currency}, currencyCode: \"${3:EUR}\")",
-        probe: "app P { state price: Float64 = 42.99 body { NumberFlow(value: price, format: Currency, currencyCode: \"EUR\", maximumFractionDigits: 2, animation: Spring(response: 0.35, damping: 0.82)) } }",
+        probe: "app P { state price: Float64 = 42.99  NumberFlow(value: price, format: Currency, currencyCode: \"EUR\", maximumFractionDigits: 2, animation: Spring(response: 0.35, damping: 0.82))  }",
     },
     ComponentEntry {
         name: "ContentUnavailable",
         summary: "Shows a native empty or unavailable content state",
         snippet: "ContentUnavailable(title: \"${1:Nothing here}\", icon: Icons.system.${2:inbox})",
-        probe: "app P { body { ContentUnavailable(title: \"Nothing here\", icon: Icons.system.inbox, titleColor: \"#222222\", descriptionColor: \"#666666\", iconTint: \"#0088FF\", background: \"#F4F4F8\") } }",
+        probe: "app P {  ContentUnavailable(title: \"Nothing here\", icon: Icons.system.inbox, titleColor: \"#222222\", descriptionColor: \"#666666\", iconTint: \"#0088FF\", background: \"#F4F4F8\")  }",
     },
     ComponentEntry {
         name: "Button",
         summary: "Interactive button with click action handler",
         snippet: "Button(\"${1:Title}\") {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n body { Button(\"Go\") { n = 1 } } }",
+        probe: "app P { state n: Int32 = 0\n  Button(\"Go\") { n = 1 }  }",
     },
     ComponentEntry {
         name: "TextInput",
         summary: "Text input control bound to mutable state",
         snippet: "TextInput(value: ${1:binding}, placeholder: \"${2:Enter text}\")",
-        probe: "app P { state name: String = \"\"\n state focusEntries: Int32 = 0\n let inputRef = ComponentRef<TextInput>()\n body { TextInput(value: name, placeholder: \"Name\", searchable: true, fontSize: 16, fontFamily: \"Inter\", textColor: \"#FFFFFF\", placeholderColor: \"#888888\", clearable: true, focused: true, ref: inputRef).onFocus { focusEntries = focusEntries + 1 }\n Button(\"Focus name\") { inputRef.focus() } } }",
+        probe: "app P { state name: String = \"\"\n state focusEntries: Int32 = 0\n let inputRef = ComponentRef<TextInput>()\n  TextInput(value: name, placeholder: \"Name\", searchable: true, fontSize: 16, fontFamily: \"Inter\", textColor: \"#FFFFFF\", placeholderColor: \"#888888\", clearable: true, focused: true, ref: inputRef).onFocus { focusEntries = focusEntries + 1 }\n Button(\"Focus name\") { inputRef.focus() }  }",
     },
     ComponentEntry {
         name: "Switch",
         summary: "Boolean toggle with a label and optional change action",
         snippet: "Switch(value: ${1:flag}, label: \"${2:Label}\").onChange { value ->\n    $0\n}",
-        probe: "app P { state flag: Bool = false\n state saved: Bool = false\n body { Switch(value: flag, label: \"On\").onChange { value -> saved = value } } }",
+        probe: "app P { state flag: Bool = false\n state saved: Bool = false\n  Switch(value: flag, label: \"On\").onChange { value -> saved = value }  }",
     },
     ComponentEntry {
         name: "Slider",
         summary: "Adjusts a Float64 state value within a native, optionally stepped range",
         snippet: "Slider(value: ${1:amount}, min: 0.0, max: 1.0).onChange { value ->\n    $0\n}",
-        probe: "app P { state amount: Float64 = 0.5\n state editing: Bool = false\n body { Slider(value: amount, min: 0.0, max: 1.0, step: 0.0, tint: \"#CA2828\", trackColor: \"#424242\", thumbColor: \"#FFFFFF\", trackHeight: 3.5, thumbSize: 14, hitSlop: 18).onChange { value -> amount = value }.onEditingChanged { active -> editing = active } } }",
+        probe: "app P { state amount: Float64 = 0.5\n state editing: Bool = false\n  Slider(value: amount, min: 0.0, max: 1.0, step: 0.0, tint: \"#CA2828\", trackColor: \"#424242\", thumbColor: \"#FFFFFF\", trackHeight: 3.5, thumbSize: 14, hitSlop: 18).onChange { value -> amount = value }.onEditingChanged { active -> editing = active }  }",
     },
     ComponentEntry {
         name: "ProgressBar",
         summary: "Shows customizable determinate or indeterminate linear progress",
         snippet: "ProgressBar()",
-        probe: "app P { state amount: Float64 = 0.5\n body { ProgressBar()\n ProgressBar(progress: amount, tint: \"#2563EB\", trackColor: \"#DBEAFE\", thickness: 8, cornerRadius: 4, androidWave: true) } }",
+        probe: "app P { state amount: Float64 = 0.5\n  ProgressBar()\n ProgressBar(progress: amount, tint: \"#2563EB\", trackColor: \"#DBEAFE\", thickness: 8, cornerRadius: 4, androidWave: true)  }",
     },
     ComponentEntry {
         name: "ProgressRing",
         summary: "Shows customizable determinate or indeterminate circular progress",
         snippet: "ProgressRing()",
-        probe: "app P { state amount: Float64 = 0.5\n state tint: String = \"#2563EB\"\n body { ProgressRing()\n ProgressRing(progress: amount, tint: tint, trackColor: \"#DBEAFE\", size: 48, thickness: 5, androidWave: true) } }",
+        probe: "app P { state amount: Float64 = 0.5\n state tint: String = \"#2563EB\"\n  ProgressRing()\n ProgressRing(progress: amount, tint: tint, trackColor: \"#DBEAFE\", size: 48, thickness: 5, androidWave: true)  }",
     },
     ComponentEntry {
         name: "SegmentedControl",
         summary: "Selects one string option with customizable color and shape",
         snippet: "SegmentedControl(items: ${1:filters}, selected: ${2:selectedFilter}, tint: \"${3:#FFFFFF}\", background: \"${4:#F2F2F7}\", selectedTextColor: \"${5:#000000}\", textColor: \"${6:#555555}\", height: ${7:36}, cornerRadius: ${8:18})",
-        probe: "app P { state filters: Array<String> = [\"All\", \"Open\"]\n state selected: String = \"All\"\n body { SegmentedControl(items: filters, selected: selected, tint: \"#FFFFFF\", background: \"#F2F2F7\", selectedTextColor: \"#000000\", textColor: \"#555555\", fontSize: 14, fontWeight: Medium, height: 36, cornerRadius: 18, borderColor: \"#D1D1D6\", borderWidth: 1) } }",
+        probe: "app P { state filters: Array<String> = [\"All\", \"Open\"]\n state selected: String = \"All\"\n  SegmentedControl(items: filters, selected: selected, tint: \"#FFFFFF\", background: \"#F2F2F7\", selectedTextColor: \"#000000\", textColor: \"#555555\", fontSize: 14, fontWeight: Medium, height: 36, cornerRadius: 18, borderColor: \"#D1D1D6\", borderWidth: 1)  }",
     },
     ComponentEntry {
         name: "Picker",
         summary: "Selects one string option from a native menu",
         snippet: "Picker(items: ${1:options}, selected: ${2:selectedOption}, itemIcons: [Icons.system.calendar, Icons.system.flag_filled], icon: Icons.system.${3:sort}, tint: \"${4:#6750A4}\")",
-        probe: "app P { state options: Array<String> = [\"Small\", \"Medium\"]\n state selected: String = \"Medium\"\n body { Picker(items: options, selected: selected, itemIcons: [Icons.system.calendar, Icons.system.flag_filled]) } }",
+        probe: "app P { state options: Array<String> = [\"Small\", \"Medium\"]\n state selected: String = \"Medium\"\n  Picker(items: options, selected: selected, itemIcons: [Icons.system.calendar, Icons.system.flag_filled])  }",
     },
     ComponentEntry {
         name: "PickerDate",
         summary: "Selects a date, time, date-time, or date range",
         snippet: "PickerDate(type: ${1:Date}, style: ${2:Graphical}, selection: ${3:Single}, timestamp: ${4:selectedDate}, tint: \"${5:#6750A4}\")",
-        probe: "app P { state selected: Int64 = 1792153800000\n state start: Int64 = 1791763200000\n state end: Int64 = 1792454400000\n body { PickerDate(type: Date, timestamp: selected, style: Graphical, selection: Single, minimum: start, maximum: end, tint: \"#6750A4\", textColor: \"#111827\", backgroundColor: \"#FFFFFF\", pickerBackgroundColor: \"#F8FAFC\", borderColor: \"#D1D5DB\", borderWidth: 1, cornerRadius: 16, locale: \"en-US\", timeZone: \"UTC\", is24Hour: true, enabled: true, accessibilityLabel: \"Due date\") PickerDate(type: Date, style: Input, timestamp: selected) } }",
+        probe: "app P { state selected: Int64 = 1792153800000\n state start: Int64 = 1791763200000\n state end: Int64 = 1792454400000\n  PickerDate(type: Date, timestamp: selected, style: Graphical, selection: Single, minimum: start, maximum: end, tint: \"#6750A4\", textColor: \"#111827\", backgroundColor: \"#FFFFFF\", pickerBackgroundColor: \"#F8FAFC\", borderColor: \"#D1D5DB\", borderWidth: 1, cornerRadius: 16, locale: \"en-US\", timeZone: \"UTC\", is24Hour: true, enabled: true, accessibilityLabel: \"Due date\") PickerDate(type: Date, style: Input, timestamp: selected)  }",
     },
     ComponentEntry {
         name: "Image",
         summary: "Displays a native image from an asset, URL, or local file",
         snippet: "Image(url: \"${1:https://example.com/image.png}\", description: \"${2:Image description}\", fit: Fill, width: Fill, height: Fill)",
-        probe: "app P { body { Image(url: \"https://example.test/logo.png\", description: \"Logo\", showLoadingIndicator: true, width: Fill, height: Fill) } }",
+        probe: "app P {  Image(url: \"https://example.test/logo.png\", description: \"Logo\", showLoadingIndicator: true, width: Fill, height: Fill)  }",
     },
     ComponentEntry {
         name: "Icon",
         summary: "Displays a system icon or a project icon from a named set",
         snippet: "Icon(Icons.system.${1:favorite}, description: \"${2:Like}\", size: ${3:28}, color: \"#FFFFFF\")",
-        probe: "app P { body { Icon(Icons.system.favorite, description: \"Like\", size: 28, color: \"#FFFFFF\")\n Icon(Icons.Brand.heart, description: \"Activity\", size: 24, color: [\"#10B981\", \"#FFFFFF\"]) } }",
+        probe: "app P {  Icon(Icons.system.favorite, description: \"Like\", size: 28, color: \"#FFFFFF\")\n Icon(Icons.Brand.heart, description: \"Activity\", size: 24, color: [\"#10B981\", \"#FFFFFF\"])  }",
     },
     ComponentEntry {
         name: "LinearGradient",
         summary: "Draws a native linear color gradient",
         snippet: "LinearGradient(startColor: \"#CC000000\", endColor: \"#00000000\", direction: TopToBottom, height: 180)",
-        probe: "app P { body { Stack { LinearGradient(startColor: \"#CC000000\", endColor: \"#00000000\", direction: TopToBottom, height: 180) } } }",
+        probe: "app P {  Stack { LinearGradient(startColor: \"#CC000000\", endColor: \"#00000000\", direction: TopToBottom, height: 180) }  }",
     },
     ComponentEntry {
         name: "Pressable",
         summary: "Pressable region with tap, context-menu, drag, pinch, double-tap, and long-press actions",
         snippet: "Pressable {\n    $0\n}.onTap {\n}",
-        probe: "app P { state n: Int32 = 0\n body { Pressable() { Text(\"x\") }.onTap { n = 1 }.onLongPress(durationMs: 650) { n = 0 }.contextMenu { Button(\"Edit\") { n = 2 } }.onDoubleTap { n = 2 }.onDrag { x, y, vx, vy -> n = n + 1 }.onPinch { scaleFactor -> n = n + 1 } } }",
+        probe: "app P { state n: Int32 = 0\n  Pressable() { Text(\"x\") }.onTap { n = 1 }.onLongPress(durationMs: 650) { n = 0 }.contextMenu { Button(\"Edit\") { n = 2 } }.onDoubleTap { n = 2 }.onDrag { x, y, vx, vy -> n = n + 1 }.onPinch { scaleFactor -> n = n + 1 }  }",
     },
     ComponentEntry {
         name: "NavigationStack",
         summary: "Navigation host rooted at a declared screen",
         snippet: "NavigationStack(root: ${1:Home}, transition: ${2|Native,Fade,Slide,Zoom|}, animation: Spring(response: 0.35, damping: 0.82))",
-        probe: "app P { screen Home { body { Text(\"x\") } }\n body { NavigationStack(root: Home, transition: Fade, animation: Tween(duration: 0.28, easing: EaseInOut)) } }",
+        probe: "app P { screen Home {  Text(\"x\")  }\n  NavigationStack(root: Home, transition: Fade, animation: Tween(duration: 0.28, easing: EaseInOut))  }",
     },
     ComponentEntry {
         name: "NavigationSplitView",
         summary: "Adaptive sidebar and detail navigation",
         snippet: "NavigationSplitView(detailVisible: ${1:showDetail}) {\n    Sidebar {\n        $0\n    }\n    Detail {\n        Text(\"Select an item\")\n    }\n}",
-        probe: "app P { state showDetail: Bool = false\n body { NavigationSplitView(detailVisible: showDetail) { Sidebar { Text(\"Items\") } Detail { Text(\"Detail\") } } } }",
+        probe: "app P { state showDetail: Bool = false\n  NavigationSplitView(detailVisible: showDetail) { Sidebar { Text(\"Items\") } Detail { Text(\"Detail\") } }  }",
     },
     ComponentEntry {
         name: "NavigationLink",
         summary: "Navigates to a declared screen destination",
         snippet: "NavigationLink(destination: ${1:Details}, transition: ${2|Native,Fade,Slide,Zoom|}) {\n    $0\n}",
-        probe: "app P { screen Details { body { Text(\"x\") } }\n body { NavigationLink(destination: Details, transition: Zoom) { Text(\"go\") } } }",
+        probe: "app P { screen Details {  Text(\"x\")  }\n  NavigationLink(destination: Details, transition: Zoom) { Text(\"go\") }  }",
     },
     ComponentEntry {
         name: "Link",
         summary: "Opens a URL in the system browser",
         snippet: "Link(url: \"${1:https://example.com}\") {\n    $0\n}",
-        probe: "app P { body { Link(url: \"https://example.com\") { Text(\"x\") } } }",
+        probe: "app P {  Link(url: \"https://example.com\") { Text(\"x\") }  }",
     },
     ComponentEntry {
         name: "KeyboardAware",
         summary: "Owns keyboard avoidance, dismissal, a pinned keyboard toolbar, and keyboard transition events",
         snippet: "KeyboardAware(behavior: Avoid, focusedInputOffset: 8) {\n    ScrollView {\n        $0\n    }\n    KeyboardToolbar {\n        Button(\"Done\") { }\n    }\n}.onShow { event -> }",
-        probe: "app P { state height: Float64 = 0.0 body { KeyboardAware(behavior: Avoid, focusedInputOffset: 8) { Text(\"x\") KeyboardToolbar { Text(\"Done\") } }.onShow { event -> height = event.height }.onHide { event -> height = event.height } } }",
+        probe: "app P { state height: Float64 = 0.0  KeyboardAware(behavior: Avoid, focusedInputOffset: 8) { Text(\"x\") KeyboardToolbar { Text(\"Done\") } }.onShow { event -> height = event.height }.onHide { event -> height = event.height }  }",
     },
     ComponentEntry {
         name: "KeyboardToolbar",
         summary: "Custom content pinned above the software keyboard inside KeyboardAware",
         snippet: "KeyboardToolbar {\n    $0\n}",
-        probe: "app P { body { KeyboardAware { Text(\"Search\") KeyboardToolbar { Button(\"Done\") { } } } } }",
+        probe: "app P {  KeyboardAware { Text(\"Search\") KeyboardToolbar { Button(\"Done\") { } } }  }",
     },
     ComponentEntry {
         name: "BottomSheet",
         summary: "Native modal sheet controlled through a typed component reference",
         snippet: "BottomSheet(ref: ${1:sheetRef}, detents: [0.5, 1.0]) {\n    $0\n}.onDismiss {\n}",
-        probe: "app P { let sheetRef = ComponentRef<BottomSheet>()\n body { BottomSheet(ref: sheetRef, contentPadding: 20, detents: [0.5, 1.0]) { Text(\"x\") } } }",
+        probe: "app P { let sheetRef = ComponentRef<BottomSheet>()\n  BottomSheet(ref: sheetRef, contentPadding: 20, detents: [0.5, 1.0]) { Text(\"x\") }  }",
     },
     ComponentEntry {
         name: "Dialog",
         summary: "Native alert with button actions and optional single-line text input",
         snippet: "Dialog(isPresented: ${1:show}, title: \"${2:Title}\", message: \"${3:Message}\") {\n    TextInput(value: ${4:text}, placeholder: \"${5:Enter text}\")\n    Button(\"${6:Save}\") { show = false }\n    Button(\"${7:Cancel}\") { show = false }\n}",
-        probe: "app P { state show: Bool = false\n state value: String = \"\"\n body { Dialog(isPresented: show, title: \"Title\", message: \"Message\") { TextInput(value: value, placeholder: \"Value\") Button(\"OK\") { show = false } } } }",
+        probe: "app P { state show: Bool = false\n state value: String = \"\"\n  Dialog(isPresented: show, title: \"Title\", message: \"Message\") { TextInput(value: value, placeholder: \"Value\") Button(\"OK\") { show = false } }  }",
     },
     ComponentEntry {
         name: "ConfirmationDialog",
         summary: "Native confirmation dialog bound to a boolean binding",
         snippet: "ConfirmationDialog(isPresented: ${1:show}, title: \"${2:Choose an option}\") {\n    Button(\"${3:Continue}\") { show = false }\n    Button(\"${4:Cancel}\") { show = false }\n}",
-        probe: "app P { state show: Bool = false\n body { ConfirmationDialog(isPresented: show, title: \"Choose\") { Button(\"OK\") { show = false } } } }",
+        probe: "app P { state show: Bool = false\n  ConfirmationDialog(isPresented: show, title: \"Choose\") { Button(\"OK\") { show = false } }  }",
     },
     ComponentEntry {
         name: "RefreshControl",
         summary: "Pull-to-refresh wrapper with an onRefresh action",
         snippet: "RefreshControl(isRefreshing: ${1:busy}) {\n    $0\n}.onRefresh {\n}",
-        probe: "app P { state busy: Bool = false\n body { RefreshControl(isRefreshing: busy) { Text(\"x\") }.onRefresh { busy = false } } }",
+        probe: "app P { state busy: Bool = false\n  RefreshControl(isRefreshing: busy) { Text(\"x\") }.onRefresh { busy = false }  }",
     },
     ComponentEntry {
         name: "AppBottomBar",
         summary: "Bottom tab bar bound to a selected-tab binding",
         snippet: "AppBottomBar(selected: ${1:selectedTab}) {\n    Tab(index: 0, label: \"${2:Home}\", icon: Icons.system.home) {\n        $0\n    }\n    TabBar {\n        Row(alignment: Center) {\n            Pressable(accessibilityLabel: \"Home tab\", accessibilityRole: Button) {\n                Column(gap: 4, alignment: Center) {\n                    Icon(Icons.system.home, description: \"Home\", size: 20)\n                    Text(\"Home\")\n                }\n            }.onTap { selectedTab = 0 }\n        }\n    }\n}",
-        probe: "app P { state tab: Int32 = 0\n body { AppBottomBar(selected: tab) { Tab(index: 0, label: \"Home\", icon: Icons.system.home) { Text(\"x\") } TabBar { Text(\"custom\") } } } }",
+        probe: "app P { state tab: Int32 = 0\n  AppBottomBar(selected: tab) { Tab(index: 0, label: \"Home\", icon: Icons.system.home) { Text(\"x\") } TabBar { Text(\"custom\") } }  }",
     },
     ComponentEntry {
         name: "PagePager",
         summary: "Swipeable pages with a native page indicator, bound to a selected-page value",
         snippet: "PagePager(selected: ${1:page}) {\n    Tab(index: 0) {\n        $0\n    }\n}",
-        probe: "app P { state page: Int32 = 0\n body { PagePager(selected: page) { Tab(index: 0) { Text(\"x\") } } } }",
+        probe: "app P { state page: Int32 = 0\n  PagePager(selected: page) { Tab(index: 0) { Text(\"x\") } }  }",
     },
     ComponentEntry {
         name: "NavigationTitle",
         summary: "Declares the native screen title, search bar, and nested toolbars",
         snippet: "NavigationTitle(\"${1:Title}\") {\n    Toolbar(placement: Trailing) {\n        $0\n    }\n}",
-        probe: "app P { screen S { NavigationTitle(\"Orders\", mode: Large) { Toolbar(placement: Trailing) { Button(\"Add\") { } } } } body { NavigationStack(root: S) } }",
+        probe: "app P { screen S { NavigationTitle(\"Orders\", mode: Large) { Toolbar(placement: Trailing) { Button(\"Add\") { } } } }  NavigationStack(root: S)  }",
     },
     ComponentEntry {
         name: "Toolbar",
         summary: "Places native actions inside NavigationTitle or a Tab",
         snippet: "Toolbar(placement: Trailing) {\n    $0\n}",
-        probe: "app P { screen S { NavigationTitle(\"S\") { Toolbar(placement: Trailing) { Button(\"Add\") { } } } } body { NavigationStack(root: S) } }",
+        probe: "app P { screen S { NavigationTitle(\"S\") { Toolbar(placement: Trailing) { Button(\"Add\") { } } } }  NavigationStack(root: S)  }",
     },
     ComponentEntry {
         name: "FastList",
         summary: "High-performance virtualized list with configurable dividers and responsive grids",
         snippet: "FastList(${1:items}, hideVerticalScrollbar: true) { ${2:item}, ${3:index} in\n    $0\n}",
-        probe: "app P { state enabled: Bool = true\n state dragCount: Int32 = 0\n body { FastList(count: 3, scrollEnabled: enabled, showDividers: false) { index in Text(\"x\") }.onScrollBeginDrag { dragCount += 1 } } }",
+        probe: "app P { state enabled: Bool = true\n state dragCount: Int32 = 0\n  FastList(count: 3, scrollEnabled: enabled, showDividers: false) { index in Text(\"x\") }.onScrollBeginDrag { dragCount += 1 }  }",
     },
     ComponentEntry {
         name: "ForEach",
         summary: "Repeats native child views for every item in a typed array",
         snippet: "ForEach(${1:items}) { ${2:item}, ${3:index} in\n    $0\n}",
-        probe: "app P { state items: Array<String> = [\"A\"] body { Stack { ForEach(items) { item, index in Text(item) } } } }",
+        probe: "app P { state items: Array<String> = [\"A\"]  Stack { ForEach(items) { item, index in Text(item) } }  }",
     },
     ComponentEntry {
         name: "StatusBar",
         summary: "Status bar style, visibility, and background",
         snippet: "StatusBar(hidden: ${1:false})",
-        probe: "app P { body { StatusBar(hidden: true) } }",
+        probe: "app P {  StatusBar(hidden: true)  }",
     },
     ComponentEntry {
         name: "Direction",
         summary: "Layout direction override (LTR or RTL)",
         snippet: "Direction(value: ${1:LTR})",
-        probe: "app P { body { Direction(value: LTR) } }",
+        probe: "app P {  Direction(value: LTR)  }",
     },
     ComponentEntry {
-        name: "OnAppear",
+        name: "onAppear",
         summary: "Lifecycle trigger executed when the view appears",
-        snippet: "OnAppear {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n body { OnAppear { n = 1 } } }",
+        snippet: "onAppear {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n  onAppear { n = 1 }  }",
     },
     ComponentEntry {
-        name: "OnDisappear",
+        name: "onDisappear",
         summary: "Lifecycle trigger executed when the view disappears",
-        snippet: "OnDisappear {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n body { OnDisappear { n = 1 } } }",
+        snippet: "onDisappear {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n  onDisappear { n = 1 }  }",
     },
     ComponentEntry {
-        name: "OnFocus",
+        name: "onFocus",
         summary: "Lifecycle trigger executed when a screen becomes the active route",
-        snippet: "OnFocus {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n screen S { OnFocus { n = 1 } Text(\"S\") }\n body { NavigationStack(root: S) } }",
+        snippet: "onFocus {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n screen S { onFocus { n = 1 } Text(\"S\") }\n  NavigationStack(root: S)  }",
     },
     ComponentEntry {
-        name: "OnBlur",
+        name: "onBlur",
         summary: "Lifecycle trigger executed when a screen stops being the active route",
-        snippet: "OnBlur {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n screen S { OnBlur { n = 1 } Text(\"S\") }\n body { NavigationStack(root: S) } }",
+        snippet: "onBlur {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n screen S { onBlur { n = 1 } Text(\"S\") }\n  NavigationStack(root: S)  }",
     },
     ComponentEntry {
-        name: "OnActive",
+        name: "onActive",
         summary: "Lifecycle trigger executed when the app becomes active",
-        snippet: "OnActive {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n body { OnActive { n = 1 } } }",
+        snippet: "onActive {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n  onActive { n = 1 }  }",
     },
     ComponentEntry {
-        name: "OnInactive",
+        name: "onInactive",
         summary: "Lifecycle trigger executed when the app becomes inactive",
-        snippet: "OnInactive {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n body { OnInactive { n = 1 } } }",
+        snippet: "onInactive {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n  onInactive { n = 1 }  }",
     },
     ComponentEntry {
-        name: "OnBackground",
+        name: "onBackground",
         summary: "Lifecycle trigger executed when the app enters the background",
-        snippet: "OnBackground {\n    $0\n}",
-        probe: "app P { state n: Int32 = 0\n body { OnBackground { n = 1 } } }",
+        snippet: "onBackground {\n    $0\n}",
+        probe: "app P { state n: Int32 = 0\n  onBackground { n = 1 }  }",
     },
     ComponentEntry {
         name: "Content",
         summary: "Renders a custom component's content slot",
         snippet: "Content()",
-        probe: "component C() { body { Content() } }\napp P { body { Text(\"x\") } }",
+        probe: "component C() {  Content()  }\napp P {  Text(\"x\")  }",
     },
 ];
 
@@ -564,12 +564,12 @@ pub const KEYWORDS: &[KeywordEntry] = &[
 pub const KEYWORD_PROBE: &str = r#"
 plugin "./plugins/video" as Video
 component Row2(title: String) {
-    body { Text(title) }
+     Text(title)
 }
 struct Point { x: Int32 }
 app Kw {
     screen Home {
-        body { Text("x") }
+         Text("x")
     }
     state n: Int32 = 0
     let limit: Int32 = 3
@@ -598,9 +598,9 @@ app Kw {
         }
         return total
     }
-    body {
+
         Text("x")
-    }
+
 }
 "#;
 
@@ -745,9 +745,9 @@ app T {
     }
     fn noop() -> Void {
     }
-    body {
+
         Text("x")
-    }
+
 }
 "#;
 
@@ -910,7 +910,7 @@ pub fn dot_modifier(name: &str) -> Option<&'static DotModifierEntry> {
 /// How a component accepts its parenthesized head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParensModel {
-    /// No parenthesis group at all; a `(` is a syntax error (`OnAppear`).
+    /// No parenthesis group at all; a `(` is a syntax error (`onAppear`).
     None,
     /// `(...)` may be omitted (`Column`, `KeyboardAware`).
     Optional,
@@ -966,7 +966,7 @@ pub enum ChildModel {
     OptionalNodes,
     /// An optional trailing action block (`Button`, `TextInput`).
     OptionalActions,
-    /// A required trailing action block (`OnAppear` family).
+    /// A required trailing action block (`onAppear` family).
     RequiredActions,
     /// `AppBottomBar` tab declarations.
     Tabs,
@@ -1060,7 +1060,7 @@ pub struct ComponentSchema {
     pub children: ChildModel,
     /// Trailing dot-modifiers.
     pub modifiers: &'static [ModifierSchema],
-    /// Leading keywords accepted before the head (`OnAppear async`).
+    /// Leading keywords accepted before the head (`onAppear async`).
     pub flags: &'static [&'static str],
     /// Diagnostics when a trailing `{ ... }` or bare modifier word follows
     /// the component instead of dot syntax. `None` disables the check.
@@ -3477,7 +3477,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
-        name: "OnAppear",
+        name: "onAppear",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -3490,7 +3490,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
-        name: "OnDisappear",
+        name: "onDisappear",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -3503,7 +3503,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
-        name: "OnFocus",
+        name: "onFocus",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -3516,7 +3516,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
-        name: "OnBlur",
+        name: "onBlur",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -3529,7 +3529,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
-        name: "OnActive",
+        name: "onActive",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -3542,7 +3542,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
-        name: "OnInactive",
+        name: "onInactive",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -3555,7 +3555,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
-        name: "OnBackground",
+        name: "onBackground",
         doc: "state-and-navigation.md#4-lifecycle-hooks",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
@@ -3602,13 +3602,13 @@ pub fn supports_accessibility_options(schema: &ComponentSchema) -> bool {
             | "Direction"
             | "ForEach"
             | "NavigationTitle"
-            | "OnAppear"
-            | "OnDisappear"
-            | "OnFocus"
-            | "OnBlur"
-            | "OnActive"
-            | "OnInactive"
-            | "OnBackground"
+            | "onAppear"
+            | "onDisappear"
+            | "onFocus"
+            | "onBlur"
+            | "onActive"
+            | "onInactive"
+            | "onBackground"
             | "StatusBar"
             | "Circle"
             | "Rectangle"
@@ -3896,14 +3896,14 @@ pub fn render_syntax_audit() -> String {
         ```nx\n\
         app SyntaxAuditQuickStart {\n\
             state savedItems: Int32 = 0\n\n\
-            body {\n\
+            \n\
                 Column(gap: 8, padding: 16) {\n\
                     Text(\"Saved items: \\(savedItems)\")\n\
                     Button(\"Save an item\") {\n\
                         savedItems = savedItems + 1\n\
                     }\n\
                 }\n\
-            }\n\
+            \n\
         }\n\
         ```\n\n",
     );

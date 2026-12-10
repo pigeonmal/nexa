@@ -5,13 +5,11 @@
       "app ${1:AppName} {",
       "    state count: Int32 = 0",
       "",
-      "    body {",
-      "        Column(spacing: 16, padding: 24) {",
-      "            Text(\"${2:Welcome to Nexa}\")",
-      "            Text(\"Count: $count\")",
-      "            Button(\"Add one\") {",
-      "                count = count + 1",
-      "            }",
+      "    Column(gap: 16, padding: 24) {",
+      "        Text(\"${2:Welcome to Nexa}\")",
+      "        Text(\"Count: \\(count)\")",
+      "        Button(\"Add one\") {",
+      "            count = count + 1",
       "        }",
       "    }",
       "}"
@@ -37,10 +35,8 @@
     "prefix": "nexa-component",
     "body": [
       "component ${1:ComponentName}(${2:value: String}) {",
-      "    body {",
-      "        Column(spacing: 12) {",
-      "            Text(${3:value})",
-      "        }",
+      "    Column(gap: 12) {",
+      "        Text(${3:value})",
       "    }",
       "}"
     ],
@@ -50,7 +46,7 @@
     "prefix": "nexa-screen",
     "body": [
       "screen ${1:ScreenName} {",
-      "    Column(spacing: 16, padding: 24) {",
+      "    Column(gap: 16, padding: 24) {",
       "        Text(\"${2:Screen title}\")",
       "    }",
       "}"

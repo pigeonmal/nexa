@@ -470,7 +470,7 @@ async fn loadMeasurement() -> Float64 {
     return 8.0
 }
 app PropertyPurity {
-    body { Row(gap: PROPERTY_VALUE) { Text("Order summary") } }
+     Row(gap: PROPERTY_VALUE) { Text("Order summary") }
 }
 "#;
     let project = TestProject::new("nexa-property-purity");

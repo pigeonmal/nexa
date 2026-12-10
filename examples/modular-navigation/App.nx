@@ -7,7 +7,5 @@ app ModularNavigation {
     state currentTab: Int32 = 0
     state visits: Int32 = 0
 
-    body {
-        NavigationStack(root: Home)
-    }
+    NavigationStack(root: Home)
 }

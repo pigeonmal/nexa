@@ -24,6 +24,15 @@ When you add or change a component:
 Never hand-edit `docs/syntax-audit.md`. Never restate the catalog into a skill, doc, or comment —
 point at it. A copied table has no compiler behind it and will drift.
 
+## Rule 1a: keep one canonical syntax
+
+Nexa accepts one spelling and one form for each language feature. App, screen, and component
+declarations own their state, scope-level lifecycle hooks, and rendered UI nodes directly.
+Lifecycle hooks use lower camel case (`onAppear`, `onDisappear`, `onFocus`, `onBlur`, `onActive`,
+`onInactive`, `onBackground`) at the owning declaration's top level. Update the catalog, parser,
+formatter, editor tooling, tests, examples, and documentation together; superseded syntax must
+produce a clear diagnostic that points to the canonical form.
+
 ## Rule 2: generated documentation is generated
 
 Any Markdown table restating a machine-readable source of truth is rendered from that source and

@@ -12,7 +12,7 @@ fn project_with_fast_math() -> TestProject {
         "config {{ dependencies {{ FastMath {{ id: \"dev.nexa.fast-math\", path: \"{escaped_plugin}\" }} }} permissions {{}} }}\n"
     ));
     project.write_app(
-        "plugin \"dev.nexa.fast-math\" as FastMath\napp Demo { state result: Int32 = 0 body { Button(\"Compute\") { result = FastMath.add(10, 20) } } }\n",
+        "plugin \"dev.nexa.fast-math\" as FastMath\napp Demo { state result: Int32 = 0  Button(\"Compute\") { result = FastMath.add(10, 20) }  }\n",
     );
     project
 }
@@ -51,7 +51,7 @@ fn audit_command_reports_native_output_for_local_plugin_projects() {
 fn audit_can_report_optimizer_decisions_when_requested() {
     let project = TestProject::new("nexa-audit-optimizer");
     project.write_app(
-        "fn staleHelper() -> String { return \"unused\" }\napp Demo { body { Text(\"Audit\") } }\n",
+        "fn staleHelper() -> String { return \"unused\" }\napp Demo {  Text(\"Audit\")  }\n",
     );
     let output = nexa_command()
         .args([
@@ -81,7 +81,7 @@ fn audit_can_report_optimizer_decisions_when_requested() {
 #[test]
 fn check_audit_flag_prints_the_capability_report() {
     let project = TestProject::new("nexa-check-audit");
-    project.write_app("app Demo { body { Text(\"Audit\") } }\n");
+    project.write_app("app Demo {  Text(\"Audit\")  }\n");
 
     let output = nexa_command()
         .args(["check", "--ios", "--audit"])
@@ -98,7 +98,7 @@ fn check_audit_flag_prints_the_capability_report() {
 fn audit_command_reports_reachable_storage_capability() {
     let project = TestProject::new("nexa-audit-storage");
     project.write_app(
-        "app Demo { state theme: String = Storage.getString(key: \"theme\") ?? \"system\" body { Text(theme) } }\n",
+        "app Demo { state theme: String = Storage.getString(key: \"theme\") ?? \"system\"  Text(theme)  }\n",
     );
 
     let output = nexa_command()
@@ -117,7 +117,7 @@ fn audit_command_reports_reachable_storage_capability() {
 fn audit_command_includes_declared_app_permission_purpose() {
     let project = TestProject::new("nexa-audit-permissions");
     project.write_config(r#"config { permissions { camera: "Take a profile photo" } }"#);
-    project.write_app("app Demo { body { Text(\"Audit\") } }\n");
+    project.write_app("app Demo {  Text(\"Audit\")  }\n");
 
     let output = nexa_command()
         .args(["audit", "App.nx", "--target", "ios", "--out", "audit.json"])

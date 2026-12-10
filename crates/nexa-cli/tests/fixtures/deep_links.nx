@@ -11,7 +11,5 @@ app DeepLinkDemo {
         }
     }
 
-    body {
-        NavigationStack(root: Home)
-    }
+    NavigationStack(root: Home)
 }

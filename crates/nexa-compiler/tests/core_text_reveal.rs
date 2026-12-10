@@ -22,7 +22,7 @@ app TimedTextExample {
     state revealEnabled: Bool = true
     state seekRevision: Int32 = 0
 
-    body {
+
         TextReveal(
             "Stay close",
             segments: words,
@@ -38,7 +38,7 @@ app TimedTextExample {
             lineHeight: 38,
             letterSpacing: -0.55,
         )
-    }
+
 }
 "##;
 

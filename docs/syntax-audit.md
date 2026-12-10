@@ -21,12 +21,10 @@ This valid `.nx` app shows the basic component and state syntax covered by this 
 app SyntaxAuditQuickStart {
 state savedItems: Int32 = 0
 
-body {
 Column(gap: 8, padding: 16) {
 Text("Saved items: \(savedItems)")
 Button("Save an item") {
 savedItems = savedItems + 1
-}
 }
 }
 }
@@ -799,11 +797,11 @@ Reference: components.md#pagepager
 
 ## Lifecycle
 
-### `OnActive`
+### `onActive`
 
 Lifecycle trigger executed when the app becomes active
 
-Signature: `OnActive { ... }` actions
+Signature: `onActive { ... }` actions
 
 Children: action block
 
@@ -811,11 +809,11 @@ Modifiers: none
 
 Reference: state-and-navigation.md#4-lifecycle-hooks
 
-### `OnAppear`
+### `onAppear`
 
 Lifecycle trigger executed when the view appears
 
-Signature: `OnAppear async { ... }` actions
+Signature: `onAppear async { ... }` actions
 
 Children: action block
 
@@ -825,11 +823,11 @@ Modifiers: none
 
 Reference: state-and-navigation.md#4-lifecycle-hooks
 
-### `OnBackground`
+### `onBackground`
 
 Lifecycle trigger executed when the app enters the background
 
-Signature: `OnBackground { ... }` actions
+Signature: `onBackground { ... }` actions
 
 Children: action block
 
@@ -837,11 +835,11 @@ Modifiers: none
 
 Reference: state-and-navigation.md#4-lifecycle-hooks
 
-### `OnBlur`
+### `onBlur`
 
 Lifecycle trigger executed when a screen stops being the active route
 
-Signature: `OnBlur { ... }` actions
+Signature: `onBlur { ... }` actions
 
 Children: action block
 
@@ -849,11 +847,11 @@ Modifiers: none
 
 Reference: state-and-navigation.md#4-lifecycle-hooks
 
-### `OnDisappear`
+### `onDisappear`
 
 Lifecycle trigger executed when the view disappears
 
-Signature: `OnDisappear { ... }` actions
+Signature: `onDisappear { ... }` actions
 
 Children: action block
 
@@ -861,11 +859,11 @@ Modifiers: none
 
 Reference: state-and-navigation.md#4-lifecycle-hooks
 
-### `OnFocus`
+### `onFocus`
 
 Lifecycle trigger executed when a screen becomes the active route
 
-Signature: `OnFocus { ... }` actions
+Signature: `onFocus { ... }` actions
 
 Children: action block
 
@@ -873,11 +871,11 @@ Modifiers: none
 
 Reference: state-and-navigation.md#4-lifecycle-hooks
 
-### `OnInactive`
+### `onInactive`
 
 Lifecycle trigger executed when the app becomes inactive
 
-Signature: `OnInactive { ... }` actions
+Signature: `onInactive { ... }` actions
 
 Children: action block
 

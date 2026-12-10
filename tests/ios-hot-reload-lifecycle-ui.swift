@@ -28,6 +28,6 @@ final class NexaHotReloadLifecycleTests: XCTestCase {
         app.activate()
         XCTAssertTrue(app.staticTexts["Active: 11"].waitForExistence(timeout: 20))
         let appearanceLabel = app.staticTexts["Appears: 1"]
-        XCTAssertTrue(appearanceLabel.exists, "compatible hot reload must not fire OnAppear again")
+        XCTAssertTrue(appearanceLabel.exists, "compatible hot reload must not fire onAppear again")
     }
 }

@@ -16,10 +16,10 @@ fn marquee_infers_direction_and_preserves_reactive_playback_through_codegen() {
     let source = r#"app News {
         state playing: Bool = true
         state title: String = "Latest music news"
-        body {
+
             Row(width: 200, animation: Marquee(speed: 32, gap: 24, delay: 1, edgeFade: 16.5, playing: playing)) { Text(title) }
             Column(height: 64, animation: Marquee()) { Stack { Text("Daily announcements") } }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target).expect("marquee app compiles");
@@ -162,7 +162,7 @@ fn marquee_reports_invalid_configuration_and_unsupported_contexts() {
             "timing curve",
         ),
     ] {
-        let source = format!("app News {{ body {{ {body} }} }}");
+        let source = format!("app News {{  {body}  }}");
         let error = compile(&source, Target::Swift).expect_err(body);
         assert!(error.contains(expected), "{body}: {error}");
     }
@@ -170,19 +170,19 @@ fn marquee_reports_invalid_configuration_and_unsupported_contexts() {
 
 #[test]
 fn marquee_checks_custom_component_bodies_and_slots() {
-    let source = r#"component ActionCard() { body { Button("Action") {} } }
-        app News { body { Row(animation: Marquee()) { ActionCard() } } }"#;
+    let source = r#"component ActionCard() {  Button("Action") {}  }
+        app News {  Row(animation: Marquee()) { ActionCard() }  }"#;
     let error = compile(source, Target::Swift).expect_err("interactive custom component");
     assert!(error.contains("display-only"), "{error}");
-    let source = r#"component Card() { body { Stack { Content() } } }
-        app News { body { Row(animation: Marquee()) { Card() { Text("News") } } } }"#;
+    let source = r#"component Card() {  Stack { Content() }  }
+        app News {  Row(animation: Marquee()) { Card() { Text("News") } }  }"#;
     compile(source, Target::Swift).expect("display slot component");
 }
 
 #[test]
 fn image_transport_does_not_request_an_absent_full_network_bridge() {
     let module = compile(
-        r#"app Gallery { body { Image(url: "https://example.com/cover.jpg", description: "Album artwork") } }"#,
+        r#"app Gallery {  Image(url: "https://example.com/cover.jpg", description: "Album artwork")  }"#,
         Target::Kotlin,
     )
     .expect("image app");

@@ -21,8 +21,8 @@ fn binary_file_apis_lower_to_typed_throwing_ir_and_native_calls() {
         app BinaryFileContract {
             state status: String = "Waiting"
 
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         let path = Path.join(Path.documents(), "receipt.pdf")
                         let payload = Bytes.fromText(text: "Receipt 4481")
@@ -35,7 +35,7 @@ fn binary_file_apis_lower_to_typed_throwing_ir_and_native_calls() {
         }
         }
                 Text(status)
-        }
+
         }
         "#,
     )
@@ -51,15 +51,15 @@ fn binary_file_apis_lower_to_typed_throwing_ir_and_native_calls() {
     let invalid = compile(
         r#"
         app InvalidBinaryFileWrite {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         await File.writeBytes(path: "receipt.pdf", contents: "not bytes")
         } catch {
         }
         }
                 Text("Receipt")
-        }
+
         }
         "#,
     )
@@ -81,7 +81,7 @@ fn string_trimmed_is_a_typed_member_property() {
         r#"
         app TrimInput {
             state name: String = "  Nexa  "
-            body { Text(name.trimmed) }
+             Text(name.trimmed)
         }
         "#,
     )
@@ -110,11 +110,11 @@ fn switch_change_action_is_typed_and_generated_for_both_native_targets() {
             state skipSilence: Bool = false
             state savedPreference: Bool = false
 
-            body {
+
                 Switch(value: skipSilence, label: "Skip silence").onChange { enabled ->
                     savedPreference = enabled
         }
-        }
+
         }
         "#,
     )
@@ -147,7 +147,7 @@ fn switch_change_action_is_typed_and_generated_for_both_native_targets() {
         r#"
         app InvalidSwitchChange {
             state enabled: Bool = false
-            body { Switch(value: enabled, label: "Enabled").onChange { next -> enabled = 1 } }
+             Switch(value: enabled, label: "Enabled").onChange { next -> enabled = 1 }
         }
         "#,
     )
@@ -166,7 +166,7 @@ fn network_request_headers_and_response_helpers_are_typed() {
             state contentType: String? = null
             state refreshTask: TaskHandle? = null
 
-            body {
+
                 Button("Refresh profile") {
                     Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
                         try {
@@ -189,7 +189,7 @@ fn network_request_headers_and_response_helpers_are_typed() {
         }
         }
                 Text(profileJson)
-        }
+
         }
         "##,
     )
@@ -249,8 +249,8 @@ fn network_cache_policy_rejects_unknown_modes_and_the_old_boolean() {
     let invalid_mode = compile(
         r#"
         app InvalidCachePolicy {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         let response = await Network.fetch(
                             url: "https://example.com",
@@ -259,7 +259,7 @@ fn network_cache_policy_rejects_unknown_modes_and_the_old_boolean() {
         } catch { }
         }
                 Text("Ready")
-        }
+
         }
         "#,
     )
@@ -273,8 +273,8 @@ fn network_cache_policy_rejects_unknown_modes_and_the_old_boolean() {
     let old_option = compile(
         r#"
         app OldCacheToggle {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         let response = await Network.fetch(
                             url: "https://example.com",
@@ -283,7 +283,7 @@ fn network_cache_policy_rejects_unknown_modes_and_the_old_boolean() {
         } catch { }
         }
                 Text("Ready")
-        }
+
         }
         "#,
     )
@@ -338,8 +338,8 @@ fn network_timeout_requires_explicit_seconds_name() {
     let error = compile(
         r#"
         app InvalidTimeoutName {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         let response = await Network.fetch(
                             url: "https://example.com",
@@ -348,7 +348,7 @@ fn network_timeout_requires_explicit_seconds_name() {
         } catch { }
         }
                 Text("Profile")
-        }
+
         }
         "#,
     )
@@ -365,13 +365,13 @@ fn permission_status_preserves_limited_provisional_and_permanent_states() {
         app PermissionStateScreen {
             state photoStatus: PermissionStatus = PermissionStatus.notDetermined
             state notificationStatus: PermissionStatus = PermissionStatus.notDetermined
-            body {
-                OnAppear async {
+
+                onAppear async {
                     photoStatus = await Permissions.status(permission: Permission.Photos)
                     notificationStatus = await Permissions.status(permission: Permission.Notifications)
         }
                 Text("Permission settings")
-        }
+
         }
         "#,
     )
@@ -398,8 +398,8 @@ fn network_response_get_headers_requires_one_string_name() {
     let error = compile(
         r#"
         app InvalidHeaderLookup {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         let response = await Network.fetch(url: "https://example.com")
                         let values: Array<String> = response.getHeaders(name: 42)
@@ -407,7 +407,7 @@ fn network_response_get_headers_requires_one_string_name() {
         }
         }
                 Text("Headers")
-        }
+
         }
         "#,
     )
@@ -423,11 +423,11 @@ fn type_mismatch_diagnostics_show_expected_and_actual_types_with_a_fix_hint() {
     let error = compile(
         r#"
         app ClearTypeError {
-            body {
+
                 Button("Read documents path") {
                     let documentPath: Int32 = Path.documents()
         }
-        }
+
         }
         "#,
     )
@@ -451,8 +451,8 @@ fn network_response_raw_headers_property_is_not_part_of_the_language_api() {
     let error = compile(
         r#"
         app RawNetworkHeaders {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         let response = await Network.fetch(url: "https://example.com")
                         let headers: Array<String> = response.headers
@@ -460,7 +460,7 @@ fn network_response_raw_headers_property_is_not_part_of_the_language_api() {
         }
         }
                 Text("Network")
-        }
+
         }
         "#,
     )
@@ -478,8 +478,8 @@ fn network_fetch_rejects_nested_header_maps() {
     let error = compile(
         r#"
         app InvalidNetworkHeaders {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         let headers: Map<String, Array<String>> = [
                             "Accept": ["application/json"]
@@ -492,7 +492,7 @@ fn network_fetch_rejects_nested_header_maps() {
         }
         }
                 Text("Headers")
-        }
+
         }
         "#,
     )
@@ -508,15 +508,15 @@ fn network_api_does_not_add_a_public_header_wrapper_type() {
     let module = compile(
         r#"
         app NetworkFetchOnly {
-            body {
-                OnAppear async {
+
+                onAppear async {
                     try {
                         await Network.fetch(url: "https://example.com")
         } catch {
         }
         }
                 Text("Network")
-        }
+
         }
         "#,
     )
@@ -536,11 +536,11 @@ fn fast_list_reverse_layout_is_typed_for_flat_vertical_lists() {
     let module = compile(
         r##"
         app ReverseList {
-            body {
+
                 FastList(count: 3, reverseLayout: true) { index in
                     Text(index)
         }
-        }
+
         }
         "##,
     )
@@ -557,11 +557,11 @@ fn fast_list_reverse_layout_is_typed_for_flat_vertical_lists() {
     let horizontal = compile(
         r#"
         app InvalidReverseAxis {
-            body {
+
                 FastList(count: 3, axis: Horizontal, reverseLayout: true) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -580,7 +580,7 @@ fn refresh_control_wraps_accessible_fast_list_with_native_refresh_behavior() {
         app RefreshAccessibleFastList {
             state refreshing: Bool = false
             state refreshCount: Int32 = 0
-            body {
+
                 RefreshControl(isRefreshing: refreshing) {
                     FastList(count: 8, rowHeight: 56, accessibilityLabel: "Refresh rows") { index in
                         Text(index)
@@ -589,7 +589,7 @@ fn refresh_control_wraps_accessible_fast_list_with_native_refresh_behavior() {
                     refreshing = false
                     refreshCount = refreshCount + 1
         }
-        }
+
         }
         "#,
     )
@@ -633,11 +633,11 @@ fn fast_list_show_dividers_is_typed_and_reaches_both_native_backends() {
             let rows: Array<DividerRow> = [DividerRow("first"), DividerRow("second")]
             let groups: Array<Array<DividerRow>> = [rows]
 
-            body {
+
                 FastList(count: 2, showDividers: false) { index in Text(index) }
                 FastList(rows, key: .id, showDividers: false) { row, index in Text(row.id) }
                 FastList(sections: groups, showDividers: false) { row, index, section in Text(row.id) }
-        }
+
         }
         "#,
     )
@@ -695,13 +695,13 @@ fn fast_list_show_dividers_is_typed_and_reaches_both_native_backends() {
         app SectionedSpacing {
             let groups: Array<Array<String>> = [["First", "Second"], ["Third"]]
 
-            body {
+
                 FastList(sections: groups, rowHeight: 48, gap: 4, showDividers: true) { item, index, section in
                     Text(item)
         }.sectionHeader {
                     Text("Section")
         }
-        }
+
         }
         "#,
     )
@@ -735,11 +735,11 @@ fn fast_list_page_snap_is_typed_and_requires_viewport_sized_vertical_rows() {
     let module = compile(
         r#"
         app PagedFeed {
-            body {
+
                 FastList(count: 3, pageSnap: true) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -762,11 +762,11 @@ fn fast_list_page_snap_is_typed_and_requires_viewport_sized_vertical_rows() {
     let horizontal = compile(
         r#"
         app InvalidPagedAxis {
-            body {
+
                 FastList(count: 3, axis: Horizontal, pageSnap: true) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -780,11 +780,11 @@ fn fast_list_page_snap_is_typed_and_requires_viewport_sized_vertical_rows() {
     let fixed_height = compile(
         r#"
         app InvalidPagedHeight {
-            body {
+
                 FastList(count: 3, rowHeight: 80, pageSnap: true) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -794,11 +794,11 @@ fn fast_list_page_snap_is_typed_and_requires_viewport_sized_vertical_rows() {
     let spaced_pages = compile(
         r#"
         app InvalidPagedSpacing {
-            body {
+
                 FastList(count: 3, pageSnap: true, gap: 8) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -815,11 +815,11 @@ fn fast_list_auto_grid_uses_a_positive_minimum_cell_width() {
     let module = compile(
         r#"
         app ResponsiveVideoGrid {
-            body {
+
                 FastList(count: 6, axis: AutoGrid(168), rowHeight: 220, gap: 12) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -843,11 +843,11 @@ fn fast_list_auto_grid_uses_a_positive_minimum_cell_width() {
     let invalid = compile(
         r#"
         app InvalidResponsiveGrid {
-            body {
+
                 FastList(count: 6, axis: AutoGrid(0)) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -857,11 +857,11 @@ fn fast_list_auto_grid_uses_a_positive_minimum_cell_width() {
     let negative_spacing = compile(
         r#"
         app InvalidGridSpacing {
-            body {
+
                 FastList(count: 6, axis: AutoGrid(168), gap: -2) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -879,11 +879,11 @@ fn fast_list_scroll_enabled_is_a_reactive_boolean_option() {
         r#"
         app ScrollableFeed {
             state canScroll: Bool = true
-            body {
+
                 FastList(count: 20, axis: AutoGrid(168), scrollEnabled: canScroll) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -904,9 +904,9 @@ fn fast_list_scroll_enabled_is_a_reactive_boolean_option() {
         r#"
         app InvalidScrollableFeed {
             state canScroll: Int32 = 1
-            body {
+
                 FastList(count: 20, scrollEnabled: canScroll) { index in Text(index) }
-        }
+
         }
         "#,
     )
@@ -930,11 +930,11 @@ fn fast_list_member_keys_lower_in_the_row_binding_scope() {
             ]
             state currentPage: Int32 = 0
 
-            body {
+
                 FastList(clips, key: .id, pageSnap: true, scrollPosition: currentPage) { clip, index in
                     Text(clip.title)
         }
-        }
+
         }
         "#,
     )
@@ -965,11 +965,11 @@ fn flat_map_flattens_typed_arrays_in_collection_closures() {
             ]
             let results: Array<Record> = sections.flatMap { rows -> rows }
 
-            body {
+
                 FastList(results, key: .id) { record, index in
                     Text(record.title)
         }
-        }
+
         }
         "#,
     )
@@ -987,7 +987,7 @@ fn flat_map_flattens_typed_arrays_in_collection_closures() {
         r#"
         app InvalidFlatMap {
             let values: Array<Int32> = [1, 2].flatMap { value -> value }
-            body { Text(values.count) }
+             Text(values.count)
         }
         "#,
     )
@@ -1007,13 +1007,13 @@ fn platform_fast_list_behavior_is_selected_automatically_for_row_actions() {
         app SwipeActionRecordList {
             let records: Array<Record> = [Record("one", "One")]
 
-            body {
+
                 FastList(records, key: .id) { record, index in
                     Text(record.title)
         }.swipeActions {
                     Button("Delete") { }
         }
-        }
+
         }
         "#,
     )
@@ -1041,13 +1041,13 @@ fn platform_fast_list_behavior_is_selected_automatically_for_row_actions() {
             let records: Array<Record> = [Record("one", "One")]
             let sections: Array<Array<Record>> = records.groupedBy { record -> record.title }
 
-            body {
+
                 FastList(sections: sections) { record, index, section in
                     Text(record.title)
         }.sectionHeader {
                     Text(sectionItems[0].title)
         }
-        }
+
         }
         "#,
     )
@@ -1064,11 +1064,11 @@ fn platform_fast_list_behavior_is_selected_automatically_for_row_actions() {
     let unsupported = compile(
         r#"
         app RemovedFastListNativeOption {
-            body {
+
                 FastList(count: 3, native: true) { index in
                     Text(index)
         }
-        }
+
         }
         "#,
     )
@@ -1083,11 +1083,11 @@ fn numeric_coalesce_values_can_be_used_in_collection_mutations() {
         app IncrementMapValue {
             state counts: Map<String, Int32> = ["first": 1]
 
-            body {
+
                 Button("Increment") {
                     counts.set("first", (counts["first"] ?? 0) + 1)
         }
-        }
+
         }
         "#,
     )
@@ -1101,11 +1101,11 @@ fn mutable_map_clear_lowers_to_typed_collection_ir() {
         app ClearCart {
             state quantities: Map<String, Int32> = ["sku-441": 2]
 
-            body {
+
                 Button("Clear cart") {
                     quantities.clear()
         }
-        }
+
         }
         "#,
     )
@@ -1137,9 +1137,9 @@ fn in_memory_compile_merges_top_level_screens_into_the_app() {
         }
 
         app ModularNavigation {
-            body {
+
                 NavigationStack(root: Home)
-        }
+
         }
         "#,
     )
@@ -1165,13 +1165,13 @@ fn app_root_navigation_stacks_can_be_selected_by_top_level_control_flow() {
             screen Welcome { Text("Welcome") }
             screen Library { Text("Library") }
 
-            body {
+
                 if authenticated {
                     NavigationStack(root: Library)
         } else {
                     NavigationStack(root: Welcome)
         }
-        }
+
         }
         "#,
     )
@@ -1201,7 +1201,7 @@ fn app_root_navigation_stacks_can_be_selected_by_top_level_control_flow() {
             screen Welcome { Text("Welcome") }
             screen Library { Text("Library") }
 
-            body {
+
                 Column {
                     if authenticated {
                         NavigationStack(root: Library)
@@ -1209,12 +1209,12 @@ fn app_root_navigation_stacks_can_be_selected_by_top_level_control_flow() {
                         NavigationStack(root: Welcome)
         }
         }
-        }
+
         }
         "#,
     )
     .expect_err("navigation stacks inside visual layouts must remain invalid");
-    assert!(nested.message.contains("app body"), "{nested}");
+    assert!(nested.message.contains("app block"), "{nested}");
 }
 
 #[test]
@@ -1237,7 +1237,7 @@ fn app_bottom_bar_tabs_can_own_navigation_roots() {
         }
         }
 
-            body { NavigationStack(root: MainTabs) }
+             NavigationStack(root: MainTabs)
         }
         "#,
     )
@@ -1275,7 +1275,7 @@ fn navigation_push_and_back_lower_to_typed_screen_actions() {
         }
 
         app NavigationActions {
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
         "#,
     )
@@ -1316,7 +1316,7 @@ fn navigation_push_rejects_bad_targets_and_argument_types() {
                     .onTap { Navigation.push(OrderDetail("not an id")) }
         }
             screen OrderDetail(orderID: Int32) { Text("Order") }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
         "#,
     )
@@ -1330,7 +1330,7 @@ fn navigation_push_rejects_bad_targets_and_argument_types() {
                 Pressable() { Text("Open") }
                     .onTap { Navigation.push(MissingScreen) }
         }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
         "#,
     )
@@ -1349,7 +1349,7 @@ fn component_refs_infer_fast_list_methods_and_attach_to_the_matching_component()
         app FastListComponentRef {
             let listRef = ComponentRef<FastList>()
 
-            body {
+
                 Column {
                     FastList(count: 12, ref: listRef) { index in
                         Text(index)
@@ -1361,7 +1361,7 @@ fn component_refs_infer_fast_list_methods_and_attach_to_the_matching_component()
                         listRef.scrollToTop()
         }
         }
-        }
+
         }
         "#,
     )
@@ -1432,7 +1432,7 @@ fn component_refs_infer_fast_list_methods_and_attach_to_the_matching_component()
         r#"
         app ExplicitComponentRef {
             let listRef: ComponentRef<FastList> = ComponentRef<FastList>()
-            body { FastList(count: 1, ref: listRef) { index in Text(index) } }
+             FastList(count: 1, ref: listRef) { index in Text(index) }
         }
         "#,
     )
@@ -1450,7 +1450,7 @@ fn fast_list_ref_scroll_options_are_typed_and_defaulted() {
         r#"
         app FastListRefScrollOptions {
             let listRef = ComponentRef<FastList>()
-            body {
+
                 Column {
                     FastList(count: 30, ref: listRef) { index in Text(index) }
                     Button("Default scroll") { listRef.scrollToIndex(index: 3) }
@@ -1459,7 +1459,7 @@ fn fast_list_ref_scroll_options_are_typed_and_defaulted() {
         }
                     Button("Offset jump") { listRef.scrollToOffset(offset: 120.0, animated: false) }
         }
-        }
+
         }
         "#,
     )
@@ -1524,10 +1524,10 @@ fn fast_list_ref_scroll_options_are_typed_and_defaulted() {
         r#"
         app BadFastListRefScrollOptions {
             let listRef = ComponentRef<FastList>()
-            body {
+
                 FastList(count: 1, ref: listRef) { index in Text(index) }
                 Button("Bad option") { listRef.scrollToIndex(index: 0, animated: "yes") }
-        }
+
         }
         "#,
     )
@@ -1541,7 +1541,7 @@ fn scroll_view_has_explicit_axis_content_extent_and_typed_scroll_refs() {
         r#"
         app ScrollViewRefParity {
             let scrollRef: ComponentRef<ScrollView> = ComponentRef<ScrollView>()
-            body {
+
                 Column {
                     ScrollView(axis: Vertical, ref: scrollRef, width: Fill, height: 75%, padding: Insets(top: 12)) {
                         Column(gap: 8) {
@@ -1554,7 +1554,7 @@ fn scroll_view_has_explicit_axis_content_extent_and_typed_scroll_refs() {
         }
                     Button("End") { scrollRef.scrollToEnd() }
         }
-        }
+
         }
         "#,
     )
@@ -1634,10 +1634,9 @@ fn scroll_view_has_explicit_axis_content_extent_and_typed_scroll_refs() {
 
 #[test]
 fn scroll_view_rejects_unknown_axis_values() {
-    let error = compile(
-        r#"app InvalidScrollViewAxis { body { ScrollView(axis: Both) { Text("Content") } } }"#,
-    )
-    .expect_err("ScrollView supports exactly one axis");
+    let error =
+        compile(r#"app InvalidScrollViewAxis {  ScrollView(axis: Both) { Text("Content") }  }"#)
+            .expect_err("ScrollView supports exactly one axis");
     assert!(
         error.to_string().contains("Vertical` or `Horizontal"),
         "{error}"
@@ -1649,11 +1648,11 @@ fn dynamic_padding_and_margin_are_clamped_to_nonnegative_native_insets() {
     let module = compile(
         r#"
         app DynamicInsets {
-            body {
+
                 Column(padding: Insets(top: SystemInsets.top - 100), margin: Insets(bottom: SystemInsets.bottom - 100)) {
                     Text("Insets remain safe")
         }
-        }
+
         }
         "#,
     )
@@ -1680,17 +1679,17 @@ fn reusable_components_expose_typed_ref_methods_on_both_backends() {
                 return quantity + startingQuantity
         }
 
-            body { Text(quantity) }
+             Text(quantity)
         }
 
         app Cart {
             let stepperRef = ComponentRef<QuantityStepper>()
-            body {
+
                 Column {
                     QuantityStepper(startingQuantity: 1, ref: stepperRef)
                     Button("Add two") { stepperRef.add(amount: 2) }
         }
-        }
+
         }
         "#,
     )
@@ -1799,17 +1798,17 @@ fn documented_reusable_component_ref_example_compiles() {
                 quantity = quantity + amount
         }
 
-            body { Text("Quantity: \(quantity)") }
+             Text("Quantity: \(quantity)")
         }
 
         app Cart {
             let stepperRef = ComponentRef<QuantityStepper>()
-            body {
+
                 Column {
                     QuantityStepper(ref: stepperRef)
                     Button("Add two") { stepperRef.add(amount: 2) }
         }
-        }
+
         }
         "#,
     )
@@ -1831,19 +1830,19 @@ fn reusable_component_refs_can_return_app_defined_typed_failures() {
                 return Err(ProfileLookupError.offline)
         }
 
-            body { Text("Profile") }
+             Text("Profile")
         }
 
         app ProfileScreen {
             let profileRef = ComponentRef<ProfileCard>()
-            body {
+
                 ProfileCard(ref: profileRef)
                 Button("Load profile") { profileRef.loadName() }
-                OnAppear async {
+                onAppear async {
                     let asyncResult: Result<String, ComponentRefError<ProfileLookupError>> =
                         await profileRef.loadNameAsync()
         }
-        }
+
         }
         "#,
     )
@@ -1930,11 +1929,11 @@ fn reusable_component_ref_does_not_mix_throws_with_result_failures() {
             fn loadName() -> Result<String, LookupError> throws Video.PlayerFailure {
                 return Err(LookupError.missing)
         }
-            body { Text("Profile") }
+             Text("Profile")
         }
         app ProfileScreen {
             let profileRef = ComponentRef<ProfileCard>()
-            body { ProfileCard(ref: profileRef) }
+             ProfileCard(ref: profileRef)
         }
         "#,
     )
@@ -1951,10 +1950,10 @@ fn reusable_component_ref_does_not_mix_throws_with_result_failures() {
 fn reusable_component_refs_require_declared_methods_and_matching_types() {
     let no_methods = compile(
         r#"
-        component LabelOnly() { body { Text("Label") } }
+        component LabelOnly() {  Text("Label")  }
         app MissingMethods {
             let labelRef = ComponentRef<LabelOnly>()
-            body { LabelOnly(ref: labelRef) }
+             LabelOnly(ref: labelRef)
         }
         "#,
     )
@@ -1969,11 +1968,11 @@ fn reusable_component_refs_require_declared_methods_and_matching_types() {
         r#"
         component CounterControl() {
             fn reset() -> Void { }
-            body { Text("Counter") }
+             Text("Counter")
         }
         app WrongRef {
             let listRef = ComponentRef<FastList>()
-            body { CounterControl(ref: listRef) }
+             CounterControl(ref: listRef)
         }
         "#,
     )
@@ -1992,7 +1991,7 @@ fn component_ref_rejects_bad_targets_methods_and_mismatched_attachments() {
         r#"
         app UnknownComponentRef {
             let ref = ComponentRef<Missing.Widget>()
-            body { Text("Missing") }
+             Text("Missing")
         }
         "#,
     )
@@ -2008,10 +2007,10 @@ fn component_ref_rejects_bad_targets_methods_and_mismatched_attachments() {
         app MismatchedComponentRef {
             let listRef = ComponentRef<FastList>()
             let otherListRef = ComponentRef<FastList>()
-            body {
+
                 FastList(count: 1, ref: listRef) { index in Text(index) }
                 Button("Top") { otherListRef.scrollToIndex(index: "bad") }
-        }
+
         }
         "#,
     );
@@ -2021,7 +2020,7 @@ fn component_ref_rejects_bad_targets_methods_and_mismatched_attachments() {
         r#"
         app UnknownComponentRefMethod {
             let listRef = ComponentRef<FastList>()
-            body { Button("Top") { listRef.scrollToUnknown() } }
+             Button("Top") { listRef.scrollToUnknown() }
         }
         "#,
     )
@@ -2050,7 +2049,7 @@ fn documented_fast_list_component_ref_example_compiles() {
                 OrderSummary(702, "Notebook set", "Ready")
             ]
 
-            body {
+
                 Column(gap: 8) {
                     Button("Show the last order") {
                         queueRef.scrollToIndex(index: orders.count - 1)
@@ -2066,7 +2065,7 @@ fn documented_fast_list_component_ref_example_compiles() {
         }
         }
         }
-        }
+
         }
         "#,
     )
@@ -2078,7 +2077,7 @@ fn flexible_row_spacers_yield_space_to_text_before_wrapping() {
     let module = compile(
         r##"
         app SpacerRow {
-            body {
+
                 Row(height: 80, padding: 8, background: "#F2F2F7") {
                     Text("Two spacers")
                     Spacer()
@@ -2086,7 +2085,7 @@ fn flexible_row_spacers_yield_space_to_text_before_wrapping() {
                     Spacer()
                     Text("End")
         }
-        }
+
         }
         "##,
     )
@@ -2108,9 +2107,8 @@ fn flexible_row_spacers_yield_space_to_text_before_wrapping() {
 
 #[test]
 fn zero_thickness_divider_needs_no_native_layout_node() {
-    let module =
-        compile(r##"app HiddenDivider { body { Divider(color: "#356EAF", thickness: 0) } }"##)
-            .expect("zero thickness should be accepted");
+    let module = compile(r##"app HiddenDivider {  Divider(color: "#356EAF", thickness: 0)  }"##)
+        .expect("zero thickness should be accepted");
 
     let swift = nexa_backend_swift::SwiftBackend.generate(&module);
     let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
@@ -2130,7 +2128,7 @@ fn flexible_spacers_use_weight_only_under_a_linear_layout() {
         r#"
         app SpacerOwnership {
             state showGap: Bool = true
-            body {
+
                 Column {
                     Spacer()
                     Row { if showGap { Spacer() } }
@@ -2138,7 +2136,7 @@ fn flexible_spacers_use_weight_only_under_a_linear_layout() {
                     Stack { Text("Information"); Spacer(); if showGap { Spacer() } }
                     Row { Stack { Text("Gate"); Spacer() } }
         }
-        }
+
         }
         "#,
     )
@@ -2159,7 +2157,7 @@ fn fixed_spacers_stay_fixed_in_ios_aot_and_devruntime() {
     let module = compile(
         r#"
         app FixedSpacer {
-            body {
+
                 Column {
                     Text("Before")
                     Spacer(width: 8, height: 8)
@@ -2168,7 +2166,7 @@ fn fixed_spacers_stay_fixed_in_ios_aot_and_devruntime() {
                     Spacer(width: Fill, height: 4)
                     Text("After")
         }
-        }
+
         }
         "#,
     )
@@ -2234,15 +2232,15 @@ fn plugin_component_refs_validate_and_lower_typed_sync_async_methods() {
             plugin "video" as Video
             app ComponentRefPlugin {
                 let videoRef = ComponentRef<Video.VideoView>()
-                body {
-                    OnAppear async {
+
+                    onAppear async {
                         await videoRef.currentSource()
         }
                     Column {
                         Video.VideoView(source: "file:///lesson.mp4", ref: videoRef)
                         Button("Seek") { videoRef.seek(position: 12.5) }
         }
-        }
+
         }
             "#,
     )
@@ -2346,17 +2344,17 @@ fn reusable_component_ref_methods_support_async_and_typed_plugin_failures() {
                     return await player.currentSource()
         }
 
-                body { Text("Player controls") }
+                 Text("Player controls")
         }
 
             app PlayerScreen {
                 let player = Video.Player("lesson-player")
                 let playerRef = ComponentRef<PlayerControls>()
-                body {
+
                     PlayerControls(player: player, ref: playerRef)
-                    OnAppear async { await playerRef.currentSource() }
+                    onAppear async { await playerRef.currentSource() }
                     Button("Seek") { playerRef.seek(position: 12.5) }
-        }
+
         }
             "#,
     )
@@ -2458,12 +2456,12 @@ fn reusable_component_ref_methods_support_async_and_typed_plugin_failures() {
                 fn seek(position: Float64) -> String throws {
                     return player.seek(position)
         }
-                body { Text("Player controls") }
+                 Text("Player controls")
         }
             app PlayerScreen {
                 let player = Video.Player("lesson-player")
                 let controlsRef = ComponentRef<PlayerControls>()
-                body { PlayerControls(player: player, ref: controlsRef) }
+                 PlayerControls(player: player, ref: controlsRef)
         }
             "#,
     )
@@ -2488,7 +2486,7 @@ fn custom_navigation_headers_can_disable_the_native_navigation_bar_on_both_targe
                 NavigationTitle("Details")
                 Text("Custom header content")
             }
-            body { NavigationStack(root: Home, showNavigationBar: false) }
+             NavigationStack(root: Home, showNavigationBar: false)
         }
         "#,
     )
@@ -2521,7 +2519,7 @@ fn navigation_title_defaults_and_explicit_title_modes_and_alignment_compile() {
         r#"
         app InlineNavigationTitle {
             screen Home { Text("Home") }
-            body { NavigationStack(root: Home) }
+             NavigationStack(root: Home)
         }
         "#,
     )
@@ -2539,7 +2537,7 @@ fn navigation_title_defaults_and_explicit_title_modes_and_alignment_compile() {
         r#"
         app LargeNavigationTitle {
             screen Home { Text("Home") }
-            body { NavigationStack(root: Home, titleMode: Large) }
+             NavigationStack(root: Home, titleMode: Large)
         }
         "#,
     )
@@ -2556,7 +2554,7 @@ fn navigation_title_defaults_and_explicit_title_modes_and_alignment_compile() {
         r#"
         app CenteredNavigationTitle {
             screen Home { Text("Home") }
-            body { NavigationStack(root: Home, titleAlignment: Center) }
+             NavigationStack(root: Home, titleAlignment: Center)
         }
         "#,
     )
@@ -2574,7 +2572,7 @@ fn navigation_title_defaults_and_explicit_title_modes_and_alignment_compile() {
         r#"
         app LeadingNavigationTitle {
             screen Home { Text("Home") }
-            body { NavigationStack(root: Home, titleAlignment: Leading) }
+             NavigationStack(root: Home, titleAlignment: Leading)
         }
         "#,
     )
@@ -2591,7 +2589,7 @@ fn navigation_title_defaults_and_explicit_title_modes_and_alignment_compile() {
         r#"
         app InvalidNavigationTitleAlignment {
             screen Home { Text("Home") }
-            body { NavigationStack(root: Home, titleAlignment: Trailing) }
+             NavigationStack(root: Home, titleAlignment: Trailing)
         }
         "#,
     )
@@ -2610,12 +2608,12 @@ fn arithmetic_lowers_with_numeric_types_and_folds_constants() {
                 return 2 + 3 * 4 - 10 / 2 % 3
         }
 
-            body {
+
                 Button("Calculate") {
                     result = -((result + 1) * 2 - 3) / 2 % 2
                     result *= computed()
         }
-        }
+
         }
         "#,
     )
@@ -2688,12 +2686,12 @@ fn awaited_numeric_calls_lower_inside_arithmetic_expressions() {
 
             state total: Int32 = 0
 
-            body {
-                OnAppear async {
+
+                onAppear async {
                     total = (await first()) + (await second())
         }
                 Text(total)
-        }
+
         }
         "#,
     )
@@ -2708,7 +2706,7 @@ fn awaited_numeric_calls_lower_inside_arithmetic_expressions() {
         ],
     ) = module.on_appear.as_deref()
     else {
-        panic!("expected one typed arithmetic assignment in OnAppear async");
+        panic!("expected one typed arithmetic assignment in onAppear async");
     };
     for (expression, expected_name) in [(left, "first"), (right, "second")] {
         assert!(matches!(
@@ -2726,7 +2724,7 @@ fn text_input_keyboard_ergonomics_lower_to_typed_native_options() {
         app KeyboardErgonomics {
             state email: String = ""
             state password: String = ""
-            body {
+
                 TextInput(
                     value: email,
                     placeholder: "Email",
@@ -2743,7 +2741,7 @@ fn text_input_keyboard_ergonomics_lower_to_typed_native_options() {
                     returnKeyType: Done,
                 ) { }
                 Button("Dismiss") { Keyboard.dismiss() }
-        }
+
         }
         "#,
     )
@@ -2787,7 +2785,7 @@ fn text_input_static_style_lowers_to_typed_native_properties() {
         r##"
         app SearchFieldStyle {
             state query: String = ""
-            body {
+
                 TextInput(
                     value: query,
                     placeholder: "Search songs",
@@ -2797,7 +2795,7 @@ fn text_input_static_style_lowers_to_typed_native_properties() {
                     placeholderColor: "#9F9F9F",
                     clearable: true,
                 )
-        }
+
         }
         "##,
     )
@@ -2848,10 +2846,10 @@ fn text_input_initial_focus_and_focus_event_do_not_require_focus_state() {
         app SearchFieldFocus {
             state query: String = ""
             state didFocus: Bool = false
-            body {
+
                 TextInput(value: query, placeholder: "Search", focused: true)
                     .onFocus { didFocus = true }
-        }
+
         }
         "#,
     )
@@ -2871,7 +2869,7 @@ fn text_input_initial_focus_and_focus_event_do_not_require_focus_state() {
         app SearchFieldFocus {
             state query: String = ""
             state didFocus: Bool = false
-            body { TextInput(value: query, placeholder: "Search").onFocus { didFocus = true } }
+             TextInput(value: query, placeholder: "Search").onFocus { didFocus = true }
         }
     "#;
     let module = compile(focus_callback_without_initial_focus)
@@ -2893,9 +2891,9 @@ fn currency_formatting_lowers_to_a_typed_core_call() {
         app CurrencyFormatting {
             state price: String = Number.formatCurrency(amount: 1234.5, currencyCode: "EUR")
 
-            body {
+
                 Text(price)
-        }
+
         }
         "#,
     )
@@ -2928,12 +2926,12 @@ fn core_apis_accept_positional_and_mixed_arguments() {
             state saved: String? = Storage.getString("theme")
             state price: String = Number.formatCurrency(12.5, "EUR")
 
-            body {
+
                 Text(saved)
                 Text(price)
                 Button("Save") { Storage.setString("theme", value: "dark") }
                 Button("Delete") { Storage.delete("theme") }
-        }
+
         }
         "#,
     )
@@ -2970,14 +2968,14 @@ fn storage_reads_and_writes_typed_structs_and_collections() {
             state settings: ReaderSettings = Storage.get<ReaderSettings>(key: "reader.settings") ?? ReaderSettings(18.0, true)
             state recentBooks: Array<String> = Storage.get<Array<String>>(key: "reader.recent-books") ?? []
             state savedSettings: ReaderSettings? = Storage.get(key: "reader.saved-settings")
-            body {
+
                 Text("Font size: \(settings.fontSize)")
                 Text("Saved settings loaded: \(savedSettings != null)")
                 Button("Save") {
                     Storage.set(key: "reader.settings", value: settings)
                     Storage.set(key: "reader.recent-books", value: recentBooks)
         }
-        }
+
         }
         "#,
     )
@@ -3038,7 +3036,7 @@ fn typed_storage_rejects_mismatched_and_unsupported_types() {
     let mismatch = compile(
         r#"
         app InvalidStorageWrite {
-            body { Button("Save") { Storage.set<Int64>(key: "count", value: "many") } }
+             Button("Save") { Storage.set<Int64>(key: "count", value: "many") }
         }
         "#,
     )
@@ -3053,7 +3051,7 @@ fn typed_storage_rejects_mismatched_and_unsupported_types() {
         r#"
         class Account(val id: Int64) {}
         app InvalidStorageClass {
-            body { Button("Save") { Storage.set<Account>(key: "account", value: Account(1)) } }
+             Button("Save") { Storage.set<Account>(key: "account", value: Account(1)) }
         }
         "#,
     )
@@ -3064,7 +3062,7 @@ fn typed_storage_rejects_mismatched_and_unsupported_types() {
         r#"
         app InvalidStorageReadArguments {
             state value: String? = Storage.get<String>(key: "reader.name", value: "unused")
-            body { Text("Reader") }
+             Text("Reader")
         }
         "#,
     )
@@ -3083,7 +3081,7 @@ fn secure_storage_scopes_isolate_reads_writes_and_clear() {
         app ScopedVault {
             state task: TaskHandle? = null
             state token: String = ""
-            body {
+
                 Button("Save token") {
                     Task.launch(handle: task, executor: TaskExecutor.Main) {
                         try {
@@ -3096,7 +3094,7 @@ fn secure_storage_scopes_isolate_reads_writes_and_clear() {
         } catch { }
         }
         }
-        }
+
         }
         "#,
     )
@@ -3159,12 +3157,12 @@ fn json_parse_and_stringify_lower_with_concrete_value_codecs() {
             state encoded: String = encode(UserProfile("Ada", 37))
             state status: String = ""
 
-            body {
+
                 Text(encoded)
                 Button("Decode") {
                     status = Json.stringify(value: decode(encoded))
         }
-        }
+
         }
         "#,
     )
@@ -3226,10 +3224,10 @@ fn json_apis_accept_positional_values() {
         app PositionalJson {
             state decoded: Result<Profile, JsonError> = Json.parse<Profile>("{}")
 
-            body {
+
                 Text(Json.stringify(Profile("Ada")))
                 Button("Parse") { decoded = Json.parse<Profile>("{}") }
-        }
+
         }
         "#,
     )
@@ -3268,7 +3266,7 @@ fn json_rejects_non_string_map_keys_and_unknown_types() {
         app InvalidJsonMap {
             let values: Map<Int32, String> = [:]
             let encoded: String = Json.stringify(value: values)
-            body { Text(encoded) }
+             Text(encoded)
         }
         "#,
     )
@@ -3283,7 +3281,7 @@ fn json_rejects_non_string_map_keys_and_unknown_types() {
         r#"
         app InvalidJsonType {
             let decoded: Result<MissingType, JsonError> = Json.parse<MissingType>(raw: "{}")
-            body { Text("invalid") }
+             Text("invalid")
         }
         "#,
     )
@@ -3305,9 +3303,9 @@ fn crypto_calls_lower_to_typed_core_calls() {
             let signature: String = Crypto.hmacSha256(key: "secret", message: "payload")
             let random: String = Crypto.randomBytes(count: 16)
 
-            body {
+
                 Text(sha1 + sha256 + sha512 + signature + random)
-        }
+
         }
         "#,
     )
@@ -3354,11 +3352,11 @@ fn clipboard_calls_lower_to_typed_core_calls() {
             state source: String = "copied"
             state pasted: String = ""
 
-            body {
+
                 Button("Copy") { Clipboard.setText(text: source) }
                 Button("Paste") { pasted = Clipboard.getText() ?? "" }
                 Button("Check") { pasted = if Clipboard.hasText() { "yes" } else { "no" } }
-        }
+
         }
         "#,
     )
@@ -3424,12 +3422,12 @@ fn app_storage_calls_lower_to_typed_synchronous_core_calls() {
         app StorageExample {
             state saved: String = Storage.getString(key: "theme") ?? "system"
 
-            body {
+
                 Text(saved)
                 Button("Save") { Storage.setString(key: "theme", value: saved) }
                 Button("Delete") { Storage.delete(key: "theme") }
                 Button("Clear") { Storage.clear() }
-        }
+
         }
         "#,
     )
@@ -3486,12 +3484,12 @@ fn page_pager_keeps_the_bound_selection_in_ir() {
         r#"
         app Onboarding {
             state page: Int32 = 0
-            body {
+
                 PagePager(selected: page) {
                     Tab(index: 0) { Text("Welcome") }
                     Tab(index: 1) { Text("Complete") }
         }
-        }
+
         }
         "#,
     )
@@ -3510,14 +3508,14 @@ fn app_bottom_bar_and_controls_accept_runtime_hex_color_state() {
         app ThemedTabs {
             state page: Int32 = 0
             state accent: String = "#D63031"
-            body {
+
                 AppBottomBar(selected: page, tint: accent) {
                     Tab(index: 0, label: "Home") {
                         Button("Add", tint: accent) { }
                         Icon(Icons.system.add, description: "Add", size: 24, color: accent)
         }
         }
-        }
+
         }
         "##,
     )
@@ -3564,7 +3562,7 @@ fn app_bottom_bar_custom_chrome_is_lowered_separately_from_destinations() {
         r#"
         app CustomTabs {
             state selectedTab: Int32 = 0
-            body {
+
                 AppBottomBar(selected: selectedTab) {
                     Tab(index: 0, label: "Home", icon: Icons.system.home) {
                         Text("Home destination")
@@ -3578,7 +3576,7 @@ fn app_bottom_bar_custom_chrome_is_lowered_separately_from_destinations() {
         }
         }
         }
-        }
+
         }
         "#,
     )
@@ -3611,7 +3609,7 @@ fn button_glass_defaults_off_and_rejects_non_boolean_values() {
     let module = compile(
         r#"
         app DefaultButtonGlass {
-            body { Button("Continue") { } }
+             Button("Continue") { }
         }
         "#,
     )
@@ -3625,7 +3623,7 @@ fn button_glass_defaults_off_and_rejects_non_boolean_values() {
     let invalid = compile(
         r#"
         app InvalidButtonGlass {
-            body { Button("Continue", glass: "sometimes") { } }
+             Button("Continue", glass: "sometimes") { }
         }
         "#,
     )
@@ -3638,9 +3636,9 @@ fn icon_component_supports_shared_symbols_and_rejects_removed_inline_selectors()
     let module = compile(
         r##"
         app IconExample {
-            body {
+
                 Icon(Icons.system.favorite_filled, description: "Like", size: 24, color: "#FFFFFF")
-        }
+
         }
         "##,
     )
@@ -3653,17 +3651,16 @@ fn icon_component_supports_shared_symbols_and_rejects_removed_inline_selectors()
         ] if name == "favorite_filled"
     ));
 
-    let _sf_err = compile(r##"app OldSf { body { Icon(sfsymbol: "person.crop.circle.fill") } }"##)
+    let _sf_err = compile(r##"app OldSf {  Icon(sfsymbol: "person.crop.circle.fill")  }"##)
         .expect_err("sfsymbol selector was removed");
 
-    let _mat_err =
-        compile(r##"app OldMat { body { Icon(materialsymbol: "outlined:account_circle") } }"##)
-            .expect_err("materialsymbol selector was removed");
+    let _mat_err = compile(r##"app OldMat {  Icon(materialsymbol: "outlined:account_circle")  }"##)
+        .expect_err("materialsymbol selector was removed");
 }
 
 #[test]
 fn icon_parameters_are_optional_and_legacy_tint_has_a_migration_error() {
-    let module = compile(r#"app NativeIconDefaults { body { Icon(Icons.system.favorite) } }"#)
+    let module = compile(r#"app NativeIconDefaults {  Icon(Icons.system.favorite)  }"#)
         .expect("system icons need no description, size, or color");
     assert!(matches!(
         module.body.as_slice(),
@@ -3675,9 +3672,8 @@ fn icon_parameters_are_optional_and_legacy_tint_has_a_migration_error() {
         }]
     ));
 
-    let _error =
-        compile(r##"app OldIconTint { body { Icon(Icons.system.favorite, tint: "#E11D48") } }"##)
-            .expect_err("Icon accepts only description, size, and color");
+    let _error = compile(r##"app OldIconTint {  Icon(Icons.system.favorite, tint: "#E11D48")  }"##)
+        .expect_err("Icon accepts only description, size, and color");
 }
 
 #[test]
@@ -3686,7 +3682,7 @@ fn removed_font_family_and_glyph_arguments_get_actionable_migration_diagnostic()
         r##"
         app MaziconGlyph {
             state iconSize: Float64 = 20.0
-            body {
+
                 Icon(
                     fontFamily: "Mazicon",
                     glyph: 61696,
@@ -3694,7 +3690,7 @@ fn removed_font_family_and_glyph_arguments_get_actionable_migration_diagnostic()
                     size: iconSize,
                     color: "#FFFFFF"
                 )
-        }
+
         }
         "##,
     )
@@ -3707,7 +3703,7 @@ fn content_unavailable_lowers_localized_text_and_a_shared_icon() {
         r##"
         app EmptyState {
             state descriptionColor: String = "#666666"
-            body {
+
                 ContentUnavailable(
                     title: "Inbox is empty",
                     icon: Icons.system.inbox,
@@ -3717,7 +3713,7 @@ fn content_unavailable_lowers_localized_text_and_a_shared_icon() {
                     iconTint: "#0088FF",
                     background: "#F4F4F8"
                 )
-        }
+
         }
         "##,
     )
@@ -3797,9 +3793,9 @@ fn content_unavailable_lowers_localized_text_and_a_shared_icon() {
     let without_description = compile(
         r#"
         app EmptyStateWithoutDescription {
-            body {
+
                 ContentUnavailable(title: "No reminders", icon: Icons.system.calendar)
-        }
+
         }
         "#,
     )
@@ -3819,9 +3815,9 @@ fn content_unavailable_lowers_localized_text_and_a_shared_icon() {
     let invalid_icon = compile(
         r#"
         app InvalidEmptyState {
-            body {
+
                 ContentUnavailable(title: "Empty", icon: Icons.system.not_a_shared_icon, description: "Try again")
-        }
+
         }
         "#,
     )
@@ -3852,7 +3848,7 @@ fn typed_icon_values_arrays_and_component_slots_compile_for_both_targets() {
             state selectedItem: String = "System"
             state tabIndex: Int32 = 0
 
-            body {
+
                 Column(gap: 12) {
                     Icon(Icons.system.search, size: 24, color: "#2563EB")
                     Icon(Icons.Brand.search, size: 24)
@@ -3876,7 +3872,7 @@ fn typed_icon_values_arrays_and_component_slots_compile_for_both_targets() {
         }
         }
         }
-        }
+
         }
         "##,
     );
@@ -3919,7 +3915,7 @@ fn typed_icon_values_arrays_and_component_slots_compile_for_both_targets() {
     }
 
     let string_slot_err =
-        compile(r#"app StringIconSlot { body { Button("Search", icon: "search") { } } }"#)
+        compile(r#"app StringIconSlot {  Button("Search", icon: "search") { }  }"#)
             .expect_err("raw string should not be accepted as Icon");
     assert!(
         string_slot_err
@@ -3934,11 +3930,11 @@ fn appearance_is_a_generic_typed_wrapper_and_rejects_invalid_static_modes() {
         r#"
         app AppearanceExample {
             state mode: String = "system"
-            body {
+
                 Appearance(mode: mode) {
                     Text("Hello")
         }
-        }
+
         }
         "#,
     )
@@ -3952,10 +3948,9 @@ fn appearance_is_a_generic_typed_wrapper_and_rejects_invalid_static_modes() {
         }] if name == "mode" && matches!(children.as_slice(), [Node::Text { .. }])
     ));
 
-    let error = compile(
-        r#"app InvalidAppearance { body { Appearance(mode: "sepia") { Text("Hello") } } }"#,
-    )
-    .expect_err("unknown static appearance modes should be rejected");
+    let error =
+        compile(r#"app InvalidAppearance {  Appearance(mode: "sepia") { Text("Hello") }  }"#)
+            .expect_err("unknown static appearance modes should be rejected");
     assert!(error.message.contains("system`, `light`, or `dark"));
 }
 
@@ -3972,9 +3967,9 @@ fn toolbar_lowers_placement_and_native_action_content() {
                 }
                 Text("Content")
             }
-            body {
+
                 NavigationStack(root: Home)
-            }
+
         }
         "#,
     )
@@ -3998,9 +3993,9 @@ fn button_accessibility_label_lowers_as_an_optional_localized_string() {
     let module = compile(
         r#"
         app AccessibleIconAction {
-            body {
+
                 Button("", icon: Icons.system.add, shape: Circle, accessibilityLabel: "Add") { }
-        }
+
         }
         "#,
     )
@@ -4027,7 +4022,7 @@ fn button_accessibility_label_lowers_as_an_optional_localized_string() {
     );
     assert!(nexa_ir::localization::extract(&module).contains_key("Add"));
 
-    let default_module = compile(r#"app DefaultButton { body { Button("Save") { } } }"#)
+    let default_module = compile(r#"app DefaultButton {  Button("Save") { }  }"#)
         .expect("Button accessibilityLabel should remain optional");
     assert!(matches!(
         default_module.body.as_slice(),
@@ -4044,7 +4039,7 @@ fn bottom_sheet_lowers_shared_native_detents_and_optional_surface_configuration(
         r#"
         app DefaultSheetHandle {
             let sheetRef = ComponentRef<BottomSheet>()
-            body { BottomSheet(ref: sheetRef) { Text("Default handle") } }
+             BottomSheet(ref: sheetRef) { Text("Default handle") }
         }
         "#,
     )
@@ -4073,7 +4068,7 @@ fn bottom_sheet_lowers_shared_native_detents_and_optional_surface_configuration(
         r##"
         app ConfiguredSheet {
             let sheetRef = ComponentRef<BottomSheet>()
-            body {
+
                 BottomSheet(
                     ref: sheetRef,
                     cornerRadius: 29.25,
@@ -4086,7 +4081,7 @@ fn bottom_sheet_lowers_shared_native_detents_and_optional_surface_configuration(
                     shouldDismissOnBackPress: false,
                     backgroundColor: "#F2F4F8"
                 ) { Text("Details") }
-        }
+
         }
         "##,
     )
@@ -4134,16 +4129,16 @@ fn bottom_sheet_refs_can_be_passed_to_reusable_components() {
     let module = compile(
         r#"
         component PlayerSheetControls(sheetRef: ComponentRef<BottomSheet>) {
-            body {
+
                 Button("Close player") { sheetRef.dismiss() }
-        }
+
         }
         app PlayerSheetReference {
             let sheetRef = ComponentRef<BottomSheet>()
-            body {
+
                 BottomSheet(ref: sheetRef, detents: [1.0]) { Text("Now playing") }
                 PlayerSheetControls(sheetRef: sheetRef)
-        }
+
         }
         "#,
     )
@@ -4182,7 +4177,7 @@ fn bottom_sheet_can_host_a_nested_navigation_stack() {
         }
         }
         app PlayerSheetNavigation {
-            body { NavigationStack(root: Home, showNavigationBar: false) }
+             NavigationStack(root: Home, showNavigationBar: false)
         }
         "#,
     )
@@ -4197,13 +4192,13 @@ fn bottom_sheet_can_host_a_nested_navigation_stack() {
 #[test]
 fn bottom_sheet_rejects_empty_duplicate_and_unconfigured_initial_detents() {
     for source in [
-        r#"app Empty { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: []) { Text("x") } } }"#,
-        r#"app NegativePadding { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, contentPadding: -1) { Text("x") } } }"#,
-        r#"app NegativeCorner { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, cornerRadius: -1) { Text("x") } } }"#,
-        r#"app Duplicate { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: [0.5, 0.5]) { Text("x") } } }"#,
-        r#"app Missing { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: [0.5], initialDetent: 1.0) { Text("x") } } }"#,
-        r#"app MixedSizing { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, contentSized: true, detents: [0.5]) { Text("x") } } }"#,
-        r#"app MixedInitial { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, contentSized: true, initialDetent: 0.5) { Text("x") } } }"#,
+        r#"app Empty { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: []) { Text("x") }  }"#,
+        r#"app NegativePadding { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, contentPadding: -1) { Text("x") }  }"#,
+        r#"app NegativeCorner { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, cornerRadius: -1) { Text("x") }  }"#,
+        r#"app Duplicate { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: [0.5, 0.5]) { Text("x") }  }"#,
+        r#"app Missing { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: [0.5], initialDetent: 1.0) { Text("x") }  }"#,
+        r#"app MixedSizing { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, contentSized: true, detents: [0.5]) { Text("x") }  }"#,
+        r#"app MixedInitial { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, contentSized: true, initialDetent: 0.5) { Text("x") }  }"#,
     ] {
         assert!(
             compile(source).is_err(),
@@ -4218,11 +4213,11 @@ fn bottom_sheet_content_sizing_lowers_to_intrinsic_native_sheets() {
         r#"
         app ContentSizedSheet {
             let sheetRef = ComponentRef<BottomSheet>()
-            body {
+
                 BottomSheet(ref: sheetRef, contentSized: true) {
                     Text("Actions")
         }
-        }
+
         }
         "#,
     )
@@ -4257,7 +4252,7 @@ fn bottom_sheet_lowers_fractional_detents_and_dismiss_actions_for_both_backends(
         app CustomSnapSheet {
             let sheetRef = ComponentRef<BottomSheet>()
             state dismissed: Bool = false
-            body {
+
                 BottomSheet(
                     ref: sheetRef,
                     detents: [0.25, 0.5, 0.85],
@@ -4268,7 +4263,7 @@ fn bottom_sheet_lowers_fractional_detents_and_dismiss_actions_for_both_backends(
                 ) { Text("Map details") }.onDismiss {
                     dismissed = true
         }
-        }
+
         }
         "##,
     )
@@ -4317,7 +4312,7 @@ fn bottom_sheet_uses_one_detent_list_and_native_drag_selection() {
         r#"
         app FractionalSheet {
             let sheetRef = ComponentRef<BottomSheet>()
-            body {
+
                 Button("Open") { sheetRef.present() }
                 Button("Close") { sheetRef.dismiss() }
                 BottomSheet(
@@ -4325,7 +4320,7 @@ fn bottom_sheet_uses_one_detent_list_and_native_drag_selection() {
                     detents: [0.25, 0.5, 0.85],
                     initialDetent: 0.5
                 ) { Text("Drag to resize") }
-        }
+
         }
         "#,
     )
@@ -4353,7 +4348,7 @@ fn bottom_sheet_header_save_and_close_actions_compile_for_both_platforms() {
         app BottomSheetHeaderActions {
             let sheetRef = ComponentRef<BottomSheet>()
             state saved: Bool = false
-            body {
+
                 BottomSheet(ref: sheetRef) {
                     Column {
                         Row {
@@ -4367,7 +4362,7 @@ fn bottom_sheet_header_save_and_close_actions_compile_for_both_platforms() {
                         Text(saved ? "Changes saved" : "Unsaved changes")
         }
         }
-        }
+
         }
         "#,
     )
@@ -4398,7 +4393,7 @@ fn nested_bottom_sheets_keep_the_parent_presented_on_both_platforms() {
         app NestedBottomSheets {
             let parentSheetRef = ComponentRef<BottomSheet>()
             let childSheetRef = ComponentRef<BottomSheet>()
-            body {
+
                 BottomSheet(ref: parentSheetRef) {
                     Column {
                         Button("Open child") { childSheetRef.present() }
@@ -4407,7 +4402,7 @@ fn nested_bottom_sheets_keep_the_parent_presented_on_both_platforms() {
         }
         }
         }
-        }
+
         }
         "#,
     )
@@ -4443,13 +4438,13 @@ fn bottom_sheet_dynamic_surface_and_dismiss_callback_count_as_state_uses() {
             state surface: String = "#00000000"
             state scrim: String = "#00000000"
             state dismissed: Bool = false
-            body {
+
                 BottomSheet(ref: sheetRef, backgroundColor: surface, scrimColor: scrim) {
                     Text("Map details")
         }.onDismiss {
                     dismissed = true
         }
-        }
+
         }
         "##,
         Target::Kotlin,
@@ -4478,7 +4473,7 @@ fn compiler_warnings_have_stable_codes_by_warning_kind() {
 
         app WarningCodes {
             state unusedState: Int32 = 0
-            body { Text("Ready") }
+             Text("Ready")
         }
         "#,
         Target::Swift,
@@ -4507,11 +4502,11 @@ fn typed_ui_property_expressions_count_as_state_uses_for_warnings() {
             state radius: Float64 = 18.0
             state tracking: Float64 = 0.5
             state useLarge: Bool = true
-            body {
+
                 Column(shadow: Shadow(radius, tracking, 2.0, useLarge ? "#00000080" : "#00000040")) {
                     Text("Status", fontSize: useLarge ? radius : 16.0, lineHeight: radius * 1.25, letterSpacing: tracking)
                 }
-            }
+
         }
         "##,
         Target::Swift,
@@ -4544,7 +4539,7 @@ fn top_level_helpers_called_from_reachable_class_static_functions_are_reachable(
         }
 
         app StaticFunctionReachability {
-            body { Text(SearchText.title("Songs")) }
+             Text(SearchText.title("Songs"))
         }
         "#,
         Target::Swift,
@@ -4565,11 +4560,11 @@ fn fast_lists_warn_when_collection_identity_is_only_positional() {
         r#"
         app UnkeyedRows {
             state messages: Array<String> = ["First", "Second"]
-            body {
+
                 FastList(messages) { message, index in
                     Text("\(index): \(message)")
         }
-        }
+
         }
         "#,
         Target::Swift,
@@ -4588,11 +4583,11 @@ fn fast_lists_warn_when_collection_identity_is_only_positional() {
         r#"
         app KeyedRows {
             state messages: Array<String> = ["First", "Second"]
-            body {
+
                 FastList(messages, key: .self) { message, index in
                     Text("\(index): \(message)")
         }
-        }
+
         }
         "#,
         Target::Swift,
@@ -4609,21 +4604,21 @@ fn fast_lists_warn_when_collection_identity_is_only_positional() {
 #[test]
 fn bottom_sheet_rejects_invalid_detents_and_removed_legacy_parameters() {
     for source in [
-        r#"app Empty { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: []) { Text("x") } } }"#,
-        r#"app Duplicate { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: [0.5, 0.5]) { Text("x") } } }"#,
-        r#"app Unsorted { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: [0.75, 0.5]) { Text("x") } } }"#,
-        r#"app Zero { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: [0.0]) { Text("x") } } }"#,
-        r#"app OutOfRange { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: [1.2]) { Text("x") } } }"#,
-        r#"app MissingInitial { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, detents: [0.25, 0.75], initialDetent: 0.5) { Text("x") } } }"#,
-        r#"app InitialOutOfRange { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, initialDetent: 1.2) { Text("x") } } }"#,
-        r#"app OldSnapPoints { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, snapPoints: [0.5]) { Text("x") } } }"#,
-        r#"app OldInitialSnapPoint { let sheetRef = ComponentRef<BottomSheet>() body { BottomSheet(ref: sheetRef, initialSnapPoint: 0.5) { Text("x") } } }"#,
-        r#"app OldSelectedSnapPoint { let sheetRef = ComponentRef<BottomSheet>() state point: Float64 = 0.5 body { BottomSheet(ref: sheetRef, selectedSnapPoint: point) { Text("x") } } }"#,
-        r#"app RemovedPresentHelper { state shown: Bool = false body { Button("Open") { BottomSheet.present(shown) } } }"#,
-        r#"app RemovedDismissHelper { state shown: Bool = true body { Button("Close") { BottomSheet.dismiss(shown) } } }"#,
-        r#"app RemovedSnapHelper { state point: Float64 = 0.5 body { Button("Expand") { BottomSheet.snapTo(point, 0.85) } } }"#,
-        r#"app SnapToUnknownState { body { Button("Snap") { BottomSheet.snapTo(missing, 0.5) } } }"#,
-        r#"app PresentWrongType { state point: Float64 = 0.5 body { Button("Open") { BottomSheet.present(point) } } }"#,
+        r#"app Empty { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: []) { Text("x") }  }"#,
+        r#"app Duplicate { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: [0.5, 0.5]) { Text("x") }  }"#,
+        r#"app Unsorted { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: [0.75, 0.5]) { Text("x") }  }"#,
+        r#"app Zero { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: [0.0]) { Text("x") }  }"#,
+        r#"app OutOfRange { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: [1.2]) { Text("x") }  }"#,
+        r#"app MissingInitial { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, detents: [0.25, 0.75], initialDetent: 0.5) { Text("x") }  }"#,
+        r#"app InitialOutOfRange { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, initialDetent: 1.2) { Text("x") }  }"#,
+        r#"app OldSnapPoints { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, snapPoints: [0.5]) { Text("x") }  }"#,
+        r#"app OldInitialSnapPoint { let sheetRef = ComponentRef<BottomSheet>()  BottomSheet(ref: sheetRef, initialSnapPoint: 0.5) { Text("x") }  }"#,
+        r#"app OldSelectedSnapPoint { let sheetRef = ComponentRef<BottomSheet>() state point: Float64 = 0.5  BottomSheet(ref: sheetRef, selectedSnapPoint: point) { Text("x") }  }"#,
+        r#"app RemovedPresentHelper { state shown: Bool = false  Button("Open") { BottomSheet.present(shown) }  }"#,
+        r#"app RemovedDismissHelper { state shown: Bool = true  Button("Close") { BottomSheet.dismiss(shown) }  }"#,
+        r#"app RemovedSnapHelper { state point: Float64 = 0.5  Button("Expand") { BottomSheet.snapTo(point, 0.85) }  }"#,
+        r#"app SnapToUnknownState {  Button("Snap") { BottomSheet.snapTo(missing, 0.5) }  }"#,
+        r#"app PresentWrongType { state point: Float64 = 0.5  Button("Open") { BottomSheet.present(point) }  }"#,
     ] {
         assert!(
             compile(source).is_err(),
@@ -4638,7 +4633,7 @@ fn network_online_property_lowers_to_a_typed_synchronous_core_call() {
         r#"
         app Connectivity {
             state connected: Bool = Network.isOnline
-            body { Text(connected ? "Online" : "Offline") }
+             Text(connected ? "Online" : "Offline")
         }
         "#,
     )
@@ -4669,11 +4664,11 @@ fn network_status_subscription_lowers_a_typed_boolean_callback() {
         r#"
         app Connectivity {
             state connected: Bool = false
-            body {
+
                 Button("Watch") {
                     Network.onStatusChange { online -> connected = online }
         }
-        }
+
         }
         "#,
     )
@@ -4702,9 +4697,9 @@ fn multipart_upload_lowers_to_an_async_typed_network_call() {
         r#"
         app MultipartUpload {
             state statusCode: Int32 = 0
-            body {
+
                 Text("Ready")
-                OnAppear async {
+                onAppear async {
                     try {
                         statusCode = (await Network.upload(
                             url: "https://api.example.com/receipts",
@@ -4718,7 +4713,7 @@ fn multipart_upload_lowers_to_an_async_typed_network_call() {
                         )).statusCode
         } catch { }
         }
-        }
+
         }
         "#,
     )
@@ -4768,11 +4763,11 @@ fn haptics_calls_lower_to_validated_typed_core_calls() {
     let module = compile(
         r#"
         app HapticsExample {
-            body {
+
                 Button("Tap") { Haptics.impact(style: Heavy) }
                 Button("Done") { Haptics.notification(kind: Success) }
                 Button("Select") { Haptics.selection() }
-        }
+
         }
         "#,
     )
@@ -4812,7 +4807,7 @@ fn haptics_reject_unknown_feedback_style() {
     let error = compile(
         r#"
         app InvalidHaptics {
-            body { Button("Tap") { Haptics.impact(style: Soft) } }
+             Button("Tap") { Haptics.impact(style: Soft) }
         }
         "#,
     )
@@ -4827,9 +4822,9 @@ fn text_input_rejects_unsupported_option_names() {
         r#"
         app InvalidKeyboardOptions {
             state text: String = ""
-            body {
+
                 TextInput(value: text, placeholder: "Text", keyboard: Email) { }
-        }
+
         }
         "#,
     )
@@ -4846,14 +4841,14 @@ fn string_add_concatenates_and_folds_literals() {
             state greeting: String = "Nexa"
             state entries: Array<Int32> = [1, 2]
 
-            body {
+
                 Text(title)
                 Text(entries.count)
                 Text(entries.isEmpty)
                 Button("Append") {
                     greeting += " 1.0"
         }
-        }
+
         }
         "#,
     )
@@ -4912,14 +4907,14 @@ fn array_utilities_lower_to_typed_collection_ir() {
         app ArrayUtilities {
             state values: Array<Int32> = [10, 20, 30, 40]
 
-            body {
+
                 Text(values.random() ?? 0)
                 Text(values.first() ?? 0)
                 Text(values.last() ?? 0)
                 Text(values.shuffled().count)
                 Text(values.reverse().count)
                 Text(values.slice(1..<3).count)
-        }
+
         }
         "#,
     )
@@ -5004,11 +4999,11 @@ fn conditional_expressions_infer_shared_and_optional_branch_types() {
                 return if enabled { "ready" } else { null }
         }
 
-            body {
+
                 Text(if enabled { "ready" } else { "waiting" })
                 Text(enabled ? "on" : "off")
                 Text(selected(enabled) ?? "unavailable")
-        }
+
         }
         "#,
     )
@@ -5061,7 +5056,7 @@ fn constant_conditional_expressions_fold_to_the_selected_branch() {
         r#"
         app FoldConditional {
             state label: String = if true { "ready" } else { "unreachable" }
-            body { Text(label) }
+             Text(label)
         }
         "#,
     )
@@ -5080,9 +5075,9 @@ fn text_style_arguments_lower_to_native_text_style_fields() {
     let module = compile(
         r#"
         app TextStyles {
-            body {
+
                 Text("Hi", fontSize: 18, fontWeight: Bold, padding: 12, italic: true, underline: true, fontDesign: Rounded)
-        }
+
         }
         "#,
     )
@@ -5108,9 +5103,9 @@ fn text_emphasis_properties_accept_boolean_expressions_on_both_backends() {
         r##"
         app DynamicTextEmphasis {
             state emphasized: Bool = true
-            body {
+
                 Text("Important", italic: emphasized, underline: !emphasized, strikethrough: emphasized)
-            }
+
         }
         "##,
     )
@@ -5154,11 +5149,11 @@ fn text_font_family_uses_theme_default_and_static_overrides() {
                 fontFamily Default: "Gilroy-Regular"
                 fontFamily Mazicon: "Mazicon"
         }
-            body {
+
                 Text("Title")
                 Text("Icon", fontFamily: Theme.Mazicon)
                 Text("Override", fontFamily: "NotoSans")
-        }
+
         }
         "#,
     )
@@ -5180,7 +5175,7 @@ fn text_font_family_uses_theme_default_and_static_overrides() {
     let invalid = compile(
         r#"
         app InvalidFontFamily {
-            body { Text("Dynamic", fontFamily: userFont) }
+             Text("Dynamic", fontFamily: userFont)
         }
         "#,
     )
@@ -5197,11 +5192,11 @@ fn semantic_text_font_roles_lower_and_validate() {
     let module = compile(
         r#"
         app SemanticTextRoles {
-            body {
+
                 Text("Task description", fontStyle: Subheadline)
                 Text("Due tomorrow", fontStyle: Caption)
                 Text("Code", fontDesign: Monospaced)
-        }
+
         }
         "#,
     )
@@ -5226,7 +5221,7 @@ fn semantic_text_font_roles_lower_and_validate() {
     let invalid = compile(
         r#"
         app InvalidTextRole {
-            body { Text("Task", fontStyle: Display) }
+             Text("Task", fontStyle: Display)
         }
         "#,
     )
@@ -5236,7 +5231,7 @@ fn semantic_text_font_roles_lower_and_validate() {
     let invalid_design = compile(
         r#"
         app InvalidTextDesign {
-            body { Text("Task", fontDesign: Display) }
+             Text("Task", fontDesign: Display)
         }
         "#,
     )
@@ -5255,13 +5250,13 @@ fn theme_font_style_overrides_shared_text_role_metrics() {
                 fontStyle Caption(weight: Medium)
                 fontStyle Body(family: "BodyText")
         }
-            body {
+
                 Text("Task title", fontStyle: Headline)
                 Text("Due tomorrow", fontStyle: Caption)
                 Text("Task details", fontStyle: Body)
                 Text("Explicit overrides", fontStyle: Headline, fontSize: 25, fontWeight: Normal, fontFamily: "NotoSans")
                 Text("Plain text")
-        }
+
         }
         "#,
     )
@@ -5330,7 +5325,7 @@ fn theme_font_style_overrides_shared_text_role_metrics() {
         ),
     ] {
         let source = format!(
-            "app InvalidTypography {{ theme {{ {theme_token} }} body {{ Text(\"Label\", fontStyle: Body) }} }}"
+            "app InvalidTypography {{ theme {{ {theme_token} }}  Text(\"Label\", fontStyle: Body)  }}"
         );
         let error =
             compile(&source).expect_err("invalid fontStyle theme values should be rejected");
@@ -5346,7 +5341,7 @@ fn visual_style_arguments_lower_to_validated_static_effects() {
     let module = compile(
         r##"
         app VisualEffects {
-            body {
+
                 Column(
                     opacity: 0.8,
                     scale: 1.1,
@@ -5359,7 +5354,7 @@ fn visual_style_arguments_lower_to_validated_static_effects() {
                 ) {
                     Text("Card", scale: 0.95, clip: Rounded(5))
         }
-        }
+
         }
         "##,
     )
@@ -5404,7 +5399,7 @@ fn view_scale_accepts_animated_numeric_state() {
         app AnimatedScale {
             state zoom: Float64 = 1.0
 
-            body {
+
                 Column(scale: zoom) {
                     Text("Bookmark")
         }
@@ -5413,7 +5408,7 @@ fn view_scale_accepts_animated_numeric_state() {
                         zoom = 0.5
         }
         }
-        }
+
         }
         "#,
     )
@@ -5436,7 +5431,7 @@ fn vertical_view_scale_accepts_animated_numeric_state() {
         app AnimatedVerticalScale {
             state squash: Float64 = 1.0
 
-            body {
+
                 Row(scaleY: squash) {
                     Text("Shuffle", scaleY: squash)
         }
@@ -5445,7 +5440,7 @@ fn vertical_view_scale_accepts_animated_numeric_state() {
                         squash = 0.0
         }
         }
-        }
+
         }
         "#,
     )
@@ -5489,7 +5484,7 @@ fn visual_styles_are_rejected_as_dot_modifiers() {
         ("Column { Text(\"Hi\") }", ".clip(shape: Rounded(12))"),
         ("Column { Text(\"Hi\") }", ".zIndex(1)"),
     ] {
-        let source = format!("app Invalid {{ body {{ {component}{modifier} }} }}");
+        let source = format!("app Invalid {{  {component}{modifier}  }}");
         let error = compile(&source).expect_err("visual styles must use component arguments");
         assert!(error.to_string().contains("unknown"), "{error}");
     }
@@ -5499,11 +5494,11 @@ fn visual_styles_are_rejected_as_dot_modifiers() {
 fn spring_animation_lowers_custom_physics_and_rejects_nonpositive_values() {
     let module = compile(
         r#"app SpringAnimation {
-            body {
+
                 Column(animation: Spring(response: 0.35, damping: 0.8)) {
                     Text("animated")
         }
-        }
+
         }"#,
     )
     .expect("valid spring options should compile");
@@ -5522,9 +5517,8 @@ fn spring_animation_lowers_custom_physics_and_rejects_nonpositive_values() {
         "Spring(response: 0, damping: 0.8)",
         "Spring(response: 0.35, damping: -0.1)",
     ] {
-        let source = format!(
-            "app InvalidSpring {{ body {{ Column(animation: {animation}) {{ Text(\"x\") }} }} }}"
-        );
+        let source =
+            format!("app InvalidSpring {{  Column(animation: {animation}) {{ Text(\"x\") }}  }}");
         let error = compile(&source).expect_err("nonpositive spring parameters should fail");
         assert!(error.to_string().contains("must be greater than zero"));
     }
@@ -5535,7 +5529,7 @@ fn tween_animation_keeps_duration_and_curve_in_both_native_backends() {
     let module = compile(
         r#"app TweenAnimation {
             state progress: Float64 = 0.0
-            body {
+
                 Column(animation: Tween(duration: 0.42, easing: EaseOut)) {
                     Button("Animate") {
                         withAnimation(Tween(duration: 0.18, easing: EaseInOut)) {
@@ -5544,7 +5538,7 @@ fn tween_animation_keeps_duration_and_curve_in_both_native_backends() {
         }
                     ProgressBar(progress: progress)
         }
-        }
+
         }"#,
     )
     .expect("duration and easing options should compile");
@@ -5614,7 +5608,7 @@ fn tween_animation_keeps_duration_and_curve_in_both_native_backends() {
         ),
     ] {
         let source = format!(
-            "app TimedCurve {{ body {{ Column(animation: Tween(duration: 0.24, easing: {easing})) {{ Text(\"x\") }} }} }}"
+            "app TimedCurve {{  Column(animation: Tween(duration: 0.24, easing: {easing})) {{ Text(\"x\") }}  }}"
         );
         let module = compile(&source).expect("each supported easing curve should compile");
         assert!(
@@ -5633,7 +5627,7 @@ fn tween_animation_keeps_duration_and_curve_in_both_native_backends() {
 
     let default_tween = compile(
         r#"app DefaultTween {
-            body { Column(animation: Tween(duration: 0.24)) { Text("x") } }
+             Column(animation: Tween(duration: 0.24)) { Text("x") }
         }"#,
     )
     .expect("Tween should default to EaseInOut");
@@ -5657,9 +5651,8 @@ fn tween_animation_keeps_duration_and_curve_in_both_native_backends() {
         "Tween(duration: 0.3, easing: CubicBezier(-0.1, 0, 0.2, 1))",
         "Tween(duration: 0.3, easing: CubicBezier(0.1, 0, 1.1, 1))",
     ] {
-        let source = format!(
-            "app InvalidTween {{ body {{ Column(animation: {animation}) {{ Text(\"x\") }} }} }}"
-        );
+        let source =
+            format!("app InvalidTween {{  Column(animation: {animation}) {{ Text(\"x\") }}  }}");
         assert!(
             compile(&source).is_err(),
             "invalid animation compiled: {animation}"
@@ -5672,7 +5665,7 @@ fn custom_cubic_bezier_and_delay_map_to_native_animation_apis() {
     let module = compile(
         r#"app CustomAnimation {
             state progress: Float64 = 0.0
-            body {
+
                 Button("Animate") {
                     withAnimation(Tween(
                         duration: 0.24,
@@ -5683,7 +5676,7 @@ fn custom_cubic_bezier_and_delay_map_to_native_animation_apis() {
         }
         }
                 ProgressBar(progress: progress)
-        }
+
         }"#,
     )
     .expect("custom native easing and delay should compile");
@@ -5704,14 +5697,14 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     let module = compile(
         r#"app ImperativeAnimation {
             state progress: Float64 = 0.0
-            body {
+
                 Button("Animate") {
                     withAnimation(Spring(response: 0.35, damping: 0.8)) {
                         progress = 1.0
         }
         }
                 ProgressBar(progress: progress)
-        }
+
         }"#,
     )
     .expect("float state assignments should support imperative animation");
@@ -5746,11 +5739,11 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     let integer = compile(
         r#"app InvalidAnimation {
             state count: Int32 = 0
-            body {
+
                 Button("Animate") {
                     withAnimation(EaseIn) { count = 1 }
         }
-        }
+
         }"#,
     )
     .expect_err("integer state animation has no equivalent Compose animation mapping");
@@ -5763,11 +5756,11 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     let collection = compile(
         r#"app AnimatedCollection {
             state tasks: Array<Int32> = []
-            body {
+
                 Button("Add") {
                     withAnimation(Spring(response: 0.35, damping: 0.8)) { tasks = [1] }
         }
-        }
+
         }"#,
     )
     .expect_err("collection updates must not silently ignore a custom animation spec");
@@ -5780,11 +5773,11 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     let collection_mutation = compile(
         r#"app AnimatedCollectionMutation {
             state tasks: Array<Int32> = []
-            body {
+
                 Button("Add") {
                     withAnimation(Spring(response: 0.35, damping: 0.8)) { tasks.append(1) }
         }
-        }
+
         }"#,
     )
     .expect_err("collection mutations must not silently ignore a custom animation spec");
@@ -5797,11 +5790,11 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     let unobserved = compile(
         r#"app UnobservedAnimation {
             state progress: Float64 = 0.0
-            body {
+
                 Button("Complete") {
                     withAnimation(EaseIn) { progress = 1.0 }
         }
-        }
+
         }"#,
     )
     .expect("unobserved float state updates should still compile");
@@ -5818,11 +5811,11 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     let empty = compile(
         r#"app EmptyAnimation {
             state progress: Float64 = 0.0
-            body {
+
                 Button("Animate") {
                     withAnimation(EaseIn) { }
         }
-        }
+
         }"#,
     )
     .expect_err("empty animation blocks should be rejected");
@@ -5835,14 +5828,14 @@ fn imperative_animation_is_typed_scoped_and_marks_presentation_reads() {
     let side_effect = compile(
         r#"app AnimationSideEffect {
             state progress: Float64 = 0.0
-            body {
+
                 Button("Animate") {
                     withAnimation(EaseIn) {
                         Log.info(message: "not an animated state update")
                         progress = 1.0
         }
         }
-        }
+
         }"#,
     )
     .expect_err("unrelated side effects should not be hidden in animation blocks");
@@ -5859,13 +5852,13 @@ fn conditional_transitions_lower_to_typed_ir() {
     let module = compile(
         r#"app ConditionalTransitions {
             state visible = false
-            body {
+
                 if visible { Text("shown") }.transition(.fade, animation: Tween(duration: 0.24, delay: 0.04, easing: EaseOut))
                 when visible {
                     true: { Text("yes") }
                     else: { Text("no") }
         }.transition(.scale)
-        }
+
         }"#,
     )
     .expect("conditional transition declarations should compile");
@@ -5913,12 +5906,12 @@ fn when_allows_missing_else_only_for_exhaustive_closed_values() {
         r#"app ExhaustiveEnumWhen {
             enum DeliveryStatus { Pending, Shipped }
             state status: DeliveryStatus = DeliveryStatus.Pending
-            body {
+
                 when status {
                     DeliveryStatus.Pending: { Text("Preparing") }
                     DeliveryStatus.Shipped: { Text("On the way") }
         }
-        }
+
         }"#,
     )
     .expect("all declared enum cases should make the when exhaustive");
@@ -5927,12 +5920,12 @@ fn when_allows_missing_else_only_for_exhaustive_closed_values() {
     let bool_match = compile(
         r#"app ExhaustiveBoolWhen {
             state isReady = false
-            body {
+
                 when isReady {
                     true: { Text("Ready") }
                     false: { Text("Waiting") }
         }
-        }
+
         }"#,
     )
     .expect("true and false should make a boolean when exhaustive");
@@ -5942,11 +5935,11 @@ fn when_allows_missing_else_only_for_exhaustive_closed_values() {
         r#"app PartialEnumWhen {
             enum DeliveryStatus { Pending, Shipped }
             state status: DeliveryStatus = DeliveryStatus.Pending
-            body {
+
                 when status {
                     DeliveryStatus.Pending: { Text("Preparing") }
         }
-        }
+
         }"#,
     )
     .expect_err("a partial enum match needs an explicit fallback");
@@ -5959,7 +5952,7 @@ fn when_allows_missing_else_only_for_exhaustive_closed_values() {
     let string_match = compile(
         r#"app OpenStringWhen {
             state status: String = "pending"
-            body { when status { "pending": { Text("Preparing") } } }
+             when status { "pending": { Text("Preparing") } }
         }"#,
     )
     .expect_err("strings have an open value set and need a fallback");
@@ -5975,7 +5968,7 @@ fn pressable_drag_bindings_are_typed_and_validated() {
     let module = compile(
         r#"app Drag {
             state total: Float64 = 0.0
-            body {
+
                 Pressable() {
                     Text("Drag")
         }.onTap {
@@ -5983,7 +5976,7 @@ fn pressable_drag_bindings_are_typed_and_validated() {
         }.onDrag { translationX, translationY, velocityX, velocityY ->
                     total = velocityX
         }
-        }
+
         }"#,
     )
     .expect("drag bindings should compile as immutable Float64 values");
@@ -6013,7 +6006,7 @@ fn pressable_drag_bindings_are_typed_and_validated() {
         ("x, x, vx, vy", "binds `x` more than once"),
     ] {
         let source = format!(
-            "app Invalid {{ body {{ Pressable() {{ Text(\"Drag\") }}.onTap {{ }}.onDrag {{ {parameters} -> }} }} }}"
+            "app Invalid {{  Pressable() {{ Text(\"Drag\") }}.onTap {{ }}.onDrag {{ {parameters} -> }}  }}"
         );
         let error = compile(&source).expect_err("invalid drag bindings should be rejected");
         assert!(error.to_string().contains(expected), "{error}");
@@ -6022,9 +6015,9 @@ fn pressable_drag_bindings_are_typed_and_validated() {
     let shadow_error = compile(
         r#"app Invalid {
             state x: Float64 = 0.0
-            body {
+
                 Pressable() { Text("Drag") }.onTap { }.onDrag { x, y, vx, vy -> }
-        }
+
         }"#,
     )
     .expect_err("drag bindings must not shadow app values");
@@ -6039,14 +6032,14 @@ fn pressable_drag_bindings_are_typed_and_validated() {
 fn pressable_context_menu_lowers_native_button_actions() {
     let module = compile(
         r#"app ContextMenu {
-            body {
+
                 Pressable() { Text("Row") }
                     .onTap { }
                     .contextMenu {
                         Button("Edit") { }
                         Button("Delete", icon: Icons.system.delete) { }
         }
-        }
+
         }"#,
     )
     .expect("context menu buttons should lower as typed native button nodes");
@@ -6063,11 +6056,11 @@ fn pressable_context_menu_lowers_native_button_actions() {
 
     let error = compile(
         r#"app InvalidContextMenu {
-            body {
+
                 Pressable() { Text("Row") }
                     .onTap { }
                     .contextMenu { Text("Not an action") }
-        }
+
         }"#,
     )
     .expect_err("context menus should reject non-action nodes");
@@ -6097,11 +6090,11 @@ fn pressable_pinch_bindings_are_typed_and_validated() {
     let module = compile(
         r#"app Pinch {
             state zoom: Float64 = 1.0
-            body {
+
                 Pressable() { Text("Pinch") }
                     .onTap { }
                     .onPinch { scaleFactor -> zoom = zoom * scaleFactor }
-        }
+
         }"#,
     )
     .expect("pinch scale delta should be an immutable Float64 binding");
@@ -6132,7 +6125,7 @@ fn pressable_pinch_bindings_are_typed_and_validated() {
         ("scaleFactor, extra ->", "requires one binding"),
     ] {
         let source = format!(
-            "app Invalid {{ state zoom: Float64 = 0.0 body {{ Pressable() {{ Text(\"Pinch\") }}.onTap {{ }}.onPinch {{ {handler} }} }} }}"
+            "app Invalid {{ state zoom: Float64 = 0.0  Pressable() {{ Text(\"Pinch\") }}.onTap {{ }}.onPinch {{ {handler} }}  }}"
         );
         let error = compile(&source).expect_err("invalid pinch bindings should be rejected");
         assert!(error.to_string().contains(expected), "{error}");
@@ -6141,9 +6134,9 @@ fn pressable_pinch_bindings_are_typed_and_validated() {
     let shadow_error = compile(
         r#"app Invalid {
             state scaleFactor: Float64 = 1.0
-            body {
+
                 Pressable() { Text("Pinch") }.onTap { }.onPinch { scaleFactor -> }
-        }
+
         }"#,
     )
     .expect_err("pinch callback bindings must not shadow app values");
@@ -6174,11 +6167,11 @@ fn pressable_long_press_duration_is_typed_and_tap_uses_its_canonical_name() {
         r#"app LongPress {
             state holds: Int32 = 0
             state duration: Int32 = 650
-            body {
+
                 Pressable() { Text("Hold") }
                     .onTap { holds = holds + 1 }
                     .onLongPress(durationMs: duration) { holds = holds + 1 }
-        }
+
         }"#,
     )
     .expect("typed duration and canonical tap handler should compile");
@@ -6201,7 +6194,7 @@ fn pressable_long_press_duration_is_typed_and_tap_uses_its_canonical_name() {
 
     for duration in ["\"slow\"", "true"] {
         let source = format!(
-            "app Invalid {{ body {{ Pressable() {{ Text(\"Hold\") }}.onTap {{ }}.onLongPress(durationMs: {duration}) {{ }} }} }}"
+            "app Invalid {{  Pressable() {{ Text(\"Hold\") }}.onTap {{ }}.onLongPress(durationMs: {duration}) {{ }}  }}"
         );
         let error = compile(&source).expect_err("long-press duration must have type Int32");
         assert!(error.to_string().contains("expected Int32"), "{error}");
@@ -6209,9 +6202,9 @@ fn pressable_long_press_duration_is_typed_and_tap_uses_its_canonical_name() {
 
     let duplicate_tap = compile(
         r#"app Invalid {
-            body {
+
                 Pressable() { Text("Tap") }.onTap { }.onTap { }
-        }
+
         }"#,
     )
     .expect_err("a Pressable cannot install the same tap callback twice");
@@ -6239,7 +6232,7 @@ fn visual_modifiers_reject_invalid_ranges_and_shapes() {
             "outside the range of Int32",
         ),
     ] {
-        let source = format!("app Invalid {{ body {{ {body} }} }}");
+        let source = format!("app Invalid {{  {body}  }}");
         let error = compile(&source).expect_err("invalid visual style arguments should fail");
         assert!(error.to_string().contains(expected), "{error}");
     }
@@ -6250,15 +6243,15 @@ fn accessibility_options_lower_on_builtins_and_custom_components() {
     let module = compile(
         r#"
         component Caption(title: String) {
-            body { Text(title) }
+             Text(title)
         }
 
         app AccessibilityOptions {
-            body {
+
                 Text("Continue", accessibilityLabel: "Continue action", accessibilityHint: "Opens the next screen", accessibilityValue: "Ready", accessibilityRole: Button)
                 Image(asset: "brand.png", description: "Brand", accessibilityLabel: "Brand mark", accessibilityRole: Image)
                 Caption(title: "Profile", accessibilityLabel: "Profile heading", accessibilityRole: Header)
-        }
+
         }
         "#,
     )
@@ -6325,7 +6318,7 @@ fn accessibility_options_require_a_valid_nonempty_label_and_role() {
             "unknown component `Accessibility`",
         ),
     ] {
-        let source = format!("app Invalid {{ body {{ {node} }} }}");
+        let source = format!("app Invalid {{  {node}  }}");
         let error = compile(&source).expect_err("invalid accessibility source should fail");
         assert!(error.to_string().contains(expected), "{error}");
     }
@@ -6336,10 +6329,10 @@ fn image_shared_element_modifier_lowers_a_typed_string_identifier() {
     let module = compile(
         r#"
         app SharedImage {
-            body {
+
                 Image(asset: "hero.png", description: "Hero")
                     .sharedElement(id: "product-hero")
-        }
+
         }
         "#,
     )
@@ -6359,9 +6352,9 @@ fn image_max_height_lowers_to_a_bounded_native_dimension() {
     let module = compile(
         r#"
         app CommentPhoto {
-            body {
+
                 Image(file: "file:///photo.jpg", description: "Comment image", maxHeight: 200)
-        }
+
         }
         "#,
     )
@@ -6381,9 +6374,9 @@ fn image_fill_max_size_lowers_to_shared_image_sizing() {
     let module = compile(
         r#"
         app FullPagePoster {
-            body {
+
                 Image(asset: "video_poster.png", description: "Video poster", fit: Fill, width: Fill, height: Fill)
-        }
+
         }
         "#,
     )
@@ -6405,9 +6398,9 @@ fn image_loading_indicator_is_opt_in_and_remote_or_file_only() {
     let default_module = compile(
         r#"
         app DefaultImageLoading {
-            body {
+
                 Image(url: "https://example.test/image.png", description: "Remote image")
-        }
+
         }
         "#,
     )
@@ -6423,9 +6416,9 @@ fn image_loading_indicator_is_opt_in_and_remote_or_file_only() {
     let enabled_module = compile(
         r#"
         app ExplicitImageLoading {
-            body {
+
                 Image(file: "file:///tmp/image.png", description: "Local image", showLoadingIndicator: true)
-        }
+
         }
         "#,
     )
@@ -6441,9 +6434,9 @@ fn image_loading_indicator_is_opt_in_and_remote_or_file_only() {
     let asset_error = compile(
         r#"
         app InvalidAssetLoading {
-            body {
+
                 Image(asset: "logo.png", description: "Logo", showLoadingIndicator: true)
-        }
+
         }
         "#,
     )
@@ -6460,9 +6453,9 @@ fn image_requires_extension_and_supports_gif_auto_replay() {
     let missing_ext = compile(
         r#"
         app MissingExt {
-            body {
+
                 Image(asset: "hero", description: "Hero")
-            }
+
         }
         "#,
     )
@@ -6472,9 +6465,9 @@ fn image_requires_extension_and_supports_gif_auto_replay() {
     let gif_module = compile(
         r#"
         app AnimatedGif {
-            body {
+
                 Image(asset: "loader.gif", description: "Loader", autoReplay: false)
-            }
+
         }
         "#,
     )
@@ -6496,9 +6489,9 @@ fn slider_lowers_a_mutable_float64_binding_and_static_range() {
         app VolumeControl {
             state volume: Float64 = 0.5
 
-            body {
+
                 Slider(value: volume, min: 0.0, max: 1.0, step: 0.1)
-        }
+
         }
         "#,
     )
@@ -6519,9 +6512,9 @@ fn slider_lowers_a_mutable_float64_binding_and_static_range() {
         r#"
         app SignedSlider {
             state balance: Float64 = 0.0
-            body {
+
                 Slider(value: balance, min: -1.0, max: 1.0, step: 0.5)
-        }
+
         }
         "#,
     )
@@ -6537,9 +6530,9 @@ fn slider_lowers_a_mutable_float64_binding_and_static_range() {
         r#"
         app InvalidSlider {
             state volume: Float64 = 0.5
-            body {
+
                 Slider(value: volume, min: 0.0, max: 1.0, step: 0.3)
-        }
+
         }
         "#,
     );
@@ -6555,11 +6548,11 @@ fn slider_accepts_a_dynamic_range_and_typed_user_events() {
             state duration: Float64 = 185.0
             state isSeeking: Bool = false
 
-            body {
+
                 Slider(value: position, min: 0.0, max: duration, step: 0.0)
                     .onChange { seconds -> position = seconds }
                     .onEditingChanged { editing -> isSeeking = editing }
-        }
+
         }
         "#,
     )
@@ -6607,10 +6600,10 @@ fn progress_controls_lower_float64_expressions() {
             state progress: Float64 = 0.5
             state tint: String = "#2563EB"
             state wave: Bool = true
-            body {
+
                 ProgressBar(progress: progress)
                 ProgressRing(progress: progress + 0.1, tint: tint, trackColor: "#DBEAFE", size: 48, thickness: 5, androidWave: wave)
-        }
+
         }
         "##,
     )
@@ -6656,10 +6649,10 @@ fn progress_metrics_accept_typed_runtime_expressions_on_both_backends() {
         app DynamicProgressMetrics {
             state active: Bool = true
             state metric: Float64 = 18.0
-            body {
+
                 ProgressBar(thickness: metric, cornerRadius: active ? metric / 2 : 3)
                 ProgressRing(size: metric * 2, thickness: active ? 5 : 2)
-            }
+
         }
         "##,
     )
@@ -6719,7 +6712,7 @@ fn progress_metrics_reject_non_numeric_expressions() {
         r##"
         app InvalidProgressMetrics {
             state label: String = "large"
-            body { ProgressRing(size: label) }
+             ProgressRing(size: label)
         }
         "##,
     )
@@ -6736,7 +6729,7 @@ fn divider_thickness_accepts_a_typed_runtime_expression() {
         r##"
         app DynamicDividerThickness {
             state thickness: Float64 = 2.0
-            body { Divider(color: "#4682B4", thickness: thickness) }
+             Divider(color: "#4682B4", thickness: thickness)
         }
         "##,
     )
@@ -6758,7 +6751,7 @@ fn divider_thickness_accepts_a_typed_runtime_expression() {
 
 #[test]
 fn progress_controls_reject_the_old_snake_case_option_name() {
-    let error = compile("app OldProgressOption { body { ProgressRing(android_wave: true) } }")
+    let error = compile("app OldProgressOption {  ProgressRing(android_wave: true)  }")
         .expect_err("the component catalog has one canonical camelCase option");
     assert!(
         error.to_string().contains("unknown option `android_wave`"),
@@ -6769,21 +6762,20 @@ fn progress_controls_reject_the_old_snake_case_option_name() {
 #[test]
 fn progress_ring_rejects_negative_dimensions() {
     for dimension in ["size: -1", "thickness: -1"] {
-        let source = format!(
-            "app InvalidProgressRing {{ body {{ ProgressRing(progress: 0.5, {dimension}) }} }}"
-        );
+        let source =
+            format!("app InvalidProgressRing {{  ProgressRing(progress: 0.5, {dimension})  }}");
         let error = compile(&source).expect_err("negative ring dimensions must be rejected");
         assert!(error.to_string().contains("non-negative"), "{error}");
     }
 
-    let error = compile("app InvalidProgressRingWave { body { ProgressRing(androidWave: 1) } }")
+    let error = compile("app InvalidProgressRingWave {  ProgressRing(androidWave: 1)  }")
         .expect_err("androidWave must be a Bool");
     assert!(error.to_string().contains("Bool"), "{error}");
 }
 
 #[test]
 fn omitted_progress_compiles_to_native_indeterminate_indicators() {
-    let module = compile("app LoadingState { body { ProgressBar() } }")
+    let module = compile("app LoadingState {  ProgressBar()  }")
         .expect("ProgressBar without a value should use indeterminate mode");
     assert!(matches!(
         module.body.first(),
@@ -6808,7 +6800,7 @@ fn omitted_progress_compiles_to_native_indeterminate_indicators() {
     ));
     assert!(kotlin.contains("if (normalizedProgress == null) {\n        androidx.compose.material3.LinearProgressIndicator("));
 
-    let ring_module = compile("app LoadingRing { body { ProgressRing() } }")
+    let ring_module = compile("app LoadingRing {  ProgressRing()  }")
         .expect("ProgressRing without a value should use indeterminate mode");
     assert!(matches!(
         ring_module.body.first(),
@@ -6840,7 +6832,7 @@ fn progress_bar_style_is_typed_and_reaches_both_native_backends() {
             state hint: String = "Shows task completion"
             state value: String = "45 percent"
             state wave: Bool = true
-            body {
+
                 ProgressBar(
                     progress: progress,
                     tint: fill,
@@ -6853,7 +6845,7 @@ fn progress_bar_style_is_typed_and_reaches_both_native_backends() {
                     accessibilityRole: None,
                     androidWave: wave
                 )
-        }
+
         }
         "##,
     )
@@ -6913,16 +6905,14 @@ fn progress_bar_style_is_typed_and_reaches_both_native_backends() {
         nexa_backend_kotlin::KotlinBackend.generate_with_project_features(&module);
     assert!(project_features.uses_wavy_progress_bar);
 
-    let invalid_wave = compile(
-        r#"app InvalidProgressWave { body { ProgressBar(progress: 0.5, androidWave: "yes") } }"#,
-    )
-    .expect_err("androidWave must be a typed Boolean expression");
+    let invalid_wave =
+        compile(r#"app InvalidProgressWave {  ProgressBar(progress: 0.5, androidWave: "yes")  }"#)
+            .expect_err("androidWave must be a typed Boolean expression");
     assert!(invalid_wave.to_string().contains("Bool"), "{invalid_wave}");
 
     for dimension in ["thickness: -1", "cornerRadius: -1"] {
-        let source = format!(
-            "app InvalidProgressStyle {{ body {{ ProgressBar(progress: 0.5, {dimension}) }} }}"
-        );
+        let source =
+            format!("app InvalidProgressStyle {{  ProgressBar(progress: 0.5, {dimension})  }}");
         let error = compile(&source).expect_err("negative visual dimensions must be rejected");
         assert!(error.to_string().contains("non-negative"), "{error}");
     }
@@ -6936,9 +6926,9 @@ fn segmented_control_lowers_a_string_array_and_mutable_string_binding() {
             state filters: Array<String> = ["All", "Open", "Closed"]
             state selectedFilter: String = "All"
 
-            body {
+
                 SegmentedControl(items: filters, selected: selectedFilter)
-        }
+
         }
         "#,
     )
@@ -6959,13 +6949,13 @@ fn segmented_control_lowers_a_string_array_and_mutable_string_binding() {
         app AnimatedFilters {
             state filters: Array<String> = ["All", "Open"]
             state selectedFilter: String = "All"
-            body {
+
                 SegmentedControl(
                     items: filters,
                     selected: selectedFilter,
                     animation: Tween(duration: 0.24, easing: EaseOut)
                 )
-        }
+
         }
         "#,
     )
@@ -6997,9 +6987,9 @@ fn segmented_control_lowers_a_string_array_and_mutable_string_binding() {
         app InvalidFilters {
             let filters: Array<Int32> = [1, 2]
             state selectedFilter: String = "All"
-            body {
+
                 SegmentedControl(items: filters, selected: selectedFilter)
-        }
+
         }
         "#,
     );
@@ -7014,7 +7004,7 @@ fn segmented_control_visual_parameters_reach_both_native_backends_and_dev_ir() {
             state choices: Array<String> = ["Day", "Week", "Month"]
             state selected: String = "Day"
             state selectedFill: String = "#FFFFFF"
-            body {
+
                 SegmentedControl(
                     items: choices,
                     selected: selected,
@@ -7029,7 +7019,7 @@ fn segmented_control_visual_parameters_reach_both_native_backends_and_dev_ir() {
                     borderColor: selectedFill,
                     borderWidth: 1
                 )
-        }
+
         }
         "##,
     )
@@ -7111,7 +7101,7 @@ fn segmented_control_visual_parameters_reach_both_native_backends_and_dev_ir() {
 fn segmented_control_rejects_negative_visual_dimensions() {
     for argument in ["height: -1", "cornerRadius: -1", "borderWidth: -1"] {
         let source = format!(
-            "app InvalidSegments {{ state selected: String = \"Day\" body {{ SegmentedControl(items: [\"Day\"], selected: selected, {argument}) }} }}"
+            "app InvalidSegments {{ state selected: String = \"Day\"  SegmentedControl(items: [\"Day\"], selected: selected, {argument})  }}"
         );
         assert!(compile(&source).is_err(), "should reject {argument}");
     }
@@ -7125,9 +7115,9 @@ fn picker_lowers_a_string_array_and_mutable_string_binding() {
             state sizes: Array<String> = ["Small", "Medium", "Large"]
             state selectedSize: String = "Medium"
 
-            body {
+
                 Picker(items: sizes, selected: selectedSize)
-        }
+
         }
         "#,
     )
@@ -7148,9 +7138,9 @@ fn picker_lowers_a_string_array_and_mutable_string_binding() {
         app InvalidPicker {
             let sizes: Array<Int32> = [1, 2]
             state selectedSize: String = "Medium"
-            body {
+
                 Picker(items: sizes, selected: selectedSize)
-        }
+
         }
         "#,
     );
@@ -7166,9 +7156,9 @@ fn picker_tint_lowers_a_runtime_color_expression() {
             state selected: String = "High"
             state priorityTint: String = "#FF9500"
 
-            body {
+
                 Picker(items: options, selected: selected, icon: Icons.system.flag_filled, tint: priorityTint)
-        }
+
         }
         "##,
     )
@@ -7191,13 +7181,13 @@ fn picker_item_icons_are_resolved_to_shared_system_icons() {
             state options: Array<String> = ["Due date", "Priority", "Title"]
             state selected: String = "Priority"
 
-            body {
+
                 Picker(
                     items: options,
                     selected: selected,
                     itemIcons: [Icons.system.calendar, Icons.system.flag_filled, Icons.system.edit]
                 )
-        }
+
         }
         "#,
     )
@@ -7218,7 +7208,7 @@ fn picker_item_icons_are_resolved_to_shared_system_icons() {
         app InvalidPickerIcons {
             state options: Array<String> = ["First"]
             state selected: String = "First"
-            body { Picker(items: options, selected: selected, itemIcons: [Icons.system.not_a_system_icon]) }
+             Picker(items: options, selected: selected, itemIcons: [Icons.system.not_a_system_icon])
         }
         "#,
     );
@@ -7243,7 +7233,7 @@ fn picker_date_parameters_are_typed_and_reach_both_native_backends() {
             state zoneId: String = "Europe/Paris"
             state isEnabled: Bool = true
 
-            body {
+
                 PickerDate(
                     type: Date,
                     timestamp: selected,
@@ -7282,7 +7272,7 @@ fn picker_date_parameters_are_typed_and_reach_both_native_backends() {
                 PickerDate(type: Time, style: Wheel, timestamp: selected, is24Hour: true)
                 PickerDate(type: Date, style: Input, timestamp: selected)
                 PickerDate(type: DateTime, style: Compact, timestamp: selected)
-        }
+
         }
         "##,
     )
@@ -7401,10 +7391,10 @@ fn picker_date_parameters_are_typed_and_reach_both_native_backends() {
 #[test]
 fn picker_date_rejects_invalid_style_and_range_combinations() {
     for source in [
-        r#"app BadStyle { body { PickerDate(type: Date, style: UnknownStyle) } }"#,
-        r#"app BadRange { body { PickerDate(type: Time, selection: Range) } }"#,
-        r#"app PartialRange { state start: Int64 = 1 body { PickerDate(type: Date, selection: Range, startTimestamp: start) } }"#,
-        r#"app ConflictingBindings { state date: Int64 = 1 body { PickerDate(type: Date, selection: Range, timestamp: date) } }"#,
+        r#"app BadStyle {  PickerDate(type: Date, style: UnknownStyle)  }"#,
+        r#"app BadRange {  PickerDate(type: Time, selection: Range)  }"#,
+        r#"app PartialRange { state start: Int64 = 1  PickerDate(type: Date, selection: Range, startTimestamp: start)  }"#,
+        r#"app ConflictingBindings { state date: Int64 = 1  PickerDate(type: Date, selection: Range, timestamp: date)  }"#,
     ] {
         assert!(
             compile(source).is_err(),
@@ -7422,7 +7412,7 @@ fn dialog_lowers_typed_text_and_actions_for_mutable_state() {
             state deleted: Bool = false
             state comment: String = ""
 
-            body {
+
                 Dialog(isPresented: isPresented, title: "Delete item?", message: "") {
                     TextInput(value: comment, placeholder: "Comment")
                     Button("Cancel") { isPresented = false }
@@ -7431,7 +7421,7 @@ fn dialog_lowers_typed_text_and_actions_for_mutable_state() {
                         isPresented = false
         }
         }
-        }
+
         }
         "#,
     )
@@ -7459,13 +7449,13 @@ fn dialog_lowers_typed_text_and_actions_for_mutable_state() {
             state isPresented: Bool = false
             state first: String = ""
             state second: String = ""
-            body {
+
                 Dialog(isPresented: isPresented, title: "Edit", message: "") {
                     TextInput(value: first, placeholder: "First")
                     TextInput(value: second, placeholder: "Second")
                     Button("Save") { isPresented = false }
         }
-        }
+
         }
         "#,
     );
@@ -7475,9 +7465,9 @@ fn dialog_lowers_typed_text_and_actions_for_mutable_state() {
         r#"
         app InvalidDialog {
             state isPresented: Bool = false
-            body {
+
                 Dialog(isPresented: isPresented, title: 1, message: "Message") { }
-        }
+
         }
         "#,
     );
@@ -7509,7 +7499,7 @@ fn unused_native_plugins_are_pruned_from_both_target_modules() {
     let entry = project.join("main.nx");
     fs::write(
             &entry,
-            "plugin \"used\" as Used\nplugin \"unused\" as Unused\napp Demo { body { Button(\"Ping\") { Used.ping() } } }\n",
+            "plugin \"used\" as Used\nplugin \"unused\" as Unused\napp Demo {  Button(\"Ping\") { Used.ping() }  }\n",
         )
         .expect("app source should be written");
 
@@ -7552,19 +7542,19 @@ fn nested_borrowed_components_keep_the_owner_instance_live() {
             plugin "resource" as ResourcePlugin
 
             component Outer(resource: ResourcePlugin.Resource) {
-                body { Inner(resource: resource) }
+                 Inner(resource: resource)
         }
 
             component Inner(resource: ResourcePlugin.Resource) {
-                body { Button("Use") { resource.play() } }
+                 Button("Use") { resource.play() }
         }
 
             app Demo {
                 let resource = ResourcePlugin.Resource()
-                body {
+
                     Button("Dispose") { resource.dispose() }
                     Outer(resource: resource)
-        }
+
         }
             "#,
     )
@@ -7874,11 +7864,11 @@ app TestApp {
     state status: String = "Ready"
     state res: Result<Int32, AppError> = Ok(0)
 
-    body {
+
         Button(status) {
             res = compute();
         }
-    }
+
 }
 "#;
     let module = compile(source).expect("Result and try propagation should compile successfully");
@@ -7904,13 +7894,13 @@ fn result_members_expose_typed_success_and_failure_values() {
         }
         app CheckoutResult {
             let outcome: Result<Float64, PaymentError> = charge(125.0, 100.0)
-            body {
+
                 Column {
                     Text(outcome.isSuccess ? "Paid" : "Needs attention")
                     Text(outcome.value ?? 0.0)
                     Text((outcome.error ?? PaymentError.insufficientFunds) == PaymentError.insufficientFunds ? "Insufficient funds" : "No error")
         }
-        }
+
         }
         "#,
     )

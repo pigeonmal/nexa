@@ -477,8 +477,7 @@ mod tests {
         let entry = project.path().join("main.nx");
         let fonts = project.path().join("assets/fonts");
         fs::create_dir_all(&fonts).expect("font asset directory should be created");
-        fs::write(&entry, "app Demo { body { Text(\"ok\") } }\n")
-            .expect("entry source should be written");
+        fs::write(&entry, "app Demo {  Text(\"ok\")  }\n").expect("entry source should be written");
         let font = fonts.join("inter_regular.ttf");
         fs::write(&font, b"regular face").expect("font face should be written");
         let cache_key = |entry: &Path| {
@@ -502,7 +501,7 @@ mod tests {
         let icons = project.path().join("assets/icons");
         fs::create_dir_all(icons.join("Brand"))
             .expect("custom icon asset directory should be created");
-        fs::write(&entry, "app Demo { body { Icon(Icons.Brand.heart) } }\n")
+        fs::write(&entry, "app Demo {  Icon(Icons.Brand.heart)  }\n")
             .expect("entry source should be written");
         let icon = icons.join("Brand/heart.svg");
         fs::write(
@@ -561,7 +560,7 @@ mod tests {
         }
         fs::write(
             project.path().join("main.nx"),
-            "plugin \"video\" as Video\napp Demo { body { Text(\"ok\") } }\n",
+            "plugin \"video\" as Video\napp Demo {  Text(\"ok\")  }\n",
         )
         .expect("entry source should be written");
         fs::write(
@@ -696,7 +695,7 @@ mod tests {
             .expect("C++ header should be written");
         fs::write(
             project.path().join("main.nx"),
-            "plugin \"signal\" as Signal\napp Demo { body { Text(\"ok\") } }\n",
+            "plugin \"signal\" as Signal\napp Demo {  Text(\"ok\")  }\n",
         )
         .expect("entry source should be written");
         fs::write(

@@ -43,7 +43,7 @@ struct Todo {
 component Card(title: String, done: Bool) {
     state expanded: Bool = false
 
-    body {
+
         Column(gap: 8, padding: 12, background: "#EEEEEE", cornerRadius: 8) {
             Text(title)
             if done {
@@ -56,7 +56,7 @@ component Card(title: String, done: Bool) {
                 expanded = !expanded
             }
         }
-    }
+
 }
 
 app KitchenSink {
@@ -82,20 +82,20 @@ app KitchenSink {
     state result: Result<Int32, AppError> = Ok(0)
     state label: String = "idle"
 
-    body {
-        OnAppear {
+
+        onAppear {
             result = useValue()
         }
-        OnActive {
+        onActive {
             cursor = cursor + 1
         }
-        OnInactive {
+        onInactive {
             cursor = cursor + 2
         }
-        OnBackground {
+        onBackground {
             cursor = 0
         }
-        OnDisappear {
+        onDisappear {
             label = "gone"
         }
 
@@ -179,7 +179,7 @@ app KitchenSink {
         platform android {
             Image(url: "https://example.com/a.png", description: "remote")
         }
-    }
+
 }
 
 "##;

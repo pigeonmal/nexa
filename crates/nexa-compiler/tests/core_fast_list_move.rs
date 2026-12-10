@@ -17,7 +17,7 @@ fn array_fast_list_move_generates_swiftui_and_compose_reordering() {
 app ReorderExample {
     state values: Array<Int32> = [1, 2, 3]
     state canMove: Bool = true
-    body {
+
         FastList(values) { value, index in
             Text(value)
         }.onMove(enabled: canMove) { from, to ->
@@ -25,7 +25,7 @@ app ReorderExample {
         }.swipeActions(edge: Leading, allowsFullSwipe: true) {
             Button("Delete") { canMove = false }
         }
-    }
+
 }
 "#,
     )
@@ -139,13 +139,13 @@ fn fast_list_swipe_actions_reject_undeclared_row_bindings() {
         r#"
 app SwipeScopeExample {
     state values: Array<Int32> = [1, 2, 3]
-    body {
+
         FastList(values) { value, index in
             Text(value)
         }.swipeActions {
             Button("Delete") { values.remove(index) }
         }
-    }
+
 }
 "#,
     )
@@ -171,13 +171,13 @@ fn filtered_array_subset_move_generates_for_both_native_targets() {
 struct Task { id: Int32, done: Bool }
 app ReorderExample {
     state tasks: Array<Task> = []
-    body {
+
         FastList(tasks.filter { task -> !task.done }, key: .id) { task, index in
             Text(task.id)
         }.onMove { from, to ->
             tasks.moveSubset(from, to, tasks.filter { task -> !task.done })
         }
-    }
+
 }
 "#,
     )
@@ -219,7 +219,7 @@ app ReorderExample {
     state page: Int32 = 0
     state values: Array<Int32> = [1, 2, 3]
     state canMove: Bool = true
-    body {
+
         PagePager(selected: page) {
             Tab(index: 0) {
                 FastList(values) { value, index in
@@ -233,7 +233,7 @@ app ReorderExample {
             }
             Tab(index: 1) { Text("Next page") }
         }
-    }
+
 }
 
 "#,
@@ -321,11 +321,11 @@ fn fast_list_scroll_position_binding_tracks_the_visible_row_on_both_platforms() 
         r#"
 app ScrollToExample {
     state selectedRow: Int32 = 0
-    body {
+
         FastList(count: 24, scrollPosition: selectedRow) { index in
             Text(index)
         }
-    }
+
 }
 "#,
     )
@@ -369,7 +369,7 @@ fn fast_list_masonry_ref_commands_generate_native_lazy_lists() {
         r#"
 app MasonryScrollExample {
     let listRef = ComponentRef<FastList>()
-    body {
+
         Column {
             Button("Show final card") {
                 listRef.scrollToIndex(index: 23)
@@ -378,7 +378,7 @@ app MasonryScrollExample {
                 Text(index)
             }
         }
-    }
+
 }
 "#,
     )
@@ -420,13 +420,13 @@ fn fast_list_masonry_reorder_keeps_the_native_grid() {
     let source = r#"
 app MasonryReorderExample {
     state cards: Array<String> = ["Overview", "Weekly priorities", "Design review"]
-    body {
+
         FastList(cards, key: .self, axis: Masonry(2)) { card, index in
             Text(card)
         }.onMove { from, to ->
             cards.move(from, to)
         }
-    }
+
 }
 "#;
     let project = TestProject::new("nexa-fast-list-masonry-reorder");

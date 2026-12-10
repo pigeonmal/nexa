@@ -13,7 +13,7 @@ fn next_random(state: &mut u64) -> u64 {
 #[test]
 fn malformed_source_fuzz_smoke_returns_errors_instead_of_panicking() {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ \n\t{}()[],:.;\"'!@#$%^&*+-=/<>?";
-    const SEED: &str = "app Fuzz { state count: Int32 = 0 body { Text(\"ready\") } }";
+    const SEED: &str = "app Fuzz { state count: Int32 = 0  Text(\"ready\")  }";
 
     let mut random = 0x4e45_5841_4649_4552_u64;
     for case in 0..512 {

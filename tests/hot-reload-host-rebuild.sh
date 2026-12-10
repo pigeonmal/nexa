@@ -38,12 +38,10 @@ plugin "dev.nexa.fast-math" as FastMath
 app NativeRebuildSmoke {
     state result: Int32 = 0
 
-    body {
-        Column {
-            Text("Native plugin host")
-            Button("Compute") {
-                result = FastMath.add(1, 2)
-            }
+    Column {
+        Text("Native plugin host")
+        Button("Compute") {
+            result = FastMath.add(1, 2)
         }
     }
 }

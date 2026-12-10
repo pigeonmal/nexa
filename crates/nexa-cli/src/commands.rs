@@ -3930,7 +3930,7 @@ fn select_native_platform(current: &mut String, explicitly_set: &mut bool, reque
 
 fn starter_source(name: &str) -> String {
     format!(
-        "app {name} {{\n    state count: Int32 = 0\n\n    body {{\n        Column(gap: 16) {{\n            Text(\"Welcome to {name}\")\n            Text(\"Count: $count\")\n            Button(\"Add one\") {{\n                count = count + 1\n            }}\n        }}\n    }}\n}}\n"
+        "app {name} {{\n    state count: Int32 = 0\n\n    Column(gap: 16) {{\n        Text(\"Welcome to {name}\")\n        Text(\"Count: $count\")\n        Button(\"Add one\") {{\n            count = count + 1\n        }}\n    }}\n}}\n"
     )
 }
 
@@ -4142,14 +4142,14 @@ mod tests {
     #[test]
     fn dev_watcher_detects_atomic_replacement_of_an_existing_source_file() {
         let project = TestProject::new("nexa-dev-watcher-atomic-save");
-        let app = fs::canonicalize(project.write_app("app Demo { body { Text(\"Initial\") } }\n"))
+        let app = fs::canonicalize(project.write_app("app Demo {  Text(\"Initial\")  }\n"))
             .expect("canonicalize the watched source");
         let (sender, receiver) = mpsc::channel();
         let watcher = super::start_dev_source_watcher(project.path(), &HashMap::new(), sender)
             .expect("watch the project directory");
 
         let replacement = project.join("App.nx.tmp");
-        fs::write(&replacement, "app Demo { body { Text(\"Saved once\") } }\n")
+        fs::write(&replacement, "app Demo {  Text(\"Saved once\")  }\n")
             .expect("write the editor temporary file");
         fs::rename(&replacement, &app).expect("atomically replace the source file");
 
@@ -4476,7 +4476,7 @@ mod tests {
         let source = scratch.path().join("App.nx");
         fs::write(
             &source,
-            "fn total(count:Int32)->Int32{return count}\napp Counter{state count:Int32=0\nbody{Text(count)}}\n",
+            "fn total(count:Int32)->Int32{return count}\napp Counter{state count:Int32=0\nText(count)}\n",
         )
         .expect("write formatter fixture");
 
@@ -4510,9 +4510,9 @@ mod tests {
         let scratch = TempDir::new("nexa-cli-fmt-preflight");
         let valid = scratch.path().join("A.nx");
         let invalid = scratch.path().join("Z.nx");
-        let original = "app Counter{body{Text(\"ready\")}}\n";
+        let original = "app Counter{Text(\"ready\")}\n";
         fs::write(&valid, original).expect("write valid formatter input");
-        fs::write(&invalid, "app Broken { body { Text(\"unterminated) }\n")
+        fs::write(&invalid, "app Broken { Text(\"unterminated) }\n")
             .expect("write invalid formatter input");
 
         assert!(run(vec!["fmt".to_owned(), scratch.path().display().to_string()]).is_err());
@@ -4607,17 +4607,17 @@ mod tests {
     #[test]
     fn dev_watcher_detects_new_imported_screen_and_tab_files() {
         let project = TestProject::new("nexa-dev-watcher-modular-sources");
-        let entry = project.write_app("app Demo { body { Text(\"Initial\") } }\n");
+        let entry = project.write_app("app Demo {  Text(\"Initial\")  }\n");
         let previous =
             source_fingerprint(project.path(), &[]).expect("fingerprint initial source tree");
 
         let screen = project.write("screens/Home.nx", "screen Home { Column { HomeTab() } }\n");
         let tab = project.write(
             "tabs/HomeTab.nx",
-            "component HomeTab() { body { Text(\"Home tab\") } }\n",
+            "component HomeTab() {  Text(\"Home tab\")  }\n",
         );
         project.write_app(
-            "import \"screens/Home.nx\"\nimport \"tabs/HomeTab.nx\"\napp Demo { body { NavigationStack(root: Home) } }\n",
+            "import \"screens/Home.nx\"\nimport \"tabs/HomeTab.nx\"\napp Demo {  NavigationStack(root: Home)  }\n",
         );
 
         let current = source_fingerprint(project.path(), &[])
@@ -4657,12 +4657,11 @@ mod tests {
     #[test]
     fn event_watcher_filters_irrelevant_files_and_marks_native_host_changes() {
         let project = TestProject::new("nexa-dev-watcher-event-filter");
-        project.write_app("app Demo { body { Text(\"Initial\") } }\n");
+        project.write_app("app Demo {  Text(\"Initial\")  }\n");
         let root = fs::canonicalize(project.path()).expect("canonical project root");
-        let source = fs::canonicalize(project.write(
-            "screens/Home.nx",
-            "screen Home { body { Text(\"Home\") } }\n",
-        ))
+        let source = fs::canonicalize(
+            project.write("screens/Home.nx", "screen Home {  Text(\"Home\")  }\n"),
+        )
         .expect("canonical screen path");
         let config = fs::canonicalize(project.write("nexa.config.nx", "config { app: Demo }\n"))
             .expect("canonical config path");
@@ -4708,7 +4707,7 @@ mod tests {
     fn unit_test_command_loads_imported_test_and_app_function_modules() {
         let project = TestProject::new("nexa-cli-unit-test-command");
         let entry = project.write_app(
-            "import \"math.nx\"\nimport \"tests/Cart.nx\"\napp Cart { body { Text(\"Cart\") } }\n",
+            "import \"math.nx\"\nimport \"tests/Cart.nx\"\napp Cart {  Text(\"Cart\")  }\n",
         );
         project.write(
             "math.nx",

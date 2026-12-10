@@ -5,53 +5,51 @@ app ComponentShowcase {
     state notifications: Bool = false
     state taps: Int32 = 0
 
-    body {
-        KeyboardAware(dismiss: Interactive) {
-            Column(gap: 16, padding: 20, background: "#F4F5F7", cornerRadius: 16) {
-                Text("Nexa UI Component Showcase")
+    KeyboardAware(dismiss: Interactive) {
+        Column(gap: 16, padding: 20, background: "#F4F5F7", cornerRadius: 16) {
+            Text("Nexa UI Component Showcase")
 
-                TextInput(
-                    value: email,
-                    placeholder: "Email address",
-                    keyboardType: Email,
-                    autocorrect: false,
-                    capitalization: None
-                )
+            TextInput(
+            value: email,
+            placeholder: "Email address",
+            keyboardType: Email,
+            autocorrect: false,
+            capitalization: None
+            )
 
-                TextInput(
-                    value: password,
-                    placeholder: "Password",
-                    isSecure: true,
-                    autocorrect: false,
-                    capitalization: None
-                )
+            TextInput(
+            value: password,
+            placeholder: "Password",
+            isSecure: true,
+            autocorrect: false,
+            capitalization: None
+            )
 
-                TextInput(
-                    value: biography,
-                    placeholder: "Biography",
-                    multiline: true,
-                    capitalization: Sentences
-                )
+            TextInput(
+            value: biography,
+            placeholder: "Biography",
+            multiline: true,
+            capitalization: Sentences
+            )
 
-                Switch(value: notifications, label: "Enable push notifications")
+            Switch(value: notifications, label: "Enable push notifications")
 
-                Pressable(disabled: false) {
-                    Row(gap: 8) {
-                        Text("Interactive Card Taps:")
-                        Text(taps)
-                    }
-                }.onTap {
-                    taps = taps + 1
+            Pressable(disabled: false) {
+                Row(gap: 8) {
+                    Text("Interactive Card Taps:")
+                    Text(taps)
                 }
+            }.onTap {
+                taps = taps + 1
+            }
 
-                Row(gap: 12) {
-                    Button("Reset All") {
-                        email = ""
-                        password = ""
-                        biography = ""
-                        notifications = false
-                        taps = 0
-                    }
+            Row(gap: 12) {
+                Button("Reset All") {
+                    email = ""
+                    password = ""
+                    biography = ""
+                    notifications = false
+                    taps = 0
                 }
             }
         }

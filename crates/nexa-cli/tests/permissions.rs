@@ -12,12 +12,12 @@ fn camera_request_app() -> &'static str {
     r#"
 app CameraPrompt {
     state status: PermissionStatus = PermissionStatus.notDetermined
-    body {
-        OnAppear async {
+
+        onAppear async {
             status = await Permissions.request(permission: Permission.Camera)
         }
         Text("Camera")
-    }
+
 }
 "#
 }
@@ -58,7 +58,7 @@ fn native_project_generation_rejects_missing_permission_metadata() {
 #[test]
 fn check_warns_when_configured_permission_is_unused() {
     let project = TestProject::new("nexa-check-unused-permission");
-    project.write_app("app Demo { body { Text(\"Ready\") } }\n");
+    project.write_app("app Demo {  Text(\"Ready\")  }\n");
     project.write_config("config { permissions { camera: \"Scan a shipping label.\" } }\n");
 
     let output = check(&project, &["check", "--android"]);
@@ -80,8 +80,8 @@ fn check_warns_when_permission_is_selected_dynamically() {
         r#"
 app DynamicPermissionPrompt {
     state status: PermissionStatus = PermissionStatus.notDetermined
-    body {
-        OnAppear async {
+
+        onAppear async {
             status = await Permissions.request(permission: if status == PermissionStatus.granted {
                 Permission.Camera
             } else {
@@ -89,7 +89,7 @@ app DynamicPermissionPrompt {
             })
         }
         Text("Permission status: \(status)")
-    }
+
 }
 "#,
     );
@@ -136,14 +136,14 @@ plugin "dev.nexa.test-camera" as TestCamera
 app CameraPrompt {
     state status: PermissionStatus = PermissionStatus.notDetermined
     state zoom: Float32 = 1.0
-    body {
-        OnAppear async {
+
+        onAppear async {
             status = await Permissions.request(permission: Permission.Camera)
         }
         Button("Read camera zoom") {
             zoom = TestCamera.currentZoom()
         }
-    }
+
 }
 "#,
     );

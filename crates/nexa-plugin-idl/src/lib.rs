@@ -899,7 +899,9 @@ impl Parser {
             return self.error("`threadsafe` is supported only on `native class` declarations");
         }
         if !interface.events.is_empty() {
-            return self.error("`threadsafe native class` declarations cannot declare mutable `event` callbacks");
+            return self.error(
+                "`threadsafe native class` declarations cannot declare mutable `event` callbacks",
+            );
         }
         Ok(interface)
     }
@@ -2299,7 +2301,10 @@ mod type_parameter_tests {
         assert_eq!(event.name, "resolveStream");
         assert_eq!(event.parameters.len(), 1);
         assert_eq!(event.parameters[0].name, "trackId");
-        assert_eq!(event.return_type.as_ref().map(|t| t.name.as_str()), Some("String"));
+        assert_eq!(
+            event.return_type.as_ref().map(|t| t.name.as_str()),
+            Some("String")
+        );
         assert!(event.return_type.as_ref().unwrap().optional);
         assert!(event.is_async);
     }

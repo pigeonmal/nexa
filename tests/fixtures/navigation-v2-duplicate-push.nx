@@ -13,11 +13,11 @@ app NavigationDuplicatePush {
             NavigationLink(destination: CounterScreen(step + 1)) {
                 Text("Push next counter")
             }
-            Button("Back") { Navigation.back() }
+            Button("Back") {
+                Navigation.back()
+            }
         }
     }
 
-    body {
-        NavigationStack(root: CounterScreen(1))
-    }
+    NavigationStack(root: CounterScreen(1))
 }

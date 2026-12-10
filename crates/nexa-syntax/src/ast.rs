@@ -582,7 +582,7 @@ pub struct ComponentInvocation {
     pub positional: Vec<Expr>,
     /// Named options keyed by source spelling.
     pub arguments: BTreeMap<String, Expr>,
-    /// Leading keywords accepted by the schema (`OnAppear async`).
+    /// Leading keywords accepted by the schema (`onAppear async`).
     pub flags: Vec<String>,
     pub children: ChildBody,
     pub modifiers: Vec<DotModifier>,

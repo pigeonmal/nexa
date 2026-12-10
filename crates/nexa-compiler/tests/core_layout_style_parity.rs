@@ -14,7 +14,7 @@ fn explicit_layout_spacing_and_padding_are_preserved_once_on_both_targets() {
     fs::write(
         &entry,
         r#"app LayoutStyleParity {
-    body {
+
         Column(gap: 7, padding: 13) {
             Text("outer", padding: 5)
             Row(gap: 11) {
@@ -22,7 +22,7 @@ fn explicit_layout_spacing_and_padding_are_preserved_once_on_both_targets() {
                 Text("second", padding: 3)
             }
         }
-    }
+
 }
 
 "#,
@@ -76,9 +76,9 @@ fn screen_fraction_layouts_use_the_shared_window_viewport_on_both_targets() {
         }
     }
 
-    body {
+
         NavigationStack(root: ViewportCases)
-    }
+
 }
 
 "#,
@@ -154,9 +154,7 @@ fn fixed_layout_dimensions_must_satisfy_bounds_on_both_targets() {
     ] {
         fs::write(
             &entry,
-            format!(
-                "app LayoutBounds {{ body {{ Column({arguments}) {{ Text(\"content\") }} }} }}"
-            ),
+            format!("app LayoutBounds {{  Column({arguments}) {{ Text(\"content\") }}  }}"),
         )
         .expect("test source should be written");
 
@@ -181,7 +179,7 @@ fn row_horizontal_arrangement_is_typed_and_maps_to_both_backends() {
     fs::write(
         &entry,
         r##"app RowArrangementParity {
-    body {
+
         Column {
             Row(height: 40, background: "#F2F2F7") { Text("Default start") }
             Row(horizontalArrangement: Start, width: 280, gap: 8) {
@@ -200,7 +198,7 @@ fn row_horizontal_arrangement_is_typed_and_maps_to_both_backends() {
                 Text("Fills available width")
             }
         }
-    }
+
 }
 "##,
     )
@@ -258,11 +256,11 @@ fn row_horizontal_arrangement_rejects_unknown_values() {
     fs::write(
         &entry,
         r#"app InvalidRowArrangement {
-    body {
+
         Row(horizontalArrangement: SpaceAround) {
             Text("Invalid arrangement")
         }
-    }
+
 }
 "#,
     )
@@ -288,14 +286,14 @@ fn style_lowering_preserves_native_layer_topology_for_aot_and_dev() {
         &entry,
         r#"app StylePlan {
     state scaleFactor: Float64 = 2.0
-    body {
+
         Column(width: 200, opacity: 0.5 + 0.5, scale: 1, rotation: 0, offsetY: 0, blur: 0) {
             Text("Identity", opacity: 1, scale: 1, scaleY: 1)
             Text("Transform", scale: scaleFactor, scaleY: 1, opacity: 0.5)
             Row(horizontalArrangement: Center) { Text("Centered") }
         }
         ScrollView(opacity: 1, rotation: 0) { Text("Scrollable") }
-    }
+
 }"#,
     )
     .expect("write layout fixture");

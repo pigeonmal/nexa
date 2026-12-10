@@ -469,19 +469,14 @@ fn selected_app_resource_paths(
                 ));
             }
             let source = fs::canonicalize(project_root.join(declared)).map_err(|error| {
-                format!(
-                    "plugin `{namespace}` app resource `{raw_path}` does not exist: {error}"
-                )
+                format!("plugin `{namespace}` app resource `{raw_path}` does not exist: {error}")
             })?;
             if !source.starts_with(&canonical_root) {
                 return Err(format!(
                     "plugin `{namespace}` app resource `{raw_path}` resolves outside the app project"
                 ));
             }
-            selected.insert(
-                declared.to_string_lossy().replace('\\', "/"),
-                source,
-            );
+            selected.insert(declared.to_string_lossy().replace('\\', "/"), source);
         }
     }
     Ok(selected
@@ -880,13 +875,15 @@ pub(super) fn copy_android_plugin_sources(
             })?;
             let contents = fs::read_to_string(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            let contents = contents.replace(
-                "NexaPluginConfig.__NEXA_PLUGIN_CONFIG__",
-                &format!("NexaPluginConfig.{}", plugin.namespace),
-            ).replace(
-                "__NEXA_PLUGIN_ASSET_DIRECTORY__",
-                &format!("nexa/plugins/{}/", plugin.namespace),
-            );
+            let contents = contents
+                .replace(
+                    "NexaPluginConfig.__NEXA_PLUGIN_CONFIG__",
+                    &format!("NexaPluginConfig.{}", plugin.namespace),
+                )
+                .replace(
+                    "__NEXA_PLUGIN_ASSET_DIRECTORY__",
+                    &format!("nexa/plugins/{}/", plugin.namespace),
+                );
             if let Some(package) = kotlin_package(&contents) {
                 plugin_packages.insert(package);
             }
@@ -900,9 +897,7 @@ pub(super) fn copy_android_plugin_sources(
         }
         let package = match plugin_packages.iter().next().cloned() {
             Some(package) => package,
-            None if !has_kotlin_sources && plugin_has_cpp_sources(plugin) => {
-                app_package.to_owned()
-            }
+            None if !has_kotlin_sources && plugin_has_cpp_sources(plugin) => app_package.to_owned(),
             None => {
                 return Err(format!(
                     "native Kotlin plugin `{}` must declare a package in its source files",
@@ -1126,13 +1121,15 @@ pub(super) fn copy_ios_plugin_sources(
             let output_name = format!("{output_name}.swift");
             let contents = fs::read_to_string(&source)
                 .map_err(|error| format!("{}: {error}", source.display()))?;
-            let contents = contents.replace(
-                "NexaPluginConfig.__NEXA_PLUGIN_CONFIG__",
-                &format!("NexaPluginConfig.{}", plugin.namespace),
-            ).replace(
-                "__NEXA_PLUGIN_RESOURCE_DIRECTORY__",
-                &format!("NexaPluginResources/{}/", plugin.namespace),
-            );
+            let contents = contents
+                .replace(
+                    "NexaPluginConfig.__NEXA_PLUGIN_CONFIG__",
+                    &format!("NexaPluginConfig.{}", plugin.namespace),
+                )
+                .replace(
+                    "__NEXA_PLUGIN_RESOURCE_DIRECTORY__",
+                    &format!("NexaPluginResources/{}/", plugin.namespace),
+                );
             write_if_changed(&destination.join(&output_name), &contents)?;
             names.push(output_name);
         }
@@ -2169,8 +2166,8 @@ mod tests {
         stage_ios_plugin_artifacts, stage_ios_plugin_resources, validate_manifest_sources,
         wildcard_matches,
     };
-    use crate::project::plugin_package::{PluginArtifacts, PluginPackage};
     use crate::project::ProjectConfig;
+    use crate::project::plugin_package::{PluginArtifacts, PluginPackage};
 
     /// Writes a fixture file, reporting the path if the write fails.
     fn write_fixture(path: &std::path::Path, contents: &[u8]) {
@@ -2474,8 +2471,14 @@ mod tests {
                 .to_string(),
         ];
         // Resources are staged as data and written by the plan.
-        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &packages, &ProjectConfig::default())
-            .expect("iOS resources should be staged");
+        let staged = stage_ios_plugin_resources(
+            &temporary.0,
+            &temporary.0,
+            "Demo",
+            &packages,
+            &ProjectConfig::default(),
+        )
+        .expect("iOS resources should be staged");
         assert!(staged.present);
         assert_eq!(
             staged
@@ -2521,8 +2524,13 @@ mod tests {
                 .is_file()
         );
 
-        let android = stage_android_plugin_resources(&temporary.0, &temporary.0, &packages, &ProjectConfig::default())
-            .expect("Android resources should be staged");
+        let android = stage_android_plugin_resources(
+            &temporary.0,
+            &temporary.0,
+            &packages,
+            &ProjectConfig::default(),
+        )
+        .expect("Android resources should be staged");
         let mut android_plan = crate::project::plan::ProjectPlan::android("Demo");
         for resource in &android.copies {
             android_plan = android_plan.with_copy(resource.copy.clone());
@@ -2596,8 +2604,14 @@ mod tests {
         // validating anything, so one malformed resource destroyed a working app.
         let temporary = TempProject::new();
         let good = resource_package(&temporary.0.join("good"), &["ios/Resources/model.dat"]);
-        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", std::slice::from_ref(&good), &ProjectConfig::default())
-            .expect("the valid resource stages");
+        let staged = stage_ios_plugin_resources(
+            &temporary.0,
+            &temporary.0,
+            "Demo",
+            std::slice::from_ref(&good),
+            &ProjectConfig::default(),
+        )
+        .expect("the valid resource stages");
         assert_eq!(
             staged.copies[0].relative, "Plugin0/ios/Resources/model.dat",
             "a resource is recorded by its full path, not its base name"
@@ -2620,7 +2634,13 @@ mod tests {
                 ..Default::default()
             },
         };
-        let result = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &[good, broken], &ProjectConfig::default());
+        let result = stage_ios_plugin_resources(
+            &temporary.0,
+            &temporary.0,
+            "Demo",
+            &[good, broken],
+            &ProjectConfig::default(),
+        );
         assert!(result.is_err(), "a resource outside the package must fail");
         assert!(
             resource.is_file(),
@@ -2641,7 +2661,14 @@ mod tests {
     fn a_resource_that_moves_within_its_package_is_removed_from_its_old_path() {
         let temporary = TempProject::new();
         let before = resource_package(&temporary.0.join("pkg"), &["ios/Resources/old/model.dat"]);
-        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &[before], &ProjectConfig::default()).expect("staging");
+        let staged = stage_ios_plugin_resources(
+            &temporary.0,
+            &temporary.0,
+            "Demo",
+            &[before],
+            &ProjectConfig::default(),
+        )
+        .expect("staging");
         materialize_ios(&temporary.0, &staged);
         let old_path = temporary
             .0
@@ -2652,7 +2679,14 @@ mod tests {
         let mut after =
             resource_package(&temporary.0.join("pkg"), &["ios/Resources/new/model.dat"]);
         after.artifacts.ios_resources = vec!["ios/Resources/new/model.dat".to_owned()];
-        let staged = stage_ios_plugin_resources(&temporary.0, &temporary.0, "Demo", &[after], &ProjectConfig::default()).expect("staging");
+        let staged = stage_ios_plugin_resources(
+            &temporary.0,
+            &temporary.0,
+            "Demo",
+            &[after],
+            &ProjectConfig::default(),
+        )
+        .expect("staging");
         assert_eq!(staged.previous, vec!["Plugin0/ios/Resources/old/model.dat"]);
         materialize_ios(&temporary.0, &staged);
 
@@ -2672,7 +2706,13 @@ mod tests {
     fn android_resources_stage_under_the_asset_directory() {
         let temporary = TempProject::new();
         let plugin = resource_package(&temporary.0.join("pkg"), &["android/res/model.dat"]);
-        let staged = stage_android_plugin_resources(&temporary.0, &temporary.0, &[plugin], &ProjectConfig::default()).expect("staging");
+        let staged = stage_android_plugin_resources(
+            &temporary.0,
+            &temporary.0,
+            &[plugin],
+            &ProjectConfig::default(),
+        )
+        .expect("staging");
         assert_eq!(staged.copies.len(), 1);
         assert_eq!(
             staged.copies[0].copy.destination,

@@ -43,7 +43,7 @@ fn compile_to_swift_and_kotlin(app_source: &str, project_name: &str) -> (String,
 fn column_and_row_contract_plan_emits_shared_primitives_with_exact_alignments() {
     let source = r#"
 app LayoutContractPilot {
-    body {
+
         Column(gap: 16) {
             Row(gap: 8) {
                 Text("Row Child A")
@@ -51,7 +51,7 @@ app LayoutContractPilot {
             }
             Text("Column Child 2")
         }
-    }
+
 }
 "#;
 
@@ -101,13 +101,13 @@ app ButtonContractPilot {
     state clickCount: Int32 = 0
     state isBusy: Bool = false
 
-    body {
+
         Column {
             Button("Submit", disabled: isBusy) {
                 clickCount = clickCount + 1
             }
         }
-    }
+
 }
 "#;
 
@@ -144,11 +144,11 @@ fn text_input_contract_plan_emits_shared_primitive_and_state_binding() {
 app TextInputContractPilot {
     state query: String = ""
 
-    body {
+
         Column {
             TextInput(value: query, placeholder: "Search here...")
         }
-    }
+
 }
 "#;
 
@@ -185,7 +185,7 @@ fn bottom_sheet_contract_plan_emits_shared_primitives_with_exact_parameters() {
 app BottomSheetContractPlan {
     let sheetRef = ComponentRef<BottomSheet>()
 
-    body {
+
         Column {
             BottomSheet(
                 ref: sheetRef,
@@ -197,7 +197,7 @@ app BottomSheetContractPlan {
                 Text("Sheet Content")
             }
         }
-    }
+
 }
 "#;
 
@@ -247,7 +247,7 @@ app DialogContractPlan {
     state showDialog: Bool = false
     state showConfirm: Bool = false
 
-    body {
+
         Column {
             Dialog(isPresented: showDialog, title: "Delete item?", message: "Are you sure?") {
                 Button("Cancel") { showDialog = false }
@@ -258,7 +258,7 @@ app DialogContractPlan {
                 Button("Cancel") { showConfirm = false }
             }
         }
-    }
+
 }
 "#;
 
@@ -292,12 +292,12 @@ app SwitchAndSliderContractPlan {
     state isToggled: Bool = true
     state volume: Float64 = 0.5
 
-    body {
+
         Column {
             Switch(value: isToggled, label: "Notifications")
             Slider(value: volume, min: 0.0, max: 1.0, step: 0.1)
         }
-    }
+
 }
 "#;
 
@@ -328,13 +328,13 @@ app SwitchAndSliderContractPlan {
 fn fast_list_contract_plan_emits_shared_primitives_without_type_erasure() {
     let source = r#"
 app FastListContractPlan {
-    body {
+
         Column {
             FastList(count: 20, rowHeight: 48, showDividers: true) { index in
                 Text("Item")
             }
         }
-    }
+
 }
 "#;
 

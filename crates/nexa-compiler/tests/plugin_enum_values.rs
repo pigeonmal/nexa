@@ -25,7 +25,7 @@ fn qualified_plugin_enum_cases_lower_to_typed_ir_values() {
     fs::write(
         &entry,
         "plugin \"camera\" as Camera\n\
-         app Demo { body { Camera.CameraView(facing: Camera.Facing.back) } }\n",
+         app Demo {  Camera.CameraView(facing: Camera.Facing.back)  }\n",
     )
     .expect("app source should be written");
 
@@ -76,7 +76,7 @@ fn optional_plugin_enum_payloads_map_to_payload_or_null_on_both_targets() {
                  let database = SQLite.Database(\"todo\")\n\
              let id: Int64? = 41\n\
                  state saved: Bool = database.execute([id, null])\n\
-                 body { Text(saved) }\n\
+                  Text(saved) \n\
              }\n",
         )
         .expect("app source should be written");
@@ -156,13 +156,13 @@ fn plugin_error_variants_can_be_constructed_in_expressions_on_both_targets() {
              app Demo {\n\
                  state err: SQLite.Failure = SQLite.Failure.openFailed(\"cannot open\")\n\
                  state full: SQLite.Failure = SQLite.Failure.diskFull\n\
-                 body {\n\
+                 \n\
                      Button(\"Check\") {\n\
                          if err == full {\n\
                              err = SQLite.Failure.openFailed(\"retry\")\n\
                          }\n\
                      }\n\
-                 }\n\
+                 \n\
              }\n",
         )
         .expect("app source should be written");

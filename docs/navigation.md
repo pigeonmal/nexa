@@ -32,9 +32,7 @@ app StoreOrders {
         }
     }
 
-    body {
-        NavigationStack(root: Orders)
-    }
+    NavigationStack(root: Orders)
 }
 ```
 
@@ -54,7 +52,7 @@ The compiler checks that the destination exists and that every route argument ha
 
 ## `NavigationStack`: the screen host
 
-`NavigationStack` belongs in the app's `body`, or at the root of a tab in `AppBottomBar`. It keeps a route history: opening a destination adds a route; going back removes the active route and reveals the previous one.
+`NavigationStack` belongs at the top level of the app block, or at the root of a tab in `AppBottomBar`. It keeps a route history: opening a destination adds a route; going back removes the active route and reveals the previous one.
 
 Its parameters are:
 
@@ -215,7 +213,7 @@ app NotesNavigationMotion {
         Text("Plan the next release and share progress with the team.")
     }
 
-    body { NavigationStack(root: Notes, transition: Fade) }
+     NavigationStack(root: Notes, transition: Fade)
 }
 ```
 
@@ -253,7 +251,7 @@ app NotesSharedMotion {
         .sharedContainer(id: "note-card")
     }
 
-    body { NavigationStack(root: Notes) }
+     NavigationStack(root: Notes)
 }
 ```
 
@@ -308,7 +306,7 @@ app AddressPickerExample {
     state selectedAddress: String = "No address selected"
 
     screen Checkout {
-        OnAppear async {
+        onAppear async {
             let picked = await Navigation.pushForResult(AddressPicker)
             if picked != null {
                 selectedAddress = picked ?? ""
@@ -326,9 +324,7 @@ app AddressPickerExample {
         }
     }
 
-    body {
-        NavigationStack(root: Checkout)
-    }
+    NavigationStack(root: Checkout)
 }
 ```
 

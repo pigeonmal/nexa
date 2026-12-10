@@ -12,7 +12,7 @@ const CANVAS_SOURCE: &str = r##"
 app WeeklyActivity {
     state progress: Float64 = 0.65
 
-    body {
+
         Canvas(width: 300, height: 160, coordinateWidth: 100, coordinateHeight: 60, background: "#F8FAFC") {
             Line(startX: 4, startY: 52, endX: 96, endY: 52, color: "#CBD5E1")
             Rectangle(x: 8, y: 30, width: progress * 72, height: 14, cornerRadius: 7, fill: "#2563EB")
@@ -24,7 +24,7 @@ app WeeklyActivity {
             }
             Circle(centerX: progress * 100, centerY: 12, radius: 4, fill: "#0F172A")
         }
-    }
+
 }
 "##;
 
@@ -146,7 +146,7 @@ fn canvas_rejects_mismatched_viewbox_and_invalid_path_order() {
 
     fs::write(
         &entry,
-        "app InvalidCanvas { body { Canvas(width: 100, height: 80, coordinateWidth: 20) { Circle(centerX: 4, centerY: 4, radius: 2, fill: \"#000000\") } } }",
+        "app InvalidCanvas {  Canvas(width: 100, height: 80, coordinateWidth: 20) { Circle(centerX: 4, centerY: 4, radius: 2, fill: \"#000000\") }  }",
     )
     .expect("write mismatched viewbox fixture");
     let error = compile_file_with_warnings_for_target(&entry, Target::Swift)
@@ -160,7 +160,7 @@ fn canvas_rejects_mismatched_viewbox_and_invalid_path_order() {
 
     fs::write(
         &entry,
-        "app InvalidPath { body { Canvas(width: 100, height: 80) { Path(fill: \"#000000\") { LineTo(x: 10, y: 10) } } } }",
+        "app InvalidPath {  Canvas(width: 100, height: 80) { Path(fill: \"#000000\") { LineTo(x: 10, y: 10) } }  }",
     )
     .expect("write invalid path fixture");
     let error = compile_file_with_warnings_for_target(&entry, Target::Kotlin)
@@ -174,7 +174,7 @@ fn canvas_rejects_mismatched_viewbox_and_invalid_path_order() {
 
     fs::write(
         &entry,
-        "app DrawingOutsideCanvas { body { Circle(centerX: 4, centerY: 4, radius: 2, fill: \"#000000\") } }",
+        "app DrawingOutsideCanvas {  Circle(centerX: 4, centerY: 4, radius: 2, fill: \"#000000\")  }",
     )
     .expect("write out-of-surface fixture");
     let error = compile_file_with_warnings_for_target(&entry, Target::Swift)

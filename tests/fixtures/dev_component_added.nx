@@ -1,16 +1,14 @@
 component Card(title: String) {
-    body {
-        Column {
-            Text("Card: $title")
-            Content()
-        }
+    Column {
+        Text("Card: $title")
+        Content()
     }
 }
 
 app ComponentSmoke {
-    body {
-        Column {
-            Card(title: "Added") { Text("Projected child") }
+    Column {
+        Card(title: "Added") {
+            Text("Projected child")
         }
     }
 }

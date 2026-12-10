@@ -24,7 +24,7 @@ fn compactGap(value: Float64) -> Float64 {
 app DynamicLayoutGap {
     state spacing: Float64 = 12.0
     state compact: Bool = false
-    body {
+
         Column(gap: spacing) {
             Text("First item")
             Text("Second item")
@@ -35,7 +35,7 @@ app DynamicLayoutGap {
         Column(gap: 8) {
             Text("Overlay")
         }
-    }
+
 }
 "##;
     let swift = compile_source(source, Target::Swift);
@@ -84,7 +84,7 @@ fn layout_gap_rejects_non_numeric_expressions() {
         &entry,
         r#"app InvalidLayoutGap {
     state spacing: String = "large"
-    body { Column(gap: spacing) { Text("Content") } }
+     Column(gap: spacing) { Text("Content") }
 }"#,
     )
     .expect("write invalid gap fixture");

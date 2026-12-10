@@ -1,13 +1,11 @@
 app FocusReloadSmoke {
     state email: String = ""
 
-    body {
-        KeyboardAware(dismiss: Interactive) {
-            Column {
-                Text("Focus Ready")
-                TextInput(value: email, placeholder: "Email", focused: true)
-                Text("Focus footer")
-            }
+    KeyboardAware(dismiss: Interactive) {
+        Column {
+            Text("Focus Ready")
+            TextInput(value: email, placeholder: "Email", focused: true)
+            Text("Focus footer")
         }
     }
 }

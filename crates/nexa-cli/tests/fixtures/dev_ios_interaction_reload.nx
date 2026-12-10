@@ -53,7 +53,9 @@ app IosInteractionSmoke {
                 Text("Row Start")
                 Text("Row End")
             }
-            Button("Go Home") { Navigation.back() }
+            Button("Go Home") {
+                Navigation.back()
+            }
         }
     }
 
@@ -69,9 +71,7 @@ app IosInteractionSmoke {
         }
     }
 
-    body {
-        StatusBar(style: Light, hidden: false, background: "#223344")
-        Direction(value: RTL)
-        NavigationStack(root: Home)
-    }
+    StatusBar(style: Light, hidden: false, background: "#223344")
+    Direction(value: RTL)
+    NavigationStack(root: Home)
 }

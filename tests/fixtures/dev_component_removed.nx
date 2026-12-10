@@ -1,5 +1,3 @@
 app ComponentSmoke {
-    body {
-        Text("After component removal")
-    }
+    Text("After component removal")
 }

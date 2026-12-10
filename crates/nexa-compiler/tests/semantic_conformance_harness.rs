@@ -36,7 +36,7 @@ app ConformanceArithmetic {
         return a + b
     }
 
-    body {
+
         Column {
             Text("Min boundary")
             Text("Max boundary")
@@ -45,7 +45,7 @@ app ConformanceArithmetic {
                 calculated = addDoubles(floatVal, 2.71828)
             }
         }
-    }
+
 }
 "#;
 
@@ -91,13 +91,13 @@ app ConformanceUnicode {
     state japaneseTitle: String = "ネクサへようこそ"
     state emojiBadge: String = "🚀🔥✨📱"
 
-    body {
+
         Column {
             Text(arabicGreeting)
             Text(japaneseTitle)
             Text(emojiBadge)
         }
-    }
+
 }
 "#;
 
@@ -132,7 +132,7 @@ app ConformanceActionOrder {
     state step: Int32 = 0
     state log: String = ""
 
-    body {
+
         Column {
             Button("Run Sequence") {
                 step = 1
@@ -143,7 +143,7 @@ app ConformanceActionOrder {
                 log = "third"
             }
         }
-    }
+
 }
 "#;
 

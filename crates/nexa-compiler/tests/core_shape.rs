@@ -16,13 +16,13 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
         r##"app ShapeParity {
     state horizontal: Float64 = 10.0
     state vertical: Float64 = 20.0
-    body {
+
         Row(gap: 4) {
             Shape(shape: Capsule, width: 29.25, height: 3.51, fill: "#FFFFFF")
             Shape(shape: Rounded(2), width: 16, height: 4, fill: "#CA2828")
             Shape(shape: Circle, width: 40, height: 16, fill: "#356EAF", offsetX: horizontal, offsetY: vertical)
         }
-    }
+
 }
 "##,
     )
@@ -137,7 +137,7 @@ fn extraHeight() -> Float64 { return 3.0 }
 app ShapeMeasurementCases {
     state tileWidth: Float64 = 8.0
     state tileHeight: Float64 = 12.0
-    body {
+
         Column(gap: 2) {
             Shape(shape: Capsule, width: tileWidth, height: 12, fill: "#007AFF")
             Shape(shape: Circle, width: tileWidth + 2.0, height: tileHeight * 2.0, fill: "#007AFF")
@@ -145,7 +145,7 @@ app ShapeMeasurementCases {
             Shape(shape: Capsule, width: tileWidth, height: tileHeight, fill: "#007AFF", animation: Tween(duration: 0.2, easing: Linear))
             Shape(shape: Capsule, width: 2.0 + 2.0, height: 12, fill: "#007AFF")
         }
-    }
+
 }
 
 "##,

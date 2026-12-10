@@ -7,7 +7,7 @@ use nexa_testkit::TestProject;
 fn compiler_resolves_plugin_package_ids_to_cli_resolved_roots() {
     let project = TestProject::new("nexa-plugin-roots");
     let entry = project.write_app(
-        "plugin \"dev.nexa.fast-math\" as FastMath\napp Demo { state result: Int32 = 0 body { Button(\"Compute\") { result = FastMath.add(10, 20) } } }\n",
+        "plugin \"dev.nexa.fast-math\" as FastMath\napp Demo { state result: Int32 = 0  Button(\"Compute\") { result = FastMath.add(10, 20) }  }\n",
     );
     let plugin_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/plugins/fast-math")

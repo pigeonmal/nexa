@@ -69,10 +69,10 @@ app Demo {
     let store = Store.Store("id")
     state positional: Bool = store.writeValue("theme", value: "dark")
     state named: Bool = store.writeValue(key: "name", value: "Ada")
-    body {
+
         Text(positional)
         Text(named)
-    }
+
 }
 "#;
     let module = compile_with_plugin("nexa-plugin-named-arguments", contract, source)
@@ -122,11 +122,11 @@ struct Chapter { title: String, seconds: Int64 }
 app Demo {
     let store = Store.Store("id")
     state chapters: Array<Chapter> = []
-    body {
+
         Button("Load chapters") {
             chapters = store.getList<Chapter>("chapters") ?? []
         }
-    }
+
 }
 "#,
     )
@@ -145,7 +145,7 @@ plugin "store" as Decoder
 app Demo {
     let frame: Bytes = Bytes.fromArray([1, 2, 3, 4])
     state checksum: Int32 = Decoder.checksum(frame)
-    body { Text(checksum) }
+     Text(checksum)
 }
 "#,
         Target::Swift,
@@ -174,7 +174,7 @@ plugin "store" as Decoder
 app Demo {
     let frame: Bytes = Bytes.fromArray([1, 2, 3, 4])
     state checksum: Int32 = Decoder.checksum(frame)
-    body { Text(checksum) }
+     Text(checksum)
 }
 "#,
             target,
@@ -218,7 +218,7 @@ fn struct_body(action: &str) -> String {
     format!(
         "plugin \"store\" as Store\n\
          struct Options {{\n    autoplay: Bool,\n    volume: Float64,\n    tags: Array<String>,\n}}\n\
-         app Demo {{\n    let store = Store.Store(\"id\")\n    state saved: Options? = null\n    body {{ Button(\"Save\") {{ {action} }} }}\n}}\n"
+         app Demo {{\n    let store = Store.Store(\"id\")\n    state saved: Options? = null\n     Button(\"Save\") {{ {action} }} \n}}\n"
     )
 }
 
@@ -240,7 +240,7 @@ native class Store {
 plugin "store" as Store
 app Demo {
     let store = Store.Store("id")
-    body { Button("Save") { store.save(Store.Entry(42, "note")) } }
+     Button("Save") { store.save(Store.Entry(42, "note")) }
 }
 "#;
 
@@ -305,11 +305,11 @@ native class Store {
 plugin "store" as Store
 app Demo {
     state current = Store.State.idle
-    body {
+
         Button("Check") {
             if current == Store.State.ready { current = Store.State.idle }
         }
-    }
+
 }
 "#;
 
@@ -378,7 +378,7 @@ fn an_explicit_type_argument_binds_a_getter() {
         "plugin \"store\" as Store\n\
          struct Options {\n    autoplay: Bool,\n    volume: Float64,\n    tags: Array<String>,\n}\n\
          app Demo {\n    let store = Store.Store(\"id\")\n    state saved: Options? = null\n    state volume: Float64 = 0\n\
-         body { Button(\"Save\") { volume = store.getObject<Float64>(\"volume\") ?? 0\n saved = store.getObject(\"options\") } }\n}\n",
+          Button(\"Save\") { volume = store.getObject<Float64>(\"volume\") ?? 0\n saved = store.getObject(\"options\") } \n}\n",
     )
     .expect("an explicit type argument should bind a getter");
 
@@ -405,7 +405,7 @@ fn a_struct_constrained_getter_rejects_primitive_values() {
         &contract,
         "plugin \"store\" as Store\n\
          app Demo {\n    let store = Store.Store(\"id\")\n    state volume: Float64 = 0\n\
-         body { Button(\"Read\") { volume = store.getObject<Float64>(\"volume\") ?? 0 } }\n}\n",
+          Button(\"Read\") { volume = store.getObject<Float64>(\"volume\") ?? 0 } \n}\n",
     )
     .expect_err("a struct-constrained getter must reject a primitive type");
     assert!(
@@ -420,7 +420,7 @@ fn a_map_binds_both_of_its_type_parameters() {
         "nexa-generic-map",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    state scores: Map<String, Int32> = [\"a\": 1]\n    body { Button(\"Save\") { store.setMap(\"scores\", scores) } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state scores: Map<String, Int32> = [\"a\": 1]\n     Button(\"Save\") { store.setMap(\"scores\", scores) } \n}\n",
     )
     .expect("a map state should bind as a value type");
 
@@ -447,7 +447,7 @@ fn pair_and_triple_values_bind_generic_plugin_methods() {
          app Demo {\n    let store = Store.Store(\"id\")\n\
              state pair: Pair<String, Int32> = Pair(\"key\", 7)\n\
              state triple: Triple<String, Int32, Bool> = Triple(\"key\", 7, true)\n\
-             body { Button(\"Save\") { store.setObject(\"pair\", pair)\n store.setObject(\"triple\", triple) } }\n}\n",
+              Button(\"Save\") { store.setObject(\"pair\", pair)\n store.setObject(\"triple\", triple) } \n}\n",
     )
     .expect("pair and triple values should have generic plugin codecs");
 
@@ -473,7 +473,7 @@ fn an_unbound_value_type_is_reported_with_its_binding_syntax() {
         "nexa-generic-unbound",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    state volume: Float64 = 0\n    body { Button(\"Read\") { store.getObject(\"volume\") } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state volume: Float64 = 0\n     Button(\"Read\") { store.getObject(\"volume\") } \n}\n",
     )
     .expect_err("a read with no expected type and no explicit argument cannot bind");
     assert!(
@@ -492,7 +492,7 @@ fn a_wrong_type_argument_count_is_reported() {
         "nexa-generic-arity",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    state volume: Float64 = 0\n    body { Button(\"Read\") { volume = store.getObject<String, Int32>(\"volume\") ?? 0 } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state volume: Float64 = 0\n     Button(\"Read\") { volume = store.getObject<String, Int32>(\"volume\") ?? 0 } \n}\n",
     )
     .expect_err("a method with one type parameter cannot take two");
     assert!(
@@ -507,7 +507,7 @@ fn an_unknown_value_type_is_reported() {
         "nexa-generic-unknown",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    state volume: Float64 = 0\n    body { Button(\"Read\") { volume = store.getObject<Missing>(\"volume\") ?? 0 } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state volume: Float64 = 0\n     Button(\"Read\") { volume = store.getObject<Missing>(\"volume\") ?? 0 } \n}\n",
     )
     .expect_err("a value type that is neither a struct nor an enum cannot be stored");
     assert!(
@@ -522,7 +522,7 @@ fn a_result_with_an_enum_error_binds_generic_plugin_methods() {
         "nexa-generic-result",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    enum StoreError { Missing }\n    let store = Store.Store(\"id\")\n    state saved: Result<Float64, StoreError> = Ok(1.0)\n    body { Button(\"Save\") { store.setObject(\"result\", saved)\n store.getObject<Result<Float64, StoreError>>(\"result\") } }\n}\n",
+         app Demo {\n    enum StoreError { Missing }\n    let store = Store.Store(\"id\")\n    state saved: Result<Float64, StoreError> = Ok(1.0)\n     Button(\"Save\") { store.setObject(\"result\", saved)\n store.getObject<Result<Float64, StoreError>>(\"result\") } \n}\n",
     )
     .expect("a Result with an enum failure should be a storable plugin value");
 
@@ -549,7 +549,7 @@ fn optional_generic_plugin_arguments_bind_writer_codecs() {
         "nexa-generic-optional-writer",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    state maybe: String? = null\n    state values: Array<String?> = [\"one\", null]\n    body { Button(\"Save\") { store.setObject<String?>(\"maybe\", maybe)\n store.setObject<Array<String?>>(\"values\", values) } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state maybe: String? = null\n    state values: Array<String?> = [\"one\", null]\n     Button(\"Save\") { store.setObject<String?>(\"maybe\", maybe)\n store.setObject<Array<String?>>(\"values\", values) } \n}\n",
     )
     .expect("optional generic values should be writable by a plugin codec");
 
@@ -579,7 +579,7 @@ fn a_string_getter_uses_its_typed_method_without_a_generic_codec() {
         "nexa-typed-string-reader",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    state value: String = \"missing\"\n    body {\n        Button(\"Read\") { value = store.getString(\"maybe\") ?? \"missing\" }\n        Text(value)\n    }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state value: String = \"missing\"\n    \n        Button(\"Read\") { value = store.getString(\"maybe\") ?? \"missing\" }\n        Text(value)\n    \n}\n",
     )
     .expect("string reads should use the typed native method");
 
@@ -600,7 +600,7 @@ fn optional_values_inside_compound_generic_reads_bind_read_codecs() {
         "nexa-generic-optional-compound-reader",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    state values: Array<String?> = [\"one\", null]\n    body { Button(\"Read\") { values = store.getObject<Array<String?>>(\"values\") ?? [] } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n    state values: Array<String?> = [\"one\", null]\n     Button(\"Read\") { values = store.getObject<Array<String?>>(\"values\") ?? [] } \n}\n",
     )
     .expect("nullable elements should be readable inside a non-null compound value");
 
@@ -628,7 +628,7 @@ fn nullable_generic_plugin_read_arguments_are_rejected_explicitly() {
         "nexa-generic-nullable-reader",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    body { Button(\"Read\") { store.getObject<String?>(\"maybe\") } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n     Button(\"Read\") { store.getObject<String?>(\"maybe\") } \n}\n",
     )
     .expect_err("a nullable generic read type cannot distinguish null from decode failure");
     assert!(
@@ -643,7 +643,7 @@ fn a_result_plugin_value_requires_an_enum_error_type() {
         "nexa-generic-result-error",
         &storage_contract(),
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    body { Button(\"Read\") { store.getObject<Result<Float64, String>>(\"k\") } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n     Button(\"Read\") { store.getObject<Result<Float64, String>>(\"k\") } \n}\n",
     )
     .expect_err("Swift Result failures must be enums that conform to Error");
     assert!(
@@ -658,7 +658,7 @@ fn a_type_argument_on_a_plain_method_is_reported() {
         "nexa-generic-plain",
         "native class Store {\n    init(id: String)\n    fn setString(key: String, value: String) -> Bool\n    fn dispose()\n}\n",
         "plugin \"store\" as Store\n\
-         app Demo {\n    let store = Store.Store(\"id\")\n    body { Button(\"Save\") { store.setString<Int32>(\"k\", \"v\") } }\n}\n",
+         app Demo {\n    let store = Store.Store(\"id\")\n     Button(\"Save\") { store.setString<Int32>(\"k\", \"v\") } \n}\n",
     )
     .expect_err("a method without type parameters cannot take one");
     assert!(
@@ -689,7 +689,7 @@ plugin "store" as Store
 app Demo {
     let store = Store.Store("id")
     let handle = Store.Handle("one")
-    body { Button("Save") { store.setObject("handle", handle) } }
+     Button("Save") { store.setObject("handle", handle) }
 }
 "#,
             "must be a scalar",
@@ -701,7 +701,7 @@ plugin "store" as Store
 app Demo {
     let store = Store.Store("id")
     let handles = [Store.Handle("one")]
-    body { Button("Save") { store.setObject("handles", handles) } }
+     Button("Save") { store.setObject("handles", handles) }
 }
 "#,
             "must be a scalar",
@@ -713,7 +713,7 @@ plugin "store" as Store
 app Demo {
     let store = Store.Store("id")
     state handle = Store.Handle("initial")
-    body { Button("Read") { handle = store.getObject("handle") ?? Store.Handle("fallback") } }
+     Button("Read") { handle = store.getObject("handle") ?? Store.Handle("fallback") }
 }
 "#,
             "cannot infer value type",
@@ -725,7 +725,7 @@ plugin "store" as Store
 app Demo {
     let store = Store.Store("id")
     state handles = [Store.Handle("initial")]
-    body { Button("Read") { handles = store.getObject("handles") ?? [] } }
+     Button("Read") { handles = store.getObject("handles") ?? [] }
 }
 "#,
             "cannot infer value type",
@@ -780,11 +780,11 @@ app Demo {
     let store = NoteStore(db: Store.Database(":memory:"))
     state notes: Signal<Array<Note>> = store.notes
 
-    body {
+
         FastList(notes.value, key: .id) { note, index in
             Text(note.title)
         }
-    }
+
 }
 "#;
 

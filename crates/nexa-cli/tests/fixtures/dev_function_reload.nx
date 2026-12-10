@@ -5,7 +5,5 @@ app FunctionReloadSmoke {
         return value + 1
     }
 
-    body {
-        Text(bumped(base))
-    }
+    Text(bumped(base))
 }

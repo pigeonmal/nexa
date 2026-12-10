@@ -15,7 +15,7 @@ fn text_literals_are_translation_keys_and_keep_translator_comments() {
     state count: Int32 = 3
     state enabled: Bool = false
     state showingDialog: Bool = false
-    body {
+
         Column {
             Text("Save", comment: "Button to persist user profile")
             Text("Hello, \(name)!", comment: "Greeting shown at the top of the screen")
@@ -31,7 +31,7 @@ fn text_literals_are_translation_keys_and_keep_translator_comments() {
                 Button("Done") { showingDialog = false }
             }
         }
-    }
+
 }
 "#,
     )
@@ -133,7 +133,7 @@ fn picker_and_segmented_choices_use_the_localization_catalog() {
     state segmentSelection: String = Locale.localized("Week")
     state directSelection: String = Locale.localized("Newest")
 
-    body {
+
         Column {
             Picker(items: pickerOptions, selected: pickerSelection)
             Picker(
@@ -143,7 +143,7 @@ fn picker_and_segmented_choices_use_the_localization_catalog() {
             )
             SegmentedControl(items: ["Week", "Month"], selected: segmentSelection)
         }
-    }
+
 }
 "#,
     )
@@ -209,7 +209,7 @@ fn locale_localized_accepts_source_text_for_native_api_arguments() {
         &entry,
         r#"app LocaleExample {
     state name: String = "Ada"
-    body {
+
         Column {
             Text(Locale.localized("Reminder"))
             Text(Locale.localized("Welcome, \(name)!"))
@@ -217,7 +217,7 @@ fn locale_localized_accepts_source_text_for_native_api_arguments() {
                 Storage.setString("reminder.title", Locale.localized("Reminder"))
             }
         }
-    }
+
 }
 "#,
     )
@@ -255,14 +255,14 @@ fn locale_language_override_is_typed_and_drives_native_layout_and_resources() {
         &entry,
         r#"app LocaleOverride {
     state language: String = "ar"
-    body {
+
         Column {
             Text(Locale.localized("Settings"))
             Button("Use selected language") {
                 Locale.setLanguageOverride(language)
             }
         }
-    }
+
 }
 "#,
     )
@@ -320,11 +320,11 @@ fn locale_localized_from_top_level_functions_is_extracted() {
 }
 
 app LocaleExample {
-    body {
+
         Column {
             Text(reminderTitle())
         }
-    }
+
 }
 "#,
     )
@@ -345,9 +345,9 @@ fn locale_display_name_preserves_optional_type_for_fallback() {
         &entry,
         r#"app LocaleDisplayName {
     state displayName: String = Locale.displayName(languageCode: "fr") ?? "fr"
-    body {
+
         Text(displayName)
-    }
+
 }
 "#,
     )

@@ -74,9 +74,7 @@ widget NextTask(
 app TaskBoard {
     let database = SQLite.Database("tasks", true)
 
-    body {
-        Text("Task updates are shared with the NextTask widget")
-    }
+    Text("Task updates are shared with the NextTask widget")
 }
 ```
 
@@ -129,9 +127,7 @@ plugin "plugins/sqlite" as SQLite
 app SharedTaskStore {
     let database = SQLite.Database("tasks", true)
 
-    body {
-        Text("Shared task database opened")
-    }
+    Text("Shared task database opened")
 }
 ```
 

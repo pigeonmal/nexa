@@ -18,11 +18,11 @@ fn generated_ios_app_has_only_reachable_privacy_reasons_and_dev_preloads_them() 
         app StorageApp {
             state theme: String = Storage.getString(key: "theme") ?? "system"
 
-            body {
+
                 Button("Save") {
                     Storage.setString(key: "theme", value: theme)
                 }
-            }
+
         }
         "#,
     );
@@ -85,7 +85,7 @@ fn generated_ios_app_without_required_reason_apis_has_no_privacy_manifest() {
     let source = write_app(
         scratch.path(),
         "MinimalApp",
-        "app MinimalApp { body { Text(\"Hello\") } }\n",
+        "app MinimalApp {  Text(\"Hello\")  }\n",
     );
     let output = scratch.path().join("generated");
     nexa_cli::generate_project(&source, "ios", &output, "MinimalPrivacy")

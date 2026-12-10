@@ -2,7 +2,7 @@ app NavigationDemo {
     state visits: Int32 = 0
 
     screen Home {
-        OnAppear {
+        onAppear {
             visits = visits + 1
         }
 
@@ -33,7 +33,5 @@ app NavigationDemo {
         }
     }
 
-    body {
-        NavigationStack(root: Home)
-    }
+    NavigationStack(root: Home)
 }

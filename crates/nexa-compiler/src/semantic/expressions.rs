@@ -2014,7 +2014,7 @@ fn lower_expr_inner(
             if !ctx.allow_await {
                 return Err(CompileError::new(
                     *span,
-                    "`await` is only allowed in an async function or `OnAppear async` block",
+                    "`await` is only allowed in an async function or `onAppear async` block",
                 ));
             }
             let call = match value.as_ref() {
@@ -2633,7 +2633,11 @@ fn lower_collection_utility(
             }
             (
                 None,
-                Some(Box::new(lower_expr(&arguments[0], Some(&element_type), ctx)?)),
+                Some(Box::new(lower_expr(
+                    &arguments[0],
+                    Some(&element_type),
+                    ctx,
+                )?)),
                 false,
             )
         }
@@ -2998,7 +3002,7 @@ fn lower_call(
     if awaited && !ctx.allow_await {
         return Err(CompileError::new(
             span,
-            "`await` is only allowed in an async function or `OnAppear async` block",
+            "`await` is only allowed in an async function or `onAppear async` block",
         ));
     }
     require_expected(expected, &signature.return_type, span)?;
@@ -3879,7 +3883,7 @@ fn lower_native_call(
     if awaited && !ctx.allow_await {
         return Err(CompileError::new(
             span,
-            "`await` is only allowed in an async function or `OnAppear async` block",
+            "`await` is only allowed in an async function or `onAppear async` block",
         ));
     }
     require_expected(expected, &return_type, span)?;
@@ -4056,7 +4060,7 @@ fn lower_user_class_static_call(
     if awaited && !ctx.allow_await {
         return Err(CompileError::new(
             span,
-            "`await` is only allowed in an async function or `OnAppear async` block",
+            "`await` is only allowed in an async function or `onAppear async` block",
         ));
     }
     require_expected(expected, &signature.return_type, span)?;
@@ -4748,7 +4752,7 @@ fn lower_plugin_call(
     if awaited && !ctx.allow_await {
         return Err(CompileError::new(
             span,
-            "`await` is only allowed in an async function or `OnAppear async` block",
+            "`await` is only allowed in an async function or `onAppear async` block",
         ));
     }
     if arguments.len() > signature.parameters.len() {
@@ -4989,7 +4993,7 @@ fn lower_plugin_method_call(
     if awaited && !ctx.allow_await {
         return Err(CompileError::new(
             span,
-            "`await` is only allowed in an async function or `OnAppear async` block",
+            "`await` is only allowed in an async function or `onAppear async` block",
         ));
     }
     let argument_types = ordered_arguments

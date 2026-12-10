@@ -14,11 +14,11 @@ app DynamicTextMetrics {
     state fontSize: Float64 = 20.0
     state tracking: Float64 = 0.5
     state useLarge: Bool = true
-    body {
+
         Column(shadow: Shadow(fontSize, tracking, 2.0, "#00000080")) {
             Text("Shipment status", fontSize: useLarge ? fontSize : 18.0, lineHeight: lineHeightFor(fontSize), letterSpacing: tracking)
         }
-    }
+
 }
 "##;
 
@@ -99,7 +99,7 @@ fn text_numeric_values_accept_typed_expressions_across_aot_and_dev() {
 #[test]
 fn constant_text_metrics_stay_static_and_wrong_types_are_rejected() {
     let module = compile_source(
-        r##"app StaticTextMetrics { body { Text("Saved", fontSize: 12 + 6, lineHeight: 24, letterSpacing: 0.25) } }"##,
+        r##"app StaticTextMetrics {  Text("Saved", fontSize: 12 + 6, lineHeight: 24, letterSpacing: 0.25)  }"##,
         Target::Swift,
     );
     let Node::Text { style, .. } = &module.body[0] else {
@@ -117,7 +117,7 @@ fn constant_text_metrics_stay_static_and_wrong_types_are_rejected() {
     let entry = project.join("App.nx");
     fs::write(
         &entry,
-        r##"app InvalidTextMetrics { state enabled: Bool = true body { Text("Bad", fontSize: enabled) } }"##,
+        r##"app InvalidTextMetrics { state enabled: Bool = true  Text("Bad", fontSize: enabled)  }"##,
     )
     .expect("write invalid text metrics fixture");
     let error = match compile_file_with_warnings_for_target(&entry, Target::Swift) {

@@ -315,11 +315,11 @@ mod tests {
 
     #[test]
     fn formats_blocks_and_spacing_deterministically() {
-        let source = "app Counter{state count:Int32=0\nbody{Text(count)}}\n";
+        let source = "app Counter{state count:Int32=0\nText(count)}\n";
         let formatted = format_source(source).expect("source tokenizes");
         assert_eq!(
             formatted,
-            "app Counter {\n    state count: Int32 = 0\n    body {\n        Text(count)\n    }\n}\n"
+            "app Counter {\n    state count: Int32 = 0\n    Text(count)\n}\n"
         );
         assert_eq!(
             format_source(&formatted).expect("formatted source tokenizes"),
@@ -330,8 +330,7 @@ mod tests {
 
     #[test]
     fn preserves_comments_and_string_contents() {
-        let source =
-            "app Demo { // app comment\n body { Text(\"// literal\") // row comment\n } }\n";
+        let source = "app Demo { // app comment\n  Text(\"// literal\") // row comment\n  }\n";
         let formatted = format_source(source).expect("source tokenizes");
         assert!(formatted.contains("// app comment"));
         assert!(formatted.contains("// row comment"));
@@ -341,7 +340,7 @@ mod tests {
 
     #[test]
     fn preserves_regex_literals_and_division() {
-        let source = "app Demo { state expression: Regex=/id-[0-9]+/i\nstate ratio: Float64=8/2\nbody { Text(\"ready\") } }\n";
+        let source = "app Demo { state expression: Regex=/id-[0-9]+/i\nstate ratio: Float64=8/2\nText(\"ready\") }\n";
         let formatted = format_source(source).expect("regex and division tokenize");
         assert!(formatted.contains("Regex = /id-[0-9]+/i"));
         assert!(formatted.contains("Float64 = 8 / 2"));
@@ -354,7 +353,7 @@ mod tests {
 
     #[test]
     fn preserves_function_and_event_arrows() {
-        let source = "fn value()->Int32{return 4}\napp Drag { state n:Int32=0 body { Pressable() { Text(\"x\") }.onTap { n=n+1 }.onDrag { x,y,vx,vy->n=n+1 }.onPinch { scaleFactor->n=n+1 } } }\n";
+        let source = "fn value()->Int32{return 4}\napp Drag { state n:Int32=0  Pressable() { Text(\"x\") }.onTap { n=n+1 }.onDrag { x,y,vx,vy->n=n+1 }.onPinch { scaleFactor->n=n+1 }  }\n";
         let formatted = format_source(source).expect("arrows tokenize");
 
         assert!(formatted.contains("fn value() -> Int32 {"));

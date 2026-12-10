@@ -1,7 +1,5 @@
 component ProfileTab() {
-    body {
-        Column {
-            Text("Profile tab")
-        }
+    Column {
+        Text("Profile tab")
     }
 }

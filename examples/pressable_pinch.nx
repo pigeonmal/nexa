@@ -3,20 +3,20 @@ app PressablePinch {
     state updates: Int32 = 0
     state offsetX: Float64 = 0.0
 
-    body {
-        Column(gap: 12) {
-            Text("Pinch scale: $zoom")
-            Pressable() {
-                Text("Pinch to zoom")
-            }.onTap {
-                updates = updates + 1
-            }.onDrag { translationX, translationY, velocityX, velocityY ->
-                offsetX = translationX
-            }.onPinch { scaleFactor ->
-                zoom = zoom * scaleFactor
-            }
-            Text("Gesture updates: $updates")
-            Text("Horizontal drag: $offsetX")
+    Column(gap: 12) {
+        Text("Pinch scale: $zoom")
+        Pressable() {
+            Text("Pinch to zoom")
+        }.onTap {
+            updates = updates + 1
+        }.onDrag {
+            translationX, translationY, velocityX, velocityY ->
+            offsetX = translationX
+        }.onPinch {
+            scaleFactor ->
+            zoom = zoom * scaleFactor
         }
+        Text("Gesture updates: $updates")
+        Text("Horizontal drag: $offsetX")
     }
 }

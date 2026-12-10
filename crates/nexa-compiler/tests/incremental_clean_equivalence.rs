@@ -22,12 +22,12 @@ fn test_50_plus_incremental_edits_match_clean_compilation_identically() {
 app CleanCachedEquivalence {
     state counter: Int32 = 0
 
-    body {
+
         Column {
             Text("Initial Header")
             Text("Counter active")
         }
-    }
+
 }
 "#,
     );
@@ -47,12 +47,12 @@ app CleanCachedEquivalence {
 app CleanCachedEquivalence {{
     state counter: Int32 = {i}
 
-    body {{
+
         Column(gap: {spacing}) {{
             Text("Header revision {i}")
             Text("Running counter")
         }}
-    }}
+
 }}
 "#,
             spacing = i * 2
@@ -68,14 +68,14 @@ app CleanCachedEquivalence {{
     state flag: Bool = true
     state label: String = "Label {i}"
 
-    body {{
+
         Column(gap: 12) {{
             Text(label)
             Button("Increment") {{
                 counter = counter + 1
             }}
         }}
-    }}
+
 }}
 "#
         ));
@@ -92,14 +92,14 @@ app CleanCachedEquivalence {{
         return base * 2 + {i}
     }}
 
-    body {{
+
         Column {{
             Text("Calculated output")
             Button("Step {i}") {{
                 counter = calculate(counter)
             }}
         }}
-    }}
+
 }}
 "#
         ));
@@ -110,24 +110,24 @@ app CleanCachedEquivalence {{
         revisions.push(format!(
             r#"
 component CardItem(title: String, score: String) {{
-    body {{
+
         Row(gap: 8) {{
             Text(title)
             Text(score)
         }}
-    }}
+
 }}
 
 app CleanCachedEquivalence {{
     state counter: Int32 = {i}
 
-    body {{
+
         Column {{
             CardItem(title: "Item A", score: "Score A")
             CardItem(title: "Item B", score: "Score B")
             Text("Total revisions: {i}")
         }}
-    }}
+
 }}
 "#
         ));
@@ -138,12 +138,12 @@ app CleanCachedEquivalence {{
         revisions.push(format!(
             r#"
 component CardItem(title: String, score: String) {{
-    body {{
+
         Row(gap: 8) {{
             Text(title)
             Text(score)
         }}
-    }}
+
 }}
 
 screen DetailScreen {{
@@ -165,9 +165,9 @@ screen HomeScreen {{
 app CleanCachedEquivalence {{
     state counter: Int32 = {i}
 
-    body {{
+
         NavigationStack(root: HomeScreen)
-    }}
+
 }}
 "#
         ));

@@ -5,14 +5,14 @@ fn imperative_float_animation_is_lowered_for_both_native_backends() {
     let module = nexa_compiler::compile(
         r#"app AnimatedProgress {
             state progress: Float64 = 0.0
-            body {
+
                 Button("Complete") {
                     withAnimation(Spring(response: 0.35, damping: 0.8)) {
                         progress = 1.0
                     }
                 }
                 ProgressBar(progress: progress)
-            }
+
         }"#,
     )
     .expect("imperative Float64 animation should compile");
@@ -48,14 +48,14 @@ fn tween_animation_is_preserved_in_aot_and_dev_ir() {
     let module = nexa_compiler::compile(
         r#"app TimedProgress {
             state progress: Float64 = 0.2
-            body {
+
                 Button("Advance") {
                     withAnimation(Tween(duration: 0.24, easing: EaseOut)) {
                         progress = 0.8
                     }
                 }
                 ProgressBar(progress: progress)
-            }
+
         }"#,
     )
     .expect("timed state animation should compile");
@@ -91,7 +91,7 @@ fn animated_layout_geometry_is_lowered_for_both_native_backends() {
     let module = nexa_compiler::compile(
         r#"app AnimatedSearchOverlay {
             state progress: Float64 = 1.0
-            body {
+
                 Button("Collapse") {
                     withAnimation(Tween(duration: 0.3, easing: EaseInOut)) {
                         progress = 0.0
@@ -105,7 +105,7 @@ fn animated_layout_geometry_is_lowered_for_both_native_backends() {
                     scaleY: (70.2 + progress * (Layout.screenHeight - 70.2)) / Layout.screenHeight,
                     offsetY: (1.0 - progress) * (SystemInsets.top - (Layout.screenHeight - 70.2) / 2.0)
                 ) { }
-            }
+
         }"#,
     )
     .expect("animated viewport geometry should compile");
@@ -140,7 +140,7 @@ fn delayed_cubic_bezier_animation_is_shared_by_aot_and_dev_ir() {
     let module = nexa_compiler::compile(
         r#"app CustomMotion {
             state progress: Float64 = 0.0
-            body {
+
                 Button("Animate") {
                     withAnimation(Tween(
                         duration: 0.3,
@@ -151,7 +151,7 @@ fn delayed_cubic_bezier_animation_is_shared_by_aot_and_dev_ir() {
                     }
                 }
                 ProgressBar(progress: progress)
-            }
+
         }"#,
     )
     .expect("custom delayed easing should compile");
@@ -180,7 +180,7 @@ fn conditional_transitions_accept_custom_timing_in_aot_and_dev_runtime() {
     let module = nexa_compiler::compile(
         r#"app AnimatedDetails {
             state visible: Bool = false
-            body {
+
                 Button("Toggle details") { visible = !visible }
                 if visible {
                     Text("Saved preferences")
@@ -189,7 +189,7 @@ fn conditional_transitions_accept_custom_timing_in_aot_and_dev_runtime() {
                     delay: 0.04,
                     easing: EaseOut
                 ))
-            }
+
         }"#,
     )
     .expect("conditional transition should accept a custom animation spec");
@@ -238,13 +238,13 @@ fn segmented_control_selection_uses_native_motion_in_aot_and_dev_runtime() {
         r#"app AnimatedSegments {
             state choices: Array<String> = ["Day", "Week", "Month"]
             state selected: String = "Day"
-            body {
+
                 SegmentedControl(
                     items: choices,
                     selected: selected,
                     animation: Tween(duration: 0.24, easing: EaseOut)
                 )
-            }
+
         }"#,
     )
     .expect("segmented control should accept the shared animation spec");
@@ -290,7 +290,7 @@ fn segmented_control_visual_parameters_survive_dev_ir_serialization() {
         r##"app StyledSegments {
             state selected: String = "Day"
             state segmentTint: String = "#FFFFFF"
-            body {
+
                 SegmentedControl(
                     items: ["Day", "Week", "Month"],
                     selected: selected,
@@ -305,7 +305,7 @@ fn segmented_control_visual_parameters_survive_dev_ir_serialization() {
                     borderColor: "#D2D3DA",
                     borderWidth: 1
                 )
-            }
+
         }"##,
     )
     .expect("style options should compile for hot reload");
@@ -329,13 +329,13 @@ fn segmented_control_routes_track_background_to_the_native_bridge() {
     let module = nexa_compiler::compile(
         r##"app NativeStyledSegments {
             state selected: String = "Day"
-            body {
+
                 SegmentedControl(
                     items: ["Day", "Week", "Month"],
                     selected: selected,
                     background: "#E8EDF5"
                 )
-            }
+
         }"##,
     )
     .expect("native picker background should compile");
@@ -352,7 +352,7 @@ fn segmented_control_uses_one_native_control_with_default_and_custom_styles() {
         r#"app NativeSegments {
             state choices: Array<String> = ["Day", "Week", "Month"]
             state selected: String = "Day"
-            body { SegmentedControl(items: choices, selected: selected) }
+             SegmentedControl(items: choices, selected: selected)
         }"#,
     )
     .expect("default segmented control should compile");
@@ -374,13 +374,13 @@ fn segmented_control_uses_native_selected_fill_and_custom_colors() {
     let module = nexa_compiler::compile(
         r##"app TintedSegments {
             state selected: String = "Day"
-            body {
+
                 SegmentedControl(
                     items: ["Day", "Week", "Month"],
                     selected: selected,
                     tint: "#2563EB"
                 )
-            }
+
         }"##,
     )
     .expect("native picker tint should compile");
@@ -399,13 +399,13 @@ fn segmented_control_applies_track_background_to_the_native_control() {
     let module = nexa_compiler::compile(
         r##"app GlassSegments {
             state selected: String = "Day"
-            body {
+
                 SegmentedControl(
                     items: ["Day", "Week", "Month"],
                     selected: selected,
                     background: "#E8EDF5"
                 )
-            }
+
         }"##,
     )
     .expect("custom segmented-control glass should compile");
@@ -437,7 +437,7 @@ fn segmented_control_routes_all_visual_overrides_to_the_native_bridge() {
 
     for (parameter, swift_property, value) in visual_overrides {
         let source = format!(
-            "app StyledSegments {{ state selected: String = \"Day\" body {{ SegmentedControl(items: [\"Day\", \"Week\"], selected: selected, {parameter}: {value}) }} }}"
+            "app StyledSegments {{ state selected: String = \"Day\"  SegmentedControl(items: [\"Day\", \"Week\"], selected: selected, {parameter}: {value})  }}"
         );
         let module = nexa_compiler::compile(&source)
             .unwrap_or_else(|error| panic!("{parameter} should compile: {error}"));
@@ -457,7 +457,7 @@ fn segmented_control_routes_all_visual_overrides_to_the_native_bridge() {
     let tint_module = nexa_compiler::compile(
         r##"app TintedSegments {
             state selected: String = "Day"
-            body { SegmentedControl(items: ["Day", "Week"], selected: selected, tint: "#2563EB") }
+             SegmentedControl(items: ["Day", "Week"], selected: selected, tint: "#2563EB")
         }"##,
     )
     .expect("tint should compile");
@@ -471,7 +471,7 @@ fn segmented_control_visual_track_is_centered_inside_matching_touch_bounds() {
     let module = nexa_compiler::compile(
         r##"app StyledSegments {
             state selected: String = "Day"
-            body {
+
                 SegmentedControl(
                     items: ["Day", "Week", "Month"],
                     selected: selected,
@@ -481,7 +481,7 @@ fn segmented_control_visual_track_is_centered_inside_matching_touch_bounds() {
                     borderColor: "#D2D3DA",
                     borderWidth: 1
                 )
-            }
+
         }"##,
     )
     .expect("custom visual sizing should compile");
@@ -515,7 +515,7 @@ fn segmented_control_uses_expressive_native_motion_by_default() {
         r#"app DefaultAnimatedSegments {
             state choices: Array<String> = ["Day", "Week", "Month"]
             state selected: String = "Day"
-            body { SegmentedControl(items: choices, selected: selected) }
+             SegmentedControl(items: choices, selected: selected)
         }"#,
     )
     .expect("segmented control should compile without animation configuration");
@@ -541,7 +541,7 @@ fn segmented_control_custom_curve_and_delay_survive_aot_and_dev_runtime_lowering
         r#"app DelayedSegments {
             state choices: Array<String> = ["Day", "Week", "Month"]
             state selected: String = "Day"
-            body {
+
                 SegmentedControl(
                     items: choices,
                     selected: selected,
@@ -551,7 +551,7 @@ fn segmented_control_custom_curve_and_delay_survive_aot_and_dev_runtime_lowering
                         easing: CubicBezier(0.2, 0.0, 0.2, 1.0)
                     )
                 )
-            }
+
         }"#,
     )
     .expect("segmented control should accept the full shared tween options");
@@ -579,7 +579,7 @@ fn empty_segmented_control_does_not_render_a_placeholder_track() {
         r#"app EmptySegments {
             state choices: Array<String> = []
             state selected: String = "Missing"
-            body { SegmentedControl(items: choices, selected: selected) }
+             SegmentedControl(items: choices, selected: selected)
         }"#,
     )
     .expect("empty segmented-control item lists should compile");
@@ -599,13 +599,13 @@ fn segmented_control_comment_is_attached_to_inline_choice_translations() {
     let module = nexa_compiler::compile(
         r#"app LocalizedSegments {
             state selected: String = "Day"
-            body {
+
                 SegmentedControl(
                     items: ["Day", "Week", "Month"],
                     selected: selected,
                     comment: "Date range options"
                 )
-            }
+
         }"#,
     )
     .expect("localized segmented choices should compile");
@@ -650,9 +650,9 @@ fn state_defined_segmented_choices_can_be_localized_at_their_declaration() {
                 Locale.localized("Evening")
             ]
             state selected: String = "Morning"
-            body {
+
                 SegmentedControl(items: choices, selected: selected)
-            }
+
         }"#,
     )
     .expect("state-defined localized choices should compile");

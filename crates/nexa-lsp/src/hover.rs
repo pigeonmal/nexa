@@ -123,21 +123,21 @@ mod tests {
 
     #[test]
     fn hover_documents_catalog_components() {
-        let source = "app Demo {\n    body {\n        FastList(count: 3) { index in Text(\"x\") }\n    }\n}\n";
+        let source =
+            "app Demo {\n    \n        FastList(count: 3) { index in Text(\"x\") }\n    \n}\n";
         let doc = hover_at(source, 2, 10).expect("hover over FastList");
         assert!(doc.contains("FastList"));
     }
 
     #[test]
     fn hover_rejects_unsupported_names() {
-        let source = "app Demo {\n    body {\n        TextField()\n    }\n}\n";
+        let source = "app Demo {\n    \n        TextField()\n    \n}\n";
         assert!(hover_at(source, 2, 10).is_none());
     }
 
     #[test]
     fn hover_documents_dot_modifiers_and_doc_reference() {
-        let source =
-            "app Demo {\n    body {\n        Pressable() { Text(\"x\") }.onTap { }\n    }\n}\n";
+        let source = "app Demo {\n    \n        Pressable() { Text(\"x\") }.onTap { }\n    \n}\n";
         let doc = hover_at(source, 2, 38).expect("hover over onTap");
         assert!(doc.contains("`.onTap`"));
         let component = hover_at(source, 2, 10).expect("hover over Pressable");

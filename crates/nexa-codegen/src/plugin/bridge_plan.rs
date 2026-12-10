@@ -1587,9 +1587,7 @@ fn android_member_supported(plan: &BridgePlan, ty: &BridgeType, allow_void: bool
         || android_named_supported(plan, ty).is_some_and(|named| {
             !ty.is_optional() && android_named_declaration_supported(plan, named)
         });
-    android_cpp_type_supported(plan, ty)
-        && named_ok
-        && (allow_void || !android_cpp_is_void(ty))
+    android_cpp_type_supported(plan, ty) && named_ok && (allow_void || !android_cpp_is_void(ty))
 }
 
 /// Whether the type needs a declared struct/enum behind it: bare unknown
@@ -1647,13 +1645,13 @@ fn android_named_declaration_supported(plan: &BridgePlan, named: &BridgeNamedTyp
 fn android_named_field_supported(plan: &BridgePlan, ty: &BridgeType) -> bool {
     match ty {
         BridgeType::Optional(inner) => android_scalar_supported(inner),
-        BridgeType::Array(element) => !ty.is_optional() && {
-            android_cpp_type_supported(plan, ty)
-                && android_named_collection_element_supported(plan, element)
-        },
-        BridgeType::Set(element) => {
-            !ty.is_optional() && android_set_element_supported(element)
+        BridgeType::Array(element) => {
+            !ty.is_optional() && {
+                android_cpp_type_supported(plan, ty)
+                    && android_named_collection_element_supported(plan, element)
+            }
         }
+        BridgeType::Set(element) => !ty.is_optional() && android_set_element_supported(element),
         BridgeType::Scalar(_) => android_scalar_supported(ty),
         BridgeType::Named { .. } => android_named_supported(plan, ty)
             .is_some_and(|nested| android_named_declaration_supported(plan, nested)),

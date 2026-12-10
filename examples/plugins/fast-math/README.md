@@ -31,12 +31,10 @@ plugin "fast-math" as FastMath
 app DemoApp {
     state result: Int32 = 0
 
-    body {
-        Column {
-            Text("Result: $result")
-            Button("Compute C++") {
-                result = FastMath.add(10, 20)
-            }
+    Column {
+        Text("Result: $result")
+        Button("Compute C++") {
+            result = FastMath.add(10, 20)
         }
     }
 }

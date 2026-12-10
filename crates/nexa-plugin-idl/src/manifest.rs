@@ -479,7 +479,10 @@ impl Parser {
                 Some("objectiveCppSources") if !android => {
                     platform.objective_cpp_sources =
                         self.parse_string_array_field("objectiveCppSources")?;
-                    validate_unique_paths(&platform.objective_cpp_sources, "iOS Objective-C++ source")?;
+                    validate_unique_paths(
+                        &platform.objective_cpp_sources,
+                        "iOS Objective-C++ source",
+                    )?;
                 }
                 Some("cppSources") if android => {
                     platform.cpp_sources = self.parse_string_array_field("cppSources")?;
@@ -496,7 +499,8 @@ impl Parser {
                     platform.jni_initialize = Some(symbol);
                 }
                 Some("appResourcesFrom") => {
-                    platform.app_resources_from = self.parse_string_array_field("appResourcesFrom")?;
+                    platform.app_resources_from =
+                        self.parse_string_array_field("appResourcesFrom")?;
                     validate_resource_selectors(&platform.app_resources_from)?;
                 }
                 Some("extensionSources") if !android => {
@@ -923,7 +927,10 @@ impl Parser {
         validate_resource_selectors(&manifest.ios.app_resources_from)?;
         validate_resource_selectors(&manifest.android.app_resources_from)?;
         validate_unique_paths(&manifest.ios.extension_sources, "iOS extension source")?;
-        validate_unique_paths(&manifest.ios.objective_cpp_sources, "iOS Objective-C++ source")?;
+        validate_unique_paths(
+            &manifest.ios.objective_cpp_sources,
+            "iOS Objective-C++ source",
+        )?;
         validate_unique_paths(&manifest.android.cpp_sources, "Android C++ source")?;
         validate_unique_paths(&manifest.android.resources, "Android platform resource")?;
         validate_unique_paths(&manifest.cpp.sources, "C++ source")?;
@@ -1165,11 +1172,7 @@ fn validate_cpp_function_symbol(symbol: &str) -> Result<(), String> {
             .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
             && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
     };
-    if symbol
-        .split("::")
-        .all(valid_identifier)
-        && symbol.contains("::")
-    {
+    if symbol.split("::").all(valid_identifier) && symbol.contains("::") {
         Ok(())
     } else {
         Err("Android `jniInitialize` must be a fully qualified C++ function name".to_owned())

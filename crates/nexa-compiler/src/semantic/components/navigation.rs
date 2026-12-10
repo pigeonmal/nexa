@@ -265,7 +265,7 @@ pub(super) fn lower_navigation_stack_component(
     if !allow_navigation_stack {
         return Err(CompileError::new(
             span,
-            "NavigationStack is only allowed at the app body or at the root of an AppBottomBar tab",
+            "NavigationStack is only allowed at the top level of the app block or at the root of an AppBottomBar tab",
         ));
     }
     let root = lower_screen_target(

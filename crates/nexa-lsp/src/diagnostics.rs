@@ -307,8 +307,8 @@ mod tests {
 
     #[test]
     fn ranges_span_multiple_lines_from_byte_offsets() {
-        let source = "app P {\n    body {\n        Text(\"x\")\n    }\n}\n";
-        let start = source.find("body").expect("probe");
+        let source = "app P {\n    Text(\"x\")\n}\n";
+        let start = source.find("Text").expect("probe");
         let end = source.find('}').expect("probe") + 1;
         let range = span_to_range(
             &Span {
@@ -320,8 +320,8 @@ mod tests {
             source,
         );
         assert_eq!((range.start.line, range.start.character), (1, 4));
-        // The first `}` closes the Text-adjacent block on line 3.
-        assert_eq!((range.end.line, range.end.character), (3, 5));
+        // The first `}` closes the app on line 2.
+        assert_eq!((range.end.line, range.end.character), (2, 1));
     }
 
     #[test]
@@ -345,13 +345,13 @@ mod tests {
         // `ü` cannot start an identifier, so the lexer reports a zero-width
         // span on it. The range must cover exactly that character in UTF-16
         // columns instead of collapsing or overshooting by byte length.
-        let source = "app P {\n    body {\n        ünknown()\n    }\n}\n";
+        let source = "app P {\n        ünknown()\n}\n";
         let diagnostics = check_source(source);
         assert!(!diagnostics.is_empty());
         assert!(diagnostics[0].message.contains('ü'));
         let range = diagnostics[0].range;
-        assert_eq!((range.start.line, range.start.character), (2, 8));
-        assert_eq!((range.end.line, range.end.character), (2, 9));
+        assert_eq!((range.start.line, range.start.character), (1, 8));
+        assert_eq!((range.end.line, range.end.character), (1, 9));
     }
 
     #[test]
@@ -395,8 +395,8 @@ mod tests {
         .expect("plugin contract should be written");
 
         let active_file = project.path().join("App.nx");
-        let source = "plugin \"./analyzer\" as Analyzer\napp Demo { body { Text(\"ready\") } }\n";
-        fs::write(&active_file, "app Demo { body { Text(\"disk\") } }\n")
+        let source = "plugin \"./analyzer\" as Analyzer\napp Demo {  Text(\"ready\")  }\n";
+        fs::write(&active_file, "app Demo {  Text(\"disk\")  }\n")
             .expect("on-disk source should be written");
         fs::write(
             project.path().join("nexa.config.nx"),

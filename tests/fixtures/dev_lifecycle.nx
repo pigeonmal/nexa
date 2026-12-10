@@ -21,32 +21,32 @@ app LifecycleSmoke {
     }
 
     screen Detail {
-        OnAppear {
+        onAppear {
             detailVisits = detailVisits + 1
         }
-        OnDisappear {
+        onDisappear {
             detailLeaves = detailLeaves + 1
         }
 
         Column {
             Text("Detail visits: $detailVisits")
-            Button("Back") { Navigation.back() }
+            Button("Back") {
+                Navigation.back()
+            }
         }
     }
 
-    body {
-        OnAppear {
-            appearances = appearances + 1
-        }
-        OnActive {
-            activeEvents = activeEvents + 1
-        }
-        OnInactive {
-            inactiveEvents = inactiveEvents + 1
-        }
-        OnBackground {
-            backgroundEvents = backgroundEvents + 1
-        }
-        NavigationStack(root: Home)
+    onAppear {
+        appearances = appearances + 1
     }
+    onActive {
+        activeEvents = activeEvents + 1
+    }
+    onInactive {
+        inactiveEvents = inactiveEvents + 1
+    }
+    onBackground {
+        backgroundEvents = backgroundEvents + 1
+    }
+    NavigationStack(root: Home)
 }

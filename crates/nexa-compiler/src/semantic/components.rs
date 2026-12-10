@@ -1145,25 +1145,25 @@ fn lower_node_raw(node: ast::Node, cx: &SemanticContext) -> Result<Node, Compile
         ast::Node::ComponentInvocation(inv) if inv.name == "Direction" => {
             appearance::lower_direction_component(inv, cx)
         }
-        ast::Node::ComponentInvocation(inv) if inv.name == "OnAppear" => {
+        ast::Node::ComponentInvocation(inv) if inv.name == "onAppear" => {
             lifecycle::lower_on_appear_component(inv, cx)
         }
-        ast::Node::ComponentInvocation(inv) if inv.name == "OnDisappear" => {
+        ast::Node::ComponentInvocation(inv) if inv.name == "onDisappear" => {
             lifecycle::lower_on_disappear_component(inv, cx)
         }
-        ast::Node::ComponentInvocation(inv) if inv.name == "OnFocus" => {
+        ast::Node::ComponentInvocation(inv) if inv.name == "onFocus" => {
             lifecycle::lower_on_focus_component(inv, cx)
         }
-        ast::Node::ComponentInvocation(inv) if inv.name == "OnBlur" => {
+        ast::Node::ComponentInvocation(inv) if inv.name == "onBlur" => {
             lifecycle::lower_on_blur_component(inv, cx)
         }
-        ast::Node::ComponentInvocation(inv) if inv.name == "OnActive" => {
+        ast::Node::ComponentInvocation(inv) if inv.name == "onActive" => {
             lifecycle::lower_on_active_component(inv, cx)
         }
-        ast::Node::ComponentInvocation(inv) if inv.name == "OnInactive" => {
+        ast::Node::ComponentInvocation(inv) if inv.name == "onInactive" => {
             lifecycle::lower_on_inactive_component(inv, cx)
         }
-        ast::Node::ComponentInvocation(inv) if inv.name == "OnBackground" => {
+        ast::Node::ComponentInvocation(inv) if inv.name == "onBackground" => {
             lifecycle::lower_on_background_component(inv, cx)
         }
         ast::Node::ComponentInvocation(inv)
@@ -3256,7 +3256,9 @@ fn lower_actions_with_disposal_state(
                     Some(target_type),
                     &registries.expr_context(symbols, functions, allow_await),
                 )?;
-                lowered.push(Action::Return { value: lowered_value });
+                lowered.push(Action::Return {
+                    value: lowered_value,
+                });
             }
         }
     }

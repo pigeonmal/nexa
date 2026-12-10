@@ -7,14 +7,17 @@ screen Chat {
     state connection: String = "Connecting"
     state failure: String = ""
 
-    OnAppear async {
-        socket.messageReceived { message ->
+    onAppear async {
+        socket.messageReceived {
+            message ->
             messages.append(message)
         }
-        socket.stateChanged { current ->
+        socket.stateChanged {
+            current ->
             connection = "Connection state updated"
         }
-        socket.failed { message ->
+        socket.failed {
+            message ->
             failure = message
         }
         try {
@@ -29,40 +32,41 @@ screen Chat {
         }
     }
 
-    OnDisappear {
+    onDisappear {
         socket.dispose()
     }
 
     Column(gap: 12, padding: 16) {
-            Row(gap: 10) {
+        Row(gap: 10) {
+            Avatar(initials: "NX")
+            Column(gap: 2) {
+                Text("Nexa Chat")
+                Text(connection)
+            }
+        }
+
+        FastList(count: messages.count, rowHeight: 60, reverseLayout: true) {
+            index in
+            Row(gap: 10, padding: 8) {
                 Avatar(initials: "NX")
-                Column(gap: 2) {
-                    Text("Nexa Chat")
-                    Text(connection)
-                }
+                Text(messages[index])
             }
+        }
 
-            FastList(count: messages.count, rowHeight: 60, reverseLayout: true) { index in
-                Row(gap: 10, padding: 8) {
-                    Avatar(initials: "NX")
-                    Text(messages[index])
-                }
-            }
-
-            Text(failure)
-            Row(gap: 8) {
-                TextInput(value: draft, placeholder: "Message")
-                Button("Send") {
-                    if draft != "" {
-                        if (socket.send(draft)) {
-                            messages.append(draft)
-                            draft = ""
-                            Haptics.selection()
-                        } else {
-                            failure = "Message was not queued. Check the connection and try again."
-                        }
+        Text(failure)
+        Row(gap: 8) {
+            TextInput(value: draft, placeholder: "Message")
+            Button("Send") {
+                if draft != "" {
+                    if(socket.send(draft)) {
+                        messages.append(draft)
+                        draft = ""
+                        Haptics.selection()
+                    } else {
+                        failure = "Message was not queued. Check the connection and try again."
                     }
                 }
             }
+        }
     }
 }

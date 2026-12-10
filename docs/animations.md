@@ -11,13 +11,11 @@ Nexa exposes a typed animation API that maps to native platform animation system
 app AnimatedProgress {
     state progress: Float64 = 0.2
 
-    body {
-        Column(gap: 12, animation: Spring(response: 0.35, damping: 0.82)) {
-            ProgressBar(progress: progress)
-            Button("Advance") {
-                withAnimation(Tween(duration: 0.24, easing: EaseOut)) {
-                    progress = 0.8
-                }
+    Column(gap: 12, animation: Spring(response: 0.35, damping: 0.82)) {
+        ProgressBar(progress: progress)
+        Button("Advance") {
+            withAnimation(Tween(duration: 0.24, easing: EaseOut)) {
+                progress = 0.8
             }
         }
     }
@@ -54,15 +52,13 @@ Standalone easing presets can be used in the same places as springs and tweens:
 app AnimatedDetails {
     state detailsVisible: Bool = false
 
-    body {
-        Button("Show details") {
-            detailsVisible = !detailsVisible
-        }
-
-        if detailsVisible {
-            Text("Your saved preferences")
-        }.transition(.slide(from: .bottom), animation: Spring(response: 0.35, damping: 0.82))
+    Button("Show details") {
+        detailsVisible = !detailsVisible
     }
+
+    if detailsVisible {
+        Text("Your saved preferences")
+    }.transition(.slide(from: .bottom), animation: Spring(response: 0.35, damping: 0.82))
 }
 ```
 
@@ -90,26 +86,24 @@ each tween can set a different stage for a short pulse:
 app FollowArtistButton {
     state iconScale: Float64 = 1.0
 
-    body {
-        Column(scale: iconScale) {
-            Icon(Icons.Brand.heart, description: "Follow artist", size: 21, color: "#FFFFFF")
+    Column(scale: iconScale) {
+        Icon(Icons.Brand.heart, description: "Follow artist", size: 21, color: "#FFFFFF")
+    }
+    Button("Follow") {
+        withAnimation(Tween(duration: 0.07, easing: Linear)) {
+            iconScale = 0.5
         }
-        Button("Follow") {
-            withAnimation(Tween(duration: 0.07, easing: Linear)) {
-                iconScale = 0.5
-            }
-            Task.launch(executor: TaskExecutor.Main) {
-                try {
-                    await Time.sleep(milliseconds: 70)
-                    withAnimation(Tween(duration: 0.15, easing: Linear)) {
-                        iconScale = 1.2
-                    }
-                    await Time.sleep(milliseconds: 150)
-                    withAnimation(Tween(duration: 0.1, easing: Linear)) {
-                        iconScale = 1.0
-                    }
-                } catch {
+        Task.launch(executor: TaskExecutor.Main) {
+            try {
+                await Time.sleep(milliseconds: 70)
+                withAnimation(Tween(duration: 0.15, easing: Linear)) {
+                    iconScale = 1.2
                 }
+                await Time.sleep(milliseconds: 150)
+                withAnimation(Tween(duration: 0.1, easing: Linear)) {
+                    iconScale = 1.0
+                }
+            } catch {
             }
         }
     }
@@ -128,24 +122,22 @@ its horizontal scale at `1`:
 app ShuffleControl {
     state iconScaleY: Float64 = 1.0
 
-    body {
-        Pressable(accessibilityLabel: "Shuffle", accessibilityRole: Button) {
-            Row(scaleY: iconScaleY) {
-                Icon(Icons.system.music, description: "", size: 18, color: "#FFFFFF")
-            }
+    Pressable(accessibilityLabel: "Shuffle", accessibilityRole: Button) {
+        Row(scaleY: iconScaleY) {
+            Icon(Icons.system.music, description: "", size: 18, color: "#FFFFFF")
         }
-        .onTap {
-            Task.launch(executor: TaskExecutor.Main) {
-                try {
-                    withAnimation(Tween(duration: 0.13, easing: EaseInOut)) {
-                        iconScaleY = 0.0
-                    }
-                    await Time.sleep(milliseconds: 130)
-                    withAnimation(Tween(duration: 0.13, easing: EaseInOut)) {
-                        iconScaleY = 1.0
-                    }
-                } catch {
+    }
+    .onTap {
+        Task.launch(executor: TaskExecutor.Main) {
+            try {
+                withAnimation(Tween(duration: 0.13, easing: EaseInOut)) {
+                    iconScaleY = 0.0
                 }
+                await Time.sleep(milliseconds: 130)
+                withAnimation(Tween(duration: 0.13, easing: EaseInOut)) {
+                    iconScaleY = 1.0
+                }
+            } catch {
             }
         }
     }

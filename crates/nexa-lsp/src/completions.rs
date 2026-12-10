@@ -26,6 +26,8 @@ struct Word {
 enum Region {
     Root,
     AppMembers,
+    ScreenMembers,
+    ComponentMembers,
     Nodes,
     Actions,
     FunctionBody,
@@ -132,7 +134,9 @@ fn get_document_completions_with_icons(
 
     match region_at(&facts) {
         Region::Root => add_root_completions(&facts, &mut items),
-        Region::AppMembers => add_app_member_completions(&facts, &mut items),
+        Region::AppMembers => add_app_member_completions(source, &facts, &mut items),
+        Region::ScreenMembers => add_scope_member_completions(source, &facts, false, &mut items),
+        Region::ComponentMembers => add_scope_member_completions(source, &facts, true, &mut items),
         Region::Nodes => add_node_completions(source, &facts, &mut items),
         Region::Actions | Region::FunctionBody => {
             add_action_completions(source, &facts, &mut items)
@@ -327,14 +331,27 @@ fn region_at(facts: &CursorFacts) -> Region {
     let Some((_, open_index)) = facts.open.iter().rev().find(|(kind, _)| *kind == '{') else {
         return Region::Root;
     };
+    match declaration_kind(&facts.words, *open_index) {
+        Some("app") => return Region::AppMembers,
+        Some("screen") => return Region::ScreenMembers,
+        Some("component") => return Region::ComponentMembers,
+        _ => {}
+    }
     let owner = previous_identifier(&facts.words, *open_index);
+    let owner = if owner.as_deref() == Some("async") {
+        facts.words[..*open_index]
+            .iter()
+            .rposition(|word| word.text == "async")
+            .and_then(|index| previous_identifier(&facts.words, index))
+    } else {
+        owner
+    };
     match owner.as_deref() {
-        Some("body") => Region::Nodes,
-        Some("app") => Region::AppMembers,
         Some("fn") => Region::FunctionBody,
-        Some("if" | "else" | "for" | "while" | "catch" | "OnAppear" | "OnDisappear") => {
-            Region::Actions
-        }
+        Some(
+            "if" | "else" | "for" | "while" | "catch" | "onAppear" | "onDisappear" | "onFocus"
+            | "onBlur" | "onActive" | "onInactive" | "onBackground",
+        ) => Region::Actions,
         Some(name) if catalog::component_schema(name).is_some() => {
             let schema = catalog::component_schema(name);
             if matches!(
@@ -351,22 +368,23 @@ fn region_at(facts: &CursorFacts) -> Region {
                 Region::Actions
             }
         }
-        _ => {
-            // Body is generally separated from its declaration, for example
-            // `component Row(...) { body { ... } }`; inspect enclosing owners.
-            if facts.open.iter().any(|(_, index)| {
-                previous_identifier(&facts.words, *index).as_deref() == Some("body")
-            }) {
-                Region::Nodes
-            } else if facts.open.iter().any(|(_, index)| {
-                previous_identifier(&facts.words, *index).as_deref() == Some("app")
-            }) {
-                Region::AppMembers
-            } else {
-                Region::Expression
-            }
-        }
+        _ => Region::Expression,
     }
+}
+
+fn declaration_kind(words: &[Word], open_index: usize) -> Option<&str> {
+    let header = words.get(..open_index)?;
+    let boundary = header
+        .iter()
+        .rposition(|word| matches!(word.text.as_str(), "{" | "}" | ";"))
+        .map_or(0, |index| index + 1);
+    header[boundary..]
+        .iter()
+        .rev()
+        .find_map(|word| match word.text.as_str() {
+            "app" | "screen" | "component" => Some(word.text.as_str()),
+            _ => None,
+        })
 }
 
 fn previous_identifier(words: &[Word], before: usize) -> Option<String> {
@@ -726,17 +744,17 @@ fn add_root_completions(facts: &CursorFacts, items: &mut Vec<CompletionItem>) {
         (
             "app",
             "Application entry point",
-            "app ${1:MyApp} {\n    body {\n        $0\n    }\n}",
+            "app ${1:MyApp} {\n    $0\n}",
         ),
         (
             "screen",
             "Named navigation screen",
-            "screen ${1:Home} {\n    body {\n        $0\n    }\n}",
+            "screen ${1:Home} {\n    $0\n}",
         ),
         (
             "component",
             "Reusable UI component",
-            "component ${1:MyComponent} {\n    body {\n        $0\n    }\n}",
+            "component ${1:MyComponent}() {\n    $0\n}",
         ),
         (
             "struct",
@@ -773,9 +791,8 @@ fn add_root_completions(facts: &CursorFacts, items: &mut Vec<CompletionItem>) {
     add_type_completions(facts, items);
 }
 
-fn add_app_member_completions(facts: &CursorFacts, items: &mut Vec<CompletionItem>) {
+fn add_app_member_completions(source: &str, facts: &CursorFacts, items: &mut Vec<CompletionItem>) {
     for (label, summary, snippet) in [
-        ("body", "Application UI tree", "body {\n    $0\n}"),
         (
             "state",
             "Mutable reactive state",
@@ -794,12 +811,12 @@ fn add_app_member_completions(facts: &CursorFacts, items: &mut Vec<CompletionIte
         (
             "screen",
             "Navigation screen",
-            "screen ${1:Home} {\n    body {\n        $0\n    }\n}",
+            "screen ${1:Home} {\n    $0\n}",
         ),
         (
             "component",
             "Reusable component",
-            "component ${1:Row} {\n    body {\n        $0\n    }\n}",
+            "component ${1:Row}() {\n    $0\n}",
         ),
         (
             "enum",
@@ -824,6 +841,50 @@ fn add_app_member_completions(facts: &CursorFacts, items: &mut Vec<CompletionIte
         }
     }
     add_type_completions(facts, items);
+    add_node_completions(source, facts, items);
+}
+
+fn add_scope_member_completions(
+    source: &str,
+    facts: &CursorFacts,
+    component_scope: bool,
+    items: &mut Vec<CompletionItem>,
+) {
+    for (label, summary, snippet) in [
+        (
+            "state",
+            "Mutable reactive state",
+            "state ${1:value}: ${2:String} = ${3:\"\"}",
+        ),
+        (
+            "let",
+            "Immutable binding",
+            "let ${1:value}: ${2:String} = ${3:\"\"}",
+        ),
+        (
+            "derived",
+            "Derived reactive state",
+            "derived ${1:value}: ${2:String} = ${3:\"\"}",
+        ),
+        (
+            "fn",
+            "Component method",
+            "fn ${1:name}() -> ${2:Void} {\n    $0\n}",
+        ),
+    ] {
+        if (label != "fn" || component_scope) && label.starts_with(&facts.prefix) {
+            push_item(
+                items,
+                label.to_owned(),
+                Some(CompletionItemKind::Snippet),
+                Some(summary.to_owned()),
+                None,
+                snippet,
+            );
+        }
+    }
+    add_type_completions(facts, items);
+    add_node_completions(source, facts, items);
 }
 
 fn add_node_completions(source: &str, facts: &CursorFacts, items: &mut Vec<CompletionItem>) {
@@ -1341,11 +1402,13 @@ mod tests {
     }
 
     #[test]
-    fn app_body_suggests_components_but_action_body_suggests_symbols_and_statements() {
-        let source = "app P {\n state count: Int32 = 0\n body {\n  Tex\n  Button(\"Add\") {\n   coun\n  }\n }\n}";
+    fn app_scope_suggests_declarations_and_nodes_while_actions_suggest_statements() {
+        let source =
+            "app P {\n state count: Int32 = 0\n \n  Tex\n  Button(\"Add\") {\n   coun\n  }\n \n}";
         let nodes = labels_at(source, 3, 5);
         assert!(nodes.contains(&"Text".to_owned()));
         assert!(!nodes.contains(&"app".to_owned()));
+        assert!(!nodes.contains(&"body".to_owned()));
         let action = labels_at(source, 5, 3);
         assert!(action.contains(&"count".to_owned()));
         assert!(action.contains(&"if".to_owned()));
@@ -1353,8 +1416,17 @@ mod tests {
     }
 
     #[test]
+    fn screen_and_component_scopes_suggest_direct_nodes() {
+        for source in ["screen Home { Tex }", "component Row() { Tex }"] {
+            let labels = labels_at(source, 0, source.find("Tex").unwrap_or(0) as u32 + 3);
+            assert!(labels.contains(&"Text".to_owned()), "{source}: {labels:?}");
+            assert!(!labels.contains(&"body".to_owned()), "{source}: {labels:?}");
+        }
+    }
+
+    #[test]
     fn component_arguments_offer_only_contextual_schema_fields() {
-        let source = "app P { body { Column(gap: 8, padd) { Text(\"x\") } } }";
+        let source = "app P {  Column(gap: 8, padd) { Text(\"x\") }  }";
         let offset = source.find("padd").unwrap_or(0) + 4;
         let line_index = crate::line_index::LineIndex::new(source);
         let labels = get_completions(source, line_index.to_position(source, offset));
@@ -1369,7 +1441,7 @@ mod tests {
 
     #[test]
     fn text_components_offer_the_translator_comment_argument() {
-        let source = "app P { body { Text(\"Save\", comm) } }";
+        let source = "app P {  Text(\"Save\", comm)  }";
         let index = crate::line_index::LineIndex::new(source);
         let cursor = source.find("comm").unwrap_or(0) + "comm".len();
         let labels = get_completions(source, index.to_position(source, cursor))
@@ -1381,7 +1453,7 @@ mod tests {
 
     #[test]
     fn member_completion_uses_the_actual_namespace() {
-        let source = "app P { body { Text(Locale.dis) } }";
+        let source = "app P {  Text(Locale.dis)  }";
         let offset = source.find("dis)").unwrap_or(0) + 3;
         let index = crate::line_index::LineIndex::new(source);
         let labels = get_completions(source, index.to_position(source, offset))
@@ -1415,7 +1487,7 @@ mod tests {
 
     #[test]
     fn snippets_replace_the_prefix_and_declare_snippet_format() {
-        let source = "app P { body { But } }";
+        let source = "app P {  But  }";
         let index = crate::line_index::LineIndex::new(source);
         let items = get_completions(
             source,
@@ -1433,15 +1505,38 @@ mod tests {
     }
 
     #[test]
-    fn comments_and_incomplete_strings_do_not_create_fake_member_contexts() {
-        let source = "app P { body { Text(\".onTap\") // .onTap\n Tex } }";
-        let items = labels_at(source, 1, 5);
-        assert!(items.contains(&"Text".to_owned()));
-        let string_items = get_completions(
-            "app P { body { Text(\"unterminated",
+    fn declaration_snippets_use_direct_ui_content() {
+        let items = get_completions(
+            "",
             Position {
                 line: 0,
-                character: 34,
+                character: 0,
+            },
+        );
+        for (label, expected) in [
+            ("app", "app ${1:MyApp} {\n    $0\n}"),
+            ("screen", "screen ${1:Home} {\n    $0\n}"),
+            ("component", "component ${1:MyComponent}() {\n    $0\n}"),
+        ] {
+            let item = items
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap_or_else(|| panic!("{label} declaration snippet"));
+            assert_eq!(item.insert_text.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn comments_and_incomplete_strings_do_not_create_fake_member_contexts() {
+        let source = "app P {  Text(\".onTap\") // .onTap\n Tex  }";
+        let items = labels_at(source, 1, 5);
+        assert!(items.contains(&"Text".to_owned()));
+        let incomplete = "app P { Text(\"unterminated";
+        let string_items = get_completions(
+            incomplete,
+            Position {
+                line: 0,
+                character: incomplete.len() as u32,
             },
         );
         assert!(string_items.is_empty());
@@ -1455,7 +1550,7 @@ mod tests {
         std::fs::write(icons.join("heart.svg"), "<svg/>").expect("write heart icon");
         std::fs::write(icons.join("heart_filled.svg"), "<svg/>").expect("write filled heart icon");
 
-        let selector = "app P { body { Icon(Icons.Br) } }";
+        let selector = "app P {  Icon(Icons.Br)  }";
         let selector_index = crate::line_index::LineIndex::new(selector);
         let selector_items = get_project_document_completions(
             selector,
@@ -1465,7 +1560,7 @@ mod tests {
         );
         assert!(selector_items.iter().any(|item| item.label == "Brand"));
 
-        let name = "app P { body { Icon(Icons.Brand.heart) } }";
+        let name = "app P {  Icon(Icons.Brand.heart)  }";
         let name_index = crate::line_index::LineIndex::new(name);
         let name_items = get_project_document_completions(
             name,

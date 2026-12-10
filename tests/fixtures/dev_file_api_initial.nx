@@ -1,7 +1,5 @@
 app DevFileApiSmoke {
     state status: String = "Waiting"
 
-    body {
-        Text("File: $status")
-    }
+    Text("File: $status")
 }

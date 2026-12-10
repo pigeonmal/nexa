@@ -1,12 +1,12 @@
 app NetworkStatus {
     state online: Bool = Network.isOnline
 
-    body {
-        Column(gap: 12) {
-            Text("Network status")
-            Text(online ? "Online" : "Offline")
-            Button("Watch changes") {
-                Network.onStatusChange { isOnline -> online = isOnline }
+    Column(gap: 12) {
+        Text("Network status")
+        Text(online?"Online": "Offline")
+        Button("Watch changes") {
+            Network.onStatusChange {
+                isOnline -> online = isOnline
             }
         }
     }

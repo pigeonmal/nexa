@@ -1,14 +1,13 @@
 component BallField(balls: Array<Ball>) {
-    body {
-        ForEach(balls) { ball, index in
-            Shape(
-                shape: Circle,
-                width: ball.diameter,
-                height: ball.diameter,
-                fill: ball.colorIndex == 0 ? "#E64B73" : ball.colorIndex == 1 ? "#E347A7" : ball.colorIndex == 2 ? "#FFD15A" : ball.colorIndex == 3 ? "#16C6A7" : ball.colorIndex == 4 ? "#138FB3" : "#9660DA",
-                offsetX: ball.x,
-                offsetY: ball.y
-            )
-        }
+    ForEach(balls) {
+        ball, index in
+        Shape(
+        shape: Circle,
+        width: ball.diameter,
+        height: ball.diameter,
+        fill: ball.colorIndex == 0?"#E64B73": ball.colorIndex == 1?"#E347A7": ball.colorIndex == 2?"#FFD15A": ball.colorIndex == 3?"#16C6A7": ball.colorIndex == 4?"#138FB3": "#9660DA",
+        offsetX: ball.x,
+        offsetY: ball.y
+        )
     }
 }

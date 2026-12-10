@@ -12,11 +12,9 @@ app JsonExample {
     state raw: String = Json.stringify(value: UserProfile("Ada", 37))
     state status: String = "Not parsed yet"
 
-    body {
-        Text(raw)
-        Text(status)
-        Button("Validate JSON") {
-            status = parseAndEncode(raw)
-        }
+    Text(raw)
+    Text(status)
+    Button("Validate JSON") {
+        status = parseAndEncode(raw)
     }
 }

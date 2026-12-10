@@ -6,7 +6,7 @@ class Repository {
     async fn load() -> Int32 { return 1 }
     static async fn count() -> Int32 { return 2 }
 }
-app Demo { body { Text("ready") } }
+app Demo {  Text("ready")  }
 "#,
     )
     .expect("async class methods should parse");

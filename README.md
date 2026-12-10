@@ -108,41 +108,39 @@ app TaskManager {
     state showCompleted: Bool = false
     state draftTitle: String = ""
 
-    body {
-        Column(gap: 16, padding: 16) {
-            Text("Team tasks", fontSize: 26, fontWeight: Bold)
-            Row(gap: 8) {
-                TextInput(value: draftTitle, placeholder: "Add a task")
-                Button("Add task", icon: "add", disabled: draftTitle == "") {
-                    if draftTitle != "" {
-                        tasks.append(TaskItem(tasks.count + 1, draftTitle, "Normal", false, "Today"))
-                        draftTitle = ""
-                    }
+    Column(gap: 16, padding: 16) {
+        Text("Team tasks", fontSize: 26, fontWeight: Bold)
+        Row(gap: 8) {
+            TextInput(value: draftTitle, placeholder: "Add a task")
+            Button("Add task", icon: "add", disabled: draftTitle == "") {
+                if draftTitle != "" {
+                    tasks.append(TaskItem(tasks.count + 1, draftTitle, "Normal", false, "Today"))
+                    draftTitle = ""
                 }
             }
-            Switch(value: showCompleted, label: "Show completed tasks")
-            if tasks.isEmpty {
-                ContentUnavailable(title: "No tasks yet", icon: "checklist", description: "Add a task to start your list.")
-            } else {
-                FastList(tasks.filter { task -> showCompleted || !task.isCompleted }, key: .id) { task, index in
-                    Row(gap: 12, padding: 12, background: "#F1F5F9", cornerRadius: 10) {
-                        Button(task.isCompleted ? "Reopen" : "Complete", style: Plain) {
-                            tasks = tasks.map { current ->
-                                if current.id == task.id {
-                                    TaskItem(current.id, current.title, current.priority, !current.isCompleted, current.dueLabel)
-                                } else {
-                                    current
-                                }
+        }
+        Switch(value: showCompleted, label: "Show completed tasks")
+        if tasks.isEmpty {
+            ContentUnavailable(title: "No tasks yet", icon: "checklist", description: "Add a task to start your list.")
+        } else {
+            FastList(tasks.filter { task -> showCompleted || !task.isCompleted }, key: .id) { task, index in
+                Row(gap: 12, padding: 12, background: "#F1F5F9", cornerRadius: 10) {
+                    Button(task.isCompleted ? "Reopen" : "Complete", style: Plain) {
+                        tasks = tasks.map { current ->
+                            if current.id == task.id {
+                                TaskItem(current.id, current.title, current.priority, !current.isCompleted, current.dueLabel)
+                            } else {
+                                current
                             }
                         }
-                        Column(gap: 4) {
-                            Text("\(index + 1). \(task.title)", fontWeight: Semibold)
-                            Text(task.dueLabel, fontSize: 13, color: "#64748B")
-                        }
-                        Spacer()
-                        Row(padding: 6, background: "#E2E8F0", cornerRadius: 6) {
-                            Text(task.priority, fontSize: 12, fontWeight: Semibold, color: "#334155")
-                        }
+                    }
+                    Column(gap: 4) {
+                        Text("\(index + 1). \(task.title)", fontWeight: Semibold)
+                        Text(task.dueLabel, fontSize: 13, color: "#64748B")
+                    }
+                    Spacer()
+                    Row(padding: 6, background: "#E2E8F0", cornerRadius: 6) {
+                        Text(task.priority, fontSize: 12, fontWeight: Semibold, color: "#334155")
                     }
                 }
             }

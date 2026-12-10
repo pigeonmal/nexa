@@ -4,12 +4,10 @@ app CryptoExample {
     let signature: String = Crypto.hmacSha256(key: "secret", message: "payload")
     let nonce: String = Crypto.randomBytes(count: 16)
 
-    body {
-        Column(gap: 12) {
-            Text(sha256)
-            Text(sha512)
-            Text(signature)
-            Text(nonce)
-        }
+    Column(gap: 12) {
+        Text(sha256)
+        Text(sha512)
+        Text(signature)
+        Text(nonce)
     }
 }

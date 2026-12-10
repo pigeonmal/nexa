@@ -336,7 +336,7 @@ fn type_matrix_plugin(temp: &TempProject, include_android_nested_map: bool) -> (
     let entry = temp.0.join("main.nx");
     fs::write(
         &entry,
-        "plugin \"cpp-plugin\" as Types\napp TypeMatrix { body { Button(\"Ping\") { Types.ping() } } }\n",
+        "plugin \"cpp-plugin\" as Types\napp TypeMatrix {  Button(\"Ping\") { Types.ping() }  }\n",
     )
     .expect("C++ type-matrix app should be written");
     (entry, cpp)
@@ -510,7 +510,7 @@ fn check_validates_a_project_without_native_build_tools() {
     let temp = TempProject::new("check-static");
     fs::create_dir_all(&temp.0).expect("temporary project directory should be created");
     let entry = temp.0.join("main.nx");
-    fs::write(&entry, "app CheckSample { body { Text(\"Check\") } }\n")
+    fs::write(&entry, "app CheckSample {  Text(\"Check\")  }\n")
         .expect("project entry should be written");
     let checked = Command::new(env!("CARGO_BIN_EXE_nexa"))
         .args(["check", "--android"])
@@ -852,15 +852,15 @@ fn generated_network_certificate_pinning_compiles_for_ios_when_xcode_is_availabl
     fs::write(
         &entry,
         r#"app NetworkPinTest {
-    body {
-        OnAppear async {
+
+        onAppear async {
             try {
                 await Network.fetch(url: "https://example.com")
             } catch {
             }
         }
         Text("Network")
-    }
+
 }
 
 "#,
@@ -990,15 +990,15 @@ fn generated_android_pin_decoder_validates_spki_hex_when_kotlinc_is_available() 
     fs::write(
         &entry,
         r#"app NetworkPinTest {
-    body {
-        OnAppear async {
+
+        onAppear async {
             try {
                 await Network.fetch(url: "https://example.com")
             } catch {
             }
         }
         Text("Network")
-    }
+
 }
 "#,
     )
@@ -1224,7 +1224,7 @@ fn generated_projects_integrate_plugin_services_and_ios_entitlements() {
     let entry = temp.0.join("main.nx");
     fs::write(
         &entry,
-        "plugin \"secure-plugin\" as Push\napp Demo { body { Button(\"Register\") { Push.register() } } }\n",
+        "plugin \"secure-plugin\" as Push\napp Demo {  Button(\"Register\") { Push.register() }  }\n",
     )
     .expect("Nexa app should be written");
     let output = temp.0.join("Generated");
@@ -1439,7 +1439,7 @@ int nexa_plugin_probe() { return details::value(); }
     let entry = temp.0.join("main.nx");
     fs::write(
         &entry,
-        "plugin \"cpp-plugin\" as Counter\napp Demo { body { Button(\"Ping\") { Counter.ping() } } }\n",
+        "plugin \"cpp-plugin\" as Counter\napp Demo {  Button(\"Ping\") { Counter.ping() }  }\n",
     )
     .expect("Nexa app should be written");
     let output = temp.0.join("Generated");
@@ -1743,7 +1743,7 @@ std::unique_ptr<MeterSpec> makeMeterImpl(double initial, std::string label, std:
     let entry = temp.0.join("main.nx");
     fs::write(
         &entry,
-        "plugin \"cpp-plugin\" as Counter\napp Demo { body { Button(\"Increment\") { Counter.increment(1) } } }\n",
+        "plugin \"cpp-plugin\" as Counter\napp Demo {  Button(\"Increment\") { Counter.increment(1) }  }\n",
     )
     .expect("Nexa app should be written");
 

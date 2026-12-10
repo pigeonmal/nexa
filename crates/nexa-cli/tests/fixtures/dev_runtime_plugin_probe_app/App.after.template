@@ -60,160 +60,158 @@ app DevRuntimeProbe {
     state genericResultOutput: Result<ProbePayload, ProbeFailure> = Ok(ProbePayload("initial", 46))
     state genericResultPayload: ProbePayload = ProbePayload("", 0)
 
-    body {
-        OnAppear async {
-            withAnimation(Spring(response: 0.35, damping: 0.8)) {
-                animationProgress = 1.0
-            }
-            Log.info(message: "DEVRT_WITH_ANIMATION_PASS")
-            Task.launch(handle: foregroundMainTask, executor: TaskExecutor.Main) {
-                Log.info(message: "DEVRT_TASK_MAIN_PASS")
-            }
-            Task.launch(handle: foregroundBackgroundTask, executor: TaskExecutor.Background) {
-                Log.info(message: "DEVRT_TASK_BACKGROUND_PASS")
-            }
-            asyncSum = (await asyncFirst()) + (await asyncSecond())
-            asyncValues = [await asyncFirst(), await asyncSecond()]
-            asyncConditional = if await asyncFirst() == 20 { await asyncSecond() } else { 0 }
-            if asyncSum == 42
-                && asyncValues.count == 2
-                && asyncValues[0] == 20
-                && asyncValues[1] == 22
-                && asyncConditional == 22 {
-                Log.info(message: "DEVRT_ASYNC_NESTED_EXPRESSION_PASS")
-            } else {
-                Log.error(message: "DEVRT_ASYNC_NESTED_EXPRESSION_FAIL")
-            }
-
-            if DevProbe.increment(41) == 42 {
-                Log.info(message: "DEVRT_SERVICE_SYNC_PASS")
-            }
-            try {
-                await DevProbe.fail()
-                Log.error(message: "DEVRT_SERVICE_TYPED_ERROR_FAIL")
-            } catch {
-                case DevProbe.ProbeError.rejected(value, reason) {
-                    if value.score == 47 && reason == "service-probe" {
-                        Log.info(message: "DEVRT_SERVICE_TYPED_ERROR_PASS")
-                    }
-                }
-                else {
-                    Log.error(message: "DEVRT_SERVICE_TYPED_ERROR_WRONG_CASE")
-                }
-            }
-            probe.changed { value ->
-                if value.score == 42 {
-                    Log.info(message: "DEVRT_NATIVE_EVENT_PASS")
-                }
-            }
-            probe.replace(probe.updated())
-            probe.value = probe.updated()
-            probe.emit()
-            if probe.value.score == 42 {
-                Log.info(message: "DEVRT_PROPERTY_WRITE_READ_PASS")
-            }
-            byteSetProbe.changed { values ->
-                if values.count == 1 {
-                    Log.info(message: "DEVRT_BYTE_SET_EVENT_PASS")
-                }
-            }
-            if byteSetProbe.replace(byteSetProbe.values).count == 1
-                && byteSetProbe.values.count == 1 {
-                Log.info(message: "DEVRT_BYTE_SET_PROPERTY_RESULT_PASS")
-            }
-            byteSetProbe.emit()
-            genericScalar = probe.echo<Int32>(42)
-            if genericScalar == 42 {
-                Log.info(message: "DEVRT_GENERIC_SCALAR_PASS")
-            }
-            optionalValues = probe.echo<Array<String?>>(optionalInput)
-            if optionalValues.count == 2
-                && (optionalValues[0] ?? "") == "one"
-                && optionalValues[1] == null {
-                Log.info(message: "DEVRT_GENERIC_OPTIONAL_ARRAY_PASS")
-            }
-            genericOptionalOutput = probe.echoOptional<String>(genericOptionalInput)
-            if probe.hasValue<String>(genericOptionalInput)
-                && (genericOptionalOutput ?? "") == "optional" {
-                Log.info(message: "DEVRT_GENERIC_OPTIONAL_VALUE_PASS")
-            }
-            genericOptionalOutput = probe.echoOptional<String>(null)
-            if !probe.hasValue<String>(null) && genericOptionalOutput == null {
-                Log.info(message: "DEVRT_GENERIC_OPTIONAL_NULL_PASS")
-            }
-            genericSetOutput = probe.echo<Set<Int32>>(genericSetInput)
-            if genericSetOutput.count == 2 {
-                Log.info(message: "DEVRT_GENERIC_SET_PASS")
-            }
-            genericMapInput = probe.numericMap()
-            genericMapOutput = probe.echo<Map<Int32, Int32>>(genericMapInput)
-            if genericMapOutput.count == 2 && (genericMapOutput[2] ?? 0) == 42 {
-                Log.info(message: "DEVRT_GENERIC_MAP_PASS")
-            }
-            genericPairOutput = probe.echo<Pair<String, Int32>>(genericPairInput)
-            if genericPairOutput.first == "pair" && genericPairOutput.second == 43 {
-                Log.info(message: "DEVRT_GENERIC_PAIR_PASS")
-            }
-            genericTripleOutput = probe.echo<Triple<String, Int32, Bool>>(genericTripleInput)
-            if genericTripleOutput.first == "triple" && genericTripleOutput.second == 44 && genericTripleOutput.third {
-                Log.info(message: "DEVRT_GENERIC_TRIPLE_PASS")
-            }
-            genericBytesOutput = probe.echo<Bytes>(genericBytesInput)
-            if Bytes.count(bytes: genericBytesOutput) == 5 {
-                Log.info(message: "DEVRT_GENERIC_BYTES_PASS")
-            }
-            genericEnumOutput = probe.echo<ProbeMode>(ProbeMode.fast)
-            if genericEnumOutput == ProbeMode.fast {
-                Log.info(message: "DEVRT_GENERIC_ENUM_PASS")
-            }
-            genericStructOutput = probe.echo<ProbePayload>(ProbePayload("struct", 45))
-            if genericStructOutput.label == "struct" && genericStructOutput.score == 45 {
-                Log.info(message: "DEVRT_GENERIC_STRUCT_PASS")
-            }
-            genericEnvelopeOutput = probe.echo<ProbeEnvelope>(ProbeEnvelope(
-                ProbePayload("nested", 46),
-                ["one", null],
-                ["present": 7, "null": null]
-            ))
-            if genericEnvelopeOutput.payload.score == 46
-                && genericEnvelopeOutput.labels.count == 2
-                && genericEnvelopeOutput.labels[1] == null
-                && genericEnvelopeOutput.metadata.count == 2 {
-                Log.info(message: "DEVRT_GENERIC_NESTED_STRUCT_PASS")
-            }
-            genericResultOutput = probe.echo<Result<ProbePayload, ProbeFailure>>(genericResultInput)
-            try {
-                genericResultPayload = genericResultOutput?
-                if genericResultPayload.label == "result"
-                    && genericResultPayload.score == 48 {
-                    Log.info(message: "DEVRT_GENERIC_RESULT_PASS")
-                }
-            } catch {
-                Log.error(message: "DEVRT_GENERIC_RESULT_FAIL")
-            }
-
-            try {
-                await probe.fail()
-                Log.error(message: "DEVRT_TYPED_ERROR_FAIL")
-            } catch {
-                case DevProbe.ProbeError.rejected(value, reason) {
-                    if value.score == 42 && reason == "runtime-probe" {
-                        Log.info(message: "DEVRT_TYPED_ERROR_PASS")
-                    }
-                }
-                else {
-                    Log.error(message: "DEVRT_TYPED_ERROR_WRONG_CASE")
-                }
-            }
+    onAppear async {
+        withAnimation(Spring(response: 0.35, damping: 0.8)) {
+            animationProgress = 1.0
+        }
+        Log.info(message: "DEVRT_WITH_ANIMATION_PASS")
+        Task.launch(handle: foregroundMainTask, executor: TaskExecutor.Main) {
+            Log.info(message: "DEVRT_TASK_MAIN_PASS")
+        }
+        Task.launch(handle: foregroundBackgroundTask, executor: TaskExecutor.Background) {
+            Log.info(message: "DEVRT_TASK_BACKGROUND_PASS")
+        }
+        asyncSum = (await asyncFirst()) + (await asyncSecond())
+        asyncValues = [await asyncFirst(), await asyncSecond()]
+        asyncConditional = if await asyncFirst() == 20 { await asyncSecond() } else { 0 }
+        if asyncSum == 42
+            && asyncValues.count == 2
+            && asyncValues[0] == 20
+            && asyncValues[1] == 22
+            && asyncConditional == 22 {
+            Log.info(message: "DEVRT_ASYNC_NESTED_EXPRESSION_PASS")
+        } else {
+            Log.error(message: "DEVRT_ASYNC_NESTED_EXPRESSION_FAIL")
         }
 
-        ProgressBar(progress: animationProgress)
-        DevProbe.ProbeByteSetCard(values: byteSetProbe.values)
-            .onSelected { values ->
-                if values.count == 1 {
-                    Log.info(message: "DEVRT_BYTE_SET_COMPONENT_PASS")
+        if DevProbe.increment(41) == 42 {
+            Log.info(message: "DEVRT_SERVICE_SYNC_PASS")
+        }
+        try {
+            await DevProbe.fail()
+            Log.error(message: "DEVRT_SERVICE_TYPED_ERROR_FAIL")
+        } catch {
+            case DevProbe.ProbeError.rejected(value, reason) {
+                if value.score == 47 && reason == "service-probe" {
+                    Log.info(message: "DEVRT_SERVICE_TYPED_ERROR_PASS")
                 }
             }
-        ProbePanel(player: probe)
+            else {
+                Log.error(message: "DEVRT_SERVICE_TYPED_ERROR_WRONG_CASE")
+            }
+        }
+        probe.changed { value ->
+            if value.score == 42 {
+                Log.info(message: "DEVRT_NATIVE_EVENT_PASS")
+            }
+        }
+        probe.replace(probe.updated())
+        probe.value = probe.updated()
+        probe.emit()
+        if probe.value.score == 42 {
+            Log.info(message: "DEVRT_PROPERTY_WRITE_READ_PASS")
+        }
+        byteSetProbe.changed { values ->
+            if values.count == 1 {
+                Log.info(message: "DEVRT_BYTE_SET_EVENT_PASS")
+            }
+        }
+        if byteSetProbe.replace(byteSetProbe.values).count == 1
+            && byteSetProbe.values.count == 1 {
+            Log.info(message: "DEVRT_BYTE_SET_PROPERTY_RESULT_PASS")
+        }
+        byteSetProbe.emit()
+        genericScalar = probe.echo<Int32>(42)
+        if genericScalar == 42 {
+            Log.info(message: "DEVRT_GENERIC_SCALAR_PASS")
+        }
+        optionalValues = probe.echo<Array<String?>>(optionalInput)
+        if optionalValues.count == 2
+            && (optionalValues[0] ?? "") == "one"
+            && optionalValues[1] == null {
+            Log.info(message: "DEVRT_GENERIC_OPTIONAL_ARRAY_PASS")
+        }
+        genericOptionalOutput = probe.echoOptional<String>(genericOptionalInput)
+        if probe.hasValue<String>(genericOptionalInput)
+            && (genericOptionalOutput ?? "") == "optional" {
+            Log.info(message: "DEVRT_GENERIC_OPTIONAL_VALUE_PASS")
+        }
+        genericOptionalOutput = probe.echoOptional<String>(null)
+        if !probe.hasValue<String>(null) && genericOptionalOutput == null {
+            Log.info(message: "DEVRT_GENERIC_OPTIONAL_NULL_PASS")
+        }
+        genericSetOutput = probe.echo<Set<Int32>>(genericSetInput)
+        if genericSetOutput.count == 2 {
+            Log.info(message: "DEVRT_GENERIC_SET_PASS")
+        }
+        genericMapInput = probe.numericMap()
+        genericMapOutput = probe.echo<Map<Int32, Int32>>(genericMapInput)
+        if genericMapOutput.count == 2 && (genericMapOutput[2] ?? 0) == 42 {
+            Log.info(message: "DEVRT_GENERIC_MAP_PASS")
+        }
+        genericPairOutput = probe.echo<Pair<String, Int32>>(genericPairInput)
+        if genericPairOutput.first == "pair" && genericPairOutput.second == 43 {
+            Log.info(message: "DEVRT_GENERIC_PAIR_PASS")
+        }
+        genericTripleOutput = probe.echo<Triple<String, Int32, Bool>>(genericTripleInput)
+        if genericTripleOutput.first == "triple" && genericTripleOutput.second == 44 && genericTripleOutput.third {
+            Log.info(message: "DEVRT_GENERIC_TRIPLE_PASS")
+        }
+        genericBytesOutput = probe.echo<Bytes>(genericBytesInput)
+        if Bytes.count(bytes: genericBytesOutput) == 5 {
+            Log.info(message: "DEVRT_GENERIC_BYTES_PASS")
+        }
+        genericEnumOutput = probe.echo<ProbeMode>(ProbeMode.fast)
+        if genericEnumOutput == ProbeMode.fast {
+            Log.info(message: "DEVRT_GENERIC_ENUM_PASS")
+        }
+        genericStructOutput = probe.echo<ProbePayload>(ProbePayload("struct", 45))
+        if genericStructOutput.label == "struct" && genericStructOutput.score == 45 {
+            Log.info(message: "DEVRT_GENERIC_STRUCT_PASS")
+        }
+        genericEnvelopeOutput = probe.echo<ProbeEnvelope>(ProbeEnvelope(
+            ProbePayload("nested", 46),
+            ["one", null],
+            ["present": 7, "null": null]
+        ))
+        if genericEnvelopeOutput.payload.score == 46
+            && genericEnvelopeOutput.labels.count == 2
+            && genericEnvelopeOutput.labels[1] == null
+            && genericEnvelopeOutput.metadata.count == 2 {
+            Log.info(message: "DEVRT_GENERIC_NESTED_STRUCT_PASS")
+        }
+        genericResultOutput = probe.echo<Result<ProbePayload, ProbeFailure>>(genericResultInput)
+        try {
+            genericResultPayload = genericResultOutput?
+            if genericResultPayload.label == "result"
+                && genericResultPayload.score == 48 {
+                Log.info(message: "DEVRT_GENERIC_RESULT_PASS")
+            }
+        } catch {
+            Log.error(message: "DEVRT_GENERIC_RESULT_FAIL")
+        }
+
+        try {
+            await probe.fail()
+            Log.error(message: "DEVRT_TYPED_ERROR_FAIL")
+        } catch {
+            case DevProbe.ProbeError.rejected(value, reason) {
+                if value.score == 42 && reason == "runtime-probe" {
+                    Log.info(message: "DEVRT_TYPED_ERROR_PASS")
+                }
+            }
+            else {
+                Log.error(message: "DEVRT_TYPED_ERROR_WRONG_CASE")
+            }
+        }
     }
+
+    ProgressBar(progress: animationProgress)
+    DevProbe.ProbeByteSetCard(values: byteSetProbe.values)
+        .onSelected { values ->
+            if values.count == 1 {
+                Log.info(message: "DEVRT_BYTE_SET_COMPONENT_PASS")
+            }
+        }
+    ProbePanel(player: probe)
 }

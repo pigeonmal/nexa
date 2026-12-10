@@ -1498,7 +1498,13 @@ fn prepare_ios(
         .iter()
         .map(|artifact| artifact.name.clone())
         .collect::<Vec<_>>();
-    let resources = plugins::stage_ios_plugin_resources(root, source_root, app_name, plugins, generation.config)?;
+    let resources = plugins::stage_ios_plugin_resources(
+        root,
+        source_root,
+        app_name,
+        plugins,
+        generation.config,
+    )?;
     let translations = localization::synchronize(source_root, module)?;
     let localization_catalog = if translations.strings.is_empty() {
         None
@@ -1899,7 +1905,8 @@ fn generate_android(
     project_features.uses_coroutines |= plugin_uses_coroutines;
     plugins::copy_android_plugin_cpp_sources(root, plugins, &package)?;
     let local_aars = plugins::copy_android_plugin_artifacts(root, plugins)?;
-    let resources = plugins::stage_android_plugin_resources(root, source_root, plugins, generation.config)?;
+    let resources =
+        plugins::stage_android_plugin_resources(root, source_root, plugins, generation.config)?;
     copy_config_icons(root, app_name, generation.config)?;
     plugins::copy_plugin_assets(root, app_name, module)?;
     assets::copy_android_project_images(&project_images, root)?;
@@ -3005,7 +3012,7 @@ mod tests {
     #[test]
     fn unresolved_custom_text_fonts_report_a_project_configuration_error() {
         let module = nexa_compiler::compile(
-            r##"app MissingFont { body { Text("Assigned tasks", fontFamily: "Brand Display") } }"##,
+            r##"app MissingFont {  Text("Assigned tasks", fontFamily: "Brand Display")  }"##,
         )
         .expect("compile missing font fixture");
         let error =
@@ -3038,10 +3045,10 @@ mod tests {
         )
         .expect("write the custom SVG icon");
         let entry = project.write_app(
-            r##"app IconFontValidation { body {
+            r##"app IconFontValidation {
                 Text("Assigned task", fontFamily: "Gilroy")
                 Icon(Icons.Brand.heart, description: "Save task", size: 24)
-            } }"##,
+             }"##,
         );
 
         let module = nexa_compiler::compile_file(&entry)
@@ -3067,12 +3074,12 @@ mod tests {
             .expect("copy the parity font face");
         }
         let entry = project.write_app(
-            r##"app TextFontFallbackProbe { body {
+            r##"app TextFontFallbackProbe {
                 Text("Normal face", fontFamily: "Gilroy", fontWeight: Normal)
                 Text("Medium fallback", fontFamily: "Gilroy", fontWeight: Medium)
                 Text("Semibold face", fontFamily: "Gilroy", fontWeight: Semibold)
                 Text("Bold fallback", fontFamily: "Gilroy", fontWeight: Bold)
-            } }"##,
+             }"##,
         );
         let catalog = super::assets::load_font_catalog(project.path(), &[])
             .expect("discover font families from embedded font metadata");
@@ -3126,11 +3133,11 @@ mod tests {
     fn text_input_only_aot_keeps_locale_and_layout_helpers_without_icon_dependency() {
         let project = TestProject::new("nexa-text-input-only-aot");
         let entry = project.write_app(
-            r##"app TextInputOnly { state query: String = "" body {
+            r##"app TextInputOnly { state query: String = ""
                 Column(width: Fill, height: Fill, gap: 16, padding: 16) {
                     TextInput(value: query, placeholder: "Search tasks", clearable: true)
                 }
-            } }"##,
+             }"##,
         );
         let compilations =
             compile_file_with_warnings_for_targets(&entry, &[Target::Swift, Target::Kotlin])
@@ -3192,9 +3199,8 @@ mod tests {
 
     #[test]
     fn native_dev_runtime_schemas_use_canonical_rust_versions() {
-        let module =
-            nexa_compiler::compile(r##"app DevIrVersionProbe { body { Text("Ready") } }"##)
-                .expect("compile the Dev IR version fixture");
+        let module = nexa_compiler::compile(r##"app DevIrVersionProbe {  Text("Ready")  }"##)
+            .expect("compile the Dev IR version fixture");
         let swift = dev_runtime_source(
             "NexaDevSchema.swift",
             include_str!("../../../runtime/ios/NexaDevSchema.swift"),
@@ -3250,7 +3256,7 @@ mod tests {
         assert!(!release_gradle.contains("testImplementation(\"junit:junit"));
         assert!(!release_gradle.contains("unitTests.isReturnDefaultValues"));
 
-        let module = nexa_compiler::compile("app PatchTests { body { Text(\"Ready\") } }")
+        let module = nexa_compiler::compile("app PatchTests {  Text(\"Ready\")  }")
             .expect("compile the patch-test fixture");
         let test_source = dev_runtime_source(
             "NexaDevPatchTest.kt",
@@ -3310,7 +3316,7 @@ mod tests {
 
     #[test]
     fn dev_android_registers_shared_list_reordering_in_the_app_package() {
-        let module = nexa_compiler::compile("app ListProbe { body { Text(\"Ready\") } }")
+        let module = nexa_compiler::compile("app ListProbe {  Text(\"Ready\")  }")
             .expect("compile a host with no reorderable lists");
         let (filename, source) = super::ANDROID_DEV_RUNTIME_FILES
             .iter()
@@ -3333,7 +3339,7 @@ mod tests {
 
     #[test]
     fn dev_android_registers_shared_list_swipe_actions_in_the_app_package() {
-        let module = nexa_compiler::compile("app ListProbe { body { Text(\"Ready\") } }")
+        let module = nexa_compiler::compile("app ListProbe {  Text(\"Ready\")  }")
             .expect("compile a host with no swipe actions");
         let (filename, source) = super::ANDROID_DEV_RUNTIME_FILES
             .iter()
@@ -3479,9 +3485,8 @@ mod tests {
 
     #[test]
     fn dev_runtime_ui_defaults_are_injected_from_the_shared_design_system() {
-        let module =
-            nexa_compiler::compile(r##"app DesignSystemProbe { body { Text("Parity") } }"##)
-                .expect("compile the runtime design-system fixture");
+        let module = nexa_compiler::compile(r##"app DesignSystemProbe {  Text("Parity")  }"##)
+            .expect("compile the runtime design-system fixture");
         let swift = dev_runtime_source(
             "NexaDevRenderer.swift",
             include_str!("../../../runtime/ios/NexaDevRenderer.swift"),
@@ -3585,7 +3590,7 @@ mod tests {
     #[test]
     fn generated_dev_icon_mappings_cover_the_shared_catalog() {
         let module = nexa_compiler::compile(
-            r##"app IconMap { body { Icon(Icons.system.person, description: "Profile", size: 24, color: "#FFFFFF") } }"##,
+            r##"app IconMap {  Icon(Icons.system.person, description: "Profile", size: 24, color: "#FFFFFF")  }"##,
         )
         .expect("compile icon mapping fixture");
         let swift = dev_runtime_source(
@@ -3639,12 +3644,12 @@ mod tests {
             .expect("load actual fixture font metadata");
         let icon_project = TestProject::new("nexa-dev-runtime-custom-icons");
         let entry = icon_project.write_app(
-            r##"app FontRuntimeProbe { body {
+            r##"app FontRuntimeProbe {
                 Text("Regular fallback", fontFamily: "Gilroy", fontWeight: Medium)
                 Text("Exact face", fontFamily: "Gilroy", fontWeight: Semibold)
                 Text("Semibold fallback", fontFamily: "Gilroy", fontWeight: Bold)
                 Icon(Icons.Brand.heart, description: "Brand", size: 24, color: "#000000")
-            } }"##,
+             }"##,
         );
         let icon_path = icon_project.join("assets/icons/Brand/heart.svg");
         std::fs::create_dir_all(icon_path.parent().expect("icon directory"))
@@ -4017,10 +4022,10 @@ app VideoPlayerRouteSharing {{
         }}
     }}
 
-    body {{
-        OnDisappear {{ sharedPlayer.dispose() }}
+
+        onDisappear {{ sharedPlayer.dispose() }}
         NavigationStack(root: Library)
-    }}
+
 }}
 "#
             ),

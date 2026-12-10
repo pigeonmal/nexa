@@ -10,18 +10,16 @@ Nexa UI components compile to SwiftUI on iOS and Jetpack Compose on Android. Thi
 app ProfileCard {
     state notificationsEnabled: Bool = true
 
-    body {
-        Column(gap: 12, padding: 16, background: "#F1F5F9", cornerRadius: 12) {
-            Row(gap: 10, alignment: Center) {
-                Icon(Icons.system.account_circle, description: "Profile", size: 40, color: "#2563EB")
-                Column(gap: 3) {
-                    Text("Alex Morgan", fontSize: 20, fontWeight: Semibold)
-                    Text("Product designer", fontSize: 14, color: "#475569")
-                }
-                Spacer()
+    Column(gap: 12, padding: 16, background: "#F1F5F9", cornerRadius: 12) {
+        Row(gap: 10, alignment: Center) {
+            Icon(Icons.system.account_circle, description: "Profile", size: 40, color: "#2563EB")
+            Column(gap: 3) {
+                Text("Alex Morgan", fontSize: 20, fontWeight: Semibold)
+                Text("Product designer", fontSize: 14, color: "#475569")
             }
-            Switch(value: notificationsEnabled, label: "Project updates")
+            Spacer()
         }
+        Switch(value: notificationsEnabled, label: "Project updates")
     }
 }
 ```
@@ -34,19 +32,17 @@ app ProfileCard {
 app CartTotal {
     state total: Float64 = 42.99
 
-    body {
-        Column(gap: 12, padding: 20) {
-            NumberFlow(
-                value: total,
-                format: Currency,
-                currencyCode: "EUR",
-                maximumFractionDigits: 2,
-                animation: Spring(response: 0.35, damping: 0.82),
-                fontSize: 32,
-                fontWeight: Bold,
-            )
-            Button("Add 10 cents") { total = total + 0.1 }
-        }
+    Column(gap: 12, padding: 20) {
+        NumberFlow(
+            value: total,
+            format: Currency,
+            currencyCode: "EUR",
+            maximumFractionDigits: 2,
+            animation: Spring(response: 0.35, damping: 0.82),
+            fontSize: 32,
+            fontWeight: Bold,
+        )
+        Button("Add 10 cents") { total = total + 0.1 }
     }
 }
 ```
@@ -85,13 +81,11 @@ Use `Column` for vertical flow, `Row` for horizontal flow, and `Stack` for overl
 
 ```nx
 app ReleaseSummary {
-    body {
-        Stack(alignment: Center, width: 320, height: 180, background: "#0F172A", cornerRadius: 16) {
-            Image(asset: "release_banner.png", description: "Abstract blue release banner", fit: Fill, maxHeight: 180)
-            Column(gap: 8, padding: 16, alignment: Center) {
-                Text("Version 2.4 is ready", fontSize: 22, fontWeight: Bold, color: "#FFFFFF")
-                Text("Includes offline search and faster sync.", fontSize: 14, color: "#E2E8F0")
-            }
+    Stack(alignment: Center, width: 320, height: 180, background: "#0F172A", cornerRadius: 16) {
+        Image(asset: "release_banner.png", description: "Abstract blue release banner", fit: Fill, maxHeight: 180)
+        Column(gap: 8, padding: 16, alignment: Center) {
+            Text("Version 2.4 is ready", fontSize: 22, fontWeight: Bold, color: "#FFFFFF")
+            Text("Includes offline search and faster sync.", fontSize: 14, color: "#E2E8F0")
         }
     }
 }
@@ -122,12 +116,10 @@ Use `Shape` for filled geometry such as a page indicator, badge dot, or divider 
 
 ```nx
 app WelcomeIndicator {
-    body {
-        Row(gap: 4) {
-            Shape(shape: Capsule, width: 28, height: 4, fill: "#FFFFFF")
-            Shape(shape: Circle, width: 4, height: 4, fill: "#FFFFFF")
-            Shape(shape: Rounded(2), width: 16, height: 4, fill: "#FFFFFF")
-        }
+    Row(gap: 4) {
+        Shape(shape: Capsule, width: 28, height: 4, fill: "#FFFFFF")
+        Shape(shape: Circle, width: 4, height: 4, fill: "#FFFFFF")
+        Shape(shape: Rounded(2), width: 16, height: 4, fill: "#FFFFFF")
     }
 }
 ```
@@ -151,14 +143,12 @@ only its fill:
 app DeliveryStatusDot {
     state isDelivered: Bool = false
 
-    body {
-        Shape(
-            shape: Circle,
-            width: 12,
-            height: 12,
-            fill: isDelivered ? "#16A34A" : "#D97706"
-        )
-    }
+    Shape(
+        shape: Circle,
+        width: 12,
+        height: 12,
+        fill: isDelivered ? "#16A34A" : "#D97706"
+    )
 }
 ```
 
@@ -170,21 +160,19 @@ Use `Canvas` for charts, diagrams, maps, custom controls, and other vector artwo
 app WeeklyActivityChart {
     state completion: Float64 = 0.72
 
-    body {
-        Canvas(width: 320, height: 184, coordinateWidth: 100, coordinateHeight: 58, background: "#F8FAFC", padding: 16) {
-            Line(startX: 4, startY: 48, endX: 96, endY: 48, color: "#CBD5E1")
-            Line(startX: 4, startY: 30, endX: 96, endY: 30, color: "#E2E8F0")
-            Path(fill: "#DBEAFE", stroke: "#2563EB", strokeWidth: 2) {
-                MoveTo(x: 4, y: 38)
-                CubicTo(control1X: 22, control1Y: 34, control2X: 28, control2Y: 12, x: 43, y: 20)
-                CubicTo(control1X: 58, control1Y: 30, control2X: 70, control2Y: 10, x: 96, y: 14)
-                LineTo(x: 96, y: 48)
-                LineTo(x: 4, y: 48)
-                ClosePath()
-            }
-            Rectangle(x: 4, y: 52, width: completion * 92, height: 3, cornerRadius: 1.5, fill: "#16A34A")
-            Circle(centerX: 4 + completion * 92, centerY: 53.5, radius: 3, fill: "#15803D")
+    Canvas(width: 320, height: 184, coordinateWidth: 100, coordinateHeight: 58, background: "#F8FAFC", padding: 16) {
+        Line(startX: 4, startY: 48, endX: 96, endY: 48, color: "#CBD5E1")
+        Line(startX: 4, startY: 30, endX: 96, endY: 30, color: "#E2E8F0")
+        Path(fill: "#DBEAFE", stroke: "#2563EB", strokeWidth: 2) {
+            MoveTo(x: 4, y: 38)
+            CubicTo(control1X: 22, control1Y: 34, control2X: 28, control2Y: 12, x: 43, y: 20)
+            CubicTo(control1X: 58, control1Y: 30, control2X: 70, control2Y: 10, x: 96, y: 14)
+            LineTo(x: 96, y: 48)
+            LineTo(x: 4, y: 48)
+            ClosePath()
         }
+        Rectangle(x: 4, y: 52, width: completion * 92, height: 3, cornerRadius: 1.5, fill: "#16A34A")
+        Circle(centerX: 4 + completion * 92, centerY: 53.5, radius: 3, fill: "#15803D")
     }
 }
 ```
@@ -255,15 +243,13 @@ The compiler lowers every operation to a typed IR command; generated apps do not
 
 ```nx
 app OnboardingLayout {
-    body {
-        Column {
-            Spacer(height: 234)
-            Text("MAZICA", fontSize: 86, fontWeight: Semibold)
-            Spacer()
-            Text("Discover music picked for you.")
-            Spacer(height: 29)
-            Button("Continue") { }
-        }
+    Column {
+        Spacer(height: 234)
+        Text("MAZICA", fontSize: 86, fontWeight: Semibold)
+        Spacer()
+        Text("Discover music picked for you.")
+        Spacer(height: 29)
+        Button("Continue") { }
     }
 }
 ```
@@ -320,17 +306,15 @@ Use `width: Fill` or `height: Fill` when a view should consume the finite space 
 app LongArticle {
     let articleScroll = ComponentRef<ScrollView>()
 
-    body {
-        Column(gap: 12) {
-            Text("Field notes", fontSize: 28, fontWeight: Bold)
-            ScrollView(axis: Vertical, ref: articleScroll, height: screenHeightFraction(0.75)) {
-                Column(gap: 12) {
-                    Text("The walk continues beyond the ridge.")
-                    Text("The final observation", margin: Insets(top: 1000))
-                }
+    Column(gap: 12) {
+        Text("Field notes", fontSize: 28, fontWeight: Bold)
+        ScrollView(axis: Vertical, ref: articleScroll, height: screenHeightFraction(0.75)) {
+            Column(gap: 12) {
+                Text("The walk continues beyond the ridge.")
+                Text("The final observation", margin: Insets(top: 1000))
             }
-            Button("Back to the start") { articleScroll.scrollToTop() }
         }
+        Button("Back to the start") { articleScroll.scrollToTop() }
     }
 }
 ```
@@ -394,10 +378,8 @@ On iOS 27 and later, `style` is applied to the status bar alone. Earlier iOS ver
 app MazicaShell {
     screen Home { Text("Home") }
 
-    body {
-        StatusBar(style: Light, hidden: false, navigationBarBackground: "#000000")
-        NavigationStack(root: Home)
-    }
+    StatusBar(style: Light, hidden: false, navigationBarBackground: "#000000")
+    NavigationStack(root: Home)
 }
 ```
 
@@ -407,15 +389,13 @@ Nexa reads viewport size and visual safe insets once at the app root and shares 
 
 ```nx
 app AccountSettings {
-    body {
-        Form(padding: Insets(
-            top: 16 + SystemInsets.top,
-            bottom: SystemInsets.bottom,
-            horizontal: 20
-        )) {
-            Section(title: "Account") {
-                Text("elias@example.com")
-            }
+    Form(padding: Insets(
+        top: 16 + SystemInsets.top,
+        bottom: SystemInsets.bottom,
+        horizontal: 20
+    )) {
+        Section(title: "Account") {
+            Text("elias@example.com")
         }
     }
 }
@@ -425,22 +405,20 @@ Keep full-bleed artwork outside the padded foreground subtree:
 
 ```nx
 app StoryViewer {
-    body {
-        Stack {
-            Image(asset: "story_cover.png", description: "Mountain landscape", fit: Fill)
-            Column(
-                gap: 12,
-                padding: Insets(top: SystemInsets.top + 16, leading: 20, trailing: 20),
-                margin: Insets(bottom: SystemInsets.bottom + 16),
-                alignment: Center
-            ) {
-                Text("A weekend above the clouds", fontSize: 26, fontWeight: Bold, color: "#FFFFFF")
-                Text("Read the field notes", fontSize: 16, color: "#F1F5F9")
-            }
+    Stack {
+        Image(asset: "story_cover.png", description: "Mountain landscape", fit: Fill)
+        Column(
+            gap: 12,
+            padding: Insets(top: SystemInsets.top + 16, leading: 20, trailing: 20),
+            margin: Insets(bottom: SystemInsets.bottom + 16),
+            alignment: Center
+        ) {
+            Text("A weekend above the clouds", fontSize: 26, fontWeight: Bold, color: "#FFFFFF")
+            Text("Read the field notes", fontSize: 16, color: "#F1F5F9")
         }
-        .safeAreaInset(edge: Bottom) {
-            Button("Save story") { }
-        }
+    }
+    .safeAreaInset(edge: Bottom) {
+        Button("Save story") { }
     }
 }
 ```
@@ -461,16 +439,14 @@ For a feed, `safeAreaInset` keeps the action clear of the final row while leavin
 
 ```nx
 app ReadingFeed {
-    body {
-        FastList(count: 32, gap: 8) { index in
-            Column(padding: 12) {
-                Text("Field note \(index + 1)", fontSize: 18, fontWeight: Semibold)
-                Text("A short update from the expedition.", fontSize: 14, color: "#64748B")
-            }
+    FastList(count: 32, gap: 8) { index in
+        Column(padding: 12) {
+            Text("Field note \(index + 1)", fontSize: 18, fontWeight: Semibold)
+            Text("A short update from the expedition.", fontSize: 14, color: "#64748B")
         }
-        .safeAreaInset(edge: Bottom) {
-            Button("Write a note") { }
-        }
+    }
+    .safeAreaInset(edge: Bottom) {
+        Button("Write a note") { }
     }
 }
 ```
@@ -489,16 +465,14 @@ Attach one custom header to a subtree containing exactly one vertical native scr
 app Preferences {
     state notificationsEnabled: Bool = true
 
-    body {
-        Form {
-            Section(title: "Notifications") {
-                Switch(value: notificationsEnabled, label: "Daily updates")
-            }
+    Form {
+        Section(title: "Notifications") {
+            Switch(value: notificationsEnabled, label: "Daily updates")
         }
-        .scrollHeader(behavior: Collapse, collapsedHeight: 56) {
-            Column(padding: Insets(top: SystemInsets.top, horizontal: 16), background: "#F8FAFC") {
-                Text("Preferences", fontSize: 30, fontWeight: Bold)
-            }
+    }
+    .scrollHeader(behavior: Collapse, collapsedHeight: 56) {
+        Column(padding: Insets(top: SystemInsets.top, horizontal: 16), background: "#F8FAFC") {
+            Text("Preferences", fontSize: 30, fontWeight: Bold)
         }
     }
 }
@@ -536,19 +510,17 @@ app MessageComposer {
     state message: String = ""
     state keyboardHeight: Float64 = 0.0
 
-    body {
-        KeyboardAware(behavior: Avoid, dismiss: Interactive, focusedInputOffset: 8) {
-            Column(gap: 12, padding: 16) {
-                Text("Message the expedition team", fontWeight: Semibold)
-                TextInput(value: message, placeholder: "Write a message")
-            }
-            KeyboardToolbar {
-                Button("Done") { }
-            }
+    KeyboardAware(behavior: Avoid, dismiss: Interactive, focusedInputOffset: 8) {
+        Column(gap: 12, padding: 16) {
+            Text("Message the expedition team", fontWeight: Semibold)
+            TextInput(value: message, placeholder: "Write a message")
         }
-        .onShow { event -> keyboardHeight = event.height }
-        .onHide { event -> keyboardHeight = event.height }
+        KeyboardToolbar {
+            Button("Done") { }
+        }
     }
+    .onShow { event -> keyboardHeight = event.height }
+    .onHide { event -> keyboardHeight = event.height }
 }
 ```
 
@@ -663,34 +635,33 @@ app SongSearchField {
     state focusEntries: Int32 = 0
 
     let queryInputRef = ComponentRef<TextInput>()
-    body {
-        Column(gap: 8, padding: 16) {
-            TextInput(
-                value: query,
-                placeholder: "Search songs and artists",
-                keyboardType: Text,
-                returnKeyType: Search,
-                autocorrect: false,
-                capitalization: None,
-                fontSize: 16,
-                textColor: "#FFFFFF",
-                placeholderColor: "#9F9F9F",
-                clearable: true,
-                ref: queryInputRef,
-                accessibilityLabel: "Search songs and artists",
-            ).onFocus {
-                focusEntries = focusEntries + 1
-            }.onChange { typed ->
-                changedText = typed
-            }
-            Button("Focus search") {
-                queryInputRef.focus()
-            }
-            Button("Dismiss input focus") {
-                queryInputRef.blur()
-            }
-            Text("Last edit: \(changedText) · focus events \(focusEntries)")
+
+    Column(gap: 8, padding: 16) {
+        TextInput(
+            value: query,
+            placeholder: "Search songs and artists",
+            keyboardType: Text,
+            returnKeyType: Search,
+            autocorrect: false,
+            capitalization: None,
+            fontSize: 16,
+            textColor: "#FFFFFF",
+            placeholderColor: "#9F9F9F",
+            clearable: true,
+            ref: queryInputRef,
+            accessibilityLabel: "Search songs and artists",
+        ).onFocus {
+            focusEntries = focusEntries + 1
+        }.onChange { typed ->
+            changedText = typed
         }
+        Button("Focus search") {
+            queryInputRef.focus()
+        }
+        Button("Dismiss input focus") {
+            queryInputRef.blur()
+        }
+        Text("Last edit: \(changedText) · focus events \(focusEntries)")
     }
 }
 ```
@@ -714,13 +685,11 @@ app AudioPreferences {
     state skipSilence: Bool = false
     state savedPreference: Bool = false
 
-    body {
-        Switch(value: skipSilence, label: "Skip silent passages")
-            .onChange { enabled ->
-                savedPreference = enabled
-            }
-        Text("Persisted: \(savedPreference)")
-    }
+    Switch(value: skipSilence, label: "Skip silent passages")
+        .onChange { enabled ->
+            savedPreference = enabled
+        }
+    Text("Persisted: \(savedPreference)")
 }
 ```
 
@@ -768,31 +737,29 @@ app EpisodePlayer {
     state isSeeking: Bool = false
     state lastSeekRequest: Float64 = 0.0
 
-    body {
-        Column(gap: 10, padding: 16, background: "#0F0F0F") {
-            Slider(
-                value: position,
-                min: 0.0,
-                max: duration,
-                step: 0.0,
-                tint: "#CA2828"
-            )
-                .onChange { seconds ->
-                    if !isSeeking {
-                        lastSeekRequest = seconds
-                    }
+    Column(gap: 10, padding: 16, background: "#0F0F0F") {
+        Slider(
+            value: position,
+            min: 0.0,
+            max: duration,
+            step: 0.0,
+            tint: "#CA2828"
+        )
+            .onChange { seconds ->
+                if !isSeeking {
+                    lastSeekRequest = seconds
                 }
-                .onEditingChanged { editing ->
-                    isSeeking = editing
-                    if !editing {
-                        lastSeekRequest = position
-                    }
-                }
-            Row(width: Fill) {
-                Text(Time.formatDuration(seconds: position), color: "#9F9F9F")
-                Spacer()
-                Text(Time.formatDuration(seconds: duration), color: "#9F9F9F")
             }
+            .onEditingChanged { editing ->
+                isSeeking = editing
+                if !editing {
+                    lastSeekRequest = position
+                }
+            }
+        Row(width: Fill) {
+            Text(Time.formatDuration(seconds: position), color: "#9F9F9F")
+            Spacer()
+            Text(Time.formatDuration(seconds: duration), color: "#9F9F9F")
         }
     }
 }
@@ -804,17 +771,15 @@ app AccountPreferences {
     state marketingEnabled: Bool = false
     state saved: Bool = false
 
-    body {
-        Form {
-            Section(title: "Contact") {
-                TextInput(value: email, placeholder: "Email address", keyboardType: Email)
-                Switch(value: marketingEnabled, label: "Product announcements")
-                Button("Save preferences", icon: Icons.system.save) {
-                    saved = true
-                }
-                if saved {
-                    Text("Preferences saved", color: "#15803D")
-                }
+    Form {
+        Section(title: "Contact") {
+            TextInput(value: email, placeholder: "Email address", keyboardType: Email)
+            Switch(value: marketingEnabled, label: "Product announcements")
+            Button("Save preferences", icon: Icons.system.save) {
+                saved = true
+            }
+            if saved {
+                Text("Preferences saved", color: "#15803D")
             }
         }
     }
@@ -845,12 +810,10 @@ app Preferences {
     state remindersEnabled: Bool = true
     state summariesEnabled: Bool = false
 
-    body {
-        Form(showDividers: false) {
-            Section(title: "Notifications", showDividers: true) {
-                Switch(value: remindersEnabled, label: "Reminders")
-                Switch(value: summariesEnabled, label: "Daily summary")
-            }
+    Form(showDividers: false) {
+        Section(title: "Notifications", showDividers: true) {
+            Switch(value: remindersEnabled, label: "Reminders")
+            Switch(value: summariesEnabled, label: "Daily summary")
         }
     }
 }
@@ -896,22 +859,20 @@ app BackupStatus {
     state backupTint: String = "#2563EB"
     state backupTrack: String = "#DBEAFE"
 
-    body {
-        Column(gap: 8, padding: 16) {
-            Text("Uploading project archive", fontWeight: Semibold)
-            ProgressBar()
-            ProgressBar(
-                progress: backupProgress,
-                tint: backupTint,
-                trackColor: backupTrack,
-                thickness: 8,
-                cornerRadius: 4,
-                androidWave: true,
-                accessibilityLabel: "Backup upload",
-                accessibilityValue: "45 percent"
-            )
-            Text("45% complete", fontSize: 13, color: "#475569")
-        }
+    Column(gap: 8, padding: 16) {
+        Text("Uploading project archive", fontWeight: Semibold)
+        ProgressBar()
+        ProgressBar(
+            progress: backupProgress,
+            tint: backupTint,
+            trackColor: backupTrack,
+            thickness: 8,
+            cornerRadius: 4,
+            androidWave: true,
+            accessibilityLabel: "Backup upload",
+            accessibilityValue: "45 percent"
+        )
+        Text("45% complete", fontSize: 13, color: "#475569")
     }
 }
 ```
@@ -941,20 +902,18 @@ app UploadStatus {
     state uploadProgress: Float64 = 0.45
     state uploadTint: String = "#2563EB"
 
-    body {
-        Column(gap: 12, padding: 16) {
-            Text("Uploading project archive", fontWeight: Semibold)
-            ProgressRing(
-                progress: uploadProgress,
-                tint: uploadTint,
-                trackColor: "#DBEAFE",
-                size: 48,
-                thickness: 5,
-                accessibilityLabel: "Project archive upload",
-                accessibilityValue: "45 percent"
-            )
-            ProgressRing(androidWave: true)
-        }
+    Column(gap: 12, padding: 16) {
+        Text("Uploading project archive", fontWeight: Semibold)
+        ProgressRing(
+            progress: uploadProgress,
+            tint: uploadTint,
+            trackColor: "#DBEAFE",
+            size: 48,
+            thickness: 5,
+            accessibilityLabel: "Project archive upload",
+            accessibilityValue: "45 percent"
+        )
+        ProgressRing(androidWave: true)
     }
 }
 ```
@@ -1067,24 +1026,22 @@ app OrderQueue {
         OrderSummary(702, "Notebook set", "Ready")
     ]
 
-    body {
-        Column(gap: 8) {
-            Button("Show the last order") {
-                queueRef.scrollToIndex(
-                    index: orders.count - 1,
-                    animated: true,
-                    viewPosition: 0.5
-                )
-            }
-            Button("Return to the first order") {
-                queueRef.scrollToTop()
-            }
-            FastList(orders, key: .id, ref: queueRef) { order, index in
-                Row(gap: 8) {
-                    Text("\(index + 1). \(order.itemName)")
-                    Spacer()
-                    Text(order.status)
-                }
+    Column(gap: 8) {
+        Button("Show the last order") {
+            queueRef.scrollToIndex(
+                index: orders.count - 1,
+                animated: true,
+                viewPosition: 0.5
+            )
+        }
+        Button("Return to the first order") {
+            queueRef.scrollToTop()
+        }
+        FastList(orders, key: .id, ref: queueRef) { order, index in
+            Row(gap: 8) {
+                Text("\(index + 1). \(order.itemName)")
+                Spacer()
+                Text(order.status)
             }
         }
     }
@@ -1122,14 +1079,12 @@ app OrderHistory {
         OrderLine(102, "Notebook set", 1, "Processing")
     ]
 
-    body {
-        FastList(orders, key: .id) { order, index in
-            Row(gap: 12, padding: 12, background: "#F8FAFC", cornerRadius: 8) {
-                Text("\(index + 1). \(order.itemName)", fontWeight: Semibold)
-                Text("Qty \(order.quantity)", color: "#475569")
-                Spacer()
-                Text(order.status, fontSize: 12, color: "#1D4ED8")
-            }
+    FastList(orders, key: .id) { order, index in
+        Row(gap: 12, padding: 12, background: "#F8FAFC", cornerRadius: 8) {
+            Text("\(index + 1). \(order.itemName)", fontWeight: Semibold)
+            Text("Qty \(order.quantity)", color: "#475569")
+            Spacer()
+            Text(order.status, fontSize: 12, color: "#1D4ED8")
         }
     }
 }
@@ -1138,7 +1093,7 @@ app OrderHistory {
 ## Reusable components and typed refs
 
 A reusable `.nx` component can expose a typed API by declaring methods inside
-its component body. Create a matching `ComponentRef` and pass it with `ref:`.
+its component declaration block. Create a matching `ComponentRef` and pass it with `ref:`.
 Methods can be synchronous or `async`. A method that propagates a plugin error
 declares that error type after `throws`; its ref call returns a typed `Result`.
 Calls made while the component is unmounted report `notAttached`.
@@ -1167,18 +1122,16 @@ component ProfileStatus() {
         return Err(ProfileLoadError.offline)
     }
 
-    body { Text("Profile") }
+     Text("Profile")
 }
 
 app ProfileScreen {
     let profileRef = ComponentRef<ProfileStatus>()
 
-    body {
-        ProfileStatus(ref: profileRef)
-        OnAppear async {
-            let result: Result<String, ComponentRefError<ProfileLoadError>> =
-                await profileRef.loadName()
-        }
+    ProfileStatus(ref: profileRef)
+    onAppear async {
+        let result: Result<String, ComponentRefError<ProfileLoadError>> =
+            await profileRef.loadName()
     }
 }
 ```
@@ -1191,20 +1144,16 @@ component QuantityStepper() {
         quantity = quantity + amount
     }
 
-    body {
-        Text("Quantity: \(quantity)")
-    }
+    Text("Quantity: \(quantity)")
 }
 
 app Cart {
     let stepperRef = ComponentRef<QuantityStepper>()
 
-    body {
-        Column {
-            QuantityStepper(ref: stepperRef)
-            Button("Add two") {
-                stepperRef.add(amount: 2)
-            }
+    Column {
+        QuantityStepper(ref: stepperRef)
+        Button("Add two") {
+            stepperRef.add(amount: 2)
         }
     }
 }
@@ -1232,23 +1181,21 @@ component PlayerControls(player: Video.Player) {
         player.seek(position: position)
     }
 
-    body { Text("Playback controls") }
+     Text("Playback controls")
 }
 
 app LessonPlayback {
     let player = Video.Player("lesson-player")
     let controlsRef = ComponentRef<PlayerControls>()
 
-    body {
-        PlayerControls(player: player, ref: controlsRef)
-        OnAppear async {
-            let source: Result<String, ComponentRefError<Video.PlayerFailure>> =
-                await controlsRef.currentSource()
-        }
-        Button("Seek to the preview") {
-            let result: Result<Void, ComponentRefError<Video.PlayerFailure>> =
-                controlsRef.seek(position: 30.0)
-        }
+    PlayerControls(player: player, ref: controlsRef)
+    onAppear async {
+        let source: Result<String, ComponentRefError<Video.PlayerFailure>> =
+            await controlsRef.currentSource()
+    }
+    Button("Seek to the preview") {
+        let result: Result<Void, ComponentRefError<Video.PlayerFailure>> =
+            controlsRef.seek(position: 30.0)
     }
 }
 ```
@@ -1323,9 +1270,7 @@ app SupportCenter {
         }
     }
 
-    body {
-        NavigationStack(root: HelpHome)
-    }
+    NavigationStack(root: HelpHome)
 }
 ```
 
@@ -1421,25 +1366,23 @@ screen DeliveryAddressEditor {
     let editorSheetRef = ComponentRef<BottomSheet>()
     state addressSaved: Bool = false
 
-    body {
-        Column(gap: 12, padding: 16) {
-            Button("Edit delivery address") {
-                editorSheetRef.present()
-            }
-            BottomSheet(ref: editorSheetRef, detents: [0.5, 1.0]) {
-                Column(gap: 12, padding: 20, alignment: Start) {
-                    Row(gap: 12) {
-                        Text("Edit delivery address", fontSize: 20, fontWeight: Semibold)
-                        Spacer()
-                        Button("Save", icon: Icons.system.save, style: Borderless) {
-                            addressSaved = true
-                        }
-                        Button("Close", icon: Icons.system.close, style: Plain) {
-                            editorSheetRef.dismiss()
-                        }
+    Column(gap: 12, padding: 16) {
+        Button("Edit delivery address") {
+            editorSheetRef.present()
+        }
+        BottomSheet(ref: editorSheetRef, detents: [0.5, 1.0]) {
+            Column(gap: 12, padding: 20, alignment: Start) {
+                Row(gap: 12) {
+                    Text("Edit delivery address", fontSize: 20, fontWeight: Semibold)
+                    Spacer()
+                    Button("Save", icon: Icons.system.save, style: Borderless) {
+                        addressSaved = true
                     }
-                    Text(addressSaved ? "Address saved" : "Unsaved changes")
+                    Button("Close", icon: Icons.system.close, style: Plain) {
+                        editorSheetRef.dismiss()
+                    }
                 }
+                Text(addressSaved ? "Address saved" : "Unsaved changes")
             }
         }
     }
@@ -1466,32 +1409,30 @@ screen TaskEditor {
     state note: String = ""
     state didDismissEditor: Bool = false
 
-    body {
-        Column(gap: 12, padding: 16) {
-            Button("Edit task") {
-                editorSheetRef.present()
-            }
-            BottomSheet(
-                ref: editorSheetRef,
-                detents: [0.3, 0.55, 0.9],
-                initialDetent: 0.55,
-                showDragIndicator: true,
-                allowsDismissal: true,
-                backgroundColor: editorSurface
-            ) {
-                Column(gap: 12, padding: 20) {
-                    Text("Edit task", fontSize: 20, fontWeight: Semibold)
-                    Text("Update the task details and add an optional note.")
-                    TextInput(value: note, placeholder: "Note", accessibilityLabel: "Task note")
-                    Button("Done") {
-                        editorSheetRef.dismiss()
-                    }
-                }
-            }.onDismiss {
-                didDismissEditor = true
-            }
-            Text(didDismissEditor ? "Editor dismissed" : "Editor is ready")
+    Column(gap: 12, padding: 16) {
+        Button("Edit task") {
+            editorSheetRef.present()
         }
+        BottomSheet(
+            ref: editorSheetRef,
+            detents: [0.3, 0.55, 0.9],
+            initialDetent: 0.55,
+            showDragIndicator: true,
+            allowsDismissal: true,
+            backgroundColor: editorSurface
+        ) {
+            Column(gap: 12, padding: 20) {
+                Text("Edit task", fontSize: 20, fontWeight: Semibold)
+                Text("Update the task details and add an optional note.")
+                TextInput(value: note, placeholder: "Note", accessibilityLabel: "Task note")
+                Button("Done") {
+                    editorSheetRef.dismiss()
+                }
+            }
+        }.onDismiss {
+            didDismissEditor = true
+        }
+        Text(didDismissEditor ? "Editor dismissed" : "Editor is ready")
     }
 }
 ```
@@ -1545,11 +1486,10 @@ app TaskTypography {
         fontStyle Headline(size: 21, weight: Bold, family: "Inter")
         fontStyle Caption(size: 13)
     }
-    body {
-        Text("Renew team insurance", fontStyle: Headline)
-        Text("Due tomorrow · 09:00", fontStyle: Caption)
-        Text("Compact note", fontStyle: Caption, fontSize: 11)
-    }
+
+    Text("Renew team insurance", fontStyle: Headline)
+    Text("Due tomorrow · 09:00", fontStyle: Caption)
+    Text("Compact note", fontStyle: Caption, fontSize: 11)
 }
 ```
 
@@ -1615,11 +1555,10 @@ app TaskTypographyPreview {
         fontStyle Headline(size: 19, weight: Semibold, family: "Inter")
         fontStyle Caption(size: 12, weight: Medium)
     }
-    body {
-        Column(gap: 3) {
-            Text("Renew team insurance", fontStyle: Subheadline)
-            Text("Tomorrow · 09:00", fontStyle: Caption, color: "#8E8E93")
-        }
+
+    Column(gap: 3) {
+        Text("Renew team insurance", fontStyle: Subheadline)
+        Text("Tomorrow · 09:00", fontStyle: Caption, color: "#8E8E93")
     }
 }
 ```
@@ -1647,21 +1586,19 @@ app AudioTranscript {
     state revealEnabled: Bool = true
     state seekRevision: Int32 = 0
 
-    body {
-        TextReveal(
-            "Turn left after the bridge",
-            segments: cues,
-            position: position,
-            isActive: isActive,
-            isPlaying: isPlaying,
-            revealEnabled: revealEnabled,
-            seekRevision: seekRevision,
-            fontSize: 20,
-            fontWeight: Semibold,
-            color: "#FFFFFF",
-            lineHeight: 27,
-        )
-    }
+    TextReveal(
+        "Turn left after the bridge",
+        segments: cues,
+        position: position,
+        isActive: isActive,
+        isPlaying: isPlaying,
+        revealEnabled: revealEnabled,
+        seekRevision: seekRevision,
+        fontSize: 20,
+        fontWeight: Semibold,
+        color: "#FFFFFF",
+        lineHeight: 27,
+    )
 }
 ```
 
@@ -1945,19 +1882,17 @@ app PriorityControl {
     state pickerLocale: String = "fr-FR"
     state pickerTimeZone: String = "America/Los_Angeles"
 
-    body {
-        Column(gap: 12, padding: 16) {
-            Picker(items: priorities, selected: priority, icon: Icons.system.flag_filled, tint: priorityTint)
-            Picker(items: priorities, selected: priority, itemIcons: [Icons.system.calendar, Icons.system.flag_filled, Icons.system.edit, Icons.system.flag])
-            PickerDate(type: Date)
-            PickerDate(type: Time)
-            PickerDate(timestamp: dueAt, type: DateTime, style: Compact)
-            PickerDate(timestamp: dueAt, type: DateTime, locale: pickerLocale, timeZone: pickerTimeZone)
-            PickerDate(timestamp: dueAt, type: Date, style: Graphical, minimum: 1788134400000, maximum: 1796083200000, pickerBackgroundColor: "#EFF6FF")
-            PickerDate(timestamp: dueAt, type: Date, style: Input, locale: "fr-FR")
-            PickerDate(type: Date, selection: Range, startTimestamp: rangeStart, endTimestamp: rangeEnd, tint: "#6750A4", pickerBackgroundColor: "#F5F3FF")
-            PickerDate(timestamp: dueAt, type: Time, tint: "#6750A4", textColor: "#1D4ED8", backgroundColor: "#E8EDF5")
-        }
+    Column(gap: 12, padding: 16) {
+        Picker(items: priorities, selected: priority, icon: Icons.system.flag_filled, tint: priorityTint)
+        Picker(items: priorities, selected: priority, itemIcons: [Icons.system.calendar, Icons.system.flag_filled, Icons.system.edit, Icons.system.flag])
+        PickerDate(type: Date)
+        PickerDate(type: Time)
+        PickerDate(timestamp: dueAt, type: DateTime, style: Compact)
+        PickerDate(timestamp: dueAt, type: DateTime, locale: pickerLocale, timeZone: pickerTimeZone)
+        PickerDate(timestamp: dueAt, type: Date, style: Graphical, minimum: 1788134400000, maximum: 1796083200000, pickerBackgroundColor: "#EFF6FF")
+        PickerDate(timestamp: dueAt, type: Date, style: Input, locale: "fr-FR")
+        PickerDate(type: Date, selection: Range, startTimestamp: rangeStart, endTimestamp: rangeEnd, tint: "#6750A4", pickerBackgroundColor: "#F5F3FF")
+        PickerDate(timestamp: dueAt, type: Time, tint: "#6750A4", textColor: "#1D4ED8", backgroundColor: "#E8EDF5")
     }
 }
 ```

@@ -6,13 +6,13 @@ fn generated(container: &str, row: &str, header: &str, swipe: &str) -> String {
         r#"app LibraryBindings {{
             state groups: Array<Array<String>> = [["Saved tracks"]]
             state selected: String = ""
-            body {{
+
                 {container} {{
                     FastList(sections: groups, key: .self) {{ item, index, section in
                         {row}
                     }}.sectionHeader {{ {header} }}{swipe}
                 }}
-            }}
+
         }}"#
     );
     let module = compile(&source).expect("section bindings should compile");

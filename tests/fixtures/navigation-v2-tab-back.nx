@@ -15,7 +15,9 @@ app NavigationTabBack {
         Column(gap: 8, padding: 16) {
             Text("Tab A Details")
             Text("Note: $note")
-            Button("Back to Tab A Home") { Navigation.back() }
+            Button("Back to Tab A Home") {
+                Navigation.back()
+            }
         }
     }
 
@@ -25,14 +27,12 @@ app NavigationTabBack {
         }
     }
 
-    body {
-        AppBottomBar(selected: selectedTab) {
-            Tab(index: 0, label: "Tab A", icon: Icons.system.home) {
-                NavigationStack(root: TabAHome)
-            }
-            Tab(index: 1, label: "Tab B", icon: Icons.system.folder) {
-                NavigationStack(root: TabBHome)
-            }
+    AppBottomBar(selected: selectedTab) {
+        Tab(index: 0, label: "Tab A", icon: Icons.system.home) {
+            NavigationStack(root: TabAHome)
+        }
+        Tab(index: 1, label: "Tab B", icon: Icons.system.folder) {
+            NavigationStack(root: TabBHome)
         }
     }
 }

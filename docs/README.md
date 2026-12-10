@@ -13,12 +13,10 @@ Save this as `App.nx` in a Nexa project, then run `nexa check`:
 app ReadingQueue {
     state booksRead: Int32 = 4
 
-    body {
-        Column(gap: 12, padding: 16) {
-            Text("Books read: \(booksRead)", fontSize: 22, fontWeight: Bold)
-            Button("Finish a book") {
-                booksRead = booksRead + 1
-            }
+    Column(gap: 12, padding: 16) {
+        Text("Books read: \(booksRead)", fontSize: 22, fontWeight: Bold)
+        Button("Finish a book") {
+            booksRead = booksRead + 1
         }
     }
 }

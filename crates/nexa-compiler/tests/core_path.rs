@@ -8,12 +8,12 @@ fn path_directory_helpers_lower_to_native_calls() {
     let module = compile(
         r#"
         app Paths {
-            body {
+
                 Text(Path.documents())
                 Text(Path.caches())
                 Text(Path.temporary())
                 Text(Path.appSupport())
-            }
+
         }
         "#,
     )

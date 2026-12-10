@@ -154,10 +154,16 @@ mod tests {
 
     #[test]
     fn resolves_user_function_parameters_and_nested_argument_index() {
-        let source = "fn loadUser(id: String, includePrivate: Bool) -> String { return id }\napp A { body { Text(loadUser(\"u1\", true)) } }\n";
+        let source = "fn loadUser(id: String, includePrivate: Bool) -> String { return id }\napp A {  Text(loadUser(\"u1\", true))  }\n";
         let position = Position {
             line: 1,
-            character: 37,
+            character: (source
+                .lines()
+                .nth(1)
+                .expect("app declaration")
+                .find("true")
+                .expect("second argument")
+                + 2) as u32,
         };
         let help = signature_help(source, position).expect("signature help inside loadUser call");
         assert!(
@@ -171,7 +177,7 @@ mod tests {
 
     #[test]
     fn uses_catalog_signatures_for_components() {
-        let source = "app A { body { Text(\"Hello\", key: \"greeting\") } }\n";
+        let source = "app A {  Text(\"Hello\", key: \"greeting\")  }\n";
         let help = signature_help(
             source,
             Position {

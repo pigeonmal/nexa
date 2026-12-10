@@ -50,9 +50,7 @@ app Storefront {
         }
     }
 
-    body {
-        NavigationStack(root: ProductList)
-    }
+    NavigationStack(root: ProductList)
 }
 ```
 
@@ -80,19 +78,17 @@ app ShopTabs {
     state selectedTab: Int32 = 0
     state cartCount: Int32 = 2
 
-    body {
-        AppBottomBar(selected: selectedTab) {
-            Tab(index: 0, label: "Home", icon: Icons.system.home) {
-                NavigationTitle("Home", mode: Inline)
-                Column(gap: 8, padding: 16) {
-                    Text("New this week", fontSize: 22, fontWeight: Bold)
-                    Text("Browse the latest products.")
-                }
+    AppBottomBar(selected: selectedTab) {
+        Tab(index: 0, label: "Home", icon: Icons.system.home) {
+            NavigationTitle("Home", mode: Inline)
+            Column(gap: 8, padding: 16) {
+                Text("New this week", fontSize: 22, fontWeight: Bold)
+                Text("Browse the latest products.")
             }
-            Tab(index: 1, label: "Cart", icon: Icons.system.shopping_cart, badge: "2") {
-                NavigationTitle("Your cart", mode: Inline)
-                Text("Your cart contains \(cartCount) items.")
-            }
+        }
+        Tab(index: 1, label: "Cart", icon: Icons.system.shopping_cart, badge: "2") {
+            NavigationTitle("Your cart", mode: Inline)
+            Text("Your cart contains \(cartCount) items.")
         }
     }
 }
@@ -124,52 +120,50 @@ The custom `TabBar` is a presentation slot; `Tab` metadata does not create or po
 app BrandedTabs {
     state selectedTab: Int32 = 0
 
-    body {
-        AppBottomBar(selected: selectedTab) {
-            Tab(index: 0, label: "Home", icon: Icons.system.home) {
-                Column(gap: 8, padding: 16) {
-                    Text("Your latest updates", fontSize: 22, fontWeight: Bold)
-                    Text("Browse the latest products.")
-                }
+    AppBottomBar(selected: selectedTab) {
+        Tab(index: 0, label: "Home", icon: Icons.system.home) {
+            Column(gap: 8, padding: 16) {
+                Text("Your latest updates", fontSize: 22, fontWeight: Bold)
+                Text("Browse the latest products.")
             }
-            Tab(index: 1, label: "Profile", icon: Icons.system.person) {
-                Column(gap: 8, padding: 16) {
-                    Text("Alex Morgan", fontSize: 22, fontWeight: Bold)
-                    Text("Account preferences and saved addresses.")
-                }
+        }
+        Tab(index: 1, label: "Profile", icon: Icons.system.person) {
+            Column(gap: 8, padding: 16) {
+                Text("Alex Morgan", fontSize: 22, fontWeight: Bold)
+                Text("Account preferences and saved addresses.")
             }
+        }
 
-            TabBar {
-                Row(gap: 24, alignment: Center, padding: 12, background: "#09090B") {
-                    Pressable(accessibilityLabel: "Home tab", accessibilityRole: Button) {
-                        Column(gap: 4, alignment: Center) {
-                            Icon(
-                                Icons.system.home,
-                                description: "Home",
-                                size: 20,
-                                color: selectedTab == 0 ? "#E11D48" : "#A1A1AA"
-                            )
-                            Text(
-                                "Home",
-                                color: selectedTab == 0 ? "#E11D48" : "#A1A1AA"
-                            )
-                        }
-                    }.onTap { selectedTab = 0 }
-                    Pressable(accessibilityLabel: "Profile tab", accessibilityRole: Button) {
-                        Column(gap: 4, alignment: Center) {
-                            Icon(
-                                Icons.system.person,
-                                description: "Profile",
-                                size: 20,
-                                color: selectedTab == 1 ? "#E11D48" : "#A1A1AA"
-                            )
-                            Text(
-                                "Profile",
-                                color: selectedTab == 1 ? "#E11D48" : "#A1A1AA"
-                            )
-                        }
-                    }.onTap { selectedTab = 1 }
-                }
+        TabBar {
+            Row(gap: 24, alignment: Center, padding: 12, background: "#09090B") {
+                Pressable(accessibilityLabel: "Home tab", accessibilityRole: Button) {
+                    Column(gap: 4, alignment: Center) {
+                        Icon(
+                            Icons.system.home,
+                            description: "Home",
+                            size: 20,
+                            color: selectedTab == 0 ? "#E11D48" : "#A1A1AA"
+                        )
+                        Text(
+                            "Home",
+                            color: selectedTab == 0 ? "#E11D48" : "#A1A1AA"
+                        )
+                    }
+                }.onTap { selectedTab = 0 }
+                Pressable(accessibilityLabel: "Profile tab", accessibilityRole: Button) {
+                    Column(gap: 4, alignment: Center) {
+                        Icon(
+                            Icons.system.person,
+                            description: "Profile",
+                            size: 20,
+                            color: selectedTab == 1 ? "#E11D48" : "#A1A1AA"
+                        )
+                        Text(
+                            "Profile",
+                            color: selectedTab == 1 ? "#E11D48" : "#A1A1AA"
+                        )
+                    }
+                }.onTap { selectedTab = 1 }
             }
         }
     }
@@ -186,19 +180,17 @@ Nexa hides the native tab-bar chrome only when this block is present. `AppBottom
 app Inventory {
     state showDetail: Bool = false
 
-    body {
-        NavigationSplitView(detailVisible: showDetail) {
-            Sidebar {
-                Column(gap: 8, padding: 16) {
-                    Text("Inventory")
-                    Button("Open low stock") { showDetail = true }
-                }
+    NavigationSplitView(detailVisible: showDetail) {
+        Sidebar {
+            Column(gap: 8, padding: 16) {
+                Text("Inventory")
+                Button("Open low stock") { showDetail = true }
             }
-            Detail {
-                Column(gap: 8, padding: 20) {
-                    Text("Low stock items", fontSize: 22, fontWeight: Bold)
-                    Text("Reorder ceramic travel mugs.")
-                }
+        }
+        Detail {
+            Column(gap: 8, padding: 20) {
+                Text("Low stock items", fontSize: 22, fontWeight: Bold)
+                Text("Reorder ceramic travel mugs.")
             }
         }
     }
@@ -216,18 +208,16 @@ a typed component reference so presentation is an explicit action.
 app AccountHelp {
     let helpSheetRef = ComponentRef<BottomSheet>()
 
-    body {
-        Column(gap: 12, padding: 16) {
-            Button("Help options") { helpSheetRef.present() }
-            Link(url: "https://support.example.com/account") {
-                Text("Visit account help")
-            }
-            BottomSheet(ref: helpSheetRef, detents: [0.5, 1.0]) {
-                Column(gap: 12, padding: 16) {
-                    Text("Account help")
-                    Text("Need help signing in?")
-                    Button("Close") { helpSheetRef.dismiss() }
-                }
+    Column(gap: 12, padding: 16) {
+        Button("Help options") { helpSheetRef.present() }
+        Link(url: "https://support.example.com/account") {
+            Text("Visit account help")
+        }
+        BottomSheet(ref: helpSheetRef, detents: [0.5, 1.0]) {
+            Column(gap: 12, padding: 16) {
+                Text("Account help")
+                Text("Need help signing in?")
+                Button("Close") { helpSheetRef.dismiss() }
             }
         }
     }
@@ -240,19 +230,19 @@ Screen lifecycle actions describe two different things:
 
 | Action | Runs when | Typical use |
 |---|---|---|
-| `OnAppear` | The screen enters the platform's visible/composed view lifecycle. It runs again if the screen leaves and later reappears. | Start a screen-specific load or reset transient view state. |
-| `OnDisappear` | The screen leaves that view lifecycle, including when another screen covers it or it is popped. This does not promise the route or its state was destroyed. | Stop view-scoped work or record that the view was left. |
-| `OnFocus` | The route becomes the active route: on initial activation, push, pop back to it, or tab/presentation changes. | Start work only while the user is on this route, such as polling or active-route tracking. |
-| `OnBlur` | The route stops being the active route, such as when another route is pushed or presented. It can blur while the route remains on the back stack. | Pause active-route work and save route-specific progress. |
+| `onAppear` | The screen enters the platform's visible/composed view lifecycle. It runs again if the screen leaves and later reappears. | Start a screen-specific load or reset transient view state. |
+| `onDisappear` | The screen leaves that view lifecycle, including when another screen covers it or it is popped. This does not promise the route or its state was destroyed. | Stop view-scoped work or record that the view was left. |
+| `onFocus` | The route becomes the active route: on initial activation, push, pop back to it, or tab/presentation changes. | Start work only while the user is on this route, such as polling or active-route tracking. |
+| `onBlur` | The route stops being the active route, such as when another route is pushed or presented. It can blur while the route remains on the back stack. | Pause active-route work and save route-specific progress. |
 
-For example, pushing a detail route blurs the previous route. The previous screen may also receive `OnDisappear` while covered. Popping the detail route blurs it and focuses the revealed route; that route's `OnAppear`/`OnDisappear` depend on the platform's view lifecycle and are independent of the focus transition. `OnFocus` and `OnBlur` track route navigation, not app foreground/background; use the app-level `OnActive`, `OnInactive`, or `OnBackground` actions for those events. An asynchronous `OnAppear async` can call an app-local `async fn` or an asynchronous typed plugin/API call with `await`.
+For example, pushing a detail route blurs the previous route. The previous screen may also receive `onDisappear` while covered. Popping the detail route blurs it and focuses the revealed route; that route's `onAppear`/`onDisappear` depend on the platform's view lifecycle and are independent of the focus transition. `onFocus` and `onBlur` track route navigation, not app foreground/background; use the app-level `onActive`, `onInactive`, or `onBackground` actions for those events. An asynchronous `onAppear async` can call an app-local `async fn` or an asynchronous typed plugin/API call with `await`.
 
 ```nx
 app Welcome {
     state visits: Int32 = 0
 
     screen Home {
-        OnAppear {
+        onAppear {
             visits = visits + 1
         }
         Column(gap: 8, padding: 16) {
@@ -261,9 +251,7 @@ app Welcome {
         }
     }
 
-    body {
-        NavigationStack(root: Home)
-    }
+    NavigationStack(root: Home)
 }
 ```
 

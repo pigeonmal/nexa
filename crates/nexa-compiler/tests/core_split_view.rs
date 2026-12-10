@@ -14,12 +14,12 @@ fn split_view_lowers_both_panes_and_keeps_detail_state_live() {
         &entry,
         r#"app SplitExample {
     state showDetail: Bool = false
-    body {
+
         NavigationSplitView(detailVisible: showDetail) {
             Sidebar { Text("Items") }
             Detail { Text("Selection") }
         }
-    }
+
 }
 "#,
     )

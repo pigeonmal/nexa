@@ -9,7 +9,7 @@ fn test_project_creates_and_manages_files() {
     let project = TestProject::new("testkit-smoke");
     assert!(project.path().is_dir());
 
-    let app = project.write_app("app Smoke { body { Text(\"Hello\") } }");
+    let app = project.write_app("app Smoke {  Text(\"Hello\")  }");
     assert!(app.is_file());
     assert!(project.exists("App.nx"));
     assert!(project.file_contains("App.nx", "Hello"));

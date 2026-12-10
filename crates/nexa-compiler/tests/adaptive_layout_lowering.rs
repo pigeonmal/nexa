@@ -23,11 +23,11 @@ fn compile(
 #[test]
 fn unified_padding_margin_and_layout_gap_lower_to_typed_insets() {
     let source = r#"app Insets {
-        body {
+
             Column(gap: 8, padding: 16, margin: Insets(bottom: 12)) {
                 Text("Profile")
             }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
@@ -76,14 +76,14 @@ fn unified_padding_margin_and_layout_gap_lower_to_typed_insets() {
 #[test]
 fn form_padding_and_margin_keep_distinct_inset_contracts_on_both_backends() {
     let source = r#"app FormInsets {
-        body {
+
             Form(padding: Insets(top: SystemInsets.top)) {
                 Section(title: "Padded") { Text("Inside the scroll content") }
             }
             Form(margin: Insets(top: SystemInsets.top)) {
                 Section(title: "Margined") { Text("Outside the scroll content") }
             }
-        }
+
     }"#;
 
     for target in [Target::Swift, Target::Kotlin] {
@@ -126,11 +126,11 @@ fn form_padding_and_margin_keep_distinct_inset_contracts_on_both_backends() {
 #[test]
 fn percentages_and_screen_fraction_functions_use_parent_and_window_metrics() {
     let source = r#"app ResponsiveHero {
-        body {
+
             Column(width: 80%, minWidth: 20%, maxWidth: 90%, height: screenHeightFraction(0.5), minHeight: screenHeightFraction(0.25)) {
                 Text("Artist artwork")
             }
-        }
+
     }"#;
     let swift_module = compile(source, Target::Swift)
         .expect("typed responsive dimensions should lower")
@@ -184,12 +184,12 @@ fn percentages_and_screen_fraction_functions_use_parent_and_window_metrics() {
 #[test]
 fn dimension_aliases_and_inset_shorthands_lower_to_shared_typed_values() {
     let source = r#"app UnifiedGeometry {
-        body {
+
             Column(width: Fill, maxWidth: 100%, height: 50%, minHeight: 25%, maxHeight: Fill) {
                 Text("Geometry", padding: Insets(horizontal: 20), margin: 4)
                 Spacer(height: 24)
             }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
@@ -264,14 +264,14 @@ fn dimension_aliases_and_inset_shorthands_lower_to_shared_typed_values() {
 #[test]
 fn system_insets_are_reactive_values_in_explicit_padding_on_both_targets() {
     let source = r#"app ProtectedSettings {
-        body {
+
             Form(
                 padding: Insets(top: 16 + SystemInsets.top, horizontal: 20),
                 margin: Insets(bottom: 8)
             ) {
                 Section(title: "Account") { Text("elias@example.com") }
             }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
@@ -327,10 +327,10 @@ fn system_insets_are_reactive_values_in_explicit_padding_on_both_targets() {
 #[test]
 fn invalid_dimension_functions_and_duplicate_widths_are_rejected() {
     for source in [
-        r#"app InvalidWidth { body { Column(width: 200, width: screenWidthFraction(0.9)) { Text("Invalid") } } }"#,
-        r#"app InvalidWidth { body { Column(width: screenHeightFraction(0.9)) { Text("Invalid") } } }"#,
-        r#"app InvalidWidth { body { Column(width: screenWidthFraction(1.1)) { Text("Invalid") } } }"#,
-        r#"app InvalidWidth { body { Column(width: 120%) { Text("Invalid") } } }"#,
+        r#"app InvalidWidth {  Column(width: 200, width: screenWidthFraction(0.9)) { Text("Invalid") }  }"#,
+        r#"app InvalidWidth {  Column(width: screenHeightFraction(0.9)) { Text("Invalid") }  }"#,
+        r#"app InvalidWidth {  Column(width: screenWidthFraction(1.1)) { Text("Invalid") }  }"#,
+        r#"app InvalidWidth {  Column(width: 120%) { Text("Invalid") }  }"#,
     ] {
         let error = match compile(source, Target::Swift) {
             Ok(_) => panic!("invalid dimension values should fail"),
@@ -346,11 +346,11 @@ fn invalid_dimension_functions_and_duplicate_widths_are_rejected() {
 #[test]
 fn removed_legacy_layout_parameters_are_rejected() {
     for source in [
-        r#"app RemovedFillWidth { body { Column(fillMaxWidth: true) { Text("X") } } }"#,
-        r#"app RemovedFillHeight { body { Column(fillMaxHeight: true) { Text("X") } } }"#,
-        r#"app RemovedWidthFraction { body { Column(screenWidthFraction: 0.5) { Text("X") } } }"#,
-        r#"app RemovedHeightFraction { body { Column(screenHeightFraction: 0.5) { Text("X") } } }"#,
-        r#"app RemovedOuterSpacing { body { Column(spacing: 8) { Text("X") } } }"#,
+        r#"app RemovedFillWidth {  Column(fillMaxWidth: true) { Text("X") }  }"#,
+        r#"app RemovedFillHeight {  Column(fillMaxHeight: true) { Text("X") }  }"#,
+        r#"app RemovedWidthFraction {  Column(screenWidthFraction: 0.5) { Text("X") }  }"#,
+        r#"app RemovedHeightFraction {  Column(screenHeightFraction: 0.5) { Text("X") }  }"#,
+        r#"app RemovedOuterSpacing {  Column(spacing: 8) { Text("X") }  }"#,
     ] {
         let error = match compile(source, Target::Swift) {
             Ok(_) => panic!("removed legacy layout parameters should be rejected"),
@@ -363,11 +363,11 @@ fn removed_legacy_layout_parameters_are_rejected() {
 #[test]
 fn bottom_corner_radius_uses_matching_native_shapes_for_both_targets() {
     let source = r#"app ArtistArtwork {
-        body {
+
             Stack(cornerRadiusBottom: 46.8) {
                 Image(asset: "artist.png", description: "Artist artwork")
             }
-        }
+
     }"#;
     let compilation = compile(source, Target::Swift)
         .expect("bottom corner radius should lower to the shared view style");
@@ -383,11 +383,11 @@ fn bottom_corner_radius_uses_matching_native_shapes_for_both_targets() {
 #[test]
 fn component_margin_stays_outside_while_parent_gap_separates_children() {
     let source = r#"app NestedSpacing {
-        body {
+
             Column(gap: 6, margin: Insets(bottom: 5)) {
                 Row(gap: 3, margin: Insets(top: 2)) { Text("Details") }
             }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
@@ -418,12 +418,12 @@ fn component_margin_stays_outside_while_parent_gap_separates_children() {
 #[test]
 fn safe_area_inset_composes_with_explicit_form_padding_without_consuming_system_insets() {
     let source = r#"app ProtectedSettings {
-        body {
+
             Form(padding: Insets(top: SystemInsets.top, leading: SystemInsets.leading)) {
                 Section(title: "Account") { Text("elias@example.com") }
             }
             .safeAreaInset(edge: Bottom) { Button("Save") { } }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
@@ -458,14 +458,14 @@ fn safe_area_inset_composes_with_explicit_form_padding_without_consuming_system_
 #[test]
 fn safe_area_inset_places_content_without_a_scroll_owner_and_records_unique_owners() {
     let no_owner = r#"app Attachment {
-        body {
+
             StatusBar(style: Light, hidden: false)
             Stack {
                 Text("Viewer")
                 Text("Cover artwork")
             }
                 .safeAreaInset(edge: Bottom) { Button("Close") { } }
-        }
+
     }"#;
     let module = compile(no_owner, Target::Kotlin)
         .expect("edge attachment works without scrolling")
@@ -501,12 +501,12 @@ fn safe_area_inset_places_content_without_a_scroll_owner_and_records_unique_owne
     assert!(kotlin.contains("val safe = safeInsets.get(edge)"));
 
     let with_owner = r#"app Feed {
-        body {
+
             Column {
                 FastList(count: 24) { index in Text("Article \(index)") }
             }
             .safeAreaInset(edge: Bottom) { Button("Compose") { } }
-        }
+
     }"#;
     let module = compile(with_owner, Target::Swift)
         .expect("a unique compatible scroll owner should be inferred")
@@ -548,10 +548,10 @@ fn safe_area_inset_around_navigation_stack_reserves_route_local_lists() {
         screen Library {
             FastList(count: 5) { index in Text("Saved \\(index + 1)") }
         }
-        body {
+
             NavigationStack(root: Home)
                 .safeAreaInset(edge: Bottom) { Button("Library") { } }
-        }
+
     }"#;
     let module = compile(source, Target::Kotlin)
         .expect("navigation root with an attached tab bar should compile")
@@ -587,13 +587,13 @@ fn safe_area_inset_around_navigation_stack_reserves_route_local_lists() {
 #[test]
 fn ambiguous_scroll_owners_preserve_placement_without_arbitrary_endpoint_selection() {
     let source = r#"app TwoFeeds {
-        body {
+
             Column {
                 FastList(count: 10) { index in Text("First \(index)") }
                 FastList(count: 10) { index in Text("Second \(index)") }
             }
             .safeAreaInset(edge: Bottom) { Button("Compose") { } }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
@@ -622,12 +622,12 @@ fn ambiguous_scroll_owners_preserve_placement_without_arbitrary_endpoint_selecti
 #[test]
 fn page_snapping_fast_list_uses_a_reserved_scroll_viewport() {
     let source = r#"app SnappingFeed {
-        body {
+
             FastList(count: 6, pageSnap: true) { index in
                 Stack { Text("Article \(index)") }
             }
             .safeAreaInset(edge: Bottom) { Button("Compose") { } }
-        }
+
     }"#;
     let module = compile(source, Target::Kotlin)
         .expect("page-snapping list should receive a typed scroll owner")
@@ -646,9 +646,9 @@ fn page_snapping_fast_list_uses_a_reserved_scroll_viewport() {
 #[test]
 fn fast_list_content_is_edge_to_edge_without_explicit_safe_area_padding() {
     let source = r#"app Feed {
-        body {
+
             FastList(count: 4) { index in Text("Article \(index + 1)") }
-        }
+
     }"#;
     let module = compile(source, Target::Kotlin)
         .expect("a standard fast list should compile")
@@ -662,7 +662,7 @@ fn fast_list_content_is_edge_to_edge_without_explicit_safe_area_padding() {
 #[test]
 fn invalid_safe_area_edges_and_spacing_are_rejected_during_semantic_lowering() {
     let error = match compile(
-        r#"app BadEdge { body { Text("X").safeAreaInset(edge: Center) { Text("Y") } } }"#,
+        r#"app BadEdge {  Text("X").safeAreaInset(edge: Center) { Text("Y") }  }"#,
         Target::Swift,
     ) {
         Ok(_) => panic!("invalid safe-area edges should be rejected"),
@@ -671,7 +671,7 @@ fn invalid_safe_area_edges_and_spacing_are_rejected_during_semantic_lowering() {
     assert!(error.message.contains("safe-area edge"), "{error}");
 
     let spacing_error = match compile(
-        r#"app RemovedInsetSpacing { body { Text("X").safeAreaInset(edge: Bottom, spacing: 8) { Text("Y") } } }"#,
+        r#"app RemovedInsetSpacing {  Text("X").safeAreaInset(edge: Bottom, spacing: 8) { Text("Y") }  }"#,
         Target::Swift,
     ) {
         Ok(_) => panic!("safe-area inset spacing should no longer be accepted"),
@@ -683,7 +683,7 @@ fn invalid_safe_area_edges_and_spacing_are_rejected_during_semantic_lowering() {
 #[test]
 fn removed_safe_area_modifier_is_not_accepted() {
     let error = match compile(
-        r#"app RemovedSafeAreaApi { body { Text("X").safeAreaPadding(edges: [Top]) } }"#,
+        r#"app RemovedSafeAreaApi {  Text("X").safeAreaPadding(edges: [Top])  }"#,
         Target::Swift,
     ) {
         Ok(_) => panic!("removed safe-area modifiers should be rejected"),
@@ -695,7 +695,7 @@ fn removed_safe_area_modifier_is_not_accepted() {
 #[test]
 fn keyboard_aware_defaults_to_stay_and_avoid_is_explicit_on_both_targets() {
     let default_module = compile(
-        r#"app KeyboardDefault { body { KeyboardAware { Text("Window anchored") } } }"#,
+        r#"app KeyboardDefault {  KeyboardAware { Text("Window anchored") }  }"#,
         Target::Swift,
     )
     .expect("default KeyboardAware should compile")
@@ -709,7 +709,8 @@ fn keyboard_aware_defaults_to_stay_and_avoid_is_explicit_on_both_targets() {
     assert_eq!(*dismiss, KeyboardDismissMode::Interactive);
     assert_eq!(*behavior, nexa_ir::adaptive_layout::KeyboardBehavior::Stay);
 
-    let source = r#"app KeyboardAvoid { body { KeyboardAware(behavior: Avoid) { Form { Text("Editor") } } } }"#;
+    let source =
+        r#"app KeyboardAvoid {  KeyboardAware(behavior: Avoid) { Form { Text("Editor") } }  }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
             .expect("explicit IME avoidance should compile")
@@ -740,7 +741,7 @@ fn keyboard_toolbar_offset_and_typed_transition_callbacks_lower_on_both_targets(
             state keyboardDuration: Float64 = 0.0
             state showCount: Int32 = 0
             state hideCount: Int32 = 0
-            body {
+
                 KeyboardAware(behavior: Avoid, focusedInputOffset: 12) {
                     ScrollView { TextInput(value: query, placeholder: "Search") }
                     KeyboardToolbar { Button("Done") { } }
@@ -755,7 +756,7 @@ fn keyboard_toolbar_offset_and_typed_transition_callbacks_lower_on_both_targets(
                     keyboardDuration = event.duration
                     hideCount = hideCount + 1
                 }
-            }
+
         }"#,
         Target::Swift,
     )
@@ -818,13 +819,13 @@ fn keyboard_toolbar_offset_and_typed_transition_callbacks_lower_on_both_targets(
 fn keyboard_aware_rejects_multiple_direct_toolbars() {
     let error = match compile(
         r#"app DuplicateKeyboardToolbars {
-            body {
+
                 KeyboardAware {
                     Text("Search")
                     KeyboardToolbar { Text("First") }
                     KeyboardToolbar { Text("Second") }
                 }
-            }
+
         }"#,
         Target::Swift,
     ) {
@@ -841,7 +842,7 @@ fn keyboard_aware_rejects_multiple_direct_toolbars() {
 #[test]
 fn invalid_keyboard_aware_behavior_is_a_semantic_error() {
     let error = match compile(
-        r#"app InvalidKeyboard { body { KeyboardAware(behavior: Move) { Text("X") } } }"#,
+        r#"app InvalidKeyboard {  KeyboardAware(behavior: Move) { Text("X") }  }"#,
         Target::Swift,
     ) {
         Ok(_) => panic!("unknown keyboard behavior should fail compilation"),
@@ -853,12 +854,12 @@ fn invalid_keyboard_aware_behavior_is_a_semantic_error() {
 #[test]
 fn scroll_header_lowers_to_one_reusable_native_owner_capability() {
     let source = r#"app HeaderScreen {
-        body {
+
             Form { Text("Profile settings") }
                 .scrollHeader(behavior: Collapse, collapsedHeight: 64) {
                     Text("Settings", fontSize: 28, fontWeight: Bold)
                 }
-        }
+
     }"#;
     for target in [Target::Swift, Target::Kotlin] {
         let module = compile(source, target)
@@ -896,7 +897,7 @@ fn scroll_header_lowers_to_one_reusable_native_owner_capability() {
 #[test]
 fn scroll_header_defaults_to_pinned_and_rejects_missing_or_ambiguous_owners() {
     let default = compile(
-        r#"app PinnedHeader { body { FastList(count: 4) { i in Text("Row (i)") }.scrollHeader { Text("Feed") } } }"#,
+        r#"app PinnedHeader {  FastList(count: 4) { i in Text("Row (i)") }.scrollHeader { Text("Feed") }  }"#,
         Target::Swift,
     )
     .expect("a unique owner and omitted behavior should default to pinned")
@@ -908,15 +909,15 @@ fn scroll_header_defaults_to_pinned_and_rejects_missing_or_ambiguous_owners() {
 
     for (source, message) in [
         (
-            r#"app NoOwner { body { Text("Viewer").scrollHeader { Text("Title") } } }"#,
+            r#"app NoOwner {  Text("Viewer").scrollHeader { Text("Title") }  }"#,
             "requires a vertical scroll owner",
         ),
         (
-            r#"app MultipleOwners { body { Column { Form { Text("One") } Form { Text("Two") } }.scrollHeader { Text("Title") } } }"#,
+            r#"app MultipleOwners {  Column { Form { Text("One") } Form { Text("Two") } }.scrollHeader { Text("Title") }  }"#,
             "ambiguous with multiple vertical scroll owners",
         ),
         (
-            r#"app InvalidHeader { body { Form { Text("One") }.scrollHeader(behavior: Float) { Text("Title") } } }"#,
+            r#"app InvalidHeader {  Form { Text("One") }.scrollHeader(behavior: Float) { Text("Title") }  }"#,
             "must be `Pinned`, `Collapse`, or `HideOnScroll`",
         ),
     ] {
@@ -936,10 +937,10 @@ fn scroll_header_defaults_to_pinned_and_rejects_missing_or_ambiguous_owners() {
 fn scroll_view_participates_in_insets_headers_and_keyboard_ownership() {
     let bottom_inset = compile(
         r#"app ScrollInsetOwner {
-            body {
+
                 ScrollView(axis: Vertical, height: Fill) { Text("Article") }
                     .safeAreaInset(edge: Bottom) { Button("Continue") { } }
-            }
+
         }"#,
         Target::Swift,
     )
@@ -958,10 +959,10 @@ fn scroll_view_participates_in_insets_headers_and_keyboard_ownership() {
 
     let horizontal_inset = compile(
         r#"app HorizontalScrollInsetOwner {
-            body {
+
                 ScrollView(axis: Horizontal, width: Fill) { Row { Text("A") Text("B") } }
                     .safeAreaInset(edge: Trailing) { Text("Attached") }
-            }
+
         }"#,
         Target::Swift,
     )
@@ -976,10 +977,10 @@ fn scroll_view_participates_in_insets_headers_and_keyboard_ownership() {
 
     let header = compile(
         r#"app ScrollViewHeader {
-            body {
+
                 ScrollView(height: Fill) { Column { Text("Article") } }
                     .scrollHeader { Text("Reader") }
-            }
+
         }"#,
         Target::Swift,
     )
@@ -991,10 +992,10 @@ fn scroll_view_participates_in_insets_headers_and_keyboard_ownership() {
     ));
     let horizontal_header = compile(
         r#"app InvalidHorizontalHeader {
-            body {
+
                 ScrollView(axis: Horizontal, width: Fill) { Row { Text("A") } }
                     .scrollHeader { Text("Reader") }
-            }
+
         }"#,
         Target::Swift,
     )
@@ -1008,11 +1009,11 @@ fn scroll_view_participates_in_insets_headers_and_keyboard_ownership() {
 
     let keyboard = compile(
         r#"app KeyboardScrollView {
-            body {
+
                 KeyboardAware(behavior: Avoid) {
                     ScrollView(height: Fill) { Column { Text("Editor") } }
                 }
-            }
+
         }"#,
         Target::Swift,
     )

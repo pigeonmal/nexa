@@ -12,7 +12,7 @@ app AsyncAppearSmoke {
     screen Home {
         state screenStatus: String = "Loading screen"
 
-        OnAppear async {
+        onAppear async {
             screenStatus = await screenGreeting("Nexa")
         }
 
@@ -29,10 +29,8 @@ app AsyncAppearSmoke {
         Text("Detail")
     }
 
-    body {
-        OnAppear async {
-            appStatus = await appGreeting()
-        }
-        NavigationStack(root: Home)
+    onAppear async {
+        appStatus = await appGreeting()
     }
+    NavigationStack(root: Home)
 }

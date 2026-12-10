@@ -1,23 +1,21 @@
 app HapticsExample {
-    body {
-        Column(gap: 12) {
-            Text("Haptics")
+    Column(gap: 12) {
+        Text("Haptics")
 
-            Button("Light impact") {
-                Haptics.impact(style: Light)
-            }
+        Button("Light impact") {
+            Haptics.impact(style: Light)
+        }
 
-            Button("Heavy impact") {
-                Haptics.impact(style: Heavy)
-            }
+        Button("Heavy impact") {
+            Haptics.impact(style: Heavy)
+        }
 
-            Button("Success") {
-                Haptics.notification(kind: Success)
-            }
+        Button("Success") {
+            Haptics.notification(kind: Success)
+        }
 
-            Button("Selection") {
-                Haptics.selection()
-            }
+        Button("Selection") {
+            Haptics.selection()
         }
     }
 }

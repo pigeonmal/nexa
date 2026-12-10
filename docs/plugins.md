@@ -25,24 +25,22 @@ app VaultUnlock {
     state authenticated: Bool = false
     state failed: Bool = false
 
-    body {
-        Column(gap: 12, padding: 20) {
-            Text("Unlock the private vault", fontSize: 22, fontWeight: Bold)
-            Biometrics.BiometricButton(
-                title: "Authenticate",
-                reason: "Confirm your identity to view saved credentials"
-            )
-                .onAuthenticated {
-                    authenticated = true
-                    failed = false
-                }
-                .onFailed { error ->
-                    authenticated = false
-                    failed = true
-                }
-            if authenticated { Text("Vault unlocked") }
-            if failed { Text("Authentication was not completed") }
-        }
+    Column(gap: 12, padding: 20) {
+        Text("Unlock the private vault", fontSize: 22, fontWeight: Bold)
+        Biometrics.BiometricButton(
+            title: "Authenticate",
+            reason: "Confirm your identity to view saved credentials"
+        )
+            .onAuthenticated {
+                authenticated = true
+                failed = false
+            }
+            .onFailed { error ->
+                authenticated = false
+                failed = true
+            }
+        if authenticated { Text("Vault unlocked") }
+        if failed { Text("Authentication was not completed") }
     }
 }
 ```
@@ -153,15 +151,13 @@ plugin "plugins/media" as Media
 app PlaybackReview {
     let timelineRef = ComponentRef<Media.MediaTimeline>()
 
-    body {
-        Column(gap: 8) {
-            Media.MediaTimeline(source: "https://media.example.com/trailer.mp4", ref: timelineRef)
-            Button("Seek to the preview") {
-                let seekResult = timelineRef.seek(position: 30.0)
-            }
-            OnAppear async {
-                let positionResult = await timelineRef.currentPosition()
-            }
+    Column(gap: 8) {
+        Media.MediaTimeline(source: "https://media.example.com/trailer.mp4", ref: timelineRef)
+        Button("Seek to the preview") {
+            let seekResult = timelineRef.seek(position: 30.0)
+        }
+        onAppear async {
+            let positionResult = await timelineRef.currentPosition()
         }
     }
 }

@@ -37,11 +37,11 @@ class Repository {
 
 app AsyncRepository {
     let repository = Repository()
-    body {
-        OnAppear async {
+
+        onAppear async {
             let value = await repository.loadValue()
         }
-    }
+
 }
 "#,
     )

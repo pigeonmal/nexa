@@ -1385,7 +1385,7 @@ fn lower_with_warnings_in_mode(
     if !app.screens.is_empty() && target != Target::All && !has_navigation_root(&app.body, target) {
         return Err(CompileError::new(
             app.span,
-            "apps with screen declarations must provide one top-level `NavigationStack` root in every body branch",
+            "apps with screen declarations must provide one top-level `NavigationStack` root in every app UI branch",
         ));
     }
     let mut function_declarations = std::mem::take(&mut app.functions);
@@ -1614,7 +1614,7 @@ fn lower_with_warnings_in_mode(
             return Err(with_screen_source(
                 CompileError::new(
                     app.span,
-                    "Direction is only allowed at the app body's top level",
+                    "Direction is only allowed at the top level of the app block",
                 ),
                 screen_source_file,
             ));
@@ -1626,7 +1626,7 @@ fn lower_with_warnings_in_mode(
             return Err(with_screen_source(
                 CompileError::new(
                     screen.span,
-                    "app lifecycle events are only allowed at the app body's top level",
+                    "app lifecycle events are only allowed at the top level of the app block",
                 ),
                 screen_source_file,
             ));
@@ -2540,7 +2540,7 @@ fn validate_callback_disposal_accesses(
             return Err(cross_callback_disposal_error(
                 identity,
                 labels,
-                "can only be disposed by its owning app or screen `OnDisappear`",
+                "can only be disposed by its owning app or screen `onDisappear`",
             ));
         }
         if kind != CallbackKind::OnDisappear
@@ -4826,11 +4826,11 @@ fn collect_active_nodes<'a>(
                     inv.name.as_str(),
                     "StatusBar"
                         | "Direction"
-                        | "OnAppear"
-                        | "OnDisappear"
-                        | "OnActive"
-                        | "OnInactive"
-                        | "OnBackground"
+                        | "onAppear"
+                        | "onDisappear"
+                        | "onActive"
+                        | "onInactive"
+                        | "onBackground"
                 ) => {}
             node => active.push(node),
         }
@@ -4864,7 +4864,7 @@ fn extract_status_bar(
             node if contains_status_bar(&node) => {
                 return Err(CompileError::new(
                     span,
-                    format!("StatusBar is only allowed at the {scope} body's top level"),
+                    format!("StatusBar is only allowed at the top level of the {scope} block"),
                 ));
             }
             node => body.push(node),
@@ -4898,7 +4898,7 @@ fn extract_direction(
             node if contains_direction(&node) => {
                 return Err(CompileError::new(
                     span,
-                    "Direction is only allowed at the app body's top level",
+                    "Direction is only allowed at the top level of the app block",
                 ));
             }
             node => body.push(node),
@@ -4913,12 +4913,12 @@ pub(super) fn contains_direction(node: &Node) -> bool {
     })
 }
 
-/// The appearance hook a screen body declared.
+/// The appearance hook a screen scope declared.
 ///
-/// A screen may declare `OnAppear` and `OnDisappear` among its nodes, but both
-/// attach to the view itself on each platform, so they lift out of the body.
+/// A screen may declare `onAppear` and `onDisappear` among its nodes, but both
+/// attach to the view itself on each platform, so they lift out of the node list.
 /// This carries the actions to run, whether the appearance hook is async, and
-/// the body with both hooks removed.
+/// the rendered nodes with both hooks removed.
 type AppearanceHooks = (Option<Vec<Action>>, bool, Vec<Node>);
 
 fn extract_on_appear(
@@ -4938,7 +4938,7 @@ fn extract_on_appear(
                 if actions.replace(value).is_some() {
                     return Err(CompileError::new(
                         span,
-                        format!("a {scope} can declare only one top-level OnAppear"),
+                        format!("a {scope} can declare only one top-level `onAppear`"),
                     ));
                 }
                 asynchronous = value_is_async;
@@ -4946,7 +4946,7 @@ fn extract_on_appear(
             node if contains_on_appear(&node) => {
                 return Err(CompileError::new(
                     span,
-                    format!("OnAppear is only allowed at the {scope} body's top level"),
+                    format!("`onAppear` is only allowed at the top level of the {scope} block"),
                 ));
             }
             node => body.push(node),
@@ -4974,14 +4974,14 @@ fn extract_on_disappear(
                 if actions.replace(value).is_some() {
                     return Err(CompileError::new(
                         span,
-                        format!("a {scope} can declare only one top-level OnDisappear"),
+                        format!("a {scope} can declare only one top-level `onDisappear`"),
                     ));
                 }
             }
             node if contains_on_disappear(&node) => {
                 return Err(CompileError::new(
                     span,
-                    format!("OnDisappear is only allowed at the {scope} body's top level"),
+                    format!("`onDisappear` is only allowed at the top level of the {scope} block"),
                 ));
             }
             node => body.push(node),
@@ -5026,7 +5026,7 @@ fn extract_lifecycle_event(
             return Err(CompileError::new(
                 span,
                 format!(
-                    "{} lifecycle callbacks are only allowed at the {scope} body's top level",
+                    "{} lifecycle callbacks are only allowed at the top level of the {scope} block",
                     lifecycle_event_name(event)
                 ),
             ));
@@ -5039,9 +5039,9 @@ fn extract_lifecycle_event(
 
 fn lifecycle_event_name(event: LifecycleEvent) -> &'static str {
     match event {
-        LifecycleEvent::Active => "OnActive",
-        LifecycleEvent::Inactive => "OnInactive",
-        LifecycleEvent::Background => "OnBackground",
+        LifecycleEvent::Active => "onActive",
+        LifecycleEvent::Inactive => "onInactive",
+        LifecycleEvent::Background => "onBackground",
     }
 }
 
@@ -5082,19 +5082,19 @@ pub(super) fn reject_screen_only_nodes(
     if any_node(nodes, |n| matches!(n, Node::NavigationTitle(_))) {
         return Err(CompileError::new(
             span,
-            format!("NavigationTitle is only allowed in a screen body, not in a {scope} body"),
+            format!("NavigationTitle is only allowed in a screen block, not in a {scope} block"),
         ));
     }
     if any_node(nodes, |n| matches!(n, Node::OnFocus { .. })) {
         return Err(CompileError::new(
             span,
-            format!("OnFocus is only allowed in a screen body, not in a {scope} body"),
+            format!("`onFocus` is only allowed in a screen block, not in a {scope} block"),
         ));
     }
     if any_node(nodes, |n| matches!(n, Node::OnBlur { .. })) {
         return Err(CompileError::new(
             span,
-            format!("OnBlur is only allowed in a screen body, not in a {scope} body"),
+            format!("`onBlur` is only allowed in a screen block, not in a {scope} block"),
         ));
     }
     Ok(())
@@ -5112,7 +5112,7 @@ fn extract_on_focus(
                 if actions.replace(value).is_some() {
                     return Err(CompileError::new(
                         span,
-                        "a screen can declare only one top-level OnFocus",
+                        "a screen can declare only one top-level `onFocus`",
                     ));
                 }
             }
@@ -5122,7 +5122,7 @@ fn extract_on_focus(
             {
                 return Err(CompileError::new(
                     span,
-                    "OnFocus is only allowed at the screen body's top level",
+                    "`onFocus` is only allowed at the top level of the screen block",
                 ));
             }
             node => body.push(node),
@@ -5143,7 +5143,7 @@ fn extract_on_blur(
                 if actions.replace(value).is_some() {
                     return Err(CompileError::new(
                         span,
-                        "a screen can declare only one top-level OnBlur",
+                        "a screen can declare only one top-level `onBlur`",
                     ));
                 }
             }
@@ -5153,7 +5153,7 @@ fn extract_on_blur(
             {
                 return Err(CompileError::new(
                     span,
-                    "OnBlur is only allowed at the screen body's top level",
+                    "`onBlur` is only allowed at the top level of the screen block",
                 ));
             }
             node => body.push(node),
@@ -5185,7 +5185,9 @@ pub(super) fn extract_navigation_title(
             {
                 return Err(CompileError::new(
                     span,
-                    format!("NavigationTitle is only allowed at the {owner} body's top level"),
+                    format!(
+                        "NavigationTitle is only allowed at the top level of the {owner} block"
+                    ),
                 ));
             }
             node => body.push(node),
@@ -5537,7 +5539,7 @@ mod callback_disposal_tests {
         assert!(
             error
                 .to_string()
-                .contains("owning app or screen `OnDisappear`")
+                .contains("owning app or screen `onDisappear`")
         );
 
         module.screens[0].on_disappear = None;

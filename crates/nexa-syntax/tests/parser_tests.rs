@@ -5,7 +5,7 @@ fn parses_plugin_import_alias_before_app_declaration() {
     let app = nexa_syntax::parse(
         r#"plugin "./video-player" as Video
         app Demo {
-            body { Text("ready") }
+             Text("ready")
         }"#,
     )
     .expect("valid plugin import and app syntax");
@@ -19,7 +19,7 @@ fn parses_plugin_import_alias_before_app_declaration() {
 fn parses_top_level_async_function_declaration() {
     let program = nexa_syntax::parse_program(
         r#"async fn readReceipt() -> Int32 { return 1 }
-        app Demo { body { Text("ready") } }"#,
+        app Demo {  Text("ready")  }"#,
     )
     .expect("top-level async functions should parse");
 
@@ -34,7 +34,7 @@ fn tuple_constructor_arity_mismatches_return_parser_diagnostics() {
         ("Triple(\"receipt\", 7)", "Triple requires exactly 3 values"),
     ] {
         let source = format!(
-            "app ReceiptSummary {{ state value: String = {expression} body {{ Text(\"Ready\") }} }}"
+            "app ReceiptSummary {{ state value: String = {expression}  Text(\"Ready\")  }}"
         );
         let error = nexa_syntax::parse(&source)
             .expect_err("invalid tuple constructor arity should be a source diagnostic");
@@ -46,7 +46,7 @@ fn tuple_constructor_arity_mismatches_return_parser_diagnostics() {
 fn database_declarations_are_not_part_of_core_language_syntax() {
     let error = nexa_syntax::parse(
         r#"database TodoDatabase("todo") { migration 1 { "CREATE TABLE tasks(id INTEGER)" } }
-        app Todo { body { Text("ready") } }"#,
+        app Todo {  Text("ready")  }"#,
     )
     .expect_err("database-specific declarations belong to plugins, not core grammar");
     assert!(error.message.contains("expected an `import`, `plugin`"));
@@ -54,7 +54,7 @@ fn database_declarations_are_not_part_of_core_language_syntax() {
 
 #[test]
 fn ordinary_strings_keep_escape_processing_with_raw_strings_available() {
-    let app = nexa_syntax::parse(r#"app Demo { body { Text("line\\nnext") } }"#)
+    let app = nexa_syntax::parse(r#"app Demo {  Text("line\\nnext")  }"#)
         .expect("ordinary and raw string forms should parse");
 
     let nexa_syntax::ast::Node::ComponentInvocation(invocation) = &app.body[0] else {
@@ -72,7 +72,7 @@ fn parses_regex_literals_with_portable_flags_and_keeps_division() {
         r#"app RegexApp {
             state matcher: Regex = /foo\/bar[0-9/]+/ims
             state ratio: Float64 = 8 / 2
-            body { Text("ready") }
+             Text("ready")
         }"#,
     )
     .expect("regex literals and division should parse in their expression positions");
@@ -92,20 +92,18 @@ fn parses_regex_literals_with_portable_flags_and_keeps_division() {
 
 #[test]
 fn regex_literals_reject_unsupported_and_repeated_flags() {
-    let unsupported = nexa_syntax::parse(
-        r#"app RegexApp { state matcher: Regex = /item/x body { Text("ready") } }"#,
-    )
-    .expect_err("unsupported regex flags should be diagnosed");
+    let unsupported =
+        nexa_syntax::parse(r#"app RegexApp { state matcher: Regex = /item/x  Text("ready")  }"#)
+            .expect_err("unsupported regex flags should be diagnosed");
     assert!(
         unsupported
             .message
             .contains("unsupported regular expression flag `x`")
     );
 
-    let repeated = nexa_syntax::parse(
-        r#"app RegexApp { state matcher: Regex = /item/ii body { Text("ready") } }"#,
-    )
-    .expect_err("repeated regex flags should be diagnosed");
+    let repeated =
+        nexa_syntax::parse(r#"app RegexApp { state matcher: Regex = /item/ii  Text("ready")  }"#)
+            .expect_err("repeated regex flags should be diagnosed");
     assert!(
         repeated
             .message
@@ -120,7 +118,7 @@ fn parses_app_scoped_periodic_background_task() {
             background task Refresh(identifier: "dev.example.refresh", everyMinutes: 60) {
                 Storage.setString(key: "last-run", value: "ok")
             }
-            body { Text("ready") }
+             Text("ready")
         }"#,
     )
     .expect("background task declaration should parse");
@@ -140,7 +138,7 @@ fn parses_theme_font_style_overrides() {
                 fontStyle Headline(size: 21, weight: Semibold, family: "Inter")
                 fontStyle Caption(weight: Medium)
             }
-            body { Text("Typography", fontStyle: Headline) }
+             Text("Typography", fontStyle: Headline)
         }"#,
     )
     .expect("theme font styles should accept optional size and weight overrides");
@@ -167,7 +165,7 @@ fn parses_theme_font_style_overrides() {
     let invalid_option = nexa_syntax::parse(
         r#"app Typography {
             theme { fontStyle Body(fontSize: 18) }
-            body { Text("Typography") }
+             Text("Typography")
         }"#,
     )
     .expect_err("fontStyle theme tokens must reject unsupported option names");
@@ -180,7 +178,7 @@ fn rejects_duplicate_background_task_identifiers() {
         r#"app Demo {
             background task First(identifier: "dev.example.refresh", everyMinutes: 60) {}
             background task Second(identifier: "dev.example.refresh", everyMinutes: 90) {}
-            body { Text("ready") }
+             Text("ready")
         }"#,
     )
     .expect_err("two task declarations cannot register one operating-system identifier");
@@ -193,10 +191,10 @@ fn parses_qualified_native_class_component_parameter_types() {
     let app = nexa_syntax::parse(
         r#"
         component PlayerSurface(player: Video.VideoPlayer) {
-            body { Text("player") }
+             Text("player")
         }
         app Demo {
-            body { PlayerSurface(player: player) }
+             PlayerSurface(player: player)
         }
         "#,
     )
@@ -213,11 +211,11 @@ fn parses_native_property_assignment_in_action() {
     let app = nexa_syntax::parse(
         r#"app Demo {
             let player = Player()
-            body {
+
                 Button("Set volume") {
                     player.volume = 0.5
                 }
-            }
+
         }"#,
     )
     .expect("valid app syntax");
@@ -246,7 +244,7 @@ fn parses_try_catch_action_blocks() {
         r#"
         app Demo {
             state failed = false
-            body {
+
                 Button("Load") {
                     try {
                         Download.fetch()
@@ -254,7 +252,7 @@ fn parses_try_catch_action_blocks() {
                         failed = true
                     }
                 }
-            }
+
         }
         "#,
     )
@@ -282,7 +280,7 @@ fn parses_typed_error_catch_variants_and_payload_bindings() {
         app Demo {
             state failed = false
             state message = ""
-            body {
+
                 Button("Load") {
                     try {
                         await Video.prepare()
@@ -295,7 +293,7 @@ fn parses_typed_error_catch_variants_and_payload_bindings() {
                         }
                     }
                 }
-            }
+
         }
         "#,
     )
@@ -333,7 +331,7 @@ fn parses_chained_and_flat_catch_clauses() {
     let app = nexa_syntax::parse(
         r#"
         app Demo {
-            body {
+
                 Button("Run") {
                     try {
                         let res = Database.query()
@@ -345,7 +343,7 @@ fn parses_chained_and_flat_catch_clauses() {
                         let fallback = true
                     }
                 }
-            }
+
         }
         "#,
     )
@@ -397,7 +395,7 @@ fn parses_returns_inside_if_and_catch_all_function_blocks() {
                 }
             }
         }
-        app Demo { body { Text("ready") } }
+        app Demo {  Text("ready")  }
         "#,
     )
     .expect("function returns should be accepted inside nested recovery blocks");
@@ -420,11 +418,11 @@ fn parses_returns_inside_if_and_catch_all_function_blocks() {
 fn parses_qualified_service_calls_in_action_blocks() {
     let app = nexa_syntax::parse(
         r#"app Demo {
-            body {
+
                 Button("Register") {
                     Push.register()
                 }
-            }
+
         }"#,
     )
     .expect("valid qualified service call");
@@ -448,11 +446,11 @@ fn parses_qualified_service_calls_in_action_blocks() {
 fn parses_generic_qualified_service_calls_in_action_blocks() {
     let app = nexa_syntax::parse(
         r#"app Demo {
-            body {
+
                 Button("Store") {
                     Storage.write<Array<String?>>(values)
                 }
-            }
+
         }"#,
     )
     .expect("generic qualified service calls should parse");
@@ -488,24 +486,24 @@ fn parses_instance_event_handlers_with_and_without_payload_bindings() {
         r#"app Demo {
             let player = Player()
             state finished = false
-            body {
-                OnAppear {
+
+                onAppear {
                     player.ended { finished = true }
                     player.progressChanged { position, duration ->
                         finished = position > 0.0 && duration > 0.0
                     }
                 }
-            }
+
         }"#,
     )
     .expect("valid event handler syntax");
 
     let Node::ComponentInvocation(invocation) = &app.body[0] else {
-        panic!("expected an OnAppear node");
+        panic!("expected an onAppear node");
     };
-    assert_eq!(invocation.name, "OnAppear");
+    assert_eq!(invocation.name, "onAppear");
     let ChildBody::Actions(actions) = &invocation.children else {
-        panic!("expected OnAppear actions");
+        panic!("expected onAppear actions");
     };
     assert!(matches!(
         &actions[0],
@@ -535,11 +533,11 @@ fn parses_native_component_event_modifiers() {
     let app = nexa_syntax::parse(
         r#"app Demo {
             state tapped = false
-            body {
+
                 Video.VideoView(player: player, controls: true).onTapped {
                     tapped = true
                 }
-            }
+
         }"#,
     )
     .expect("valid native component event modifier");
@@ -572,9 +570,9 @@ fn parses_postfix_try_propagation_operator() {
                 let user = fetch_data()?
                 return Ok(user)
             }
-            body {
+
                 Text("OK")
-            }
+
         }"#,
     )
     .expect("valid result and try expression");
@@ -596,7 +594,7 @@ fn parses_arithmetic_precedence_unary_negation_and_compound_assignment() {
     let app = nexa_syntax::parse(
         r#"app Demo {
             state value: Int32 = 0
-            body {
+
                 Button("Arithmetic") {
                     value += 2 + 3 * 4 - 5 / 1 % 2
                     value -= 1
@@ -605,7 +603,7 @@ fn parses_arithmetic_precedence_unary_negation_and_compound_assignment() {
                     value %= 4
                     value = -value
                 }
-            }
+
         }"#,
     )
     .expect("arithmetic expressions and compound assignments should parse");
@@ -675,9 +673,9 @@ fn parses_ranges_as_collection_method_arguments() {
     let app = nexa_syntax::parse(
         r#"app Demo {
             state values: Array<Int32> = [1, 2, 3]
-            body {
+
                 Text(values.slice(1..3))
-            }
+
         }"#,
     )
     .expect("slice range arguments should parse");
@@ -706,13 +704,13 @@ fn parses_closed_transition_modifiers_on_if_and_when_blocks() {
     let app = nexa_syntax::parse(
         r#"app Demo {
             state visible = false
-            body {
+
                 if visible { Text("shown") }.transition(.fade, animation: Tween(duration: 0.24, easing: EaseOut))
                 when visible {
                     true: { Text("yes") }
                     else: { Text("no") }
                 }.transition(.slide(from: .bottom))
-            }
+
         }"#,
     )
     .expect("conditional transition syntax should parse");
@@ -739,12 +737,12 @@ fn parses_when_without_else_for_semantic_exhaustiveness_check() {
     let app = nexa_syntax::parse(
         r#"app ExhaustiveWhen {
             state ready = false
-            body {
+
                 when ready {
                     true: { Text("ready") }
                     false: { Text("waiting") }
                 }
-            }
+
         }"#,
     )
     .expect("the parser should leave exhaustiveness checking to the compiler");
@@ -764,7 +762,7 @@ fn conditional_transitions_reject_unknown_edges() {
     let error = nexa_syntax::parse(
         r#"app Demo {
             state visible = false
-            body { if visible { Text("shown") }.transition(.slide(from: .top)) }
+             if visible { Text("shown") }.transition(.slide(from: .top))
         }"#,
     )
     .expect_err("unsupported transition edges should be rejected");
@@ -780,9 +778,9 @@ fn conditional_transitions_reject_unknown_edges() {
 fn parses_if_expressions_as_typed_value_branches() {
     let app = nexa_syntax::parse(
         r#"app Demo {
-            body {
+
                 Text(if true { "enabled" } else { "disabled" })
-            }
+
         }"#,
     )
     .expect("value-producing if expressions should parse");
@@ -809,10 +807,10 @@ fn parses_ternary_expressions_with_comparison_precedence() {
         r#"app Demo {
             state count: Int32 = 1
             state enabled: Bool? = null
-            body {
+
                 Text(count > 0 ? "positive" : "zero")
                 Text(enabled ?? false ? "enabled" : "disabled")
-            }
+
         }"#,
     )
     .expect("ternary value expressions should parse");
@@ -848,7 +846,7 @@ fn parses_ternary_expressions_with_comparison_precedence() {
 fn parses_component_style_arguments_and_callback_modifiers() {
     let app = nexa_syntax::parse(
         r##"app Demo {
-            body {
+
                 Text("Hi", fontSize: 18, fontWeight: Bold, padding: 12)
                 Column(
                     padding: 12,
@@ -863,7 +861,7 @@ fn parses_component_style_arguments_and_callback_modifiers() {
                     Text("Tap")
                 }
                 Pressable() { Text("Tap") }.onTap { }
-            }
+
         }"##,
     )
     .expect("style arguments and callback modifiers should parse");
@@ -905,7 +903,7 @@ fn parses_component_style_arguments_and_callback_modifiers() {
 fn pressable_requires_tap_modifier_in_catalog_grammar() {
     let error = nexa_syntax::parse(
         r#"app Demo {
-            body { Pressable() { Text("Tap") } }
+             Pressable() { Text("Tap") }
         }"#,
     )
     .expect_err("Pressable without its required tap handler should fail parsing");
@@ -935,7 +933,7 @@ fn rejects_visual_styles_as_dot_modifiers() {
         ("Column { Text(\"Hi\") }", ".clip(shape: Rounded(12))"),
         ("Column { Text(\"Hi\") }", ".zIndex(1)"),
     ] {
-        let source = format!("app Demo {{ body {{ {component}{modifier} }} }}");
+        let source = format!("app Demo {{  {component}{modifier}  }}");
         let error = nexa_syntax::parse(&source)
             .expect_err("visual styling should be expressed with component arguments");
         assert!(error.to_string().contains("unknown"), "{error}");
@@ -946,7 +944,7 @@ fn rejects_visual_styles_as_dot_modifiers() {
 fn parses_named_spring_response_and_damping_options() {
     let app = nexa_syntax::parse(
         r#"app Demo {
-            body { Column(animation: Spring(response: 0.35, damping: 0.8)) { Text("animated") } }
+             Column(animation: Spring(response: 0.35, damping: 0.8)) { Text("animated") }
         }"#,
     )
     .expect("named spring parameters should parse");
@@ -962,4 +960,40 @@ fn parses_named_spring_response_and_damping_options() {
     assert!(type_arguments.is_empty());
     assert!(matches!(&arguments[0], nexa_syntax::ast::Expr::Number(raw, _) if raw == "0.35"));
     assert!(matches!(&arguments[1], nexa_syntax::ast::Expr::Number(raw, _) if raw == "0.8"));
+}
+
+#[test]
+fn declaration_blocks_are_the_only_ui_body_syntax() {
+    let program = nexa_syntax::parse_program(
+        r#"component Greeting() { Text("Hello") }
+           screen Home { Text("Home") }
+           app Demo { Text("App") }"#,
+    )
+    .expect("declarations accept direct UI nodes");
+    assert_eq!(program.components[0].body.len(), 1);
+    assert_eq!(program.screens[0].body.len(), 1);
+    assert_eq!(program.app.expect("app declaration").body.len(), 1);
+}
+
+#[test]
+fn rejects_removed_body_wrappers_in_app_screen_and_component() {
+    for source in [
+        "app Demo { body { Text(\"App\") } }",
+        "screen Home { body { Text(\"Home\") } }",
+        "component Greeting() { body { Text(\"Greeting\") } }",
+    ] {
+        let error = nexa_syntax::parse_program(source).expect_err("body wrapper was removed");
+        assert!(
+            error.message.contains("`body {}` has been removed"),
+            "unexpected diagnostic: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn lifecycle_hooks_require_lower_camel_case() {
+    let error = nexa_syntax::parse("app Demo { OnAppear { } }")
+        .expect_err("legacy lifecycle spelling was removed");
+    assert!(error.message.contains("use lower camel case (`onAppear`)"));
 }

@@ -45,7 +45,7 @@ fn compatible_when_branches_share_one_view_on_both_backends() {
     let source = r##"
 app SharedWhenViews {
     state selection: Int32 = 0
-    body {
+
         when selection {
             0: { Shape(shape: Circle, width: selection == 0 ? 20.0 : 21.0, height: 20, fill: "#E64B73") }
             1: { Shape(shape: Circle, width: selection == 0 ? 30.0 : 31.0, height: 20, fill: "#138FB3") }
@@ -55,7 +55,7 @@ app SharedWhenViews {
             0: { Text("Delivered") }
             else: { Text("Processing") }
         }
-    }
+
 }
 "##;
     let swift = compile_source(source, Target::Swift);
@@ -140,12 +140,12 @@ fn structurally_different_branches_remain_when_nodes() {
     let module = compile_source(
         r##"app DifferentWhenViews {
             state selection: Int32 = 0
-            body {
+
                 when selection {
                     0: { Shape(shape: Circle, width: 20, height: 20, fill: "#E64B73") }
                     else: { Text("Other") }
                 }
-            }
+
         }"##,
         Target::Swift,
     );
@@ -160,12 +160,12 @@ fn compatible_when_branches_factor_text_colors_and_numeric_metrics() {
     let source = r##"
 app SharedTextProperties {
     state selected: Bool = true
-    body {
+
         when selected {
             true: { Text("Order confirmed", color: "#138FB3", fontSize: 18, lineLimit: 2, lineHeight: 24, letterSpacing: 0.2, italic: true, underline: false, strikethrough: false) }
             else: { Text("Order confirmed", color: "#9660DA", fontSize: 22, lineLimit: 3, lineHeight: 28, letterSpacing: 0.4, italic: false, underline: true, strikethrough: true) }
         }
-    }
+
 }
 "##;
     let swift = compile_source(source, Target::Swift);
@@ -236,12 +236,12 @@ fn branches_with_different_actions_remain_when_nodes() {
         r##"app DifferentWhenActions {
             state selection: Int32 = 0
             state result: Int32 = 0
-            body {
+
                 when selection {
                     0: { Button("Zero") { result = 1 } }
                     else: { Button("Other") { result = 2 } }
                 }
-            }
+
         }"##,
         Target::Swift,
     );
@@ -257,12 +257,12 @@ fn branches_with_different_transitions_remain_when_nodes() {
         r##"app DifferentWhenTransitions {
             state selection: Int32 = 0
             state visible: Bool = true
-            body {
+
                 when selection {
                     0: { if visible { Shape(shape: Circle, width: 20, height: 20, fill: "#E64B73") }.transition(.fade) }
                     else: { if visible { Shape(shape: Circle, width: 20, height: 20, fill: "#138FB3") }.transition(.scale) }
                 }
-            }
+
         }"##,
         Target::Swift,
     );
@@ -278,7 +278,7 @@ fn dev_patch_preserves_factored_children_and_state_identities() {
 app FactoredReload {
     state selection: Int32 = 0
     state draft: String = "Order notes"
-    body {
+
         when selection + 1 {
             1: {
                 Text("Preparing", fontSize: 16)
@@ -289,7 +289,7 @@ app FactoredReload {
                 TextInput(value: draft, placeholder: "Draft")
             }
         }
-    }
+
 }
 "#;
     let before = compile_dev_source(source, Target::Swift);
@@ -341,7 +341,7 @@ fn branches_with_different_child_order_remain_separate() {
     let source = r##"
 app ReorderedWhen {
     state selection: Bool = false
-    body {
+
         when selection {
             true: {
                 Text("Delivered")
@@ -352,7 +352,7 @@ app ReorderedWhen {
                 Text("Delivered")
             }
         }
-    }
+
 }
 "##;
     for target in [Target::Swift, Target::Kotlin] {
@@ -368,7 +368,7 @@ app SelectorBindings {
     state selection: Bool = false
     state nexaWhenSelector0: String = "Order"
     state items: Array<String> = ["Book"]
-    body {
+
         when selection {
             true: {
                 Text(nexaWhenSelector0)
@@ -379,7 +379,7 @@ app SelectorBindings {
                 ForEach(items) { nexaWhenSelector1, index in Text("Processing") }
             }
         }
-    }
+
 }
 "#;
     let module = compile_source(source, Target::Swift);
@@ -394,12 +394,12 @@ fn converging_when_values_keep_the_factored_node_identity() {
     let source = r#"
 app ConvergingWhen {
     state selection: Bool = false
-    body {
+
         when selection {
             true: { Text("Order", fontSize: 16) }
             else: { Text("Order", fontSize: 20) }
         }
-    }
+
 }
 "#;
     let before = compile_dev_source(source, Target::Swift);
@@ -424,12 +424,12 @@ fn selectionFor(order: Int32) -> Int32 {
 }
 app PureSelector {
     state selection: Int32 = 0
-    body {
+
         when selectionFor(selection) {
             1: { Text("Order preparing", fontSize: 16) }
             else: { Text("Order shipped", fontSize: 20) }
         }
-    }
+
 }
 "#;
     let swift = compile_source(source, Target::Swift);

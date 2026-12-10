@@ -7,28 +7,28 @@ app FastListModesSmoke {
     state pagesLoaded: Int32 = 0
     state refreshCount: Int32 = 0
 
-    body {
-        Column {
-            Text("Events $scrollEvents pages $pagesLoaded refreshes $refreshCount refreshing $isRefreshing")
-            Column(height: 260) {
-                RefreshControl(isRefreshing: isRefreshing) {
-                    FastList(sections: sections, rowHeight: 44) { item, index, section in
-                        Text("Section $section row $index: $item")
-                    }.sectionHeader {
-                        Text("Section $section")
-                    }
-                }.onRefresh {
-                    refreshCount = refreshCount + 1
-                    isRefreshing = true
+    Column {
+        Text("Events $scrollEvents pages $pagesLoaded refreshes $refreshCount refreshing $isRefreshing")
+        Column(height: 260) {
+            RefreshControl(isRefreshing: isRefreshing) {
+                FastList(sections: sections, rowHeight: 44) {
+                    item, index, section in
+                    Text("Section $section row $index: $item")
+                }.sectionHeader {
+                    Text("Section $section")
                 }
+            }.onRefresh {
+                refreshCount = refreshCount + 1
+                isRefreshing = true
             }
-            FastList(count: itemCount, axis: Grid(2), scrollPosition: scrollPosition, rowHeight: 48) { index in
-                Text("Grid $index")
-            }.onScroll {
-                scrollEvents = scrollEvents + 1
-            }.onEndReached {
-                pagesLoaded = pagesLoaded + 1
-            }
+        }
+        FastList(count: itemCount, axis: Grid(2), scrollPosition: scrollPosition, rowHeight: 48) {
+            index in
+            Text("Grid $index")
+        }.onScroll {
+            scrollEvents = scrollEvents + 1
+        }.onEndReached {
+            pagesLoaded = pagesLoaded + 1
         }
     }
 }

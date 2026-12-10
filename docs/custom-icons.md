@@ -20,10 +20,8 @@ Use it in `App.nx`:
 app SavedItems {
     state saved: Bool = false
 
-    body {
-        Button("Save item", icon: Icon(Icons.Brand.heart)) {
-            saved = !saved
-        }
+    Button("Save item", icon: Icon(Icons.Brand.heart)) {
+        saved = !saved
     }
 }
 ```
@@ -73,23 +71,21 @@ app ShopIcons {
     state sortOrder: String = "Newest"
     state rowIcons: Array<Icon> = [Icons.system.calendar, Icons.Brand.heart]
 
-    body {
-        Button("Save", icon: Icon(Icons.Brand.heart, color: "#E11D48")) { }
-        Picker(
-            items: ["Newest", "Price"],
-            selected: sortOrder,
-            icon: Icons.Commerce.heart,
-            itemIcons: rowIcons
-        )
-        ContentUnavailable(
-            title: "No saved products",
-            icon: Icons.Brand.heart,
-            description: "Save a product and it will appear here."
-        )
-        AppBottomBar(selected: selectedTab) {
-            Tab(index: 0, label: "Saved", icon: Icons.Brand.heart) {
-                Text("Your saved products")
-            }
+    Button("Save", icon: Icon(Icons.Brand.heart, color: "#E11D48")) { }
+    Picker(
+        items: ["Newest", "Price"],
+        selected: sortOrder,
+        icon: Icons.Commerce.heart,
+        itemIcons: rowIcons
+    )
+    ContentUnavailable(
+        title: "No saved products",
+        icon: Icons.Brand.heart,
+        description: "Save a product and it will appear here."
+    )
+    AppBottomBar(selected: selectedTab) {
+        Tab(index: 0, label: "Saved", icon: Icons.Brand.heart) {
+            Text("Your saved products")
         }
     }
 }

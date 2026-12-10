@@ -14,7 +14,7 @@ app DynamicUiColors {
     state accent: String = "#E64B73"
     state useAlternate: Bool = true
     state query: String = ""
-    body {
+
         Column(background: accent, borderColor: useAlternate ? "#138FB3" : "#9660DA", borderWidth: 1, shadow: Shadow(4, 1, 1, accent), glass: Glass(shape: "capsule", tint: accent)) {
             Text("State color", color: accent, shadow: Shadow(2, 0, 1, accent))
             Text("Conditional color", color: useAlternate ? "#138FB3" : "#9660DA")
@@ -31,7 +31,7 @@ app DynamicUiColors {
             true: { Text("Shared branch", color: "#138FB3") }
             else: { Text("Shared branch", color: "#9660DA") }
         }
-    }
+
 }
 "##;
 
@@ -150,7 +150,7 @@ fn state_and_conditional_colors_reach_both_aot_backends_and_dev_ir() {
 
 #[test]
 fn static_color_literals_keep_the_direct_color_path() {
-    let source = r##"app StaticUiColor { body { Text("Saved", color: "#E64B73") } }"##;
+    let source = r##"app StaticUiColor {  Text("Saved", color: "#E64B73")  }"##;
     let swift = compile_source(source, Target::Swift);
     let Node::Text { style, .. } = &swift.body[0] else {
         panic!("expected a text node");
@@ -172,7 +172,7 @@ fn color_properties_reject_non_string_expressions() {
     let entry = project.join("App.nx");
     fs::write(
         &entry,
-        r##"app InvalidColor { state enabled: Bool = true body { Text("Invalid", color: enabled) } }"##,
+        r##"app InvalidColor { state enabled: Bool = true  Text("Invalid", color: enabled)  }"##,
     )
     .expect("write invalid color fixture");
 
@@ -204,7 +204,7 @@ fn plugin_component_values_remain_typed_expressions_in_both_backends_and_dev_ir(
         r##"plugin "badge" as BadgePlugin
 app DynamicPluginProperty {
     state accent: String = "#E64B73"
-    body { BadgePlugin.Badge(tint: accent) }
+     BadgePlugin.Badge(tint: accent)
 }"##,
     )
     .expect("plugin app source");

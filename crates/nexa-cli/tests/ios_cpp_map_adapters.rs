@@ -98,7 +98,7 @@ native class Store {
     let entry = temp.join("main.nx");
     fs::write(
         &entry,
-        "plugin \"cpp-plugin\" as Lookup\napp MapAdapter { body { Button(\"Ping\") { Lookup.ping() } } }\n",
+        "plugin \"cpp-plugin\" as Lookup\napp MapAdapter {  Button(\"Ping\") { Lookup.ping() }  }\n",
     )
     .expect("Nexa app should be written");
     let output = temp.join("Generated");

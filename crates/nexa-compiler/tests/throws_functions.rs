@@ -30,8 +30,8 @@ async fn runPipeline() throws -> String {
 
 app ThrowsApp {
     state result = ""
-    body {
-        OnAppear async {
+
+        onAppear async {
             try {
                 result = await runPipeline()
             } catch {
@@ -39,7 +39,7 @@ app ThrowsApp {
             }
         }
         Text(result)
-    }
+
 }
 "#,
     )
@@ -98,12 +98,12 @@ fn risk() throws -> Int32 {
 
 app UnhandledApp {
     state count = 0
-    body {
-        OnAppear {
+
+        onAppear {
             count = risk()
         }
         Text("\(count)")
-    }
+
 }
 "#,
     )
@@ -137,8 +137,8 @@ fn stepB() throws -> Int32 {
 
 app NestedApp {
     state total = 0
-    body {
-        OnAppear {
+
+        onAppear {
             try {
                 total = stepB()
             } catch {
@@ -146,7 +146,7 @@ app NestedApp {
             }
         }
         Text("\(total)")
-    }
+
 }
 "#,
     )
@@ -171,8 +171,8 @@ fn compute() throws -> Int32 {
 
 app FlatCatchApp {
     state value = 0
-    body {
-        OnAppear {
+
+        onAppear {
             try {
                 value = compute()
             } catch (err) {
@@ -180,7 +180,7 @@ app FlatCatchApp {
             }
         }
         Text("\(value)")
-    }
+
 }
 "#,
     )
@@ -213,8 +213,8 @@ fn parseData(val: Result<Int32, String>) throws -> Int32 {
 
 app TryOpApp {
     state num = 0
-    body {
-        OnAppear {
+
+        onAppear {
             try {
                 num = parseData(Ok(10))
             } catch {
@@ -222,7 +222,7 @@ app TryOpApp {
             }
         }
         Text("\(num)")
-    }
+
 }
 "#,
     )

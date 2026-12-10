@@ -167,19 +167,25 @@ mod tests {
         let documents = HashMap::from([
             (
                 "file:///app.nx".to_owned(),
-                "import \"Row.nx\"\napp Tasks { body { TodoRow() } }\n".to_owned(),
+                "import \"Row.nx\"\napp Tasks {  TodoRow()  }\n".to_owned(),
             ),
             (
                 "file:///Row.nx".to_owned(),
-                "component TodoRow() { body { Text(\"TodoRow\") } }\n".to_owned(),
+                "component TodoRow() {  Text(\"TodoRow\")  }\n".to_owned(),
             ),
         ]);
+        let occurrence = "import \"Row.nx\"\napp Tasks {  TodoRow()  }\n"
+            .lines()
+            .nth(1)
+            .expect("app declaration")
+            .find("TodoRow")
+            .expect("component reference") as u32;
         let target = definition(
             &documents,
             "file:///app.nx",
             Position {
                 line: 1,
-                character: 25,
+                character: occurrence,
             },
         )
         .expect("component declaration resolves across open files");
@@ -189,7 +195,7 @@ mod tests {
             "file:///app.nx",
             Position {
                 line: 1,
-                character: 25,
+                character: occurrence,
             },
             false,
         );
@@ -201,14 +207,15 @@ mod tests {
     fn comments_and_string_literals_are_not_references() {
         let documents = HashMap::from([(
             "file:///app.nx".to_owned(),
-            "app Tasks { state count: Int32 = 0\n body { Text(count) } }\n// count\nText(\"count\")\n".to_owned(),
+            "app Tasks { state count: Int32 = 0\n  Text(count)  }\n// count\nText(\"count\")\n"
+                .to_owned(),
         )]);
         let found = references(
             &documents,
             "file:///app.nx",
             Position {
                 line: 1,
-                character: 15,
+                character: 9,
             },
             true,
         );
@@ -220,30 +227,42 @@ mod tests {
         let documents = HashMap::from([
             (
                 "file:///app.nx".to_owned(),
-                "plugin \"plugins/sqlite\" as SQLite\napp Tasks { body { Button(\"Load\") { SQLite.Database.query(\"select name from tasks\") } } }\n".to_owned(),
+                "plugin \"plugins/sqlite\" as SQLite\napp Tasks {  Button(\"Load\") { SQLite.Database.query(\"select name from tasks\") }  }\n".to_owned(),
             ),
             (
                 "file:///plugins/sqlite/native.nxid".to_owned(),
                 "native class Database { init(path: String)\n fn query(sql: String) -> Array<String>\n fn dispose() }\n".to_owned(),
             ),
         ]);
+        let call_site = "plugin \"plugins/sqlite\" as SQLite\napp Tasks {  Button(\"Load\") { SQLite.Database.query(\"select name from tasks\") }  }\n"
+            .lines()
+            .nth(1)
+            .expect("app declaration")
+            .find("query")
+            .expect("plugin method call") as u32;
         let target = definition(
             &documents,
             "file:///app.nx",
             Position {
                 line: 1,
-                character: 52,
+                character: call_site,
             },
         )
         .expect("method declaration should resolve in the open plugin contract");
         assert_eq!(target.0, "file:///plugins/sqlite/native.nxid");
 
+        let declaration_site = "native class Database { init(path: String)\n fn query(sql: String) -> Array<String>\n fn dispose() }\n"
+            .lines()
+            .nth(1)
+            .expect("query declaration")
+            .find("query")
+            .expect("plugin method declaration") as u32;
         let found = references(
             &documents,
             "file:///plugins/sqlite/native.nxid",
             Position {
                 line: 1,
-                character: 4,
+                character: declaration_site,
             },
             true,
         );

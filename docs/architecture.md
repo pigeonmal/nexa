@@ -14,12 +14,10 @@ This small app is valid `.nx` source; run `nexa check` to compile it for both ta
 app ArchitectureExample {
     state completedReviews: Int32 = 2
 
-    body {
-        Column(gap: 8, padding: 16) {
-            Text("Reviews completed: \(completedReviews)")
-            Button("Record a review") {
-                completedReviews = completedReviews + 1
-            }
+    Column(gap: 8, padding: 16) {
+        Text("Reviews completed: \(completedReviews)")
+        Button("Record a review") {
+            completedReviews = completedReviews + 1
         }
     }
 }
@@ -201,21 +199,17 @@ graph LR
 component CounterCard(title: String, initialCount: Int32) {
     state count: Int32 = initialCount
 
-    body {
-        Column(gap: 8, padding: 16, background: "#F1F5F9", cornerRadius: 12) {
-            Text(title, fontSize: 18, fontWeight: Bold)
-            Text("Count: \(count)", fontSize: 14)
-            Button("Increment") {
-                count = count + 1
-            }
+    Column(gap: 8, padding: 16, background: "#F1F5F9", cornerRadius: 12) {
+        Text(title, fontSize: 18, fontWeight: Bold)
+        Text("Count: \(count)", fontSize: 14)
+        Button("Increment") {
+            count = count + 1
         }
     }
 }
 
 app ArchitectureExample {
-    body {
-        CounterCard(title: "Reading progress", initialCount: 3)
-    }
+    CounterCard(title: "Reading progress", initialCount: 3)
 }
 ```
 

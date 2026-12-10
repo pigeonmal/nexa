@@ -3,8 +3,6 @@ import "screens/TikTokShell.nx"
 app TikTokClone {
     state selectedTab: Int32 = 0
 
-    body {
-        StatusBar(style: Light, hidden: false, background: "#050505")
-        NavigationStack(root: TikTokShell)
-    }
+    StatusBar(style: Light, hidden: false, background: "#050505")
+    NavigationStack(root: TikTokShell)
 }

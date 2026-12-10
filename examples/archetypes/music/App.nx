@@ -9,68 +9,73 @@ app MusicArchetype {
     state loadTask: TaskHandle? = null
     state seekRatio: Float64 = 0.0
 
-    body {
-        OnAppear {
-            player.resolveStream { trackId ->
-                // Custom stream resolver in pure Nexa:
-                // When an unresolvable track ID is encountered, fetch its stream URL dynamically.
-                return trackUrl
-            }
-            player.stateChanged { current ->
-                playbackChanged = true
-                message = "Playback state updated"
-            }
-            player.ended {
-                trackEnded = true
-                message = "Track finished"
-            }
-            player.updateMetadata("SoundHelix Song 1", "SoundHelix", "Nexa Music")
+    onAppear {
+        player.resolveStream {
+            trackId ->
+            // Custom stream resolver in pure Nexa:
+            // When an unresolvable track ID is encountered, fetch its stream URL dynamically.
+            return trackUrl
         }
-
-        OnDisappear {
-            player.dispose()
+        player.stateChanged {
+            current ->
+            playbackChanged = true
+            message = "Playback state updated"
         }
+        player.ended {
+            trackEnded = true
+            message = "Track finished"
+        }
+        player.updateMetadata("SoundHelix Song 1", "SoundHelix", "Nexa Music")
+    }
 
-        Column(gap: 16, padding: 20) {
-            Text("Nexa Music")
-            Text("SoundHelix Song 1")
-            Text(message)
-            Text("Position: \(player.currentTime) / \(player.duration)")
+    onDisappear {
+        player.dispose()
+    }
 
-            Button("Load and play") {
-                Task.launch(handle: loadTask, executor: TaskExecutor.Main) {
-                    try {
-                        await player.prepare(trackUrl)
-                        player.play()
-                        message = "Playing"
-                    } catch {
-                        case MusicPlayer.MusicPlayerError.invalidUrl {
-                            message = "The track URL is invalid."
-                        }
-                        case MusicPlayer.MusicPlayerError.playbackFailed(error) {
-                            message = error
-                        }
-                        else {
-                            message = "Playback error occurred."
-                        }
+    Column(gap: 16, padding: 20) {
+        Text("Nexa Music")
+        Text("SoundHelix Song 1")
+        Text(message)
+        Text("Position: \(player.currentTime) / \(player.duration)")
+
+        Button("Load and play") {
+            Task.launch(handle: loadTask, executor: TaskExecutor.Main) {
+                try {
+                    await player.prepare(trackUrl)
+                    player.play()
+                    message = "Playing"
+                } catch {
+                    case MusicPlayer.MusicPlayerError.invalidUrl {
+                        message = "The track URL is invalid."
+                    }
+                    case MusicPlayer.MusicPlayerError.playbackFailed(error) {
+                        message = error
+                    } else {
+                        message = "Playback error occurred."
                     }
                 }
             }
-            Row(gap: 12) {
-                Button("Pause") { player.pause() }
-                Button("Resume") { player.play() }
-                Button("Restart") { player.seek(0.0) }
+        }
+        Row(gap: 12) {
+            Button("Pause") {
+                player.pause()
             }
-            Slider(value: seekRatio, min: 0.0, max: 1.0, step: 0.01)
-            Button("Seek") {
-                player.seek(player.duration * seekRatio)
+            Button("Resume") {
+                player.play()
             }
-            if playbackChanged {
-                Text("Lock screen controls and playback metadata are active.")
+            Button("Restart") {
+                player.seek(0.0)
             }
-            if trackEnded {
-                Text("Playback complete")
-            }
+        }
+        Slider(value: seekRatio, min: 0.0, max: 1.0, step: 0.01)
+        Button("Seek") {
+            player.seek(player.duration * seekRatio)
+        }
+        if playbackChanged {
+            Text("Lock screen controls and playback metadata are active.")
+        }
+        if trackEnded {
+            Text("Playback complete")
         }
     }
 }

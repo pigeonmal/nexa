@@ -17,7 +17,7 @@ fn settings_form_and_labeled_picker_lower_natively_for_both_targets() {
     state openLinksInApp: Bool = false
     state switchLabel: String = "Open Links In App"
 
-    body {
+
         Form(showDividers: false, background: "#FAFAFA") {
             Section(title: "General", footer: "Version 1.0", showDividers: true, background: "#FFFFFF") {
                 Picker(items: pages, selected: startPage, label: "Start Page", icon: Icons.system.star)
@@ -28,7 +28,7 @@ fn settings_form_and_labeled_picker_lower_natively_for_both_targets() {
                 Text("You can turn them back on later")
             }
         }
-    }
+
 }
 "##,
     )
@@ -103,7 +103,7 @@ fn form_dividers_can_be_disabled_and_section_can_override() {
     fs::write(
         &entry,
         r#"app FormDividerOptions {
-    body {
+
         Form(showDividers: false) {
             Text("Unsectioned row one")
             Text("Unsectioned row two")
@@ -120,7 +120,7 @@ fn form_dividers_can_be_disabled_and_section_can_override() {
             Text("Default row one")
             Text("Default row two")
         }
-    }
+
 }
 "#,
     )
@@ -166,13 +166,13 @@ fn form_padding_and_margin_keep_their_authored_values_on_both_targets() {
     fs::write(
         &entry,
         r#"app FormInsets {
-    body {
+
         Form(padding: Insets(top: SystemInsets.top), margin: Insets(top: 4)) {
             Section(title: "Featured") {
                 Text("First setting")
             }
         }
-    }
+
 }
 "#,
     )
@@ -238,13 +238,13 @@ fn scroll_insets_reach_native_content_instead_of_outer_padding() {
     let project = TestProject::new("nexa-scroll-content-insets");
     let entry = project.join("App.nx");
     fs::write(&entry, r#"app ScrollInsets {
-    body {
+
         FastList(count: 20, rowHeight: 56, padding: Insets(top: SystemInsets.top, bottom: 12), margin: Insets(top: 4)) {
             index in
             Text("Library song \(index)")
         }
         Column(padding: 16) { Text("Library controls") }
-    }
+
 }"#).expect("write scroll inset fixture");
     let module = compile_file_with_warnings_for_target(&entry, Target::Swift)
         .expect("compile scroll inset fixture")

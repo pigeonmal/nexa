@@ -7,11 +7,11 @@ use nexa_testkit::TestProject;
 #[test]
 fn watcher_forced_import_read_updates_same_size_source() {
     let project = TestProject::new("nexa-dev-forced-import-read");
-    let entry = project.write_app("import \"Caption.nx\"\napp Demo { body { Caption() } }\n");
-    let imported = project.write(
-        "Caption.nx",
-        "component Caption() { body { Text(\"Hello\") } }\n",
-    );
+    let entry = project.write_app("import \"Caption.nx\"\napp Demo {  Caption()  }\n");
+    let imported = project.write("Caption.nx", "component Caption() {  Text(\"Hello\")  }\n");
+    let original_size = fs::metadata(&imported)
+        .expect("initial imported source metadata")
+        .len();
     let mut compiler = IncrementalProjectCompiler::default();
     let targets = [Target::Swift];
     let before = compiler
@@ -22,12 +22,9 @@ fn watcher_forced_import_read_updates_same_size_source() {
         )
         .expect("initial dev compilation");
 
-    fs::write(
-        &imported,
-        "component Caption() { body { Text(\"World\") } }\n",
-    )
-    .expect("replace imported source with same-sized text");
-    assert_eq!(fs::metadata(&imported).unwrap().len(), 47);
+    fs::write(&imported, "component Caption() {  Text(\"World\")  }\n")
+        .expect("replace imported source with same-sized text");
+    assert_eq!(fs::metadata(&imported).unwrap().len(), original_size);
     compiler.mark_source_changed(&imported);
     let after = compiler
         .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
@@ -47,7 +44,7 @@ fn watcher_forced_import_read_updates_same_size_source() {
 fn dev_program_environment_cache_key_is_stable_with_multiple_components() {
     let project = TestProject::new("nexa-dev-component-cache-key");
     let entry = project.write_app(
-        "component First() { body { Text(\"First\") } }\ncomponent Second() { body { Text(\"Second\") } }\napp Demo { body { Text(\"ready\") } }\n",
+        "component First() {  Text(\"First\")  }\ncomponent Second() {  Text(\"Second\")  }\napp Demo {  Text(\"ready\")  }\n",
     );
     let mut compiler = IncrementalProjectCompiler::default();
     let targets = [Target::Swift];
@@ -67,7 +64,7 @@ fn dev_program_environment_cache_key_is_stable_with_multiple_components() {
 fn dev_semantic_cache_relowers_only_changed_function_bodies() {
     let project = TestProject::new("nexa-dev-function-dependency-cache");
     let entry = project.write_app(
-        "app Demo {\n    fn changed(value: Int32) -> Int32 {\n        return value + 1\n    }\n    fn stable(value: Int32) -> Int32 {\n        return value * 2\n    }\n    body { Text(\"ready\") }\n}\n",
+        "app Demo {\n    fn changed(value: Int32) -> Int32 {\n        return value + 1\n    }\n    fn stable(value: Int32) -> Int32 {\n        return value * 2\n    }\n     Text(\"ready\") \n}\n",
     );
     let mut compiler = IncrementalProjectCompiler::default();
     let targets = [Target::Swift];
@@ -82,7 +79,7 @@ fn dev_semantic_cache_relowers_only_changed_function_bodies() {
 
     project.write(
         "App.nx",
-        "app Demo {\n    fn changed(value: Int32) -> Int32 {\n        return value + 3\n    }\n    fn stable(value: Int32) -> Int32 {\n        return value * 2\n    }\n    body { Text(\"ready\") }\n}\n",
+        "app Demo {\n    fn changed(value: Int32) -> Int32 {\n        return value + 3\n    }\n    fn stable(value: Int32) -> Int32 {\n        return value * 2\n    }\n     Text(\"ready\") \n}\n",
     );
     compiler
         .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
@@ -101,7 +98,7 @@ fn dev_semantic_cache_invalidates_callers_when_a_signature_changes() {
     let project = TestProject::new("nexa-dev-function-signature-dependencies");
     let source = |return_type: &str| {
         format!(
-            "app Demo {{\n    fn target(value: Int32) -> {return_type} {{\n        return 1\n    }}\n    fn caller(value: Int32) -> Void {{\n        target(value)\n    }}\n    fn stable(value: Int32) -> Int32 {{\n        return value * 2\n    }}\n    body {{ Text(\"ready\") }}\n}}\n"
+            "app Demo {{\n    fn target(value: Int32) -> {return_type} {{\n        return 1\n    }}\n    fn caller(value: Int32) -> Void {{\n        target(value)\n    }}\n    fn stable(value: Int32) -> Int32 {{\n        return value * 2\n    }}\n     Text(\"ready\") \n}}\n"
         )
     };
     let entry = project.write_app(&source("Int32"));
@@ -134,7 +131,7 @@ fn dev_semantic_cache_matches_dependency_identifier_boundaries() {
     let source = |return_type: &str| {
         let return_value = if return_type == "Bool" { "true" } else { "1" };
         format!(
-            "app Demo {{\n    fn add(value: Int32) -> {return_type} {{\n        return {return_value}\n    }}\n    fn caller(value: Int32) -> Void {{\n        add(value)\n    }}\n    fn address(value: Int32) -> Int32 {{\n        return value + 2\n    }}\n    body {{ Text(\"ready\") }}\n}}\n"
+            "app Demo {{\n    fn add(value: Int32) -> {return_type} {{\n        return {return_value}\n    }}\n    fn caller(value: Int32) -> Void {{\n        add(value)\n    }}\n    fn address(value: Int32) -> Int32 {{\n        return value + 2\n    }}\n     Text(\"ready\") \n}}\n"
         )
     };
     let entry = project.write_app(&source("Int32"));
@@ -166,7 +163,7 @@ fn dev_screen_cache_reuses_screens_when_only_unreferenced_implementations_change
     let project = TestProject::new("nexa-dev-screen-declaration-cache");
     let source = |title: &str, component_text: &str| {
         format!(
-            "component Badge(label: String) {{ body {{ Text(label, fontSize: {component_text}) }} }}\nscreen Home {{ Column {{ Text(title); Badge(label: \"Ready\") }} }}\napp Demo {{ state title: String = \"{title}\" body {{ NavigationStack(root: Home) }} }}\n"
+            "component Badge(label: String) {{  Text(label, fontSize: {component_text})  }}\nscreen Home {{ Column {{ Text(title); Badge(label: \"Ready\") }} }}\napp Demo {{ state title: String = \"{title}\"  NavigationStack(root: Home)  }}\n"
         )
     };
     let entry = project.write_app(&source("Welcome", "18"));
@@ -198,7 +195,7 @@ fn dev_screen_cache_invalidates_when_a_component_parameter_type_changes() {
     let project = TestProject::new("nexa-dev-screen-component-signature-cache");
     let source = |parameter_type: &str| {
         format!(
-            "component Badge(label: {parameter_type}) {{ body {{ Spacer() }} }}\nscreen Home {{ Badge(label: \"Ready\") }}\napp Demo {{ body {{ NavigationStack(root: Home) }} }}\n"
+            "component Badge(label: {parameter_type}) {{  Spacer()  }}\nscreen Home {{ Badge(label: \"Ready\") }}\napp Demo {{  NavigationStack(root: Home)  }}\n"
         )
     };
     let entry = project.write_app(&source("String"));
@@ -230,7 +227,7 @@ fn dev_screen_cache_invalidates_when_only_text_font_size_changes() {
     let project = TestProject::new("nexa-dev-screen-font-size");
     let source = |size| {
         format!(
-            "app Demo {{ screen Home {{ Text(\"Text\", fontSize: {size}, fontWeight: Bold) }} body {{ NavigationStack(root: Home) }} }}"
+            "app Demo {{ screen Home {{ Text(\"Text\", fontSize: {size}, fontWeight: Bold) }}  NavigationStack(root: Home)  }}"
         )
     };
     let entry = project.write_app(&source(30));
@@ -286,15 +283,15 @@ fn named_icon_sets_resolve_in_standalone_and_component_icon_slots_on_both_target
     );
     let entry = project.write_app(
         r##"component PlayButton() {
-            body {
+
                 Button("Play", icon: Icon(Icons.mazicon.play)) {}
                 Button("Save", icon: Icon(Icons.Brand.heart)) {}
-            }
+
         }
         app Demo {
             state selected: String = "First"
             state selectedTab: Int32 = 0
-            body {
+
                 PlayButton()
                 Button("Search", icon: Icon(Icons.system.search)) {}
                 Button("Save", icon: Icon(Icons.Brand.heart)) {}
@@ -309,7 +306,7 @@ fn named_icon_sets_resolve_in_standalone_and_component_icon_slots_on_both_target
                 AppBottomBar(selected: selectedTab) {
                     Tab(index: 0, label: "Saved", icon: Icon(Icons.Brand.heart)) { Text("Main") }
                 }
-            }
+
         }"##,
     );
 
@@ -468,7 +465,7 @@ fn unknown_custom_icon_sets_and_names_report_available_choices_without_system_fa
         "assets/icons/Brand/heart.svg",
         br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#e11d48" d="M12 21 3 12a5 5 0 0 1 9-5 5 5 0 0 1 9 5z"/></svg>"##,
     );
-    let entry = project.write_app(r#"app Demo { body { Icon(Icons.Missing.heart) } }"#);
+    let entry = project.write_app(r#"app Demo {  Icon(Icons.Missing.heart)  }"#);
 
     let unknown_set = nexa_compiler::compile_file_for_target(&entry, Target::Swift)
         .expect_err("unknown custom sets fail during compilation")
@@ -476,14 +473,14 @@ fn unknown_custom_icon_sets_and_names_report_available_choices_without_system_fa
     assert!(unknown_set.contains("unknown custom icon set `Icons.Missing`"));
     assert!(unknown_set.contains("available sets: Brand"));
 
-    project.write_app(r#"app Demo { body { Icon(Icons.Brand.ghost) } }"#);
+    project.write_app(r#"app Demo {  Icon(Icons.Brand.ghost)  }"#);
     let unknown_icon = nexa_compiler::compile_file_for_target(&entry, Target::Swift)
         .expect_err("unknown custom icon names fail during compilation")
         .to_string();
     assert!(unknown_icon.contains("unknown custom icon `Icons.Brand.ghost`"));
     assert!(unknown_icon.contains("available icons in `Brand`: heart"));
 
-    project.write_app(r#"app Demo { body { Icon(Icons.system.brand_heart) } }"#);
+    project.write_app(r#"app Demo {  Icon(Icons.system.brand_heart)  }"#);
     let system_only = nexa_compiler::compile_file_for_target(&entry, Target::Swift)
         .expect_err("system selectors never resolve through project icon sets")
         .to_string();
@@ -496,7 +493,7 @@ fn imported_file_scope_values_are_shared_with_persistence_functions_on_both_targ
     let entry = project.join("App.nx");
     project.write(
         "App.nx",
-        "import \"storage/Comments.nx\"\napp Demo { body { Text(loadCommentCount()) } }\n",
+        "import \"storage/Comments.nx\"\napp Demo {  Text(loadCommentCount())  }\n",
     );
     project.write(
         "storage/Comments.nx",
@@ -526,11 +523,8 @@ fn imported_file_scope_values_are_shared_with_persistence_functions_on_both_targ
 fn unchanged_project_reuses_parsed_imports_and_reparses_only_changed_source() {
     let project = TestProject::new("nexa-incremental-project");
     let entry = project.join("App.nx");
-    project.write(
-        "App.nx",
-        "import \"Card.nx\"\napp Demo { body { Card() } }\n",
-    );
-    project.write("Card.nx", "component Card() { body { Text(\"First\") } }\n");
+    project.write("App.nx", "import \"Card.nx\"\napp Demo {  Card()  }\n");
+    project.write("Card.nx", "component Card() {  Text(\"First\")  }\n");
     let mut compiler = IncrementalProjectCompiler::default();
     let plugins = HashMap::new();
 
@@ -558,10 +552,7 @@ fn unchanged_project_reuses_parsed_imports_and_reparses_only_changed_source() {
         }
     );
 
-    project.write(
-        "Card.nx",
-        "component Card() { body { Text(\"Updated\") } }\n",
-    );
+    project.write("Card.nx", "component Card() {  Text(\"Updated\")  }\n");
     compiler
         .compile_file_with_warnings_for_targets_and_plugin_roots(&entry, &[Target::Swift], &plugins)
         .expect("compile changed imported component");
@@ -579,27 +570,21 @@ fn unchanged_project_reuses_parsed_imports_and_reparses_only_changed_source() {
 fn removed_imports_are_pruned_from_incremental_source_cache() {
     let project = TestProject::new("nexa-incremental-project-prune");
     let entry = project.join("App.nx");
-    project.write(
-        "App.nx",
-        "import \"Card.nx\"\napp Demo { body { Card() } }\n",
-    );
-    project.write("Card.nx", "component Card() { body { Text(\"Card\") } }\n");
+    project.write("App.nx", "import \"Card.nx\"\napp Demo {  Card()  }\n");
+    project.write("Card.nx", "component Card() {  Text(\"Card\")  }\n");
     let mut compiler = IncrementalProjectCompiler::default();
     let plugins = HashMap::new();
     compiler
         .compile_file_with_warnings_for_targets_and_plugin_roots(&entry, &[Target::Swift], &plugins)
         .expect("compile imported project");
 
-    project.write("App.nx", "app Demo { body { Text(\"No import\") } }\n");
+    project.write("App.nx", "app Demo {  Text(\"No import\")  }\n");
     compiler
         .compile_file_with_warnings_for_targets_and_plugin_roots(&entry, &[Target::Swift], &plugins)
         .expect("compile project after removing import");
     assert_eq!(compiler.last_compile_stats().parsed_source_files, 1);
 
-    project.write(
-        "App.nx",
-        "import \"Card.nx\"\napp Demo { body { Card() } }\n",
-    );
+    project.write("App.nx", "import \"Card.nx\"\napp Demo {  Card()  }\n");
     compiler
         .compile_file_with_warnings_for_targets_and_plugin_roots(&entry, &[Target::Swift], &plugins)
         .expect("compile project after restoring import");
@@ -619,7 +604,7 @@ fn imported_screen_modules_join_the_app_navigation_graph() {
     let entry = project.join("App.nx");
     project.write(
         "App.nx",
-        "import \"screens/Home.nx\"\nimport \"screens/Details.nx\"\napp Demo { body { NavigationStack(root: Home) } }\n",
+        "import \"screens/Home.nx\"\nimport \"screens/Details.nx\"\napp Demo {  NavigationStack(root: Home)  }\n",
     );
     project.write(
         "screens/Home.nx",
@@ -673,11 +658,11 @@ fn imported_network_failures_keep_their_nexa_source_location() {
     let entry = project.join("App.nx");
     project.write(
         "App.nx",
-        "import \"screens/Details.nx\"\napp Demo { body { NavigationStack(root: Details) } }\n",
+        "import \"screens/Details.nx\"\napp Demo {  NavigationStack(root: Details)  }\n",
     );
     project.write(
         "screens/Details.nx",
-        "screen Details { state statusCode: Int32 = 0 OnAppear async { try { statusCode = (await Network.fetch(url: \"https://example.com\")).statusCode } catch { statusCode = 599 } } Text(statusCode) }\n",
+        "screen Details { state statusCode: Int32 = 0 onAppear async { try { statusCode = (await Network.fetch(url: \"https://example.com\")).statusCode } catch { statusCode = 599 } } Text(statusCode) }\n",
     );
 
     let module = nexa_compiler::compile_file_for_target(&entry, Target::Swift)
@@ -717,7 +702,7 @@ fn imported_network_failures_keep_their_nexa_source_location() {
 fn hot_reload_can_add_imported_screens_and_tab_components() {
     let project = TestProject::new("nexa-hot-reload-modular-screens-tabs");
     let entry = project.join("App.nx");
-    project.write("App.nx", "app Demo { body { Text(\"Initial\") } }\n");
+    project.write("App.nx", "app Demo {  Text(\"Initial\")  }\n");
     let mut compiler = IncrementalProjectCompiler::default();
     let targets = [Target::Swift, Target::Kotlin];
     let plugins = HashMap::new();
@@ -729,7 +714,7 @@ fn hot_reload_can_add_imported_screens_and_tab_components() {
 
     project.write(
         "App.nx",
-        "import \"screens/Home.nx\"\nimport \"screens/Details.nx\"\nimport \"tabs/HomeTab.nx\"\nimport \"tabs/ProfileTab.nx\"\napp Demo { state selectedTab: Int32 = 0 state visits: Int32 = 0 body { NavigationStack(root: Home) } }\n",
+        "import \"screens/Home.nx\"\nimport \"screens/Details.nx\"\nimport \"tabs/HomeTab.nx\"\nimport \"tabs/ProfileTab.nx\"\napp Demo { state selectedTab: Int32 = 0 state visits: Int32 = 0  NavigationStack(root: Home)  }\n",
     );
     project.write(
         "screens/Home.nx",
@@ -741,11 +726,11 @@ fn hot_reload_can_add_imported_screens_and_tab_components() {
     );
     project.write(
         "tabs/HomeTab.nx",
-        "component HomeTab() { body { Text(\"Home tab from another file\") } }\n",
+        "component HomeTab() {  Text(\"Home tab from another file\")  }\n",
     );
     project.write(
         "tabs/ProfileTab.nx",
-        "component ProfileTab() { body { Text(\"Profile tab from another file\") } }\n",
+        "component ProfileTab() {  Text(\"Profile tab from another file\")  }\n",
     );
 
     let compilations = compiler
@@ -804,7 +789,7 @@ fn imported_screen_diagnostics_keep_their_source_file() {
     let entry = project.join("App.nx");
     project.write(
         "App.nx",
-        "import \"screens/Home.nx\"\napp Demo { body { NavigationStack(root: Home) } }\n",
+        "import \"screens/Home.nx\"\napp Demo {  NavigationStack(root: Home)  }\n",
     );
     project.write("screens/Home.nx", "screen Home { Text(missingValue) }\n");
 

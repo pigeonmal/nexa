@@ -1215,11 +1215,11 @@ mod tests {
 
         for (contents, expect_subset) in [
             (
-                r#"app IconProbe { body { Button("Play", icon: Icons.mazicon.play) {} } }"#,
+                r#"app IconProbe {  Button("Play", icon: Icons.mazicon.play) {}  }"#,
                 true,
             ),
             (
-                r#"app IconProbe { body { Text("Play", fontFamily: "Mazicon") } }"#,
+                r#"app IconProbe {  Text("Play", fontFamily: "Mazicon")  }"#,
                 false,
             ),
         ] {
@@ -1238,7 +1238,7 @@ mod tests {
             }
         }
 
-        let entry = project.write_app(r#"app IconProbe { body { Text("Ready") } }"#);
+        let entry = project.write_app(r#"app IconProbe {  Text("Ready")  }"#);
         let module = nexa_compiler::compile_file(&entry).expect("compile without custom fonts");
         let usage = IconFontUsage::analyze(&module, &catalog);
         copy_android_project_fonts(project.path(), &out, Some(&usage)).expect("stage Android");

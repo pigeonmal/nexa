@@ -36,8 +36,7 @@ fn lsp_initialization_reports_capabilities() {
 #[test]
 fn lsp_publishes_syntax_error_diagnostics() {
     let mut server = LspServer::new();
-    let broken_source =
-        "app BrokenApp {\n    body {\n        Text(\"missing closing brace\"\n    \n";
+    let broken_source = "app BrokenApp {\n    Text(\"missing closing brace\"\n    \n";
 
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -67,14 +66,14 @@ fn lsp_reports_clean_diagnostics_for_valid_app() {
     let valid_source = r#"
 app CounterApp {
     state count: Int32 = 0
-    body {
+
         Column(gap: 12) {
             Text("Count")
             Button("Increment") {
                 count = count + 1
             }
         }
-    }
+
 }
 "#;
 
@@ -98,7 +97,7 @@ app CounterApp {
 #[test]
 fn lsp_provides_rich_completions() {
     let mut server = LspServer::new();
-    let source = "app Demo {\n    state count: Int32 = 0\n    body {\n        Text(count)\n        \n    }\n}\n";
+    let source = "app Demo {\n    state count: Int32 = 0\n    Text(count)\n    \n}\n";
     let (open_response, notifications) = server.handle_request(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
         id: None,
@@ -120,7 +119,7 @@ fn lsp_provides_rich_completions() {
         method: "textDocument/completion".to_string(),
         params: Some(json!({
             "textDocument": { "uri": "file:///test.nx" },
-            "position": { "line": 4, "character": 8 }
+            "position": { "line": 3, "character": 4 }
         })),
     };
 
@@ -141,7 +140,7 @@ fn lsp_provides_rich_completions() {
     assert!(labels.contains(&"Button"));
     assert!(labels.contains(&"if"));
     assert!(labels.contains(&"count"));
-    assert!(!labels.contains(&"state"));
+    assert!(labels.contains(&"state"));
 }
 
 #[test]
@@ -165,7 +164,7 @@ fn project_completions_follow_the_document_root_in_multi_root_workspaces() {
         })),
     });
 
-    let source = "app Gallery { body { Icon(Icons.Br) } }";
+    let source = "app Gallery {  Icon(Icons.Br)  }";
     let uri = format!("file://{}", second_workspace.join("App.nx").display());
     server.open_or_change_document(uri.clone(), source.to_owned());
     let cursor = source.find("Br)").expect("completion prefix") + 2;
@@ -196,7 +195,7 @@ fn project_completions_follow_the_document_root_in_multi_root_workspaces() {
 #[test]
 fn lsp_provides_hover_documentation() {
     let mut server = LspServer::new();
-    let source = "app Demo {\n    body {\n        FastList(items) {}\n    }\n}\n";
+    let source = "app Demo {\n    \n        FastList(items) {}\n    \n}\n";
 
     server.open_or_change_document("file:///hover.nx".to_string(), source.to_string());
 
@@ -233,7 +232,7 @@ fn lsp_rejects_unsupported_component_names() {
         "HStack",
         "ZStack",
     ] {
-        let source = format!("app P {{\n    body {{\n        {name}()\n    }}\n}}\n");
+        let source = format!("app P {{\n    \n        {name}()\n    \n}}\n");
         let diagnostics = nexa_lsp::check_source(&source);
         assert!(!diagnostics.is_empty(), "{name} should not compile cleanly");
     }
@@ -261,7 +260,7 @@ fn lsp_rejects_unsupported_component_names() {
             }
             _ => "",
         };
-        let source = format!("app P {{\n{state}    body {{\n        {component}\n    }}\n}}\n");
+        let source = format!("app P {{\n{state}    \n        {component}\n    \n}}\n");
         let diagnostics = nexa_lsp::check_source(&source);
         assert!(
             diagnostics.is_empty(),
@@ -275,7 +274,7 @@ fn lsp_completion_response_matches_the_catalog() {
     let mut server = LspServer::new();
     server.open_or_change_document(
         "file:///catalog.nx".to_string(),
-        "app P {\n    body {\n        \n    }\n}\n".to_string(),
+        "app P {\n    \n        \n    \n}\n".to_string(),
     );
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -341,7 +340,7 @@ screen SharedScreen {
 }
 
 component TodoRow(title: String) {
-    body { Text(title) }
+     Text(title)
 }
 
 struct Item {
@@ -360,9 +359,9 @@ app TodoApp {
         items_count = 0
     }
 
-    body {
+
         NavigationStack(root: SharedScreen)
-    }
+
 }
 "#;
 
@@ -438,7 +437,7 @@ fn lsp_returns_semantic_tokens_for_open_documents() {
     let mut server = LspServer::new();
     server.open_or_change_document(
         "file:///counter.nx".to_string(),
-        "app Counter {\n state count: Int32 = 0\n body { Text(count) }\n}\n".to_string(),
+        "app Counter {\n state count: Int32 = 0\n  Text(count) \n}\n".to_string(),
     );
     let (response, _) = server.handle_request(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -462,11 +461,11 @@ fn lsp_resolves_definitions_and_references_across_open_documents() {
     let mut server = LspServer::new();
     server.open_or_change_document(
         "file:///app.nx".to_string(),
-        "import \"Row.nx\"\napp Tasks { body { TodoRow() } }\n".to_string(),
+        "import \"Row.nx\"\napp Tasks {  TodoRow()  }\n".to_string(),
     );
     server.open_or_change_document(
         "file:///Row.nx".to_string(),
-        "component TodoRow() { body { Text(\"TodoRow\") } }\n".to_string(),
+        "component TodoRow() {  Text(\"TodoRow\")  }\n".to_string(),
     );
 
     let (definition_response, _) = server.handle_request(JsonRpcRequest {
@@ -475,7 +474,7 @@ fn lsp_resolves_definitions_and_references_across_open_documents() {
         method: "textDocument/definition".to_string(),
         params: Some(json!({
             "textDocument": { "uri": "file:///app.nx" },
-            "position": { "line": 1, "character": 25 }
+            "position": { "line": 1, "character": 15 }
         })),
     });
     let location = definition_response
@@ -490,7 +489,7 @@ fn lsp_resolves_definitions_and_references_across_open_documents() {
         method: "textDocument/references".to_string(),
         params: Some(json!({
             "textDocument": { "uri": "file:///app.nx" },
-            "position": { "line": 1, "character": 25 },
+            "position": { "line": 1, "character": 15 },
             "context": { "includeDeclaration": true }
         })),
     });
@@ -506,7 +505,7 @@ fn lsp_formats_an_open_document_with_one_full_range_edit() {
     let mut server = LspServer::new();
     server.open_or_change_document(
         "file:///counter.nx".to_string(),
-        "app Counter{state count:Int32=0\nbody{Text(count)}}\n".to_string(),
+        "app Counter{state count:Int32=0\nText(count)}\n".to_string(),
     );
     let (response, _) = server.handle_request(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -524,25 +523,25 @@ fn lsp_formats_an_open_document_with_one_full_range_edit() {
     assert_eq!(edits.as_array().expect("edit array").len(), 1);
     assert_eq!(
         edits[0]["newText"],
-        "app Counter {\n    state count: Int32 = 0\n    body {\n        Text(count)\n    }\n}\n"
+        "app Counter {\n    state count: Int32 = 0\n    Text(count)\n}\n"
     );
 }
 
 #[test]
 fn lsp_provides_signature_help_for_user_functions() {
     let mut server = LspServer::new();
-    server.open_or_change_document(
-        "file:///app.nx".to_string(),
-        "fn loadUser(id: String, includePrivate: Bool) -> String { return id }\napp A { body { Text(loadUser(\"u1\", true)) } }\n"
-            .to_string(),
-    );
+    let source = "fn loadUser(id: String, includePrivate: Bool) -> String { return id }\napp A {  Text(loadUser(\"u1\", true))  }\n";
+    server.open_or_change_document("file:///app.nx".to_string(), source.to_string());
     let (response, _) = server.handle_request(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
         id: Some(json!(11)),
         method: "textDocument/signatureHelp".to_string(),
         params: Some(json!({
             "textDocument": { "uri": "file:///app.nx" },
-            "position": { "line": 1, "character": 37 }
+            "position": {
+                "line": 1,
+                "character": source.lines().nth(1).expect("app declaration").find("true").expect("second argument") + 2
+            }
         })),
     });
     let help = response
@@ -563,7 +562,7 @@ fn lsp_offers_a_quick_fix_for_unhandled_throwing_action_calls() {
     let mut server = LspServer::new();
     server.open_or_change_document(
         "file:///app.nx".to_string(),
-        "app Demo {\n    body {\n        Button(\"Save\") {\n            await storage.save()\n        }\n    }\n}\n".to_string(),
+        "app Demo {\n    \n        Button(\"Save\") {\n            await storage.save()\n        }\n    \n}\n".to_string(),
     );
     let (response, _) = server.handle_request(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -608,9 +607,9 @@ fn lsp_adds_missing_arguments_from_an_open_component_document() {
     let mut server = LspServer::new();
     server.open_or_change_document(
         "file:///Card.nx".to_string(),
-        "component Card(title: String, count: Int32) { body { Text(title) } }\n".to_string(),
+        "component Card(title: String, count: Int32) {  Text(title)  }\n".to_string(),
     );
-    let source = "import \"Card.nx\"\napp Demo { body { Card(title: \"Inbox\") } }\n";
+    let source = "import \"Card.nx\"\napp Demo {  Card(title: \"Inbox\")  }\n";
     server.open_or_change_document("file:///app.nx".to_string(), source.to_string());
     let offset = source.find("Card(title").expect("component call");
     let position = LineIndex::new(source).to_position(source, offset);
@@ -647,7 +646,7 @@ fn lsp_adds_missing_arguments_from_an_open_component_document() {
 #[test]
 fn lsp_imports_a_configured_plugin_for_an_unknown_native_api() {
     let project = nexa_testkit::TestProject::new("nexa-lsp-plugin-import-integration");
-    let source = "app Demo { body { SQLite.open() } }\n";
+    let source = "app Demo {  SQLite.open()  }\n";
     let app = project.write_app(source);
     project.write_config(
         r#"config {

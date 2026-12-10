@@ -532,7 +532,7 @@ fn walk_invocation(
             }
         }
         "StatusBar" | "Direction" | "Content" => {}
-        "OnAppear" | "OnDisappear" | "OnActive" | "OnInactive" | "OnBackground" => {
+        "onAppear" | "onDisappear" | "onActive" | "onInactive" | "onBackground" => {
             if let ast::ChildBody::Actions(actions) = &inv.children {
                 walk_actions(actions, names, used, target, file, warnings);
             }

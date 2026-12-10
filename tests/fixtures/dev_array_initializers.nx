@@ -3,14 +3,12 @@ app ArrayInitializerSmoke {
     let firstValue: Int32 = values.first() ?? 0
     let lastValue: Int32 = values.last() ?? 0
 
-    body {
-        Column {
-            Text(firstValue)
-            Text(lastValue)
-        }
+    Column {
+        Text(firstValue)
+        Text(lastValue)
+    }
 
-        OnAppear {
-            Log.info(message: "NEXA_ARRAY_INITIALIZER first=$firstValue last=$lastValue")
-        }
+    onAppear {
+        Log.info(message: "NEXA_ARRAY_INITIALIZER first=$firstValue last=$lastValue")
     }
 }

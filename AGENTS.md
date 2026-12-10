@@ -97,6 +97,10 @@ When contributing to Nexa, agents must adhere strictly to these principles:
    - Components should expose their meaningful visual and behavioral choices through small, typed, optional named parameters. Omitted parameters keep the platform's native defaults; users should not need to fork a component to customize it.
    - Prefer cohesive parameters over mode flags, duplicate component variants, or verbose workarounds. Keep parameter names and examples easy to read in Nexa.
    - Route every shared parameter through the typed IR, SwiftUI and Compose AOT output, and both DevRuntimes; test defaults and custom values on both platforms.
+7. **One canonical Nexa syntax**:
+   - Every language feature has one accepted spelling and one canonical form. Do not retain deprecated aliases, optional wrappers, or parallel syntax just for compatibility.
+   - App, screen, and component declarations own their state, scope-level lifecycle hooks, and rendered UI nodes directly. Lifecycle hooks use lower camel case (`onAppear`, `onDisappear`, `onFocus`, `onBlur`, `onActive`, `onInactive`, `onBackground`) at their owning declaration's top level.
+   - When changing syntax, update the catalog, parser, formatter, editor tooling, tests, examples, and documentation together. Superseded syntax must produce a clear diagnostic that points to the canonical form.
 
 ---
 

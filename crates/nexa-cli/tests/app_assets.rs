@@ -40,11 +40,11 @@ fn android_project_images_use_resource_ids_and_only_dynamic_names_need_keep_rule
     add_image(&project, "unused_banner", "png");
     fs::write(
         &entry,
-        r#"app ImageAudit { body {
+        r#"app ImageAudit {
     Image(asset: "hero_banner.png", description: "Hero")
     Image(asset: "native_banner.png", description: "Native hero")
     Image(url: "https://example.test/hero.png", placeholder: "when.png", description: "Remote hero")
-} }"#,
+ }"#,
     )
     .unwrap();
     let generated = || {
@@ -79,7 +79,7 @@ fn android_project_images_use_resource_ids_and_only_dynamic_names_need_keep_rule
     assert!(keep_file.exists());
     assert!(!main.join("res/drawable-nodpi/native_banner.png").exists());
 
-    fs::write(&entry, r#"app ImageAudit { body { Text("Catalog") } }"#).unwrap();
+    fs::write(&entry, r#"app ImageAudit {  Text("Catalog")  }"#).unwrap();
     nexa_cli::generate_project(&entry, "android", &output, "ImageAudit").unwrap();
     assert!(!keep_file.exists());
 }

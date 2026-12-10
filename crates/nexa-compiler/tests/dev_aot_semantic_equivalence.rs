@@ -121,7 +121,7 @@ fn nullable_top_level_generic_plugin_read_is_rejected_in_both_modes() {
         "plugin \"store\" as Store\n\
          app Demo {\n\
            let store = Store.Store(\"id\")\n\
-           body { Button(\"Read\") { store.getObject<String?>(\"maybe\") } }\n\
+            Button(\"Read\") { store.getObject<String?>(\"maybe\") } \n\
          }\n",
     );
     assert!(!outcome.accepted, "the read must be rejected in both modes");
@@ -140,7 +140,7 @@ fn nullable_compound_element_generic_plugin_read_is_accepted_in_both_modes() {
          app Demo {\n\
            let store = Store.Store(\"id\")\n\
            state values: Array<String?> = [\"one\", null]\n\
-           body { Button(\"Read\") { values = store.getObject<Array<String?>>(\"values\") ?? [] } }\n\
+            Button(\"Read\") { values = store.getObject<Array<String?>>(\"values\") ?? [] } \n\
          }\n",
     );
     assert!(
@@ -156,7 +156,7 @@ fn result_with_non_enum_error_is_rejected_in_both_modes() {
         "plugin \"store\" as Store\n\
          app Demo {\n\
            let store = Store.Store(\"id\")\n\
-           body { Button(\"Read\") { store.getObject<Result<Float64, String>>(\"k\") } }\n\
+            Button(\"Read\") { store.getObject<Result<Float64, String>>(\"k\") } \n\
          }\n",
     );
     assert!(!outcome.accepted);
@@ -185,12 +185,12 @@ enum LoadError {
 
 component ScoreRow(player: Player) {
     state expanded: Bool = false
-    body {
+
         Row {
             Text("${player.name}: ${player.score}")
             Button(expanded ? "Hide" : "Show") { expanded = !expanded }
         }
-    }
+
 }
 
 app Demo {
@@ -201,7 +201,7 @@ app Demo {
     screen Home {
         state selected: Bool = true
 
-        OnAppear {
+        onAppear {
             selected = true
         }
 
@@ -219,12 +219,12 @@ app Demo {
         Text(enabled ? "On" : "Off")
     }
 
-    body {
-        OnActive {
+
+        onActive {
             players = store.getObject<Array<Player>>("players") ?? []
         }
         NavigationStack(root: Home)
-    }
+
 }
 "#,
     );

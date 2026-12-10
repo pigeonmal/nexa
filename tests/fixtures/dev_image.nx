@@ -1,8 +1,6 @@
 app ImageSmoke {
-    body {
-        Column {
-            Image(asset: "sample_photo.png", description: "Fitted image", fit: Fit)
-            Image(asset: "sample_photo.png", description: "Filled image", fit: Fill)
-        }
+    Column {
+        Image(asset: "sample_photo.png", description: "Fitted image", fit: Fit)
+        Image(asset: "sample_photo.png", description: "Filled image", fit: Fill)
     }
 }

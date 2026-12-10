@@ -72,7 +72,7 @@ if [[ "$platform" == android ]]; then
     }
     wait_for_text "App ready"
     wait_for_text "Screen ready: Nexa"
-    echo "Nexa Android async app and screen OnAppear passed."
+    echo "Nexa Android async app and screen onAppear passed."
     exit 0
 fi
 
@@ -99,4 +99,4 @@ if ! wait "$ui_pid"; then
 fi
 ui_pid=
 grep -Fq '** TEST SUCCEEDED **' "$xcode_log" || { tail -n 100 "$xcode_log" >&2; exit 1; }
-echo "Nexa iOS async app and screen OnAppear passed."
+echo "Nexa iOS async app and screen onAppear passed."

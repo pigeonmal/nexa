@@ -1371,7 +1371,7 @@ impl Parser {
         self.expect(Kind::LBrace, "expected `{` after component declaration")?;
         let mut states = Vec::new();
         let mut ref_methods = Vec::new();
-        let mut body = None;
+        let mut body = Vec::new();
         while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
             if self.word_is("state") || self.word_is("let") || self.word_is("derived") {
                 states.push(self.state_decl()?);
@@ -1380,23 +1380,15 @@ impl Parser {
             } else if self.word_is("async") {
                 ref_methods.push(self.function_decl(true)?);
             } else if self.word_is("body") {
-                if body.is_some() {
-                    return self.error_here("a component can only declare one body");
-                }
-                self.advance();
-                body = Some(self.block_nodes()?);
+                return self.error_here(
+                    "`body {}` has been removed; put component UI nodes directly in the component block",
+                );
             } else {
-                return self
-                    .error_here("expected a component `state`, `let`, or `body` declaration");
+                body.push(self.node()?);
+                self.optional_semicolon();
             }
         }
         let closing = self.expect(Kind::RBrace, "expected `}` to close component")?;
-        let body = body.ok_or_else(|| {
-            CompileError::new(
-                keyword,
-                format!("component `{name}` is missing a `body` block"),
-            )
-        })?;
         Ok(ComponentDecl {
             name,
             parameters,
@@ -1421,7 +1413,7 @@ impl Parser {
         let mut screens = Vec::new();
         let mut functions = Vec::new();
         let mut theme = None;
-        let mut body = None;
+        let mut body = Vec::new();
         while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
             if self.word_is("enum") {
                 let declaration = self.enum_decl()?;
@@ -1468,19 +1460,15 @@ impl Parser {
                 }
                 theme = Some(self.theme_decl()?);
             } else if self.word_is("body") {
-                if body.is_some() {
-                    return self.error_here("an app can only declare one body");
-                }
-                self.advance();
-                body = Some(self.block_nodes()?);
-            } else {
                 return self.error_here(
-                    "expected an `enum`, `state`, `fn`, `async fn`, `background task`, `screen`, `theme`, or `body` declaration",
+                    "`body {}` has been removed; put app UI nodes directly in the app block",
                 );
+            } else {
+                body.push(self.node()?);
+                self.optional_semicolon();
             }
         }
         self.expect(Kind::RBrace, "expected `}` to close app")?;
-        let body = body.ok_or_else(|| CompileError::new(span, "app is missing a `body` block"))?;
         Ok(App {
             name,
             source_file: None,
@@ -1584,6 +1572,10 @@ impl Parser {
                     );
                 }
                 states.push(self.state_decl()?);
+            } else if self.word_is("body") {
+                return self.error_here(
+                    "`body {}` has been removed; put screen UI nodes directly in the screen block",
+                );
             } else {
                 body_started = true;
                 body.push(self.node()?);
@@ -2221,6 +2213,30 @@ impl Parser {
             return self.when_node();
         }
         let (name, span) = self.ident()?;
+        if matches!(
+            name.as_str(),
+            "OnAppear"
+                | "OnDisappear"
+                | "OnFocus"
+                | "OnBlur"
+                | "OnActive"
+                | "OnInactive"
+                | "OnBackground"
+        ) {
+            let canonical = match name.as_str() {
+                "OnAppear" => "onAppear",
+                "OnDisappear" => "onDisappear",
+                "OnFocus" => "onFocus",
+                "OnBlur" => "onBlur",
+                "OnActive" => "onActive",
+                "OnInactive" => "onInactive",
+                _ => "onBackground",
+            };
+            return Err(CompileError::new(
+                span,
+                format!("lifecycle hooks use lower camel case (`{canonical}`)"),
+            ));
+        }
         // Plugin visual components use an explicit namespace so their export
         // is deterministic even when two packages expose the same type name.
         // Keep built-in and ordinary custom component parsing unchanged.
@@ -4741,9 +4757,9 @@ mod tests {
     #[test]
     fn parser_accepts_a_catalogued_shared_view_modifier() {
         let source = r#"app SharedModifierProbe {
-            body {
+
                 Column { Text("Content") }.sharedProbe
-            }
+
         }"#;
         let tokens = lexer::lex(source).expect("shared modifier probe lexes");
         let program = Parser {

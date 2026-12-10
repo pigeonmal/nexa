@@ -20,7 +20,9 @@ app NavigationGraphMigration {
             Button("Increment") {
                 count = count + 1
             }
-            Button("Back") { Navigation.back() }
+            Button("Back") {
+                Navigation.back()
+            }
         }
     }
 
@@ -30,7 +32,5 @@ app NavigationGraphMigration {
         }
     }
 
-    body {
-        NavigationStack(root: PrimaryScreen)
-    }
+    NavigationStack(root: PrimaryScreen)
 }

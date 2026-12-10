@@ -6,7 +6,7 @@ use nexa_testkit::TestProject;
 
 const SOURCE: &str = r##"app NumberFlowExample {
     state price: Float64 = 42.99
-    body {
+
         NumberFlow(
             value: price,
             format: Currency,
@@ -15,7 +15,7 @@ const SOURCE: &str = r##"app NumberFlowExample {
             animation: Spring(response: 0.35, damping: 0.82),
             fontSize: 32,
         )
-    }
+
 }"##;
 
 fn compile(source: &str, target: Target) -> Result<nexa_ir::Module, String> {
@@ -79,7 +79,7 @@ fn number_flow_lowers_typed_value_and_generates_native_rolling_renderers() {
 fn kotlin_emits_the_inset_helper_when_padding_is_used_without_scroll_content() {
     let module = compile(
         r#"app InsetsExample {
-            body { Text("Padded", padding: 16) }
+             Text("Padded", padding: 16)
         }"#,
         Target::Kotlin,
     )

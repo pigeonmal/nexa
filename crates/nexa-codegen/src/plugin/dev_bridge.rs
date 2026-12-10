@@ -3690,7 +3690,9 @@ fn kotlin_dev_decoder(ty: &BridgeType) -> String {
     match ty {
         BridgeType::Scalar(BridgeScalar::String) => "(nexaRaw as? String) ?: \"\"".to_owned(),
         BridgeType::Scalar(BridgeScalar::Bool) => "(nexaRaw as? Boolean) ?: false".to_owned(),
-        BridgeType::Scalar(BridgeScalar::Bytes | BridgeScalar::BufferView) => "(decodeBytes(nexaRaw)) ?: ByteArray(0)".to_owned(),
+        BridgeType::Scalar(BridgeScalar::Bytes | BridgeScalar::BufferView) => {
+            "(decodeBytes(nexaRaw)) ?: ByteArray(0)".to_owned()
+        }
         BridgeType::Optional(inner) => match inner.as_ref() {
             BridgeType::Scalar(BridgeScalar::String) => "decodeOptionalString(nexaRaw)".to_owned(),
             BridgeType::Scalar(BridgeScalar::Bool) => "decodeOptionalBool(nexaRaw)".to_owned(),
@@ -4455,7 +4457,9 @@ mod tests {
 
         let swift = swift(&contracts).expect("render Swift Dev bridge");
         assert!(swift.contains("static func subscribeReturningInstanceEvent"));
-        assert!(swift.contains("if property == \"onResolveStream\", let nexaReceiver = receiver as? MusicPlayer"));
+        assert!(swift.contains(
+            "if property == \"onResolveStream\", let nexaReceiver = receiver as? MusicPlayer"
+        ));
         assert!(swift.contains("nexaReceiver.onResolveStream = { nexaEvent0 in"));
         assert!(swift.contains("Self.decodeOptionalString(nexaRaw)"));
 

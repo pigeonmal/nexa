@@ -13,7 +13,7 @@ fn compile(name: &str, mode: &str) -> Result<nexa_ir::Module, String> {
     fs::write(
         &entry,
         format!(
-            "app OrientationApp {{ body {{ Button(\"Rotate\") {{ Screen.lockOrientation(mode: {mode}) }} }} }}\n"
+            "app OrientationApp {{  Button(\"Rotate\") {{ Screen.lockOrientation(mode: {mode}) }}  }}\n"
         ),
     )
     .expect("orientation app should be written");

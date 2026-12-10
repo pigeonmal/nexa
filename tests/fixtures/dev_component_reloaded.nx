@@ -4,11 +4,9 @@ struct Profile {
 }
 
 component Card(title: String) {
-    body {
-        Column {
-            Text("Card: $title")
-            Content()
-        }
+    Column {
+        Text("Card: $title")
+        Content()
     }
 }
 
@@ -61,104 +59,134 @@ app ComponentSmoke {
     state mapSum: Int32 = 0
     state catchCount: Int32 = 0
 
-    body {
-        StatusBar(style: Default, hidden: false, background: "#ffffff")
-        OnAppear {
-            Path.documents()
-            actionArray.append(3)
-            actionArray.remove(0)
-            actionSet.insert("b")
-            actionSet.remove("a")
-            actionMap.set("b", 2)
-            actionMap.remove("a")
+    StatusBar(style: Default, hidden: false, background: "#ffffff")
+    onAppear {
+        Path.documents()
+        actionArray.append(3)
+        actionArray.remove(0)
+        actionSet.insert("b")
+        actionSet.remove("a")
+        actionMap.set("b", 2)
+        actionMap.remove("a")
 
-            for index in 1..3 {
-                loopSum = loopSum + index
+        for index in 1 ..3 {
+            loopSum = loopSum + index
+        }
+        while whileCount < 3 {
+            whileCount = whileCount + 1
+        }
+        for index in 0 ..5 {
+            if index == 2 {
+                break
             }
-            while whileCount < 3 {
-                whileCount = whileCount + 1
+            breakCount = breakCount + 1
+        }
+        for index in 0 ..3 {
+            if index == 1 {
+                continue
             }
-            for index in 0..5 {
-                if index == 2 {
-                    break
-                }
-                breakCount = breakCount + 1
-            }
-            for index in 0..3 {
-                if index == 1 {
-                    continue
-                }
-                continueSum = continueSum + index
-            }
-            for (key, value) in actionMap {
-                mapSum = mapSum + value
-            }
-            try {
-                catchCount = catchCount + 1
-            } catch {
-                catchCount = 100
+            continueSum = continueSum + index
+        }
+        for(key, value)in actionMap {
+            mapSum = mapSum + value
+        }
+        try {
+            catchCount = catchCount + 1
+        } catch {
+            catchCount = 100
+        }
+    }
+    Column {
+        Card(title: "Reloaded") {
+            Text("Projected child", fontSize: 8)
+        }
+        Button("Increment button: $buttonCount") {
+            buttonCount = buttonCount + 1
+        }
+        Button("Enable branch") {
+            switchEnabled = true
+        }
+        Switch(value: switchEnabled, label: "Reload switch")
+        if switchEnabled {
+            Text("If branch: enabled")
+        }
+        when mode {
+            Mode.ready: {
+                Text("When branch: ready")
+            } else: {
+                Text("When branch: busy")
             }
         }
-        Column {
-            Card(title: "Reloaded") { Text("Projected child", fontSize: 8) }
-            Button("Increment button: $buttonCount") {
-                buttonCount = buttonCount + 1
+        Stack(alignment: Center) {
+            Text("Stack layout")
+        }
+        Row {
+            Text("Binary and: \(3 < 4 && 5 >= 5)", fontSize: 8)
+            Text("Contains: \(5 in numbers)", fontSize: 8)
+            Text("Index: \(numbers[1])", fontSize: 8)
+            Text("Coalesce: \(optional ?? \"fallback\")", fontSize: 8)
+        }
+        Text("Pair: \(Pair(7, 9).first), Mapped: \(numbers.map { item -> item + 1 }[1]), Filtered: \(numbers.filter { item -> item > 5 }[0]), Reduced: \(numbers.reduce(0) { total, item -> total + item })", fontSize: 8)
+        Text("Int8: \(numericInt8), Int16: \(numericInt16), Int64: \(numericInt64); UInt8: \(numericUInt8), UInt16: \(numericUInt16), UInt32: \(numericUInt32), UInt64: \(numericUInt64); Float32: \(numericFloat32), Float64: \(numericFloat64)", fontSize: 8)
+        Text("Set: \(4 in tags), Map: \(scores[\"nexa\"]), Triple: \(coordinates.third), Enum: \(mode), Result: \(result?), Result error: \(failure?), Struct: \(profile.name)", fontSize: 8)
+        Text("Array mutation: \(actionArray[0]), Set mutation: \(\"b\" in actionSet), Map mutation: \(actionMap[\"b\"])", fontSize: 8)
+        Text("For: \(loopSum), While: \(whileCount), Break: \(breakCount), Continue: \(continueSum), ForMap: \(mapSum), TryCatch: \(catchCount)", fontSize: 8)
+        Text("Other comparisons: \(false || true), \(3 == 3), \(3 != 4), \(3 <= 3), \(4 > 3), \(!false)", fontSize: 8)
+        Text("Size classes: \(Layout.isRegularWidth), \(Layout.isCompactWidth), \(Layout.isRegularHeight), \(Layout.isCompactHeight)", fontSize: 8)
+        Text("Native path: \(Path.documents())", fontSize: 8)
+        Row {
+            Text("Static style", color: "#123456", fontSize: 18, fontWeight: Normal, lineLimit: 2, lineHeight: 20, letterSpacing: 1, selectable: true)
+            Text("Adaptive style", color: Theme.accent, fontSize: 18, fontWeight: Medium)
+            Text("Semibold style", fontWeight: Semibold, fontSize: 8)
+            Text("Bold style", fontWeight: Bold, fontSize: 8)
+        }
+        Row {
+            Column(alignment: Start, width: 200, minHeight: 20, maxHeight: 80, background: Theme.accent, cornerRadius: 8, borderColor: "#000000", borderWidth: 1, opacity: 1, animation: Spring) {
+                Text("Styled start", fontSize: 8)
             }
-            Button("Enable branch") {
-                switchEnabled = true
+            Row(alignment: Center, animation: EaseIn) {
+                Text("Styled center", fontSize: 8)
             }
-            Switch(value: switchEnabled, label: "Reload switch")
-            if switchEnabled { Text("If branch: enabled") }
-            when mode {
-                Mode.ready: { Text("When branch: ready") }
-                else: { Text("When branch: busy") }
+            Column(alignment: End, animation: EaseOut) {
+                Text("Styled end", fontSize: 8)
             }
-            Stack(alignment: Center) { Text("Stack layout") }
-            Row {
-                Text("Binary and: \(3 < 4 && 5 >= 5)", fontSize: 8)
-                Text("Contains: \(5 in numbers)", fontSize: 8)
-                Text("Index: \(numbers[1])", fontSize: 8)
-                Text("Coalesce: \(optional ?? \"fallback\")", fontSize: 8)
+            Row(animation: EaseInOut) {
+                Text("Ease in out", fontSize: 8)
             }
-            Text("Pair: \(Pair(7, 9).first), Mapped: \(numbers.map { item -> item + 1 }[1]), Filtered: \(numbers.filter { item -> item > 5 }[0]), Reduced: \(numbers.reduce(0) { total, item -> total + item })", fontSize: 8)
-            Text("Int8: \(numericInt8), Int16: \(numericInt16), Int64: \(numericInt64); UInt8: \(numericUInt8), UInt16: \(numericUInt16), UInt32: \(numericUInt32), UInt64: \(numericUInt64); Float32: \(numericFloat32), Float64: \(numericFloat64)", fontSize: 8)
-            Text("Set: \(4 in tags), Map: \(scores[\"nexa\"]), Triple: \(coordinates.third), Enum: \(mode), Result: \(result?), Result error: \(failure?), Struct: \(profile.name)", fontSize: 8)
-            Text("Array mutation: \(actionArray[0]), Set mutation: \(\"b\" in actionSet), Map mutation: \(actionMap[\"b\"])", fontSize: 8)
-            Text("For: \(loopSum), While: \(whileCount), Break: \(breakCount), Continue: \(continueSum), ForMap: \(mapSum), TryCatch: \(catchCount)", fontSize: 8)
-            Text("Other comparisons: \(false || true), \(3 == 3), \(3 != 4), \(3 <= 3), \(4 > 3), \(!false)", fontSize: 8)
-            Text("Size classes: \(Layout.isRegularWidth), \(Layout.isCompactWidth), \(Layout.isRegularHeight), \(Layout.isCompactHeight)", fontSize: 8)
-            Text("Native path: \(Path.documents())", fontSize: 8)
-            Row {
-                Text("Static style", color: "#123456", fontSize: 18, fontWeight: Normal, lineLimit: 2, lineHeight: 20, letterSpacing: 1, selectable: true)
-                Text("Adaptive style", color: Theme.accent, fontSize: 18, fontWeight: Medium)
-                Text("Semibold style", fontWeight: Semibold, fontSize: 8)
-                Text("Bold style", fontWeight: Bold, fontSize: 8)
+            Column(animation: Linear) {
+                Text("Linear", fontSize: 8)
             }
-            Row {
-                Column(alignment: Start, width: 200, minHeight: 20, maxHeight: 80, background: Theme.accent, cornerRadius: 8, borderColor: "#000000", borderWidth: 1, opacity: 1, animation: Spring) { Text("Styled start", fontSize: 8) }
-                Row(alignment: Center, animation: EaseIn) { Text("Styled center", fontSize: 8) }
-                Column(alignment: End, animation: EaseOut) { Text("Styled end", fontSize: 8) }
-                Row(animation: EaseInOut) { Text("Ease in out", fontSize: 8) }
-                Column(animation: Linear) { Text("Linear", fontSize: 8) }
+        }
+        Row {
+            Text("Accessible link", fontSize: 8, accessibilityLabel: "Link role", accessibilityRole: Link)
+            Text("Accessible header", fontSize: 8, accessibilityLabel: "Header role", accessibilityRole: Header)
+            Text("Accessible image", fontSize: 8, accessibilityLabel: "Image role", accessibilityRole: Image)
+            Text("Accessible none", fontSize: 8, accessibilityLabel: "No role", accessibilityRole: None)
+        }
+        Link(url: "https://example.com") {
+            Text("External link", fontSize: 8)
+        }
+        TextInput(value: keyboardText, placeholder: "Keyboard text", keyboardType: Text, capitalization: Sentences)
+        TextInput(value: keyboardNumber, placeholder: "Keyboard number", keyboardType: Number, capitalization: None)
+        TextInput(value: keyboardEmail, placeholder: "Keyboard email", keyboardType: Email, capitalization: Words)
+        TextInput(value: keyboardPhone, placeholder: "Keyboard phone", keyboardType: Phone, capitalization: Characters)
+        TextInput(value: keyboardUrl, placeholder: "Keyboard url", keyboardType: Url, capitalization: None)
+        Row {
+            Pressable(disabled: false, haptic: Light) {
+                Text("Haptic light")
+            }.onTap {
             }
-            Row {
-                Text("Accessible link", fontSize: 8, accessibilityLabel: "Link role", accessibilityRole: Link)
-                Text("Accessible header", fontSize: 8, accessibilityLabel: "Header role", accessibilityRole: Header)
-                Text("Accessible image", fontSize: 8, accessibilityLabel: "Image role", accessibilityRole: Image)
-                Text("Accessible none", fontSize: 8, accessibilityLabel: "No role", accessibilityRole: None)
+            Pressable(disabled: false, haptic: Medium) {
+                Text("Haptic medium")
+            }.onTap {
             }
-            Link(url: "https://example.com") { Text("External link", fontSize: 8) }
-            TextInput(value: keyboardText, placeholder: "Keyboard text", keyboardType: Text, capitalization: Sentences)
-            TextInput(value: keyboardNumber, placeholder: "Keyboard number", keyboardType: Number, capitalization: None)
-            TextInput(value: keyboardEmail, placeholder: "Keyboard email", keyboardType: Email, capitalization: Words)
-            TextInput(value: keyboardPhone, placeholder: "Keyboard phone", keyboardType: Phone, capitalization: Characters)
-            TextInput(value: keyboardUrl, placeholder: "Keyboard url", keyboardType: Url, capitalization: None)
-            Row {
-                Pressable(disabled: false, haptic: Light) { Text("Haptic light") }.onTap {}
-                Pressable(disabled: false, haptic: Medium) { Text("Haptic medium") }.onTap {}
-                Pressable(disabled: false, haptic: Heavy) { Text("Haptic heavy") }.onTap {}
+            Pressable(disabled: false, haptic: Heavy) {
+                Text("Haptic heavy")
+            }.onTap {
             }
-            KeyboardAware(dismiss: Never) { Text("Never dismiss", fontSize: 8) }
+        }
+        KeyboardAware(dismiss: Never) {
+            Text("Never dismiss", fontSize: 8)
         }
     }
 }

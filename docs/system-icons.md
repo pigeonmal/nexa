@@ -16,11 +16,9 @@ The mapping table is maintained as the single source of truth in `crates/nexa-ir
 
 ```nx
 app SearchHeader {
-    body {
-        Row(gap: 8) {
-            Icon(Icons.system.search, description: "Search", size: 20, color: "#2563EB")
-            Text("Search products")
-        }
+    Row(gap: 8) {
+        Icon(Icons.system.search, description: "Search", size: 20, color: "#2563EB")
+        Text("Search products")
     }
 }
 ```
@@ -33,15 +31,13 @@ app SearchHeader {
 app SearchHeader {
     state searchSubmitted: Bool = false
 
-    body {
-        Column(gap: 8) {
-            Icon(Icons.system.search, description: "Search", size: 24, color: "#007AFF")
-            Button("Search catalog", icon: Icons.system.search) {
-                searchSubmitted = true
-            }
-            Button("Large search", icon: Icon(Icons.system.search, size: 20)) {
-                searchSubmitted = true
-            }
+    Column(gap: 8) {
+        Icon(Icons.system.search, description: "Search", size: 24, color: "#007AFF")
+        Button("Search catalog", icon: Icons.system.search) {
+            searchSubmitted = true
+        }
+        Button("Large search", icon: Icon(Icons.system.search, size: 20)) {
+            searchSubmitted = true
         }
     }
 }
@@ -71,12 +67,10 @@ app IconGallery {
     state icons: Array<Icon> = [Icons.system.search, Icons.system.favorite, Icons.system.settings]
     state selectedIndex: Int32 = 0
 
-    body {
-        Column(gap: 12) {
-            Icon(icons[selectedIndex], size: 28, color: "#007AFF")
-            Button("Next icon", icon: icons[selectedIndex]) {
-                selectedIndex = (selectedIndex + 1) % 3
-            }
+    Column(gap: 12) {
+        Icon(icons[selectedIndex], size: 28, color: "#007AFF")
+        Button("Next icon", icon: icons[selectedIndex]) {
+            selectedIndex = (selectedIndex + 1) % 3
         }
     }
 }

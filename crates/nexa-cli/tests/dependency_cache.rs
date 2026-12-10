@@ -9,7 +9,7 @@ use nexa_testkit::TestProject;
 #[test]
 fn project_cache_key_tracks_resolved_plugin_package_contents() {
     let project = TestProject::new("nexa-dependency-cache");
-    let entry = project.write_app("app Demo { body { Text(\"ok\") } }\n");
+    let entry = project.write_app("app Demo {  Text(\"ok\")  }\n");
     let plugin_root = project.path().join("plugins/fast-math");
     fs::create_dir_all(&plugin_root).expect("create plugin package");
     let contract = plugin_root.join("native.nxid");
@@ -36,7 +36,7 @@ fn project_cache_key_tracks_resolved_plugin_package_contents() {
 fn dev_cache_key_resolves_package_ids_to_local_plugin_roots() {
     let project = TestProject::new("nexa-dependency-cache");
     let entry = project.write_app(
-        "plugin \"dev.example.fast-math\" as FastMath\napp Demo { body { Text(\"ready\") } }\n",
+        "plugin \"dev.example.fast-math\" as FastMath\napp Demo {  Text(\"ready\")  }\n",
     );
     let plugin_root = project.path().join("plugins/fast-math");
     fs::create_dir_all(&plugin_root).expect("create local plugin package");
@@ -71,9 +71,8 @@ fn dev_cache_key_resolves_package_ids_to_local_plugin_roots() {
 #[test]
 fn dev_cache_key_resolves_plugin_roots_in_nested_package_apps() {
     let project = TestProject::new("nexa-dependency-cache");
-    let entry = project.write_app(
-        "plugin \"dev.example.sqlite\" as SQLite\napp Demo { body { Text(\"ready\") } }\n",
-    );
+    let entry = project
+        .write_app("plugin \"dev.example.sqlite\" as SQLite\napp Demo {  Text(\"ready\")  }\n");
     let plugin_root = project.path().join("plugins/sqlite");
     let conformance_app = plugin_root.join("tests/conformance/app/App.nx");
     fs::create_dir_all(
@@ -94,7 +93,7 @@ fn dev_cache_key_resolves_plugin_roots_in_nested_package_apps() {
     .expect("write plugin contract");
     fs::write(
         conformance_app,
-        "plugin \"dev.example.sqlite\" as SQLite\napp Conformance { body { Text(\"ready\") } }\n",
+        "plugin \"dev.example.sqlite\" as SQLite\napp Conformance {  Text(\"ready\")  }\n",
     )
     .expect("write nested conformance app");
     let roots = BTreeMap::from([("dev.example.sqlite".to_owned(), plugin_root)]);
@@ -106,7 +105,7 @@ fn dev_cache_key_resolves_plugin_roots_in_nested_package_apps() {
 #[test]
 fn app_image_assets_invalidate_project_and_dev_cache_keys() {
     let project = TestProject::new("nexa-dependency-cache");
-    let entry = project.write_app("app Demo { body { Text(\"ok\") } }\n");
+    let entry = project.write_app("app Demo {  Text(\"ok\")  }\n");
     let images = project.join("assets/images");
     let extras = [images.as_path()];
     let roots = BTreeMap::new();

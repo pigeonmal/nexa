@@ -1873,7 +1873,9 @@ fn render_android_jni_named_value_helpers(
                         "    jmethodID getter{index} = env->GetMethodID(globalClass, \"{getter}\", \"(){signature}\");\n    if (getter{index} == nullptr || env->ExceptionCheck()) {{\n        env->DeleteGlobalRef(globalClass);\n        return nullptr;\n    }}\n"
                     ));
                 }
-                out.push_str("    cache.clazz = globalClass;\n    cache.constructor = constructor;\n");
+                out.push_str(
+                    "    cache.clazz = globalClass;\n    cache.constructor = constructor;\n",
+                );
                 for index in 0..ty.fields.len() {
                     out.push_str(&format!("    cache.getter{index} = getter{index};\n"));
                 }

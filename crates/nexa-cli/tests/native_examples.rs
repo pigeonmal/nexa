@@ -88,7 +88,7 @@ fn navigation_without_app_icons_declares_the_core_back_icon_dependency() {
         &entry,
         r#"app NavigationIcons {
             screen Albums { Text("Albums") }
-            body { NavigationStack(root: Albums) }
+             NavigationStack(root: Albums)
         }"#,
     )
     .expect("write navigation fixture");
@@ -105,7 +105,7 @@ fn navigation_without_app_icons_declares_the_core_back_icon_dependency() {
 fn generated_android_activity_binds_runtime_before_compose_starts() {
     let project = TestProject::new("nexa-android-runtime-bind-order");
     let entry = project.join("App.nx");
-    fs::write(&entry, "app RuntimeBindOrder { body { Text(\"Hello\") } }")
+    fs::write(&entry, "app RuntimeBindOrder {  Text(\"Hello\")  }")
         .expect("write Android runtime binding fixture");
     let output = project.join("android");
 
@@ -149,7 +149,7 @@ fn android_bottom_bar_host_uses_theme_foreground_on_transparent_surface() {
 fn generated_android_project_uses_the_compile_sdk_checked_by_doctor() {
     let project = TestProject::new("nexa-android-compile-sdk");
     let entry = project.join("App.nx");
-    fs::write(&entry, "app CompileSdk { body { Text(\"Hello\") } }")
+    fs::write(&entry, "app CompileSdk {  Text(\"Hello\")  }")
         .expect("write Android compile SDK fixture");
     let output = project.join("android");
 
@@ -169,14 +169,14 @@ fn android_keyboard_aware_scroll_uses_native_ime_nested_scroll_for_dismissal() {
         &entry,
         r#"app KeyboardScroll {
     state task: String = ""
-    body {
+
         KeyboardAware {
             Column {
                 TextInput(value: task, placeholder: "Task")
                 Text("Swipe to scroll")
             }
         }
-    }
+
 }"#,
     )
     .expect("write keyboard-aware fixture");
@@ -230,13 +230,13 @@ fn keyboard_aware_reuses_existing_scroll_owners_and_exposes_avoid_behavior() {
     fs::write(
         &entry,
         r#"app KeyboardOwner {
-    body {
+
         KeyboardAware(behavior: Avoid) {
             Form {
                 Text("Account")
             }
         }
-    }
+
 }"#,
     )
     .expect("write keyboard-aware scroll-owner fixture");
@@ -269,7 +269,7 @@ fn fast_list_auto_grid_generates_adaptive_native_grids_for_both_targets() {
         &entry,
         r#"app AdaptiveGallery {
     let galleryRef = ComponentRef<FastList>()
-    body {
+
         FastList(count: 3, pageSnap: true) { index in
             Text("Page \(index)")
         }
@@ -279,7 +279,7 @@ fn fast_list_auto_grid_generates_adaptive_native_grids_for_both_targets() {
         Button("Show clip") {
             galleryRef.scrollToIndex(index: 8, animated: false, viewPosition: 0.5)
         }
-    }
+
 }"#,
     )
     .expect("write adaptive gallery fixture");
@@ -442,7 +442,7 @@ fn animations_and_segmented_control_aot_hosts_compile_when_native_toolchains_are
     let choices: Array<String> = ["Day", "Week", "Month"]
     let localizedChoices: Array<String> = [Locale.localized("Morning"), Locale.localized("Evening")]
     let emptyChoices: Array<String> = []
-    body {
+
         Button("Complete") {
             withAnimation(Tween(
                 duration: 0.24,
@@ -472,7 +472,7 @@ fn animations_and_segmented_control_aot_hosts_compile_when_native_toolchains_are
         )
         SegmentedControl(items: localizedChoices, selected: localizedSelection)
         SegmentedControl(items: emptyChoices, selected: emptySelection)
-    }
+
 }"#,
     )
     .expect("animation fixture should be written");
@@ -576,9 +576,9 @@ fn multipart_upload_generates_native_streaming_calls() {
         &entry,
         r#"app Upload {
     state statusCode: Int32 = 0
-    body {
+
         Text("Upload")
-        OnAppear async {
+        onAppear async {
             try {
                 statusCode = (await Network.upload(
                     url: "https://example.com/upload",
@@ -600,7 +600,7 @@ fn multipart_upload_generates_native_streaming_calls() {
                 statusCode = -1
             }
         }
-    }
+
 }"#,
     )
     .expect("upload fixture should be written");
@@ -1063,13 +1063,13 @@ fn screen_orientation_generates_direct_native_calls_and_runtime_support() {
     fs::write(
         &entry,
         r#"app Orientation {
-    body {
+
         Column {
             Button("Portrait") { Screen.lockOrientation(mode: Portrait) }
             Button("Landscape") { Screen.lockOrientation(mode: Landscape) }
             Button("All") { Screen.lockOrientation(mode: All) }
         }
-    }
+
 }"#,
     )
     .expect("orientation fixture should be written");
@@ -1267,14 +1267,14 @@ fn permission_access_states_generate_buildable_ios_and_android_hosts() {
         r#"app PermissionAccessStates {
     state photoStatus: PermissionStatus = PermissionStatus.notDetermined
     state notificationStatus: PermissionStatus = PermissionStatus.notDetermined
-    body {
-        OnAppear async {
+
+        onAppear async {
             photoStatus = await Permissions.request(permission: Permission.Photos)
             notificationStatus = await Permissions.status(permission: Permission.Notifications)
         }
         Text("Photos: \(photoStatus)")
         Text("Notifications: \(notificationStatus)")
-    }
+
 }"#,
     )
     .expect("write permission state example");

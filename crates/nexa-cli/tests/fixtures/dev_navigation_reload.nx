@@ -11,11 +11,11 @@ app NavigationReloadSmoke {
     screen Details {
         Column {
             Text("Details Screen")
-            Button("Go Home") { Navigation.back() }
+            Button("Go Home") {
+                Navigation.back()
+            }
         }
     }
 
-    body {
-        NavigationStack(root: Home)
-    }
+    NavigationStack(root: Home)
 }

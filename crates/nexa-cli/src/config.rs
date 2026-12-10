@@ -1189,10 +1189,7 @@ fn resolve_options(
     Ok(options)
 }
 
-fn apply_app_attest_environment(
-    path: &Path,
-    plugins: &mut [PluginConfig],
-) -> Result<(), String> {
+fn apply_app_attest_environment(path: &Path, plugins: &mut [PluginConfig]) -> Result<(), String> {
     for plugin in plugins {
         let environment = plugin
             .options

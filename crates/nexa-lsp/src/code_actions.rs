@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn wraps_an_unhandled_action_statement_in_flat_catch_syntax() {
-        let source = "app Demo {\n    body {\n        Button(\"Save\") {\n            await storage.save()\n        }\n    }\n}\n";
+        let source = "app Demo {\n    \n        Button(\"Save\") {\n            await storage.save()\n        }\n    \n}\n";
         let actions = code_actions(
             source,
             "file:///app.nx",
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn skips_multiline_or_non_action_source_lines() {
-        let source = "app Demo { body { Button(\"Save\") { await storage.save() } } }\n";
+        let source = "app Demo {  Button(\"Save\") { await storage.save() }  }\n";
         let actions = code_actions(
             source,
             "file:///app.nx",
@@ -567,10 +567,10 @@ mod tests {
         let component_source = r#"
 enum Priority { low, high }
 component TaskCard(title: String, priority: Priority, completed: Bool, tags: Array<String>, metadata: Map<String, Int32>) {
-    body { Text(title) }
+     Text(title)
 }
 "#;
-        let source = "import \"TaskCard.nx\"\napp Todo { body { TaskCard(title: \"Inbox\") } }\n";
+        let source = "import \"TaskCard.nx\"\napp Todo {  TaskCard(title: \"Inbox\")  }\n";
         let offset = source.find("TaskCard(title").expect("component call");
         let position = LineIndex::new(source).to_position(source, offset);
         let actions = code_actions_with_documents(
@@ -611,7 +611,8 @@ component TaskCard(title: String, priority: Priority, completed: Bool, tags: Arr
 
     #[test]
     fn omits_component_quick_fix_when_no_safe_value_exists() {
-        let source = "component Card(model: TaskModel) { body { Text(\"Task\") } }\napp Demo { body { Card() } }\n";
+        let source =
+            "component Card(model: TaskModel) {  Text(\"Task\")  }\napp Demo {  Card()  }\n";
         let offset = source.find("Card()").expect("component call");
         let position = LineIndex::new(source).to_position(source, offset);
         let actions = code_actions(
@@ -630,7 +631,7 @@ component TaskCard(title: String, priority: Priority, completed: Bool, tags: Arr
     #[test]
     fn imports_a_configured_plugin_for_an_unknown_native_api() {
         let project = nexa_testkit::TestProject::new("nexa-lsp-plugin-import");
-        let source = "import \"screens/Settings.nx\"\napp Demo { body { SQLite.open() } }\n";
+        let source = "import \"screens/Settings.nx\"\napp Demo {  SQLite.open()  }\n";
         let app = project.write_app(source);
         project.write_config(
             r#"config {
@@ -674,7 +675,7 @@ component TaskCard(title: String, priority: Priority, completed: Bool, tags: Arr
     #[test]
     fn does_not_offer_a_duplicate_or_unconfigured_plugin_import() {
         let project = nexa_testkit::TestProject::new("nexa-lsp-plugin-import-existing");
-        let source = "plugin \"dev.nexa.sqlite\" as SQLite\napp Demo { body { SQLite.open() } }\n";
+        let source = "plugin \"dev.nexa.sqlite\" as SQLite\napp Demo {  SQLite.open()  }\n";
         let app = project.write_app(source);
         project.write_config(
             r#"config {
@@ -695,7 +696,7 @@ component TaskCard(title: String, priority: Priority, completed: Bool, tags: Arr
         assert!(code_actions(source, &uri, &diagnostic).is_empty());
 
         let unconfigured_project = nexa_testkit::TestProject::new("nexa-lsp-plugin-not-configured");
-        let unconfigured_source = "app Demo { body { SQLite.open() } }\n";
+        let unconfigured_source = "app Demo {  SQLite.open()  }\n";
         let unconfigured_app = unconfigured_project.write_app(unconfigured_source);
         unconfigured_project.write_config("config { dependencies {} }\n");
         let unconfigured_uri = format!("file://{}", unconfigured_app.display());

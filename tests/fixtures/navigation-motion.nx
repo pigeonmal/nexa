@@ -3,17 +3,17 @@ app NotesMotion {
         NavigationTitle("Notes", mode: Inline)
         Column {
             NavigationLink(
-                destination: NoteDetail,
-                transition: Zoom,
-                animation: Spring(response: 0.35, damping: 0.82)
+            destination: NoteDetail,
+            transition: Zoom,
+            animation: Spring(response: 0.35, damping: 0.82)
             ) {
                 Row {
                     Image(
-                        url: "https://example.com/weekly-plan.png",
-                        description: "Weekly plan cover",
-                        fit: Fill,
-                        width: 72,
-                        height: 72
+                    url: "https://example.com/weekly-plan.png",
+                    description: "Weekly plan cover",
+                    fit: Fill,
+                    width: 72,
+                    height: 72
                     ).sharedElement(id: "note-cover")
                     Column {
                         Text("Weekly plan").sharedElement(id: "note-title")
@@ -32,9 +32,9 @@ app NotesMotion {
             }
             Button("Open with Navigation.push") {
                 Navigation.push(
-                    NoteDetail,
-                    transition: Slide,
-                    animation: Tween(duration: 0.22, easing: EaseInOut)
+                NoteDetail,
+                transition: Slide,
+                animation: Tween(duration: 0.22, easing: EaseInOut)
                 )
             }
             Button("Push with native motion") {
@@ -55,21 +55,19 @@ app NotesMotion {
     screen NoteDetail {
         Column {
             Image(
-                url: "https://example.com/weekly-plan.png",
-                description: "Weekly plan cover",
-                fit: Fill,
-                maxHeight: 280
+            url: "https://example.com/weekly-plan.png",
+            description: "Weekly plan cover",
+            fit: Fill,
+            maxHeight: 280
             ).sharedElement(id: "note-cover")
             Text("Weekly plan").sharedElement(id: "note-title")
             Text("Plan the next release and share progress with the team.")
         }.sharedContainer(id: "note-card")
     }
 
-    body {
-        NavigationStack(
-            root: Notes,
-            transition: Fade,
-            animation: Tween(duration: 0.28, easing: EaseInOut)
-        )
-    }
+    NavigationStack(
+    root: Notes,
+    transition: Fade,
+    animation: Tween(duration: 0.28, easing: EaseInOut)
+    )
 }

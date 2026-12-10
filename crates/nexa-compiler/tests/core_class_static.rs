@@ -35,16 +35,16 @@ app StaticClassExample {
     let prefixes: Array<String> = ["Hello, "]
     let greetings: Array<String> = prefixes.map { prefix -> AppConfig.welcome(prefix) }
 
-    body {
+
         Text(AppConfig.appName)
         Text(AppConfig.welcome("Hello, "))
         Text(AppConfig.welcome(prefix: "Hello, "))
         Text(greetings.first() ?? "")
-        OnAppear async {
+        onAppear async {
             Log.info(message: await AppConfig.asyncWelcome("Hello, "))
             Log.info(message: await repository.load("Nexa"))
         }
-    }
+
 }
 "#,
     )

@@ -21,13 +21,13 @@ fn colorFor(index: Int32) -> String {
 
 app DynamicShapeFill {
     state index: Int32 = 0
-    body {
+
         Column {
             Shape(shape: Circle, width: index == 0 ? 20 : 30, height: 20, fill: index == 0 ? "#E64B73" : "#138FB3")
             Shape(shape: Circle, width: 20, height: 20, fill: colorFor(index))
             Shape(shape: Circle, width: 20, height: 20, fill: "#9660DA")
         }
-    }
+
 }
 "##,
     )
@@ -126,7 +126,7 @@ app DynamicShapeFill {
     fs::write(
         &entry,
         r##"app InvalidDynamicShapeFill {
-            body { Shape(shape: Circle, width: 12, height: 12, fill: true) }
+             Shape(shape: Circle, width: 12, height: 12, fill: true)
         }"##,
     )
     .expect("invalid source should replace the fixture");

@@ -71,4 +71,4 @@ The existing gated tables are listed in `AGENTS.md` §5.1.
   - Swift / SwiftUI translation on iOS
   - Kotlin / Jetpack Compose translation on Android
   - C++20 JNI / bridging mechanics for plugins
-- Detail threading models (main UI thread, background dispatchers, serial actors) and memory lifecycles (`OnAppear`, `OnDisappear`, `dispose()`).
+- Detail threading models (main UI thread, background dispatchers, serial actors) and memory lifecycles (`onAppear`, `onDisappear`, `dispose()`).

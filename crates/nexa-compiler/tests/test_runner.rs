@@ -14,7 +14,7 @@ fn calculateTotal(price: Float64, qty: Float64) -> Float64 {
 }
 
 app Cart {
-    body { Text("Cart") }
+     Text("Cart")
 }
 
 test "cart item calculation" {
@@ -37,7 +37,7 @@ fn evaluates_typed_collection_expressions_in_headless_tests() {
     let compilation = compile_with_warnings(
         r#"
 app CollectionExpressions {
-    body { Text("Collections") }
+     Text("Collections")
 }
 
 test "typed collection expressions" {
@@ -67,7 +67,7 @@ fn evaluates_case_insensitive_string_membership_in_headless_tests() {
     let compilation = compile_with_warnings(
         r#"
 app Search {
-    body { Text("Search") }
+     Text("Search")
 }
 
 test "substring membership ignores case" {
@@ -89,7 +89,7 @@ fn reports_assertion_messages_and_source_locations() {
     let compilation = compile_with_warnings(
         r#"
 app Cart {
-    body { Text("Cart") }
+     Text("Cart")
 }
 
 test "wrong total" {
@@ -113,7 +113,7 @@ fn test_assertions_are_statically_type_checked() {
     let error = compile_with_warnings(
         r#"
 app Cart {
-    body { Text("Cart") }
+     Text("Cart")
 }
 
 test "invalid assertion" {
@@ -133,17 +133,17 @@ fn headless_component_tests_mount_tap_and_assert_state_and_text() {
         r#"
 component Counter() {
     state count: Int32 = 0
-    body {
+
         Text("Count: $count")
         Button("Increment") { count += 1 }
         if count > 0 {
             Text("Ready")
         }
-    }
+
 }
 
 app CounterDemo {
-    body { Counter() }
+     Counter()
 }
 
 test "counter increments" for Counter() {
@@ -171,14 +171,14 @@ fn headless_component_tests_clear_map_state() {
         r#"
 component Cart() {
     state quantities: Map<String, Int32> = ["sku-441": 2, "sku-807": 1]
-    body {
+
         Text(quantities.count)
         Button("Clear cart") { quantities.clear() }
-    }
+
 }
 
 app CartDemo {
-    body { Cart() }
+     Cart()
 }
 
 test "clear map" for Cart() {
@@ -205,14 +205,14 @@ fn headless_component_tests_report_missing_buttons_and_text() {
         r#"
 component Counter() {
     state count: Int32 = 0
-    body {
+
         Text("Count: $count")
         Button("Increment") { count += 1 }
-    }
+
 }
 
 app CounterDemo {
-    body { Counter() }
+     Counter()
 }
 
 test "missing button" for Counter() {
@@ -234,11 +234,11 @@ fn headless_component_tests_bind_named_component_arguments() {
     let compilation = compile_with_warnings(
         r#"
 component Greeting(name: String) {
-    body { Text("Hello, $name") }
+     Text("Hello, $name")
 }
 
 app GreetingDemo {
-    body { Greeting(name: "App") }
+     Greeting(name: "App")
 }
 
 test "greets the mounted value" for Greeting(name: "Nexa") {
@@ -260,22 +260,22 @@ fn headless_component_tests_keep_nested_component_state_across_taps() {
         r#"
 component CounterControl() {
     state count: Int32 = 0
-    body {
+
         Text("Nested count: $count")
         Pressable(disabled: false) { Text("Add one") }.onTap { count += 1 }
-    }
+
 }
 
 component ContentFrame() {
-    body { Column { Content() } }
+     Column { Content() }
 }
 
 component CounterScreen() {
-    body { ContentFrame() { CounterControl() } }
+     ContentFrame() { CounterControl() }
 }
 
 app CounterDemo {
-    body { CounterScreen() }
+     CounterScreen()
 }
 
 test "nested counter pressable" for CounterScreen() {
@@ -303,7 +303,7 @@ component Preferences() {
     state persistedEnabled: Bool = false
     state volume: Float64 = 0.0
     state choice: String = "First"
-    body {
+
         TextInput(value: name, placeholder: "Name") {
             submitted = name
         }
@@ -317,11 +317,11 @@ component Preferences() {
         Text(enabled ? "Enabled" : "Disabled")
         Text("Volume: $volume")
         Text("Choice: $choice")
-    }
+
 }
 
 app PreferencesDemo {
-    body { Preferences() }
+     Preferences()
 }
 
 test "form and control interactions" for Preferences() {
@@ -359,7 +359,7 @@ component CollectionEditor() {
     state values: Array<Int32> = [1, 2, 3]
     state total: Int32 = 0
     state steps: Int32 = 0
-    body {
+
         Text("Total: $total")
         Text("Steps: $steps")
         Text("Items: $values")
@@ -376,11 +376,11 @@ component CollectionEditor() {
                 steps += 1
             }
         }
-    }
+
 }
 
 app CollectionDemo {
-    body { CollectionEditor() }
+     CollectionEditor()
 }
 
 test "collection actions" for CollectionEditor() {
@@ -425,18 +425,18 @@ plugin "widget" as Widget
 
 component EventDemo() {
     state completed: Bool = false
-    body {
+
         Widget.Widget().onCompleted {
             completed = true
         }
         if completed {
             Text("Completed")
         }
-    }
+
 }
 
 app Demo {
-    body { EventDemo() }
+     EventDemo()
 }
 
 test "native component event" for EventDemo() {

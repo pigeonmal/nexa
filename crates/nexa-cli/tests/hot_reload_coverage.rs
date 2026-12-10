@@ -1225,7 +1225,7 @@ app StatusBarOptionCoverage {
         StatusBar(style: Dark, hidden: true)
         Column { Text("Dark hidden") }
     }
-    body { NavigationStack(root: DefaultVisible) }
+     NavigationStack(root: DefaultVisible)
 }
 "##;
 

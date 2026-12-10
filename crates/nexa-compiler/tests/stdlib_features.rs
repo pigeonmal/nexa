@@ -15,14 +15,14 @@ app RegexApp {
     state matched = false
     state items: Array<String> = []
     state replaced = ""
-    body {
-        OnAppear {
+
+        onAppear {
             matched = Regex.isMatch("^[0-9]+$", "12345")
             items = Regex.matches("[a-z]+", "apple banana cherry")
             replaced = Regex.replace("[0-9]", "item123", "X")
         }
         Text("\(matched)")
-    }
+
 }
 "#,
     )
@@ -81,8 +81,8 @@ app RegexMatchApp {
     state text: String = ""
     state groups: Array<String?> = []
     state replaced: String = ""
-    body {
-        OnAppear {
+
+        onAppear {
             matched = expression.matches("Order 42")
             matched = literal.matches("Order 42")
             first = expression.find(text: "Order 42")
@@ -94,7 +94,7 @@ app RegexMatchApp {
             replaced = expression.replace("Order 42", with: "Order #")
         }
         Text(text)
-    }
+
 }
 "#,
     )
@@ -153,8 +153,8 @@ app StringApp {
     state hasWorld = false
     state starts = false
     state ends = false
-    body {
-        OnAppear {
+
+        onAppear {
             trimmed = raw.trim()
             lower = raw.toLowercase()
             upper = raw.toUppercase()
@@ -164,7 +164,7 @@ app StringApp {
             ends = raw.endsWith("World  ")
         }
         Text(trimmed)
-    }
+
 }
 "#,
     )
@@ -208,8 +208,8 @@ app MapApp {
     state hasBob = false
     state names: Array<String> = []
     state values: Array<Int32> = []
-    body {
-        OnAppear {
+
+        onAppear {
             scores.set("charlie", 92)
             aliceScore = scores.get("alice")
             hasBob = scores.contains("bob")
@@ -217,7 +217,7 @@ app MapApp {
             values = scores.values()
         }
         Text("\(hasBob)")
-    }
+
 }
 "#,
     )
@@ -260,13 +260,13 @@ app JsonApp {
     state profile = UserProfile("u1", 42)
     state encoded = ""
     state decoded: Result<UserProfile, JsonError>? = null
-    body {
-        OnAppear {
+
+        onAppear {
             encoded = Json.stringify(profile)
             decoded = Json.parse<UserProfile>(encoded)
         }
         Text(encoded)
-    }
+
 }
 "#,
     )
@@ -293,7 +293,7 @@ fn json_api_rejects_the_duplicate_uppercase_namespace() {
         &entry,
         r#"
 app JsonAlias {
-    body { Text(JSON.stringify("value")) }
+     Text(JSON.stringify("value"))
 }
 "#,
     )

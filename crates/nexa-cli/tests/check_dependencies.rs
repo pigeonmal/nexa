@@ -17,7 +17,7 @@ fn check_resolves_local_plugin_dependencies_without_native_toolchains() {
     );
     project.write(
         "App.nx",
-        "plugin \"dev.nexa.fast-math\" as FastMath\napp Demo { state result: Int32 = 0 body { Button(\"Compute\") { result = FastMath.add(10, 20) } } }\n",
+        "plugin \"dev.nexa.fast-math\" as FastMath\napp Demo { state result: Int32 = 0  Button(\"Compute\") { result = FastMath.add(10, 20) }  }\n",
     );
 
     let output = nexa_command()
@@ -71,7 +71,7 @@ fn setup_android_min_sdk_plugin(
     );
     project.write(
         "App.nx",
-        "plugin \"dev.nexa.platform-api\" as PlatformApi\napp Demo { state value: Int32 = 0 body { Button(\"Read\") { value = PlatformApi.value() } } }\n",
+        "plugin \"dev.nexa.platform-api\" as PlatformApi\napp Demo { state value: Int32 = 0  Button(\"Read\") { value = PlatformApi.value() }  }\n",
     );
 }
 

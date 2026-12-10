@@ -11,12 +11,12 @@ fn alternate_icon_selection_is_a_typed_async_core_call() {
     fs::write(
         &entry,
         r#"app AppIconExample {
-    body {
-        OnAppear async {
+
+        onAppear async {
             let applied: Bool = await AppIcon.set(null)
         }
         Column { Text("Icons") }
-    }
+
 }
 "#,
     )

@@ -28,7 +28,7 @@ fn lowers_background_task_actions_and_keeps_their_native_capabilities() {
                 }
             }
 
-            body { Text("Background sync") }
+             Text("Background sync")
         }"#,
     )
     .expect("valid background task should lower");
@@ -53,7 +53,7 @@ fn rejects_background_task_intervals_below_the_cross_platform_minimum() {
                 identifier: "dev.example.refresh",
                 everyMinutes: 14
             ) {}
-            body { Text("refresh") }
+             Text("refresh")
         }"#,
     )
     .expect_err("Android periodic work requires at least 15 minutes");
@@ -67,7 +67,7 @@ fn rejects_invalid_background_task_identifiers() {
         "nexa-background-task-identifier",
         r#"app BadIdentifier {
             background task Refresh(identifier: "refresh", everyMinutes: 60) {}
-            body { Text("refresh") }
+             Text("refresh")
         }"#,
     )
     .expect_err("task identifiers must use reverse-domain notation");
@@ -86,7 +86,7 @@ fn background_task_cannot_capture_ui_state() {
                 Storage.setString(key: "label", value: label)
             }
 
-            body { Text(label) }
+             Text(label)
         }"#,
     )
     .expect_err("background work must not capture state owned by a foreground UI");
@@ -102,14 +102,14 @@ fn lowers_foreground_tasks_and_cancellation_to_typed_ir() {
             state refreshTask: TaskHandle? = null
             state finished: Bool = false
 
-            body {
+
                 Button("Start") {
                     Task.launch(handle: refreshTask, executor: TaskExecutor.Main) {
                         finished = true
                     }
                     Task.cancel(handle: refreshTask)
                 }
-            }
+
         }"#,
     )
     .expect("typed task handles should lower");
@@ -143,11 +143,11 @@ fn lowers_handleless_foreground_tasks_without_replacing_prior_work() {
     let module = compile(
         "nexa-fire-and-forget-task",
         r#"app FireAndForget {
-            body {
+
                 Button("Start") {
                     Task.launch(executor: TaskExecutor.Main) { Storage.setString(key: "done", value: "yes") }
                 }
-            }
+
         }"#,
     )
     .expect("handle-less task launch should lower");
@@ -171,13 +171,13 @@ fn foreground_background_task_cannot_capture_ui_state() {
         r#"app StateCapture {
             state workerTask: TaskHandle? = null
             state label: String = "ready"
-            body {
+
                 Button("Start") {
                     Task.launch(handle: workerTask, executor: TaskExecutor.Background) {
                         label = "working"
                     }
                 }
-            }
+
         }"#,
     )
     .expect_err("background execution must not capture UI-owned state");

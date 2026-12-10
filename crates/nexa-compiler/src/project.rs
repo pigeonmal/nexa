@@ -910,7 +910,7 @@ mod icon_registry_tests {
     #[test]
     fn project_icon_registry_compiles_svg_sets_for_icon_values() {
         let project = TestProject::new("nexa-project-svg-icons");
-        let entry = project.write_app(r#"app BrandIcons { body { Icon(Icons.Brand.marker) } }"#);
+        let entry = project.write_app(r#"app BrandIcons {  Icon(Icons.Brand.marker)  }"#);
         let icon_path = project.join("assets/icons/Brand/marker.svg");
         std::fs::create_dir_all(icon_path.parent().expect("icon directory"))
             .expect("create icon directory");
@@ -936,7 +936,7 @@ mod target_config_tests {
     #[test]
     fn reads_platform_minimums_from_the_nearest_project_config() {
         let project = TestProject::new("nexa-plugin-platform-minimums");
-        let entry = project.write_app("app Demo { body { Text(\"ready\") } }\n");
+        let entry = project.write_app("app Demo {  Text(\"ready\")  }\n");
         project.write_config("config { ios { minVersion: \"13.2\" } android { minSdk: 27 } }\n");
 
         assert_eq!(
@@ -948,7 +948,7 @@ mod target_config_tests {
     #[test]
     fn uses_the_same_defaults_as_the_project_generator_when_config_is_absent() {
         let project = TestProject::new("nexa-plugin-default-platform-minimums");
-        let entry = project.write_app("app Demo { body { Text(\"ready\") } }\n");
+        let entry = project.write_app("app Demo {  Text(\"ready\")  }\n");
         assert_eq!(
             project_target_minimums(&entry).expect("default targets"),
             ("16.0".to_owned(), 23)
@@ -967,7 +967,7 @@ mod plugin_analyzer_tests {
     #[test]
     fn invokes_plugin_analyzers_once_and_routes_targeted_diagnostics() {
         let project = TestProject::new("nexa-plugin-analyzer-project");
-        let source = "plugin \"./analyzer\" as Analyzer\napp Demo {\n    state value = 1\n    body { Text(\"ready\") }\n}\n";
+        let source = "plugin \"./analyzer\" as Analyzer\napp Demo {\n    state value = 1\n     Text(\"ready\") \n}\n";
         let entry = project.write_app(source);
         let package = project.join("analyzer");
         fs::create_dir_all(&package).expect("plugin package directory");
@@ -1036,7 +1036,7 @@ mod plugin_host_capability_tests {
     fn network_host_capability_is_carried_from_plugin_manifest() {
         let project = TestProject::new("nexa-plugin-network-host-capability");
         let entry = project.write_app(
-            "plugin \"./network-plugin\" as NetworkPlugin\napp Demo { body { Text(\"ready\") } }\n",
+            "plugin \"./network-plugin\" as NetworkPlugin\napp Demo {  Text(\"ready\")  }\n",
         );
         let package = project.join("network-plugin");
         fs::create_dir_all(&package).expect("plugin package directory");
@@ -1234,8 +1234,7 @@ fn load_file(
                     .map(|path| declared_path.join(path).display().to_string());
                 plugin.android_jni_initialize = manifest.android.jni_initialize.clone();
                 plugin.ios_app_resources_from = manifest.ios.app_resources_from.clone();
-                plugin.android_app_resources_from =
-                    manifest.android.app_resources_from.clone();
+                plugin.android_app_resources_from = manifest.android.app_resources_from.clone();
                 plugin.cpp_sources =
                     resolve_manifest_sources(&declared_path, &manifest.cpp.sources);
                 plugin.cpp_headers =
@@ -1608,12 +1607,11 @@ mod import_diagnostic_tests {
     #[test]
     fn unresolved_import_reports_requested_path_and_nearby_source_file() {
         let project = TestProject::new("nexa-import-suggestion");
-        let entry = project.write_app(
-            "import \"screens/OrderDetial.nx\"\napp Demo { body { Text(\"ready\") } }\n",
-        );
+        let entry = project
+            .write_app("import \"screens/OrderDetial.nx\"\napp Demo {  Text(\"ready\")  }\n");
         project.write(
             "screens/OrderDetail.nx",
-            "screen OrderDetail { body { Text(\"order\") } }\n",
+            "screen OrderDetail {  Text(\"order\")  }\n",
         );
 
         let error = match compile_file_with_warnings_for_targets(&entry, &[Target::Swift]) {

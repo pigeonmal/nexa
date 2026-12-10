@@ -455,13 +455,13 @@ fn lower_component(
     if body.iter().any(super::contains_status_bar) {
         return Err(CompileError::new(
             declaration.span,
-            "StatusBar is only allowed at the app body's top level",
+            "StatusBar is only allowed at the top level of the app block",
         ));
     }
     if body.iter().any(super::contains_direction) {
         return Err(CompileError::new(
             declaration.span,
-            "Direction is only allowed at the app body's top level",
+            "Direction is only allowed at the top level of the app block",
         ));
     }
     if body.iter().any(super::contains_on_active)
@@ -470,7 +470,7 @@ fn lower_component(
     {
         return Err(CompileError::new(
             declaration.span,
-            "app lifecycle events are only allowed at the app body's top level",
+            "app lifecycle events are only allowed at the top level of the app block",
         ));
     }
     super::reject_screen_only_nodes(&body, declaration.span, "component")?;

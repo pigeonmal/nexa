@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn emits_delta_encoded_keywords_types_components_and_state_writes() {
-        let source = "app Counter {\n state count: Int32 = 0\n body { Text(count) }\n}\n";
+        let source = "app Counter {\n state count: Int32 = 0\n  Text(count) \n}\n";
         let (types, modifiers, data) = semantic_tokens(source);
         assert!(types.contains(&"class"));
         assert!(types.contains(&"keyword"));
@@ -378,8 +378,7 @@ mod tests {
     #[test]
     fn regex_literals_are_highlighted_as_string_literals() {
         let literal = "/order-[0-9]+/i";
-        let source =
-            format!("app Orders {{ state matcher: Regex = {literal} body {{ Text(\"ready\") }} }}");
+        let source = format!("app Orders {{ state matcher: Regex = {literal}  Text(\"ready\")  }}");
         let (_, _, data) = semantic_tokens(&source);
         assert!(
             data.as_chunks::<5>()

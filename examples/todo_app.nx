@@ -1,12 +1,10 @@
 component TaskRow(title: String, isDone: Bool) {
-    body {
-        Row(gap: 12) {
-            Text(title)
-            if isDone {
-                Text("(Completed)")
-            } else {
-                Text("(Pending)")
-            }
+    Row(gap: 12) {
+        Text(title)
+        if isDone {
+            Text("(Completed)")
+        } else {
+            Text("(Pending)")
         }
     }
 }
@@ -21,21 +19,19 @@ app TodoApp {
     state newTitle: String = ""
     state activeCount: Int32 = 0
 
-    body {
-        Column(gap: 16) {
-            Text("Nexa Task Manager")
+    Column(gap: 16) {
+        Text("Nexa Task Manager")
 
-            Row(gap: 8) {
-                TextInput(value: newTitle, placeholder: "Enter task name...")
-                Button("Add Task") {
-                    activeCount = activeCount + 1
-                    newTitle = ""
-                }
+        Row(gap: 8) {
+            TextInput(value: newTitle, placeholder: "Enter task name...")
+            Button("Add Task") {
+                activeCount = activeCount + 1
+                newTitle = ""
             }
-
-            TaskRow(title: "Build Nexa Core", isDone: true)
-            TaskRow(title: "Write Documentation", isDone: false)
-            TaskRow(title: "Ship VS Code Extension", isDone: true)
         }
+
+        TaskRow(title: "Build Nexa Core", isDone: true)
+        TaskRow(title: "Write Documentation", isDone: false)
+        TaskRow(title: "Ship VS Code Extension", isDone: true)
     }
 }

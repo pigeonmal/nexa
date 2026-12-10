@@ -13,6 +13,8 @@ fn scaffold_writes_valid_source_and_default_config() {
 
     let source = fs::read_to_string(root.join("App.nx")).expect("scaffold source");
     nexa_syntax::parse_program(&source).expect("scaffold app is valid");
+    assert!(source.contains("\n    Column(gap: 16)"));
+    assert!(!source.contains("body {"));
     assert!(source.contains("Text(\"Count: $count\")"));
     assert!(!source.contains("${count}"));
     let config = fs::read_to_string(root.join("nexa.config.nx")).expect("scaffold config");
