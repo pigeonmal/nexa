@@ -15,6 +15,7 @@ pub(crate) mod appearance;
 pub(crate) mod assets;
 pub(crate) mod bottom_bar;
 pub(crate) mod bottom_sheet;
+pub(crate) mod canvas;
 pub(crate) mod conditional;
 pub(crate) mod content_unavailable;
 pub(crate) mod controls;

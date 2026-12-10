@@ -1203,6 +1203,7 @@ impl<'a> HeadlessRuntime<'a> {
                 | Node::Spacer { .. }
                 | Node::Divider { .. }
                 | Node::Shape { .. }
+                | Node::Canvas { .. }
                 | Node::ProgressBar { .. }
                 | Node::ProgressRing { .. } => {}
                 Node::NativeComponentCall {
@@ -1291,6 +1292,7 @@ fn node_name(node: &Node) -> &'static str {
         Node::OnBackground { .. } => "OnBackground",
         Node::NavigationTitle(_) => "NavigationTitle",
         Node::SharedTransition { .. } => "SharedTransition",
+        Node::Canvas { .. } => "Canvas",
         Node::Layout { .. }
         | Node::ScrollView { .. }
         | Node::ViewInsets { .. }

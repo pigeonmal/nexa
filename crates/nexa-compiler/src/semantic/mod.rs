@@ -206,6 +206,7 @@ fn validate_widget_body(nodes: &[Node], span: nexa_diagnostics::Span) -> Result<
                     }
                 }
                 Node::Spacer { .. } | Node::Divider { .. } | Node::Shape { .. } => {}
+                Node::Canvas { .. } => return Err(unsupported("Canvas", span)),
                 Node::SelectionScope { children, .. } => visit(children, span)?,
                 Node::SystemIcon { icon, .. } => {
                     if icon.android_widget_drawable().is_none() {

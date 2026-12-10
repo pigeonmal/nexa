@@ -197,6 +197,8 @@ pub struct UiFacts {
     /// Android's optional Material 3 wavy progress-bar API is reachable.
     pub progress_bar_android_wave: bool,
     pub progress_ring_present: bool,
+    /// Immediate-mode native canvas drawing is used in generated UI.
+    pub canvas: bool,
     /// Android's optional Material 3 wavy circular indicator API is reachable.
     pub progress_ring_android_wave: bool,
     pub segmented_control_present: bool,
@@ -1317,6 +1319,27 @@ fn observe_node(
             ui.style.dynamic_color |= matches!(fill, crate::ColorExpression::Dynamic(_));
             if let Some(animation) = animation {
                 observe_animation(*animation, &mut ui.style);
+            }
+        }
+        Node::Canvas { style, draws, .. } => {
+            observe_style(style, &mut ui.style);
+            ui.canvas = true;
+            for draw in draws {
+                let colors: Vec<&crate::ColorExpression> = match draw {
+                    crate::CanvasDraw::Circle { fill, stroke, .. }
+                    | crate::CanvasDraw::Rectangle { fill, stroke, .. }
+                    | crate::CanvasDraw::Path { fill, stroke, .. } => {
+                        std::iter::once(fill).chain(stroke.iter()).collect()
+                    }
+                    crate::CanvasDraw::Line { color, .. } => vec![color],
+                };
+                ui.style.dynamic_color |= colors.iter().any(|color| color_is_dynamic(color));
+                scope_of(ui, scope).adaptive_background |= colors.iter().any(|color| {
+                    matches!(
+                        color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    )
+                });
             }
         }
         Node::Button {

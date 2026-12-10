@@ -28,6 +28,11 @@ fn kotlin_spacing(value: &NumberExpression) -> String {
 pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
     imports.add(true, "androidx.compose.ui.layout.layout");
     let uses_linear_gradient = features.facts.ui.linear_gradient;
+    let uses_canvas = features.facts.ui.canvas;
+    imports.add(
+        uses_canvas,
+        "androidx.compose.ui.graphics.drawscope.withTransform",
+    );
     let uses_safe_area = features.uses_safe_area_inset || features.uses_safe_area_endpoint;
     imports.add(
         uses_safe_area || features.uses_keyboard_aware || features.uses_form,

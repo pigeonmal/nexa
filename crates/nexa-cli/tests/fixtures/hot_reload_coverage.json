@@ -337,6 +337,28 @@
         "android": "covered"
       }
     ],
+    "CanvasDraw": [
+      {
+        "name": "Circle",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Rectangle",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Line",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Path",
+        "ios": "covered",
+        "android": "covered"
+      }
+    ],
     "ButtonSize": [
       {
         "name": "Small",
@@ -372,6 +394,33 @@
       },
       {
         "name": "Plain",
+        "ios": "covered",
+        "android": "covered"
+      }
+    ],
+    "CanvasPathCommand": [
+      {
+        "name": "MoveTo",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "LineTo",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "QuadraticTo",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "CubicTo",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Close",
         "ios": "covered",
         "android": "covered"
       }
@@ -1381,6 +1430,11 @@
       },
       {
         "name": "Shape",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Canvas",
         "ios": "covered",
         "android": "covered"
       },

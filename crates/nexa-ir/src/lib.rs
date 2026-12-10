@@ -881,6 +881,80 @@ pub struct ProgressRingStyle {
     pub android_wave: Option<BoolExpression>,
 }
 
+/// A typed drawing command inside a native canvas. Coordinates and widths use
+/// logical points/dp so the same source has matching geometry on both targets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CanvasDraw {
+    Circle {
+        center_x: NumberExpression,
+        center_y: NumberExpression,
+        radius: NumberExpression,
+        fill: ColorExpression,
+        #[serde(default)]
+        stroke: Option<ColorExpression>,
+        #[serde(default)]
+        stroke_width: Option<NumberExpression>,
+    },
+    Rectangle {
+        x: NumberExpression,
+        y: NumberExpression,
+        width: NumberExpression,
+        height: NumberExpression,
+        #[serde(default)]
+        corner_radius: Option<NumberExpression>,
+        fill: ColorExpression,
+        #[serde(default)]
+        stroke: Option<ColorExpression>,
+        #[serde(default)]
+        stroke_width: Option<NumberExpression>,
+    },
+    Line {
+        start_x: NumberExpression,
+        start_y: NumberExpression,
+        end_x: NumberExpression,
+        end_y: NumberExpression,
+        color: ColorExpression,
+        width: NumberExpression,
+    },
+    Path {
+        commands: Vec<CanvasPathCommand>,
+        fill: ColorExpression,
+        #[serde(default)]
+        stroke: Option<ColorExpression>,
+        #[serde(default)]
+        stroke_width: Option<NumberExpression>,
+    },
+}
+
+/// A path segment. Keeping commands typed avoids runtime string parsing and
+/// lets both code generators emit native path construction directly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CanvasPathCommand {
+    MoveTo {
+        x: NumberExpression,
+        y: NumberExpression,
+    },
+    LineTo {
+        x: NumberExpression,
+        y: NumberExpression,
+    },
+    QuadraticTo {
+        control_x: NumberExpression,
+        control_y: NumberExpression,
+        x: NumberExpression,
+        y: NumberExpression,
+    },
+    CubicTo {
+        control1_x: NumberExpression,
+        control1_y: NumberExpression,
+        control2_x: NumberExpression,
+        control2_y: NumberExpression,
+        x: NumberExpression,
+        y: NumberExpression,
+    },
+    Close,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Node {
     /// Adds explicit per-edge padding inside and margin outside a view.
@@ -1033,6 +1107,15 @@ pub enum Node {
         measurement: ShapeMeasurement,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         animation: Option<AnimationSpec>,
+    },
+    /// Immediate-mode native drawing surface with typed, ordered commands.
+    Canvas {
+        style: ViewStyle,
+        #[serde(default)]
+        coordinate_width: Option<NumberExpression>,
+        #[serde(default)]
+        coordinate_height: Option<NumberExpression>,
+        draws: Vec<CanvasDraw>,
     },
     Button {
         label: Expr,

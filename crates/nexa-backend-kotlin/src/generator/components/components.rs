@@ -10,6 +10,7 @@ use crate::generator::{
     keyboard, layout, links, lists, navigation, refresh, system_icons, utils::indent,
 };
 
+use super::canvas;
 use super::conditional;
 use super::{RenderScope, adaptive_layout, appearance};
 use crate::generator::components::scroll_view;
@@ -391,6 +392,19 @@ pub(crate) fn render_node_with_linear_parent(
                 measurement: *measurement,
             },
             *animation,
+            depth,
+            out,
+        ),
+        Node::Canvas {
+            style,
+            coordinate_width,
+            coordinate_height,
+            draws,
+        } => canvas::render(
+            style,
+            coordinate_width.as_ref(),
+            coordinate_height.as_ref(),
+            draws,
             depth,
             out,
         ),

@@ -60,6 +60,18 @@ app RenderParityCatalog {
                             Shape(shape: Capsule, width: 28, height: 4, fill: "#E11D48")
                             Shape(shape: Circle, width: 8, height: 8, fill: "#2563EB")
                             Shape(shape: Rounded(3), width: 16, height: 8, fill: "#7C3AED")
+                            Canvas(width: 160, height: 100, coordinateWidth: 160, coordinateHeight: 100, background: "#0F172A", padding: 4, margin: 2, accessibilityLabel: "Weekly activity chart", accessibilityHint: "Shows activity by day", accessibilityValue: "Five of seven days complete", accessibilityRole: Image) {
+                                Circle(centerX: 16, centerY: 16, radius: 5, fill: "#2563EB", stroke: "#FFFFFF", strokeWidth: 1)
+                                Rectangle(x: 28, y: 12, width: 40, height: 18, cornerRadius: 4, fill: "#16A34A", stroke: "#14532D", strokeWidth: 1)
+                                Line(startX: 4, startY: 48, endX: 152, endY: 48, color: "#CBD5E1", width: 2)
+                                Path(fill: "#DBEAFE", stroke: "#1D4ED8", strokeWidth: 2) {
+                                    MoveTo(x: 4, y: 84)
+                                    LineTo(x: 28, y: 60)
+                                    QuadraticTo(controlX: 48, controlY: 84, x: 72, y: 64)
+                                    CubicTo(control1X: 96, control1Y: 42, control2X: 120, control2Y: 84, x: 152, y: 58)
+                                    ClosePath()
+                                }
+                            }
                             Spacer(width: 8, height: 8)
                             Row {
                                 Text("Flexible row")

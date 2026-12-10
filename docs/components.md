@@ -162,6 +162,93 @@ app DeliveryStatusDot {
 }
 ```
 
+### Canvas
+
+Use `Canvas` for charts, diagrams, maps, custom controls, and other vector artwork that should draw through one native surface. Its child commands are typed Nexa components, lowered to SwiftUI `Canvas` and Jetpack Compose `Canvas`; they do not create one native view per shape.
+
+```nx
+app WeeklyActivityChart {
+    state completion: Float64 = 0.72
+
+    body {
+        Canvas(width: 320, height: 184, coordinateWidth: 100, coordinateHeight: 58, background: "#F8FAFC", padding: 16) {
+            Line(startX: 4, startY: 48, endX: 96, endY: 48, color: "#CBD5E1")
+            Line(startX: 4, startY: 30, endX: 96, endY: 30, color: "#E2E8F0")
+            Path(fill: "#DBEAFE", stroke: "#2563EB", strokeWidth: 2) {
+                MoveTo(x: 4, y: 38)
+                CubicTo(control1X: 22, control1Y: 34, control2X: 28, control2Y: 12, x: 43, y: 20)
+                CubicTo(control1X: 58, control1Y: 30, control2X: 70, control2Y: 10, x: 96, y: 14)
+                LineTo(x: 96, y: 48)
+                LineTo(x: 4, y: 48)
+                ClosePath()
+            }
+            Rectangle(x: 4, y: 52, width: completion * 92, height: 3, cornerRadius: 1.5, fill: "#16A34A")
+            Circle(centerX: 4 + completion * 92, centerY: 53.5, radius: 3, fill: "#15803D")
+        }
+    }
+}
+```
+
+`width` and `height` size the native surface using the shared `Dimension` rules (points on iOS and dp on Android). Coordinates and widths use floating-point logical units. Without a coordinate size, values are measured directly in those units. When both coordinate dimensions are set, each axis scales independently to the surface bounds, so non-matching aspect ratios stretch the drawing. `background` is optional; the default is transparent.
+
+<!-- nexadoc:begin CANVAS_PARAMETERS -->
+| Component | Argument | Type | Default | Behavior |
+|---|---|---|---|---|
+| `Canvas` | `width` | `Dimension` | Required | Native surface width in points on iOS and dp on Android. |
+| `Canvas` | `height` | `Dimension` | Required | Native surface height in points on iOS and dp on Android. |
+| `Canvas` | `coordinateWidth` | `Float64` | Omitted | Logical drawing width; set together with `coordinateHeight` to scale the drawing to the surface. |
+| `Canvas` | `coordinateHeight` | `Float64` | Omitted | Logical drawing height; set together with `coordinateWidth`; each axis scales independently. |
+| `Canvas` | `background` | `Color` | Transparent | Optional surface background; dynamic expressions use a `String` hex color. |
+| `Canvas` | `padding` | `Number` or `Insets` | 0 on every edge | Insets the canvas content. |
+| `Canvas` | `margin` | `Number` or `Insets` | 0 on every edge | Adds space outside the canvas surface. |
+| `Canvas` | `accessibilityLabel` | `String` | Omitted | Accessible name; required when any other accessibility option is set. Literal labels must not be empty. |
+| `Canvas` | `accessibilityHint` | `String` | Omitted | Optional localized accessibility hint. |
+| `Canvas` | `accessibilityValue` | `String` | Omitted | Optional localized value announced by assistive technology. |
+| `Canvas` | `accessibilityRole` | `None`, `Button`, `Link`, `Header`, or `Image` | `None` | Optional accessibility role override. |
+| `Circle` | `centerX` | `Float64` | Required | Horizontal center coordinate; negative values are allowed. |
+| `Circle` | `centerY` | `Float64` | Required | Vertical center coordinate; negative values are allowed. |
+| `Circle` | `radius` | `Float64` | Required | Circle radius, clamped to zero or greater. |
+| `Circle` | `fill` | `Color` | Required | Interior color; static color or theme token, or a dynamic hex `String` expression. |
+| `Circle` | `stroke` | `Color` | Omitted | Optional outline color. |
+| `Circle` | `strokeWidth` | `Float64` | `1` with `stroke` | Outline width, clamped to zero or greater; ignored without `stroke`. |
+| `Rectangle` | `x` | `Float64` | Required | Left edge coordinate; negative values are allowed. |
+| `Rectangle` | `y` | `Float64` | Required | Top edge coordinate; negative values are allowed. |
+| `Rectangle` | `width` | `Float64` | Required | Rectangle width, clamped to zero or greater. |
+| `Rectangle` | `height` | `Float64` | Required | Rectangle height, clamped to zero or greater. |
+| `Rectangle` | `cornerRadius` | `Float64` | `0` | Rounded corner radius, clamped to zero or greater. |
+| `Rectangle` | `fill` | `Color` | Required | Interior color; static color or theme token, or a dynamic hex `String` expression. |
+| `Rectangle` | `stroke` | `Color` | Omitted | Optional outline color. |
+| `Rectangle` | `strokeWidth` | `Float64` | `1` with `stroke` | Outline width, clamped to zero or greater; ignored without `stroke`. |
+| `Line` | `startX` | `Float64` | Required | Horizontal start coordinate; negative values are allowed. |
+| `Line` | `startY` | `Float64` | Required | Vertical start coordinate; negative values are allowed. |
+| `Line` | `endX` | `Float64` | Required | Horizontal end coordinate; negative values are allowed. |
+| `Line` | `endY` | `Float64` | Required | Vertical end coordinate; negative values are allowed. |
+| `Line` | `color` | `Color` | Required | Stroke color; static color or theme token, or a dynamic hex `String` expression. |
+| `Line` | `width` | `Float64` | `1` | Stroke width, clamped to zero or greater. |
+| `Path` | `fill` | `Color` | Required | Interior color; open contours are implicitly closed for filling. |
+| `Path` | `stroke` | `Color` | Omitted | Optional outline color. |
+| `Path` | `strokeWidth` | `Float64` | `1` with `stroke` | Outline width, clamped to zero or greater; ignored without `stroke`. |
+| `MoveTo` | `x` | `Float64` | Required | Horizontal coordinate for the new contour start. |
+| `MoveTo` | `y` | `Float64` | Required | Vertical coordinate for the new contour start. |
+| `LineTo` | `x` | `Float64` | Required | Horizontal end coordinate for the line segment. |
+| `LineTo` | `y` | `Float64` | Required | Vertical end coordinate for the line segment. |
+| `QuadraticTo` | `controlX` | `Float64` | Required | Horizontal quadratic Bézier control point. |
+| `QuadraticTo` | `controlY` | `Float64` | Required | Vertical quadratic Bézier control point. |
+| `QuadraticTo` | `x` | `Float64` | Required | Horizontal end coordinate for the curve. |
+| `QuadraticTo` | `y` | `Float64` | Required | Vertical end coordinate for the curve. |
+| `CubicTo` | `control1X` | `Float64` | Required | Horizontal first cubic Bézier control point. |
+| `CubicTo` | `control1Y` | `Float64` | Required | Vertical first cubic Bézier control point. |
+| `CubicTo` | `control2X` | `Float64` | Required | Horizontal second cubic Bézier control point. |
+| `CubicTo` | `control2Y` | `Float64` | Required | Vertical second cubic Bézier control point. |
+| `CubicTo` | `x` | `Float64` | Required | Horizontal curve end coordinate. |
+| `CubicTo` | `y` | `Float64` | Required | Vertical curve end coordinate. |
+| `ClosePath` | `—` | — | — | Closes the current contour; another `MoveTo` is required before the next segment. |
+<!-- nexadoc:end CANVAS_PARAMETERS -->
+
+`Color` accepts a static color literal or theme color. Dynamic color expressions use a `String` expression that returns `#RGB`, `#RRGGBB`, or `#RRGGBBAA`. All positions, dimensions, and colors can be driven by state or function expressions. Commands draw in source order, so later commands appear over earlier ones. Draw commands have no child blocks or modifiers; only `Path` takes path commands as children. `Canvas` has no Canvas-specific dot modifiers and accepts the shared `.safeAreaInset(edge:) { ... }` modifier.
+
+The compiler lowers every operation to a typed IR command; generated apps do not parse path strings or build per-shape view trees. Compose remembers path geometry by its coordinate expressions, while SwiftUI builds geometry outside the `Canvas` drawing closure. Dynamic values update when their expressions change. Keep geometry in state or expressions and avoid rebuilding large path data every frame to reduce CPU work and temporary allocations. Both platforms paint directly through their native canvas APIs, with no retained bitmap cache or extra UI node per primitive.
+
 ### Spacer
 
 `Spacer()` expands along the parent axis in a `Row` or `Column`. The same rule applies when a plain `if` or `when` branch contributes just one spacer. Inside a `Stack`, a dimensionless spacer leaves the overlay at its content size. Give a spacer a fixed `width` or `height` to express a gap without an empty layout container. Dimensions use points on iOS and dp on Android.

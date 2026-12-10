@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyRow
@@ -1000,6 +1001,9 @@ private fun NexaDevNodeContent(
     val kind = node.keys().asSequence().firstOrNull() ?: return
     val fields = node.optJSONObject(kind) ?: JSONObject()
     when (kind) {
+        NexaDevNodeKind.CANVAS -> {
+            NexaDevRenderCanvasNode(fields, store, locals, scope, modifier)
+        }
         NexaDevNodeKind.SHARED_TRANSITION -> {
             val child = fields.optJSONObject("child") ?: return
             val id = store.stringify(store.evaluatePresented(fields.opt("id"), locals, scope))
@@ -2420,6 +2424,237 @@ private fun NexaDevRenderControlNode(
                     }
                 } else null,
             )
+        }
+    }
+}
+
+private sealed interface NexaDevCanvasDraw {
+    data class Circle(
+        val centerX: Float,
+        val centerY: Float,
+        val radius: Float,
+        val fill: Color,
+        val stroke: Color?,
+        val strokeWidth: Float,
+    ) : NexaDevCanvasDraw
+
+    data class Rectangle(
+        val x: Float,
+        val y: Float,
+        val width: Float,
+        val height: Float,
+        val cornerRadius: Float,
+        val fill: Color,
+        val stroke: Color?,
+        val strokeWidth: Float,
+    ) : NexaDevCanvasDraw
+
+    data class Line(
+        val startX: Float,
+        val startY: Float,
+        val endX: Float,
+        val endY: Float,
+        val color: Color,
+        val width: Float,
+    ) : NexaDevCanvasDraw
+
+    data class Path(
+        val commands: List<NexaDevCanvasPathCommand>,
+        val fill: Color,
+        val stroke: Color?,
+        val strokeWidth: Float,
+    ) : NexaDevCanvasDraw
+}
+
+private sealed interface NexaDevCanvasPathCommand {
+    data class Move(val x: Float, val y: Float) : NexaDevCanvasPathCommand
+    data class Line(val x: Float, val y: Float) : NexaDevCanvasPathCommand
+    data class Quadratic(
+        val controlX: Float,
+        val controlY: Float,
+        val x: Float,
+        val y: Float,
+    ) : NexaDevCanvasPathCommand
+    data class Cubic(
+        val control1X: Float,
+        val control1Y: Float,
+        val control2X: Float,
+        val control2Y: Float,
+        val x: Float,
+        val y: Float,
+    ) : NexaDevCanvasPathCommand
+    data object Close : NexaDevCanvasPathCommand
+}
+
+@Composable
+private fun NexaDevRenderCanvasNode(
+    fields: JSONObject,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+    initialModifier: Modifier,
+) {
+    val style = fields.optJSONObject("style") ?: JSONObject()
+    val modifier = nexaDevApplyViewStyleModifier(initialModifier, style, store, locals, scope)
+    val dark = isSystemInDarkTheme()
+    fun number(values: JSONObject, name: String, fallback: Float = 0f): Float =
+        nexaDevNumberExpression(values.opt(name), store, locals, scope) ?: fallback
+    fun color(raw: Any?): Color =
+        nexaDevColorExpression(raw, dark, store, locals, scope) ?: Color.Transparent
+    fun optionalColor(values: JSONObject): Color? =
+        if (values.isNull("stroke")) null else color(values.opt("stroke"))
+
+    val commands = fields.optJSONArray("draws") ?: JSONArray()
+    val draws = ArrayList<NexaDevCanvasDraw>(commands.length())
+    for (index in 0 until commands.length()) {
+        val tagged = commands.optJSONObject(index) ?: continue
+        val kind = tagged.keys().asSequence().firstOrNull() ?: continue
+        val values = tagged.optJSONObject(kind) ?: continue
+        when (kind) {
+            "Circle" -> draws += NexaDevCanvasDraw.Circle(
+                centerX = number(values, "center_x"),
+                centerY = number(values, "center_y"),
+                radius = number(values, "radius").coerceAtLeast(0f),
+                fill = color(values.opt("fill")),
+                stroke = optionalColor(values),
+                strokeWidth = number(values, "stroke_width", 1f).coerceAtLeast(0f),
+            )
+            "Rectangle" -> draws += NexaDevCanvasDraw.Rectangle(
+                x = number(values, "x"),
+                y = number(values, "y"),
+                width = number(values, "width").coerceAtLeast(0f),
+                height = number(values, "height").coerceAtLeast(0f),
+                cornerRadius = number(values, "corner_radius").coerceAtLeast(0f),
+                fill = color(values.opt("fill")),
+                stroke = optionalColor(values),
+                strokeWidth = number(values, "stroke_width", 1f).coerceAtLeast(0f),
+            )
+            "Line" -> draws += NexaDevCanvasDraw.Line(
+                startX = number(values, "start_x"),
+                startY = number(values, "start_y"),
+                endX = number(values, "end_x"),
+                endY = number(values, "end_y"),
+                color = color(values.opt("color")),
+                width = number(values, "width", 1f).coerceAtLeast(0f),
+            )
+            "Path" -> {
+                val rawPath = values.optJSONArray("commands") ?: JSONArray()
+                val pathCommands = ArrayList<NexaDevCanvasPathCommand>(rawPath.length())
+                for (commandIndex in 0 until rawPath.length()) {
+                    val rawCommand = rawPath.opt(commandIndex)
+                    if (rawCommand == "Close") {
+                        pathCommands += NexaDevCanvasPathCommand.Close
+                        continue
+                    }
+                    val command = rawCommand as? JSONObject ?: continue
+                    val commandKind = command.keys().asSequence().firstOrNull() ?: continue
+                    val commandFields = command.optJSONObject(commandKind) ?: continue
+                    fun point(name: String): Float = number(commandFields, name)
+                    when (commandKind) {
+                        "MoveTo" -> pathCommands += NexaDevCanvasPathCommand.Move(point("x"), point("y"))
+                        "LineTo" -> pathCommands += NexaDevCanvasPathCommand.Line(point("x"), point("y"))
+                        "QuadraticTo" -> pathCommands += NexaDevCanvasPathCommand.Quadratic(
+                            point("control_x"), point("control_y"), point("x"), point("y"),
+                        )
+                        "CubicTo" -> pathCommands += NexaDevCanvasPathCommand.Cubic(
+                            point("control1_x"), point("control1_y"), point("control2_x"),
+                            point("control2_y"), point("x"), point("y"),
+                        )
+                    }
+                }
+                draws += NexaDevCanvasDraw.Path(
+                    commands = pathCommands,
+                    fill = color(values.opt("fill")),
+                    stroke = optionalColor(values),
+                    strokeWidth = number(values, "stroke_width", 1f).coerceAtLeast(0f),
+                )
+            }
+        }
+    }
+    val pathCommands = draws.mapNotNull { (it as? NexaDevCanvasDraw.Path)?.commands }
+    val preparedPaths: List<androidx.compose.ui.graphics.Path?> =
+        androidx.compose.runtime.remember(pathCommands) {
+            pathCommands.map { commandsForPath ->
+                androidx.compose.ui.graphics.Path().apply {
+                    commandsForPath.forEach { command ->
+                        when (command) {
+                            is NexaDevCanvasPathCommand.Move -> moveTo(command.x, command.y)
+                            is NexaDevCanvasPathCommand.Line -> lineTo(command.x, command.y)
+                            is NexaDevCanvasPathCommand.Quadratic -> quadraticTo(
+                                command.controlX, command.controlY, command.x, command.y,
+                            )
+                            is NexaDevCanvasPathCommand.Cubic -> cubicTo(
+                                command.control1X, command.control1Y, command.control2X,
+                                command.control2Y, command.x, command.y,
+                            )
+                            NexaDevCanvasPathCommand.Close -> close()
+                        }
+                    }
+                }
+            }
+        }
+    val coordinateWidth = nexaDevNumberExpression(fields.opt("coordinate_width"), store, locals, scope)
+    val coordinateHeight = nexaDevNumberExpression(fields.opt("coordinate_height"), store, locals, scope)
+    androidx.compose.foundation.Canvas(modifier = modifier) {
+        withTransform({
+            scale(density, density, androidx.compose.ui.geometry.Offset.Zero)
+            if (coordinateWidth != null && coordinateHeight != null) {
+                scale(
+                    size.width / (coordinateWidth * density).coerceAtLeast(0.000001f),
+                    size.height / (coordinateHeight * density).coerceAtLeast(0.000001f),
+                    androidx.compose.ui.geometry.Offset.Zero,
+                )
+            }
+        }) {
+            var pathIndex = 0
+            draws.forEach { draw ->
+                when (draw) {
+                    is NexaDevCanvasDraw.Circle -> {
+                        val center = androidx.compose.ui.geometry.Offset(draw.centerX, draw.centerY)
+                        drawCircle(draw.fill, draw.radius, center)
+                        draw.stroke?.let {
+                            drawCircle(
+                                it,
+                                draw.radius,
+                                center,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(draw.strokeWidth),
+                            )
+                        }
+                    }
+                    is NexaDevCanvasDraw.Rectangle -> {
+                        val topLeft = androidx.compose.ui.geometry.Offset(draw.x, draw.y)
+                        val size = androidx.compose.ui.geometry.Size(draw.width, draw.height)
+                        val corner = androidx.compose.ui.geometry.CornerRadius(draw.cornerRadius)
+                        drawRoundRect(draw.fill, topLeft, size, corner)
+                        draw.stroke?.let {
+                            drawRoundRect(
+                                it,
+                                topLeft,
+                                size,
+                                corner,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(draw.strokeWidth),
+                            )
+                        }
+                    }
+                    is NexaDevCanvasDraw.Line -> drawLine(
+                        draw.color,
+                        androidx.compose.ui.geometry.Offset(draw.startX, draw.startY),
+                        androidx.compose.ui.geometry.Offset(draw.endX, draw.endY),
+                        draw.width,
+                    )
+                    is NexaDevCanvasDraw.Path -> {
+                        val path = preparedPaths[pathIndex++] ?: return@forEach
+                        drawPath(path, draw.fill)
+                        draw.stroke?.let {
+                            drawPath(
+                                path,
+                                it,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(draw.strokeWidth),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

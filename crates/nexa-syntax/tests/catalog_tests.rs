@@ -312,6 +312,60 @@ fn segmented_control_parameter_table_matches_the_catalog() {
 }
 
 #[test]
+fn canvas_parameter_table_matches_the_catalog() {
+    let expected_components = [
+        "Canvas",
+        "Circle",
+        "Rectangle",
+        "Line",
+        "Path",
+        "MoveTo",
+        "LineTo",
+        "QuadraticTo",
+        "CubicTo",
+        "ClosePath",
+    ];
+    let documented_components = catalog::CANVAS_PARAMETER_DOCS
+        .iter()
+        .map(|(component, _, _, _, _)| *component)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        documented_components,
+        expected_components.into_iter().collect()
+    );
+
+    for component in expected_components {
+        let schema = catalog::component_schema(component).expect("Canvas DSL component schema");
+        let documented_arguments = catalog::CANVAS_PARAMETER_DOCS
+            .iter()
+            .filter(|(name, argument, _, _, _)| *name == component && *argument != "—")
+            .map(|(_, argument, _, _, _)| *argument)
+            .collect::<Vec<_>>();
+        if component == "Canvas" {
+            let accepted = catalog::schema_option_names(schema);
+            assert_eq!(accepted, documented_arguments);
+        } else {
+            assert_eq!(
+                schema
+                    .arguments
+                    .iter()
+                    .map(|argument| argument.name)
+                    .collect::<Vec<_>>(),
+                documented_arguments,
+                "Canvas argument docs differ from `{component}` schema"
+            );
+        }
+    }
+
+    nexa_testkit::assert_region(
+        &workspace_path("../../docs/components.md"),
+        "CANVAS_PARAMETERS",
+        &catalog::render_canvas_parameter_table(),
+        "docs/components.md",
+    );
+}
+
+#[test]
 fn slider_parameter_and_event_tables_match_the_catalog() {
     let schema = catalog::component_schema("Slider").expect("Slider schema");
     let argument_names: Vec<&str> = schema

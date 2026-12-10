@@ -825,6 +825,21 @@ pub fn walk_ir(
                     walk_property(number, visit_expression);
                 }
             }
+            Node::Canvas {
+                style,
+                coordinate_width,
+                coordinate_height,
+                draws,
+            } => {
+                walk_view_style_expressions(style, visit_expression);
+                for dimension in [coordinate_width.as_ref(), coordinate_height.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    walk_property(dimension, visit_expression);
+                }
+                walk_canvas_draw_expressions(draws, visit_expression);
+            }
             Node::Divider { color, thickness } => {
                 walk_property(color, visit_expression);
                 walk_property(thickness, visit_expression);
@@ -1329,6 +1344,236 @@ fn visit_property<T, V: IrVisitor>(value: &crate::PropertyValue<T>, visitor: &mu
 
 fn walk_color_expression(color: &crate::ColorExpression, visit: &mut impl FnMut(&Expr)) {
     walk_property(color, visit);
+}
+
+fn walk_canvas_draw_expressions(draws: &[crate::CanvasDraw], visit: &mut impl FnMut(&Expr)) {
+    fn number(value: &crate::NumberExpression, visit: &mut impl FnMut(&Expr)) {
+        walk_property(value, visit);
+    }
+    fn color(value: &crate::ColorExpression, visit: &mut impl FnMut(&Expr)) {
+        walk_property(value, visit);
+    }
+    for draw in draws {
+        match draw {
+            crate::CanvasDraw::Circle {
+                center_x,
+                center_y,
+                radius,
+                fill,
+                stroke,
+                stroke_width,
+            } => {
+                for value in [center_x, center_y, radius] {
+                    number(value, visit);
+                }
+                color(fill, visit);
+                if let Some(value) = stroke {
+                    color(value, visit);
+                }
+                if let Some(value) = stroke_width {
+                    number(value, visit);
+                }
+            }
+            crate::CanvasDraw::Rectangle {
+                x,
+                y,
+                width,
+                height,
+                corner_radius,
+                fill,
+                stroke,
+                stroke_width,
+            } => {
+                for value in [x, y, width, height] {
+                    number(value, visit);
+                }
+                if let Some(value) = corner_radius {
+                    number(value, visit);
+                }
+                color(fill, visit);
+                if let Some(value) = stroke {
+                    color(value, visit);
+                }
+                if let Some(value) = stroke_width {
+                    number(value, visit);
+                }
+            }
+            crate::CanvasDraw::Line {
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                color: line_color,
+                width,
+            } => {
+                for value in [start_x, start_y, end_x, end_y, width] {
+                    number(value, visit);
+                }
+                color(line_color, visit);
+            }
+            crate::CanvasDraw::Path {
+                commands,
+                fill,
+                stroke,
+                stroke_width,
+            } => {
+                color(fill, visit);
+                if let Some(value) = stroke {
+                    color(value, visit);
+                }
+                if let Some(value) = stroke_width {
+                    number(value, visit);
+                }
+                for command in commands {
+                    match command {
+                        crate::CanvasPathCommand::MoveTo { x, y }
+                        | crate::CanvasPathCommand::LineTo { x, y } => {
+                            number(x, visit);
+                            number(y, visit);
+                        }
+                        crate::CanvasPathCommand::QuadraticTo {
+                            control_x,
+                            control_y,
+                            x,
+                            y,
+                        } => {
+                            for value in [control_x, control_y, x, y] {
+                                number(value, visit);
+                            }
+                        }
+                        crate::CanvasPathCommand::CubicTo {
+                            control1_x,
+                            control1_y,
+                            control2_x,
+                            control2_y,
+                            x,
+                            y,
+                        } => {
+                            for value in [control1_x, control1_y, control2_x, control2_y, x, y] {
+                                number(value, visit);
+                            }
+                        }
+                        crate::CanvasPathCommand::Close => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn visit_canvas_draw_expressions<V: IrVisitor>(draws: &[crate::CanvasDraw], visitor: &mut V) {
+    fn number<V: IrVisitor>(value: &crate::NumberExpression, visitor: &mut V) {
+        visit_property(value, visitor);
+    }
+    fn color<V: IrVisitor>(value: &crate::ColorExpression, visitor: &mut V) {
+        visit_property(value, visitor);
+    }
+    for draw in draws {
+        match draw {
+            crate::CanvasDraw::Circle {
+                center_x,
+                center_y,
+                radius,
+                fill,
+                stroke,
+                stroke_width,
+            } => {
+                for value in [center_x, center_y, radius] {
+                    number(value, visitor);
+                }
+                color(fill, visitor);
+                if let Some(value) = stroke {
+                    color(value, visitor);
+                }
+                if let Some(value) = stroke_width {
+                    number(value, visitor);
+                }
+            }
+            crate::CanvasDraw::Rectangle {
+                x,
+                y,
+                width,
+                height,
+                corner_radius,
+                fill,
+                stroke,
+                stroke_width,
+            } => {
+                for value in [x, y, width, height] {
+                    number(value, visitor);
+                }
+                if let Some(value) = corner_radius {
+                    number(value, visitor);
+                }
+                color(fill, visitor);
+                if let Some(value) = stroke {
+                    color(value, visitor);
+                }
+                if let Some(value) = stroke_width {
+                    number(value, visitor);
+                }
+            }
+            crate::CanvasDraw::Line {
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                color: line_color,
+                width,
+            } => {
+                for value in [start_x, start_y, end_x, end_y, width] {
+                    number(value, visitor);
+                }
+                color(line_color, visitor);
+            }
+            crate::CanvasDraw::Path {
+                commands,
+                fill,
+                stroke,
+                stroke_width,
+            } => {
+                color(fill, visitor);
+                if let Some(value) = stroke {
+                    color(value, visitor);
+                }
+                if let Some(value) = stroke_width {
+                    number(value, visitor);
+                }
+                for command in commands {
+                    match command {
+                        crate::CanvasPathCommand::MoveTo { x, y }
+                        | crate::CanvasPathCommand::LineTo { x, y } => {
+                            number(x, visitor);
+                            number(y, visitor);
+                        }
+                        crate::CanvasPathCommand::QuadraticTo {
+                            control_x,
+                            control_y,
+                            x,
+                            y,
+                        } => {
+                            for value in [control_x, control_y, x, y] {
+                                number(value, visitor);
+                            }
+                        }
+                        crate::CanvasPathCommand::CubicTo {
+                            control1_x,
+                            control1_y,
+                            control2_x,
+                            control2_y,
+                            x,
+                            y,
+                        } => {
+                            for value in [control1_x, control1_y, control2_x, control2_y, x, y] {
+                                number(value, visitor);
+                            }
+                        }
+                        crate::CanvasPathCommand::Close => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn walk_view_style_expressions(style: &crate::ViewStyle, visit: &mut impl FnMut(&Expr)) {
@@ -2685,6 +2930,21 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
                 visit_property(number, visitor);
             }
         }
+        Node::Canvas {
+            style,
+            coordinate_width,
+            coordinate_height,
+            draws,
+        } => {
+            visit_view_style_expressions(style, visitor);
+            for dimension in [coordinate_width.as_ref(), coordinate_height.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                visit_property(dimension, visitor);
+            }
+            visit_canvas_draw_expressions(draws, visitor);
+        }
         Node::Divider { color, thickness } => {
             visit_property(color, visitor);
             visit_property(thickness, visitor);
@@ -3926,6 +4186,20 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             measurement,
             animation,
         }),
+        Node::Canvas {
+            style,
+            coordinate_width,
+            coordinate_height,
+            draws,
+        } => Some(Node::Canvas {
+            style: folder.fold_view_style(style),
+            coordinate_width: coordinate_width.map(|value| fold_number_expression(value, folder)),
+            coordinate_height: coordinate_height.map(|value| fold_number_expression(value, folder)),
+            draws: draws
+                .into_iter()
+                .map(|draw| fold_canvas_draw(draw, folder))
+                .collect(),
+        }),
         Node::Divider { color, thickness } => Some(Node::Divider {
             color: fold_color_expression(color, folder),
             thickness: fold_number_expression(thickness, folder),
@@ -4016,6 +4290,113 @@ fn fold_number_expression<F: IrFolder>(
         },
         other => crate::NumberExpression::Dynamic(Box::new(other)),
     })
+}
+
+fn fold_canvas_draw<F: IrFolder>(draw: crate::CanvasDraw, folder: &mut F) -> crate::CanvasDraw {
+    use crate::{CanvasDraw, CanvasPathCommand};
+    let number = |value, folder: &mut F| fold_number_expression(value, folder);
+    let color = |value, folder: &mut F| fold_color_expression(value, folder);
+    match draw {
+        CanvasDraw::Circle {
+            center_x,
+            center_y,
+            radius,
+            fill,
+            stroke,
+            stroke_width,
+        } => CanvasDraw::Circle {
+            center_x: number(center_x, folder),
+            center_y: number(center_y, folder),
+            radius: number(radius, folder),
+            fill: color(fill, folder),
+            stroke: stroke.map(|value| color(value, folder)),
+            stroke_width: stroke_width.map(|value| number(value, folder)),
+        },
+        CanvasDraw::Rectangle {
+            x,
+            y,
+            width,
+            height,
+            corner_radius,
+            fill,
+            stroke,
+            stroke_width,
+        } => CanvasDraw::Rectangle {
+            x: number(x, folder),
+            y: number(y, folder),
+            width: number(width, folder),
+            height: number(height, folder),
+            corner_radius: corner_radius.map(|value| number(value, folder)),
+            fill: color(fill, folder),
+            stroke: stroke.map(|value| color(value, folder)),
+            stroke_width: stroke_width.map(|value| number(value, folder)),
+        },
+        CanvasDraw::Line {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            color: line_color,
+            width,
+        } => CanvasDraw::Line {
+            start_x: number(start_x, folder),
+            start_y: number(start_y, folder),
+            end_x: number(end_x, folder),
+            end_y: number(end_y, folder),
+            color: color(line_color, folder),
+            width: number(width, folder),
+        },
+        CanvasDraw::Path {
+            commands,
+            fill,
+            stroke,
+            stroke_width,
+        } => CanvasDraw::Path {
+            commands: commands
+                .into_iter()
+                .map(|command| match command {
+                    CanvasPathCommand::MoveTo { x, y } => CanvasPathCommand::MoveTo {
+                        x: number(x, folder),
+                        y: number(y, folder),
+                    },
+                    CanvasPathCommand::LineTo { x, y } => CanvasPathCommand::LineTo {
+                        x: number(x, folder),
+                        y: number(y, folder),
+                    },
+                    CanvasPathCommand::QuadraticTo {
+                        control_x,
+                        control_y,
+                        x,
+                        y,
+                    } => CanvasPathCommand::QuadraticTo {
+                        control_x: number(control_x, folder),
+                        control_y: number(control_y, folder),
+                        x: number(x, folder),
+                        y: number(y, folder),
+                    },
+                    CanvasPathCommand::CubicTo {
+                        control1_x,
+                        control1_y,
+                        control2_x,
+                        control2_y,
+                        x,
+                        y,
+                    } => CanvasPathCommand::CubicTo {
+                        control1_x: number(control1_x, folder),
+                        control1_y: number(control1_y, folder),
+                        control2_x: number(control2_x, folder),
+                        control2_y: number(control2_y, folder),
+                        x: number(x, folder),
+                        y: number(y, folder),
+                    },
+                    CanvasPathCommand::Close => CanvasPathCommand::Close,
+                })
+                .collect(),
+            fill: color(fill, folder),
+            stroke: stroke.map(|value| color(value, folder)),
+            stroke_width: stroke_width.map(|value| number(value, folder)),
+        },
+    }
 }
 
 fn fold_f64_expression<F: IrFolder>(

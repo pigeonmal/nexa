@@ -2,6 +2,7 @@ mod app_bottom_bar;
 mod appearance;
 mod bottom_sheet;
 mod button;
+mod canvas;
 mod confirmation_dialog;
 mod content_unavailable;
 mod dialog;
@@ -31,14 +32,15 @@ use nexa_diagnostics::{CompileError, Span};
 use nexa_ir::walk::any_node;
 use nexa_ir::{
     AccessibilityRole, Action, AnimationSpec, AutofillType, BottomBarTab, ButtonShape, ButtonSize,
-    ButtonStyle, Capitalization, CollectionMutation, ColorExpression, DirectionConfig,
-    DirectionStyle, Expr, FastListMove, FastListRefresh, FastListSwipeActions, FastListSwipeEdge,
-    FontWeight, GradientDirection, HapticStyle, ImageScale, ImageSource, KeyboardDismissMode,
-    KeyboardType, LayoutKind, ListAxis, ListCommon, ListPlan, NativeComponentEventHandler, Node,
-    NumberExpression, NumberFlow, NumberFlowFormat, NumericType, PickerDateSelection,
-    PickerDateStyle, PickerDateType, ReturnKeyType, ScreenId, SectionedListCommon, StatusBarConfig,
-    StatusBarStyle, TaskExecutor as IrTaskExecutor, TextFontDesign, TextFontStyle, TextInputFont,
-    TextStyle, ToolbarPlacement, Type, ViewTransition as IrViewTransition, WhenCase,
+    ButtonStyle, CanvasDraw, CanvasPathCommand, Capitalization, CollectionMutation,
+    ColorExpression, DirectionConfig, DirectionStyle, Expr, FastListMove, FastListRefresh,
+    FastListSwipeActions, FastListSwipeEdge, FontWeight, GradientDirection, HapticStyle,
+    ImageScale, ImageSource, KeyboardDismissMode, KeyboardType, LayoutKind, ListAxis, ListCommon,
+    ListPlan, NativeComponentEventHandler, Node, NumberExpression, NumberFlow, NumberFlowFormat,
+    NumericType, PickerDateSelection, PickerDateStyle, PickerDateType, ReturnKeyType, ScreenId,
+    SectionedListCommon, StatusBarConfig, StatusBarStyle, TaskExecutor as IrTaskExecutor,
+    TextFontDesign, TextFontStyle, TextInputFont, TextStyle, ToolbarPlacement, Type,
+    ViewTransition as IrViewTransition, WhenCase,
     adaptive_layout::{LayoutEdge, SafeAreaInsetPlan, ScrollHeaderBehavior, ScrollHeaderPlan},
 };
 use nexa_syntax::{ast, catalog};
@@ -1194,6 +1196,28 @@ fn lower_node_raw(node: ast::Node, cx: &SemanticContext) -> Result<Node, Compile
         }
         ast::Node::ComponentInvocation(inv) if inv.name == "Shape" => {
             shapes::lower_shape_component(inv, cx)
+        }
+        ast::Node::ComponentInvocation(inv) if inv.name == "Canvas" => {
+            canvas::lower_canvas_component(inv, cx)
+        }
+        ast::Node::ComponentInvocation(inv)
+            if matches!(
+                inv.name.as_str(),
+                "Circle"
+                    | "Rectangle"
+                    | "Line"
+                    | "Path"
+                    | "MoveTo"
+                    | "LineTo"
+                    | "QuadraticTo"
+                    | "CubicTo"
+                    | "ClosePath"
+            ) =>
+        {
+            Err(CompileError::new(
+                inv.span,
+                format!("`{}` can only be used inside Canvas", inv.name),
+            ))
         }
         ast::Node::ComponentInvocation(inv) if inv.name == "Slider" => {
             slider::lower_slider_component(inv, cx)

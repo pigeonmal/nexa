@@ -2405,6 +2405,120 @@ struct NexaDevNodeList: View {
                 return renderShape(RoundedRectangle(cornerRadius: CGFloat(radius)))
             }
             return renderShape(Capsule())
+        case NexaDevNodeKind.canvas:
+            let style = fields["style"] as? [String: Any] ?? [:]
+            let draws = fields["draws"] as? [[String: Any]] ?? []
+            let coordinateWidth = nexaDevNumberExpression(fields["coordinate_width"], store: store, locals: locals, scope: scope)
+            let coordinateHeight = nexaDevNumberExpression(fields["coordinate_height"], store: store, locals: locals, scope: scope)
+            func number(_ values: [String: Any], _ name: String) -> CGFloat {
+                CGFloat(nexaDevNumberExpression(values[name], store: store, locals: locals, scope: scope) ?? 0)
+            }
+            func color(_ raw: Any?) -> Color {
+                nexaDevColorExpression(raw, isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) ?? .clear
+            }
+            func optionalColor(_ raw: Any?) -> Color? {
+                guard let raw, !(raw is NSNull) else { return nil }
+                return nexaDevColorExpression(raw, isDark: colorScheme == .dark, store: store, locals: locals, scope: scope)
+            }
+            func optionalNumber(_ values: [String: Any], _ name: String) -> CGFloat? {
+                guard let raw = values[name], !(raw is NSNull),
+                      let value = nexaDevNumberExpression(raw, store: store, locals: locals, scope: scope)
+                else { return nil }
+                return CGFloat(value.isFinite ? max(0, value) : 0)
+            }
+            var resolvedDraws: [(path: Path, fill: Color?, stroke: Color?, strokeWidth: CGFloat)] = []
+            for draw in draws {
+                guard let (kind, rawFields) = draw.first,
+                      let values = rawFields as? [String: Any]
+                else { continue }
+                switch kind {
+                case "Circle":
+                    let radius = max(0, number(values, "radius"))
+                    let centerX = number(values, "center_x")
+                    let centerY = number(values, "center_y")
+                    let rect = CGRect(x: centerX - radius, y: centerY - radius, width: radius * 2, height: radius * 2)
+                    resolvedDraws.append((
+                        Path(ellipseIn: rect), color(values["fill"]), optionalColor(values["stroke"]),
+                        optionalNumber(values, "stroke_width") ?? 1
+                    ))
+                case "Rectangle":
+                    let rect = CGRect(
+                        x: number(values, "x"),
+                        y: number(values, "y"),
+                        width: max(0, number(values, "width")),
+                        height: max(0, number(values, "height"))
+                    )
+                    let radius = max(0, number(values, "corner_radius"))
+                    let path = radius > 0 ? Path(roundedRect: rect, cornerRadius: radius) : Path(rect)
+                    resolvedDraws.append((
+                        path, color(values["fill"]), optionalColor(values["stroke"]),
+                        optionalNumber(values, "stroke_width") ?? 1
+                    ))
+                case "Line":
+                    var path = Path()
+                    path.move(to: CGPoint(x: number(values, "start_x"), y: number(values, "start_y")))
+                    path.addLine(to: CGPoint(x: number(values, "end_x"), y: number(values, "end_y")))
+                    resolvedDraws.append((
+                        path, nil, color(values["color"]), optionalNumber(values, "width") ?? 1
+                    ))
+                case "Path":
+                    var path = Path()
+                    let commands = values["commands"] as? [Any] ?? []
+                    for rawCommand in commands {
+                        if rawCommand as? String == "Close" {
+                            path.closeSubpath()
+                            continue
+                        }
+                        guard let command = rawCommand as? [String: Any],
+                              let (commandName, rawCommandFields) = command.first,
+                              let commandFields = rawCommandFields as? [String: Any]
+                        else { continue }
+                        switch commandName {
+                        case "MoveTo":
+                            path.move(to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")))
+                        case "LineTo":
+                            path.addLine(to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")))
+                        case "QuadraticTo":
+                            path.addQuadCurve(
+                                to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")),
+                                control: CGPoint(x: number(commandFields, "control_x"), y: number(commandFields, "control_y"))
+                            )
+                        case "CubicTo":
+                            path.addCurve(
+                                to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")),
+                                control1: CGPoint(x: number(commandFields, "control1_x"), y: number(commandFields, "control1_y")),
+                                control2: CGPoint(x: number(commandFields, "control2_x"), y: number(commandFields, "control2_y"))
+                            )
+                        default:
+                            break
+                        }
+                    }
+                    resolvedDraws.append((
+                        path, color(values["fill"]), optionalColor(values["stroke"]),
+                        optionalNumber(values, "stroke_width") ?? 1
+                    ))
+                default:
+                    break
+                }
+            }
+            let preparedDraws = resolvedDraws
+            let canvas = Canvas { context, size in
+                if let coordinateWidth, let coordinateHeight {
+                    context.scaleBy(
+                        x: size.width / max(coordinateWidth, 0.000001),
+                        y: size.height / max(coordinateHeight, 0.000001)
+                    )
+                }
+                for draw in preparedDraws {
+                    if let fill = draw.fill {
+                        context.fill(draw.path, with: .color(fill))
+                    }
+                    if let stroke = draw.stroke {
+                        context.stroke(draw.path, with: .color(stroke), lineWidth: draw.strokeWidth)
+                    }
+                }
+            }
+            return applyViewStyle(AnyView(canvas), style: style, locals: locals, scope: scope)
         case NexaDevNodeKind.content:
             guard let contentSlot else { return AnyView(EmptyView()) }
             return AnyView(NexaDevNodeList(

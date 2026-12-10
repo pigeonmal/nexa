@@ -51,6 +51,50 @@ Sections:
 
 ## Layout
 
+### `Canvas`
+
+Draws ordered vector primitives with the native SwiftUI or Compose canvas
+
+Signature: `Canvas(width, height, coordinateWidth:, coordinateHeight:, background:, padding:, margin:, accessibilityLabel:, accessibilityHint:, accessibilityValue:, accessibilityRole:) { ... }`
+
+Required options: `width`, `height`
+
+Optional options: `coordinateWidth`, `coordinateHeight`, `background`, `padding`, `margin`, `accessibilityLabel`, `accessibilityHint`, `accessibilityValue`, `accessibilityRole`
+
+Children: node block
+
+Modifiers: none
+
+Reference: components.md#canvas
+
+### `Circle`
+
+Draws a positioned circle inside Canvas
+
+Signature: `Circle(centerX, centerY, radius, fill, stroke:, strokeWidth:)`
+
+Required options: `centerX`, `centerY`, `radius`, `fill`
+
+Optional options: `stroke`, `strokeWidth`
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
+
+### `ClosePath`
+
+Closes the current Canvas path contour
+
+Signature: `ClosePath()` (parentheses optional)
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
+
 ### `Column`
 
 Vertical layout container with configurable gap, padding, margin, and native Marquee motion
@@ -82,6 +126,20 @@ Children: none
 Modifiers: none
 
 Reference: components.md#content-unavailable
+
+### `CubicTo`
+
+Adds a cubic Bézier segment to the current Canvas path
+
+Signature: `CubicTo(control1X, control1Y, control2X, control2Y, x, y)`
+
+Required options: `control1X`, `control1Y`, `control2X`, `control2Y`, `x`, `y`
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
 
 ### `Direction`
 
@@ -155,6 +213,96 @@ Children: node block
 Modifiers: none
 
 Reference: components.md#keyboardaware
+
+### `Line`
+
+Draws a stroked line segment inside Canvas
+
+Signature: `Line(startX, startY, endX, endY, color, width:)`
+
+Required options: `startX`, `startY`, `endX`, `endY`, `color`
+
+Optional options: `width`
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
+
+### `LineTo`
+
+Adds a straight segment to the current Canvas path
+
+Signature: `LineTo(x, y)`
+
+Required options: `x`, `y`
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
+
+### `MoveTo`
+
+Starts a new Canvas path contour at a point
+
+Signature: `MoveTo(x, y)`
+
+Required options: `x`, `y`
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
+
+### `Path`
+
+Draws a filled path assembled from typed line and Bézier commands inside Canvas
+
+Signature: `Path(fill, stroke:, strokeWidth:) { ... }`
+
+Required options: `fill`
+
+Optional options: `stroke`, `strokeWidth`
+
+Children: node block
+
+Modifiers: none
+
+Reference: components.md#canvas
+
+### `QuadraticTo`
+
+Adds a quadratic Bézier segment to the current Canvas path
+
+Signature: `QuadraticTo(controlX, controlY, x, y)`
+
+Required options: `controlX`, `controlY`, `x`, `y`
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
+
+### `Rectangle`
+
+Draws a positioned rectangle or rounded rectangle inside Canvas
+
+Signature: `Rectangle(x, y, width, height, cornerRadius:, fill, stroke:, strokeWidth:)`
+
+Required options: `x`, `y`, `width`, `height`, `fill`
+
+Optional options: `cornerRadius`, `stroke`, `strokeWidth`
+
+Children: none
+
+Modifiers: none
+
+Reference: components.md#canvas
 
 ### `Row`
 

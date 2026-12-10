@@ -6,6 +6,7 @@ use nexa_ir::{
 };
 
 use super::RenderScope;
+use super::canvas;
 use super::{adaptive_layout, conditional, content_unavailable, dialogs};
 use crate::generator::components::scroll_view;
 use crate::generator::components::split_view;
@@ -457,6 +458,19 @@ pub(crate) fn render_node(
                 ),
             );
         }
+        Node::Canvas {
+            style,
+            coordinate_width,
+            coordinate_height,
+            draws,
+        } => canvas::render(
+            style,
+            coordinate_width.as_ref(),
+            coordinate_height.as_ref(),
+            draws,
+            depth,
+            out,
+        ),
         Node::Button {
             label,
             accessibility_label,
