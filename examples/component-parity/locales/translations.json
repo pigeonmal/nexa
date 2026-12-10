@@ -1360,6 +1360,10 @@
       "comment": "Grouped rows with explanatory footer",
       "translations": {}
     },
+    "Five of seven days complete": {
+      "source": "Five of seven days complete",
+      "translations": {}
+    },
     "Fixed 180 × 56": {
       "source": "Fixed 180 × 56",
       "translations": {}
@@ -3730,6 +3734,10 @@
       "source": "Show zero padding",
       "translations": {}
     },
+    "Shows activity by day": {
+      "source": "Shows activity by day",
+      "translations": {}
+    },
     "Shows upload completion": {
       "source": "Shows upload completion",
       "translations": {}
@@ -4578,6 +4586,10 @@
     "Week": {
       "source": "Week",
       "comment": "Switch the visible date range",
+      "translations": {}
+    },
+    "Weekly activity chart": {
+      "source": "Weekly activity chart",
       "translations": {}
     },
     "Weekly plan": {

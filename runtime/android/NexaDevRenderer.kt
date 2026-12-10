@@ -2497,6 +2497,7 @@ private fun NexaDevRenderCanvasNode(
     val style = fields.optJSONObject("style") ?: JSONObject()
     val modifier = nexaDevApplyViewStyleModifier(initialModifier, style, store, locals, scope)
     val dark = isSystemInDarkTheme()
+    @Composable
     fun number(values: JSONObject, name: String, fallback: Float = 0f): Float =
         nexaDevNumberExpression(values.opt(name), store, locals, scope) ?: fallback
     fun color(raw: Any?): Color =
@@ -2549,6 +2550,7 @@ private fun NexaDevRenderCanvasNode(
                     val command = rawCommand as? JSONObject ?: continue
                     val commandKind = command.keys().asSequence().firstOrNull() ?: continue
                     val commandFields = command.optJSONObject(commandKind) ?: continue
+                    @Composable
                     fun point(name: String): Float = number(commandFields, name)
                     when (commandKind) {
                         "MoveTo" -> pathCommands += NexaDevCanvasPathCommand.Move(point("x"), point("y"))
@@ -2596,12 +2598,13 @@ private fun NexaDevRenderCanvasNode(
     val coordinateWidth = nexaDevNumberExpression(fields.opt("coordinate_width"), store, locals, scope)
     val coordinateHeight = nexaDevNumberExpression(fields.opt("coordinate_height"), store, locals, scope)
     androidx.compose.foundation.Canvas(modifier = modifier) {
+        val densityScale = density
         withTransform({
-            scale(density, density, androidx.compose.ui.geometry.Offset.Zero)
+            scale(densityScale, densityScale, androidx.compose.ui.geometry.Offset.Zero)
             if (coordinateWidth != null && coordinateHeight != null) {
                 scale(
-                    size.width / (coordinateWidth * density).coerceAtLeast(0.000001f),
-                    size.height / (coordinateHeight * density).coerceAtLeast(0.000001f),
+                    size.width / (coordinateWidth * densityScale).coerceAtLeast(0.000001f),
+                    size.height / (coordinateHeight * densityScale).coerceAtLeast(0.000001f),
                     androidx.compose.ui.geometry.Offset.Zero,
                 )
             }
