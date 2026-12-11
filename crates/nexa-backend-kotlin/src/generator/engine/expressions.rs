@@ -101,6 +101,17 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             format!("{reference_type}()")
         }
         Expr::String(value) => kotlin_string(value),
+        Expr::AdaptiveColor { light, dark } => format!(
+            "(if (androidx.compose.foundation.isSystemInDarkTheme()) \"#{:02X}{:02X}{:02X}{:02X}\" else \"#{:02X}{:02X}{:02X}{:02X}\")",
+            dark.red,
+            dark.green,
+            dark.blue,
+            dark.alpha,
+            light.red,
+            light.green,
+            light.blue,
+            light.alpha
+        ),
         Expr::Interpolation(parts) => {
             let mut value = String::from("\"");
             for part in parts {

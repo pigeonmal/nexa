@@ -1,8 +1,8 @@
 # Shared System Icon Catalog
 
-Nexa provides a unified semantic icon system. By using `Icons.system.<name>`, your application automatically resolves the appropriate platform-native icon at compile time:
-- **iOS**: Apple SF Symbols such as `house.fill` and `magnifyingglass`.
-- **Android**: Jetpack Compose Material Icons such as `Filled.Home` and `Filled.Search`.
+`Icons.system.<name>` resolves at compile time to a platform-native icon:
+- iOS: SF Symbols (for example `house.fill`, `magnifyingglass`).
+- Android: Compose Material Icons (for example `Filled.Home`, `Filled.Search`).
 
 The mapping table is maintained as the single source of truth in `crates/nexa-ir/src/system_icons.rs`.
 
@@ -12,7 +12,7 @@ The mapping table is maintained as the single source of truth in `crates/nexa-ir
 
 | **Scope**: cross-platform system icons | **Targets**: SF Symbols and Material Icons | **Source**: compiler icon catalog |
 
-## Quick start
+## Usage pattern
 
 ```nx
 app SearchHeader {
@@ -54,7 +54,7 @@ app SearchHeader {
 
 Custom sets use the set name under `Icons`, for example `Icons.Brand.heart`;
 their SVG and prebuilt-font workflow is documented in the
-[custom icon guide](custom-icons.md). Because `Icon` is a first-class type, you can
+[`custom-icons.md`](custom-icons.md). Because `Icon` is a first-class type, you can
 store icons in state or collections such as `state icons: Array<Icon> = [Icons.system.search, Icons.Brand.heart]`
 and render them with `Icon(icons[0], size: 24)`.
 
@@ -76,7 +76,7 @@ app IconGallery {
 }
 ```
 
-For your own scalable glyphs, add SVG files under `assets/icons/<Set>/` or register an icon font with a sidecar map. See the [Custom Icons guide](custom-icons.md) for setup and examples.
+For project glyphs, add SVG files under `assets/icons/<Set>/` or register an icon font with a sidecar map; see [`custom-icons.md`](custom-icons.md).
 
 ---
 

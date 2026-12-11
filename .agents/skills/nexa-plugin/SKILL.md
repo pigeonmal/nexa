@@ -100,17 +100,11 @@ typed C++ contract header.
 
 ## Platform requirements
 
-Read the published tables rather than recalling floors:
-
-- [`README.md#official-native-plugins`](../../../README.md) — every package with its iOS and Android minimums
-- [`docs/plugins.md#deployment-targets-and-permissions`](../../../docs/plugins.md) — permissions and usage strings
-- [`docs/plugins.md#entitlements-background-modes-and-services`](../../../docs/plugins.md) — entitlements, background modes,
-  app delegate, Android services and metadata
-- [`docs/plugins.md#native-dependency-coordinates`](../../../docs/plugins.md) — SwiftPM and Maven coordinates
-
-All four are generated from the manifests and gated by `cargo test -p nexa-cli --test
-plugin_reference`. After editing any `plugin.config.nx`, run
-`NEXA_UPDATE_SNAPSHOTS=1 cargo test -p nexa-cli --test plugin_reference` and commit the result.
+Read platform requirements from the package's `plugin.config.nx`; run
+`nexa plugin check <package>` after edits. The human-facing root README has a
+generated summary of published packages and their deployment floors; its gate
+is `cargo test -p nexa-cli --test plugin_reference`. `docs/plugins.md` is the
+plugin creation guide, not a catalog of existing packages.
 
 ## Worked example
 

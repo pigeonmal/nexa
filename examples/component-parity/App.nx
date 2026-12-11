@@ -1270,6 +1270,8 @@ app ComponentParity {
                         CubicTo(control1X: 96, control1Y: 42, control2X: 120, control2Y: 84, x: 152, y: 58)
                         ClosePath()
                     }
+                    CanvasImage(asset: "hero.png", x: 120, y: 8, width: 20, height: 20, srcX: 0, srcY: 0, srcWidth: 64, srcHeight: 64, opacity: 0.9)
+                    CanvasText(text: "5d", x: 100, y: 20, color: "#F8FAFC", fontSize: 10, bold: true, centered: true)
                 }
                 Spacer(width: 8, height: 8)
                 Text("Red · 2 dp")
@@ -3165,9 +3167,11 @@ app ComponentParity {
 
     screen PagerCases {
         state page: Int32 = 0
+        state pageProgress: Float32 = 0
         Column(gap: 12, padding: Insets(top: SystemInsets.top + 16, bottom: 16, horizontal: 16)) {
             Text("PagePager", fontSize: 28, fontWeight: Bold)
-            PagePager(selected: page, accessibilityLabel: "Parity pages") {
+            Text("Page progress: $pageProgress", fontSize: 12)
+            PagePager(selected: page, showIndicator: true, progress: pageProgress, accessibilityLabel: "Parity pages") {
                 Tab(index: 0) {
                     Column(gap: 12, padding: 24, alignment: Center) {
                         Text("First page")

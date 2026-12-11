@@ -210,12 +210,6 @@ pub(super) fn ios_app_source(
         .iter()
         .filter_map(|plugin| plugin.artifacts.ios_application_delegate.as_deref())
         .collect::<std::collections::BTreeSet<_>>();
-    if app_delegates.len() > 1 {
-        return Err(format!(
-            "multiple plugins declare iOS application delegates: {}",
-            app_delegates.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
     let mut source = String::from("import SwiftUI\n");
     if has_widgets {
         source.push_str("import WidgetKit\n");
@@ -223,11 +217,25 @@ pub(super) fn ios_app_source(
     if !tasks.is_empty() {
         source.push_str("import BackgroundTasks\n");
     }
+    let app_delegate = if app_delegates.len() > 1 {
+        source.push_str("import UIKit\n");
+        source.push_str("\nprivate final class NexaCompositeApplicationDelegate: NSObject, UIApplicationDelegate {\n");
+        source.push_str("    private let delegates: [UIApplicationDelegate] = [\n");
+        for delegate in &app_delegates {
+            source.push_str(&format!("        {delegate}(),\n"));
+        }
+        source.push_str(
+            "    ]\n\n    override func responds(to aSelector: Selector!) -> Bool {\n        super.responds(to: aSelector) || delegates.contains { $0.responds(to: aSelector) }\n    }\n\n    override func forwardingTarget(for aSelector: Selector!) -> Any? {\n        delegates.first { $0.responds(to: aSelector) } ?? super.forwardingTarget(for: aSelector)\n    }\n}\n",
+        );
+        Some("NexaCompositeApplicationDelegate")
+    } else {
+        app_delegates.first().copied()
+    };
     source.push_str(&format!("\n@main\nstruct {app_name}App: App {{\n"));
     if has_widgets {
         source.push_str("    @Environment(\\.scenePhase) private var scenePhase\n");
     }
-    if let Some(delegate) = app_delegates.first() {
+    if let Some(delegate) = app_delegate {
         source.push_str(&format!(
             "    @UIApplicationDelegateAdaptor({delegate}.self) private var nexaApplicationDelegate\n"
         ));

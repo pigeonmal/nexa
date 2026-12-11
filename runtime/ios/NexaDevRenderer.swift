@@ -2,6 +2,11 @@ import Foundation
 import SwiftUI
 import UIKit
 
+struct NexaDevAdaptiveColor {
+    let light: [String: Any]
+    let dark: [String: Any]
+}
+
 @MainActor
 private func nexaDevColorExpression(
     _ value: Any?,
@@ -16,7 +21,11 @@ private func nexaDevColorExpression(
     else {
         return devColor(value, isDark: isDark)
     }
-    return devHexColor(store.stringify(store.evaluate(expression, locals: locals, scope: scope)))
+    let evaluated = store.evaluate(expression, locals: locals, scope: scope)
+    if let adaptive = evaluated as? NexaDevAdaptiveColor {
+        return devColor(["Static": isDark ? adaptive.dark : adaptive.light], isDark: isDark)
+    }
+    return devHexColor(store.stringify(evaluated))
 }
 
 @MainActor
@@ -490,6 +499,95 @@ private struct NexaDevDragGestureView<Content: View>: View {
         } else {
             content
         }
+    }
+}
+
+@MainActor
+private enum NexaDevCanvasImageCache {
+    private static var cache: [String: CGImage] = [:]
+
+    static func cgImage(named name: String) -> CGImage? {
+        let stem = (name as NSString).deletingPathExtension
+        if let cached = cache[stem] {
+            return cached
+        }
+        guard let image = UIImage(named: stem)?.cgImage else {
+            return nil
+        }
+        cache[stem] = image
+        return image
+    }
+}
+
+@MainActor
+private struct NexaDevPointerGestureView<Content: View>: View {
+    let enabled: Bool
+    let onPointer: (String, Double, Double, Double, Double) -> Void
+    let content: Content
+    @State private var active = false
+    @State private var startPoint: CGPoint = .zero
+    @State private var lastPoint: CGPoint = .zero
+    @GestureState private var pressing = false
+
+    var body: some View {
+        content
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .updating($pressing) { _, state, _ in state = true }
+                    .onChanged { value in
+                        guard enabled else { return }
+                        if !active {
+                            active = true
+                            startPoint = value.startLocation
+                            lastPoint = value.startLocation
+                            onPointer(
+                                "down",
+                                Double(value.startLocation.x),
+                                Double(value.startLocation.y),
+                                Double(value.startLocation.x),
+                                Double(value.startLocation.y)
+                            )
+                        }
+                        lastPoint = value.location
+                        if value.location != value.startLocation {
+                            onPointer(
+                                "move",
+                                Double(value.location.x),
+                                Double(value.location.y),
+                                Double(startPoint.x),
+                                Double(startPoint.y)
+                            )
+                        }
+                    }
+                    .onEnded { value in
+                        guard active else { return }
+                        active = false
+                        lastPoint = value.location
+                        onPointer(
+                            "up",
+                            Double(value.location.x),
+                            Double(value.location.y),
+                            Double(startPoint.x),
+                            Double(startPoint.y)
+                        )
+                    }
+            )
+            .onChange(of: pressing) { isPressing in
+                if !isPressing && active {
+                    DispatchQueue.main.async {
+                        if !pressing && active {
+                            active = false
+                            onPointer(
+                                "cancel",
+                                Double(lastPoint.x),
+                                Double(lastPoint.y),
+                                Double(startPoint.x),
+                                Double(startPoint.y)
+                            )
+                        }
+                    }
+                }
+            }
     }
 }
 
@@ -1164,6 +1262,77 @@ private struct NexaDevToolbarRevisionView<Content: View>: View {
 
     var body: some View {
         content().id(revision.revision)
+    }
+}
+
+@MainActor
+private struct NexaDevPagePagerView: View {
+    let state: String
+    let progressState: String?
+    let showIndicator: Bool
+    let pages: [[Any]]
+    let module: [String: Any]
+    let store: NexaDevStateStore
+    let locals: [String: Any]
+    let scope: String
+    let identity: String
+
+    @ObservedObject private var scopeRevision: NexaDevScopeRevision
+
+    init(
+        state: String,
+        progressState: String?,
+        showIndicator: Bool,
+        pages: [[Any]],
+        module: [String: Any],
+        store: NexaDevStateStore,
+        locals: [String: Any],
+        scope: String,
+        identity: String
+    ) {
+        self.state = state
+        self.progressState = progressState
+        self.showIndicator = showIndicator
+        self.pages = pages
+        self.module = module
+        self.store = store
+        self.locals = locals
+        self.scope = scope
+        self.identity = identity
+        _scopeRevision = ObservedObject(wrappedValue: store.revisionObserver(for: scope))
+    }
+
+    var body: some View {
+        let _ = scopeRevision.revision
+        let selected = (store.value(state, scope: scope) as? NSNumber)?.intValue ?? 0
+        let restoreRevision = store.pagePagerRestoreRevision(forState: state, scope: scope)
+        NexaPagePagerPrimitive(
+            pageCount: pages.count,
+            selectedIndex: selected,
+            showIndicator: showIndicator,
+            onSelect: { newValue in
+                let current = (store.value(state, scope: scope) as? NSNumber)?.intValue ?? 0
+                if current != newValue {
+                    store.setValue(state, value: newValue, scope: scope)
+                }
+            },
+            onProgress: progressState.map { name in
+                { value in store.setOutputValue(name, value: value, scope: scope) }
+            }
+        ) { index in
+            NexaDevNodeList(
+                nodes: pages[index],
+                module: module,
+                store: store,
+                parameters: locals,
+                stateScope: scope
+            )
+            .environment(\.nexaDevNodeIdentity, "\(identity)/page/\(index)")
+            .environment(\.nexaDevPageRestoreRevision, restoreRevision)
+            .environment(\.nexaSafeAreaRootFillsWidth, true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -2382,14 +2551,13 @@ struct NexaDevNodeList: View {
             let offsetY = CGFloat((offsetYValue?.isFinite == true) ? offsetYValue! : 0)
             let hasOffset = offsetX != 0 || offsetY != 0
             let animation = nexaDevAnimation(fields[NexaDevShapeProperty.animation])
-            let rawFill = fields[NexaDevShapeProperty.fill]
-            let dynamicFill = (rawFill as? [String: Any])?["Dynamic"]
-            let fill: Color
-            if let dynamicFill {
-                fill = devHexColor(store.stringify(store.evaluate(dynamicFill, locals: locals, scope: scope))) ?? .clear
-            } else {
-                fill = devColor(rawFill, isDark: colorScheme == .dark) ?? .clear
-            }
+            let fill = nexaDevColorExpression(
+                fields[NexaDevShapeProperty.fill],
+                isDark: colorScheme == .dark,
+                store: store,
+                locals: locals,
+                scope: scope
+            ) ?? .clear
             func renderShape<S: Shape>(_ shape: S) -> AnyView {
                 let framed = shape.fill(fill).frame(width: width, height: height)
                 let positioned = hasOffset
@@ -2410,98 +2578,167 @@ struct NexaDevNodeList: View {
             let draws = fields["draws"] as? [[String: Any]] ?? []
             let coordinateWidth = nexaDevNumberExpression(fields["coordinate_width"], store: store, locals: locals, scope: scope)
             let coordinateHeight = nexaDevNumberExpression(fields["coordinate_height"], store: store, locals: locals, scope: scope)
-            func number(_ values: [String: Any], _ name: String) -> CGFloat {
-                CGFloat(nexaDevNumberExpression(values[name], store: store, locals: locals, scope: scope) ?? 0)
+            enum DevCanvasOp {
+                case shape(path: Path, fill: Color?, stroke: Color?, strokeWidth: CGFloat)
+                case image(cgImage: CGImage, rect: CGRect, opacity: Double)
+                case text(text: String, point: CGPoint, color: Color, fontSize: CGFloat, bold: Bool, centered: Bool)
             }
-            func color(_ raw: Any?) -> Color {
-                nexaDevColorExpression(raw, isDark: colorScheme == .dark, store: store, locals: locals, scope: scope) ?? .clear
-            }
-            func optionalColor(_ raw: Any?) -> Color? {
-                guard let raw, !(raw is NSNull) else { return nil }
-                return nexaDevColorExpression(raw, isDark: colorScheme == .dark, store: store, locals: locals, scope: scope)
-            }
-            func optionalNumber(_ values: [String: Any], _ name: String) -> CGFloat? {
-                guard let raw = values[name], !(raw is NSNull),
-                      let value = nexaDevNumberExpression(raw, store: store, locals: locals, scope: scope)
-                else { return nil }
-                return CGFloat(value.isFinite ? max(0, value) : 0)
-            }
-            var resolvedDraws: [(path: Path, fill: Color?, stroke: Color?, strokeWidth: CGFloat)] = []
-            for draw in draws {
-                guard let (kind, rawFields) = draw.first,
-                      let values = rawFields as? [String: Any]
-                else { continue }
-                switch kind {
-                case "Circle":
-                    let radius = max(0, number(values, "radius"))
-                    let centerX = number(values, "center_x")
-                    let centerY = number(values, "center_y")
-                    let rect = CGRect(x: centerX - radius, y: centerY - radius, width: radius * 2, height: radius * 2)
-                    resolvedDraws.append((
-                        Path(ellipseIn: rect), color(values["fill"]), optionalColor(values["stroke"]),
-                        optionalNumber(values, "stroke_width") ?? 1
-                    ))
-                case "Rectangle":
-                    let rect = CGRect(
-                        x: number(values, "x"),
-                        y: number(values, "y"),
-                        width: max(0, number(values, "width")),
-                        height: max(0, number(values, "height"))
-                    )
-                    let radius = max(0, number(values, "corner_radius"))
-                    let path = radius > 0 ? Path(roundedRect: rect, cornerRadius: radius) : Path(rect)
-                    resolvedDraws.append((
-                        path, color(values["fill"]), optionalColor(values["stroke"]),
-                        optionalNumber(values, "stroke_width") ?? 1
-                    ))
-                case "Line":
-                    var path = Path()
-                    path.move(to: CGPoint(x: number(values, "start_x"), y: number(values, "start_y")))
-                    path.addLine(to: CGPoint(x: number(values, "end_x"), y: number(values, "end_y")))
-                    resolvedDraws.append((
-                        path, nil, color(values["color"]), optionalNumber(values, "width") ?? 1
-                    ))
-                case "Path":
-                    var path = Path()
-                    let commands = values["commands"] as? [Any] ?? []
-                    for rawCommand in commands {
-                        if rawCommand as? String == "Close" {
-                            path.closeSubpath()
-                            continue
+            func resolveDraws(_ rawDraws: [[String: Any]], currentLocals: [String: Any], into ops: inout [DevCanvasOp]) {
+                func number(_ values: [String: Any], _ name: String) -> CGFloat {
+                    CGFloat(nexaDevNumberExpression(values[name], store: store, locals: currentLocals, scope: scope) ?? 0)
+                }
+                func color(_ raw: Any?) -> Color {
+                    nexaDevColorExpression(raw, isDark: colorScheme == .dark, store: store, locals: currentLocals, scope: scope) ?? .clear
+                }
+                func optionalColor(_ raw: Any?) -> Color? {
+                    guard let raw, !(raw is NSNull) else { return nil }
+                    return nexaDevColorExpression(raw, isDark: colorScheme == .dark, store: store, locals: currentLocals, scope: scope)
+                }
+                func optionalNumber(_ values: [String: Any], _ name: String) -> CGFloat? {
+                    guard let raw = values[name], !(raw is NSNull),
+                          let value = nexaDevNumberExpression(raw, store: store, locals: currentLocals, scope: scope)
+                    else { return nil }
+                    return CGFloat(value.isFinite ? max(0, value) : 0)
+                }
+                for draw in rawDraws {
+                    guard let (kind, rawFields) = draw.first,
+                          let values = rawFields as? [String: Any]
+                    else { continue }
+                    switch kind {
+                    case "Circle":
+                        let radius = max(0, number(values, "radius"))
+                        let centerX = number(values, "center_x")
+                        let centerY = number(values, "center_y")
+                        let rect = CGRect(x: centerX - radius, y: centerY - radius, width: radius * 2, height: radius * 2)
+                        ops.append(.shape(
+                            path: Path(ellipseIn: rect),
+                            fill: color(values["fill"]),
+                            stroke: optionalColor(values["stroke"]),
+                            strokeWidth: optionalNumber(values, "stroke_width") ?? 1
+                        ))
+                    case "Rectangle":
+                        let rect = CGRect(
+                            x: number(values, "x"),
+                            y: number(values, "y"),
+                            width: max(0, number(values, "width")),
+                            height: max(0, number(values, "height"))
+                        )
+                        let radius = max(0, number(values, "corner_radius"))
+                        let path = radius > 0 ? Path(roundedRect: rect, cornerRadius: radius) : Path(rect)
+                        ops.append(.shape(
+                            path: path,
+                            fill: color(values["fill"]),
+                            stroke: optionalColor(values["stroke"]),
+                            strokeWidth: optionalNumber(values, "stroke_width") ?? 1
+                        ))
+                    case "Line":
+                        var path = Path()
+                        path.move(to: CGPoint(x: number(values, "start_x"), y: number(values, "start_y")))
+                        path.addLine(to: CGPoint(x: number(values, "end_x"), y: number(values, "end_y")))
+                        ops.append(.shape(
+                            path: path,
+                            fill: nil,
+                            stroke: color(values["color"]),
+                            strokeWidth: optionalNumber(values, "width") ?? 1
+                        ))
+                    case "Path":
+                        var path = Path()
+                        let commands = values["commands"] as? [Any] ?? []
+                        for rawCommand in commands {
+                            if rawCommand as? String == "Close" {
+                                path.closeSubpath()
+                                continue
+                            }
+                            guard let command = rawCommand as? [String: Any],
+                                  let (commandName, rawCommandFields) = command.first,
+                                  let commandFields = rawCommandFields as? [String: Any]
+                            else { continue }
+                            switch commandName {
+                            case "MoveTo":
+                                path.move(to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")))
+                            case "LineTo":
+                                path.addLine(to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")))
+                            case "QuadraticTo":
+                                path.addQuadCurve(
+                                    to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")),
+                                    control: CGPoint(x: number(commandFields, "control_x"), y: number(commandFields, "control_y"))
+                                )
+                            case "CubicTo":
+                                path.addCurve(
+                                    to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")),
+                                    control1: CGPoint(x: number(commandFields, "control1_x"), y: number(commandFields, "control1_y")),
+                                    control2: CGPoint(x: number(commandFields, "control2_x"), y: number(commandFields, "control2_y"))
+                                )
+                            default:
+                                break
+                            }
                         }
-                        guard let command = rawCommand as? [String: Any],
-                              let (commandName, rawCommandFields) = command.first,
-                              let commandFields = rawCommandFields as? [String: Any]
-                        else { continue }
-                        switch commandName {
-                        case "MoveTo":
-                            path.move(to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")))
-                        case "LineTo":
-                            path.addLine(to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")))
-                        case "QuadraticTo":
-                            path.addQuadCurve(
-                                to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")),
-                                control: CGPoint(x: number(commandFields, "control_x"), y: number(commandFields, "control_y"))
+                        ops.append(.shape(
+                            path: path,
+                            fill: color(values["fill"]),
+                            stroke: optionalColor(values["stroke"]),
+                            strokeWidth: optionalNumber(values, "stroke_width") ?? 1
+                        ))
+                    case "Conditional":
+                        let cond = nexaDevBoolProperty(values["condition"], store: store, locals: currentLocals, scope: scope) ?? false
+                        if cond {
+                            resolveDraws(values["then_draws"] as? [[String: Any]] ?? [], currentLocals: currentLocals, into: &ops)
+                        } else {
+                            resolveDraws(values["else_draws"] as? [[String: Any]] ?? [], currentLocals: currentLocals, into: &ops)
+                        }
+                    case "ForEach":
+                        let items = store.evaluate(values["collection"], locals: currentLocals, scope: scope) as? [Any] ?? []
+                        let itemName = values["item"] as? String ?? "item"
+                        let indexName = values["index"] as? String ?? "index"
+                        let body = values["draws"] as? [[String: Any]] ?? []
+                        for (idx, element) in items.enumerated() {
+                            var loopLocals = currentLocals
+                            loopLocals[itemName] = element
+                            loopLocals[indexName] = Int32(clamping: idx)
+                            resolveDraws(body, currentLocals: loopLocals, into: &ops)
+                        }
+                    default:
+                        if kind == "Image" {
+                            let asset = values["asset"] as? String ?? ""
+                            guard let baseCg = NexaDevCanvasImageCache.cgImage(named: asset) else { continue }
+                            let finalCg: CGImage?
+                            if let sx = optionalNumber(values, "src_x"),
+                               let sy = optionalNumber(values, "src_y"),
+                               let sw = optionalNumber(values, "src_width"),
+                               let sh = optionalNumber(values, "src_height") {
+                                finalCg = baseCg.cropping(to: CGRect(x: sx, y: sy, width: sw, height: sh))
+                            } else {
+                                finalCg = baseCg
+                            }
+                            guard let finalCg else { continue }
+                            let rect = CGRect(
+                                x: number(values, "x"),
+                                y: number(values, "y"),
+                                width: max(0, number(values, "width")),
+                                height: max(0, number(values, "height"))
                             )
-                        case "CubicTo":
-                            path.addCurve(
-                                to: CGPoint(x: number(commandFields, "x"), y: number(commandFields, "y")),
-                                control1: CGPoint(x: number(commandFields, "control1_x"), y: number(commandFields, "control1_y")),
-                                control2: CGPoint(x: number(commandFields, "control2_x"), y: number(commandFields, "control2_y"))
-                            )
-                        default:
-                            break
+                            let opacity = max(0.0, min(1.0, Double(optionalNumber(values, "opacity") ?? 1.0)))
+                            ops.append(.image(cgImage: finalCg, rect: rect, opacity: opacity))
+                        } else if kind == "Text" {
+                            let textValue = store.stringify(store.evaluate(values["text"], locals: currentLocals, scope: scope))
+                            let fontSize = max(1, optionalNumber(values, "font_size") ?? 12)
+                            let bold = nexaDevBoolProperty(values["bold"], store: store, locals: currentLocals, scope: scope) ?? false
+                            let centered = nexaDevBoolProperty(values["centered"], store: store, locals: currentLocals, scope: scope) ?? false
+                            ops.append(.text(
+                                text: textValue,
+                                point: CGPoint(x: number(values, "x"), y: number(values, "y")),
+                                color: color(values["color"]),
+                                fontSize: fontSize,
+                                bold: bold,
+                                centered: centered
+                            ))
                         }
                     }
-                    resolvedDraws.append((
-                        path, color(values["fill"]), optionalColor(values["stroke"]),
-                        optionalNumber(values, "stroke_width") ?? 1
-                    ))
-                default:
-                    break
                 }
             }
-            let preparedDraws = resolvedDraws
+            var resolvedOps: [DevCanvasOp] = []
+            resolveDraws(draws, currentLocals: locals, into: &resolvedOps)
+            let preparedOps = resolvedOps
             let canvas = Canvas { context, size in
                 if let coordinateWidth, let coordinateHeight {
                     context.scaleBy(
@@ -2509,12 +2746,27 @@ struct NexaDevNodeList: View {
                         y: size.height / max(coordinateHeight, 0.000001)
                     )
                 }
-                for draw in preparedDraws {
-                    if let fill = draw.fill {
-                        context.fill(draw.path, with: .color(fill))
-                    }
-                    if let stroke = draw.stroke {
-                        context.stroke(draw.path, with: .color(stroke), lineWidth: draw.strokeWidth)
+                for op in preparedOps {
+                    switch op {
+                    case .shape(let path, let fill, let stroke, let strokeWidth):
+                        if let fill {
+                            context.fill(path, with: .color(fill))
+                        }
+                        if let stroke {
+                            context.stroke(path, with: .color(stroke), lineWidth: strokeWidth)
+                        }
+                    case .image(let cgImage, let rect, let opacity):
+                        let prevOpacity = context.opacity
+                        context.opacity = prevOpacity * opacity
+                        context.draw(Image(decorative: cgImage, scale: 1.0), in: rect)
+                        context.opacity = prevOpacity
+                    case .text(let textValue, let point, let textColor, let fontSize, let bold, let centered):
+                        let resolved = context.resolve(
+                            Text(textValue)
+                                .font(.system(size: fontSize, weight: bold ? .bold : .regular))
+                                .foregroundColor(textColor)
+                        )
+                        context.draw(resolved, at: point, anchor: centered ? .center : .topLeading)
                     }
                 }
             }
@@ -2734,6 +2986,8 @@ struct NexaDevNodeList: View {
             let dragActions = fields[NexaDevKeys.dragActions] as? [Any] ?? []
             let pinchParameter = fields[NexaDevKeys.pinchParameter] as? String
             let pinchActions = fields[NexaDevKeys.pinchActions] as? [Any] ?? []
+            let pointerParameters = fields["pointer_parameters"] as? [String] ?? []
+            let pointerActions = fields["pointer_actions"] as? [Any] ?? []
             let disabled = nexaDevBoolProperty(fields["disabled"], store: store, locals: locals, scope: scope) ?? false
             let fillMaxSize = fields["fill_max_size"] as? Bool == true
             let haptic = fields["haptic"] as? String
@@ -2784,7 +3038,7 @@ struct NexaDevNodeList: View {
                     .onEnded { performDoubleTap() }
                     .exclusively(before: TapGesture(count: 1).onEnded { performTap() })
                 gesturePressable = AnyView(hitTarget.highPriorityGesture(gesture))
-            } else {
+            } else if !actions.isEmpty {
                 gesturePressable = AnyView(hitTarget.overlay {
                     GeometryReader { geometry in
                         Color.clear
@@ -2795,8 +3049,10 @@ struct NexaDevNodeList: View {
                             })
                     }
                 })
+            } else {
+                gesturePressable = hitTarget
             }
-            if !contextMenu.isEmpty && !hasDoubleTap && !hasLongPress && dragParameters.isEmpty && pinchParameter == nil {
+            if !contextMenu.isEmpty && !hasDoubleTap && !hasLongPress && dragParameters.isEmpty && pinchParameter == nil && pointerParameters.isEmpty {
                 return AnyView(
                     NexaPressableContextMenuWrapper(
                         disabled: disabled,
@@ -2855,26 +3111,44 @@ struct NexaDevNodeList: View {
                     )
                 })
             }
-            guard dragParameters.count == 4 || pinchParameter != nil else { return pressableWithMenu }
-            var dragLocals = locals
-            var pinchLocals = locals
-            return AnyView(NexaDevDragGestureView(
-                enabled: !disabled,
-                content: pressableWithMenu,
-                onDrag: dragParameters.count == 4 ? { translationX, translationY, velocityX, velocityY in
-                    dragLocals[dragParameters[0]] = translationX
-                    dragLocals[dragParameters[1]] = translationY
-                    dragLocals[dragParameters[2]] = velocityX
-                    dragLocals[dragParameters[3]] = velocityY
-                    store.perform(dragActions, scope: scope, locals: dragLocals)
-                } : nil,
-                onPinch: pinchParameter.map { parameter in
-                    { scaleFactor in
-                        pinchLocals[parameter] = scaleFactor
-                        store.perform(pinchActions, scope: scope, locals: pinchLocals)
+            var currentView = pressableWithMenu
+            if dragParameters.count == 4 || pinchParameter != nil {
+                var dragLocals = locals
+                var pinchLocals = locals
+                currentView = AnyView(NexaDevDragGestureView(
+                    enabled: !disabled,
+                    content: currentView,
+                    onDrag: dragParameters.count == 4 ? { translationX, translationY, velocityX, velocityY in
+                        dragLocals[dragParameters[0]] = translationX
+                        dragLocals[dragParameters[1]] = translationY
+                        dragLocals[dragParameters[2]] = velocityX
+                        dragLocals[dragParameters[3]] = velocityY
+                        store.perform(dragActions, scope: scope, locals: dragLocals)
+                    } : nil,
+                    onPinch: pinchParameter.map { parameter in
+                        { scaleFactor in
+                            pinchLocals[parameter] = scaleFactor
+                            store.perform(pinchActions, scope: scope, locals: pinchLocals)
+                        }
                     }
-                }
-            ))
+                ))
+            }
+            if pointerParameters.count == 5 {
+                var pointerLocals = locals
+                currentView = AnyView(NexaDevPointerGestureView(
+                    enabled: !disabled,
+                    onPointer: { phase, x, y, startX, startY in
+                        pointerLocals[pointerParameters[0]] = phase
+                        pointerLocals[pointerParameters[1]] = x
+                        pointerLocals[pointerParameters[2]] = y
+                        pointerLocals[pointerParameters[3]] = startX
+                        pointerLocals[pointerParameters[4]] = startY
+                        store.perform(pointerActions, scope: scope, locals: pointerLocals)
+                    },
+                    content: currentView
+                ))
+            }
+            return currentView
         case NexaDevNodeKind.textInput:
             let name = fields["state"] as? String ?? ""
             let sourcePlaceholder = fields["placeholder"] as? String ?? ""
@@ -4022,35 +4296,20 @@ struct NexaDevNodeList: View {
             )
         case NexaDevNodeKind.pagePager:
             let state = fields["state"] as? String ?? ""
+            let progressState = fields["progress"] as? String
+            let showIndicator = fields["show_indicator"] as? Bool ?? true
             let pages = fields["pages"] as? [[Any]] ?? []
-            let selected = (store.value(state, scope: scope) as? NSNumber)?.intValue ?? 0
-            let restoreRevision = store.pagePagerRestoreRevision(forState: state, scope: scope)
-            return AnyView(VStack(spacing: 0) {
-                TabView(selection: Binding(
-                    get: { (store.value(state, scope: scope) as? NSNumber)?.intValue ?? 0 },
-                    set: { store.setValue(state, value: $0, scope: scope) }
-                )) {
-                    ForEach(pages.indices, id: \.self) { index in
-                        NexaDevNodeList(
-                            nodes: pages[index],
-                            module: module,
-                            store: store,
-                                    parameters: locals,
-                            stateScope: scope
-                        )
-                        .environment(\.nexaDevNodeIdentity, "\(identity)/page/\(index)")
-                        .environment(\.nexaDevPageRestoreRevision, restoreRevision)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .tag(index)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .animation(.default, value: selected)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                NexaPageIndicatorRow(pageCount: pages.count, selectedIndex: selected) { index in
-                    store.setValue(state, value: index, scope: scope)
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity))
+            return AnyView(NexaDevPagePagerView(
+                state: state,
+                progressState: progressState,
+                showIndicator: showIndicator,
+                pages: pages,
+                module: module,
+                store: store,
+                locals: locals,
+                scope: scope,
+                identity: identity
+            ))
         case NexaDevNodeKind.toolbar:
             let children = fields["children"] as? [Any] ?? []
             let placement: ToolbarItemPlacement = fields["placement"] as? String == "Leading" ? .topBarLeading : .topBarTrailing
@@ -4345,6 +4604,95 @@ private struct NexaHideTabBarModifier: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+@MainActor
+private enum NexaDevCanvasImageCache {
+    private static var cache: [String: CGImage] = [:]
+
+    static func cgImage(named name: String) -> CGImage? {
+        let stem = (name as NSString).deletingPathExtension
+        if let cached = cache[stem] {
+            return cached
+        }
+        guard let image = UIImage(named: stem)?.cgImage else {
+            return nil
+        }
+        cache[stem] = image
+        return image
+    }
+}
+
+@MainActor
+private struct NexaDevPointerGestureView<Content: View>: View {
+    let enabled: Bool
+    let onPointer: (String, Double, Double, Double, Double) -> Void
+    let content: Content
+    @State private var active = false
+    @State private var startPoint: CGPoint = .zero
+    @State private var lastPoint: CGPoint = .zero
+    @GestureState private var pressing = false
+
+    var body: some View {
+        content
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .updating($pressing) { _, state, _ in state = true }
+                    .onChanged { value in
+                        guard enabled else { return }
+                        if !active {
+                            active = true
+                            startPoint = value.startLocation
+                            lastPoint = value.startLocation
+                            onPointer(
+                                "down",
+                                Double(value.startLocation.x),
+                                Double(value.startLocation.y),
+                                Double(value.startLocation.x),
+                                Double(value.startLocation.y)
+                            )
+                        }
+                        lastPoint = value.location
+                        if value.location != value.startLocation {
+                            onPointer(
+                                "move",
+                                Double(value.location.x),
+                                Double(value.location.y),
+                                Double(startPoint.x),
+                                Double(startPoint.y)
+                            )
+                        }
+                    }
+                    .onEnded { value in
+                        guard active else { return }
+                        active = false
+                        lastPoint = value.location
+                        onPointer(
+                            "up",
+                            Double(value.location.x),
+                            Double(value.location.y),
+                            Double(startPoint.x),
+                            Double(startPoint.y)
+                        )
+                    }
+            )
+            .onChange(of: pressing) { isPressing in
+                if !isPressing && active {
+                    DispatchQueue.main.async {
+                        if !pressing && active {
+                            active = false
+                            onPointer(
+                                "cancel",
+                                Double(lastPoint.x),
+                                Double(lastPoint.y),
+                                Double(startPoint.x),
+                                Double(startPoint.y)
+                            )
+                        }
+                    }
+                }
+            }
     }
 }
 

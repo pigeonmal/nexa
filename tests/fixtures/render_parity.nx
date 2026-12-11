@@ -41,6 +41,7 @@ app RenderParity {
     state maximumTimestamp: Int64 = Time.now()
     state selectedTab: Int32 = 0
     state selectedPage: Int32 = 0
+    state pageProgress: Float32 = 0
     state detailVisible: Bool = true
     state refreshing: Bool = false
     state refreshCount: Int32 = 0
@@ -130,6 +131,8 @@ app RenderParity {
                                         CubicTo(control1X: 96, control1Y: 42, control2X: 120, control2Y: 84, x: 152, y: 58)
                                         ClosePath()
                                     }
+                                    CanvasImage(asset: "parity_sample.png", x: 100, y: 8, width: 24, height: 24, srcX: 0, srcY: 0, srcWidth: 32, srcHeight: 32, opacity: 0.9)
+                                    CanvasText(text: "Day", x: 80, y: 20, color: "#FFFFFF", fontSize: 10, bold: true, centered: true)
                                 }
                                 Spacer(width: 8, height: 8)
                                 Row {
@@ -194,6 +197,9 @@ app RenderParity {
                                 }.onPinch {
                                     scaleFactor ->
                                     sliderValue = scaleFactor
+                                }.onPointer {
+                                    phase, x, y, startX, startY ->
+                                    sliderValue = x
                                 }
                                 Text("Accessible header", accessibilityLabel: "Parity section", accessibilityHint: "Opens this section", accessibilityValue: "Ready", accessibilityRole: Header, padding: Insets(top: SystemInsets.top, bottom: SystemInsets.bottom))
                             }
@@ -424,7 +430,7 @@ app RenderParity {
 
                     Tab(index: 3, label: "Pages", icon: Icons.system.calendar) {
                         NavigationTitle("Pages")
-                        PagePager(selected: selectedPage) {
+                        PagePager(selected: selectedPage, showIndicator: true, progress: pageProgress) {
                             Tab(index: 0) {
                                 Column(gap: 16, padding: 24) {
                                     Text("Pager page one")

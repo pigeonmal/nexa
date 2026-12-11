@@ -182,3 +182,104 @@ fn canvas_rejects_mismatched_viewbox_and_invalid_path_order() {
         .expect("drawing commands require a Canvas parent");
     assert!(error.to_string().contains("can only be used inside Canvas"));
 }
+
+#[test]
+fn canvas_supports_image_text_conditionals_loops_and_pointer_gestures() {
+    let project = TestProject::new("nexa-canvas-chessboard");
+    let entry = project.join("App.nx");
+    fs::write(
+        &entry,
+        r##"
+struct SquareItem {
+    x: Float64,
+    y: Float64,
+    dark: Bool,
+    label: String,
+    hasPiece: Bool
+}
+
+app BoardApp {
+    state activeIndex: Int32 = -1
+    state pointerPhase: String = ""
+    state pointerX: Float64 = 0.0
+    state pointerY: Float64 = 0.0
+    state squares: Array<SquareItem> = [
+        SquareItem(x: 0.0, y: 0.0, dark: false, label: "a8", hasPiece: true),
+        SquareItem(x: 40.0, y: 0.0, dark: true, label: "b8", hasPiece: false)
+    ]
+
+    Pressable() {
+        Canvas(width: 320, height: 320, coordinateWidth: 320, coordinateHeight: 320) {
+            ForEach(squares) { sq, idx in
+                Rectangle(
+                    x: sq.x,
+                    y: sq.y,
+                    width: 40,
+                    height: 40,
+                    fill: if sq.dark { "#B58863" } else { "#F0D9B5" }
+                )
+                if sq.hasPiece {
+                    CanvasImage(
+                        asset: "pieces_sprite.png",
+                        x: sq.x,
+                        y: sq.y,
+                        width: 40,
+                        height: 40,
+                        srcX: 0,
+                        srcY: 0,
+                        srcWidth: 384,
+                        srcHeight: 384,
+                        opacity: if activeIndex == idx { 0.35 } else { 1.0 }
+                    )
+                }
+                CanvasText(
+                    text: sq.label,
+                    x: sq.x + 4.0,
+                    y: sq.y + 4.0,
+                    color: "#222222",
+                    fontSize: 10,
+                    bold: true
+                )
+            }
+        }
+    }.onPointer { phase, x, y, startX, startY ->
+        pointerPhase = phase
+        pointerX = x - startX
+        pointerY = y - startY
+    }
+}
+"##,
+    )
+    .expect("write Canvas chessboard fixture");
+
+    let swift_compilation = compile_file_with_warnings_for_target(&entry, Target::Swift)
+        .expect("extended Canvas + onPointer compiles for Swift");
+    assert!(matches!(
+        swift_compilation.module.body.as_slice(),
+        [Node::Pressable { pointer_parameters, .. }] if pointer_parameters.len() == 5
+    ));
+    let swift = nexa_backend_swift::SwiftBackend.generate(&swift_compilation.module);
+    assert!(swift.contains("NexaPointerGestureView("));
+    assert!(swift.contains("NexaCanvasImageCache.cgImage(named: \"pieces_sprite.png\")"));
+    assert!(swift.contains("context.draw(Image(decorative:"));
+    assert!(swift.contains("context.resolve(Text("));
+
+    let kotlin_compilation = compile_file_with_warnings_for_target(&entry, Target::Kotlin)
+        .expect("extended Canvas + onPointer compiles for Kotlin");
+    let (kotlin, _) = nexa_backend_kotlin::KotlinBackend
+        .generate_with_project_features(&kotlin_compilation.module);
+    assert!(kotlin.contains("import androidx.compose.ui.text.drawText"));
+    assert!(kotlin.contains("import androidx.compose.ui.text.rememberTextMeasurer"));
+    assert!(kotlin.contains("import androidx.compose.foundation.gestures.awaitEachGesture"));
+    assert!(kotlin.contains("nexaCanvasBitmap("));
+    assert!(kotlin.contains("drawImage("));
+    assert!(kotlin.contains("drawText("));
+
+    let dev_modules = compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+        &entry,
+        &[Target::Swift, Target::Kotlin],
+        &Default::default(),
+    )
+    .expect("extended Canvas + onPointer compiles for both DevRuntimes");
+    assert_eq!(dev_modules.len(), 2);
+}

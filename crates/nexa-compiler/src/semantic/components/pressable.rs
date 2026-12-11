@@ -30,14 +30,22 @@ pub(super) fn lower_pressable_component(
         _ => return Err(child_mismatch(span)),
     };
     let mut modifiers = inv.modifiers;
-    let actions = match take_modifier_decl(&mut modifiers, "onTap").map(|modifier| modifier.body) {
-        Some(ast::ModifierBody::Actions(actions)) => actions,
-        _ => {
-            return Err(CompileError::new(
-                span,
-                "Pressable requires a tap handler using `.onTap { ... }`",
-            ));
-        }
+    let has_tap = modifiers.iter().any(|modifier| modifier.name == "onTap");
+    let has_pointer = modifiers
+        .iter()
+        .any(|modifier| modifier.name == "onPointer");
+    if !has_tap && !has_pointer {
+        return Err(CompileError::new(
+            span,
+            "Pressable requires a tap handler using `.onTap { ... }` or pointer handler using `.onPointer { phase, x, y, startX, startY -> ... }`",
+        ));
+    }
+    let actions = match take_modifier_decl(&mut modifiers, "onTap") {
+        Some(modifier) => match modifier.body {
+            ast::ModifierBody::Actions(actions) => actions,
+            _ => return Err(child_mismatch(span)),
+        },
+        None => Vec::new(),
     };
     let (long_press_duration_ms, long_press_actions) =
         match take_modifier_decl(&mut modifiers, "onLongPress") {
@@ -104,6 +112,44 @@ pub(super) fn lower_pressable_component(
         Some(_) => return Err(child_mismatch(span)),
         None => (None, Vec::new()),
     };
+    let (pointer_parameters, pointer_actions) = match take_modifier(&mut modifiers, "onPointer") {
+        Some(ast::ModifierBody::EventActions {
+            parameters,
+            actions,
+        }) => (parameters, actions),
+        Some(_) => return Err(child_mismatch(span)),
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut pointer_symbols = symbols.clone();
+    if !pointer_parameters.is_empty() {
+        if pointer_parameters.len() != 5 {
+            return Err(CompileError::new(
+                span,
+                ".onPointer requires five bindings: phase, x, y, startX, and startY",
+            ));
+        }
+        let mut unique_parameters = HashSet::with_capacity(pointer_parameters.len());
+        for (index, parameter) in pointer_parameters.iter().enumerate() {
+            if !unique_parameters.insert(parameter.as_str()) {
+                return Err(CompileError::new(
+                    span,
+                    format!(".onPointer binds `{parameter}` more than once"),
+                ));
+            }
+            if symbols.contains_key(parameter) {
+                return Err(CompileError::new(
+                    span,
+                    format!(".onPointer binding `{parameter}` shadows an existing value"),
+                ));
+            }
+            let ty = if index == 0 {
+                Type::String
+            } else {
+                Type::Numeric(NumericType::Float64)
+            };
+            pointer_symbols.insert(parameter.clone(), (ty, false));
+        }
+    }
     let mut drag_symbols = symbols.clone();
     if !drag_parameters.is_empty() {
         if drag_parameters.len() != 4 {
@@ -217,6 +263,14 @@ pub(super) fn lower_pressable_component(
         native_aliases,
         cx.type_registries(),
     )?;
+    let pointer_actions = lower_actions_with_aliases(
+        pointer_actions,
+        &pointer_symbols,
+        functions,
+        false,
+        native_aliases,
+        cx.type_registries(),
+    )?;
     Ok(Node::Pressable {
         disabled,
         haptic,
@@ -231,5 +285,7 @@ pub(super) fn lower_pressable_component(
         drag_actions,
         pinch_parameter,
         pinch_actions,
+        pointer_parameters,
+        pointer_actions,
     })
 }

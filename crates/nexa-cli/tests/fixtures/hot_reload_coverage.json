@@ -357,6 +357,26 @@
         "name": "Path",
         "ios": "covered",
         "android": "covered"
+      },
+      {
+        "name": "Image",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Text",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "Conditional",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "ForEach",
+        "ios": "covered",
+        "android": "covered"
       }
     ],
     "ButtonSize": [
@@ -612,6 +632,11 @@
     "Expr": [
       {
         "name": "String",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
+        "name": "AdaptiveColor",
         "ios": "covered",
         "android": "covered"
       },

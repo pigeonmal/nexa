@@ -61,7 +61,7 @@ pub(crate) fn imports(
         "androidx.compose.foundation.text.KeyboardOptions",
     );
     imports.add(
-        features.uses_text_input_submit,
+        features.uses_text_input,
         "androidx.compose.foundation.text.KeyboardActions",
     );
     imports.add(

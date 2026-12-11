@@ -35,6 +35,7 @@ pub(crate) struct Features {
     pub(crate) uses_haptic: bool,
     pub(crate) uses_drag: bool,
     pub(crate) uses_pinch: bool,
+    pub(crate) uses_pointer: bool,
     pub(crate) app_uses_adaptive_color: bool,
     pub(crate) app_uses_size_class: bool,
     pub(crate) uses_widgets: bool,
@@ -111,6 +112,7 @@ impl Features {
         features.uses_haptic = ui.app.haptic || ui.components.values().any(|scope| scope.haptic);
         features.uses_drag = ui.pressable.drag;
         features.uses_pinch = ui.pressable.pinch;
+        features.uses_pointer = ui.pressable.pointer;
         features.app_uses_adaptive_color =
             ui.app.adaptive_background || ui.app.adaptive_border || ui.app.adaptive_text;
         features.app_uses_size_class = ui.app.size_class;

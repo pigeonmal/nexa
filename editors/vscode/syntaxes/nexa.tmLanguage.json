@@ -165,7 +165,7 @@
       "patterns": [
         {
           "name": "support.class.component.nexa",
-          "match": "\\b(AppBottomBar|Appearance|BottomSheet|Button|Canvas|Circle|ClosePath|Column|ConfirmationDialog|Content|ContentUnavailable|CubicTo|Dialog|Direction|Divider|FastList|ForEach|Form|Icon|Image|KeyboardAware|KeyboardToolbar|Line|LineTo|LinearGradient|Link|MoveTo|NavigationLink|NavigationSplitView|NavigationStack|NavigationTitle|NumberFlow|PagePager|Path|Picker|PickerDate|Pressable|ProgressBar|ProgressRing|QuadraticTo|Rectangle|RefreshControl|Row|ScrollView|Section|SegmentedControl|Shape|Slider|Spacer|Stack|StatusBar|Switch|Tab|TabBar|Text|TextInput|TextReveal|Toolbar|onActive|onAppear|onBackground|onBlur|onDisappear|onFocus|onInactive)\\b"
+          "match": "\\b(AppBottomBar|Appearance|BottomSheet|Button|Canvas|CanvasImage|CanvasText|Circle|ClosePath|Column|ConfirmationDialog|Content|ContentUnavailable|CubicTo|Dialog|Direction|Divider|FastList|ForEach|Form|Icon|Image|KeyboardAware|KeyboardToolbar|Line|LineTo|LinearGradient|Link|MoveTo|NavigationLink|NavigationSplitView|NavigationStack|NavigationTitle|NumberFlow|PagePager|Path|Picker|PickerDate|Pressable|ProgressBar|ProgressRing|QuadraticTo|Rectangle|RefreshControl|Row|ScrollView|Section|SegmentedControl|Shape|Slider|Spacer|Stack|StatusBar|Switch|Tab|TabBar|Text|TextInput|TextReveal|Toolbar|onActive|onAppear|onBackground|onBlur|onDisappear|onFocus|onInactive)\\b"
         }
       ]
     },

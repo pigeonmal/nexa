@@ -35,7 +35,7 @@ app Welcome {
    capabilities. Choose sensible defaults; ask only for missing information that would change
    product behavior, data safety, or platform support.
 3. **Check the real API.** Read only the relevant entries in
-   [`docs/syntax-audit.md`](../../../docs/syntax-audit.md), then consult the language or navigation
+   [`docs/components/README.md`](../../../docs/components/README.md), then consult the language or navigation
    guide for semantics. The catalog is authoritative; do not guess component names, parameters,
    modifiers, or lifecycle events, and do not copy large API tables into the answer.
 4. **Implement one coherent feature.** Put state and other declarations in their owning app, screen,
@@ -69,24 +69,24 @@ components/TaskRow.nx  # genuinely reused UI
 models/Task.nx         # shared value types
 ```
 
-- App state is for values shared across screens; screen state belongs to one destination; component
-  state belongs to one reusable instance.
-- Use immutable values for fixed data and typed collections for lists. Use `Signal<T>` when a typed
-  plugin API provides reactive external data.
-- Keep UI components declarative. Keep networking, persistence, permission requests, and other side
-  effects in actions or lifecycle hooks, with typed error handling where the API requires it.
-- Put permissions and host configuration in `nexa.config.nx`. Read the plugin's `native.nxid`
-  before configuring or calling a native plugin.
-- Do not edit generated Swift or Kotlin to implement behavior supported by Nexa. If Nexa lacks a
-  required feature, explain the specific gap and offer the closest working design.
+- App state is for values shared across screens (including long-lived native handles such as databases, engines, and warm ML models); screen state belongs to one destination; component state belongs to one reusable instance.
+- Keep heavyweight native resources warm across tab switches: cancel pending operations in `onDisappear`, rather than disposing and reloading ML models or engines on every tab change.
+- Apps with `screen` declarations must provide a `NavigationStack` root in every top-level UI branch. For first-launch onboarding, switch directly at the `app` root (`if !onboardingCompleted { NavigationStack(root: Onboarding, showNavigationBar: false) } else { ... }`) instead of pushing `Onboarding` from `onAppear` or blocking behind a loading branch.
+- For full-screen layouts, custom headers, edge-to-edge cameras/maps, and onboarding (`PagePager(selected: page) { Tab(index: 0) { ... } }`), pass `showNavigationBar: false` on `NavigationStack`, set `width: Fill, height: Fill` on root containers, and apply `SystemInsets.top` / `SystemInsets.bottom` padding where content meets system bars.
+- Avoid duplicated boilerplate: extract shared async workflows, snapshots, and error mapping into top-level `fn` / `async fn` helpers (never declare `fn` inside `screen`, and never nest `Task.launch` inside another `Task.launch`—use sequential `await` inside one task).
+- Annotate `let` bindings explicitly (`let items: Array<T> = []`) when initialized with empty collections, `Json.parse<T>`, `Int64` fallbacks, or `null` branches.
+- Use immutable values for fixed data and typed collections for lists. Use `Signal<T>` when a typed plugin API provides reactive external data.
+- Keep UI components declarative. Keep networking, persistence, permission requests, and other side effects in actions or lifecycle hooks, with typed error handling where the API requires it.
+- Put permissions and host configuration in `nexa.config.nx`. Read the plugin's `native.nxid` before configuring or calling a native plugin.
+- Do not edit generated Swift or Kotlin to implement behavior supported by Nexa. If Nexa lacks a required feature, explain the specific gap and offer the closest working design.
 
 ## Reference map
 
 | Need | Source |
 |---|---|
-| Components, arguments, modifiers, lifecycle hooks | [`docs/syntax-audit.md`](../../../docs/syntax-audit.md) |
+| Component syntax and explanation | [`docs/components/README.md`](../../../docs/components/README.md) |
 | Types, expressions, collections, standard APIs | [`docs/language-guide.md`](../../../docs/language-guide.md) |
-| State, screens, navigation | [`docs/state-and-navigation.md`](../../../docs/state-and-navigation.md) and [`docs/navigation.md`](../../../docs/navigation.md) |
+| State, screens, navigation | [`docs/state-and-navigation.md`](../../../docs/state-and-navigation.md) |
 | Project configuration and CLI | [`docs/getting-started.md`](../../../docs/getting-started.md) |
 | Working app patterns | `examples/` and `examples/archetypes/` |
 | Native plugin APIs | `plugins/<name>/README.md` and `native.nxid` |

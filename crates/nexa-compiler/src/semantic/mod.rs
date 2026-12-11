@@ -4283,6 +4283,40 @@ pub(in crate::semantic) fn lower_function_statements(
                 )?;
                 lowered.push(Action::Expression(value));
             }
+            ast::Stmt::TaskLaunch {
+                handle,
+                executor,
+                body,
+                span,
+            } => {
+                if handle.is_some() {
+                    return Err(CompileError::new(
+                        span,
+                        "function bodies support handle-less `Task.launch` only",
+                    ));
+                }
+                let (actions, _) = lower_function_statements(
+                    body,
+                    &symbols,
+                    functions,
+                    &Type::Void,
+                    true,
+                    structs,
+                    enums,
+                    allow_nullable_generic_plugin_reads,
+                    function_span,
+                    source_file,
+                    loop_depth,
+                )?;
+                lowered.push(Action::TaskLaunch {
+                    handle: None,
+                    executor: match executor {
+                        ast::TaskExecutor::Main => nexa_ir::TaskExecutor::Main,
+                        ast::TaskExecutor::Background => nexa_ir::TaskExecutor::Background,
+                    },
+                    actions,
+                });
+            }
             ast::Stmt::Return { value, .. } => {
                 let value = lower_expr(
                     &value,
@@ -4646,7 +4680,7 @@ pub(in crate::semantic) fn lower_function_statements(
                 return Err(CompileError::new(
                     function_span,
                     format!(
-                        "function bodies currently support `let`, expression, `return`, `if`, and `try/catch`; found unsupported `{}`",
+                        "function bodies currently support `let`, expression, `Task.launch`, `return`, `if`, and `try/catch`; found unsupported `{}`",
                         function_statement_name(&unsupported)
                     ),
                 ));

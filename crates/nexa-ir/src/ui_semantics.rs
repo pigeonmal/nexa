@@ -277,6 +277,8 @@ pub enum PropertyStability {
     StableValue,
     /// Two-way mutable state binding (`state` variable passed into a control/container).
     MutableBinding,
+    /// One-way output binding written by a native component, never read as input.
+    OutputBinding,
     /// Selects a native widget configuration, enum variant, or tree shape.
     Structural,
     /// Build-time resource/asset, translator comment, ref handle, or compile-time tuning constant.
@@ -286,6 +288,7 @@ pub enum PropertyStability {
 /// Semantic value type expected when lowering a built-in property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContractValueType {
+    Float32,
     Float64,
     Number,
     Integer,
@@ -534,6 +537,23 @@ pub const BUILTIN_PROPERTY_CONTRACTS: &[BuiltinPropertyContract] = contract_tabl
     "CubicTo"."control2Y" => (Float64, StableValue, ALL),
     "CubicTo"."x" => (Float64, StableValue, ALL),
     "CubicTo"."y" => (Float64, StableValue, ALL),
+    "CanvasImage"."asset" => (ImageSource, CompileTime, ALL),
+    "CanvasImage"."x" => (Float64, StableValue, ALL),
+    "CanvasImage"."y" => (Float64, StableValue, ALL),
+    "CanvasImage"."width" => (Float64, StableValue, ALL),
+    "CanvasImage"."height" => (Float64, StableValue, ALL),
+    "CanvasImage"."srcX" => (Float64, StableValue, ALL),
+    "CanvasImage"."srcY" => (Float64, StableValue, ALL),
+    "CanvasImage"."srcWidth" => (Float64, StableValue, ALL),
+    "CanvasImage"."srcHeight" => (Float64, StableValue, ALL),
+    "CanvasImage"."opacity" => (Float64, StableValue, ALL),
+    "CanvasText"."text" => (String, StableValue, ALL),
+    "CanvasText"."x" => (Float64, StableValue, ALL),
+    "CanvasText"."y" => (Float64, StableValue, ALL),
+    "CanvasText"."color" => (Color, StableValue, ALL),
+    "CanvasText"."fontSize" => (Float64, StableValue, ALL),
+    "CanvasText"."bold" => (Bool, StableValue, ALL),
+    "CanvasText"."centered" => (Bool, StableValue, ALL),
 
     "LinearGradient"."startColor" => (Color, StableValue, ALL),
     "LinearGradient"."endColor" => (Color, StableValue, ALL),
@@ -783,6 +803,8 @@ pub const BUILTIN_PROPERTY_CONTRACTS: &[BuiltinPropertyContract] = contract_tabl
     "Tab"."role" => (String, Structural, ALL),
 
     "PagePager"."selected" => (Int32, MutableBinding, ALL),
+    "PagePager"."progress" => (Float32, OutputBinding, ALL),
+    "PagePager"."showIndicator" => (Bool, CompileTime, ALL),
 
     "NavigationTitle"."comment" => (String, CompileTime, ALL),
     "NavigationTitle"."subtitle" => (String, StableValue, ALL),
@@ -1337,6 +1359,7 @@ define_kind_catalog! {
     ExprKind {
         This => ("This", "thisValue", "THIS"),
         String => ("String", "literalString", "STRING"),
+        AdaptiveColor => ("AdaptiveColor", "adaptiveColor", "ADAPTIVE_COLOR"),
         LocalizedText => ("LocalizedText", "localizedText", "LOCALIZED_TEXT"),
         Located => ("Located", "located", "LOCATED"),
         Interpolation => ("Interpolation", "interpolation", "INTERPOLATION"),
@@ -1878,6 +1901,7 @@ impl crate::Expr {
         match self {
             Expr::This(_) => ExprKind::This,
             Expr::String(_) => ExprKind::String,
+            Expr::AdaptiveColor { .. } => ExprKind::AdaptiveColor,
             Expr::LocalizedText { .. } => ExprKind::LocalizedText,
             Expr::Located { .. } => ExprKind::Located,
             Expr::Interpolation(_) => ExprKind::Interpolation,

@@ -96,8 +96,8 @@ pub(crate) fn render_bottom_bar_helpers(
                     }
                     out.push_str("\n    }\n");
                 }
-            } else if let Node::PagePager { state, pages } = node {
-                let prefix = format!("nexa_{}_page", state_name(state));
+            } else if let Node::PagePager { state, pages, .. } = node {
+                let prefix = format!("{}_page", state_name(state));
                 for (index, page) in pages.iter().enumerate() {
                     out.push_str(&format!(
                         "\n    @ViewBuilder\n    private func {prefix}_{index}() -> some View {{\n"
@@ -155,40 +155,44 @@ pub(crate) fn render_navigation_toolbar(
 
 pub(crate) fn render_page_pager(
     state: &str,
+    progress: Option<&str>,
+    show_indicator: bool,
     pages: &[Vec<Node>],
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    let prefix = format!("nexa_{}_page", state_name(state));
     let selected = state_name(state);
-    out.line_at(depth, format_args!("VStack(spacing: 0) {{"));
+    let progress_callback = progress
+        .map(|state| {
+            let state = state_name(state);
+            format!("{{ nexaProgress in {state} = nexaProgress }}")
+        })
+        .unwrap_or_else(|| "nil".to_owned());
+    let prefix = format!("{selected}_page");
     out.line_at(
-        depth + 1,
-        format_args!("TabView(selection: ${selected}) {{"),
-    );
-    for index in 0..pages.len() {
-        out.line_at(
-            depth + 2,
-            format_args!(
-                "{prefix}_{index}().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).tag(Int32({index}))"
-            ),
-        );
-    }
-    indent(out, depth + 1);
-    out.push_str(&format!(
-        "}}.tabViewStyle(.page(indexDisplayMode: .never)).animation(.default, value: {selected}).frame(maxWidth: .infinity, maxHeight: .infinity)\n"
-    ));
-    out.line_at(
-        depth + 1,
+        depth,
         format_args!(
-            "NexaPageIndicatorRow(pageCount: {}, selectedIndex: Int({selected})) {{ index in {selected} = Int32(index) }}",
+            "NexaPagePagerPrimitive(pageCount: {}, selectedIndex: Int({selected}), showIndicator: {show_indicator}, onSelect: {{ nexaPageIndex in {selected} = Int32(nexaPageIndex) }}, onProgress: {progress_callback}) {{ nexaPageIndex in",
             pages.len()
         ),
     );
+    out.line_at(depth + 1, format_args!("switch nexaPageIndex {{"));
+    for index in 0..pages.len() {
+        out.line_at(
+            depth + 1,
+            format_args!(
+                "case {index}: {prefix}_{index}().environment(\\.nexaSafeAreaRootFillsWidth, true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"
+            ),
+        );
+    }
     out.line_at(
-        depth,
-        format_args!("}}.frame(maxWidth: .infinity, maxHeight: .infinity)"),
+        depth + 1,
+        format_args!(
+            "default: EmptyView().environment(\\.nexaSafeAreaRootFillsWidth, true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"
+        ),
     );
+    out.line_at(depth + 1, format_args!("}}"));
+    out.line_at(depth, format_args!("}}"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -743,27 +747,58 @@ mod tests {
     }
 
     #[test]
-    fn page_indicator_calls_the_shared_native_row_primitive() {
+    fn page_indicator_visibility_is_passed_to_the_native_pager() {
         let mut output = SourceWriter::new();
-        render_page_pager("currentPage", &[Vec::new(), Vec::new()], 0, &mut output);
-
-        assert!(
-            output.contains(
-                "NexaPageIndicatorRow(pageCount: 2, selectedIndex: Int(nexa_currentPage))"
-            )
+        render_page_pager(
+            "currentPage",
+            None,
+            true,
+            &[Vec::new(), Vec::new()],
+            0,
+            &mut output,
         );
+
+        assert!(output.contains("showIndicator: true"));
     }
 
     #[test]
-    fn page_pager_pages_fill_the_viewport_and_align_to_the_top() {
+    fn page_pager_writes_progress_through_an_optional_output_callback() {
         let mut output = SourceWriter::new();
-        render_page_pager("currentPage", &[Vec::new(), Vec::new()], 0, &mut output);
+        render_page_pager(
+            "currentPage",
+            Some("pageProgress"),
+            false,
+            &[Vec::new(), Vec::new()],
+            0,
+            &mut output,
+        );
+
+        assert!(
+            output.contains("onProgress: { nexaProgress in nexa_pageProgress = nexaProgress })")
+        );
+        assert!(!output.contains("NexaPageIndicatorRow"));
+    }
+
+    #[test]
+    fn page_pager_pages_fill_the_viewport_without_implicit_horizontal_insets() {
+        let mut output = SourceWriter::new();
+        render_page_pager(
+            "currentPage",
+            None,
+            true,
+            &[Vec::new(), Vec::new()],
+            0,
+            &mut output,
+        );
 
         assert!(output.contains(
-            "nexa_currentPage_page_0().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).tag(Int32(0))"
+            "NexaPagePagerPrimitive(pageCount: 2, selectedIndex: Int(nexa_currentPage), showIndicator: true, onSelect:"
         ));
         assert!(output.contains(
-            "nexa_currentPage_page_1().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).tag(Int32(1))"
+            "case 0: nexa_currentPage_page_0().environment(\\.nexaSafeAreaRootFillsWidth, true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"
+        ));
+        assert!(output.contains(
+            "case 1: nexa_currentPage_page_1().environment(\\.nexaSafeAreaRootFillsWidth, true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"
         ));
     }
 

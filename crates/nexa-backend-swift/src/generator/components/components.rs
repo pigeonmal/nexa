@@ -923,8 +923,20 @@ pub(crate) fn render_node(
             depth,
             out,
         ),
-        Node::PagePager { state, pages } => {
-            bottom_bar::render_page_pager(state, pages, depth, out);
+        Node::PagePager {
+            state,
+            progress,
+            show_indicator,
+            pages,
+        } => {
+            bottom_bar::render_page_pager(
+                state,
+                progress.as_deref(),
+                *show_indicator,
+                pages,
+                depth,
+                out,
+            );
         }
         Node::FastList { plan } => {
             if plan

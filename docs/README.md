@@ -1,70 +1,23 @@
-# Nexa Documentation Hub 📚
+# Agent Context Index
 
-[![Platforms](https://img.shields.io/badge/platforms-iOS%2016+%20%7C%20Android%2023+-brightgreen.svg)]()
-[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](../LICENSE)
+Agent goals: enhance/fix Nexa, create `.nx` apps, and create native plugins. Load only the references needed for the task; prefer source code and generated catalogs for accepted behavior, and use design docs for constraints not encoded in tests.
 
-Welcome to the definitive engineering documentation for **Nexa**, the Ahead-Of-Time (AOT) mobile transpiler targeting native **Swift (SwiftUI)** for iOS and **Kotlin (Jetpack Compose)** for Android.
+| Task | Read |
+|---|---|
+| Enhance/fix Nexa framework | [`architecture.md`](architecture.md), the relevant crate under `crates/`, and focused tests |
+| Create a Nexa app | [`language-guide.md`](language-guide.md), [`components/README.md`](components/README.md), [`state-and-navigation.md`](state-and-navigation.md), and a nearby example |
+| Create a native plugin | [`plugins.md`](plugins.md), `crates/nexa-plugin-idl/`, `crates/nexa-codegen/`, and `examples/plugins/` |
+| Component syntax and explanation | [`components/README.md`](components/README.md) → generated from `crates/nexa-syntax/src/catalog.rs`; each component appears on one purpose page |
+| Language types, expressions, functions | [`language-guide.md`](language-guide.md); grammar source: `crates/nexa-syntax/src/catalog.rs` |
+| App setup, config, CLI | [`getting-started.md`](getting-started.md); CLI source: `crates/nexa-cli/src/` |
+| State, screens, routing, lifecycle, navigation implementation | [`state-and-navigation.md`](state-and-navigation.md) |
+| Compiler pipeline / backend constraints | [`architecture.md`](architecture.md); implementation: `crates/` |
+| Native plugin contracts and generation | [`plugins.md`](plugins.md); source: `crates/nexa-plugin-idl/`, `crates/nexa-codegen/` |
+| Animation semantics | [`animations.md`](animations.md) |
+| System / custom icons | [`system-icons.md`](system-icons.md), [`custom-icons.md`](custom-icons.md) |
+| Widgets | [`widgets.md`](widgets.md) |
+| Cross-platform component parity | [`../PARITY.md`](../PARITY.md), `tests/fixtures/component-parity-status.json`, `examples/component-parity/`, `runtime/` |
+| Releases | [`release-checklist.md`](release-checklist.md), `scripts/version.py` |
+| Historical evidence | [`audits/`](audits/); verify findings against current source/tests |
 
-## Quick start
-
-Save this as `App.nx` in a Nexa project, then run `nexa check`:
-
-```nx
-app ReadingQueue {
-    state booksRead: Int32 = 4
-
-    Column(gap: 12, padding: 16) {
-        Text("Books read: \(booksRead)", fontSize: 22, fontWeight: Bold)
-        Button("Finish a book") {
-            booksRead = booksRead + 1
-        }
-    }
-}
-```
-
----
-
-## Documentation Directory
-
-| Section | Guide | Target Audience | Core Topics |
-|---|---|---|---|
-| **Quickstart** | 🚀 [**Getting Started**](getting-started.md) | Beginners & App Developers | Installation, CLI commands, project structure, `nexa.config.nx`, first app |
-| **Language** | 📖 [**Language Guide**](language-guide.md) | All Developers | Types, collections, functions, async/await, `Result<T, E>`, and in-language tests |
-| **UI System** | 🧩 [**Component Guide**](components.md) | UI & UX Engineers | Native component composition patterns and styling |
-| **UI Grammar** | 🧾 [**Syntax Audit**](syntax-audit.md) | App and framework authors | Compiler-generated inventory of accepted components, options, child blocks, and modifiers |
-| **Navigation** | 🧭 [**Navigation Guide**](navigation.md) | Beginners & App Developers | Screens, route arguments, `NavigationStack`, links, sheets, detents, titles, and back navigation |
-| **State** | 🧭 [**State & Navigation**](state-and-navigation.md) | Application Architects | State scopes, `AppBottomBar`, `NavigationSplitView`, `Signal<T>` |
-| **Plugins** | 🔌 [**Native Plugins Guide**](plugins.md) | Systems & Plugin Authors | Local plugin workflow, `.nxid` contracts, native targets, manifest, and analyzer hooks |
-| **Widgets** | 📱 [**Native Widgets Reference**](widgets.md) | Mobile Developers | iOS WidgetKit, Android Glance/RemoteViews, timelines, shared App Group storage |
-| **Design** | 🎨 [**System Icons Catalog**](system-icons.md) | Designers & Developers | Cross-platform icon catalog: Apple SF Symbols & Google Material Symbols |
-| **Design** | 🖋️ [**Custom Icons**](custom-icons.md) | App Developers & Designers | Register icon fonts, map glyph codepoints, and use aliases in native UI |
-| **Internals** | 🏗️ [**Architecture & Performance**](architecture.md) | Compiler & Systems Engineers | AOT pipeline, IR transformation, unboxed state, zero-overhead layout flattening |
-| **Release** | ✅ [**Release Checklist**](release-checklist.md) | Release Maintainers | Workspace gates, both native targets, plugins, DevRuntime parity, cache version, and migration notes |
-
----
-
-## Core Engineering Invariants
-
-```mermaid
-graph LR
-    A[".nx Declarative Source"] --> B["Nexa Rust AOT Compiler"]
-    B --> C["iOS: Swift + SwiftUI\n(Static View Specialization)"]
-    B --> D["Android: Kotlin + Jetpack Compose\n(Unboxed Primitive States)"]
-```
-
-1. **Zero Runtime Engine or Dynamic Interpreter**:
-   Generated applications link directly against platform SDKs (`UIKit`/`SwiftUI` and `AndroidX`/`Jetpack Compose`). There is no bundled V8, Hermes, or Dart VM.
-2. **Zero `AnyView` or State Boxing**:
-   - In Swift: Virtualized lists (`FastList`) compile into specialized generic views with zero type erasure.
-   - In Kotlin: Primitive state types compile into unboxed specialized holders (`mutableIntStateOf`, `mutableDoubleStateOf`).
-3. **Deterministic & Idempotent Builds**:
-   All scaffolding templates and generated native codebases are 100% deterministic, reproducible, and verifiable.
-4. **Strongly-Typed Cross-Platform Plugins**:
-   Platform extensions use `.nxid` contracts to generate typed Swift and Kotlin bindings. C++ adapters are available for supported API shapes.
-
----
-
-## Need Help?
-
-- **Official Plugins Directory**: Check out [`plugins/`](../plugins/README.md) for camera, maps, biometrics, SQLite, audio/video players, and push notifications.
-- **Example Applications**: Review production-grade sample applications in [`examples/`](../examples/).
+Generated references are read-only: regenerate them from their declared source and gates in [`../AGENTS.md`](../AGENTS.md) §5.1.

@@ -199,6 +199,10 @@ pub struct UiFacts {
     pub progress_ring_present: bool,
     /// Immediate-mode native canvas drawing is used in generated UI.
     pub canvas: bool,
+    /// Immediate-mode native canvas draws text captions.
+    pub canvas_text: bool,
+    /// Immediate-mode native canvas draws bundled asset images/sprites.
+    pub canvas_image: bool,
     /// Android's optional Material 3 wavy circular indicator API is reachable.
     pub progress_ring_android_wave: bool,
     pub segmented_control_present: bool,
@@ -340,6 +344,8 @@ pub struct PressableFacts {
     /// A drag that reads velocity and shares `detectTransformGestures` with pinch.
     pub drag_velocity_with_pinch: bool,
     pub pinch: bool,
+    /// A unified local-coordinate pointer press/move/up/cancel handler.
+    pub pointer: bool,
     /// A pressable without long-press actions (native clickable path).
     pub clickable: bool,
 }
@@ -1324,23 +1330,9 @@ fn observe_node(
         Node::Canvas { style, draws, .. } => {
             observe_style(style, &mut ui.style);
             ui.canvas = true;
-            for draw in draws {
-                let colors: Vec<&crate::ColorExpression> = match draw {
-                    crate::CanvasDraw::Circle { fill, stroke, .. }
-                    | crate::CanvasDraw::Rectangle { fill, stroke, .. }
-                    | crate::CanvasDraw::Path { fill, stroke, .. } => {
-                        std::iter::once(fill).chain(stroke.iter()).collect()
-                    }
-                    crate::CanvasDraw::Line { color, .. } => vec![color],
-                };
-                ui.style.dynamic_color |= colors.iter().any(|color| color_is_dynamic(color));
-                scope_of(ui, scope).adaptive_background |= colors.iter().any(|color| {
-                    matches!(
-                        color,
-                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
-                    )
-                });
-            }
+            let mut adaptive_background = false;
+            observe_canvas_draws(draws, ui, &mut adaptive_background);
+            scope_of(ui, scope).adaptive_background |= adaptive_background;
         }
         Node::Button {
             icon,
@@ -1565,12 +1557,14 @@ fn observe_node(
             children,
             haptic,
             fill_max_size,
+            actions,
             double_tap_actions,
             long_press_actions,
             context_menu,
             drag_parameters,
             drag_actions,
             pinch_parameter,
+            pointer_parameters,
             ..
         } => {
             ui.pressable.present = true;
@@ -1578,6 +1572,7 @@ fn observe_node(
             scope_of(ui, scope).haptic |= haptic.is_some();
             let long_press = !long_press_actions.is_empty();
             let double_tap = !double_tap_actions.is_empty();
+            let has_pointer = pointer_parameters.len() == 5;
             ui.pressable.context_menu |= !context_menu.is_empty();
             ui.pressable.long_press |= long_press;
             ui.pressable.double_tap |= double_tap;
@@ -1594,7 +1589,9 @@ fn observe_node(
                 ui.pressable.drag_velocity_with_pinch |= reads_velocity && has_pinch;
             }
             ui.pressable.pinch |= has_pinch;
-            ui.pressable.clickable |= !long_press && !double_tap && context_menu.is_empty();
+            ui.pressable.pointer |= has_pointer;
+            ui.pressable.clickable |=
+                !actions.is_empty() && !long_press && !double_tap && context_menu.is_empty();
             record_child_layout(children, ui);
         }
         Node::NavigationLink { children, .. } => {
@@ -1879,6 +1876,59 @@ fn record_text_font(node: &Node, ui: &mut UiFacts) {
     }
 }
 
+fn observe_canvas_draws(
+    draws: &[crate::CanvasDraw],
+    ui: &mut UiFacts,
+    adaptive_background: &mut bool,
+) {
+    for draw in draws {
+        match draw {
+            crate::CanvasDraw::Circle { fill, stroke, .. }
+            | crate::CanvasDraw::Rectangle { fill, stroke, .. }
+            | crate::CanvasDraw::Path { fill, stroke, .. } => {
+                for color in std::iter::once(fill).chain(stroke.iter()) {
+                    ui.style.dynamic_color |= color_is_dynamic(color);
+                    *adaptive_background |= matches!(
+                        color,
+                        crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                    );
+                }
+            }
+            crate::CanvasDraw::Line { color, .. } => {
+                ui.style.dynamic_color |= color_is_dynamic(color);
+                *adaptive_background |= matches!(
+                    color,
+                    crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                );
+            }
+            crate::CanvasDraw::Image { asset, .. } => {
+                ui.canvas_image = true;
+                ui.image.asset = true;
+                ui.image.gif_asset |= asset.to_ascii_lowercase().ends_with(".gif");
+            }
+            crate::CanvasDraw::Text { color, .. } => {
+                ui.canvas_text = true;
+                ui.style.dynamic_color |= color_is_dynamic(color);
+                *adaptive_background |= matches!(
+                    color,
+                    crate::ColorExpression::Static(ColorValue::Adaptive { .. })
+                );
+            }
+            crate::CanvasDraw::Conditional {
+                then_draws,
+                else_draws,
+                ..
+            } => {
+                observe_canvas_draws(then_draws, ui, adaptive_background);
+                observe_canvas_draws(else_draws, ui, adaptive_background);
+            }
+            crate::CanvasDraw::ForEach { draws, .. } => {
+                observe_canvas_draws(draws, ui, adaptive_background);
+            }
+        }
+    }
+}
+
 fn icon_codepoint(expression: &Expr) -> Option<u32> {
     match expression {
         Expr::Number { raw, .. } => raw.parse().ok(),
@@ -1948,6 +1998,7 @@ fn node_uses_navigation_actions(node: &Node) -> bool {
             long_press_actions,
             drag_actions,
             pinch_actions,
+            pointer_actions,
             ..
         } => [
             actions,
@@ -1955,6 +2006,7 @@ fn node_uses_navigation_actions(node: &Node) -> bool {
             long_press_actions,
             drag_actions,
             pinch_actions,
+            pointer_actions,
         ]
         .into_iter()
         .any(|actions| actions_use_navigation(actions)),
@@ -2718,6 +2770,8 @@ mod tests {
             drag_actions: Vec::new(),
             pinch_parameter: None,
             pinch_actions: Vec::new(),
+            pointer_parameters: Vec::new(),
+            pointer_actions: Vec::new(),
         }]);
         let facts = ModuleFacts::analyze(&module);
         assert!(facts.ui.app.haptic);

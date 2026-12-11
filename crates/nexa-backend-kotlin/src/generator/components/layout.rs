@@ -33,6 +33,27 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         uses_canvas,
         "androidx.compose.ui.graphics.drawscope.withTransform",
     );
+    imports.add(
+        features.facts.ui.canvas_text,
+        "androidx.compose.ui.text.drawText",
+    );
+    imports.add(
+        features.facts.ui.canvas_text,
+        "androidx.compose.ui.text.rememberTextMeasurer",
+    );
+    imports.add(features.facts.ui.canvas_text, "androidx.compose.ui.unit.sp");
+    imports.add(
+        features.facts.ui.canvas_image,
+        "androidx.compose.ui.graphics.FilterQuality",
+    );
+    imports.add(
+        features.facts.ui.canvas_image,
+        "androidx.compose.ui.unit.IntOffset",
+    );
+    imports.add(
+        features.facts.ui.canvas_image,
+        "androidx.compose.ui.unit.IntSize",
+    );
     let uses_safe_area = features.uses_safe_area_inset || features.uses_safe_area_endpoint;
     imports.add(
         uses_safe_area || features.uses_keyboard_aware || features.uses_form,

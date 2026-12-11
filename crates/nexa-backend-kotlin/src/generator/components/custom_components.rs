@@ -199,6 +199,9 @@ fn render_component(
     }
     out.push_str(") {\n");
 
+    if needs_navigation {
+        out.push_str("    val nexaModalDismiss = LocalNexaModalDismiss.current\n");
+    }
     if features.component_uses_task_scope(&component.name) {
         out.push_str("    val nexaTaskScope = rememberCoroutineScope()\n");
     }
@@ -343,6 +346,11 @@ fn render_component_states(states: &[nexa_ir::State], depth: usize, out: &mut So
                 crate::generator::expressions::expression(&state.initial)
             ));
         } else if state.mutable {
+            let remember = if state::uses_saveable_state(state) {
+                "androidx.compose.runtime.saveable.rememberSaveable"
+            } else {
+                "remember"
+            };
             if state::is_mutable_collection(state) {
                 out.push_str(&format!(
                     "val {name} = remember {{ {} }}\n",
@@ -350,7 +358,7 @@ fn render_component_states(states: &[nexa_ir::State], depth: usize, out: &mut So
                 ));
             } else {
                 out.push_str(&format!(
-                    "var {name} by remember {{ {} }}\n",
+                    "var {name} by {remember} {{ {} }}\n",
                     state::kotlin_state_initializer(state)
                 ));
             }

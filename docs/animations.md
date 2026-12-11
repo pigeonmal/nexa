@@ -1,11 +1,11 @@
-# Nexa Animations
+# Animation Semantics
 
 > [!NOTE]
 > **Scope:** native state, layout, and conditional-view motion | **Targets:** SwiftUI and Jetpack Compose | **Execution:** AOT and DevRuntime
 
-Nexa exposes a typed animation API that maps to native platform animation systems. Springs are intended for interactive motion; tweens provide a shared duration and easing curve when timing must be predictable.
+Typed animation values map to native SwiftUI and Compose APIs in AOT and DevRuntime. Springs suit interactive motion; tweens specify duration and easing.
 
-**10-second start:** wrap the state write in `withAnimation` and choose a spring or timed curve.
+State-driven motion uses `withAnimation` around the state write:
 
 ```nx
 app AnimatedProgress {
@@ -242,4 +242,4 @@ Scoped `withAnimation` updates on iOS follow the system Reduce Motion setting. C
 
 Nexa uses native animation engines directly, with no frame-by-frame Nexa runtime work. It supports spring and timed curves, per-tween delays, custom cubic Bézier easing, conditional fade, slide, fade-slide, and scale transitions, and content-size animation for layout containers. General keyframe timelines and repeat-forever timing curves are not part of the API yet. `Marquee` supplies continuous container motion with its own lifecycle.
 
-For component signatures and layout-style options, see the [component guide](components.md) and [syntax audit](syntax-audit.md).
+Marquee is available on `Column` and `Row`; see the generated [layout reference](components/layout.md#column). The parameter table above remains the source for animation behavior.

@@ -199,6 +199,41 @@ pub(super) fn write_android_image_keep_rules(
                             }
                         }
                     }
+                } else if let nexa_ir::Node::Canvas { draws, .. } = node {
+                    fn collect_canvas_assets(
+                        draws: &[nexa_ir::CanvasDraw],
+                        known_drawables: &BTreeSet<String>,
+                        references: &mut BTreeSet<String>,
+                    ) {
+                        for draw in draws {
+                            match draw {
+                                nexa_ir::CanvasDraw::Image { asset, .. } => {
+                                    let stem =
+                                        asset.rsplit_once('.').map_or(asset.as_str(), |(s, _)| s);
+                                    if valid_image_asset_name(stem) {
+                                        if asset.to_ascii_lowercase().ends_with(".gif") {
+                                            references.insert(format!("@raw/{stem}"));
+                                        } else if !known_drawables.contains(stem) {
+                                            references.insert(format!("@drawable/{stem}"));
+                                        }
+                                    }
+                                }
+                                nexa_ir::CanvasDraw::Conditional {
+                                    then_draws,
+                                    else_draws,
+                                    ..
+                                } => {
+                                    collect_canvas_assets(then_draws, known_drawables, references);
+                                    collect_canvas_assets(else_draws, known_drawables, references);
+                                }
+                                nexa_ir::CanvasDraw::ForEach { draws, .. } => {
+                                    collect_canvas_assets(draws, known_drawables, references);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    collect_canvas_assets(draws, known_drawables, &mut references);
                 }
             },
             &mut |_| {},

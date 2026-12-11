@@ -588,20 +588,19 @@ fn walk_invocation(
             if let Some(actions) = modifier_actions("onDoubleTap") {
                 walk_actions(actions, names, used, target, file, warnings);
             }
-            if let Some((parameters, actions)) = inv.modifiers.iter().find_map(|modifier| {
-                (modifier.name == "onDrag" || modifier.name == "onPinch")
-                    .then_some(&modifier.body)
-                    .and_then(|body| match body {
-                        ast::ModifierBody::EventActions {
-                            parameters,
-                            actions,
-                        } => Some((parameters, actions)),
-                        _ => None,
-                    })
-            }) {
-                let mut drag_names = names.clone();
-                drag_names.extend(parameters.iter().cloned());
-                walk_actions(actions, &drag_names, used, target, file, warnings);
+            for modifier in &inv.modifiers {
+                if (modifier.name == "onDrag"
+                    || modifier.name == "onPinch"
+                    || modifier.name == "onPointer")
+                    && let ast::ModifierBody::EventActions {
+                        parameters,
+                        actions,
+                    } = &modifier.body
+                {
+                    let mut event_names = names.clone();
+                    event_names.extend(parameters.iter().cloned());
+                    walk_actions(actions, &event_names, used, target, file, warnings);
+                }
             }
         }
         "NavigationStack" => {

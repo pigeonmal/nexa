@@ -1,31 +1,8 @@
-# Nexa Architecture & Performance Model
+# AOT Architecture and Performance
 
-Nexa is an Ahead-Of-Time (AOT) transpiler that compiles declarative `.nx` source files directly into native **Swift (SwiftUI)** for iOS and **Kotlin (Jetpack Compose)** for Android.
+Pipeline: `.nx` → parser/AST → semantic compiler → typed IR → SwiftUI or Compose source. DevRuntime interprets typed IR in debug builds only; releases remain AOT. See `crates/` for implementation and measure generated builds before drawing performance conclusions.
 
-Nexa emits native Swift and Kotlin source for the platform toolchains. Release apps do not bundle a Nexa interpreter or JavaScript engine; performance depends on the generated app and its native dependencies, so compare measured builds rather than infer speed from the compilation model.
-
-| **Scope**: compiler pipeline and generated output | **Targets**: SwiftUI and Jetpack Compose | **Audience**: compiler and app engineers |
-
-## Quick start
-
-This small app is valid `.nx` source; run `nexa check` to compile it for both targets:
-
-```nx
-app ArchitectureExample {
-    state completedReviews: Int32 = 2
-
-    Column(gap: 8, padding: 16) {
-        Text("Reviews completed: \(completedReviews)")
-        Button("Record a review") {
-            completedReviews = completedReviews + 1
-        }
-    }
-}
-```
-
----
-
-## 1. Engine Comparison
+## Engine Comparison
 
 | Feature | React Native | Flutter | Capacitor / Ionic | Nexa |
 |---|---|---|---|---|

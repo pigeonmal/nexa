@@ -1567,6 +1567,13 @@ internal class NexaDevStateStore(internal val context: Context) {
                 }
             }
             NexaDevExprKind.STRING -> payload as? String ?: ""
+            NexaDevExprKind.ADAPTIVE_COLOR -> {
+                val fields = payload as? JSONObject ?: JSONObject()
+                NexaDevAdaptiveColor(
+                    light = fields.optJSONObject("light") ?: JSONObject(),
+                    dark = fields.optJSONObject("dark") ?: JSONObject(),
+                )
+            }
             NexaDevExprKind.LOCALIZED_TEXT -> {
                 val fields = payload as? JSONObject ?: JSONObject()
                 val key = fields.optString("key")

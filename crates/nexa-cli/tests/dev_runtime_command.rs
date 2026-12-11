@@ -2174,7 +2174,7 @@ fn development_runtime_renders_bottom_tabs_on_both_platforms() {
 
     let swift = read_ios_dev_runtime(&output);
     assert!(swift.contains("case NexaDevNodeKind.appBottomBar:"));
-    assert!(swift.contains("TabView(selection: Binding("));
+    assert!(swift.contains("TabView(selection: selection)"));
     assert!(swift.contains("private func nexaDevTabBadge("));
     assert!(swift.contains(
         "nexaDevStringProperty(tab[\"badge\"], store: store, locals: locals, scope: scope) ?? \"\""

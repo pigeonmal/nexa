@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use nexa_testkit::{TestProject, Toolchain, example_path};
@@ -78,6 +79,45 @@ fn generate_example(project: &TestProject, example: &str, target: &str) -> PathB
         assert!(!gradle.to_ascii_lowercase().contains("cronet"));
     }
     output
+}
+
+fn typecheck_ios_hosts(hosts: &[(&str, &str, Vec<String>)], sdk: &str) {
+    if hosts.is_empty() {
+        return;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |parallelism| parallelism.get())
+        .min(10)
+        .min(hosts.len());
+    let next_host = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next_host.fetch_add(1, Ordering::Relaxed);
+                    let Some((name, deployment_target, sources)) = hosts.get(index) else {
+                        break;
+                    };
+                    let built = Command::new("xcrun")
+                        .args(["--sdk", "iphonesimulator", "swiftc", "-typecheck", "-sdk"])
+                        .arg(sdk)
+                        .arg("-target")
+                        .arg(*deployment_target)
+                        .args(sources)
+                        .output()
+                        .expect("Swift compiler should start");
+                    assert!(
+                        built.status.success(),
+                        "generated iOS sources for `{name}` failed to type-check:\n{}\n{}",
+                        String::from_utf8_lossy(&built.stdout),
+                        String::from_utf8_lossy(&built.stderr)
+                    );
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -900,64 +940,15 @@ fn generated_ios_example_hosts_build_with_xcode_when_available_inner() {
     };
 
     let temp = TestProject::new("nexa-native-examples-ios");
+    let mut hosts = Vec::with_capacity(EXAMPLES.len() + 2);
     for example in EXAMPLES {
         let project = generate_example(&temp, example, "ios");
         let source_root = project.join("ios");
         let sources = swift_sources(&source_root.join(example_app_dir(example)));
-        let mut command = Command::new("xcrun");
-        command
-            .args([
-                "--sdk",
-                "iphonesimulator",
-                "swiftc",
-                "-typecheck",
-                "-sdk",
-                sdk,
-                "-target",
-                "arm64-apple-ios16.0-simulator",
-            ])
-            .args(&sources);
-        let built = command.output().expect("Swift compiler should start");
-        assert!(
-            built.status.success(),
-            "generated iOS sources for `{example}` failed to type-check:\n{}\n{}",
-            String::from_utf8_lossy(&built.stdout),
-            String::from_utf8_lossy(&built.stderr)
-        );
+        hosts.push((*example, "arm64-apple-ios16.0-simulator", sources));
     }
 
-    let dev_project = temp.join("spring-animation-dev-ios");
-    nexa_cli::generate_dev_project(
-        &example_path("spring_animation.nx"),
-        "ios",
-        &dev_project,
-        "NexaSpringAnimation",
-        "ws://127.0.0.1:43210",
-        "0123456789abcdef0123456789abcdef",
-    )
-    .expect("generate iOS DevRuntime host");
-    let sources = swift_sources(&dev_project.join("ios/NexaSpringAnimation"));
-    let built = Command::new("xcrun")
-        .args([
-            "--sdk",
-            "iphonesimulator",
-            "swiftc",
-            "-typecheck",
-            "-sdk",
-            sdk,
-            "-target",
-            "arm64-apple-ios16.0-simulator",
-        ])
-        .args(&sources)
-        .output()
-        .expect("Swift compiler should start for the iOS DevRuntime host");
-    assert!(
-        built.status.success(),
-        "iOS DevRuntime host failed to type-check:\n{}\n{}",
-        String::from_utf8_lossy(&built.stdout),
-        String::from_utf8_lossy(&built.stderr)
-    );
-
+    // The dedicated animation test also compiles the spring DevRuntime host.
     let split_view_dev_project = temp.join("adaptive-workspace-dev-ios");
     nexa_cli::generate_dev_project(
         &example_path("adaptive_workspace.nx"),
@@ -969,26 +960,11 @@ fn generated_ios_example_hosts_build_with_xcode_when_available_inner() {
     )
     .expect("generate iOS split-view DevRuntime host");
     let sources = swift_sources(&split_view_dev_project.join("ios/NexaAdaptiveWorkspace"));
-    let built = Command::new("xcrun")
-        .args([
-            "--sdk",
-            "iphonesimulator",
-            "swiftc",
-            "-typecheck",
-            "-sdk",
-            sdk,
-            "-target",
-            "arm64-apple-ios16.0-simulator",
-        ])
-        .args(&sources)
-        .output()
-        .expect("Swift compiler should start for the iOS split-view DevRuntime host");
-    assert!(
-        built.status.success(),
-        "iOS split-view DevRuntime host failed to type-check:\n{}\n{}",
-        String::from_utf8_lossy(&built.stdout),
-        String::from_utf8_lossy(&built.stderr)
-    );
+    hosts.push((
+        "iOS split-view DevRuntime host",
+        "arm64-apple-ios16.0-simulator",
+        sources,
+    ));
 
     let plugin_dev_project = temp.join("video-player-dev-ios");
     nexa_cli::generate_dev_project(
@@ -1002,26 +978,12 @@ fn generated_ios_example_hosts_build_with_xcode_when_available_inner() {
     )
     .expect("generate iOS DevRuntime host with class, event, and component plugin APIs");
     let sources = swift_sources(&plugin_dev_project.join("ios/NexaVideoPlayerDemo"));
-    let built = Command::new("xcrun")
-        .args([
-            "--sdk",
-            "iphonesimulator",
-            "swiftc",
-            "-typecheck",
-            "-sdk",
-            sdk,
-            "-target",
-            "arm64-apple-ios17.0-simulator",
-        ])
-        .args(&sources)
-        .output()
-        .expect("Swift compiler should start for the iOS plugin DevRuntime host");
-    assert!(
-        built.status.success(),
-        "iOS plugin DevRuntime host failed to type-check:\n{}\n{}",
-        String::from_utf8_lossy(&built.stdout),
-        String::from_utf8_lossy(&built.stderr)
-    );
+    hosts.push((
+        "iOS plugin DevRuntime host",
+        "arm64-apple-ios17.0-simulator",
+        sources,
+    ));
+    typecheck_ios_hosts(&hosts, sdk);
 }
 
 #[test]
@@ -1190,28 +1152,7 @@ fn generated_android_example_hosts_build_with_gradle_when_available() {
         String::from_utf8_lossy(&built.stderr)
     );
 
-    let dev_project = temp.join("spring-animation-dev-android");
-    nexa_cli::generate_dev_project(
-        &example_path("spring_animation.nx"),
-        "android",
-        &dev_project,
-        "NexaSpringAnimation",
-        "ws://127.0.0.1:43210",
-        "0123456789abcdef0123456789abcdef",
-    )
-    .expect("generate Android DevRuntime host");
-    let built = Command::new(gradle)
-        .args([":app:assembleDebug"])
-        .current_dir(dev_project.join("android"))
-        .output()
-        .expect("Gradle should start for the Android DevRuntime host");
-    assert!(
-        built.status.success(),
-        "Android DevRuntime host failed to compile:\n{}\n{}",
-        String::from_utf8_lossy(&built.stdout),
-        String::from_utf8_lossy(&built.stderr)
-    );
-
+    // The dedicated animation test also builds the spring DevRuntime host.
     let plugin_dev_project = temp.join("video-player-dev-android");
     nexa_cli::generate_dev_project(
         &Path::new(env!("CARGO_MANIFEST_DIR"))

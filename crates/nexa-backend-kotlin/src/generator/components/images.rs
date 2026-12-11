@@ -191,6 +191,15 @@ internal fun NexaAssetImagePrimitive(
     )
 }
 
+@Composable
+internal fun nexaCanvasBitmap(resourceId: Int): androidx.compose.ui.graphics.ImageBitmap? {
+    if (resourceId == 0) return null
+    val context = androidx.compose.ui.platform.LocalContext.current
+    return remember(context, resourceId) {
+        android.graphics.BitmapFactory.decodeResource(context.resources, resourceId)?.asImageBitmap()
+    }
+}
+
 "#,
         );
     }

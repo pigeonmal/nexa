@@ -229,7 +229,7 @@ fn render_function(function: &Function, out: &mut SourceWriter) {
     out.push_str(&kotlin_type(&function.return_type));
     out.push_str(" {\n");
     if let Some(actions) = &function.body_actions {
-        controls::render_actions(actions, 1, out);
+        controls::render_function_actions(actions, 1, out);
     } else {
         for local in &function.locals {
             out.line_at(

@@ -280,7 +280,8 @@ fn reusable_component_refs_capture_typed_methods_in_both_dev_runtimes() {
             vec![
                 "componentRef?.attach(componentScope, parameters)",
                 "component/$name/ref/${it.identity}",
-                "componentInstanceId = remember(name) { java.util.UUID.randomUUID().toString() }",
+                "val componentInstanceId = store.stableNodeIdentity(node)",
+                "?: remember(name) { java.util.UUID.randomUUID().toString() }",
                 "store.clearNativeTasks(componentScope)",
             ],
         ),
@@ -2508,6 +2509,8 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
         },
         Node::PagePager {
             state: "page".to_owned(),
+            progress: None,
+            show_indicator: true,
             pages: vec![
                 vec![Node::Text {
                     value: Expr::String("First page".to_owned()),
@@ -2939,8 +2942,8 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             "iOS DevRuntime omitted {primitive}"
         );
     }
-    assert!(swift.contains("NexaPageIndicatorRow("));
-    assert!(swift_runtime.contains("NexaPageIndicatorRow("));
+    assert!(swift.contains("showIndicator: true"));
+    assert!(swift_runtime.contains("showIndicator: showIndicator"));
     let swift_ring_call = swift
         .lines()
         .find(|line| line.contains("NexaProgressRingPrimitive(progress:"))
@@ -3068,6 +3071,10 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
     }
     assert!(kotlin.contains("NexaPageIndicatorRow("));
     assert!(kotlin_runtime.contains("NexaPageIndicatorRow("));
+    assert!(kotlin.contains("pageProgress = { ("));
+    assert!(kotlin.contains("currentPageOffsetFraction"));
+    assert!(kotlin_runtime.contains("pageProgress = {"));
+    assert!(kotlin_runtime.contains("currentPageOffsetFraction"));
     for output in [&kotlin, &kotlin_runtime] {
         assert!(
             output.contains("NexaNavigationSplitViewPrimitive("),
@@ -3347,11 +3354,6 @@ fn aot_prunes_unreachable_shared_components_while_dev_hosts_preload_them() {
             "struct NexaConfirmationDialogPrimitive<Actions: View>",
             "internal fun NexaConfirmationDialogPrimitive(",
             "NexaConfirmationDialogPrimitive(",
-        ),
-        (
-            "struct NexaPageIndicatorRow: View",
-            "internal fun NexaPageIndicatorRow(",
-            "NexaPageIndicatorRow(",
         ),
         (
             "struct NexaNavigationSplitViewPrimitive<Sidebar: View, Detail: View>",
@@ -4783,16 +4785,48 @@ fn android_dev_navigation_leaves_grouped_surfaces_with_their_components() {
 }
 
 #[test]
-fn ios_dev_page_pager_pages_match_aot_top_alignment() {
+fn ios_dev_page_pager_fills_the_page_root_without_implicit_insets() {
     let (root, _) = fixture();
     let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS renderer");
-    let pager = section(&swift, "case \"PagePager\":", "case \"Toolbar\":");
+    let dispatch = section(
+        &swift,
+        "case NexaDevNodeKind.pagePager:",
+        "case NexaDevNodeKind.toolbar:",
+    );
+    let pager = section(
+        &swift,
+        "private struct NexaDevPagePagerView: View {",
+        "private func nexaDevNodeContainsFastList(",
+    );
 
     assert!(
-        pager.contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)"),
-        "DevRuntime page content must use AOT's top-aligned viewport frame"
+        dispatch.contains("NexaDevPagePagerView("),
+        "DevRuntime PagePager dispatch must delegate to NexaDevPagePagerView"
     );
+    assert!(
+        pager.contains(".environment(\\.nexaSafeAreaRootFillsWidth, true)"),
+        "DevRuntime page root must fill the available width like Android"
+    );
+    assert!(
+        pager.contains("alignment: .topLeading)"),
+        "DevRuntime page content must align to the leading edge like Android"
+    );
+    assert!(pager.contains("progressState: String?"));
+    assert!(pager.contains("store.setOutputValue(name, value: value, scope: scope)"));
+    assert!(pager.contains("showIndicator: showIndicator"));
+    assert!(!pager.contains("NexaPageIndicatorRow"));
+    let swift_primitives =
+        fs::read_to_string(root.join("../../crates/nexa-backend-swift/src/generator/mod.rs"))
+            .expect("read Swift generated primitives");
+    let page_pager = section(
+        &swift_primitives,
+        "// nexa-codegen: NexaPagePagerPrimitive",
+        "// nexa-codegen: NexaNavigationSplitViewPrimitive",
+    );
+    assert!(page_pager.contains("private let pageControl = UIPageControl()"));
+    assert!(page_pager.contains("func scrollViewDidScroll(_ scrollView: UIScrollView)"));
+    assert!(page_pager.contains("updatePageControl()"));
 }
 
 #[test]
@@ -4802,19 +4836,37 @@ fn android_dev_page_pager_commits_only_settled_swipe_pages() {
         .expect("read Android DevRuntime renderer");
     let pager = section(&renderer, "\"PagePager\" -> {", "\"Toolbar\" -> {");
 
-    assert!(pager.contains(
-        "LaunchedEffect(pageState.settledPage) { store.setState(state, pageState.settledPage, scope) }"
-    ));
-    assert!(pager.contains("selected != pageState.settledPage"));
-    assert!(pager.contains("currentPage = pageState.settledPage"));
+    assert!(pager.contains("LaunchedEffect(pageState.settledPage)"));
+    assert!(pager.contains("lastSyncedPage.intValue = pageState.settledPage"));
+    assert!(pager.contains("store.setState(state, pageState.settledPage, scope)"));
+    assert!(pager.contains("if (progressState != null)"));
+    assert!(pager.contains("snapshotFlow {"));
+    assert!(pager.contains("store.setState(progressState, progress, scope)"));
+    assert!(!pager.contains("store.state(progressState, scope)"));
+    assert!(
+        pager.contains("selected != lastSyncedPage.intValue && selected != pageState.currentPage")
+    );
+    assert!(pager.contains("currentPage = pageState.currentPage"));
     assert!(
         pager.contains("overscrollEffect = null"),
         "the Android DevRuntime pager should not stretch page content at its edges"
     );
-    assert!(
-        !pager.contains("LaunchedEffect(pageState.currentPage)"),
-        "a page under a finger must not feed its transient currentPage back into selected state"
+}
+
+#[test]
+fn android_dev_page_components_keep_state_when_the_pager_recomposes_them() {
+    let (root, _) = fixture();
+    let renderer = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
+        .expect("read Android DevRuntime renderer");
+    let component = section(
+        &renderer,
+        "NexaDevNodeKind.COMPONENT_CALL -> {",
+        "NexaDevNodeKind.NATIVE_COMPONENT_CALL -> {",
     );
+
+    assert!(component.contains("store.stableNodeIdentity(node)"));
+    assert!(component.contains("?: remember(name) { java.util.UUID.randomUUID().toString() }"));
+    assert!(component.contains("component/$name/$componentInstanceId"));
 }
 
 #[test]

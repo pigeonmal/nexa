@@ -1282,15 +1282,24 @@ pub(super) fn copy_android_plugin_cpp_sources(
             let package_root = Path::new(&plugin.idl_path)
                 .parent()
                 .ok_or_else(|| format!("invalid plugin IDL path `{}`", plugin.idl_path))?;
-            let fragment = Path::new(fragment);
-            if !fragment.starts_with(package_root) {
+            let package_root = fs::canonicalize(package_root)
+                .map_err(|error| format!("{}: {error}", package_root.display()))?;
+            let fragment_path = Path::new(fragment);
+            let fragment_path = if fragment_path.is_absolute() {
+                fragment_path.to_path_buf()
+            } else {
+                package_root.join(fragment_path)
+            };
+            let fragment_path = fs::canonicalize(&fragment_path)
+                .map_err(|error| format!("{}: {error}", fragment_path.display()))?;
+            if !fragment_path.starts_with(&package_root) {
                 return Err(format!(
                     "Android CMake fragment is outside plugin package: {}",
-                    fragment.display()
+                    fragment_path.display()
                 ));
             }
             let relative = format!("Plugin{plugin_index}/NexaPluginCMake.cmake");
-            copy_if_changed(fragment, &destination.join(&relative))?;
+            copy_if_changed(&fragment_path, &destination.join(&relative))?;
             cmake_fragments.push(relative);
         }
     }

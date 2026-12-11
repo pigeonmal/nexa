@@ -136,7 +136,7 @@ final class NexaDevStateStore: ObservableObject {
         "top", "bottom", "leading", "trailing", "x", "y", "radius", "selector",
     ]
     var onRuntimeFailure: ((Error, String) -> Void)?
-    @Published var revision = 0
+    private(set) var revision = 0
     /// Advances only when a new module revision is installed. The test-only
     /// frame fence uses it so ordinary state mutations cannot masquerade as a
     /// rendered module update.
@@ -330,11 +330,15 @@ final class NexaDevStateStore: ObservableObject {
         objectWillChange.send()
     }
 
-    private func invalidateReaders(of key: String, sourceScope: String) {
+    private func invalidateReaders(
+        of key: String,
+        sourceScope: String,
+        invalidateSourceWhenUnread: Bool = true
+    ) {
         revision += 1
         var readers = stateReaders[key] ?? []
         let nodeReaders = nodeStateReaders[key] ?? []
-        if nodeReaders.isEmpty { readers.insert(sourceScope) }
+        if nodeReaders.isEmpty && invalidateSourceWhenUnread { readers.insert(sourceScope) }
         for scope in readers { invalidateScope(scope) }
         for identity in nodeReaders { nodeRevisions[identity]?.invalidate() }
     }
@@ -1415,6 +1419,23 @@ final class NexaDevStateStore: ObservableObject {
         invalidateReaders(of: storageKey, sourceScope: scope)
     }
 
+    /// Writes a component-owned output binding without invalidating its whole
+    /// scope when nobody reads the value. Actual node readers still receive a
+    /// targeted revision, which is important for per-frame pager progress.
+    func setOutputValue(_ name: String, value: Any, scope: String) {
+        let storageKey = stateStorageKey(name, scope: scope)
+        if let current = values[storageKey], valuesAreEqualWithoutTraversingCollections(current, value) {
+            return
+        }
+        values[storageKey] = value
+        runtimeTrace("output_update \(runtimeTraceScope(scope)):\(name)")
+        invalidateReaders(
+            of: storageKey,
+            sourceScope: scope,
+            invalidateSourceWhenUnread: false
+        )
+    }
+
     /// State writes must not deep-compare arrays or dictionaries before
     /// invalidating readers. A frame update commonly replaces a large array
     /// with newly computed elements, so NSArray/NSDictionary equality would
@@ -1596,6 +1617,12 @@ final class NexaDevStateStore: ObservableObject {
             componentRefs[key] = reference
             return reference
         case NexaDevExprKind.literalString: return payload as? String ?? ""
+        case NexaDevExprKind.adaptiveColor:
+            let fields = payload as? [String: Any] ?? [:]
+            return NexaDevAdaptiveColor(
+                light: fields["light"] as? [String: Any] ?? [:],
+                dark: fields["dark"] as? [String: Any] ?? [:]
+            )
         case NexaDevExprKind.localizedText:
             let fields = payload as? [String: Any] ?? [:]
             let key = fields["key"] as? String ?? ""

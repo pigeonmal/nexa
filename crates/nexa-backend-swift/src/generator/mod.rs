@@ -166,6 +166,109 @@ private struct NexaDragGestureView<Content: View>: View {
 
 "#;
 
+const CANVAS_IMAGE_CACHE_HELPER: &str = r#"@MainActor
+private enum NexaCanvasImageCache {
+    private static var cache: [String: CGImage] = [:]
+
+    static func cgImage(named name: String) -> CGImage? {
+        let stem = (name as NSString).deletingPathExtension
+        if let cached = cache[stem] {
+            return cached
+        }
+        guard let image = UIImage(named: stem)?.cgImage else {
+            return nil
+        }
+        cache[stem] = image
+        return image
+    }
+}
+
+"#;
+
+const POINTER_GESTURE_HELPER: &str = r#"@MainActor
+private struct NexaPointerGestureView<Content: View>: View {
+    let enabled: Bool
+    let onPointer: (String, Double, Double, Double, Double) -> Void
+    let content: Content
+    @State private var active = false
+    @State private var startPoint: CGPoint = .zero
+    @State private var lastPoint: CGPoint = .zero
+    @GestureState private var pressing = false
+
+    init(
+        enabled: Bool,
+        onPointer: @escaping (String, Double, Double, Double, Double) -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.enabled = enabled
+        self.onPointer = onPointer
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .updating($pressing) { _, state, _ in state = true }
+                    .onChanged { value in
+                        guard enabled else { return }
+                        if !active {
+                            active = true
+                            startPoint = value.startLocation
+                            lastPoint = value.startLocation
+                            onPointer(
+                                "down",
+                                Double(value.startLocation.x),
+                                Double(value.startLocation.y),
+                                Double(value.startLocation.x),
+                                Double(value.startLocation.y)
+                            )
+                        }
+                        lastPoint = value.location
+                        if value.location != value.startLocation {
+                            onPointer(
+                                "move",
+                                Double(value.location.x),
+                                Double(value.location.y),
+                                Double(startPoint.x),
+                                Double(startPoint.y)
+                            )
+                        }
+                    }
+                    .onEnded { value in
+                        guard active else { return }
+                        active = false
+                        lastPoint = value.location
+                        onPointer(
+                            "up",
+                            Double(value.location.x),
+                            Double(value.location.y),
+                            Double(startPoint.x),
+                            Double(startPoint.y)
+                        )
+                    }
+            )
+            .onChange(of: pressing) { isPressing in
+                if !isPressing && active {
+                    DispatchQueue.main.async {
+                        if !pressing && active {
+                            active = false
+                            onPointer(
+                                "cancel",
+                                Double(lastPoint.x),
+                                Double(lastPoint.y),
+                                Double(startPoint.x),
+                                Double(startPoint.y)
+                            )
+                        }
+                    }
+                }
+            }
+    }
+}
+
+"#;
+
 const NEXA_DYNAMIC_COLOR_HELPER: &str = r##"private func nexaColor(hex: String) -> Color {
     let digits = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
     guard let value = UInt64(digits, radix: 16) else { return __NEXA_SWIFT_DEFAULT_ACCENT_COLOR__ }
@@ -2639,7 +2742,10 @@ struct NexaColumnPrimitive<Content: View>: View {
         if fillsSafeAreaRootWidth {
             stack
                 .environment(\.nexaSafeAreaRootFillsWidth, false)
-                .frame(maxWidth: .infinity)
+                .frame(
+                    maxWidth: .infinity,
+                    alignment: Alignment(horizontal: alignment, vertical: .center)
+                )
         } else {
             stack
         }
@@ -4464,42 +4570,347 @@ struct NexaConfirmationDialogPrimitive<Actions: View>: View {
     }
 }
 
-// nexa-codegen: NexaPageIndicatorPrimitive
-struct NexaPageIndicatorPrimitive: View {
-    let index: Int
+// nexa-codegen: NexaPagePagerPrimitive
+@MainActor
+struct NexaPagePagerPrimitive<PageContent: View>: UIViewControllerRepresentable {
+    let pageCount: Int
     let selectedIndex: Int
-    let onSelect: () -> Void
+    let showIndicator: Bool
+    let onSelect: (Int) -> Void
+    let onProgress: ((Float) -> Void)?
+    let page: (Int) -> PageContent
 
-    var body: some View {
-        Button(action: onSelect) {
-            Circle()
-                .fill(selectedIndex == index ? __NEXA_SWIFT_DEFAULT_ACCENT_COLOR__ : __NEXA_PAGE_INDICATOR_MUTED_COLOR__.opacity(__NEXA_PAGE_INDICATOR_INACTIVE_OPACITY__))
-                .frame(
-                    width: selectedIndex == index ? __NEXA_PAGE_INDICATOR_SELECTED_SIZE__ : __NEXA_PAGE_INDICATOR_UNSELECTED_SIZE__,
-                    height: selectedIndex == index ? __NEXA_PAGE_INDICATOR_SELECTED_SIZE__ : __NEXA_PAGE_INDICATOR_UNSELECTED_SIZE__
-                )
-        }
-        .buttonStyle(.plain)
-        .animation(.default, value: selectedIndex)
-        .accessibilityLabel("Page \(index + 1)")
+    init(
+        pageCount: Int,
+        selectedIndex: Int,
+        showIndicator: Bool,
+        onSelect: @escaping (Int) -> Void,
+        onProgress: ((Float) -> Void)? = nil,
+        @ViewBuilder page: @escaping (Int) -> PageContent
+    ) {
+        self.pageCount = pageCount
+        self.selectedIndex = selectedIndex
+        self.showIndicator = showIndicator
+        self.onSelect = onSelect
+        self.onProgress = onProgress
+        self.page = page
+    }
+
+    func makeUIViewController(context: Context) -> NexaPagePagerController<PageContent> {
+        NexaPagePagerController(
+            pageCount: pageCount,
+            selectedIndex: selectedIndex,
+            showIndicator: showIndicator,
+            onSelect: onSelect,
+            onProgress: onProgress,
+            page: page
+        )
+    }
+
+    func updateUIViewController(
+        _ uiViewController: NexaPagePagerController<PageContent>,
+        context: Context
+    ) {
+        uiViewController.update(
+            pageCount: pageCount,
+            selectedIndex: selectedIndex,
+            showIndicator: showIndicator,
+            onSelect: onSelect,
+            onProgress: onProgress,
+            page: page
+        )
+    }
+
+    static func dismantleUIViewController(
+        _ uiViewController: NexaPagePagerController<PageContent>,
+        coordinator: ()
+    ) {
+        uiViewController.cleanup()
     }
 }
 
-// nexa-codegen: NexaPageIndicatorRow
-struct NexaPageIndicatorRow: View {
-    let pageCount: Int
-    let selectedIndex: Int
-    let onSelect: (Int) -> Void
+@MainActor
+final class NexaPagePagerController<PageContent: View>: UIViewController, UIScrollViewDelegate {
+    private let scrollView = UIScrollView()
+    private let pageControl = UIPageControl()
+    private var scrollToPageControlConstraint: NSLayoutConstraint?
+    private var scrollToContainerBottomConstraint: NSLayoutConstraint?
+    private var hosts: [Int: UIHostingController<PageContent>] = [:]
+    private var mountedPages = Set<Int>()
+    private var pageBuilder: ((Int) -> PageContent)?
+    private var pageCount: Int
+    private var selectedIndex: Int
+    private var showIndicator: Bool
+    private var isProgrammaticScrolling = false
+    private var lastProgress: Float?
+    private var onSelect: (Int) -> Void
+    private var onProgress: ((Float) -> Void)?
 
-    var body: some View {
-        HStack(spacing: __NEXA_PAGE_INDICATOR_SPACING__) {
-            ForEach(0..<pageCount, id: \.self) { index in
-                NexaPageIndicatorPrimitive(index: index, selectedIndex: selectedIndex) {
-                    onSelect(index)
-                }
+    init(
+        pageCount: Int,
+        selectedIndex: Int,
+        showIndicator: Bool,
+        onSelect: @escaping (Int) -> Void,
+        onProgress: ((Float) -> Void)?,
+        page: @escaping (Int) -> PageContent
+    ) {
+        self.pageCount = pageCount
+        self.selectedIndex = selectedIndex
+        self.showIndicator = showIndicator
+        self.onSelect = onSelect
+        self.onProgress = onProgress
+        self.pageBuilder = page
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override func loadView() {
+        let container = UIView()
+        container.backgroundColor = .clear
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.isPagingEnabled = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bounces = true
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.alwaysBounceVertical = false
+        scrollView.isDirectionalLockEnabled = true
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.backgroundColor = .clear
+        scrollView.delegate = self
+        pageControl.translatesAutoresizingMaskIntoConstraints = false
+        pageControl.numberOfPages = pageCount
+        pageControl.currentPage = clamped(selectedIndex)
+        pageControl.hidesForSinglePage = true
+        pageControl.accessibilityLabel = "Page"
+        pageControl.addTarget(self, action: #selector(pageControlChanged(_:)), for: .valueChanged)
+        container.addSubview(scrollView)
+        container.addSubview(pageControl)
+        let scrollToPageControl = scrollView.bottomAnchor.constraint(equalTo: pageControl.topAnchor)
+        let scrollToBottom = scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        scrollToPageControlConstraint = scrollToPageControl
+        scrollToContainerBottomConstraint = scrollToBottom
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: container.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            pageControl.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            pageControl.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        setIndicatorVisible(showIndicator)
+        view = container
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        layoutPages()
+        if scrollView.bounds.width > 0,
+           !isProgrammaticScrolling,
+           !scrollView.isDragging,
+           !scrollView.isDecelerating {
+            let target = CGPoint(x: CGFloat(clamped(selectedIndex)) * scrollView.bounds.width, y: 0)
+            if abs(scrollView.contentOffset.x - target.x) > 0.5 {
+                scrollView.setContentOffset(target, animated: false)
             }
         }
-        .padding(.bottom, __NEXA_PAGE_INDICATOR_BOTTOM_INSET__)
+        syncMountedPages(refreshExisting: false)
+        updatePageControl()
+        updateProgress()
+    }
+
+    func update(
+        pageCount: Int,
+        selectedIndex: Int,
+        showIndicator: Bool,
+        onSelect: @escaping (Int) -> Void,
+        onProgress: ((Float) -> Void)?,
+        page: @escaping (Int) -> PageContent
+    ) {
+        loadViewIfNeeded()
+        self.onSelect = onSelect
+        self.onProgress = onProgress
+        self.pageBuilder = page
+        self.pageCount = max(0, pageCount)
+        self.showIndicator = showIndicator
+        self.selectedIndex = clamped(selectedIndex)
+        pageControl.numberOfPages = self.pageCount
+        setIndicatorVisible(showIndicator)
+        for index in hosts.keys.filter({ $0 >= self.pageCount }) {
+            unmount(index)
+            hosts.removeValue(forKey: index)
+        }
+        layoutPages()
+        if !isProgrammaticScrolling,
+           scrollView.bounds.width > 0,
+           self.selectedIndex != settledPage,
+           !scrollView.isDragging,
+           !scrollView.isDecelerating {
+            isProgrammaticScrolling = true
+            updatePageControl(to: self.selectedIndex)
+            scrollView.setContentOffset(
+                CGPoint(x: CGFloat(self.selectedIndex) * scrollView.bounds.width, y: 0),
+                animated: true
+            )
+        } else {
+            if !isProgrammaticScrolling && !scrollView.isDragging && !scrollView.isDecelerating {
+                updatePageControl(to: self.selectedIndex)
+            }
+            syncMountedPages(refreshExisting: true)
+        }
+        updateProgress()
+    }
+
+    func cleanup() {
+        scrollView.delegate = nil
+        for index in Array(mountedPages) { unmount(index) }
+        hosts.removeAll()
+        pageBuilder = nil
+        onProgress = nil
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        syncMountedPages(refreshExisting: false)
+        updatePageControl()
+        updateProgress()
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        isProgrammaticScrolling = false
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        commitSettledPage()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { commitSettledPage() }
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        isProgrammaticScrolling = false
+        commitSettledPage()
+    }
+
+    private var settledPage: Int {
+        guard scrollView.bounds.width > 0 else { return clamped(selectedIndex) }
+        return clamped(Int((scrollView.contentOffset.x / scrollView.bounds.width).rounded()))
+    }
+
+    @objc private func pageControlChanged(_ sender: UIPageControl) {
+        guard scrollView.bounds.width > 0 else { return }
+        let target = clamped(sender.currentPage)
+        guard target != settledPage else {
+            updatePageControl(to: target)
+            return
+        }
+        isProgrammaticScrolling = true
+        scrollView.setContentOffset(
+            CGPoint(x: CGFloat(target) * scrollView.bounds.width, y: 0),
+            animated: true
+        )
+    }
+
+    private func setIndicatorVisible(_ visible: Bool) {
+        pageControl.isHidden = !visible
+        scrollToPageControlConstraint?.isActive = visible
+        scrollToContainerBottomConstraint?.isActive = !visible
+    }
+
+    private func updatePageControl(to index: Int? = nil) {
+        guard pageCount > 0 else { return }
+        let current = index ?? {
+            guard scrollView.bounds.width > 0 else { return clamped(selectedIndex) }
+            return clamped(Int((scrollView.contentOffset.x / scrollView.bounds.width).rounded()))
+        }()
+        if pageControl.currentPage != current { pageControl.currentPage = current }
+    }
+
+    private func clamped(_ index: Int) -> Int {
+        guard pageCount > 0 else { return 0 }
+        return min(max(index, 0), pageCount - 1)
+    }
+
+    private func layoutPages() {
+        let width = scrollView.bounds.width
+        let height = scrollView.bounds.height
+        guard width > 0 else { return }
+        scrollView.contentSize = CGSize(width: width * CGFloat(max(1, pageCount)), height: height)
+        for index in mountedPages {
+            guard let host = hosts[index] else { continue }
+            host.view.frame = CGRect(x: CGFloat(index) * width, y: 0, width: width, height: height)
+        }
+    }
+
+    private func syncMountedPages(refreshExisting: Bool) {
+        guard pageCount > 0, scrollView.bounds.width > 0, let pageBuilder else { return }
+        let rawPage = scrollView.contentOffset.x / scrollView.bounds.width
+        let firstVisible = Int(floor(rawPage))
+        let lastVisible = Int(ceil(rawPage))
+        let first = max(0, min(firstVisible, lastVisible) - 1)
+        let last = min(pageCount - 1, max(firstVisible, lastVisible) + 1)
+        let desired = Set(first...last)
+        for index in Array(mountedPages) where !desired.contains(index) { unmount(index) }
+        for index in desired {
+            if let host = hosts[index] {
+                if refreshExisting || !mountedPages.contains(index) {
+                    host.rootView = pageBuilder(index)
+                }
+                if !mountedPages.contains(index) { mount(host, at: index) }
+            } else {
+                let host = UIHostingController(rootView: pageBuilder(index))
+                host.view.backgroundColor = .clear
+                if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
+                hosts[index] = host
+                mount(host, at: index)
+            }
+        }
+        layoutPages()
+    }
+
+    private func mount(_ host: UIHostingController<PageContent>, at index: Int) {
+        guard !mountedPages.contains(index) else { return }
+        addChild(host)
+        host.view.frame = CGRect(
+            x: CGFloat(index) * scrollView.bounds.width,
+            y: 0,
+            width: scrollView.bounds.width,
+            height: scrollView.bounds.height
+        )
+        scrollView.addSubview(host.view)
+        host.didMove(toParent: self)
+        mountedPages.insert(index)
+    }
+
+    private func unmount(_ index: Int) {
+        guard let host = hosts[index], mountedPages.remove(index) != nil else { return }
+        host.willMove(toParent: nil)
+        host.view.removeFromSuperview()
+        host.removeFromParent()
+    }
+
+    private func updateProgress() {
+        guard pageCount > 0, scrollView.bounds.width > 0, let onProgress else { return }
+        let rawPosition = scrollView.contentOffset.x / scrollView.bounds.width
+        let position = min(max(rawPosition, 0), CGFloat(pageCount - 1))
+        let progress = Float(position)
+        guard progress != lastProgress else { return }
+        lastProgress = progress
+        onProgress(progress)
+    }
+
+    private func commitSettledPage() {
+        guard pageCount > 0 else { return }
+        let settled = settledPage
+        updatePageControl(to: settled)
+        if settled != selectedIndex {
+            selectedIndex = settled
+            onSelect(settled)
+        }
+        updateProgress()
     }
 }
 
@@ -5422,6 +5833,12 @@ fn generate_with_analysis_mode(
     if features.uses_drag || features.uses_pinch {
         preamble.push_str(DRAG_GESTURE_HELPERS);
     }
+    if features.uses_pointer {
+        preamble.push_str(POINTER_GESTURE_HELPER);
+    }
+    if features.facts.ui.canvas_image {
+        preamble.push_str(CANVAS_IMAGE_CACHE_HELPER);
+    }
     if features.facts.ui.style.dynamic_color {
         preamble.push_str(&NEXA_DYNAMIC_COLOR_HELPER.replace(
             "__NEXA_SWIFT_DEFAULT_ACCENT_COLOR__",
@@ -5910,6 +6327,9 @@ mod tests {
         );
         assert!(column.contains("struct NexaSafeAreaRootWidthKey: EnvironmentKey"));
         assert!(column.contains("var nexaSafeAreaRootFillsWidth: Bool"));
+        assert!(column.contains(
+            ".frame(\n                    maxWidth: .infinity,\n                    alignment: Alignment(horizontal: alignment, vertical: .center)\n                )"
+        ));
 
         let root = nexa_codegen::source_sections::reachable(
             NEXA_SHARED_COMPONENT_PRIMITIVES,
@@ -6891,6 +7311,40 @@ mod tests {
     }
 
     #[test]
+    fn page_pager_virtualizes_hosted_pages_and_uses_controller_containment() {
+        let primitives = shared_component_primitives(false);
+        let pager = primitives
+            .split("// nexa-codegen: NexaPagePagerPrimitive")
+            .nth(1)
+            .unwrap_or_default()
+            .split("// nexa-codegen: NexaNavigationSplitViewPrimitive")
+            .next()
+            .unwrap_or_default();
+
+        assert!(pager.contains("UIViewControllerRepresentable"));
+        assert!(pager.contains("private let pageControl = UIPageControl()"));
+        assert!(pager.contains("pageControl.hidesForSinglePage = true"));
+        assert!(pager.contains("@objc private func pageControlChanged(_ sender: UIPageControl)"));
+        assert!(pager.contains("private var hosts: [Int: UIHostingController<PageContent>]"));
+        assert!(pager.contains("addChild(host)"));
+        assert!(pager.contains("host.didMove(toParent: self)"));
+        assert!(pager.contains("host.willMove(toParent: nil)"));
+        assert!(pager.contains("host.removeFromParent()"));
+        assert!(pager.contains("scrollViewDidScroll(_ scrollView: UIScrollView)"));
+        assert!(pager.contains("syncMountedPages(refreshExisting: false)"));
+        assert!(pager.contains("updatePageControl()"));
+        assert!(pager.contains("if pageControl.currentPage != current"));
+        assert!(pager.contains("if !isProgrammaticScrolling && !scrollView.isDragging"));
+        assert!(pager.contains("func scrollViewWillBeginDragging(_ scrollView: UIScrollView)"));
+        assert!(pager.contains("isProgrammaticScrolling = false\n        commitSettledPage()"));
+        assert!(pager.contains("scrollView.setContentOffset("));
+        assert!(pager.contains("if refreshExisting || !mountedPages.contains(index)"));
+        assert!(pager.contains("for index in mountedPages"));
+        assert!(pager.contains("let progress = Float(position)"));
+        assert!(!pager.contains("UIStackView"));
+    }
+
+    #[test]
     fn shared_progress_bar_uses_native_determinate_and_indeterminate_styles() {
         let primitives = shared_component_primitives(false);
         let bar = primitives
@@ -6988,15 +7442,25 @@ mod tests {
     }
 
     #[test]
-    fn shared_page_indicator_owns_dot_geometry_color_and_accessibility() {
+    fn page_pager_keeps_native_ios_indicator_and_updates_it_while_scrolling() {
         let primitives = shared_component_primitives(false);
-        assert!(primitives.contains("struct NexaPageIndicatorPrimitive: View"));
-        assert!(primitives.contains("Color(uiColor: .systemBlue)"));
-        assert!(primitives.contains("width: selectedIndex == index ? 8 : 6"));
-        assert!(primitives.contains(".accessibilityLabel(\"Page \\(index + 1)\")"));
-        assert!(primitives.contains("struct NexaPageIndicatorRow: View"));
-        assert!(primitives.contains("HStack(spacing: 8)"));
-        assert!(primitives.contains(".padding(.bottom, 24)"));
+        let pager = primitives
+            .split("// nexa-codegen: NexaPagePagerPrimitive")
+            .nth(1)
+            .unwrap_or_default()
+            .split("// nexa-codegen: NexaNavigationSplitViewPrimitive")
+            .next()
+            .unwrap_or_default();
+        let scroll_handler = pager
+            .split("func scrollViewDidScroll(_ scrollView: UIScrollView)")
+            .nth(1)
+            .unwrap_or_default()
+            .split("func scrollViewWillBeginDragging")
+            .next()
+            .unwrap_or_default();
+        assert!(pager.contains("private let pageControl = UIPageControl()"));
+        assert!(scroll_handler.contains("updatePageControl()"));
+        assert!(pager.contains("pageControl.currentPage = current"));
     }
 
     #[test]
@@ -7261,6 +7725,8 @@ mod tests {
                     drag_actions: Vec::new(),
                     pinch_parameter: None,
                     pinch_actions: Vec::new(),
+                    pointer_parameters: Vec::new(),
+                    pointer_actions: Vec::new(),
                 }],
             }],
             status_bar: None,
@@ -8495,6 +8961,8 @@ mod tests {
                 drag_actions: Vec::new(),
                 pinch_parameter: None,
                 pinch_actions: Vec::new(),
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,
@@ -8636,6 +9104,8 @@ mod tests {
                 }],
                 pinch_parameter: None,
                 pinch_actions: Vec::new(),
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,
@@ -8719,6 +9189,8 @@ mod tests {
                         Type::Numeric(NumericType::Float64),
                     ),
                 }],
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,

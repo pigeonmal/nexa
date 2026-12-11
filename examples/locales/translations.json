@@ -2,28 +2,42 @@
   "format": 1,
   "sourceLanguage": "en",
   "strings": {
-    "Back to navigation": {
-      "source": "Back to navigation",
+    "Reader font size: {fontSize}": {
+      "source": "Reader font size: {fontSize}",
+      "arguments": [
+        "fontSize"
+      ],
+      "argument_types": [
+        "Float64"
+      ],
       "translations": {}
     },
-    "Inbox": {
-      "source": "Inbox",
+    "Recent books saved: {count}": {
+      "source": "Recent books saved: {count}",
+      "arguments": [
+        "count"
+      ],
+      "argument_types": [
+        "Int32"
+      ],
       "translations": {}
     },
-    "Projects": {
-      "source": "Projects",
+    "Reset weekly goal": {
+      "source": "Reset weekly goal",
       "translations": {}
     },
-    "Selected workspace": {
-      "source": "Selected workspace",
+    "Save reader preferences": {
+      "source": "Save reader preferences",
       "translations": {}
     },
-    "This detail pane uses the available window width.": {
-      "source": "This detail pane uses the available window width.",
-      "translations": {}
-    },
-    "Workspace": {
-      "source": "Workspace",
+    "Weekly reading goal: {weeklyGoal}": {
+      "source": "Weekly reading goal: {weeklyGoal}",
+      "arguments": [
+        "weeklyGoal"
+      ],
+      "argument_types": [
+        "Int64"
+      ],
       "translations": {}
     }
   }

@@ -3521,9 +3521,8 @@ mod tests {
         assert!(swift.contains("minHeight: nexaDevFormRowMinHeight"));
         assert!(swift.contains("NexaFormRowPrimitive("));
         assert!(swift.contains("NexaButtonPrimitive("));
-        assert!(
-            swift.contains("NexaPageIndicatorRow(pageCount: pages.count, selectedIndex: selected)")
-        );
+        assert!(swift.contains("NexaPagePagerPrimitive("));
+        assert!(swift.contains("showIndicator: showIndicator"));
         assert!(!swift.contains("nexaDevPageIndicator"));
 
         assert!(kotlin.contains("private const val nexaDevDefaultBodyFontSize = 17"));

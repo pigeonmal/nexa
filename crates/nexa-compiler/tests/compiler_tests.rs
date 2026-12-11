@@ -3502,6 +3502,42 @@ fn page_pager_keeps_the_bound_selection_in_ir() {
 }
 
 #[test]
+fn page_pager_progress_is_an_optional_float32_output_binding() {
+    let module = compile(
+        r#"
+        app PagerProgress {
+            state page: Int32 = 0
+            state pageProgress: Float32 = 0
+            PagePager(selected: page, progress: pageProgress) {
+                Tab(index: 0) { Text("First") }
+                Tab(index: 1) { Text("Second") }
+            }
+        }
+        "#,
+    )
+    .expect("PagePager progress accepts mutable Float32 state");
+
+    assert!(matches!(
+        module.body.first(),
+        Some(Node::PagePager { progress: Some(name), .. }) if name == "pageProgress"
+    ));
+
+    let wrong_type = compile(
+        r#"
+        app PagerProgress {
+            state page: Int32 = 0
+            state pageProgress: Float64 = 0
+            PagePager(selected: page, progress: pageProgress) {
+                Tab(index: 0) { Text("First") }
+            }
+        }
+        "#,
+    )
+    .expect_err("PagePager progress must retain its Float32 contract");
+    assert!(wrong_type.to_string().contains("must have type Float32"));
+}
+
+#[test]
 fn app_bottom_bar_and_controls_accept_runtime_hex_color_state() {
     let module = compile(
         r##"

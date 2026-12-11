@@ -2591,6 +2591,13 @@ impl Parser {
         }
         for spec in schema.modifiers.iter().filter(|spec| spec.required) {
             if !modifiers.iter().any(|modifier| modifier.name == spec.name) {
+                if schema.name == "Pressable"
+                    && modifiers
+                        .iter()
+                        .any(|modifier| modifier.name == "onPointer")
+                {
+                    continue;
+                }
                 return Err(CompileError::new(
                     span,
                     catalog::required_modifier_message(schema, spec.name),

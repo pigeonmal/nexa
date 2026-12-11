@@ -182,6 +182,18 @@ pub const COMPONENTS: &[ComponentEntry] = &[
         probe: "app P {  Canvas(width: 40, height: 40) { Path(fill: \"#000000\") { MoveTo(x: 0, y: 0) LineTo(x: 40, y: 0) ClosePath() } }  }",
     },
     ComponentEntry {
+        name: "CanvasImage",
+        summary: "Draws a bundled image or sprite sub-rectangle inside Canvas",
+        snippet: "CanvasImage(asset: \"${1:sprite.png}\", x: ${2:0}, y: ${3:0}, width: ${4:48}, height: ${5:48})",
+        probe: "app P {  Canvas(width: 80, height: 80) { CanvasImage(asset: \"hero.png\", x: 0, y: 0, width: 40, height: 40, srcX: 0, srcY: 0, srcWidth: 64, srcHeight: 64, opacity: 0.9) }  }",
+    },
+    ComponentEntry {
+        name: "CanvasText",
+        summary: "Draws positioned text inside Canvas",
+        snippet: "CanvasText(text: \"${1:e4}\", x: ${2:16}, y: ${3:16}, color: \"#FFFFFF\")",
+        probe: "app P {  Canvas(width: 80, height: 80) { CanvasText(text: \"a\", x: 12, y: 12, color: \"#FFFFFF\", fontSize: 11, bold: true, centered: true) }  }",
+    },
+    ComponentEntry {
         name: "Text",
         summary: "Displays formatted text",
         snippet: "Text(\"${1:Label}\")",
@@ -352,8 +364,8 @@ pub const COMPONENTS: &[ComponentEntry] = &[
     ComponentEntry {
         name: "PagePager",
         summary: "Swipeable pages with a native page indicator, bound to a selected-page value",
-        snippet: "PagePager(selected: ${1:page}) {\n    Tab(index: 0) {\n        $0\n    }\n}",
-        probe: "app P { state page: Int32 = 0\n  PagePager(selected: page) { Tab(index: 0) { Text(\"x\") } }  }",
+        snippet: "PagePager(selected: ${1:page}, progress: ${2:pageProgress}) {\n    Tab(index: 0) {\n        $0\n    }\n}",
+        probe: "app P { state page: Int32 = 0\n  state pageProgress: Float32 = 0\n  PagePager(selected: page, progress: pageProgress) { Tab(index: 0) { Text(\"x\") } }  }",
     },
     ComponentEntry {
         name: "NavigationTitle",
@@ -808,6 +820,11 @@ pub const DOT_MODIFIERS: &[DotModifierEntry] = &[
         snippet: "onPinch { scaleFactor ->\n    $0\n}",
     },
     DotModifierEntry {
+        name: "onPointer",
+        summary: "Pressable local-coordinate touch lifecycle callback with phase, position, and start coordinates",
+        snippet: "onPointer { phase, x, y, startX, startY ->\n    $0\n}",
+    },
+    DotModifierEntry {
         name: "onRefresh",
         summary: "RefreshControl pull-to-refresh action (required)",
         snippet: "onRefresh {\n    $0\n}",
@@ -1020,8 +1037,7 @@ pub struct SharedViewModifierSchema {
     pub target: ViewModifierTarget,
 }
 
-/// Semantic feature family used to group components in the syntax audit and
-/// to keep feature documentation aligned with the grammar.
+/// Primary purpose used to group components in the generated reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureTag {
     Layout,
@@ -1044,7 +1060,7 @@ pub enum FeatureTag {
 pub struct ComponentSchema {
     /// Component name exactly as written in `.nx` source.
     pub name: &'static str,
-    /// Manual documentation anchor, e.g. `"components.md#column"`.
+    /// Generated documentation anchor, e.g. `"components/layout.md#column"`.
     pub doc: &'static str,
     /// Semantic feature families this component belongs to.
     pub features: &'static [FeatureTag],
@@ -1375,6 +1391,125 @@ pub const CANVAS_PARAMETER_DOCS: &[(&str, &str, &str, &str, &str)] = &[
         "`Float64`",
         "`1` with `stroke`",
         "Outline width, clamped to zero or greater; ignored without `stroke`.",
+    ),
+    (
+        "CanvasImage",
+        "asset",
+        "`String` literal",
+        "Required",
+        "Bundled image asset filename (supports optional sprite sub-rectangle).",
+    ),
+    (
+        "CanvasImage",
+        "x",
+        "`Float64`",
+        "Required",
+        "Horizontal destination origin; negative values are allowed.",
+    ),
+    (
+        "CanvasImage",
+        "y",
+        "`Float64`",
+        "Required",
+        "Vertical destination origin; negative values are allowed.",
+    ),
+    (
+        "CanvasImage",
+        "width",
+        "`Float64`",
+        "Required",
+        "Destination width in Canvas units, clamped to zero or greater.",
+    ),
+    (
+        "CanvasImage",
+        "height",
+        "`Float64`",
+        "Required",
+        "Destination height in Canvas units, clamped to zero or greater.",
+    ),
+    (
+        "CanvasImage",
+        "srcX",
+        "`Float64`",
+        "Omitted",
+        "Optional sprite crop origin X in image pixels; requires `srcY`, `srcWidth`, and `srcHeight`.",
+    ),
+    (
+        "CanvasImage",
+        "srcY",
+        "`Float64`",
+        "Omitted",
+        "Optional sprite crop origin Y in image pixels; requires `srcX`, `srcWidth`, and `srcHeight`.",
+    ),
+    (
+        "CanvasImage",
+        "srcWidth",
+        "`Float64`",
+        "Omitted",
+        "Optional sprite crop width in image pixels; requires `srcX`, `srcY`, and `srcHeight`.",
+    ),
+    (
+        "CanvasImage",
+        "srcHeight",
+        "`Float64`",
+        "Omitted",
+        "Optional sprite crop height in image pixels; requires `srcX`, `srcY`, and `srcWidth`.",
+    ),
+    (
+        "CanvasImage",
+        "opacity",
+        "`Float64`",
+        "`1.0`",
+        "Image opacity multiplier (`0.0` through `1.0`).",
+    ),
+    (
+        "CanvasText",
+        "text",
+        "`String`",
+        "Required",
+        "Text string rendered at the target Canvas coordinates.",
+    ),
+    (
+        "CanvasText",
+        "x",
+        "`Float64`",
+        "Required",
+        "Horizontal anchor coordinate; negative values are allowed.",
+    ),
+    (
+        "CanvasText",
+        "y",
+        "`Float64`",
+        "Required",
+        "Vertical anchor coordinate; negative values are allowed.",
+    ),
+    (
+        "CanvasText",
+        "color",
+        "`Color`",
+        "Required",
+        "Text color; static color or theme token, or a dynamic hex `String` expression.",
+    ),
+    (
+        "CanvasText",
+        "fontSize",
+        "`Float64`",
+        "`12`",
+        "Font size in points/sp.",
+    ),
+    (
+        "CanvasText",
+        "bold",
+        "`Bool`",
+        "`false`",
+        "Use a bold typeface weight when true.",
+    ),
+    (
+        "CanvasText",
+        "centered",
+        "`Bool`",
+        "`false`",
+        "Center the glyph bounds on `(x, y)` instead of top-leading alignment.",
     ),
     (
         "MoveTo",
@@ -2205,7 +2340,7 @@ pub const ACCESSIBILITY_ARGUMENTS: &[&str] = &[
 pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     ComponentSchema {
         name: "Column",
-        doc: "components.md#column",
+        doc: "components/layout.md#column",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -2223,7 +2358,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "ScrollView",
-        doc: "components.md#scrollview",
+        doc: "components/layout.md#scrollview",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -2236,7 +2371,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Row",
-        doc: "components.md#row",
+        doc: "components/layout.md#row",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -2254,7 +2389,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Stack",
-        doc: "components.md#stack",
+        doc: "components/layout.md#stack",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -2272,7 +2407,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Form",
-        doc: "components.md#form",
+        doc: "components/layout.md#form",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -2290,7 +2425,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Section",
-        doc: "components.md#section",
+        doc: "components/layout.md#section",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -2309,7 +2444,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Spacer",
-        doc: "components.md#spacer",
+        doc: "components/layout.md#spacer",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2322,7 +2457,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Divider",
-        doc: "components.md#divider",
+        doc: "components/layout.md#divider",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2335,7 +2470,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Shape",
-        doc: "components.md#shape",
+        doc: "components/layout.md#shape",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2361,7 +2496,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Canvas",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#canvas",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2380,7 +2515,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Circle",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#circle",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2400,7 +2535,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Rectangle",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#rectangle",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2422,7 +2557,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Line",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#line",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2442,7 +2577,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Path",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#path",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2455,7 +2590,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "MoveTo",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#moveto",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2468,7 +2603,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "LineTo",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#lineto",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2481,7 +2616,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "QuadraticTo",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#quadraticto",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2494,7 +2629,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "CubicTo",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#cubicto",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2514,7 +2649,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "ClosePath",
-        doc: "components.md#canvas",
+        doc: "components/layout.md#closepath",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -2526,8 +2661,53 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
         trailing_message: None,
     },
     ComponentSchema {
+        name: "CanvasImage",
+        doc: "components/layout.md#canvasimage",
+        features: &[FeatureTag::Layout],
+        parens: ParensModel::Required,
+        positional: PositionalModel::None,
+        arguments: &[
+            req("asset"),
+            req("x"),
+            req("y"),
+            req("width"),
+            req("height"),
+            opt("srcX"),
+            opt("srcY"),
+            opt("srcWidth"),
+            opt("srcHeight"),
+            opt("opacity"),
+        ],
+        exclusive: &[],
+        children: ChildModel::None,
+        modifiers: &[],
+        flags: &[],
+        trailing_message: None,
+    },
+    ComponentSchema {
+        name: "CanvasText",
+        doc: "components/layout.md#canvastext",
+        features: &[FeatureTag::Layout],
+        parens: ParensModel::Required,
+        positional: PositionalModel::None,
+        arguments: &[
+            req("text"),
+            req("x"),
+            req("y"),
+            req("color"),
+            opt("fontSize"),
+            opt("bold"),
+            opt("centered"),
+        ],
+        exclusive: &[],
+        children: ChildModel::None,
+        modifiers: &[],
+        flags: &[],
+        trailing_message: None,
+    },
+    ComponentSchema {
         name: "Text",
-        doc: "components.md#text",
+        doc: "components/typography.md#text",
         features: &[FeatureTag::Typography],
         parens: ParensModel::Required,
         positional: PositionalModel::Single,
@@ -2570,7 +2750,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "TextReveal",
-        doc: "components.md#text-reveal",
+        doc: "components/typography.md#textreveal",
         features: &[FeatureTag::Typography],
         parens: ParensModel::Required,
         positional: PositionalModel::Single,
@@ -2617,7 +2797,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "NumberFlow",
-        doc: "components.md#numberflow",
+        doc: "components/typography.md#numberflow",
         features: &[FeatureTag::Typography],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2661,7 +2841,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "ContentUnavailable",
-        doc: "components.md#content-unavailable",
+        doc: "components/layout.md#contentunavailable",
         features: &[
             FeatureTag::Layout,
             FeatureTag::Typography,
@@ -2687,7 +2867,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Button",
-        doc: "components.md#button",
+        doc: "components/controls.md#button",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::Single,
@@ -2710,7 +2890,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "TextInput",
-        doc: "components.md#textinput",
+        doc: "components/controls.md#textinput",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2759,7 +2939,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Switch",
-        doc: "components.md#switch",
+        doc: "components/controls.md#switch",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2777,7 +2957,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Slider",
-        doc: "components.md#slider",
+        doc: "components/controls.md#slider",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2815,7 +2995,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "ProgressBar",
-        doc: "components.md#progressbar",
+        doc: "components/controls.md#progressbar",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2835,7 +3015,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "ProgressRing",
-        doc: "components.md#progressring",
+        doc: "components/controls.md#progressring",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2855,7 +3035,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "SegmentedControl",
-        doc: "components.md#segmentedcontrol",
+        doc: "components/controls.md#segmentedcontrol",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2883,7 +3063,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Picker",
-        doc: "components.md#picker",
+        doc: "components/controls.md#picker",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2904,7 +3084,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "PickerDate",
-        doc: "components.md#pickerdate",
+        doc: "components/controls.md#pickerdate",
         features: &[FeatureTag::Controls],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2938,7 +3118,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Image",
-        doc: "components.md#image",
+        doc: "components/media.md#image",
         features: &[FeatureTag::Media],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -2993,7 +3173,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Icon",
-        doc: "components.md#icon",
+        doc: "components/media.md#icon",
         features: &[FeatureTag::Media],
         parens: ParensModel::Required,
         positional: PositionalModel::Single,
@@ -3011,7 +3191,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "LinearGradient",
-        doc: "components.md#lineargradient",
+        doc: "components/media.md#lineargradient",
         features: &[FeatureTag::Media],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3029,7 +3209,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Pressable",
-        doc: "components.md#pressable",
+        doc: "components/interactivity.md#pressable",
         features: &[FeatureTag::Interactivity],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3073,15 +3253,21 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
                 body: ModifierBody::EventActions,
                 required: false,
             },
+            ModifierSchema {
+                name: "onPointer",
+                arguments: &[],
+                body: ModifierBody::EventActions,
+                required: false,
+            },
         ],
         flags: &[],
         trailing_message: Some(
-            "Pressable actions must use `.onTap { ... }`, with optional `.onLongPress(durationMs: 500) { ... }`, `.contextMenu { ... }`, `.onDoubleTap { ... }`, `.onDrag { x, y, vx, vy -> ... }`, or `.onPinch { scaleFactor -> ... }`",
+            "Pressable actions must use `.onTap { ... }` or `.onPointer { phase, x, y, startX, startY -> ... }`, with optional `.onLongPress(durationMs: 500) { ... }`, `.contextMenu { ... }`, `.onDoubleTap { ... }`, `.onDrag { x, y, vx, vy -> ... }`, or `.onPinch { scaleFactor -> ... }`",
         ),
     },
     ComponentSchema {
         name: "NavigationStack",
-        doc: "components.md#navigationstack--navigationlink",
+        doc: "components/navigation.md#navigationstack",
         features: &[FeatureTag::Navigation],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3104,7 +3290,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "NavigationSplitView",
-        doc: "components.md#navigationsplitview",
+        doc: "components/navigation.md#navigationsplitview",
         features: &[FeatureTag::Navigation],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3117,7 +3303,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "NavigationLink",
-        doc: "components.md#navigationstack--navigationlink",
+        doc: "components/navigation.md#navigationlink",
         features: &[FeatureTag::Navigation],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3140,7 +3326,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Link",
-        doc: "components.md#link",
+        doc: "components/navigation.md#link",
         features: &[FeatureTag::Navigation],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3153,7 +3339,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "KeyboardAware",
-        doc: "components.md#keyboardaware",
+        doc: "components/layout.md#keyboardaware",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -3185,7 +3371,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "KeyboardToolbar",
-        doc: "components.md#keyboardaware",
+        doc: "components/layout.md#keyboardtoolbar",
         features: &[FeatureTag::Layout],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3198,7 +3384,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "BottomSheet",
-        doc: "components.md#bottomsheet",
+        doc: "components/overlays.md#bottomsheet",
         features: &[FeatureTag::Overlays],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3230,7 +3416,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Dialog",
-        doc: "components.md#dialog",
+        doc: "components/overlays.md#dialog",
         features: &[FeatureTag::Overlays],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3248,7 +3434,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "ConfirmationDialog",
-        doc: "components.md#confirmationdialog",
+        doc: "components/overlays.md#confirmationdialog",
         features: &[FeatureTag::Overlays],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3261,7 +3447,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "RefreshControl",
-        doc: "components.md#refreshcontrol",
+        doc: "components/refresh.md#refreshcontrol",
         features: &[FeatureTag::Refresh],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3279,7 +3465,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "AppBottomBar",
-        doc: "components.md#appbottombar",
+        doc: "components/tabs.md#appbottombar",
         features: &[FeatureTag::Tabs],
         parens: ParensModel::Optional,
         positional: PositionalModel::None,
@@ -3298,11 +3484,11 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "PagePager",
-        doc: "components.md#pagepager",
+        doc: "components/navigation.md#pagepager",
         features: &[FeatureTag::Navigation],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
-        arguments: &[req("selected")],
+        arguments: &[req("selected"), opt("showIndicator"), opt("progress")],
         exclusive: &[],
         children: ChildModel::Tabs,
         modifiers: &[],
@@ -3311,7 +3497,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "NavigationTitle",
-        doc: "components.md#navigationtitle",
+        doc: "components/navigation.md#navigationtitle",
         features: &[FeatureTag::Navigation, FeatureTag::Tabs],
         parens: ParensModel::Optional,
         positional: PositionalModel::OptionalSingle,
@@ -3335,7 +3521,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Toolbar",
-        doc: "components.md#toolbar",
+        doc: "components/tabs.md#toolbar",
         features: &[FeatureTag::Tabs],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3348,7 +3534,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "FastList",
-        doc: "components.md#fastlist",
+        doc: "components/lists.md#fastlist",
         features: &[FeatureTag::Lists],
         parens: ParensModel::Required,
         positional: PositionalModel::ListSource,
@@ -3418,7 +3604,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "ForEach",
-        doc: "components.md#foreach",
+        doc: "components/composition.md#foreach",
         features: &[FeatureTag::Composition],
         parens: ParensModel::Required,
         positional: PositionalModel::Single,
@@ -3431,7 +3617,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Appearance",
-        doc: "components.md#appearance",
+        doc: "components/theming.md#appearance",
         features: &[FeatureTag::Theming],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3444,7 +3630,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "StatusBar",
-        doc: "components.md#statusbar",
+        doc: "components/theming.md#statusbar",
         features: &[FeatureTag::Theming],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3462,7 +3648,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Direction",
-        doc: "components.md#direction",
+        doc: "components/layout.md#direction",
         features: &[FeatureTag::Layout],
         parens: ParensModel::Required,
         positional: PositionalModel::None,
@@ -3478,7 +3664,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "onAppear",
-        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        doc: "components/lifecycle.md#onappear",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3491,7 +3677,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "onDisappear",
-        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        doc: "components/lifecycle.md#ondisappear",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3504,7 +3690,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "onFocus",
-        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        doc: "components/lifecycle.md#onfocus",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3517,7 +3703,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "onBlur",
-        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        doc: "components/lifecycle.md#onblur",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3530,7 +3716,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "onActive",
-        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        doc: "components/lifecycle.md#onactive",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3543,7 +3729,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "onInactive",
-        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        doc: "components/lifecycle.md#oninactive",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3556,7 +3742,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "onBackground",
-        doc: "state-and-navigation.md#4-lifecycle-hooks",
+        doc: "components/lifecycle.md#onbackground",
         features: &[FeatureTag::Lifecycle],
         parens: ParensModel::None,
         positional: PositionalModel::None,
@@ -3569,7 +3755,7 @@ pub const COMPONENT_SCHEMAS: &[ComponentSchema] = &[
     },
     ComponentSchema {
         name: "Content",
-        doc: "components.md#custom-components--content",
+        doc: "components/composition.md#content",
         features: &[FeatureTag::Composition],
         parens: ParensModel::Empty,
         positional: PositionalModel::None,
@@ -3692,13 +3878,13 @@ pub fn required_modifier_message(schema: &ComponentSchema, modifier: &str) -> St
 }
 
 // ---------------------------------------------------------------------------
-// Generated editor vocabulary and documentation audit.
+// Generated editor vocabulary and component reference.
 //
 // The TextMate grammar (`editors/vscode/syntaxes/nexa.tmLanguage.json`) and
-// the syntax audit (`docs/syntax-audit.md`) are snapshots of this catalog:
+// component reference pages (`docs/components/*.md`) are snapshots of this catalog:
 // `catalog_tests` asserts the checked-in files match these generators byte
 // for byte (run with `NEXA_UPDATE_SNAPSHOTS=1` to rewrite them), so grammar
-// highlighting and the audit cannot drift from the accepted language.
+// highlighting and accepted component syntax cannot drift.
 // ---------------------------------------------------------------------------
 
 /// Child-syntax names that are not component invocations but still deserve
@@ -3748,7 +3934,7 @@ pub fn grammar_alternation(names: &[&str]) -> String {
     format!("\\b({})\\b", names.join("|"))
 }
 
-/// Feature tag display name used as an audit section heading.
+/// Feature tag display name used as a component reference page heading.
 fn feature_heading(tag: FeatureTag) -> &'static str {
     match tag {
         FeatureTag::Layout => "Layout",
@@ -3768,27 +3954,46 @@ fn feature_heading(tag: FeatureTag) -> &'static str {
     }
 }
 
-/// Feature tag anchor slug used for audit section links.
-fn feature_anchor(tag: FeatureTag) -> &'static str {
+/// Stable filename for a component purpose page.
+fn feature_file(tag: FeatureTag) -> &'static str {
     match tag {
-        FeatureTag::Layout => "layout",
-        FeatureTag::Typography => "typography",
-        FeatureTag::Controls => "controls",
-        FeatureTag::Interactivity => "interactivity",
-        FeatureTag::Navigation => "navigation",
-        FeatureTag::Lifecycle => "lifecycle",
-        FeatureTag::Lists => "lists",
-        FeatureTag::Tabs => "tabs",
-        FeatureTag::Refresh => "refresh",
-        FeatureTag::Theming => "theming",
-        FeatureTag::Accessibility => "accessibility",
-        FeatureTag::Media => "media",
-        FeatureTag::Overlays => "overlays",
-        FeatureTag::Composition => "composition",
+        FeatureTag::Layout => "layout.md",
+        FeatureTag::Typography => "typography.md",
+        FeatureTag::Controls => "controls.md",
+        FeatureTag::Interactivity => "interactivity.md",
+        FeatureTag::Navigation => "navigation.md",
+        FeatureTag::Lifecycle => "lifecycle.md",
+        FeatureTag::Lists => "lists.md",
+        FeatureTag::Tabs => "tabs.md",
+        FeatureTag::Refresh => "refresh.md",
+        FeatureTag::Theming => "theming.md",
+        FeatureTag::Accessibility => "shared.md",
+        FeatureTag::Media => "media.md",
+        FeatureTag::Overlays => "overlays.md",
+        FeatureTag::Composition => "composition.md",
     }
 }
 
-/// All feature tags in audit order.
+fn feature_purpose(tag: FeatureTag) -> &'static str {
+    match tag {
+        FeatureTag::Layout => "Arrange, size, inset, and draw content.",
+        FeatureTag::Typography => "Render and animate text and formatted numbers.",
+        FeatureTag::Controls => "Collect values and expose native control state.",
+        FeatureTag::Interactivity => "Handle direct user actions and gestures.",
+        FeatureTag::Navigation => "Declare destinations, links, and navigation chrome.",
+        FeatureTag::Lifecycle => "Run typed actions at app and screen lifecycle events.",
+        FeatureTag::Lists => "Render data collections with native virtualization.",
+        FeatureTag::Tabs => "Declare tab destinations and tab-bar actions.",
+        FeatureTag::Refresh => "Expose native pull-to-refresh behavior.",
+        FeatureTag::Theming => "Control system appearance and status-bar presentation.",
+        FeatureTag::Accessibility => "Apply shared accessibility semantics.",
+        FeatureTag::Media => "Display images, icons, and gradients.",
+        FeatureTag::Overlays => "Present dialogs and sheets above app content.",
+        FeatureTag::Composition => "Compose reusable components and conditional content.",
+    }
+}
+
+/// All purpose pages in stable order.
 const FEATURE_ORDER: &[FeatureTag] = &[
     FeatureTag::Layout,
     FeatureTag::Typography,
@@ -3806,8 +4011,8 @@ const FEATURE_ORDER: &[FeatureTag] = &[
     FeatureTag::Composition,
 ];
 
-/// Reconstruct the canonical invocation signature from a schema.
-fn audit_signature(schema: &ComponentSchema) -> String {
+/// Reconstruct the canonical invocation form from a schema.
+fn component_signature(schema: &ComponentSchema) -> String {
     let mut head = String::new();
     match schema.positional {
         PositionalModel::None => {}
@@ -3816,15 +4021,17 @@ fn audit_signature(schema: &ComponentSchema) -> String {
         PositionalModel::OptionalSingle => head.push_str("value?, "),
         PositionalModel::ListSource => head.push_str("collection | count: | sections:, "),
     }
-    let options: Vec<String> = schema_option_names(schema)
+    let options: Vec<String> = schema
+        .arguments
         .iter()
+        .map(|argument| argument.name)
         .map(|name| {
             if schema
                 .arguments
                 .iter()
-                .any(|arg| arg.required && arg.name == *name)
+                .any(|arg| arg.required && arg.name == name)
             {
-                (*name).to_owned()
+                name.to_owned()
             } else {
                 format!("{name}:")
             }
@@ -3877,182 +4084,228 @@ fn audit_signature(schema: &ComponentSchema) -> String {
     }
 }
 
-/// Render the complete syntax audit from the catalog. The output is the
-/// checked-in `docs/syntax-audit.md`; `catalog_tests` enforces equality.
-pub fn render_syntax_audit() -> String {
-    let mut out = String::from(
-        "# Syntax Audit\n\n\
-        | **Scope**: accepted `.nx` component grammar | **Source**: compiler catalog | **Status**: generated and parse-checked |\n\n\
-        This reference lists every built-in component's accepted arguments, child blocks, and event, interaction, or composition modifiers. Visual styling is expressed through component arguments. The entries are generated from the parser catalog and checked by parser probes.\n\n\
-        > Generated from `crates/nexa-syntax/src/catalog.rs` — do not edit by hand.\n\
-        > Run `cargo test -p nexa-syntax` with `NEXA_UPDATE_SNAPSHOTS=1` to regenerate.\n\
-        > Every entry mirrors a parser production: the catalog test suite parses\n\
-        > each component probe, so an audit entry without a working probe fails.\n\n\
-        Each component lists its canonical signature, argument requirements,\n\
-        child-block model, trailing modifiers, and manual documentation anchor.\n\
-        Required options are bare names; optional options carry a trailing colon.\n\n\
-        ## Quick start\n\n\
-        This valid `.nx` app shows the basic component and state syntax covered by this catalog.\n\n\
-        ```nx\n\
-        app SyntaxAuditQuickStart {\n\
-            state savedItems: Int32 = 0\n\n\
-                Column(gap: 8, padding: 16) {\n\
-                    Text(\"Saved items: \\(savedItems)\")\n\
-                    Button(\"Save an item\") {\n\
-                        savedItems = savedItems + 1\n\
-                    }\n\
-                }\n\
-        }\n\
-        ```\n\n",
-    );
-    out.push_str("Sections:\n\n");
-    for tag in FEATURE_ORDER {
-        if *tag == FeatureTag::Accessibility
-            || COMPONENT_SCHEMAS
-                .iter()
-                .any(|schema| schema.features.contains(tag))
-        {
-            out.push_str(&format!(
-                "- [{}](#{})\n",
-                feature_heading(*tag),
-                feature_anchor(*tag)
-            ));
+fn children_description(schema: &ComponentSchema) -> &'static str {
+    match schema.children {
+        ChildModel::None => "none",
+        ChildModel::Nodes => "node block",
+        ChildModel::OptionalNodes => "optional node block",
+        ChildModel::OptionalActions => "optional action block",
+        ChildModel::RequiredActions => "action block",
+        ChildModel::Tabs if schema.name == "AppBottomBar" => {
+            "`Tab` destinations and an optional custom `TabBar` block"
         }
+        ChildModel::Tabs => "`Tab` declarations",
+        ChildModel::SplitPanes => "`Sidebar` and `Detail` blocks",
+        ChildModel::ListRows => "row bindings plus row body",
+        ChildModel::ForEachRows => "array item and index bindings plus child body",
     }
-    out.push('\n');
-    for tag in FEATURE_ORDER {
-        if *tag == FeatureTag::Accessibility {
-            out.push_str(
-                "## Accessibility\n\n\
-                ### Component options\n\n\
-                Pass accessibility options directly to a visual built-in, custom component, or qualified native plugin component.\n\n\
-                Signature: `Component(..., accessibilityLabel: String, accessibilityHint: String, accessibilityValue: String, accessibilityRole: None|Button|Link|Header|Image)`\n\n\
-                `accessibilityLabel` is required whenever any accessibility option is present. Labels, hints, and values accept typed `String` expressions; literal labels and hints must be non-empty. The options are optional and may be used with the component's normal children and modifiers.\n\n\
-                Swift emits native accessibility modifiers. Android emits Compose semantics, including hint text and heading semantics for `Header`.\n\n\
-                Reference: components.md#accessibility-options\n\n",
-            );
-            continue;
-        }
-        let mut entries: Vec<&ComponentSchema> = COMPONENT_SCHEMAS
+}
+
+fn append_component_parameter_docs(out: &mut String, name: &str) {
+    use std::fmt::Write as _;
+
+    let canvas = [
+        "Canvas",
+        "Circle",
+        "Rectangle",
+        "Line",
+        "Path",
+        "MoveTo",
+        "LineTo",
+        "QuadraticTo",
+        "CubicTo",
+        "ClosePath",
+        "CanvasImage",
+        "CanvasText",
+    ];
+    if canvas.contains(&name) {
+        let rows: Vec<_> = CANVAS_PARAMETER_DOCS
             .iter()
-            .filter(|schema| schema.features.contains(tag))
+            .filter(|row| row.0 == name)
             .collect();
-        if entries.is_empty() {
-            continue;
-        }
-        entries.sort_by_key(|schema| schema.name);
-        out.push_str(&format!("## {}\n\n", feature_heading(*tag)));
-        for schema in entries {
-            let entry = COMPONENTS
-                .iter()
-                .find(|entry| entry.name == schema.name)
-                .expect("schema without a vocabulary entry");
-            out.push_str(&format!("### `{}`\n\n", schema.name));
-            out.push_str(&format!("{}\n\n", entry.summary));
-            out.push_str(&format!("Signature: {}\n\n", audit_signature(schema)));
-            let (required, _optional): (Vec<&ArgSchema>, Vec<&ArgSchema>) =
-                schema.arguments.iter().partition(|arg| arg.required);
-            if !required.is_empty() {
-                out.push_str(&format!(
-                    "Required options: {}\n\n",
-                    required
-                        .iter()
-                        .map(|arg| format!("`{}`", arg.name))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+        if !rows.is_empty() {
+            out.push_str("Parameter types and behavior:\n\n");
+            out.push_str("| Argument | Type | Default | Behavior |\n|---|---|---|---|\n");
+            for (_, argument, type_name, default, behavior) in rows {
+                let _ = writeln!(
+                    out,
+                    "| `{argument}` | {type_name} | {default} | {behavior} |"
+                );
             }
-            let required_names: std::collections::HashSet<_> =
-                required.iter().map(|arg| arg.name).collect();
-            let optional_names: Vec<_> = schema_option_names(schema)
-                .into_iter()
-                .filter(|name| !required_names.contains(name))
-                .collect();
-            if !optional_names.is_empty() {
-                out.push_str(&format!(
-                    "Optional options: {}\n\n",
-                    optional_names
-                        .iter()
-                        .map(|name| format!("`{name}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            for group in schema.exclusive {
-                out.push_str(&format!(
-                    "Exactly one of: {}\n\n",
-                    group
-                        .options
-                        .iter()
-                        .map(|option| format!("`{option}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            if schema.name == "FastList" {
-                out.push_str(&format!(
-                    "Source forms: positional collection, `{}`:, or `sections:` \
-                    (exactly one); row-key option `{}`.\n\n",
-                    FASTLIST_SOURCE_KEYS[0], FASTLIST_KEY_OPTION
-                ));
-            }
-            out.push_str(&format!(
-                "Children: {}\n\n",
-                match schema.children {
-                    ChildModel::None => "none",
-                    ChildModel::Nodes => "node block",
-                    ChildModel::OptionalNodes => "optional node block",
-                    ChildModel::OptionalActions => "optional action block",
-                    ChildModel::RequiredActions => "action block",
-                    ChildModel::Tabs if schema.name == "AppBottomBar" => {
-                        "`Tab` destinations and an optional custom `TabBar` block"
-                    }
-                    ChildModel::Tabs => "`Tab` declarations",
-                    ChildModel::SplitPanes => "sidebar and detail blocks",
-                    ChildModel::ListRows => "row bindings plus row body",
-                    ChildModel::ForEachRows => "array item and index bindings plus child body",
-                }
-            ));
-            if !schema.flags.is_empty() {
-                out.push_str(&format!(
-                    "Leading flags: {}\n\n",
-                    schema
-                        .flags
-                        .iter()
-                        .map(|flag| format!("`{flag}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            if schema.modifiers.is_empty() {
-                out.push_str("Modifiers: none\n\n");
-            } else {
-                out.push_str("Modifiers:\n\n");
-                for modifier in schema.modifiers {
-                    out.push_str(&format!(
-                        "- `.{}` ({}, {})\n",
-                        modifier.name,
-                        match modifier.body {
-                            ModifierBody::None => "no block",
-                            ModifierBody::Actions => "actions",
-                            ModifierBody::EventActions => "event actions",
-                            ModifierBody::Nodes => "nodes",
-                            ModifierBody::BoundNodes => "nodes with optional bindings",
-                        },
-                        if modifier.required {
-                            "required"
-                        } else {
-                            "optional"
-                        },
-                    ));
-                }
-                out.push('\n');
-            }
-            out.push_str(&format!("Reference: {}\n\n", schema.doc));
+            out.push('\n');
         }
     }
-    out.push_str(
-        "## Shared view modifiers\n\n\
+    match name {
+        "TextInput" => {
+            out.push_str("Parameter types and behavior:\n\n");
+            out.push_str(&render_text_input_parameter_table());
+            out.push_str("\n\nActions and events:\n\n");
+            out.push_str(&render_text_input_event_table());
+            out.push_str("\n\n");
+        }
+        "Slider" => {
+            out.push_str("Parameter types and behavior:\n\n");
+            out.push_str(&render_slider_parameter_table());
+            out.push_str("\n\nEvents:\n\n");
+            out.push_str(&render_slider_event_table());
+            out.push_str("\n\n");
+        }
+        "SegmentedControl" => {
+            out.push_str("Parameter types and behavior:\n\n");
+            out.push_str(&render_segmented_control_parameter_table());
+            out.push_str("\n\n");
+        }
+        "BottomSheet" => {
+            out.push_str("Parameter types and behavior:\n\n");
+            out.push_str(&render_bottom_sheet_parameter_table());
+            out.push_str("\n\n");
+        }
+        _ => {}
+    }
+}
+
+fn render_component(schema: &ComponentSchema) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let entry = COMPONENTS
+        .iter()
+        .find(|entry| entry.name == schema.name)
+        .expect("schema without a vocabulary entry");
+    out.push_str(&format!("### `{}`\n\n{}\n\n", schema.name, entry.summary));
+    out.push_str(&format!("Syntax: {}\n\n", component_signature(schema)));
+
+    let (required, _optional): (Vec<&ArgSchema>, Vec<&ArgSchema>) =
+        schema.arguments.iter().partition(|arg| arg.required);
+    if !required.is_empty() {
+        out.push_str(&format!(
+            "Required options: {}.\n\n",
+            required
+                .iter()
+                .map(|arg| format!("`{}`", arg.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let required_names: std::collections::HashSet<_> =
+        required.iter().map(|arg| arg.name).collect();
+    let optional_names: Vec<_> = schema
+        .arguments
+        .iter()
+        .map(|arg| arg.name)
+        .filter(|name| !required_names.contains(name))
+        .collect();
+    if !optional_names.is_empty() {
+        out.push_str(&format!(
+            "Optional options: {}.\n\n",
+            optional_names
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for group in schema.exclusive {
+        out.push_str(&format!(
+            "Exactly one of: {}.\n\n",
+            group
+                .options
+                .iter()
+                .map(|option| format!("`{option}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if schema.name == "FastList" {
+        out.push_str(&format!(
+            "Source forms: positional collection, `{}`:, or `sections:`; choose exactly one. Row-key option: `{}`.\n\n",
+            FASTLIST_SOURCE_KEYS[0], FASTLIST_KEY_OPTION
+        ));
+    }
+    out.push_str(&format!("Children: {}.\n\n", children_description(schema)));
+    if !schema.flags.is_empty() {
+        out.push_str(&format!(
+            "Leading flags: {}.\n\n",
+            schema
+                .flags
+                .iter()
+                .map(|flag| format!("`{flag}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !schema.modifiers.is_empty() {
+        out.push_str("Modifiers:\n\n");
+        for modifier in schema.modifiers {
+            let args = modifier
+                .arguments
+                .iter()
+                .map(|arg| {
+                    if arg.required {
+                        format!("`{}`", arg.name)
+                    } else {
+                        format!("`{}:`", arg.name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = match modifier.body {
+                ModifierBody::None => "no block",
+                ModifierBody::Actions => "action block",
+                ModifierBody::EventActions => "event action block",
+                ModifierBody::Nodes => "node block",
+                ModifierBody::BoundNodes => "node block with optional bindings",
+            };
+            let requirement = if modifier.required {
+                "required"
+            } else {
+                "optional"
+            };
+            let _ = writeln!(
+                out,
+                "- `.{}` ({requirement}; {body}{})",
+                modifier.name,
+                if args.is_empty() {
+                    String::new()
+                } else {
+                    format!("; arguments: {args}")
+                }
+            );
+        }
+        out.push('\n');
+    }
+    append_component_parameter_docs(&mut out, schema.name);
+    out
+}
+
+fn render_component_page(tag: FeatureTag) -> String {
+    let mut out = format!(
+        "# {}\n\n{}\n\n> Generated from `crates/nexa-syntax/src/catalog.rs`. Do not edit by hand.\n> Regenerate with `NEXA_UPDATE_SNAPSHOTS=1 cargo test -p nexa-syntax --test catalog_tests`.\n\n",
+        feature_heading(tag),
+        feature_purpose(tag)
+    );
+    let mut schemas: Vec<_> = COMPONENT_SCHEMAS
+        .iter()
+        .filter(|schema| schema.features.first() == Some(&tag))
+        .collect();
+    schemas.sort_by_key(|schema| schema.name);
+    for schema in schemas {
+        out.push_str(&render_component(schema));
+    }
+    out
+}
+
+fn render_shared_page() -> String {
+    let mut out = String::from(
+        "# Shared component behavior\n\n\
+        Rules applied across components that support them; component-specific options live on each component's single purpose page.\n\n\
+        > Generated from `crates/nexa-syntax/src/catalog.rs`. Do not edit by hand.\n> Regenerate with `NEXA_UPDATE_SNAPSHOTS=1 cargo test -p nexa-syntax --test catalog_tests`.\n\n\
+        ## Shared layout options\n\n\
+        `padding` insets content; `margin` adds space outside it. Both default to zero on every edge and accept a number or `Insets(top:, bottom:, leading:, trailing:, horizontal:, vertical:)`. Omitted edges are zero; negative values clamp to zero. Values use points on iOS and dp on Android. `supports_accessibility_options` in the catalog defines which component schemas accept these shared options.\n\n\
+        ## Accessibility\n\n\
+        Pass accessibility options to a supported visual built-in, custom component, or qualified native plugin component. `accessibilityLabel` is required whenever any accessibility option is present. Labels, hints, and values are typed strings; literal labels and hints must be non-empty. `accessibilityRole` accepts `None`, `Button`, `Link`, `Header`, or `Image`.\n\n\
+        Swift emits native accessibility modifiers. Android emits Compose semantics, including hint text and heading semantics for `Header`.\n\n\
+        ## Shared view modifiers\n\n\
         These modifiers wrap an existing rendered view and keep layout policy separate from its component type.\n\n",
     );
     for entry in SHARED_VIEW_MODIFIERS {
@@ -4065,34 +4318,52 @@ pub fn render_syntax_audit() -> String {
             _ => "catalog-defined arguments",
         };
         out.push_str(&format!(
-            "### `.{}`\n\nArguments: {}.\n\n",
-            modifier.name, arguments
+            "### `.{}`\n\nArguments: {arguments}.\n\n",
+            modifier.name
         ));
         match modifier.name {
             "safeAreaInset" => out.push_str(
                 "Places its node block at the selected safe edge with no additional gap. The node block is measured natively; a uniquely inferred compatible scroll owner receives endpoint accommodation. Without an owner, placement still works.\n\n",
             ),
             "scrollHeader" => out.push_str(
-                "Attaches one reusable header to exactly one vertical scroll owner. `Pinned` keeps its measured height, `Collapse` interpolates its height toward `collapsedHeight`, and `HideOnScroll` hides on downward movement and reveals on upward movement. It does not change standard `NavigationStack` large-title behavior.\n\n",
+                "Attaches one reusable header to exactly one vertical scroll owner. `Pinned` keeps its measured height, `Collapse` interpolates its height toward `collapsedHeight`, and `HideOnScroll` hides on downward movement and reveals on upward movement.\n\n",
             ),
             _ => out.push_str("Applied through the shared typed view-modifier path.\n\n"),
         }
-        out.push_str("Reference: components.md#safe-area-and-edge-attached-content\n\n");
     }
-    out.push_str(&format!(
-        "## Vocabulary\n\n\
-        Keywords: {}\n\n\
-        Types: {}\n\n",
-        KEYWORDS
-            .iter()
-            .map(|entry| entry.name)
-            .collect::<Vec<_>>()
-            .join(", "),
-        TYPES
-            .iter()
-            .map(|entry| entry.name)
-            .collect::<Vec<_>>()
-            .join(", "),
-    ));
     out
+}
+
+/// Render the generated index and one file per component purpose.
+///
+/// Every component schema is assigned to its first feature tag only. This
+/// prevents multi-purpose components from appearing in duplicate catalogs.
+pub fn render_component_reference_pages() -> Vec<(String, String)> {
+    let mut pages = Vec::new();
+    let mut index = String::from(
+        "# Component reference\n\n\
+        Accepted syntax and its short explanation are generated together from the parser catalog. Each built-in belongs to exactly one purpose page. The catalog owns names and grammar; for value types, defaults, or platform behavior without a generated table, inspect `crates/nexa-compiler/src/semantic/components/` and the relevant backend.\n\n\
+        > Source: `crates/nexa-syntax/src/catalog.rs`. Regenerate and validate with `NEXA_UPDATE_SNAPSHOTS=1 cargo test -p nexa-syntax --test catalog_tests`.\n\n",
+    );
+    for tag in FEATURE_ORDER {
+        let count = COMPONENT_SCHEMAS
+            .iter()
+            .filter(|schema| schema.features.first() == Some(tag))
+            .count();
+        if count == 0 {
+            continue;
+        }
+        let filename = feature_file(*tag);
+        let heading = feature_heading(*tag);
+        let purpose = feature_purpose(*tag);
+        index.push_str(&format!("- [{heading}](./{filename}) — {purpose}\n"));
+        pages.push((
+            format!("docs/components/{filename}"),
+            render_component_page(*tag),
+        ));
+    }
+    index.push_str("\n[Shared behavior](./shared.md) — accessibility and view modifiers.\n");
+    pages.insert(0, ("docs/components/README.md".to_owned(), index));
+    pages.push(("docs/components/shared.md".to_owned(), render_shared_page()));
+    pages
 }

@@ -821,6 +821,7 @@ fn is_pure_expression(expression: &Expr) -> bool {
             nexa_ir::InterpolatedPart::Value(value) => is_pure_expression(value),
         }),
         Expr::String(_)
+        | Expr::AdaptiveColor { .. }
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::EnumValue { .. }
@@ -940,6 +941,12 @@ fn prune_unused_functions(
             collect_action_function_references(actions, &declared, &mut used);
         }
         if let Some(actions) = &screen.on_disappear {
+            collect_action_function_references(actions, &declared, &mut used);
+        }
+        if let Some(actions) = &screen.on_focus {
+            collect_action_function_references(actions, &declared, &mut used);
+        }
+        if let Some(actions) = &screen.on_blur {
             collect_action_function_references(actions, &declared, &mut used);
         }
     }
@@ -1562,6 +1569,7 @@ fn collect_expression_type_struct_names(expression: &Expr, used: &mut HashSet<St
         Expr::Located { expression, .. } => collect_expression_type_struct_names(expression, used),
         Expr::CollectionTransform { .. } | Expr::Closure { .. } | Expr::LocalizedText { .. } => {}
         Expr::String(_)
+        | Expr::AdaptiveColor { .. }
         | Expr::Interpolation(_)
         | Expr::Bool(_)
         | Expr::Number { .. }
@@ -1688,6 +1696,7 @@ fn collect_node_state_references(nodes: &[Node], used: &mut HashSet<String>) {
                 long_press_actions,
                 drag_actions,
                 pinch_actions,
+                pointer_actions,
                 ..
             } => {
                 collect_action_bindings(actions, &mut bindings);
@@ -1695,6 +1704,7 @@ fn collect_node_state_references(nodes: &[Node], used: &mut HashSet<String>) {
                 collect_action_bindings(long_press_actions, &mut bindings);
                 collect_action_bindings(drag_actions, &mut bindings);
                 collect_action_bindings(pinch_actions, &mut bindings);
+                collect_action_bindings(pointer_actions, &mut bindings);
             }
             Node::RefreshControl { state, actions, .. } => {
                 collect_action_bindings(actions, &mut bindings);
@@ -2445,6 +2455,7 @@ fn color_as_hex_expression(color: &nexa_ir::ColorExpression) -> Option<Expr> {
 fn expression_type_for_factoring(expression: &Expr) -> Option<Type> {
     Some(match expression {
         Expr::String(_)
+        | Expr::AdaptiveColor { .. }
         | Expr::Interpolation(_)
         | Expr::Concat(_, _)
         | Expr::LocalizedText { .. } => Type::String,

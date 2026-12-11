@@ -906,20 +906,42 @@ pub(crate) fn render_pressable(
         drag_actions,
         pinch_parameter,
         pinch_actions,
+        pointer_parameters,
+        pointer_actions,
     } = node
     else {
         return;
     };
 
-    let root_depth = depth;
+    let mut root_depth = depth;
     let has_long_press = !long_press_actions.is_empty();
     let has_drag = drag_parameters.len() == 4;
     let has_pinch = pinch_parameter.is_some();
+    let has_pointer = pointer_parameters.len() == 5;
     let has_drag_velocity = has_drag
         && nexa_ir::walk::actions_reference_state(
             drag_actions,
             &[drag_parameters[2].as_str(), drag_parameters[3].as_str()],
         );
+
+    if has_pointer {
+        indent(out, root_depth);
+        out.push_str("NexaPointerGestureView(enabled: !(");
+        out.push_str(&property_bool_expression(disabled));
+        out.push_str("), onPointer: { ");
+        out.push_str(
+            &pointer_parameters
+                .iter()
+                .map(|name| state_name(name))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push_str(" in\n");
+        render_actions(pointer_actions, root_depth + 1, out);
+        indent(out, root_depth);
+        out.push_str("}) {\n");
+        root_depth += 1;
+    }
 
     if has_drag || has_pinch {
         indent(out, root_depth);
@@ -963,6 +985,7 @@ pub(crate) fn render_pressable(
         && double_tap_actions.is_empty()
         && !has_drag
         && !has_pinch
+        && !has_pointer
     {
         let has_tap = !actions.is_empty();
         indent(out, root_depth);
@@ -1119,7 +1142,7 @@ pub(crate) fn render_pressable(
         }
         indent(out, depth);
         out.push(')');
-    } else {
+    } else if !actions.is_empty() {
         out.push_str(".overlay {\n");
         indent(out, depth + 1);
         out.push_str("GeometryReader { nexaPressableGeometry in\n");
@@ -1140,15 +1163,22 @@ pub(crate) fn render_pressable(
         out.push('}');
     }
 
-    out.push_str(".accessibilityAction(.default) {");
-    render_pressable_gesture_actions(disabled, *haptic, actions, depth + 1, out);
-    out.push('}');
-    out.push_str(".accessibilityAddTraits(.isButton)");
+    if !actions.is_empty() || !has_pointer {
+        out.push_str(".accessibilityAction(.default) {");
+        render_pressable_gesture_actions(disabled, *haptic, actions, depth + 1, out);
+        out.push('}');
+        out.push_str(".accessibilityAddTraits(.isButton)");
+    }
     out.push_str(".contentShape(.interaction, Rectangle())");
     render_context_menu(context_menu, module, features, depth, out);
     if has_drag || has_pinch {
         out.push('\n');
         indent(out, root_depth);
+        out.push('}');
+    }
+    if has_pointer {
+        out.push('\n');
+        indent(out, root_depth - 1);
         out.push('}');
     }
 }
@@ -1273,7 +1303,13 @@ pub(crate) fn render_event_closure(
 }
 
 pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceWriter) {
-    render_actions_with_cancellation(actions, depth, out, false, CancellationMode::Consume);
+    render_actions_with_cancellation(
+        actions,
+        depth,
+        out,
+        TaskScopeMode::HandlelessOnly,
+        CancellationMode::Consume,
+    );
 }
 
 pub(crate) fn render_actions_in_task_scope(
@@ -1281,7 +1317,13 @@ pub(crate) fn render_actions_in_task_scope(
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    render_actions_with_cancellation(actions, depth, out, true, CancellationMode::Consume);
+    render_actions_with_cancellation(
+        actions,
+        depth,
+        out,
+        TaskScopeMode::All,
+        CancellationMode::Consume,
+    );
 }
 
 /// Renders a function body with cancellation handling that matches its declared
@@ -1299,7 +1341,7 @@ pub(crate) fn render_function_actions(
         actions,
         depth,
         out,
-        false,
+        TaskScopeMode::None,
         if is_throwing {
             CancellationMode::Propagate
         } else {
@@ -1312,11 +1354,11 @@ pub(crate) fn render_task_body(
     actions: &[Action],
     depth: usize,
     out: &mut SourceWriter,
-    track_handles: bool,
+    task_scope: TaskScopeMode,
 ) {
     if task_actions_may_throw(actions) {
         out.line_at(depth, format_args!("do {{"));
-        render_actions_with_task_scope(actions, depth + 1, out, track_handles);
+        render_actions_with_task_scope(actions, depth + 1, out, task_scope);
         out.line_at(depth, format_args!("}} catch is CancellationError {{"));
         out.line_at(depth + 1, format_args!("return"));
         out.line_at(depth, format_args!("}} catch {{"));
@@ -1326,7 +1368,7 @@ pub(crate) fn render_task_body(
         );
         out.line_at(depth, format_args!("}}"));
     } else {
-        render_actions_with_task_scope(actions, depth, out, track_handles);
+        render_actions_with_task_scope(actions, depth, out, task_scope);
     }
 }
 
@@ -1430,15 +1472,22 @@ fn render_actions_with_task_scope(
     actions: &[Action],
     depth: usize,
     out: &mut SourceWriter,
-    track_handles: bool,
+    task_scope: TaskScopeMode,
 ) {
     render_actions_with_cancellation(
         actions,
         depth,
         out,
-        track_handles,
+        task_scope,
         CancellationMode::Return("return"),
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskScopeMode {
+    None,
+    HandlelessOnly,
+    All,
 }
 
 #[derive(Clone, Copy)]
@@ -1582,7 +1631,7 @@ fn render_actions_with_cancellation(
     actions: &[Action],
     depth: usize,
     out: &mut SourceWriter,
-    track_handles: bool,
+    track_handles: TaskScopeMode,
     cancellation_mode: CancellationMode,
 ) {
     for action in actions {
@@ -1932,16 +1981,27 @@ fn render_actions_with_cancellation(
                 actions,
             } => {
                 let handle = handle.as_ref().map(|handle| state_name(handle));
+                let track_this_task = match track_handles {
+                    TaskScopeMode::None => false,
+                    TaskScopeMode::HandlelessOnly => handle.is_none(),
+                    TaskScopeMode::All => true,
+                };
                 if let Some(handle) = &handle {
                     out.line_at(depth, format_args!("{handle}?.cancel()"));
                     indent(out, depth);
                     out.push_str(&format!("{handle} = "));
-                    if track_handles {
+                    if track_this_task {
                         out.push_str("nexaTaskScope.track(");
                     }
-                } else {
+                } else if track_this_task {
                     indent(out, depth);
                     out.push_str("_ = nexaTaskScope.track(");
+                } else {
+                    // Function bodies have no view lifecycle scope. Their
+                    // handle-less tasks run independently and finish on their
+                    // own instead of being retained by a screen scope.
+                    indent(out, depth);
+                    out.push_str("_ = ");
                 }
                 match executor {
                     TaskExecutor::Main => out.push_str("Task { @MainActor in\n"),
@@ -1950,7 +2010,7 @@ fn render_actions_with_cancellation(
                 render_task_body(actions, depth + 1, out, track_handles);
                 indent(out, depth);
                 out.push('}');
-                if handle.is_none() || track_handles {
+                if track_this_task {
                     out.push_str(")\n");
                 } else {
                     out.push('\n');
@@ -2208,7 +2268,7 @@ fn render_swift_error_catches(
     catch_all: Option<&[Action]>,
     depth: usize,
     out: &mut SourceWriter,
-    track_handles: bool,
+    track_handles: TaskScopeMode,
     cancellation_mode: CancellationMode,
 ) {
     let mut groups: Vec<(&str, &str, Vec<&ErrorCatchArm>)> = Vec::new();
@@ -2827,7 +2887,7 @@ mod tests {
         assert!(!output.contains("try?"));
 
         let mut task_output = SourceWriter::new();
-        render_task_body(&actions, 0, &mut task_output, false);
+        render_task_body(&actions, 0, &mut task_output, super::TaskScopeMode::None);
         assert!(!task_output.contains("throw CancellationError()"));
         assert!(task_output.contains("} catch is CancellationError {\n    return"));
         assert!(task_output.contains("CameraPlugin.shared.capture()"));

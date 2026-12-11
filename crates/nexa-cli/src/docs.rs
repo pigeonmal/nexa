@@ -1,39 +1,9 @@
-//! Generated reference tables derived from plugin package manifests.
+//! Manifest-backed plugin index generation for the human-facing root README.
 //!
-//! Two published documents restate facts that already exist in machine-readable
-//! form, one copy per plugin:
-//!
-//! * The plugin index in `README.md`, whose platform floors were wrong for 14
-//!   of 16 packages -- a hand-maintained column of version numbers that nobody
-//!   rechecked when a manifest moved to a newer deployment target.
-//! * The native requirement matrix in `docs/plugins.md`, which previously
-//!   documented no plugin's Android permissions, iOS purpose strings,
-//!   entitlements, or background modes at all, because no table existed to keep
-//!   up.
-//!
-//! Both are rendered here from `plugin.config.nx` through
-//! [`nexa_plugin_idl::manifest`], and both are gated by tests that fail when a
-//! package's manifest changes without the documentation following.
-//!
-//! # What is generated and what is not
-//!
-//! Every version number, permission, purpose string, and package id in these
-//! tables comes from a manifest. The plugin's display name and one-line
-//! capability summary do not exist anywhere in the manifest schema, so they live
-//! in [`PluginSummary`]. That is deliberate: it is a registry keyed by package
-//! id, and [`crate::docs`] tests fail when a package directory is missing from
-//! it. The practical effect is that adding a plugin package requires writing its
-//! summary, which is the point -- a plugin cannot become undocumented by
-//! accident.
-//!
-//! # Submodule availability
-//!
-//! `plugins/` is a git submodule. When it is not checked out there is nothing
-//! to render from, so the renderers report that fact and the gating tests skip
-//! rather than fail. A checkout without submodules therefore does not
-//! silently pass an untested claim about plugin platform support; CI checks out
-//! submodules recursively, and the `nexa plugin check` job validates the
-//! contracts themselves.
+//! `plugins/` is a git submodule. When absent, the index gate skips; CI checks
+//! out submodules recursively and validates the package manifests. Plugin
+//! authoring instructions live in `docs/plugins.md`; this module does not
+//! generate a plugin catalog there.
 
 use std::path::Path;
 
@@ -41,26 +11,23 @@ use nexa_plugin_idl::manifest::{self, PluginManifest};
 
 use crate::config::ProjectConfig;
 
-/// A plugin's published name and capability summary.
+/// A plugin's display name and capability summary for the root README index.
 ///
-/// These two facts are editorial and have no manifest representation. The
-/// `id` field must equal the package's manifest `id`; the gating tests enforce
-/// that, so a renamed package fails here rather than publishing a stale label.
+/// These editorial facts have no manifest representation. The `id` must match
+/// the package manifest; tests reject missing or stale index entries.
 pub struct PluginSummary {
     /// Package id as declared by `plugin.config.nx`.
     pub id: &'static str,
-    /// Display name used in published tables.
+    /// Display name used in the root README index.
     pub display_name: &'static str,
     /// One-line capability summary.
     pub capabilities: &'static str,
 }
 
-/// Editorial summaries for every first-party plugin package, ordered by package
-/// id so the rendered tables are stable.
+/// Editorial labels for the first-party plugin index, ordered by package id.
 ///
-/// The capabilities column is deliberately terse: it names what the plugin
-/// does, not how it is implemented. Native engine names belong to each
-/// package's own README.
+/// Capabilities name what a package does; implementation details belong in its
+/// package documentation.
 pub const PLUGIN_SUMMARIES: &[PluginSummary] = &[
     PluginSummary {
         id: "dev.nexa.biometrics",
@@ -218,11 +185,10 @@ pub fn load_plugin_packages(root: &Path) -> Result<Option<Vec<PluginPackage>>, S
     Ok(Some(packages))
 }
 
-/// Renders the official plugin index published in `README.md`.
+/// Renders the official package index in the root `README.md`.
 ///
-/// Columns are the manifest package id, the editorial summary, and the two
-/// platform floors, so a deployment-target bump in a manifest is reflected by
-/// regenerating rather than by remembering to edit a table.
+/// Platform floors come from manifests so README entries cannot drift when a
+/// package changes its minimum target.
 pub fn render_plugin_index(packages: &[PluginPackage]) -> String {
     let mut out = String::from(
         "| Plugin | Package ID | Key Capabilities | Supported Platforms |\n\
@@ -235,127 +201,6 @@ pub fn render_plugin_index(packages: &[PluginPackage]) -> String {
             package.manifest.id,
             package.summary.capabilities,
             platform_floors(package),
-        ));
-    }
-    out
-}
-
-/// Renders the native requirement matrix published in `docs/plugins.md`.
-///
-/// This is the table that was missing entirely: platform floors were published
-/// in one place, Android permissions nowhere, and iOS purpose strings,
-/// entitlements, and background modes nowhere at all, even though the plugin
-/// generator requires all of them.
-pub fn render_native_requirements(packages: &[PluginPackage]) -> String {
-    let mut out = String::from(
-        "| Plugin | iOS minimum | Android `minSdk` | Android permissions | iOS usage descriptions |\n\
-         |---|---|---|---|---|\n",
-    );
-    for package in packages {
-        out.push_str(&format!(
-            "| **{}** | {} | {} | {} | {} |\n",
-            package.summary.display_name,
-            package
-                .manifest
-                .ios
-                .min_version
-                .as_deref()
-                .map(|version| format!("`{version}`"))
-                .unwrap_or_else(|| "`—`".to_owned()),
-            package
-                .manifest
-                .android
-                .min_sdk
-                .map(|sdk| format!("`{sdk}` (API {sdk})"))
-                .unwrap_or_else(|| "`—`".to_owned()),
-            code_list(
-                package
-                    .manifest
-                    .android
-                    .permissions
-                    .iter()
-                    .map(|permission| permission.as_str()),
-            ),
-            key_list(package.manifest.ios.usage_descriptions.as_slice()),
-        ));
-    }
-    out
-}
-
-/// Renders the per-plugin native integration facts that no table covered.
-///
-/// Entitlements, background modes, service declarations, and dependency
-/// coordinates decide whether a plugin links and runs at all on a real device,
-/// and all of them live in the manifest.
-pub fn render_native_integration(packages: &[PluginPackage]) -> String {
-    let mut out = String::from(
-        "| Plugin | Host capabilities | iOS entitlements | iOS background modes | App delegate | Android services | Android metadata |\n\
-         |---|---|---|---|---|---|---|\n",
-    );
-    for package in packages {
-        let ios = &package.manifest.ios;
-        let android = &package.manifest.android;
-        let services = android
-            .media_playback_service
-            .iter()
-            .chain(android.firebase_messaging_service.iter())
-            .map(|service| format!("`{service}`"))
-            .collect::<Vec<_>>();
-        out.push_str(&format!(
-            "| **{}** | {} | {} | {} | {} | {} | {} |\n",
-            package.summary.display_name,
-            code_list(package.manifest.host_capabilities.iter().map(
-                |capability| match capability {
-                    nexa_plugin_idl::manifest::HostCapability::Network => "network",
-                },
-            )),
-            key_list(
-                &ios.entitlements
-                    .iter()
-                    .map(|(key, value)| (key.clone(), entitlement_text(value)))
-                    .collect::<Vec<_>>(),
-            ),
-            code_list(ios.background_modes.iter().map(|mode| mode.as_str())),
-            ios.application_delegate
-                .as_deref()
-                .map(|name| format!("`{name}`"))
-                .unwrap_or_else(|| "`—`".to_owned()),
-            if services.is_empty() {
-                "`—`".to_owned()
-            } else {
-                services.join(", ")
-            },
-            key_list(android.application_metadata.as_slice()),
-        ));
-    }
-    out
-}
-
-/// Renders the native dependency coordinates each plugin contributes.
-pub fn render_native_dependencies(packages: &[PluginPackage]) -> String {
-    let mut out = String::from(
-        "| Plugin | Swift packages | Maven dependencies | iOS frameworks | Linker flags |\n\
-         |---|---|---|---|---|\n",
-    );
-    for package in packages {
-        let ios = &package.manifest.ios;
-        let android = &package.manifest.android;
-        let swift_packages = ios
-            .swift_packages
-            .iter()
-            .map(|package| format!("`{}` {}", package.url, swift_requirement(package)))
-            .collect::<Vec<_>>();
-        out.push_str(&format!(
-            "| **{}** | {} | {} | {} | {} |\n",
-            package.summary.display_name,
-            if swift_packages.is_empty() {
-                "`—`".to_owned()
-            } else {
-                swift_packages.join(", ")
-            },
-            code_list(android.maven_dependencies.iter().map(|c| c.as_str())),
-            code_list(ios.frameworks.iter().map(|f| f.as_str())),
-            code_list(ios.linker_flags.iter().map(|f| f.as_str())),
         ));
     }
     out
@@ -935,44 +780,4 @@ fn platform_floors(package: &PluginPackage) -> String {
         .map(|sdk| format!("Android {sdk}+"))
         .unwrap_or_else(|| "Android `—`".to_owned());
     format!("{ios} \\| {android}")
-}
-
-fn code_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
-    let rendered: Vec<String> = values.map(|value| format!("`{value}`")).collect();
-    if rendered.is_empty() {
-        "`—`".to_owned()
-    } else {
-        rendered.join(", ")
-    }
-}
-
-fn key_list(entries: &[(String, String)]) -> String {
-    if entries.is_empty() {
-        return "`—`".to_owned();
-    }
-    entries
-        .iter()
-        .map(|(key, value)| format!("`{key}`: {value}"))
-        .collect::<Vec<_>>()
-        .join("<br>")
-}
-
-fn entitlement_text(value: &manifest::EntitlementValue) -> String {
-    match value {
-        manifest::EntitlementValue::String(text) => text.clone(),
-        manifest::EntitlementValue::Bool(flag) => flag.to_string(),
-        manifest::EntitlementValue::Strings(values) => values.join(", "),
-    }
-}
-
-/// Renders a SwiftPM version requirement, which every package declares because
-/// an unpinned dependency is not reproducible.
-fn swift_requirement(package: &manifest::SwiftPackage) -> String {
-    match &package.requirement {
-        manifest::SwiftPackageRequirement::From(version) => format!("(from `{version}`)"),
-        manifest::SwiftPackageRequirement::Branch(branch) => format!("(branch `{branch}`)"),
-        manifest::SwiftPackageRequirement::Revision(revision) => {
-            format!("(revision `{revision}`)")
-        }
-    }
 }

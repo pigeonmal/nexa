@@ -83,3 +83,11 @@ documented where the grammar accepts only `.onTap`. The fix is structural, not e
 tables are now generated from their sources of truth and gated by tests, and the skills point at the
 generated references instead of copying them. When you find a fact worth recording, first check
 whether a machine can be the source of it.
+
+## 8. Establish the reference before a cross-platform fix
+
+A reported mismatch does not identify which platform is wrong or which layer owns the defect. Confirm
+the intended behavior from the user's request and a matched pair of platform captures, then trace the
+first divergence through the component defaults, native backends, and DevRuntimes. Keep the matching
+behavior intact and correct the path that diverges; validate both platforms and runtime modes with the
+same inputs before declaring parity.

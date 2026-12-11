@@ -1,5 +1,7 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{CanvasDraw, CanvasPathCommand, ColorExpression, NumberExpression, ViewStyle};
+use nexa_ir::{
+    BoolExpression, CanvasDraw, CanvasPathCommand, ColorExpression, NumberExpression, ViewStyle,
+};
 
 use crate::generator::components::layout;
 
@@ -51,6 +53,7 @@ fn render_cached_path(draw: &CanvasDraw, depth: usize, out: &mut SourceWriter) -
                     number(center_x), radius, number(center_y), radius, radius, radius,
                 ),
             );
+            Some(name)
         }
         CanvasDraw::Rectangle {
             x,
@@ -63,8 +66,8 @@ fn render_cached_path(draw: &CanvasDraw, depth: usize, out: &mut SourceWriter) -
             let rect = format!(
                 "CGRect(x: {}, y: {}, width: {}, height: {})",
                 number(x),
-                nonnegative(width),
                 number(y),
+                nonnegative(width),
                 nonnegative(height),
             );
             if let Some(radius) = corner_radius {
@@ -78,6 +81,7 @@ fn render_cached_path(draw: &CanvasDraw, depth: usize, out: &mut SourceWriter) -
             } else {
                 out.line_at(depth, format_args!("let {name} = Path({rect})"));
             }
+            Some(name)
         }
         CanvasDraw::Line {
             start_x,
@@ -104,6 +108,7 @@ fn render_cached_path(draw: &CanvasDraw, depth: usize, out: &mut SourceWriter) -
                 ),
             );
             out.line_at(depth, format_args!("}}"));
+            Some(name)
         }
         CanvasDraw::Path { commands, .. } => {
             out.line_at(depth, format_args!("let {name} = Path {{ path in"));
@@ -111,9 +116,13 @@ fn render_cached_path(draw: &CanvasDraw, depth: usize, out: &mut SourceWriter) -
                 render_path_command(command, depth + 1, out);
             }
             out.line_at(depth, format_args!("}}"));
+            Some(name)
         }
+        CanvasDraw::Image { .. }
+        | CanvasDraw::Text { .. }
+        | CanvasDraw::Conditional { .. }
+        | CanvasDraw::ForEach { .. } => None,
     }
-    Some(name)
 }
 
 fn render_path_command(command: &CanvasPathCommand, depth: usize, out: &mut SourceWriter) {
@@ -156,7 +165,12 @@ fn render_path_command(command: &CanvasPathCommand, depth: usize, out: &mut Sour
     }
 }
 
-fn render_draw(draw: &CanvasDraw, path: Option<&str>, depth: usize, out: &mut SourceWriter) {
+fn render_draw(
+    draw: &CanvasDraw,
+    prebuilt_path: Option<&str>,
+    depth: usize,
+    out: &mut SourceWriter,
+) {
     match draw {
         CanvasDraw::Circle {
             fill,
@@ -176,10 +190,15 @@ fn render_draw(draw: &CanvasDraw, path: Option<&str>, depth: usize, out: &mut So
             stroke_width,
             ..
         } => {
-            if let Some(path) = path {
+            let owned_path = if prebuilt_path.is_none() {
+                render_cached_path(draw, depth, out)
+            } else {
+                None
+            };
+            if let Some(path) = prebuilt_path.or(owned_path.as_deref()) {
                 out.line_at(
                     depth,
-                    format_args!("context.fill({path}, with: .color({}))", color(fill),),
+                    format_args!("context.fill({path}, with: .color({}))", color(fill)),
                 );
                 if let Some(stroke) = stroke {
                     let width = stroke_width
@@ -202,7 +221,12 @@ fn render_draw(draw: &CanvasDraw, path: Option<&str>, depth: usize, out: &mut So
             width,
             ..
         } => {
-            if let Some(path) = path {
+            let owned_path = if prebuilt_path.is_none() {
+                render_cached_path(draw, depth, out)
+            } else {
+                None
+            };
+            if let Some(path) = prebuilt_path.or(owned_path.as_deref()) {
                 out.line_at(
                     depth,
                     format_args!(
@@ -212,6 +236,183 @@ fn render_draw(draw: &CanvasDraw, path: Option<&str>, depth: usize, out: &mut So
                     ),
                 );
             }
+        }
+        CanvasDraw::Image {
+            asset,
+            x,
+            y,
+            width,
+            height,
+            src_x,
+            src_y,
+            src_width,
+            src_height,
+            opacity,
+        } => {
+            let id = out.next_id();
+            let base_var = format!("nexaBaseCgImage{id}");
+            let draw_var = format!("nexaCgImage{id}");
+            let asset_literal = crate::generator::utils::swift_string(asset);
+            out.line_at(
+                depth,
+                format_args!(
+                    "if let {base_var} = NexaCanvasImageCache.cgImage(named: {asset_literal}) {{"
+                ),
+            );
+            if let (Some(sx), Some(sy), Some(sw), Some(sh)) = (src_x, src_y, src_width, src_height)
+            {
+                out.line_at(
+                    depth + 1,
+                    format_args!(
+                        "let {draw_var} = {base_var}.cropping(to: CGRect(x: {}, y: {}, width: {}, height: {}))",
+                        number(sx),
+                        number(sy),
+                        nonnegative(sw),
+                        nonnegative(sh),
+                    ),
+                );
+            } else {
+                out.line_at(
+                    depth + 1,
+                    format_args!("let {draw_var}: CGImage? = {base_var}"),
+                );
+            }
+            out.line_at(depth + 1, format_args!("if let {draw_var} {{"));
+            let draw_rect = format!(
+                "CGRect(x: {}, y: {}, width: {}, height: {})",
+                number(x),
+                number(y),
+                nonnegative(width),
+                nonnegative(height),
+            );
+            if let Some(opacity) = opacity {
+                let prev_opacity = format!("nexaPrevOpacity{id}");
+                out.line_at(
+                    depth + 2,
+                    format_args!("let {prev_opacity} = context.opacity"),
+                );
+                out.line_at(
+                    depth + 2,
+                    format_args!(
+                        "context.opacity = {prev_opacity} * max(0, min(1, {}))",
+                        number(opacity),
+                    ),
+                );
+                out.line_at(
+                    depth + 2,
+                    format_args!(
+                        "context.draw(Image(decorative: {draw_var}, scale: 1.0), in: {draw_rect})"
+                    ),
+                );
+                out.line_at(depth + 2, format_args!("context.opacity = {prev_opacity}"));
+            } else {
+                out.line_at(
+                    depth + 2,
+                    format_args!(
+                        "context.draw(Image(decorative: {draw_var}, scale: 1.0), in: {draw_rect})"
+                    ),
+                );
+            }
+            out.line_at(depth + 1, format_args!("}}"));
+            out.line_at(depth, format_args!("}}"));
+        }
+        CanvasDraw::Text {
+            text,
+            x,
+            y,
+            color: text_color,
+            font_size,
+            bold,
+            centered,
+        } => {
+            let id = out.next_id();
+            let resolved_var = format!("nexaCanvasText{id}");
+            let font_size_expr = font_size
+                .as_ref()
+                .map(nonnegative)
+                .unwrap_or_else(|| "12".to_owned());
+            let weight_expr = match bold {
+                Some(flag) => format!(
+                    "({}) ? Font.Weight.bold : Font.Weight.regular",
+                    bool_expr(flag)
+                ),
+                None => "Font.Weight.regular".to_owned(),
+            };
+            let anchor_expr = match centered {
+                Some(flag) => format!(
+                    "({}) ? UnitPoint.center : UnitPoint.topLeading",
+                    bool_expr(flag)
+                ),
+                None => "UnitPoint.topLeading".to_owned(),
+            };
+            out.line_at(
+                depth,
+                format_args!(
+                    "let {resolved_var} = context.resolve(Text({}).font(.system(size: {font_size_expr}, weight: {weight_expr})).foregroundColor({}))",
+                    crate::generator::engine::expressions::expression(text),
+                    color(text_color),
+                ),
+            );
+            out.line_at(
+                depth,
+                format_args!(
+                    "context.draw({resolved_var}, at: CGPoint(x: {}, y: {}), anchor: {anchor_expr})",
+                    number(x),
+                    number(y),
+                ),
+            );
+        }
+        CanvasDraw::Conditional {
+            condition,
+            then_draws,
+            else_draws,
+        } => {
+            out.line_at(depth, format_args!("if {} {{", bool_expr(condition)));
+            for inner in then_draws {
+                render_draw(inner, None, depth + 1, out);
+            }
+            if !else_draws.is_empty() {
+                out.line_at(depth, format_args!("}} else {{"));
+                for inner in else_draws {
+                    render_draw(inner, None, depth + 1, out);
+                }
+            }
+            out.line_at(depth, format_args!("}}"));
+        }
+        CanvasDraw::ForEach {
+            collection,
+            item,
+            index,
+            draws,
+        } => {
+            let id = out.next_id();
+            let items_name = format!("nexaCanvasItems{id}");
+            let pos_name = format!("nexaCanvasPos{id}");
+            let item_name = nexa_codegen::names::state_name(item);
+            let index_name = nexa_codegen::names::state_name(index);
+            out.line_at(
+                depth,
+                format_args!(
+                    "let {items_name} = {}",
+                    crate::generator::engine::expressions::expression(collection),
+                ),
+            );
+            out.line_at(
+                depth,
+                format_args!("for {pos_name} in {items_name}.indices {{"),
+            );
+            out.line_at(
+                depth + 1,
+                format_args!("let {item_name} = {items_name}[{pos_name}]"),
+            );
+            out.line_at(
+                depth + 1,
+                format_args!("let {index_name}: Int32 = Int32(clamping: {pos_name})"),
+            );
+            for inner in draws {
+                render_draw(inner, None, depth + 1, out);
+            }
+            out.line_at(depth, format_args!("}}"));
         }
     }
 }
@@ -223,6 +424,15 @@ fn number(value: &NumberExpression) -> String {
             "CGFloat({})",
             crate::generator::engine::expressions::expression(expression)
         ),
+    }
+}
+
+fn bool_expr(value: &BoolExpression) -> String {
+    match value {
+        BoolExpression::Static(value) => value.to_string(),
+        BoolExpression::Dynamic(expression) => {
+            crate::generator::engine::expressions::expression(expression)
+        }
     }
 }
 

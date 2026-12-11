@@ -626,6 +626,8 @@ indirect enum NexaDevExpressionProgram {
             return child((payload as? [String: Any])?["expression"])
         case NexaDevExprKind.literalString:
             return .constant(payload as? String ?? "")
+        case NexaDevExprKind.adaptiveColor:
+            return .constant(payload as? [String: Any] ?? [:])
         case NexaDevExprKind.literalBool:
             return .constant(payload as? Bool ?? false)
         case NexaDevExprKind.nullValue:

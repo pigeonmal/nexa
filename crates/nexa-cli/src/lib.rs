@@ -20,15 +20,6 @@ pub mod plan {
 
 /// The generated-source cache schema version.
 ///
-/// Bumped whenever compiler or backend semantics change in a way that makes
-/// previously generated native units stale. Published as the newest row of
-/// `docs/architecture-audit.md`; the `cache_audit_documents_current_version`
-/// test fails when the constant and the audit disagree.
-#[doc(hidden)]
-pub fn cache_version() -> &'static str {
-    cache::CACHE_VERSION
-}
-
 /// Run the Nexa command-line interface.
 pub fn run() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();

@@ -4,7 +4,7 @@ Nexa widget declarations generate native WidgetKit and Android app-widget hosts 
 
 | **Scope**: native home-screen widgets | **Targets**: WidgetKit and Android app widgets | **Data**: typed timeline snapshots |
 
-## Quick start: next task widget
+## Timeline snapshot example
 
 This example expects the app to create a `tasks` table with `title`, `priority`, and `is_completed` columns. It uses the supplied SQLite plugin to fetch a snapshot for the widget timeline.
 

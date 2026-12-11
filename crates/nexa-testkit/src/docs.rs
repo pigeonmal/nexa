@@ -1,6 +1,6 @@
 //! Generated-documentation gates.
 //!
-//! `docs/syntax-audit.md` and the VSCode TextMate grammar are rendered from
+//! `docs/components/*.md` and the VSCode TextMate grammar are rendered from
 //! `nexa-syntax`'s parser catalog and asserted byte for byte, which is what
 //! keeps the accepted language and the published reference in agreement. That
 //! mechanism used to live as a private helper inside one test file, so no other
@@ -121,6 +121,10 @@ pub fn replace_region(text: &str, name: &str, body: &str) -> Result<String, Stri
 
 fn rewrite_or_panic(path: &Path, current: &str, generated: &str, what: &str) {
     if std::env::var_os("NEXA_UPDATE_SNAPSHOTS").is_some() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .unwrap_or_else(|error| panic!("failed to create {}: {error}", parent.display()));
+        }
         std::fs::write(path, generated)
             .unwrap_or_else(|error| panic!("failed to rewrite {}: {error}", path.display()));
     } else {

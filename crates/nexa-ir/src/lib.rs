@@ -5,6 +5,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 pub mod adaptive_layout;
 pub mod capabilities;
 pub mod facts;
@@ -488,6 +492,11 @@ pub enum Expr {
     /// The implicit instance receiver inside a user class method.
     This(Type),
     String(String),
+    /// A theme-aware color leaf lowered inside a dynamic color expression.
+    AdaptiveColor {
+        light: Color,
+        dark: Color,
+    },
     /// A static UI text value that uses its source template as its localization
     /// key. Dynamic interpolation arguments remain typed child expressions.
     LocalizedText {
@@ -924,6 +933,47 @@ pub enum CanvasDraw {
         #[serde(default)]
         stroke_width: Option<NumberExpression>,
     },
+    Image {
+        asset: String,
+        x: NumberExpression,
+        y: NumberExpression,
+        width: NumberExpression,
+        height: NumberExpression,
+        #[serde(default)]
+        src_x: Option<NumberExpression>,
+        #[serde(default)]
+        src_y: Option<NumberExpression>,
+        #[serde(default)]
+        src_width: Option<NumberExpression>,
+        #[serde(default)]
+        src_height: Option<NumberExpression>,
+        #[serde(default)]
+        opacity: Option<NumberExpression>,
+    },
+    Text {
+        text: Expr,
+        x: NumberExpression,
+        y: NumberExpression,
+        color: ColorExpression,
+        #[serde(default)]
+        font_size: Option<NumberExpression>,
+        #[serde(default)]
+        bold: Option<BoolExpression>,
+        #[serde(default)]
+        centered: Option<BoolExpression>,
+    },
+    Conditional {
+        condition: BoolExpression,
+        then_draws: Vec<CanvasDraw>,
+        #[serde(default)]
+        else_draws: Vec<CanvasDraw>,
+    },
+    ForEach {
+        collection: Expr,
+        item: String,
+        index: String,
+        draws: Vec<CanvasDraw>,
+    },
 }
 
 /// A path segment. Keeping commands typed avoids runtime string parsing and
@@ -1323,6 +1373,10 @@ pub enum Node {
         drag_actions: Vec<Action>,
         pinch_parameter: Option<String>,
         pinch_actions: Vec<Action>,
+        #[serde(default)]
+        pointer_parameters: Vec<String>,
+        #[serde(default)]
+        pointer_actions: Vec<Action>,
     },
     NavigationStack {
         root: ScreenId,
@@ -1477,6 +1531,12 @@ pub enum Node {
     },
     PagePager {
         state: String,
+        /// Optional write-only binding receiving the continuous page position.
+        /// Values are fractional while scrolling and integral after settling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        show_indicator: bool,
         pages: Vec<Vec<Node>>,
     },
     Toolbar {

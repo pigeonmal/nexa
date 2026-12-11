@@ -141,7 +141,7 @@ mod tests {
         let doc = hover_at(source, 2, 38).expect("hover over onTap");
         assert!(doc.contains("`.onTap`"));
         let component = hover_at(source, 2, 10).expect("hover over Pressable");
-        assert!(component.contains("Reference: components.md#pressable"));
+        assert!(component.contains("Reference: components/interactivity.md#pressable"));
     }
 
     #[test]

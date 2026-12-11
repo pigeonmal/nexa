@@ -1,25 +1,6 @@
-# Getting Started with Nexa 🚀
+# Project Bootstrap Reference
 
-This guide walks you through setting up your environment, creating a new project, configuring app metadata, and mastering the live development workflow.
-
-| **Scope**: install, create, configure, and run | **Targets**: iOS and Android | **Prerequisite**: Xcode or Android SDK; Rust only for source builds |
-
-## Quick start
-
-Put this in `App.nx` in a Nexa project and run `nexa check`:
-
-```nx
-app ReadingQueue {
-    state booksRead: Int32 = 4
-
-    Column(gap: 12, padding: 16) {
-        Text("Books read: \(booksRead)", fontSize: 22, fontWeight: Bold)
-        Button("Finish a book") {
-            booksRead = booksRead + 1
-        }
-    }
-}
-```
+Install the CLI, create/configure an app, and run native targets. iOS builds require macOS/Xcode; Android builds require JDK/SDK. Rust is only needed to build Nexa from source.
 
 ---
 
@@ -278,6 +259,6 @@ app PulseTasks {
 
 ## 7. Next Steps
 
-- Explore the complete [**Language Guide**](language-guide.md) to learn about static typing, collections, and `Result<T, E>`.
-- Browse the [**Component Guide**](components.md) for native layout and interaction patterns, and the generated [**Syntax Audit**](syntax-audit.md) for every accepted component option and modifier.
+- Language semantics: [`language-guide.md`](language-guide.md) covers static typing, collections, and `Result<T, E>`.
+- Component syntax and concise explanations: generated [`components/README.md`](components/README.md), with one page per purpose.
 - Check [**State & Navigation**](state-and-navigation.md) for multi-screen stacks, modal sheets, and reactive signals.

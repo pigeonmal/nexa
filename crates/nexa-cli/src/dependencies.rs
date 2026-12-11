@@ -205,67 +205,146 @@ fn package_content_hash(root: &Path) -> Result<String, String> {
         }
     }
 
-    fn visit(root: &Path, directory: &Path, hash: &mut u64) -> Result<(), String> {
+    fn generated_directory(name: &std::ffi::OsStr) -> bool {
+        matches!(
+            name.to_str(),
+            Some(
+                ".git"
+                    | ".build"
+                    | ".expo"
+                    | ".gradle"
+                    | ".nexa"
+                    | ".swiftpm"
+                    | "DerivedData"
+                    | "Pods"
+                    | "build"
+                    | "dist"
+                    | "node_modules"
+                    | "target"
+            )
+        )
+    }
+
+    fn collect_files(
+        root: &Path,
+        directory: &Path,
+        files: &mut Vec<Vec<u8>>,
+    ) -> Result<(), String> {
         let mut entries = fs::read_dir(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("{}: {error}", directory.display()))?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
-            if entry.file_name() == ".git" {
-                continue;
-            }
             let path = entry.path();
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            let relative = relative.to_string_lossy();
-            update(hash, relative.as_bytes());
-            update(hash, &[0]);
-
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            if metadata.file_type().is_symlink() {
-                update(hash, b"link\0");
-                let target =
-                    fs::read_link(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                let resolved_target = fs::canonicalize(&path)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                if !resolved_target.starts_with(root) {
-                    return Err(format!(
-                        "plugin package symlink {} resolves outside the package root",
-                        path.display()
-                    ));
+            if metadata.is_dir() {
+                if generated_directory(&entry.file_name()) {
+                    continue;
                 }
-                update(hash, target.to_string_lossy().as_bytes());
-            } else if metadata.is_dir() {
-                update(hash, b"dir\0");
-                visit(root, &path, hash)?;
-            } else if metadata.is_file() {
-                update(hash, b"file\0");
-                let mut file = fs::File::open(&path)
+                collect_files(root, &path, files)?;
+            } else if metadata.is_file() || metadata.file_type().is_symlink() {
+                let relative = path
+                    .strip_prefix(root)
                     .map_err(|error| format!("{}: {error}", path.display()))?;
-                let mut buffer = [0_u8; 8192];
-                loop {
-                    use std::io::Read;
-                    let count = file
-                        .read(&mut buffer)
-                        .map_err(|error| format!("{}: {error}", path.display()))?;
-                    if count == 0 {
-                        break;
-                    }
-                    update(hash, &buffer[..count]);
-                }
-            } else {
-                update(hash, b"other\0");
+                files.push(relative.to_string_lossy().as_bytes().to_vec());
             }
-            update(hash, &[0xff]);
         }
         Ok(())
     }
 
+    fn read_tracked_file(root: &Path, relative: &[u8], hash: &mut u64) -> Result<(), String> {
+        let relative = String::from_utf8_lossy(relative);
+        let relative_path = Path::new(relative.as_ref());
+        if relative_path.is_absolute()
+            || relative_path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+        {
+            return Err(format!("invalid plugin package path `{relative}`"));
+        }
+        let path = root.join(relative_path);
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        update(hash, relative.as_bytes());
+        update(hash, &[0]);
+        if metadata.file_type().is_symlink() {
+            update(hash, b"link\0");
+            let target =
+                fs::read_link(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let resolved_target =
+                fs::canonicalize(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            if !resolved_target.starts_with(root) {
+                return Err(format!(
+                    "plugin package symlink {} resolves outside the package root",
+                    path.display()
+                ));
+            }
+            update(hash, target.to_string_lossy().as_bytes());
+        } else if metadata.is_file() {
+            update(hash, b"file\0");
+            let mut file =
+                fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let mut buffer = [0_u8; 8192];
+            loop {
+                use std::io::Read;
+                let count = file
+                    .read(&mut buffer)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                if count == 0 {
+                    break;
+                }
+                update(hash, &buffer[..count]);
+            }
+        } else {
+            return Err(format!(
+                "plugin package entry {} is neither a file nor a symlink",
+                path.display()
+            ));
+        }
+        update(hash, &[0xff]);
+        Ok(())
+    }
+
+    let mut files = Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+        });
+    if files.is_none() {
+        files = Some(Vec::new());
+        collect_files(
+            root,
+            root,
+            files.as_mut().expect("fallback file list exists"),
+        )?;
+    }
+    let mut files = files.unwrap_or_default();
+    files.sort();
+
     let mut hash = 0xcbf29ce484222325;
-    visit(root, root, &mut hash)?;
+    update(&mut hash, b"nexa-plugin-content-v2\0");
+    for relative in files {
+        read_tracked_file(root, &relative, &mut hash)?;
+    }
     Ok(format!("{hash:016x}"))
 }
 
@@ -449,4 +528,56 @@ fn json_string(value: &str) -> String {
     }
     output.push('"');
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, process::Command};
+
+    use super::package_content_hash;
+
+    #[test]
+    fn package_hash_ignores_git_ignored_build_outputs_but_tracks_source() {
+        let temp = nexa_testkit::TempDir::new("nexa-plugin-content-hash");
+        let root = temp.path();
+        fs::write(root.join(".gitignore"), "target/\nbuild/\n.nexa/\n")
+            .expect("gitignore should be written");
+        fs::create_dir_all(root.join("src")).expect("source directory should exist");
+        fs::create_dir_all(root.join("target/debug")).expect("target directory should exist");
+        fs::write(root.join("plugin.config.nx"), "plugin Example { }\n")
+            .expect("manifest should be written");
+        fs::write(root.join("src/native.swift"), "let value = 1\n")
+            .expect("source should be written");
+        fs::write(root.join("target/debug/generated.swift"), "generated one")
+            .expect("build output should be written");
+
+        let init = Command::new("git")
+            .current_dir(root)
+            .args(["init", "--quiet"])
+            .status()
+            .expect("git should be available");
+        assert!(init.success(), "temporary Git repository should initialize");
+        let add = Command::new("git")
+            .current_dir(root)
+            .args(["add", "."])
+            .status()
+            .expect("git should stage package source");
+        assert!(add.success(), "temporary package source should stage");
+
+        let initial = package_content_hash(root).expect("package should hash");
+        fs::write(root.join("target/debug/generated.swift"), "generated two")
+            .expect("build output should change");
+        assert_eq!(
+            initial,
+            package_content_hash(root).expect("ignored build output should remain excluded"),
+            "generated build output must not invalidate the package lock"
+        );
+
+        fs::write(root.join("src/native.swift"), "let value = 2\n").expect("source should change");
+        assert_ne!(
+            initial,
+            package_content_hash(root).expect("modified source should hash"),
+            "package source changes must invalidate the package lock"
+        );
+    }
 }

@@ -132,7 +132,7 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         "androidx.compose.foundation.gestures.detectTransformGestures",
     );
     imports.add(
-        features.uses_drag || features.uses_pinch,
+        features.uses_drag || features.uses_pinch || features.uses_pointer,
         "androidx.compose.ui.input.pointer.pointerInput",
     );
     imports.add(
@@ -156,8 +156,24 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         "android.os.SystemClock",
     );
     imports.add(
-        features.uses_drag,
+        features.uses_drag || features.uses_pointer,
         "androidx.compose.ui.platform.LocalDensity",
+    );
+    imports.add(
+        features.uses_pointer,
+        "androidx.compose.foundation.gestures.awaitEachGesture",
+    );
+    imports.add(
+        features.uses_pointer,
+        "androidx.compose.foundation.gestures.awaitFirstDown",
+    );
+    imports.add(
+        features.uses_pointer,
+        "androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed",
+    );
+    imports.add(
+        features.uses_pointer,
+        "androidx.compose.ui.input.pointer.positionChanged",
     );
     imports.add(features.uses_button, "androidx.compose.material3.Button");
     imports.add(
@@ -1088,6 +1104,8 @@ pub(crate) fn render_pressable(
         drag_actions,
         pinch_parameter,
         pinch_actions,
+        pointer_parameters,
+        pointer_actions,
     } = node
     else {
         return;
@@ -1104,6 +1122,7 @@ pub(crate) fn render_pressable(
     let has_long_press = !long_press_actions.is_empty();
     let has_drag = drag_parameters.len() == 4;
     let has_pinch = pinch_parameter.is_some();
+    let has_pointer = pointer_parameters.len() == 5;
     let has_drag_velocity = has_drag
         && nexa_ir::walk::actions_reference_state(
             drag_actions,
@@ -1154,6 +1173,12 @@ pub(crate) fn render_pressable(
         out.line_at(
             depth,
             format_args!("val nexaDragDensity = LocalDensity.current.density"),
+        );
+    }
+    if has_pointer {
+        out.line_at(
+            depth,
+            format_args!("val nexaPointerDensity = LocalDensity.current.density"),
         );
     }
     if has_context_menu {
@@ -1359,70 +1384,207 @@ pub(crate) fn render_pressable(
         out.line_at(depth + 2, format_args!("}}"));
         out.push('}');
     }
-    out.push_str(&format!(".{modifier}(\n"));
-    out.line_at(depth + 2, format_args!("enabled = {enabled},"));
-    out.line_at(depth + 2, format_args!("interactionSource = null,"));
-    out.line_at(depth + 2, format_args!("role = Role.Button,"));
-    out.text_at(depth + 2, format_args!("onClick = {{"));
-    if actions.is_empty() && haptic.is_none() && gesture_consumed_name.is_none() {
-        out.push_str(if has_combined_clickable {
-            " },\n"
+    if has_pointer {
+        let names = pointer_parameters
+            .iter()
+            .map(|name| state_name(name))
+            .collect::<Vec<_>>();
+        let pointer_id = out.next_id();
+        out.push_str(&format!(
+            ".pointerInput(nexaPointerDensity, {enabled}) {{\n"
+        ));
+        out.line_at(depth + 2, format_args!("if ({enabled}) {{"));
+        out.line_at(depth + 3, format_args!("awaitEachGesture {{"));
+        out.line_at(
+            depth + 4,
+            format_args!("val nexaDown{pointer_id} = awaitFirstDown(requireUnconsumed = false)"),
+        );
+        out.line_at(depth + 4, format_args!("nexaDown{pointer_id}.consume()"));
+        out.line_at(
+            depth + 4,
+            format_args!("val nexaStartX{pointer_id} = (nexaDown{pointer_id}.position.x / nexaPointerDensity).toDouble()"),
+        );
+        out.line_at(
+            depth + 4,
+            format_args!("val nexaStartY{pointer_id} = (nexaDown{pointer_id}.position.y / nexaPointerDensity).toDouble()"),
+        );
+        out.line_at(
+            depth + 4,
+            format_args!("var nexaLastX{pointer_id} = nexaStartX{pointer_id}"),
+        );
+        out.line_at(
+            depth + 4,
+            format_args!("var nexaLastY{pointer_id} = nexaStartY{pointer_id}"),
+        );
+        out.line_at(depth + 4, format_args!("run {{"));
+        out.line_at(depth + 5, format_args!("val {} = \"down\"", names[0]));
+        out.line_at(
+            depth + 5,
+            format_args!("val {} = nexaStartX{pointer_id}", names[1]),
+        );
+        out.line_at(
+            depth + 5,
+            format_args!("val {} = nexaStartY{pointer_id}", names[2]),
+        );
+        out.line_at(
+            depth + 5,
+            format_args!("val {} = nexaStartX{pointer_id}", names[3]),
+        );
+        out.line_at(
+            depth + 5,
+            format_args!("val {} = nexaStartY{pointer_id}", names[4]),
+        );
+        render_actions(pointer_actions, depth + 5, out);
+        out.line_at(depth + 4, format_args!("}}"));
+        out.line_at(
+            depth + 4,
+            format_args!("var nexaFinished{pointer_id} = false"),
+        );
+        out.line_at(
+            depth + 4,
+            format_args!("while (!nexaFinished{pointer_id}) {{"),
+        );
+        out.line_at(
+            depth + 5,
+            format_args!("val nexaEvent{pointer_id} = awaitPointerEvent()"),
+        );
+        out.line_at(
+            depth + 5,
+            format_args!("val nexaChange{pointer_id} = nexaEvent{pointer_id}.changes.firstOrNull {{ it.id == nexaDown{pointer_id}.id }} ?: nexaEvent{pointer_id}.changes.firstOrNull()"),
+        );
+        out.line_at(depth + 5, format_args!("if (nexaChange{pointer_id} == null || !nexaChange{pointer_id}.pressed || nexaChange{pointer_id}.changedToUpIgnoreConsumed()) {{"));
+        out.line_at(depth + 6, format_args!("val nexaPhase{pointer_id} = if (nexaChange{pointer_id} != null && (nexaChange{pointer_id}.changedToUpIgnoreConsumed() || !nexaChange{pointer_id}.pressed)) {{"));
+        out.line_at(depth + 7, format_args!("nexaChange{pointer_id}.consume()"));
+        out.line_at(depth + 7, format_args!("nexaLastX{pointer_id} = (nexaChange{pointer_id}.position.x / nexaPointerDensity).toDouble()"));
+        out.line_at(depth + 7, format_args!("nexaLastY{pointer_id} = (nexaChange{pointer_id}.position.y / nexaPointerDensity).toDouble()"));
+        out.line_at(
+            depth + 7,
+            format_args!(
+                "if (nexaChange{pointer_id}.changedToUpIgnoreConsumed()) \"up\" else \"cancel\""
+            ),
+        );
+        out.line_at(depth + 6, format_args!("}} else \"cancel\""));
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaPhase{pointer_id}", names[0]),
+        );
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaLastX{pointer_id}", names[1]),
+        );
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaLastY{pointer_id}", names[2]),
+        );
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaStartX{pointer_id}", names[3]),
+        );
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaStartY{pointer_id}", names[4]),
+        );
+        render_actions(pointer_actions, depth + 6, out);
+        out.line_at(depth + 6, format_args!("nexaFinished{pointer_id} = true"));
+        out.line_at(
+            depth + 5,
+            format_args!("}} else if (nexaChange{pointer_id}.positionChanged()) {{"),
+        );
+        out.line_at(depth + 6, format_args!("nexaChange{pointer_id}.consume()"));
+        out.line_at(depth + 6, format_args!("nexaLastX{pointer_id} = (nexaChange{pointer_id}.position.x / nexaPointerDensity).toDouble()"));
+        out.line_at(depth + 6, format_args!("nexaLastY{pointer_id} = (nexaChange{pointer_id}.position.y / nexaPointerDensity).toDouble()"));
+        out.line_at(depth + 6, format_args!("val {} = \"move\"", names[0]));
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaLastX{pointer_id}", names[1]),
+        );
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaLastY{pointer_id}", names[2]),
+        );
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaStartX{pointer_id}", names[3]),
+        );
+        out.line_at(
+            depth + 6,
+            format_args!("val {} = nexaStartY{pointer_id}", names[4]),
+        );
+        render_actions(pointer_actions, depth + 6, out);
+        out.line_at(depth + 5, format_args!("}}"));
+        out.line_at(depth + 4, format_args!("}}"));
+        out.line_at(depth + 3, format_args!("}}"));
+        out.line_at(depth + 2, format_args!("}}"));
+        out.push('}');
+    }
+    if !actions.is_empty() || has_combined_clickable {
+        out.push_str(&format!(".{modifier}(\n"));
+        out.line_at(depth + 2, format_args!("enabled = {enabled},"));
+        out.line_at(depth + 2, format_args!("interactionSource = null,"));
+        out.line_at(depth + 2, format_args!("role = Role.Button,"));
+        out.text_at(depth + 2, format_args!("onClick = {{"));
+        if actions.is_empty() && haptic.is_none() && gesture_consumed_name.is_none() {
+            out.push_str(if has_combined_clickable {
+                " },\n"
+            } else {
+                " }),\n"
+            });
         } else {
-            " }),\n"
-        });
-    } else {
-        out.push('\n');
-        if let Some(name) = &gesture_consumed_name {
-            out.line_at(depth + 3, format_args!("if ({name}.value) {{"));
-            out.line_at(depth + 4, format_args!("{name}.value = false"));
-            out.line_at(depth + 3, format_args!("}} else {{"));
-            if let Some(haptic) = haptic {
-                render_haptic(*haptic, depth + 4, out);
+            out.push('\n');
+            if let Some(name) = &gesture_consumed_name {
+                out.line_at(depth + 3, format_args!("if ({name}.value) {{"));
+                out.line_at(depth + 4, format_args!("{name}.value = false"));
+                out.line_at(depth + 3, format_args!("}} else {{"));
+                if let Some(haptic) = haptic {
+                    render_haptic(*haptic, depth + 4, out);
+                }
+                render_actions(actions, depth + 4, out);
+                out.line_at(depth + 3, format_args!("}}"));
+            } else {
+                if let Some(haptic) = haptic {
+                    render_haptic(*haptic, depth + 3, out);
+                }
+                render_actions(actions, depth + 3, out);
             }
-            render_actions(actions, depth + 4, out);
-            out.line_at(depth + 3, format_args!("}}"));
-        } else {
+            indent(out, depth + 2);
+            out.push_str(if has_combined_clickable {
+                "},\n"
+            } else {
+                "}),\n"
+            });
+        }
+        if has_long_press || has_context_menu {
+            indent(out, depth + 2);
+            out.push_str("onLongClick = {\n");
+            if has_context_menu {
+                out.line_at(
+                    depth + 3,
+                    format_args!("nexaContextMenuExpanded.value = true"),
+                );
+            }
             if let Some(haptic) = haptic {
                 render_haptic(*haptic, depth + 3, out);
             }
-            render_actions(actions, depth + 3, out);
+            render_actions(long_press_actions, depth + 3, out);
+            indent(out, depth + 2);
+            out.push_str("},\n");
         }
-        indent(out, depth + 2);
-        out.push_str(if has_combined_clickable {
-            "},\n"
-        } else {
-            "}),\n"
-        });
-    }
-    if has_long_press || has_context_menu {
-        indent(out, depth + 2);
-        out.push_str("onLongClick = {\n");
-        if has_context_menu {
-            out.line_at(
-                depth + 3,
-                format_args!("nexaContextMenuExpanded.value = true"),
-            );
+        if has_double_tap {
+            indent(out, depth + 2);
+            out.push_str("onDoubleClick = {\n");
+            if let Some(haptic) = haptic {
+                render_haptic(*haptic, depth + 3, out);
+            }
+            render_actions(double_tap_actions, depth + 3, out);
+            indent(out, depth + 2);
+            out.push_str("},\n");
         }
-        if let Some(haptic) = haptic {
-            render_haptic(*haptic, depth + 3, out);
+        if has_combined_clickable {
+            indent(out, depth + 1);
+            out.push_str("),\n");
         }
-        render_actions(long_press_actions, depth + 3, out);
-        indent(out, depth + 2);
-        out.push_str("},\n");
-    }
-    if has_double_tap {
-        indent(out, depth + 2);
-        out.push_str("onDoubleClick = {\n");
-        if let Some(haptic) = haptic {
-            render_haptic(*haptic, depth + 3, out);
-        }
-        render_actions(double_tap_actions, depth + 3, out);
-        indent(out, depth + 2);
-        out.push_str("},\n");
-    }
-    if has_combined_clickable {
-        indent(out, depth + 1);
-        out.push_str("),\n");
+    } else {
+        out.push_str(",\n");
     }
     if *fill_max_size {
         out.line_at(
@@ -1620,7 +1782,11 @@ fn render_pop_to_root(depth: usize, out: &mut SourceWriter) {
 }
 
 pub(crate) fn render_actions(actions: &[Action], depth: usize, out: &mut SourceWriter) {
-    render_actions_with_label(actions, depth, None, out);
+    render_actions_with_context(actions, depth, None, out, false);
+}
+
+pub(crate) fn render_function_actions(actions: &[Action], depth: usize, out: &mut SourceWriter) {
+    render_actions_with_context(actions, depth, None, out, true);
 }
 
 pub(crate) fn render_actions_with_label(
@@ -1628,6 +1794,16 @@ pub(crate) fn render_actions_with_label(
     depth: usize,
     return_label: Option<&str>,
     out: &mut SourceWriter,
+) {
+    render_actions_with_context(actions, depth, return_label, out, false);
+}
+
+fn render_actions_with_context(
+    actions: &[Action],
+    depth: usize,
+    return_label: Option<&str>,
+    out: &mut SourceWriter,
+    function_scope: bool,
 ) {
     for action in actions {
         match action {
@@ -1972,6 +2148,27 @@ pub(crate) fn render_actions_with_label(
                 executor,
                 actions,
             } => {
+                if function_scope && handle.is_none() {
+                    let dispatcher = match executor {
+                        nexa_ir::TaskExecutor::Main => "Dispatchers.Main.immediate",
+                        nexa_ir::TaskExecutor::Background => "Dispatchers.Default",
+                    };
+                    out.line_at(
+                        depth,
+                        format_args!(
+                            "kotlinx.coroutines.CoroutineScope({dispatcher} + kotlinx.coroutines.SupervisorJob() + nexaTaskExceptionHandler).launch {{"
+                        ),
+                    );
+                    render_actions_with_context(
+                        actions,
+                        depth + 1,
+                        return_label,
+                        out,
+                        function_scope,
+                    );
+                    out.line_at(depth, format_args!("}}"));
+                    continue;
+                }
                 let handle = handle.as_ref().map(|handle| state_name(handle));
                 if let Some(handle) = &handle {
                     out.line_at(depth, format_args!("{handle}?.cancel()"));
@@ -2105,11 +2302,23 @@ pub(crate) fn render_actions_with_label(
                 else_branch,
             } => {
                 out.line_at(depth, format_args!("if ({}) {{", expression(condition)));
-                render_actions_with_label(then_branch, depth + 1, return_label, out);
+                render_actions_with_context(
+                    then_branch,
+                    depth + 1,
+                    return_label,
+                    out,
+                    function_scope,
+                );
                 if let Some(else_branch) = else_branch {
                     indent(out, depth);
                     out.push_str("} else {\n");
-                    render_actions_with_label(else_branch, depth + 1, return_label, out);
+                    render_actions_with_context(
+                        else_branch,
+                        depth + 1,
+                        return_label,
+                        out,
+                        function_scope,
+                    );
                 }
                 indent(out, depth);
                 out.push_str("}\n");
@@ -2127,7 +2336,7 @@ pub(crate) fn render_actions_with_label(
                         expression(iterable)
                     ),
                 );
-                render_actions(body, depth + 1, out);
+                render_actions_with_context(body, depth + 1, return_label, out, function_scope);
                 indent(out, depth);
                 out.push_str("}\n");
             }
@@ -2146,13 +2355,13 @@ pub(crate) fn render_actions_with_label(
                         expression(iterable)
                     ),
                 );
-                render_actions(body, depth + 1, out);
+                render_actions_with_context(body, depth + 1, return_label, out, function_scope);
                 indent(out, depth);
                 out.push_str("}\n");
             }
             Action::While { condition, body } => {
                 out.line_at(depth, format_args!("while ({}) {{", expression(condition)));
-                render_actions(body, depth + 1, out);
+                render_actions_with_context(body, depth + 1, return_label, out, function_scope);
                 indent(out, depth);
                 out.push_str("}\n");
             }
@@ -2163,13 +2372,14 @@ pub(crate) fn render_actions_with_label(
             } => {
                 indent(out, depth);
                 out.push_str("try {\n");
-                render_actions_with_label(body, depth + 1, return_label, out);
+                render_actions_with_context(body, depth + 1, return_label, out, function_scope);
                 render_kotlin_error_catches(
                     error_catches,
                     catch_body.as_deref(),
                     depth,
                     return_label,
                     out,
+                    function_scope,
                 );
             }
             Action::Break => {
@@ -2247,6 +2457,7 @@ fn render_kotlin_error_catches(
     depth: usize,
     return_label: Option<&str>,
     out: &mut SourceWriter,
+    function_scope: bool,
 ) {
     indent(out, depth);
     out.push_str("} catch (cancellation: kotlinx.coroutines.CancellationException) {\n");
@@ -2256,7 +2467,7 @@ fn render_kotlin_error_catches(
     if catches.is_empty() {
         out.push_str("} catch (_: Exception) {\n");
         if let Some(catch_all) = catch_all {
-            render_actions_with_label(catch_all, depth + 1, return_label, out);
+            render_actions_with_context(catch_all, depth + 1, return_label, out, function_scope);
         }
         indent(out, depth);
         out.push_str("}\n");
@@ -2279,14 +2490,14 @@ fn render_kotlin_error_catches(
                 );
             }
         }
-        render_actions_with_label(&arm.body, depth + 3, return_label, out);
+        render_actions_with_context(&arm.body, depth + 3, return_label, out, function_scope);
         indent(out, depth + 2);
         out.push_str("}\n");
     }
     indent(out, depth + 2);
     out.push_str("else -> {\n");
     if let Some(catch_all) = catch_all {
-        render_actions_with_label(catch_all, depth + 3, return_label, out);
+        render_actions_with_context(catch_all, depth + 3, return_label, out, function_scope);
     } else {
         indent(out, depth + 3);
         out.push_str("throw error\n");

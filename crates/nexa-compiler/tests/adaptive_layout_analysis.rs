@@ -15,6 +15,8 @@ fn form() -> Node {
 fn pager() -> Node {
     Node::PagePager {
         state: "page".to_owned(),
+        progress: None,
+        show_indicator: true,
         pages: Vec::new(),
     }
 }

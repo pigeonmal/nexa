@@ -98,6 +98,7 @@ pub(crate) struct Features {
     pub(crate) uses_drag_velocity_without_pinch: bool,
     pub(crate) uses_drag_velocity_with_pinch: bool,
     pub(crate) uses_pinch: bool,
+    pub(crate) uses_pointer: bool,
     pub(crate) uses_column: bool,
     pub(crate) uses_form: bool,
     pub(crate) uses_safe_area_inset: bool,
@@ -298,6 +299,7 @@ impl Features {
         self.uses_drag_velocity_without_pinch = pressable.drag_velocity_without_pinch;
         self.uses_drag_velocity_with_pinch = pressable.drag_velocity_with_pinch;
         self.uses_pinch = pressable.pinch;
+        self.uses_pointer = pressable.pointer;
         self.uses_box |= pressable.present;
         self.uses_modifier |= pressable.present;
 
@@ -425,7 +427,7 @@ impl Features {
         let direct_navigation = component_names(&ui.components, |scope| scope.navigation);
         self.components_using_navigation = facts.component_calls.requiring(&direct_navigation);
         let direct_theme = component_names(&ui.components, |scope| {
-            scope.adaptive_background || scope.adaptive_text
+            scope.adaptive_background || scope.adaptive_border || scope.adaptive_text
         });
         self.component_theme = facts.component_calls.requiring(&direct_theme);
 

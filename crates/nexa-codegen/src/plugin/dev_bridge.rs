@@ -2037,7 +2037,7 @@ fn render_swift_enum_codecs(
     for ty in plan
         .types
         .iter()
-        .filter(|ty| ty.kind == BridgeTypeKind::Enum)
+        .filter(|ty| matches!(ty.kind, BridgeTypeKind::Enum | BridgeTypeKind::Error))
     {
         let helper = swift_enum_encoder(namespace, &ty.name);
         out.push_str(&format!(
@@ -2192,7 +2192,7 @@ fn render_kotlin_enum_codecs(
     for ty in plan
         .types
         .iter()
-        .filter(|ty| ty.kind == BridgeTypeKind::Enum)
+        .filter(|ty| matches!(ty.kind, BridgeTypeKind::Enum | BridgeTypeKind::Error))
     {
         let encoder = kotlin_enum_encoder(namespace, &ty.name);
         out.push_str(&format!(

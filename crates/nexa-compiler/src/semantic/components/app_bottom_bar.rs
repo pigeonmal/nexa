@@ -19,10 +19,34 @@ pub(super) fn lower_app_bottom_bar_component(
     } else {
         args.remove("selected")
     };
+    let progress = if is_pager {
+        args.remove("progress")
+            .map(|value| {
+                require_mutable_binding(
+                    &value,
+                    &Type::Numeric(NumericType::Float32),
+                    symbols,
+                    span,
+                    "PagePager progress",
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let tint = args
         .remove("tint")
         .map(|value| lower_color_expression(value, "AppBottomBar tint", cx))
         .transpose()?;
+    let show_indicator = if is_pager {
+        optional_bool(
+            args.remove("showIndicator"),
+            true,
+            "PagePager showIndicator",
+        )?
+    } else {
+        true
+    };
     let hide_when_pushed = if is_pager {
         false
     } else {
@@ -172,6 +196,8 @@ pub(super) fn lower_app_bottom_bar_component(
         }
         return Ok(Node::PagePager {
             state,
+            progress,
+            show_indicator,
             pages: lowered_tabs.into_iter().map(|tab| tab.children).collect(),
         });
     }

@@ -392,7 +392,11 @@ private func nexaImageAssetIsGif(_ name: String) -> Bool {
 
     var body: some View {
         Group {
-            if nexaImageAssetIsGif(name),
+"#,
+        );
+        if include_gif_asset || include_remote {
+            out.push_str(
+                r#"            if nexaImageAssetIsGif(name),
                let data = NSDataAsset(name: "\(nexaImageAssetStem(name))_gif")?.data {
                 let maxPixels = fitHeight.map { Int(($0 * displayScale).rounded(.up)) } ?? 2048
                 NexaAnimatedGifView(
@@ -406,7 +410,18 @@ private func nexaImageAssetIsGif(_ name: String) -> Bool {
                     .resizable()
                     .aspectRatio(contentMode: scale == .fit ? .fit : .fill)
             }
+"#,
+            );
+        } else {
+            out.push_str(
+                r#"            Image(nexaImageAssetStem(name))
+                .resizable()
+                .aspectRatio(contentMode: scale == .fit ? .fit : .fill)
+"#,
+            );
         }
+        out.push_str(
+            r#"        }
         .accessibilityLabel(description)
         .accessibilityHidden(description.isEmpty)
     }

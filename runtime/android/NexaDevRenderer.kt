@@ -29,9 +29,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -140,10 +143,19 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
@@ -250,6 +262,11 @@ private fun nexaDevDimension(
     else -> null
 }
 
+internal data class NexaDevAdaptiveColor(
+    val light: JSONObject,
+    val dark: JSONObject,
+)
+
 private fun nexaDevColorExpression(
     raw: Any?,
     isDark: Boolean,
@@ -262,7 +279,11 @@ private fun nexaDevColorExpression(
     if (expression == null || expression == JSONObject.NULL) {
         return nexaDevColor(tagged, isDark)
     }
-    return nexaDevHexColor(store.stringify(store.evaluate(expression, locals, scope)))
+    val evaluated = store.evaluate(expression, locals, scope)
+    if (evaluated is NexaDevAdaptiveColor) {
+        return nexaDevColor(JSONObject().put("Static", if (isDark) evaluated.dark else evaluated.light), isDark)
+    }
+    return nexaDevHexColor(store.stringify(evaluated))
 }
 
 @Composable
@@ -1282,7 +1303,8 @@ private fun NexaDevNodeContent(
                 ?.takeUnless { it == JSONObject.NULL }
                 ?.let { store.evaluatePresented(it, locals, scope) }
                 as? NexaDevComponentRef
-            val componentInstanceId = remember(name) { java.util.UUID.randomUUID().toString() }
+            val componentInstanceId = store.stableNodeIdentity(node)
+                ?: remember(name) { java.util.UUID.randomUUID().toString() }
             val componentScope = componentRef?.let {
                 "component/$name/ref/${it.identity}"
             } ?: "component/$name/$componentInstanceId"
@@ -1953,13 +1975,13 @@ private fun NexaDevRenderTextNode(
                     label = "Nexa shape height",
                 )
             } else null
-            val rawFill = fields.optJSONObject(NexaDevShapeProperty.FILL)
-            val dynamicFill = rawFill?.opt("Dynamic")
-            val fill = if (dynamicFill != null && dynamicFill !== JSONObject.NULL) {
-                nexaDevHexColor(store.stringify(store.evaluatePresented(dynamicFill, locals, scope)))
-            } else {
-                nexaDevColor(rawFill, isSystemInDarkTheme())
-            } ?: Color.Transparent
+            val fill = nexaDevColorExpression(
+                fields.opt(NexaDevShapeProperty.FILL),
+                isSystemInDarkTheme(),
+                store,
+                locals,
+                scope,
+            ) ?: Color.Transparent
             val measuredWidth = widthReader ?: animatedWidth?.let { state -> NexaShapeDimension { state.value.value } }
             val measuredHeight = heightReader ?: animatedHeight?.let { state -> NexaShapeDimension { state.value.value } }
             if (measuredWidth != null || measuredHeight != null) {
@@ -2464,6 +2486,29 @@ private sealed interface NexaDevCanvasDraw {
         val stroke: Color?,
         val strokeWidth: Float,
     ) : NexaDevCanvasDraw
+
+    data class Image(
+        val bitmap: ImageBitmap,
+        val x: Float,
+        val y: Float,
+        val width: Float,
+        val height: Float,
+        val srcX: Int?,
+        val srcY: Int?,
+        val srcWidth: Int?,
+        val srcHeight: Int?,
+        val alpha: Float,
+    ) : NexaDevCanvasDraw
+
+    data class Text(
+        val text: String,
+        val x: Float,
+        val y: Float,
+        val color: Color,
+        val fontSize: Float,
+        val bold: Boolean,
+        val centered: Boolean,
+    ) : NexaDevCanvasDraw
 }
 
 private sealed interface NexaDevCanvasPathCommand {
@@ -2507,72 +2552,147 @@ private fun NexaDevRenderCanvasNode(
 
     val commands = fields.optJSONArray("draws") ?: JSONArray()
     val draws = ArrayList<NexaDevCanvasDraw>(commands.length())
-    for (index in 0 until commands.length()) {
-        val tagged = commands.optJSONObject(index) ?: continue
-        val kind = tagged.keys().asSequence().firstOrNull() ?: continue
-        val values = tagged.optJSONObject(kind) ?: continue
-        when (kind) {
-            "Circle" -> draws += NexaDevCanvasDraw.Circle(
-                centerX = number(values, "center_x"),
-                centerY = number(values, "center_y"),
-                radius = number(values, "radius").coerceAtLeast(0f),
-                fill = color(values.opt("fill")),
-                stroke = optionalColor(values),
-                strokeWidth = number(values, "stroke_width", 1f).coerceAtLeast(0f),
-            )
-            "Rectangle" -> draws += NexaDevCanvasDraw.Rectangle(
-                x = number(values, "x"),
-                y = number(values, "y"),
-                width = number(values, "width").coerceAtLeast(0f),
-                height = number(values, "height").coerceAtLeast(0f),
-                cornerRadius = number(values, "corner_radius").coerceAtLeast(0f),
-                fill = color(values.opt("fill")),
-                stroke = optionalColor(values),
-                strokeWidth = number(values, "stroke_width", 1f).coerceAtLeast(0f),
-            )
-            "Line" -> draws += NexaDevCanvasDraw.Line(
-                startX = number(values, "start_x"),
-                startY = number(values, "start_y"),
-                endX = number(values, "end_x"),
-                endY = number(values, "end_y"),
-                color = color(values.opt("color")),
-                width = number(values, "width", 1f).coerceAtLeast(0f),
-            )
-            "Path" -> {
-                val rawPath = values.optJSONArray("commands") ?: JSONArray()
-                val pathCommands = ArrayList<NexaDevCanvasPathCommand>(rawPath.length())
-                for (commandIndex in 0 until rawPath.length()) {
-                    val rawCommand = rawPath.opt(commandIndex)
-                    if (rawCommand == "Close") {
-                        pathCommands += NexaDevCanvasPathCommand.Close
-                        continue
+    val context = LocalContext.current
+    @Composable
+    fun loadBitmap(asset: String): ImageBitmap? {
+        val stem = asset.substringBeforeLast('.')
+        val resId = nexaDrawableId(stem)
+        if (resId == 0) return null
+        return androidx.compose.runtime.remember(context, resId) {
+            android.graphics.BitmapFactory.decodeResource(context.resources, resId)?.asImageBitmap()
+        }
+    }
+    @Composable
+    fun resolveDraws(rawCommands: JSONArray, currentLocals: Map<String, Any>) {
+        @Composable
+        fun localNumber(values: JSONObject, name: String, fallback: Float = 0f): Float =
+            nexaDevNumberExpression(values.opt(name), store, currentLocals, scope) ?: fallback
+        fun localColor(raw: Any?): Color =
+            nexaDevColorExpression(raw, dark, store, currentLocals, scope) ?: Color.Transparent
+        fun localOptionalColor(values: JSONObject): Color? =
+            if (values.isNull("stroke")) null else localColor(values.opt("stroke"))
+        for (index in 0 until rawCommands.length()) {
+            val tagged = rawCommands.optJSONObject(index) ?: continue
+            val kind = tagged.keys().asSequence().firstOrNull() ?: continue
+            val values = tagged.optJSONObject(kind) ?: continue
+            when (kind) {
+                "Circle" -> draws += NexaDevCanvasDraw.Circle(
+                    centerX = localNumber(values, "center_x"),
+                    centerY = localNumber(values, "center_y"),
+                    radius = localNumber(values, "radius").coerceAtLeast(0f),
+                    fill = localColor(values.opt("fill")),
+                    stroke = localOptionalColor(values),
+                    strokeWidth = localNumber(values, "stroke_width", 1f).coerceAtLeast(0f),
+                )
+                "Rectangle" -> draws += NexaDevCanvasDraw.Rectangle(
+                    x = localNumber(values, "x"),
+                    y = localNumber(values, "y"),
+                    width = localNumber(values, "width").coerceAtLeast(0f),
+                    height = localNumber(values, "height").coerceAtLeast(0f),
+                    cornerRadius = localNumber(values, "corner_radius").coerceAtLeast(0f),
+                    fill = localColor(values.opt("fill")),
+                    stroke = localOptionalColor(values),
+                    strokeWidth = localNumber(values, "stroke_width", 1f).coerceAtLeast(0f),
+                )
+                "Line" -> draws += NexaDevCanvasDraw.Line(
+                    startX = localNumber(values, "start_x"),
+                    startY = localNumber(values, "start_y"),
+                    endX = localNumber(values, "end_x"),
+                    endY = localNumber(values, "end_y"),
+                    color = localColor(values.opt("color")),
+                    width = localNumber(values, "width", 1f).coerceAtLeast(0f),
+                )
+                "Path" -> {
+                    val rawPath = values.optJSONArray("commands") ?: JSONArray()
+                    val pathCommands = ArrayList<NexaDevCanvasPathCommand>(rawPath.length())
+                    for (commandIndex in 0 until rawPath.length()) {
+                        val rawCommand = rawPath.opt(commandIndex)
+                        if (rawCommand == "Close") {
+                            pathCommands += NexaDevCanvasPathCommand.Close
+                            continue
+                        }
+                        val command = rawCommand as? JSONObject ?: continue
+                        val commandKind = command.keys().asSequence().firstOrNull() ?: continue
+                        val commandFields = command.optJSONObject(commandKind) ?: continue
+                        @Composable
+                        fun point(name: String): Float = localNumber(commandFields, name)
+                        when (commandKind) {
+                            "MoveTo" -> pathCommands += NexaDevCanvasPathCommand.Move(point("x"), point("y"))
+                            "LineTo" -> pathCommands += NexaDevCanvasPathCommand.Line(point("x"), point("y"))
+                            "QuadraticTo" -> pathCommands += NexaDevCanvasPathCommand.Quadratic(
+                                point("control_x"), point("control_y"), point("x"), point("y"),
+                            )
+                            "CubicTo" -> pathCommands += NexaDevCanvasPathCommand.Cubic(
+                                point("control1_x"), point("control1_y"), point("control2_x"),
+                                point("control2_y"), point("x"), point("y"),
+                            )
+                        }
                     }
-                    val command = rawCommand as? JSONObject ?: continue
-                    val commandKind = command.keys().asSequence().firstOrNull() ?: continue
-                    val commandFields = command.optJSONObject(commandKind) ?: continue
-                    @Composable
-                    fun point(name: String): Float = number(commandFields, name)
-                    when (commandKind) {
-                        "MoveTo" -> pathCommands += NexaDevCanvasPathCommand.Move(point("x"), point("y"))
-                        "LineTo" -> pathCommands += NexaDevCanvasPathCommand.Line(point("x"), point("y"))
-                        "QuadraticTo" -> pathCommands += NexaDevCanvasPathCommand.Quadratic(
-                            point("control_x"), point("control_y"), point("x"), point("y"),
-                        )
-                        "CubicTo" -> pathCommands += NexaDevCanvasPathCommand.Cubic(
-                            point("control1_x"), point("control1_y"), point("control2_x"),
-                            point("control2_y"), point("x"), point("y"),
+                    draws += NexaDevCanvasDraw.Path(
+                        commands = pathCommands,
+                        fill = localColor(values.opt("fill")),
+                        stroke = localOptionalColor(values),
+                        strokeWidth = localNumber(values, "stroke_width", 1f).coerceAtLeast(0f),
+                    )
+                }
+                "Conditional" -> {
+                    val cond = nexaDevBoolProperty(values.opt("condition"), store, currentLocals, scope) ?: false
+                    val branch = if (cond) values.optJSONArray("then_draws") else values.optJSONArray("else_draws")
+                    if (branch != null) {
+                        resolveDraws(branch, currentLocals)
+                    }
+                }
+                "ForEach" -> {
+                    val items = store.evaluate(values.opt("collection"), currentLocals, scope) as? List<*> ?: emptyList<Any?>()
+                    val itemName = values.optString("item", "item")
+                    val indexName = values.optString("index", "index")
+                    val body = values.optJSONArray("draws") ?: JSONArray()
+                    items.forEachIndexed { idx, element ->
+                        if (element != null) {
+                            val loopLocals = NexaDevForEachLocals(currentLocals, itemName, element, indexName, idx)
+                            resolveDraws(body, loopLocals)
+                        }
+                    }
+                }
+                else -> {
+                    if (kind == "Image") {
+                        val asset = values.optString("asset", "")
+                        val bmp = loadBitmap(asset)
+                        if (bmp != null) {
+                            val hasCrop = !values.isNull("src_x") && !values.isNull("src_y") &&
+                                !values.isNull("src_width") && !values.isNull("src_height")
+                            draws += NexaDevCanvasDraw.Image(
+                                bitmap = bmp,
+                                x = localNumber(values, "x"),
+                                y = localNumber(values, "y"),
+                                width = localNumber(values, "width").coerceAtLeast(0f),
+                                height = localNumber(values, "height").coerceAtLeast(0f),
+                                srcX = if (hasCrop) localNumber(values, "src_x").toInt() else null,
+                                srcY = if (hasCrop) localNumber(values, "src_y").toInt() else null,
+                                srcWidth = if (hasCrop) localNumber(values, "src_width").toInt() else null,
+                                srcHeight = if (hasCrop) localNumber(values, "src_height").toInt() else null,
+                                alpha = (if (values.isNull("opacity")) 1f else localNumber(values, "opacity", 1f)).coerceIn(0f, 1f),
+                            )
+                        }
+                    } else if (kind == "Text") {
+                        val text = store.stringify(store.evaluate(values.opt("text"), currentLocals, scope))
+                        val bold = if (values.isNull("bold")) false else (nexaDevBoolProperty(values.opt("bold"), store, currentLocals, scope) ?: false)
+                        val centered = if (values.isNull("centered")) false else (nexaDevBoolProperty(values.opt("centered"), store, currentLocals, scope) ?: false)
+                        draws += NexaDevCanvasDraw.Text(
+                            text = text,
+                            x = localNumber(values, "x"),
+                            y = localNumber(values, "y"),
+                            color = localColor(values.opt("color")),
+                            fontSize = (if (values.isNull("font_size")) 12f else localNumber(values, "font_size", 12f)).coerceAtLeast(1f),
+                            bold = bold,
+                            centered = centered,
                         )
                     }
                 }
-                draws += NexaDevCanvasDraw.Path(
-                    commands = pathCommands,
-                    fill = color(values.opt("fill")),
-                    stroke = optionalColor(values),
-                    strokeWidth = number(values, "stroke_width", 1f).coerceAtLeast(0f),
-                )
             }
         }
     }
+    resolveDraws(commands, locals)
     val pathCommands = draws.mapNotNull { (it as? NexaDevCanvasDraw.Path)?.commands }
     val preparedPaths: List<androidx.compose.ui.graphics.Path?> =
         androidx.compose.runtime.remember(pathCommands) {
@@ -2597,17 +2717,21 @@ private fun NexaDevRenderCanvasNode(
         }
     val coordinateWidth = nexaDevNumberExpression(fields.opt("coordinate_width"), store, locals, scope)
     val coordinateHeight = nexaDevNumberExpression(fields.opt("coordinate_height"), store, locals, scope)
+    val textMeasurer = if (draws.any { it is NexaDevCanvasDraw.Text }) rememberTextMeasurer() else null
     androidx.compose.foundation.Canvas(modifier = modifier) {
         val densityScale = density
+        val coordScaleX = if (coordinateWidth != null && coordinateHeight != null) {
+            size.width / coordinateWidth.coerceAtLeast(0.000001f)
+        } else {
+            densityScale
+        }
+        val coordScaleY = if (coordinateWidth != null && coordinateHeight != null) {
+            size.height / coordinateHeight.coerceAtLeast(0.000001f)
+        } else {
+            densityScale
+        }
         withTransform({
-            scale(densityScale, densityScale, androidx.compose.ui.geometry.Offset.Zero)
-            if (coordinateWidth != null && coordinateHeight != null) {
-                scale(
-                    size.width / (coordinateWidth * densityScale).coerceAtLeast(0.000001f),
-                    size.height / (coordinateHeight * densityScale).coerceAtLeast(0.000001f),
-                    androidx.compose.ui.geometry.Offset.Zero,
-                )
-            }
+            scale(coordScaleX, coordScaleY, androidx.compose.ui.geometry.Offset.Zero)
         }) {
             var pathIndex = 0
             draws.forEach { draw ->
@@ -2654,6 +2778,59 @@ private fun NexaDevRenderCanvasNode(
                                 it,
                                 style = androidx.compose.ui.graphics.drawscope.Stroke(draw.strokeWidth),
                             )
+                        }
+                    }
+                    is NexaDevCanvasDraw.Image -> {
+                        val bmp = draw.bitmap
+                        val sx = (draw.srcX ?: 0).coerceIn(0, (bmp.width - 1).coerceAtLeast(0))
+                        val sy = (draw.srcY ?: 0).coerceIn(0, (bmp.height - 1).coerceAtLeast(0))
+                        val sw = (draw.srcWidth ?: bmp.width).coerceIn(0, bmp.width - sx)
+                        val sh = (draw.srcHeight ?: bmp.height).coerceIn(0, bmp.height - sy)
+                        if (sw > 0 && sh > 0 && draw.width > 0f && draw.height > 0f) {
+                            withTransform({
+                                translate(draw.x, draw.y)
+                                scale(
+                                    draw.width / sw.toFloat(),
+                                    draw.height / sh.toFloat(),
+                                    androidx.compose.ui.geometry.Offset.Zero,
+                                )
+                            }) {
+                                drawImage(
+                                    image = bmp,
+                                    srcOffset = IntOffset(sx, sy),
+                                    srcSize = IntSize(sw, sh),
+                                    dstOffset = IntOffset.Zero,
+                                    dstSize = IntSize(sw, sh),
+                                    alpha = draw.alpha,
+                                    filterQuality = FilterQuality.High,
+                                )
+                            }
+                        }
+                    }
+                    is NexaDevCanvasDraw.Text -> {
+                        val measurer = textMeasurer ?: return@forEach
+                        val layout = measurer.measure(
+                            text = AnnotatedString(draw.text),
+                            style = TextStyle(
+                                color = draw.color,
+                                fontSize = draw.fontSize.sp,
+                                fontWeight = if (draw.bold) FontWeight.Bold else FontWeight.Normal,
+                            ),
+                        )
+                        withTransform({
+                            translate(draw.x, draw.y)
+                            scale(
+                                1f / coordScaleX.coerceAtLeast(0.000001f),
+                                1f / coordScaleY.coerceAtLeast(0.000001f),
+                                androidx.compose.ui.geometry.Offset.Zero,
+                            )
+                        }) {
+                            val topLeft = if (draw.centered) {
+                                androidx.compose.ui.geometry.Offset(-layout.size.width / 2f, -layout.size.height / 2f)
+                            } else {
+                                androidx.compose.ui.geometry.Offset.Zero
+                            }
+                            drawText(textLayoutResult = layout, topLeft = topLeft)
                         }
                     }
                 }
@@ -3101,40 +3278,66 @@ private fun NexaDevRenderNavigationNode(
         NexaDevNodeKind.APP_BOTTOM_BAR -> NexaDevRenderAppBottomBarNode(fields, module, store, locals, scope, modifier)
         NexaDevNodeKind.PAGE_PAGER -> {
             val state = fields.optString("state")
+            val progressState = fields.optString("progress").takeIf { it.isNotBlank() }
+            val showIndicator = fields.optBoolean("show_indicator", true)
             val pages = fields.optJSONArray("pages") ?: JSONArray()
             val selected = (store.state(state, scope) as? Number)?.toInt() ?: 0
             val pageState = rememberPagerState(initialPage = selected) { pages.length() }
+            val pageStateHolder = rememberSaveableStateHolder()
             val pageCoroutineScope = rememberCoroutineScope()
             val swipeRowGestureActive = remember { mutableStateOf(false) }
-            LaunchedEffect(pageState.settledPage) { store.setState(state, pageState.settledPage, scope) }
+            val lastSyncedPage = remember { mutableIntStateOf(selected) }
+            LaunchedEffect(pageState.settledPage) {
+                lastSyncedPage.intValue = pageState.settledPage
+                store.setState(state, pageState.settledPage, scope)
+            }
             LaunchedEffect(selected) {
-                if (selected in 0 until pages.length() && selected != pageState.settledPage) {
+                if (selected in 0 until pages.length() && selected != lastSyncedPage.intValue && selected != pageState.currentPage) {
+                    lastSyncedPage.intValue = selected
                     pageState.animateScrollToPage(selected)
                 }
             }
-            Column(modifier = Modifier.fillMaxSize()) {
+            if (progressState != null) {
+                LaunchedEffect(pageState, progressState) {
+                    val maxPage = (pages.length() - 1).coerceAtLeast(0).toFloat()
+                    snapshotFlow {
+                        (pageState.currentPage.toFloat() + pageState.currentPageOffsetFraction)
+                            .coerceIn(0f, maxPage)
+                    }.collect { progress -> store.setState(progressState, progress, scope) }
+                }
+            }
+            Column(modifier = if (modifier == Modifier) Modifier.fillMaxSize() else modifier.fillMaxWidth()) {
                 HorizontalPager(
                     state = pageState,
+                    key = { it },
                     modifier = Modifier.weight(1f),
                     overscrollEffect = null,
                     userScrollEnabled = !swipeRowGestureActive.value,
                 ) { page ->
                     val children = pages.optJSONArray(page) ?: JSONArray()
-                    CompositionLocalProvider(LocalNexaFastListSwipePagerLock provides swipeRowGestureActive) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center,
-                            propagateMinConstraints = true,
-                        ) {
-                            RenderChildren(children, module, store, locals, scope)
+                    pageStateHolder.SaveableStateProvider(key = page) {
+                        CompositionLocalProvider(LocalNexaFastListSwipePagerLock provides swipeRowGestureActive) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                                propagateMinConstraints = true,
+                            ) {
+                                RenderChildren(children, module, store, locals, scope)
+                            }
                         }
                     }
                 }
-                NexaPageIndicatorRow(
-                    pageCount = pages.length(),
-                    currentPage = pageState.settledPage,
-                ) { page ->
-                    pageCoroutineScope.launch { pageState.animateScrollToPage(page) }
+                if (showIndicator && pages.length() > 1) {
+                    NexaPageIndicatorRow(
+                        pageCount = pages.length(),
+                        currentPage = pageState.currentPage,
+                        pageProgress = {
+                            (pageState.currentPage.toFloat() + pageState.currentPageOffsetFraction)
+                                .coerceIn(0f, (pages.length() - 1).coerceAtLeast(0).toFloat())
+                        },
+                    ) { page ->
+                        pageCoroutineScope.launch { pageState.animateScrollToPage(page) }
+                    }
                 }
             }
         }
@@ -3430,6 +3633,8 @@ private fun NexaDevRenderPressableNode(
         val pinchParameter = fields.nexaDevOptionalString(NexaDevKeys.PINCH_PARAMETER)
             ?.takeIf(String::isNotEmpty)
         val pinchActions = fields.optJSONArray(NexaDevKeys.PINCH_ACTIONS) ?: JSONArray()
+        val pointerParameters = fields.optJSONArray("pointer_parameters") ?: JSONArray()
+        val pointerActions = fields.optJSONArray("pointer_actions") ?: JSONArray()
         val gestureConsumedTap = if (dragParameters.length() == 4 || pinchParameter != null) {
             remember(scope) { mutableStateOf(false) }
         } else {
@@ -3445,6 +3650,66 @@ private fun NexaDevRenderPressableNode(
         }
         val haptic = if (hapticType != null) LocalHapticFeedback.current else null
         val tapActions = fields.optJSONArray("actions")?.takeIf { it.length() > 0 }
+        val pointerModifier = if (pointerParameters.length() == 5) {
+            val pointerDensity = LocalDensity.current.density
+            Modifier.pointerInput(pointerDensity, !disabled, pointerActions) {
+                if (!disabled) {
+                    val pointerLocals = locals.toMutableMap()
+                    awaitEachGesture {
+                        var downEvent = awaitPointerEvent()
+                        while (downEvent.changes.none { it.pressed }) {
+                            downEvent = awaitPointerEvent()
+                        }
+                        val down = downEvent.changes.first { it.pressed }
+                        down.consume()
+                        val startX = (down.position.x / pointerDensity).toDouble()
+                        val startY = (down.position.y / pointerDensity).toDouble()
+                        var lastX = startX
+                        var lastY = startY
+                        pointerLocals[pointerParameters.getString(0)] = "down"
+                        pointerLocals[pointerParameters.getString(1)] = startX
+                        pointerLocals[pointerParameters.getString(2)] = startY
+                        pointerLocals[pointerParameters.getString(3)] = startX
+                        pointerLocals[pointerParameters.getString(4)] = startY
+                        store.perform(pointerActions, scope, pointerLocals)
+                        var finished = false
+                        while (!finished) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                            if (change == null || !change.pressed || change.changedToUpIgnoreConsumed()) {
+                                val phase = if (change != null && (change.changedToUpIgnoreConsumed() || !change.pressed)) {
+                                    change.consume()
+                                    lastX = (change.position.x / pointerDensity).toDouble()
+                                    lastY = (change.position.y / pointerDensity).toDouble()
+                                    if (change.changedToUpIgnoreConsumed()) "up" else "cancel"
+                                } else {
+                                    "cancel"
+                                }
+                                pointerLocals[pointerParameters.getString(0)] = phase
+                                pointerLocals[pointerParameters.getString(1)] = lastX
+                                pointerLocals[pointerParameters.getString(2)] = lastY
+                                pointerLocals[pointerParameters.getString(3)] = startX
+                                pointerLocals[pointerParameters.getString(4)] = startY
+                                store.perform(pointerActions, scope, pointerLocals)
+                                finished = true
+                            } else if (change.positionChanged()) {
+                                change.consume()
+                                lastX = (change.position.x / pointerDensity).toDouble()
+                                lastY = (change.position.y / pointerDensity).toDouble()
+                                pointerLocals[pointerParameters.getString(0)] = "move"
+                                pointerLocals[pointerParameters.getString(1)] = lastX
+                                pointerLocals[pointerParameters.getString(2)] = lastY
+                                pointerLocals[pointerParameters.getString(3)] = startX
+                                pointerLocals[pointerParameters.getString(4)] = startY
+                                store.perform(pointerActions, scope, pointerLocals)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Modifier
+        }
         val dragModifier = if (pinchParameter != null) {
             val density = if (dragParameters.length() == 4) LocalDensity.current.density else 1f
             Modifier.pointerInput(density, !disabled, dragActions, pinchActions) {
@@ -3527,7 +3792,7 @@ private fun NexaDevRenderPressableNode(
         } else {
             Modifier
         }
-        val pressableModifier = (if (fillMaxSize) modifier.then(dragModifier).fillMaxSize() else modifier.then(dragModifier).then(toolbarPaddingModifier))
+        val pressableModifier = (if (fillMaxSize) modifier.then(pointerModifier).then(dragModifier).fillMaxSize() else modifier.then(pointerModifier).then(dragModifier).then(toolbarPaddingModifier))
             .defaultMinSize(minHeight = 48.dp)
             .alpha(if (disabled) 0.5f else 1f)
         val hasLongPress = longPressActions.length() > 0 || contextMenuActions.length() > 0
@@ -3541,7 +3806,9 @@ private fun NexaDevRenderPressableNode(
                     if (tapActions != null) store.perform(tapActions, scope, locals)
                 }
             }
-            val clickModifier = if (!hasLongPress && !hasDoubleTap) {
+            val clickModifier = if (tapActions == null && !hasLongPress && !hasDoubleTap) {
+                pressableModifier
+            } else if (!hasLongPress && !hasDoubleTap) {
                 pressableModifier.clickable(
                     enabled = !disabled,
                     interactionSource = null,
@@ -5020,7 +5287,7 @@ private fun RenderConditionalChildren(
 private fun nexaDevAcceptsSpacerWeight(node: JSONObject): Boolean {
     val spacer = node.optJSONObject(NexaDevNodeKind.SPACER)
     if (spacer != null) return spacer.isNull("width") && spacer.isNull("height")
-    if (node.has(NexaDevNodeKind.SELECTION_SCOPE)) return true
+    if (node.has(NexaDevNodeKind.SELECTION_SCOPE) || node.has(NexaDevNodeKind.PAGE_PAGER)) return true
     val conditional = node.optJSONObject(NexaDevNodeKind.IF) ?: node.optJSONObject(NexaDevNodeKind.WHEN) ?: return false
     return conditional.nexaDevTransition().isEmpty()
 }

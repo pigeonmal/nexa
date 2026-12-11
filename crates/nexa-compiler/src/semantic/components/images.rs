@@ -134,7 +134,7 @@ pub(super) fn lower_image_component(
     })
 }
 
-fn validate_image_asset_filename(
+pub(super) fn validate_image_asset_filename(
     value: &str,
     span: Span,
     label: &str,

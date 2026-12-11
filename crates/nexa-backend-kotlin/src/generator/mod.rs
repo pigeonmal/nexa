@@ -41,6 +41,26 @@ internal fun nexaColorFromHex(hex: String): androidx.compose.ui.graphics.Color {
     return androidx.compose.ui.graphics.Color(red.toFloat() / 255f, green.toFloat() / 255f, blue.toFloat() / 255f, alpha)
 }
 
+internal fun nexaCanvasColorFromHex(
+    hex: String,
+    fallback: androidx.compose.ui.graphics.Color,
+): androidx.compose.ui.graphics.Color {
+    val digits = hex.removePrefix("#")
+    val hasAlpha = digits.length == 8
+    val parsed = (if (digits.length == 6 || hasAlpha) digits.toLongOrNull(16) else null)
+        ?: return fallback
+    val red = if (hasAlpha) (parsed shr 24) and 0xFF else (parsed shr 16) and 0xFF
+    val green = if (hasAlpha) (parsed shr 16) and 0xFF else (parsed shr 8) and 0xFF
+    val blue = if (hasAlpha) (parsed shr 8) and 0xFF else parsed and 0xFF
+    val alpha = if (hasAlpha) (parsed and 0xFF).toFloat() / 255f else 1f
+    return androidx.compose.ui.graphics.Color(
+        red.toFloat() / 255f,
+        green.toFloat() / 255f,
+        blue.toFloat() / 255f,
+        alpha,
+    )
+}
+
 "##;
 
 fn dynamic_color_helper() -> String {
@@ -3380,7 +3400,7 @@ internal fun NexaFontIconPrimitive(
 
 // nexa-codegen: NexaIconLayer
 @androidx.compose.runtime.Immutable
-internal data class NexaIconLayer(
+public data class NexaIconLayer(
     val glyph: Int,
     val color: androidx.compose.ui.graphics.Color,
     val tintable: Boolean = false,
@@ -3394,7 +3414,7 @@ internal data class NexaIconLayer(
 
 // nexa-codegen: NexaIconSpec
 @androidx.compose.runtime.Immutable
-internal data class NexaIconSpec(
+public data class NexaIconSpec(
     val vector: androidx.compose.ui.graphics.vector.ImageVector? = null,
     val glyph: Int? = null,
     val fontResource: Int? = null,
@@ -3967,31 +3987,178 @@ internal fun NexaPickerPrimitive(
 
 "#,
     r#"// nexa-codegen: NexaPageIndicatorPrimitive
+private data class NexaPageIndicatorDot(
+    val pageIndex: Int,
+    val diameterDp: Int,
+    val isSelectable: Boolean = true,
+)
+
+private const val NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT = 8
+private const val NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP = 10
+private const val NEXA_PAGE_INDICATOR_MEDIUM_DOT_DIAMETER_DP = 7
+private const val NEXA_PAGE_INDICATOR_SMALL_DOT_DIAMETER_DP = 4
+
+private fun nexaPageIndicatorWindowDiameters(pageCount: Int, firstVisiblePage: Int): IntArray {
+    val hasEarlierPages = firstVisiblePage > 0
+    val hasLaterPages = firstVisiblePage + NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT < pageCount
+    return IntArray(NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT) { position ->
+        when {
+            hasEarlierPages && position == 0 -> NEXA_PAGE_INDICATOR_SMALL_DOT_DIAMETER_DP
+            hasEarlierPages && position == 1 -> NEXA_PAGE_INDICATOR_MEDIUM_DOT_DIAMETER_DP
+            hasLaterPages && position == NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT - 2 ->
+                NEXA_PAGE_INDICATOR_MEDIUM_DOT_DIAMETER_DP
+            hasLaterPages && position == NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT - 1 ->
+                NEXA_PAGE_INDICATOR_SMALL_DOT_DIAMETER_DP
+            else -> NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP
+        }
+    }
+}
+
+private fun nexaPageIndicatorDots(pageCount: Int, currentPage: Int): List<NexaPageIndicatorDot> {
+    val count = pageCount.coerceAtLeast(0)
+    if (count <= NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT) {
+        return (0 until count).map {
+            NexaPageIndicatorDot(it, diameterDp = NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP)
+        }
+    }
+    val current = currentPage.coerceIn(0, count - 1)
+    val firstVisiblePage = (current - 5).coerceIn(0, count - NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT)
+    val diameters = nexaPageIndicatorWindowDiameters(count, firstVisiblePage)
+    return buildList {
+        if (firstVisiblePage > 0) {
+            add(
+                NexaPageIndicatorDot(
+                    firstVisiblePage - 1,
+                    NEXA_PAGE_INDICATOR_SMALL_DOT_DIAMETER_DP,
+                    isSelectable = false,
+                ),
+            )
+        }
+        repeat(NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT) { position ->
+            add(NexaPageIndicatorDot(firstVisiblePage + position, diameters[position]))
+        }
+        val nextPage = firstVisiblePage + NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT
+        if (nextPage < count) {
+            add(
+                NexaPageIndicatorDot(
+                    nextPage,
+                    NEXA_PAGE_INDICATOR_SMALL_DOT_DIAMETER_DP,
+                    isSelectable = false,
+                ),
+            )
+        }
+    }
+}
+
+private data class NexaPageIndicatorGeometry(
+    val dotCenters: IntArray,
+)
+
+private fun nexaPageIndicatorViewportWidth(
+    pageCount: Int,
+    centerSpacing: Int,
+    density: Float,
+): Int {
+    val count = pageCount.coerceAtLeast(0)
+    if (count == 0) return 0
+    return if (count <= NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT) {
+        (count - 1) * centerSpacing + kotlin.math.round(
+            NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP * density,
+        ).toInt()
+    } else {
+        (NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT - 1) * centerSpacing + kotlin.math.round(
+            (NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP + NEXA_PAGE_INDICATOR_SMALL_DOT_DIAMETER_DP) * density / 2f,
+        ).toInt()
+    }
+}
+
+private fun nexaPageIndicatorGeometry(
+    availableWidth: Int,
+    pageCount: Int,
+    progress: Float,
+    dots: List<NexaPageIndicatorDot>,
+    centerSpacing: Int,
+    density: Float,
+): NexaPageIndicatorGeometry {
+    val count = pageCount.coerceAtLeast(0)
+    if (count <= NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT) {
+        val diameter = kotlin.math.round(NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP * density).toInt()
+        val visualWidth = if (count == 0) 0 else (count - 1) * centerSpacing + diameter
+        val firstCenter = (availableWidth - visualWidth) / 2 + kotlin.math.round(diameter / 2f).toInt()
+        return NexaPageIndicatorGeometry(IntArray(dots.size) { index -> firstCenter + index * centerSpacing })
+    }
+
+    fun windowFirstCenter(firstVisiblePage: Int): Int {
+        val diameters = nexaPageIndicatorWindowDiameters(count, firstVisiblePage)
+        val firstDiameter = kotlin.math.round(diameters.first() * density).toInt()
+        val lastDiameter = kotlin.math.round(diameters.last() * density).toInt()
+        val width = (NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT - 1) * centerSpacing +
+            kotlin.math.round((firstDiameter + lastDiameter) / 2f).toInt()
+        return (availableWidth - width) / 2 + kotlin.math.round(firstDiameter / 2f).toInt()
+    }
+
+    val maxFirstVisiblePage = count - NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT
+    val windowOffset = (progress.coerceIn(0f, (count - 1).toFloat()) - 5f)
+        .coerceIn(0f, maxFirstVisiblePage.toFloat())
+    val lowerFirstVisiblePage = kotlin.math.floor(windowOffset).toInt()
+    val upperFirstVisiblePage = minOf(lowerFirstVisiblePage + 1, maxFirstVisiblePage)
+    val fraction = windowOffset - lowerFirstVisiblePage
+    val lowerFirstCenter = windowFirstCenter(lowerFirstVisiblePage)
+    val upperFirstCenter = windowFirstCenter(upperFirstVisiblePage)
+    val dotCenters = IntArray(dots.size) { index ->
+        val page = dots[index].pageIndex
+        val lowerCenter = lowerFirstCenter + (page - lowerFirstVisiblePage) * centerSpacing
+        val upperCenter = upperFirstCenter + (page - upperFirstVisiblePage) * centerSpacing
+        kotlin.math.round(lowerCenter + (upperCenter - lowerCenter) * fraction).toInt()
+    }
+    return NexaPageIndicatorGeometry(dotCenters)
+}
+
 @androidx.compose.runtime.Composable
 internal fun NexaPageIndicatorPrimitive(
     index: Int,
     selected: Boolean,
+    diameterDp: Int,
+    isSelectable: Boolean,
     onSelect: () -> Unit,
 ) {
-    val size = androidx.compose.ui.unit.Dp(
-        (if (selected) __NEXA_PAGE_INDICATOR_SELECTED_SIZE__ else __NEXA_PAGE_INDICATOR_UNSELECTED_SIZE__).toFloat()
-    )
-    val color = if (selected) {
-        androidx.compose.material3.MaterialTheme.colorScheme.primary
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val targetColor = if (selected && dark) {
+        androidx.compose.ui.graphics.Color.White
+    } else if (selected) {
+        androidx.compose.ui.graphics.Color(__NEXA_DEFAULT_ACCENT_ARGB__)
+    } else if (dark) {
+        androidx.compose.ui.graphics.Color.White.copy(alpha = __NEXA_PAGE_INDICATOR_INACTIVE_OPACITY__.toFloat())
     } else {
-        androidx.compose.ui.graphics.Color(__NEXA_MUTED_TEXT_ARGB__).copy(alpha = __NEXA_PAGE_INDICATOR_INACTIVE_OPACITY__.toFloat())
+        androidx.compose.ui.graphics.Color(0xFFD1D1D6)
     }
+    val color = androidx.compose.animation.animateColorAsState(
+        targetValue = targetColor,
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 180),
+        label = "page-indicator-color",
+    ).value
+    val size = androidx.compose.animation.core.animateDpAsState(
+        targetValue = androidx.compose.ui.unit.Dp(diameterDp.toFloat()),
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 180),
+        label = "page-indicator-size",
+    ).value
     androidx.compose.foundation.layout.Box(
         modifier = androidx.compose.ui.Modifier
             .size(androidx.compose.ui.unit.Dp(48f))
-            .semantics {
-                role = androidx.compose.ui.semantics.Role.Button
-                contentDescription = "Page ${index + 1}"
-                onClick(label = "Page ${index + 1}") {
-                    onSelect()
-                    true
+            .then(
+                if (isSelectable) {
+                    androidx.compose.ui.Modifier.semantics {
+                        role = androidx.compose.ui.semantics.Role.Button
+                        contentDescription = "Page " + (index + 1)
+                        onClick(label = "Page " + (index + 1)) {
+                            onSelect()
+                            true
+                        }
+                    }
+                } else {
+                    androidx.compose.ui.Modifier.clearAndSetSemantics {}
                 }
-            },
+            ),
         contentAlignment = androidx.compose.ui.Alignment.Center,
     ) {
         androidx.compose.foundation.layout.Box(
@@ -4001,6 +4168,7 @@ internal fun NexaPageIndicatorPrimitive(
         )
     }
 }
+
 
 // nexa-codegen: NexaNavigationChrome
 @androidx.compose.runtime.Composable
@@ -4052,119 +4220,101 @@ internal fun NexaNavigationChrome(
 }
 
 // nexa-codegen: NexaPageIndicatorRow
-private data class NexaPageIndicatorGeometry(
-    val visualWidth: Int,
-    val dotCenters: IntArray,
-)
-
-private fun nexaPageIndicatorGeometry(
-    availableWidth: Int,
-    pageCount: Int,
-    currentPage: Int,
-    spacing: Int,
-    selectedSize: Int,
-    unselectedSize: Int,
-): NexaPageIndicatorGeometry {
-    val count = pageCount.coerceAtLeast(0)
-    val selectedDelta = if (currentPage in 0 until count) selectedSize - unselectedSize else 0
-    val visualWidth = count * unselectedSize + (count - 1).coerceAtLeast(0) * spacing + selectedDelta
-    val dotCenters = IntArray(count)
-    var dotLeft = (availableWidth - visualWidth) / 2
-    repeat(count) { index ->
-        val dotSize = if (index == currentPage) selectedSize else unselectedSize
-        dotCenters[index] = dotLeft + dotSize / 2
-        dotLeft += dotSize + spacing
-    }
-    return NexaPageIndicatorGeometry(visualWidth, dotCenters)
-}
-
 @androidx.compose.runtime.Composable
 internal fun NexaPageIndicatorRow(
     pageCount: Int,
     currentPage: Int,
+    pageProgress: () -> Float,
     onSelect: (Int) -> Unit,
 ) {
     val selectedPage = androidx.compose.runtime.rememberUpdatedState(currentPage)
     val selectPage = androidx.compose.runtime.rememberUpdatedState(onSelect)
-    androidx.compose.ui.layout.Layout(
-        content = {
-            repeat(pageCount) { index ->
-                NexaPageIndicatorPrimitive(index = index, selected = currentPage == index) {
-                    onSelect(index)
-                }
-            }
-        },
+    val currentProgress = androidx.compose.runtime.rememberUpdatedState(pageProgress)
+    val dots = nexaPageIndicatorDots(pageCount, currentPage)
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val centerSpacingDp = (NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP + __NEXA_PAGE_INDICATOR_SPACING__.toFloat())
+    val centerSpacing = kotlin.math.round(centerSpacingDp * density).toInt()
+    val viewportWidth = nexaPageIndicatorViewportWidth(pageCount, centerSpacing, density)
+    val viewportWidthDp = viewportWidth / density
+    val rowHeightDp = 26f
+
+    androidx.compose.foundation.layout.Box(
         modifier = androidx.compose.ui.Modifier
             .fillMaxWidth()
-            .height(androidx.compose.ui.unit.Dp(32f))
-            // The page targets overlap; resolve coordinate taps by visible dot center.
-            .pointerInput(pageCount) {
-                detectTapGestures { tap ->
-                    if (pageCount > 0) {
-                        val spacing = androidx.compose.ui.unit.Dp(__NEXA_PAGE_INDICATOR_SPACING__.toFloat()).roundToPx()
-                        val selectedSize = androidx.compose.ui.unit.Dp(__NEXA_PAGE_INDICATOR_SELECTED_SIZE__.toFloat()).roundToPx()
-                        val unselectedSize = androidx.compose.ui.unit.Dp(__NEXA_PAGE_INDICATOR_UNSELECTED_SIZE__.toFloat()).roundToPx()
-                        val current = selectedPage.value
-                        val geometry = nexaPageIndicatorGeometry(
-                            size.width,
-                            pageCount,
-                            current,
-                            spacing,
-                            selectedSize,
-                            unselectedSize,
-                        )
-                        var nearestPage = 0
-                        var nearestDistance = Float.POSITIVE_INFINITY
-                        geometry.dotCenters.forEachIndexed { index, center ->
-                            val distance = kotlin.math.abs(tap.x - center)
-                            if (distance < nearestDistance) {
-                                nearestPage = index
-                                nearestDistance = distance
-                            }
-                        }
-                        if (nearestDistance <= androidx.compose.ui.unit.Dp(24f).toPx()) {
-                            selectPage.value(nearestPage)
+            .height(androidx.compose.ui.unit.Dp(rowHeightDp)),
+        contentAlignment = androidx.compose.ui.Alignment.Center,
+    ) {
+        androidx.compose.ui.layout.Layout(
+            content = {
+                dots.forEach { dot ->
+                    androidx.compose.runtime.key(dot.pageIndex) {
+                        NexaPageIndicatorPrimitive(
+                            index = dot.pageIndex,
+                            selected = currentPage == dot.pageIndex,
+                            diameterDp = dot.diameterDp,
+                            isSelectable = dot.isSelectable,
+                        ) {
+                            onSelect(dot.pageIndex)
                         }
                     }
                 }
-        },
-    ) { measurables, constraints ->
-        val targetSize = androidx.compose.ui.unit.Dp(48f).roundToPx()
-        val rowHeight = androidx.compose.ui.unit.Dp(32f).roundToPx()
-        val spacing = androidx.compose.ui.unit.Dp(__NEXA_PAGE_INDICATOR_SPACING__.toFloat()).roundToPx()
-        val selectedSize = androidx.compose.ui.unit.Dp(__NEXA_PAGE_INDICATOR_SELECTED_SIZE__.toFloat()).roundToPx()
-        val unselectedSize = androidx.compose.ui.unit.Dp(__NEXA_PAGE_INDICATOR_UNSELECTED_SIZE__.toFloat()).roundToPx()
-        val geometry = nexaPageIndicatorGeometry(
-            constraints.maxWidth,
-            pageCount,
-            currentPage,
-            spacing,
-            selectedSize,
-            unselectedSize,
-        )
-        val width = geometry.visualWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
-        val dotCenters = if (width == constraints.maxWidth) {
-            geometry.dotCenters
-        } else {
-            nexaPageIndicatorGeometry(
-                width,
+            },
+            modifier = androidx.compose.ui.Modifier
+                .width(androidx.compose.ui.unit.Dp(viewportWidthDp))
+                .height(androidx.compose.ui.unit.Dp(rowHeightDp))
+                .clip(androidx.compose.ui.graphics.RectangleShape)
+                // Page targets overlap; resolve coordinate taps by visible dot center.
+                .pointerInput(pageCount) {
+                    detectTapGestures { tap ->
+                        if (pageCount > 0) {
+                            val currentDots = nexaPageIndicatorDots(pageCount, selectedPage.value)
+                            val geometry = nexaPageIndicatorGeometry(
+                                size.width,
+                                pageCount,
+                                currentProgress.value(),
+                                currentDots,
+                                centerSpacing,
+                                density,
+                            )
+                            var nearestDot = 0
+                            var nearestDistance = Float.POSITIVE_INFINITY
+                            geometry.dotCenters.forEachIndexed { index, center ->
+                                if (currentDots[index].isSelectable) {
+                                    val distance = kotlin.math.abs(tap.x - center)
+                                    if (distance < nearestDistance) {
+                                        nearestDot = index
+                                        nearestDistance = distance
+                                    }
+                                }
+                            }
+                            if (nearestDistance <= androidx.compose.ui.unit.Dp(24f).toPx()) {
+                                selectPage.value(currentDots[nearestDot].pageIndex)
+                            }
+                        }
+                    }
+                },
+        ) { measurables, constraints ->
+            val targetSize = androidx.compose.ui.unit.Dp(48f).roundToPx()
+            val rowHeight = androidx.compose.ui.unit.Dp(rowHeightDp).roundToPx()
+            val currentDots = dots
+            val geometry = nexaPageIndicatorGeometry(
+                constraints.maxWidth,
                 pageCount,
-                currentPage,
-                spacing,
-                selectedSize,
-                unselectedSize,
-            ).dotCenters
-        }
-        val height = rowHeight.coerceIn(constraints.minHeight, constraints.maxHeight)
-        val placeables = measurables.map { measurable ->
-            measurable.measure(androidx.compose.ui.unit.Constraints.fixed(targetSize, targetSize))
-        }
-        layout(width, height) {
-            placeables.forEachIndexed { index, placeable ->
-                placeable.place(
-                    x = dotCenters[index] - targetSize / 2,
-                    y = androidx.compose.ui.unit.Dp(4f).roundToPx() - targetSize / 2,
-                )
+                currentProgress.value(),
+                currentDots,
+                centerSpacing,
+                density,
+            )
+            val placeables = measurables.map { measurable ->
+                measurable.measure(androidx.compose.ui.unit.Constraints.fixed(targetSize, targetSize))
+            }
+            layout(constraints.maxWidth, rowHeight) {
+                placeables.forEachIndexed { index, placeable ->
+                    placeable.place(
+                        x = geometry.dotCenters[index] - targetSize / 2,
+                        y = rowHeight / 2 - targetSize / 2,
+                    )
+                }
             }
         }
     }
@@ -6867,13 +7017,22 @@ mod tests {
     }
 
     #[test]
-    fn shared_page_indicator_owns_dot_geometry_color_and_accessibility() {
+    fn shared_page_indicator_matches_ios_page_control_appearance() {
         let primitives = shared_component_primitives();
         assert!(primitives.contains("internal fun NexaPageIndicatorPrimitive("));
-        assert!(primitives.contains("(if (selected) 8 else 6).toFloat()"));
-        assert!(primitives.contains("Color(0xFF8E8E93).copy(alpha = 0.45.toFloat())"));
-        assert!(primitives.contains("contentDescription = \"Page ${index + 1}\""));
-        assert!(primitives.contains("onClick(label = \"Page ${index + 1}\")"));
+        assert!(primitives.contains("NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT = 8"));
+        assert!(primitives.contains("NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP = 10"));
+        assert!(primitives.contains("NEXA_PAGE_INDICATOR_MEDIUM_DOT_DIAMETER_DP = 7"));
+        assert!(primitives.contains("NEXA_PAGE_INDICATOR_SMALL_DOT_DIAMETER_DP = 4"));
+        assert!(primitives.contains("firstVisiblePage = (current - 5).coerceIn(0, count - NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT)"));
+        assert!(primitives.contains("Color.White"));
+        assert!(primitives.contains("Color.White.copy(alpha = 0.45.toFloat())"));
+        assert!(primitives.contains("Color(0xFFD1D1D6)"));
+        assert!(primitives.contains("animateColorAsState("));
+        assert!(primitives.contains("animateDpAsState("));
+        assert!(primitives.contains("Dp(diameterDp.toFloat())"));
+        assert!(primitives.contains("contentDescription = \"Page \" + (index + 1)"));
+        assert!(primitives.contains("onClick(label = \"Page \" + (index + 1))"));
         assert!(primitives.contains(".size(androidx.compose.ui.unit.Dp(48f))"));
         assert!(primitives.contains("detectTapGestures { tap ->"));
         assert!(primitives.contains("nearestDistance <= androidx.compose.ui.unit.Dp(24f).toPx()"));
@@ -6881,8 +7040,25 @@ mod tests {
         assert!(primitives.contains("internal fun NexaPageIndicatorRow("));
         assert!(primitives.contains("private fun nexaPageIndicatorGeometry("));
         assert!(primitives.contains("val geometry = nexaPageIndicatorGeometry("));
+        assert!(primitives.contains("pageProgress: () -> Float"));
         assert!(
-            primitives.contains("val rowHeight = androidx.compose.ui.unit.Dp(32f).roundToPx()")
+            primitives
+                .contains("val windowOffset = (progress.coerceIn(0f, (count - 1).toFloat()) - 5f)")
+        );
+        assert!(primitives.contains("lowerCenter + (upperCenter - lowerCenter) * fraction"));
+        assert!(primitives.contains("if (firstVisiblePage > 0)"));
+        assert!(
+            primitives.contains(
+                "val nextPage = firstVisiblePage + NEXA_PAGE_INDICATOR_VISIBLE_DOT_COUNT"
+            )
+        );
+        assert!(primitives.contains("NEXA_PAGE_INDICATOR_FULL_DOT_DIAMETER_DP + 8.toFloat()"));
+        assert!(primitives.contains(".clip(androidx.compose.ui.graphics.RectangleShape)"));
+        assert!(primitives.contains("androidx.compose.runtime.rememberUpdatedState(pageProgress)"));
+        assert!(primitives.contains("height(androidx.compose.ui.unit.Dp(rowHeightDp))"));
+        assert!(
+            primitives
+                .contains("val rowHeight = androidx.compose.ui.unit.Dp(rowHeightDp).roundToPx()")
         );
         let page_indicator = primitives
             .split("// nexa-codegen: NexaPageIndicatorPrimitive")
@@ -7255,6 +7431,8 @@ mod tests {
                 drag_actions: Vec::new(),
                 pinch_parameter: None,
                 pinch_actions: Vec::new(),
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,
@@ -8373,6 +8551,8 @@ mod tests {
                 drag_actions: Vec::new(),
                 pinch_parameter: None,
                 pinch_actions: Vec::new(),
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,
@@ -8469,6 +8649,8 @@ mod tests {
                 }],
                 pinch_parameter: None,
                 pinch_actions: Vec::new(),
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,
@@ -8565,6 +8747,8 @@ mod tests {
                         Type::Numeric(NumericType::Float64),
                     ),
                 }],
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }],
             status_bar: None,
             direction: None,
@@ -8911,6 +9095,8 @@ mod tests {
                 drag_actions: Vec::new(),
                 pinch_parameter: None,
                 pinch_actions: Vec::new(),
+                pointer_parameters: Vec::new(),
+                pointer_actions: Vec::new(),
             }
         }
 

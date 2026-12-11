@@ -1408,6 +1408,33 @@ mod template_generation {
     }
 
     #[test]
+    fn ios_plugins_with_application_delegates_are_composed() {
+        let mut notifications = plugin("Notifications");
+        notifications.artifacts.ios_application_delegate =
+            Some("NotificationsAppDelegate".to_owned());
+        let mut sign_in = plugin("SocialSignIn");
+        sign_in.artifacts.ios_application_delegate = Some("SocialSignInAppDelegate".to_owned());
+
+        let app_source =
+            templates::ios_app_source("Demo", "DemoRoot()", &[], &[notifications, sign_in], false)
+                .expect("multiple iOS plugin delegates should compose");
+
+        assert!(app_source.contains("import UIKit"));
+        assert!(app_source.contains(
+            "private final class NexaCompositeApplicationDelegate: NSObject, UIApplicationDelegate"
+        ));
+        assert!(app_source.contains("NotificationsAppDelegate()"));
+        assert!(app_source.contains("SocialSignInAppDelegate()"));
+        assert!(app_source.contains("delegates.contains { $0.responds(to: aSelector) }"));
+        assert!(app_source.contains(
+            "delegates.first { $0.responds(to: aSelector) } ?? super.forwardingTarget(for: aSelector)"
+        ));
+        assert!(app_source.contains(
+            "@UIApplicationDelegateAdaptor(NexaCompositeApplicationDelegate.self) private var nexaApplicationDelegate"
+        ));
+    }
+
+    #[test]
     fn android_firebase_app_options_become_default_sdk_resources() {
         let idl = nexa_plugin_idl::parse(
             r#"config {

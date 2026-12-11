@@ -90,7 +90,7 @@ use std::{collections::BTreeMap, fs, ops::Range};
 use nexa_codegen::Backend;
 use nexa_compiler::{
     Target, compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots,
-    compile_file_with_warnings_for_target,
+    compile_file_with_warnings_for_target, compile_file_with_warnings_for_targets,
 };
 use nexa_ir::ui_semantics::{BuiltinPropertyContract, ContractValueType};
 use nexa_syntax::ast::{ChildBody, DotModifier, Expr, ModifierBody, Node};
@@ -360,20 +360,22 @@ fn stable_properties_lower_and_emit_typed_value_expressions() {
             &Default::default(),
         )
         .unwrap_or_else(|error| panic!("{form} DevRuntime property examples: {error}"));
-        for (target, dev) in targets.into_iter().zip(dev_modules) {
-            let module = compile_file_with_warnings_for_target(&entry, target)
-                .unwrap_or_else(|error| {
-                    let message = error.to_string();
-                    let line = message
-                        .split(':')
-                        .nth(1)
-                        .and_then(|line| line.trim().parse::<usize>().ok());
-                    let snippet = line
-                        .and_then(|line| source.lines().nth(line - 1))
-                        .unwrap_or_default();
-                    panic!("{form} property examples for {target:?}: {error}\n{snippet}");
-                })
-                .module;
+        let aot_modules =
+            compile_file_with_warnings_for_targets(&entry, &targets).unwrap_or_else(|error| {
+                let message = error.to_string();
+                let line = message
+                    .split(':')
+                    .nth(1)
+                    .and_then(|line| line.trim().parse::<usize>().ok());
+                let snippet = line
+                    .and_then(|line| source.lines().nth(line - 1))
+                    .unwrap_or_default();
+                panic!("{form} property examples: {error}\n{snippet}");
+            });
+        assert_eq!(dev_modules.len(), targets.len());
+        assert_eq!(aot_modules.len(), targets.len());
+        for ((target, dev), aot) in targets.into_iter().zip(dev_modules).zip(aot_modules) {
+            let module = aot.module;
             let native = match target {
                 Target::Swift => nexa_backend_swift::SwiftBackend.generate(&module),
                 Target::Kotlin => nexa_backend_kotlin::KotlinBackend.generate(&module),

@@ -149,24 +149,6 @@ app TaskManager {
 }
 ```
 
-For exact component parameters and event modifiers, see the [component guide](docs/components.md) and compiler-generated [syntax audit](docs/syntax-audit.md).
-
----
-
-## Core Framework Guides
-
-| Guide | Description | Key Topics |
-|---|---|---|
-| 🚀 [**Getting Started**](docs/getting-started.md) | Setup, scaffolding, and CLI workflow | Toolchains, `nexa.config.nx`, targets, flavors |
-| 📖 [**Language Guide**](docs/language-guide.md) | Full language specification | Types, `Result<T, E>`, collections, async/await |
-| 🧩 [**Component Catalog**](docs/components.md) | Complete 100% UI Reference | All 45 components, parameter tables, modifiers |
-| 🧭 [**State & Navigation**](docs/state-and-navigation.md) | Navigation and reactivity | `NavigationStack`, `AppBottomBar`, `Signal<T>` |
-| 🔌 [**Native Plugins**](docs/plugins.md) | Native platform extension architecture | `.nxid` IDL, Swift, Kotlin, C++20 JNI |
-| 📱 [**Native Widgets**](docs/widgets.md) | iOS WidgetKit and Android Glance | Timelines, refresh policies, shared storage |
-| 🎨 [**System Icons**](docs/system-icons.md) | Unified cross-platform icon catalog | SF Symbols and Material Symbols mapping |
-| 🖋️ [**Custom Icons**](docs/custom-icons.md) | Use your own icon font glyphs in app UI | Font registration, glyph aliases, native output, and examples |
-| 🏗️ [**Architecture & Performance**](docs/architecture.md) | Compiler internals & benchmarks | Unboxed primitives, memory safety, codegen |
-
 ---
 
 ## Official Native Plugins
@@ -203,25 +185,6 @@ Nexa maintains a first-party native plugin ecosystem under [`plugins/`](https://
 | **Webview** | `dev.nexa.webview` | In-app browser engine with two-way JavaScript bridge | iOS 16.0+ \| Android 24+ |
 | **YouTube Downloader** | `dev.nexa.youtube-downloader` | YouTube stream extraction with playback metadata and request headers | iOS 16.0+ \| Android 24+ |
 <!-- nexadoc:end plugin-index -->
-
----
-
-## Workspace Verification
-
-To build and verify the compiler suite locally:
-
-```bash
-export CARGO_TARGET_DIR=/tmp/nexa-verification-target
-
-# 1. Type checking across all 16 crates
-cargo check --workspace --all-targets
-
-# 2. Strict linter verification
-cargo clippy --workspace --all-targets
-
-# 3. Complete test suite
-cargo test --workspace
-```
 
 ---
 

@@ -141,6 +141,7 @@ fn dot_modifiers_match_parser_accepted_names() {
             "onLongPress",
             "onMove",
             "onPinch",
+            "onPointer",
             "onRefresh",
             "onScroll",
             "onScrollBeginDrag",
@@ -302,13 +303,6 @@ fn segmented_control_parameter_table_matches_the_catalog() {
         .filter(|name| *name != "accessibilityLabel")
         .collect();
     assert_eq!(catalog_names, documented_names);
-
-    nexa_testkit::assert_region(
-        &workspace_path("../../docs/components.md"),
-        "SEGMENTED_CONTROL_PARAMETERS",
-        &catalog::render_segmented_control_parameter_table(),
-        "docs/components.md",
-    );
 }
 
 #[test]
@@ -324,6 +318,8 @@ fn canvas_parameter_table_matches_the_catalog() {
         "QuadraticTo",
         "CubicTo",
         "ClosePath",
+        "CanvasImage",
+        "CanvasText",
     ];
     let documented_components = catalog::CANVAS_PARAMETER_DOCS
         .iter()
@@ -356,13 +352,6 @@ fn canvas_parameter_table_matches_the_catalog() {
             );
         }
     }
-
-    nexa_testkit::assert_region(
-        &workspace_path("../../docs/components.md"),
-        "CANVAS_PARAMETERS",
-        &catalog::render_canvas_parameter_table(),
-        "docs/components.md",
-    );
 }
 
 #[test]
@@ -395,19 +384,6 @@ fn slider_parameter_and_event_tables_match_the_catalog() {
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>()
     );
-
-    nexa_testkit::assert_region(
-        &workspace_path("../../docs/components.md"),
-        "SLIDER_PARAMETERS",
-        &catalog::render_slider_parameter_table(),
-        "docs/components.md",
-    );
-    nexa_testkit::assert_region(
-        &workspace_path("../../docs/components.md"),
-        "SLIDER_EVENTS",
-        &catalog::render_slider_event_table(),
-        "docs/components.md",
-    );
 }
 
 #[test]
@@ -439,19 +415,6 @@ fn text_input_parameter_and_event_tables_match_the_catalog() {
             .collect::<Vec<_>>(),
         ["action block", ".onChange", ".onFocus"]
     );
-
-    nexa_testkit::assert_region(
-        &workspace_path("../../docs/components.md"),
-        "TEXT_INPUT_PARAMETERS",
-        &catalog::render_text_input_parameter_table(),
-        "docs/components.md#textinput-parameters",
-    );
-    nexa_testkit::assert_region(
-        &workspace_path("../../docs/components.md"),
-        "TEXT_INPUT_EVENTS",
-        &catalog::render_text_input_event_table(),
-        "docs/components.md#textinput-events",
-    );
 }
 
 #[test]
@@ -467,13 +430,6 @@ fn bottom_sheet_parameter_table_matches_the_catalog() {
         .map(|parameter| parameter.name)
         .collect();
     assert_eq!(catalog_names, documented_names);
-
-    nexa_testkit::assert_region(
-        &workspace_path("../../docs/components.md"),
-        "BOTTOM_SHEET_PARAMETERS",
-        &catalog::render_bottom_sheet_parameter_table(),
-        "docs/components.md",
-    );
 }
 
 #[test]
@@ -564,8 +520,8 @@ fn accessibility_options_are_component_arguments_not_a_standalone_component() {
 }
 
 // ---------------------------------------------------------------------------
-// Generated snapshots: the VSCode TextMate grammar alternations and the
-// syntax audit are rendered from the catalog. Tests assert byte equality;
+// Generated snapshots: the VSCode TextMate grammar and component references
+// are rendered from the catalog. Tests assert byte equality;
 // run with NEXA_UPDATE_SNAPSHOTS=1 to rewrite the checked-in files.
 // ---------------------------------------------------------------------------
 
@@ -575,7 +531,7 @@ fn workspace_path(relative: &str) -> std::path::PathBuf {
 
 fn maybe_rewrite(path: &std::path::Path, current: &str, generated: &str, what: &str) {
     // The grammar is rewritten in place rather than regenerated wholesale, so
-    // this keeps its own compare-then-write shape; the whole-file audit below
+    // this keeps its own compare-then-write shape; generated reference pages
     // goes through the shared `nexa_testkit::docs` gate instead.
     if current == generated {
         return;
@@ -649,12 +605,44 @@ fn vscode_grammar_matches_catalog_vocabulary() {
 }
 
 #[test]
-fn syntax_audit_matches_catalog() {
-    nexa_testkit::assert_snapshot(
-        &workspace_path("../../docs/syntax-audit.md"),
-        &catalog::render_syntax_audit(),
-        "docs/syntax-audit.md",
-    );
+fn component_reference_pages_match_catalog_and_list_each_component_once() {
+    let pages = catalog::render_component_reference_pages();
+    let mut component_counts = std::collections::HashMap::new();
+    for (relative_path, contents) in &pages {
+        nexa_testkit::assert_snapshot(
+            &workspace_path(&format!("../../{relative_path}")),
+            contents,
+            relative_path,
+        );
+        for schema in catalog::COMPONENT_SCHEMAS {
+            if contents.contains(&format!("### `{}`", schema.name)) {
+                *component_counts.entry(schema.name).or_insert(0usize) += 1;
+            }
+        }
+    }
+    for schema in catalog::COMPONENT_SCHEMAS {
+        assert_eq!(
+            component_counts.get(schema.name),
+            Some(&1),
+            "{} must appear on exactly one generated purpose page",
+            schema.name
+        );
+        assert!(
+            schema.doc.starts_with("components/"),
+            "{} has stale generated documentation path: {}",
+            schema.name,
+            schema.doc
+        );
+        let (page, _) = schema.doc.split_once('#').expect("component doc anchor");
+        assert!(
+            pages.iter().any(|(path, contents)| {
+                path.ends_with(page) && contents.contains(&format!("### `{}`", schema.name))
+            }),
+            "{} documentation path does not point to its unique purpose page: {}",
+            schema.name,
+            schema.doc
+        );
+    }
 }
 
 #[test]

@@ -772,6 +772,7 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
             BuildMode::Dev,
             Some(server.address().port()),
         )?;
+        trim_idle_allocator_memory();
         let watch_context = DevWatchContext {
             root: &root,
             entry: &entry,
@@ -2974,6 +2975,22 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
     Ok(())
 }
 
+/// Returns freed heap pages from the initial native build back to the OS
+/// before entering the long-lived dev file-watcher loop.
+fn trim_idle_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing null asks macOS libmalloc to purge free pages across
+        // all zones without modifying live allocations.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 fn build_android(root: &Path, mode: BuildMode, dev_port: Option<u16>) -> Result<(), String> {
     let gradle = root.join("android/gradlew");
     if !gradle.is_file() {
@@ -3001,7 +3018,11 @@ fn build_android(root: &Path, mode: BuildMode, dev_port: Option<u16>) -> Result<
     let mut command = Command::new(&gradle);
     // Refresh only the Material 3 family whose explicit version is selected
     // by generated Nexa features. These artifacts share an atomic version.
+    // Run without persistent Gradle/Kotlin daemons so multi-gigabyte JVMs do not
+    // linger in memory after builds finish.
     command.current_dir(root.join("android")).arg(task).args([
+        "--no-daemon",
+        "-Dkotlin.compiler.execution.strategy=in-process",
         "--update-locks",
         "androidx.compose.material3:material3,androidx.compose.material3:material3-adaptive-navigation-suite,androidx.compose.material3:material3-ripple",
     ]);

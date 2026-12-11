@@ -30,7 +30,7 @@ pub(crate) fn render_on_appear(
     }
     out.push('\n');
     if asynchronous {
-        controls::render_task_body(actions, depth + 2, out, false);
+        controls::render_task_body(actions, depth + 2, out, controls::TaskScopeMode::None);
     } else {
         controls::render_actions(actions, depth + 2, out);
     }

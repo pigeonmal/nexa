@@ -72,6 +72,8 @@ fn double_tap_pressable(value: &str) -> Node {
         drag_actions: Vec::new(),
         pinch_parameter: None,
         pinch_actions: Vec::new(),
+        pointer_parameters: Vec::new(),
+        pointer_actions: Vec::new(),
     }
 }
 
@@ -96,6 +98,8 @@ fn pinch_pressable(value: &str) -> Node {
                 ty: NumericType::Float64,
             },
         }],
+        pointer_parameters: Vec::new(),
+        pointer_actions: Vec::new(),
     }
 }
 
@@ -120,6 +124,8 @@ fn long_pressable(duration_ms: i32) -> Node {
         drag_actions: Vec::new(),
         pinch_parameter: None,
         pinch_actions: Vec::new(),
+        pointer_parameters: Vec::new(),
+        pointer_actions: Vec::new(),
     }
 }
 
@@ -571,6 +577,8 @@ fn stable_node_paths_resolve_to_serialized_nodes_across_module_scopes() {
             },
             Node::PagePager {
                 state: "selectedPage".to_owned(),
+                progress: None,
+                show_indicator: true,
                 pages: vec![vec![text("First page")], vec![text("Second page")]],
             },
             Node::FastList {

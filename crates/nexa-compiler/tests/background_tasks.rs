@@ -184,3 +184,44 @@ fn foreground_background_task_cannot_capture_ui_state() {
 
     assert!(error.contains("cannot read or mutate UI state"));
 }
+
+#[test]
+fn lowers_function_scoped_background_tasks_without_a_view_scope() {
+    let module = compile(
+        "nexa-function-background-task",
+        r#"app FunctionBackgroundTask {
+            async fn syncPendingScans() -> Bool { return true }
+
+            fn scheduleSync() -> Bool {
+                Task.launch(executor: TaskExecutor.Background) {
+                    await syncPendingScans()
+                }
+                return true
+            }
+
+            onAppear {
+                let _ = scheduleSync()
+            }
+
+            Text("Background sync")
+        }"#,
+    )
+    .expect("handle-less background tasks should lower in function bodies");
+
+    let schedule = module
+        .functions
+        .iter()
+        .find(|function| function.name == "scheduleSync")
+        .expect("scheduleSync should be lowered");
+    assert!(matches!(
+        schedule.body_actions.as_deref(),
+        Some([
+            nexa_ir::Action::TaskLaunch {
+                handle: None,
+                executor: nexa_ir::TaskExecutor::Background,
+                actions,
+            },
+            nexa_ir::Action::Return { .. }
+        ]) if matches!(actions.as_slice(), [nexa_ir::Action::Expression(nexa_ir::Expr::Await(_))])
+    ));
+}

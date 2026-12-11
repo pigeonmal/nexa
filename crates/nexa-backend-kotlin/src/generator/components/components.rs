@@ -405,6 +405,7 @@ pub(crate) fn render_node_with_linear_parent(
             coordinate_width.as_ref(),
             coordinate_height.as_ref(),
             draws,
+            &features.known_drawables,
             depth,
             out,
         ),
@@ -794,8 +795,22 @@ pub(crate) fn render_node_with_linear_parent(
             depth,
             out,
         ),
-        Node::PagePager { state, pages } => {
-            bottom_bar::render_page_pager(state, pages, module, features, depth, out);
+        Node::PagePager {
+            state,
+            progress,
+            show_indicator,
+            pages,
+        } => {
+            bottom_bar::render_page_pager(
+                state,
+                progress.as_deref(),
+                *show_indicator,
+                pages,
+                module,
+                features,
+                depth,
+                out,
+            );
         }
         Node::FastList { plan } => {
             lists::render_virtualized_list(plan, module, features, depth, out);

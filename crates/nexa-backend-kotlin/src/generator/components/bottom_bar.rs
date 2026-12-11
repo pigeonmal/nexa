@@ -54,12 +54,25 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
     );
     imports.add(
         features.uses_page_pager,
+        "androidx.compose.ui.semantics.clearAndSetSemantics",
+    );
+    imports.add(
+        features.uses_page_pager,
         "androidx.compose.foundation.pager.HorizontalPager",
     );
     imports.add(
         features.uses_page_pager,
         "androidx.compose.foundation.pager.rememberPagerState",
     );
+    imports.add(
+        features.uses_page_pager,
+        "androidx.compose.runtime.saveable.rememberSaveableStateHolder",
+    );
+    imports.add(
+        features.uses_page_pager,
+        "androidx.compose.runtime.snapshotFlow",
+    );
+    imports.add(features.uses_page_pager, "kotlinx.coroutines.flow.collect");
     imports.add(
         features.uses_page_pager,
         "androidx.compose.runtime.LaunchedEffect",
@@ -71,6 +84,10 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
     imports.add(
         features.uses_page_pager,
         "androidx.compose.runtime.rememberCoroutineScope",
+    );
+    imports.add(
+        features.uses_page_pager,
+        "androidx.compose.runtime.rememberUpdatedState",
     );
     imports.add(features.uses_page_pager, "kotlinx.coroutines.launch");
     imports.add(
@@ -916,8 +933,11 @@ fn render_tab_toolbar_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_page_pager(
     state: &str,
+    progress: Option<&str>,
+    show_indicator: bool,
     pages: &[Vec<nexa_ir::Node>],
     module: &Module,
     features: &Features,
@@ -927,6 +947,7 @@ pub(crate) fn render_page_pager(
     let selected = state_name(state);
     let page_state = format!("{}Pager", state_name(state));
     let coroutine_scope = format!("{}PagerScope", state_name(state));
+    let state_holder = format!("{}PageStateHolder", state_name(state));
     let swipe_row_lock = features.facts.ui.lists.swipe_actions;
     if swipe_row_lock {
         out.line_at(
@@ -957,6 +978,22 @@ pub(crate) fn render_page_pager(
             "LaunchedEffect({page_state}.settledPage) {{ {selected} = {page_state}.settledPage }}"
         ),
     );
+    let max_page = pages.len().saturating_sub(1);
+    if let Some(progress) = progress {
+        let progress = state_name(progress);
+        out.line_at(depth, format_args!("LaunchedEffect({page_state}) {{"));
+        out.line_at(
+            depth + 1,
+            format_args!(
+                "snapshotFlow {{ ({page_state}.currentPage.toFloat() + {page_state}.currentPageOffsetFraction).coerceIn(0f, {max_page}f) }}.collect {{ {progress} = it }}"
+            ),
+        );
+        out.line_at(depth, format_args!("}}"));
+    }
+    out.line_at(
+        depth,
+        format_args!("val {state_holder} = rememberSaveableStateHolder()"),
+    );
     out.line_at(
         depth,
         format_args!("Column(modifier = Modifier.fillMaxSize()) {{"),
@@ -964,19 +1001,23 @@ pub(crate) fn render_page_pager(
     out.line_at(
         depth + 1,
         format_args!(
-            "HorizontalPager(state = {page_state}, modifier = Modifier.weight(1f), overscrollEffect = null, userScrollEnabled = {}, pageNestedScrollConnection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {{}}) {{ page ->",
+            "HorizontalPager(state = {page_state}, key = {{ it }}, modifier = Modifier.weight(1f), overscrollEffect = null, userScrollEnabled = {}, pageNestedScrollConnection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {{}}) {{ page ->",
             if swipe_row_lock { "!nexaSwipeRowGestureActive.value" } else { "true" },
         ),
     );
+    out.line_at(
+        depth + 2,
+        format_args!("{state_holder}.SaveableStateProvider(key = page) {{"),
+    );
     if swipe_row_lock {
         out.line_at(
-            depth + 2,
+            depth + 3,
             format_args!(
                 "CompositionLocalProvider(LocalNexaFastListSwipePagerLock provides nexaSwipeRowGestureActive) {{"
             ),
         );
     }
-    let page_box_depth = depth + if swipe_row_lock { 3 } else { 2 };
+    let page_box_depth = depth + if swipe_row_lock { 4 } else { 3 };
     out.line_at(
         page_box_depth,
         format_args!(
@@ -996,21 +1037,24 @@ pub(crate) fn render_page_pager(
     out.line_at(page_when_depth, format_args!("}}"));
     out.line_at(page_box_depth, format_args!("}}"));
     if swipe_row_lock {
-        out.line_at(depth + 2, format_args!("}}"));
+        out.line_at(depth + 3, format_args!("}}"));
     }
+    out.line_at(depth + 2, format_args!("}}"));
     out.line_at(depth + 1, format_args!("}}"));
-    out.line_at(
-        depth + 1,
-        format_args!(
-            "NexaPageIndicatorRow(pageCount = {}, currentPage = {page_state}.settledPage) {{ page ->",
-            pages.len()
-        ),
-    );
-    out.line_at(
-        depth + 2,
-        format_args!("{coroutine_scope}.launch {{ {page_state}.animateScrollToPage(page) }}"),
-    );
-    out.line_at(depth + 1, format_args!("}}"));
+    if show_indicator && pages.len() > 1 {
+        out.line_at(
+            depth + 1,
+            format_args!(
+                "NexaPageIndicatorRow(pageCount = {}, currentPage = {page_state}.currentPage, pageProgress = {{ ({page_state}.currentPage.toFloat() + {page_state}.currentPageOffsetFraction).coerceIn(0f, {max_page}f) }}) {{ page ->",
+                pages.len()
+            ),
+        );
+        out.line_at(
+            depth + 2,
+            format_args!("{coroutine_scope}.launch {{ {page_state}.animateScrollToPage(page) }}"),
+        );
+        out.line_at(depth + 1, format_args!("}}"));
+    }
     out.line_at(depth, format_args!("}}"));
 }
 
@@ -1514,11 +1558,14 @@ mod tests {
     #[test]
     fn page_pager_gives_each_page_a_full_size_centered_native_canvas() {
         let module = empty_module();
-        let features = Features::default();
+        let mut features = Features::default();
+        features.uses_page_pager = true;
         let mut output = SourceWriter::new();
 
         render_page_pager(
             "currentPage",
+            None,
+            true,
             &[Vec::new()],
             &module,
             &features,
@@ -1529,9 +1576,7 @@ mod tests {
         assert!(output.contains(
             "Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center, propagateMinConstraints = true) {"
         ));
-        assert!(output.contains(
-            "NexaPageIndicatorRow(pageCount = 1, currentPage = nexa_currentPagePager.settledPage) { page ->"
-        ));
+        assert!(!output.contains("NexaPageIndicatorRow("));
         assert!(output.contains("rememberPagerState(initialPage = nexa_currentPage,"));
         assert!(output.contains(
             "LaunchedEffect(nexa_currentPagePager.settledPage) { nexa_currentPage = nexa_currentPagePager.settledPage }"
@@ -1539,12 +1584,50 @@ mod tests {
         assert!(output.contains(
             "LaunchedEffect(nexa_currentPage) { if (nexa_currentPagePager.settledPage != nexa_currentPage) nexa_currentPagePager.animateScrollToPage(nexa_currentPage) }"
         ));
-        assert!(!output.contains("LaunchedEffect(nexa_currentPagePager.currentPage)"));
         assert!(output.contains(
             "pageNestedScrollConnection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {}"
         ));
         assert!(output.contains("overscrollEffect = null"));
+        assert!(output.contains("currentPagePageStateHolder.SaveableStateProvider(key = page)"));
+        assert!(output.contains("HorizontalPager(state = nexa_currentPagePager, key = { it }"));
         assert!(!output.contains(".toInt()"));
+    }
+
+    #[test]
+    fn page_pager_progress_tracks_fractional_motion_without_changing_settled_selection() {
+        let module = empty_module();
+        let mut features = Features::default();
+        features.uses_page_pager = true;
+        let mut output = SourceWriter::new();
+
+        render_page_pager(
+            "currentPage",
+            Some("pageProgress"),
+            true,
+            &[Vec::new(), Vec::new(), Vec::new()],
+            &module,
+            &features,
+            0,
+            &mut output,
+        );
+
+        assert!(output.contains(
+            "snapshotFlow { (nexa_currentPagePager.currentPage.toFloat() + nexa_currentPagePager.currentPageOffsetFraction).coerceIn(0f, 2f) }.collect { nexa_pageProgress = it }"
+        ));
+        assert!(output.contains(
+            "LaunchedEffect(nexa_currentPagePager.settledPage) { nexa_currentPage = nexa_currentPagePager.settledPage }"
+        ));
+        assert!(output.contains(
+            "NexaPageIndicatorRow(pageCount = 3, currentPage = nexa_currentPagePager.currentPage, pageProgress = { (nexa_currentPagePager.currentPage.toFloat() + nexa_currentPagePager.currentPageOffsetFraction).coerceIn(0f, 2f) })"
+        ));
+        assert!(output.contains("rememberSaveableStateHolder()"));
+        let mut generated_imports = crate::generator::engine::imports::ImportSet::default();
+        imports(&features, &mut generated_imports);
+        assert!(
+            generated_imports
+                .render()
+                .contains("import androidx.compose.runtime.saveable.rememberSaveableStateHolder")
+        );
     }
 
     #[test]

@@ -115,12 +115,13 @@ app DynamicShapeFill {
         ));
     }
     assert!(
-        include_str!("../../../runtime/ios/NexaDevRenderer.swift")
-            .contains("let dynamicFill = (rawFill as? [String: Any])?[\"Dynamic\"]")
+        include_str!("../../../runtime/ios/NexaDevRenderer.swift").contains(
+            "let fill = nexaDevColorExpression(\n                fields[NexaDevShapeProperty.fill]"
+        )
     );
     assert!(
         include_str!("../../../runtime/android/NexaDevRenderer.kt")
-            .contains("val dynamicFill = rawFill?.opt(\"Dynamic\")")
+            .contains("fields.opt(NexaDevShapeProperty.FILL)")
     );
 
     fs::write(

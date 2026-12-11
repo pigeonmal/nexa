@@ -644,7 +644,8 @@ impl IncrementalProjectCompiler {
                 .iter()
                 .filter_map(|path| {
                     let source = self.parsed_sources.get(path)?;
-                    let touches_plugin = !source.program.plugins.is_empty()
+                    let touches_plugin = source.program.app.is_some()
+                        || !source.program.plugins.is_empty()
                         || !source.program.structs.is_empty()
                         || !source.program.enums.is_empty()
                         || source.source.contains(&plugin.namespace);

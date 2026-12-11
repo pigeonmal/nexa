@@ -4,7 +4,7 @@
 
 Nexa discovers project icons from their assets, resolves each set and icon during compilation, and emits native text glyphs. SVG files are the default; existing TTF and OTF icon fonts can use a small JSON name map.
 
-## Quick start
+## SVG icon-set pattern
 
 Add `assets/icons/Brand/heart.svg`:
 

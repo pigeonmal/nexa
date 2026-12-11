@@ -628,12 +628,52 @@ pub(super) fn lower_color_property(
         return parse_color(expr, themes, role).map(ColorExpression::Static);
     }
     let span = expr.span();
-    let lowered = lower_property_expr(&expr, &Type::String, "Color (String)", role, cx)?;
+    let lowered = lower_color_expr(expr, themes, role, cx)?;
     if let Expr::String(hex) = lowered {
         return parse_color(ast::Expr::String(hex, span), themes, role)
             .map(ColorExpression::Static);
     }
     Ok(ColorExpression::Dynamic(Box::new(lowered)))
+}
+
+fn color_to_hex(color: nexa_ir::Color) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}{:02X}",
+        color.red, color.green, color.blue, color.alpha
+    )
+}
+
+fn lower_color_expr(
+    expr: ast::Expr,
+    themes: &ThemeSymbols,
+    role: &str,
+    cx: &ExprContext<'_>,
+) -> Result<Expr, CompileError> {
+    match expr {
+        ast::Expr::ThemeToken(_, _) => match parse_color(expr, themes, role)? {
+            nexa_ir::ColorValue::Static(color) => Ok(Expr::String(color_to_hex(color))),
+            nexa_ir::ColorValue::Adaptive { light, dark } => {
+                Ok(Expr::AdaptiveColor { light, dark })
+            }
+        },
+        ast::Expr::Conditional {
+            condition,
+            then_value,
+            else_value,
+            ..
+        } => {
+            let condition = Box::new(lower_expr(&condition, Some(&Type::Bool), cx)?);
+            let then_value = Box::new(lower_color_expr(*then_value, themes, role, cx)?);
+            let else_value = Box::new(lower_color_expr(*else_value, themes, role, cx)?);
+            Ok(Expr::Conditional {
+                condition,
+                then_value,
+                else_value,
+                value_type: Type::String,
+            })
+        }
+        other => lower_property_expr(&other, &Type::String, "Color (String)", role, cx),
+    }
 }
 
 /// Lowers a layout dimension property (`Fill`, percentages, screen fractions, or Float64 expression)

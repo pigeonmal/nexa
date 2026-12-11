@@ -274,6 +274,7 @@ pub fn walk_ir(
                 long_press_actions,
                 drag_actions,
                 pinch_actions,
+                pointer_actions,
                 ..
             } => {
                 walk_property(disabled, visit_expression);
@@ -283,6 +284,7 @@ pub fn walk_ir(
                 walk_actions(long_press_actions, visit_expression);
                 walk_actions(drag_actions, visit_expression);
                 walk_actions(pinch_actions, visit_expression);
+                walk_actions(pointer_actions, visit_expression);
                 walk_ir(children, visit_node, visit_expression);
                 walk_ir(context_menu, visit_node, visit_expression);
             }
@@ -972,6 +974,7 @@ pub fn walk_callback_actions(nodes: &[Node], visit: &mut impl FnMut(&[Action])) 
                     long_press_actions,
                     drag_actions,
                     pinch_actions,
+                    pointer_actions,
                     ..
                 } => {
                     visit(actions);
@@ -979,11 +982,13 @@ pub fn walk_callback_actions(nodes: &[Node], visit: &mut impl FnMut(&[Action])) 
                     visit(long_press_actions);
                     visit(drag_actions);
                     visit(pinch_actions);
+                    visit(pointer_actions);
                     walk_nested_callback_actions(actions, visit);
                     walk_nested_callback_actions(double_tap_actions, visit);
                     walk_nested_callback_actions(long_press_actions, visit);
                     walk_nested_callback_actions(drag_actions, visit);
                     walk_nested_callback_actions(pinch_actions, visit);
+                    walk_nested_callback_actions(pointer_actions, visit);
                     None
                 }
                 Node::RefreshControl { actions, .. } => Some(actions.as_slice()),
@@ -1276,6 +1281,7 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
             }
         }
         Expr::String(_)
+        | Expr::AdaptiveColor { .. }
         | Expr::ComponentRefCreate { .. }
         | Expr::Bool(_)
         | Expr::Number { .. }
@@ -1457,6 +1463,63 @@ fn walk_canvas_draw_expressions(draws: &[crate::CanvasDraw], visit: &mut impl Fn
                     }
                 }
             }
+            crate::CanvasDraw::Image {
+                x,
+                y,
+                width,
+                height,
+                src_x,
+                src_y,
+                src_width,
+                src_height,
+                opacity,
+                ..
+            } => {
+                for value in [x, y, width, height] {
+                    number(value, visit);
+                }
+                for value in [src_x, src_y, src_width, src_height, opacity]
+                    .into_iter()
+                    .flatten()
+                {
+                    number(value, visit);
+                }
+            }
+            crate::CanvasDraw::Text {
+                text,
+                x,
+                y,
+                color: text_color,
+                font_size,
+                bold,
+                centered,
+            } => {
+                walk_expression(text, visit);
+                number(x, visit);
+                number(y, visit);
+                color(text_color, visit);
+                if let Some(value) = font_size {
+                    number(value, visit);
+                }
+                for flag in [bold.as_ref(), centered.as_ref()].into_iter().flatten() {
+                    walk_property(flag, visit);
+                }
+            }
+            crate::CanvasDraw::Conditional {
+                condition,
+                then_draws,
+                else_draws,
+            } => {
+                walk_property(condition, visit);
+                walk_canvas_draw_expressions(then_draws, visit);
+                walk_canvas_draw_expressions(else_draws, visit);
+            }
+            crate::CanvasDraw::ForEach {
+                collection, draws, ..
+            } => {
+                walk_expression(collection, visit);
+                walk_canvas_draw_expressions(draws, visit);
+            }
         }
     }
 }
@@ -1571,6 +1634,63 @@ fn visit_canvas_draw_expressions<V: IrVisitor>(draws: &[crate::CanvasDraw], visi
                         crate::CanvasPathCommand::Close => {}
                     }
                 }
+            }
+            crate::CanvasDraw::Image {
+                x,
+                y,
+                width,
+                height,
+                src_x,
+                src_y,
+                src_width,
+                src_height,
+                opacity,
+                ..
+            } => {
+                for value in [x, y, width, height] {
+                    number(value, visitor);
+                }
+                for value in [src_x, src_y, src_width, src_height, opacity]
+                    .into_iter()
+                    .flatten()
+                {
+                    number(value, visitor);
+                }
+            }
+            crate::CanvasDraw::Text {
+                text,
+                x,
+                y,
+                color: text_color,
+                font_size,
+                bold,
+                centered,
+            } => {
+                visitor.visit_expr(text);
+                number(x, visitor);
+                number(y, visitor);
+                color(text_color, visitor);
+                if let Some(value) = font_size {
+                    number(value, visitor);
+                }
+                for flag in [bold.as_ref(), centered.as_ref()].into_iter().flatten() {
+                    visit_property(flag, visitor);
+                }
+            }
+            crate::CanvasDraw::Conditional {
+                condition,
+                then_draws,
+                else_draws,
+            } => {
+                visit_property(condition, visitor);
+                visit_canvas_draw_expressions(then_draws, visitor);
+                visit_canvas_draw_expressions(else_draws, visitor);
+            }
+            crate::CanvasDraw::ForEach {
+                collection, draws, ..
+            } => {
+                visitor.visit_expr(collection);
+                visit_canvas_draw_expressions(draws, visitor);
             }
         }
     }
@@ -2344,6 +2464,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             context_menu,
             drag_actions,
             pinch_actions,
+            pointer_actions,
             ..
         } => {
             visit_property(disabled, visitor);
@@ -2354,6 +2475,7 @@ pub fn walk_node_children<V: IrVisitor>(node: &Node, visitor: &mut V) {
             visitor.visit_nodes(context_menu);
             visitor.visit_actions(drag_actions);
             visitor.visit_actions(pinch_actions);
+            visitor.visit_actions(pointer_actions);
             visitor.visit_nodes(children);
         }
         Node::FormSection {
@@ -3174,6 +3296,7 @@ pub fn walk_expr_children<V: IrVisitor>(expr: &Expr, visitor: &mut V) {
             }
         }
         Expr::String(_)
+        | Expr::AdaptiveColor { .. }
         | Expr::ComponentRefCreate { .. }
         | Expr::Bool(_)
         | Expr::Number { .. }
@@ -3588,6 +3711,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             drag_actions,
             pinch_parameter,
             pinch_actions,
+            pointer_parameters,
+            pointer_actions,
         } => Some(Node::Pressable {
             disabled: fold_bool_expression(disabled, folder),
             haptic,
@@ -3602,6 +3727,8 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
             drag_actions: folder.fold_actions(drag_actions),
             pinch_parameter,
             pinch_actions: folder.fold_actions(pinch_actions),
+            pointer_parameters,
+            pointer_actions: folder.fold_actions(pointer_actions),
         }),
         Node::Link { url, children } => Some(Node::Link {
             url: folder.fold_expr(url),
@@ -3721,8 +3848,15 @@ pub fn fold_node_children<F: IrFolder>(node: Node, folder: &mut F) -> Option<Nod
                 .collect(),
             custom_bar: custom_bar.map(|nodes| folder.fold_nodes(nodes)),
         }),
-        Node::PagePager { state, pages } => Some(Node::PagePager {
+        Node::PagePager {
             state,
+            progress,
+            show_indicator,
+            pages,
+        } => Some(Node::PagePager {
+            state,
+            progress,
+            show_indicator,
             pages: pages
                 .into_iter()
                 .map(|page| folder.fold_nodes(page))
@@ -4396,6 +4530,75 @@ fn fold_canvas_draw<F: IrFolder>(draw: crate::CanvasDraw, folder: &mut F) -> cra
             stroke: stroke.map(|value| color(value, folder)),
             stroke_width: stroke_width.map(|value| number(value, folder)),
         },
+        CanvasDraw::Image {
+            asset,
+            x,
+            y,
+            width,
+            height,
+            src_x,
+            src_y,
+            src_width,
+            src_height,
+            opacity,
+        } => CanvasDraw::Image {
+            asset,
+            x: number(x, folder),
+            y: number(y, folder),
+            width: number(width, folder),
+            height: number(height, folder),
+            src_x: src_x.map(|value| number(value, folder)),
+            src_y: src_y.map(|value| number(value, folder)),
+            src_width: src_width.map(|value| number(value, folder)),
+            src_height: src_height.map(|value| number(value, folder)),
+            opacity: opacity.map(|value| number(value, folder)),
+        },
+        CanvasDraw::Text {
+            text,
+            x,
+            y,
+            color: text_color,
+            font_size,
+            bold,
+            centered,
+        } => CanvasDraw::Text {
+            text: folder.fold_expr(text),
+            x: number(x, folder),
+            y: number(y, folder),
+            color: color(text_color, folder),
+            font_size: font_size.map(|value| number(value, folder)),
+            bold: bold.map(|value| fold_bool_expression(value, folder)),
+            centered: centered.map(|value| fold_bool_expression(value, folder)),
+        },
+        CanvasDraw::Conditional {
+            condition,
+            then_draws,
+            else_draws,
+        } => CanvasDraw::Conditional {
+            condition: fold_bool_expression(condition, folder),
+            then_draws: then_draws
+                .into_iter()
+                .map(|item| fold_canvas_draw(item, folder))
+                .collect(),
+            else_draws: else_draws
+                .into_iter()
+                .map(|item| fold_canvas_draw(item, folder))
+                .collect(),
+        },
+        CanvasDraw::ForEach {
+            collection,
+            item,
+            index,
+            draws,
+        } => CanvasDraw::ForEach {
+            collection: folder.fold_expr(collection),
+            item,
+            index,
+            draws: draws
+                .into_iter()
+                .map(|draw_item| fold_canvas_draw(draw_item, folder))
+                .collect(),
+        },
     }
 }
 
@@ -4954,6 +5157,7 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
                 .collect(),
         ),
         Expr::String(_)
+        | Expr::AdaptiveColor { .. }
         | Expr::ComponentRefCreate { .. }
         | Expr::Bool(_)
         | Expr::Number { .. }
@@ -5350,6 +5554,8 @@ mod tests {
             form(),
             Node::PagePager {
                 state: "page".to_owned(),
+                show_indicator: true,
+                progress: None,
                 pages: Vec::new(),
             },
             Node::KeyboardAware {
@@ -5394,6 +5600,8 @@ mod tests {
         let vertical = form();
         let horizontal = Node::PagePager {
             state: "page".to_owned(),
+            show_indicator: true,
+            progress: None,
             pages: Vec::new(),
         };
         let unique_nodes = [vertical.clone(), horizontal.clone()];

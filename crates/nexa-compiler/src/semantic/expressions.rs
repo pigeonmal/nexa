@@ -5283,7 +5283,11 @@ fn lower_binary(
             "ordering comparisons are supported for numeric values only",
         ));
     }
-    if !is_ordered && !is_equatable_type(&common_type, ctx.symbols) {
+    let is_null_check = matches!(left, ast::Expr::Null(_)) || matches!(right, ast::Expr::Null(_));
+    if !is_ordered
+        && !(is_null_check && matches!(common_type, Type::Optional(_)))
+        && !is_equatable_type(&common_type, ctx.symbols)
+    {
         return Err(CompileError::new(
             span,
             "equality is supported for scalar, enum, optional, collection, pair, triple, and value-struct types",

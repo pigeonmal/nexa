@@ -1,28 +1,11 @@
-# Nexa Language Guide 📖
+# Nexa Language Reference
 
 > [!NOTE]
-> **Scope:** Core `.nx` language syntax and typed standard APIs. UI components are listed in the [component guide](components.md), animation is documented in the [animation guide](animations.md), and the full checked component catalog is in the [syntax audit](syntax-audit.md).
+> **Scope:** Core `.nx` language syntax and typed standard APIs. Component syntax is in the [generated component reference](components/README.md), animation semantics in [animations.md](animations.md), and app state/navigation behavior in [state-and-navigation.md](state-and-navigation.md).
 
-| **Scope**: language and standard APIs | **Targets**: iOS and Android | **Errors**: typed `Result` and `throws` |
+| **Scope**: `.nx` syntax and typed standard APIs | **Targets**: iOS and Android | **Errors**: typed `Result` and `throws` |
 
-**Quick start:** A Nexa app declares typed state and places UI directly in its declaration block; UI values and actions compile to native SwiftUI and Jetpack Compose.
-
-```nexa
-app ReadingQueue {
-    state count: Int32 = 0
-
-    Column {
-        Text("Books read: \(count)", fontSize: 24, fontWeight: Bold)
-        Button("Finish a book") {
-            count = count + 1
-        }
-    }
-}
-```
-
-**Nexa** is a statically-typed, ahead-of-time (AOT) compiled language designed specifically for building cross-platform native mobile applications. It compiles `.nx` source directly into idiomatic **Swift (SwiftUI)** for iOS and **Kotlin (Jetpack Compose)** for Android with zero runtime reflection.
-
----
+Canonical rules for types, expressions, declarations, functions, async behavior, and standard APIs. Component grammar is generated from `crates/nexa-syntax/src/catalog.rs` into [`components/`](components/).
 
 ## 1. Type System
 
@@ -693,7 +676,7 @@ Time APIs use milliseconds for Unix timestamps. `Time.now()` is wall-clock time 
 
 `Time.formatDuration(seconds:)` returns a fixed `mm:ss` string without locale-sensitive date formatting. It floors fractional seconds, pads single-digit minutes and seconds with zeroes, and returns `00:00` for zero, negative, or non-finite values.
 
-The complete set of built-in method names and argument spellings is generated from the parser catalog in the [syntax audit](syntax-audit.md#vocabulary).
+The generated [component reference](components/README.md) documents component argument spellings; built-in method signatures are defined in this guide and the owning crate APIs.
 
 ### Secure storage
 
