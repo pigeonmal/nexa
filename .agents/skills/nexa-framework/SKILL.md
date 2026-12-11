@@ -7,14 +7,7 @@ description: Use when changing Nexa's Rust compiler, language, typed IR, CLI, LS
 
 > **Scope:** Rust framework · language · compiler · native backends
 
-Use this guide for framework-specific design. [AGENTS.md](../../../AGENTS.md) is canonical for shared coding invariants, verification, generated documentation, temporary directories, and general documentation standards.
-
-Quick start (warm Cargo cache):
-
-```bash
-export CARGO_TARGET_DIR=/tmp/nexa-verification-target
-python3 scripts/test-workspace-parallel.py --tier fast
-```
+Use this guide for framework design. [AGENTS.md](../../../AGENTS.md) defines shared coding and documentation rules.
 
 ## Language and component catalog
 
@@ -32,11 +25,9 @@ When adding or changing a component, update its `ComponentEntry` (summary, snipp
 
 ## Parity and hot reload
 
-Give shared components matching behavior and visual defaults on iOS and Android using shared tokens and layout values. Preserve intentional native differences; document any variation required by a platform constraint. Styling belongs in named component parameters; dot modifiers are behavioral and catalog-driven, not a general styling API.
+Give shared components matching behavior and visual defaults on iOS and Android using shared tokens and layout values. Preserve intentional native differences; document any variation required by a platform constraint. Styling belongs in named component parameters; dot modifiers are behavioral and catalog-driven, not a general styling API. The catalog coverage gate checks that every built-in has AOT and DevRuntime mappings.
 
-For visible component or backend changes, compare AOT and DevRuntime on the same simulator/emulator. Check accessibility roles, labels, actions, and frames, plus screenshots with system-owned areas masked. Exercise relevant controls; keep parity within each platform while preserving native UI. Use the `nexa-app` skill's **Visual QA with Argent** workflow. The catalog coverage gate must ensure each built-in has AOT and DevRuntime mappings.
-
-Hot reload uses native filesystem notifications and 40 ms save coalescing. Revisions are patch sequence tokens; state and node identities remain separate. Resolve plugin roots once per host build and reuse them during ordinary reloads. Config, lockfile, plugin, native asset, or background-task changes require a host rebuild. When investigating reload performance, run [`hot-reload-aot-parity.sh`](../../../tests/hot-reload-aot-parity.sh) and [`hot-reload-latency.sh`](../../../tests/hot-reload-latency.sh); report watcher, compile/publish, and native-apply timings separately.
+Hot reload uses native filesystem notifications and 40 ms save coalescing. Revisions are patch sequence tokens; state and node identities remain separate. Resolve plugin roots once per host build and reuse them during ordinary reloads. Config, lockfile, plugin, native asset, or background-task changes require a host rebuild.
 
 ## Toolchain and version pins
 
@@ -56,4 +47,8 @@ CLI, framework crates, LSP, and VS Code extension share a version. Use `python3 
 
 ## Verification
 
-Use the narrowest relevant check while iterating (for example `cargo test -p nexa-syntax` or `cargo test -p nexa-compiler`). Before finishing, follow the full workspace check, Clippy, and test gates in [AGENTS.md](../../../AGENTS.md). Keep slow tests in the full tier; the fast tier is for local feedback, not a replacement for full integration coverage. After changing temp-directory creation, run `cargo test -p nexa-testkit -- --ignored`.
+Use the [verification table in AGENTS.md](../../../AGENTS.md#verification) to choose the scope of Cargo checks and tests. Add a native or performance check when the change affects what it measures.
+
+- For a change to native appearance, interaction, or accessibility, exercise the affected behavior in AOT and DevRuntime on the relevant targets. Compare both platforms for shared behavior using the [UI parity workflow](../nexa-ui-parity/SKILL.md).
+- For changes to hot reload behavior, use the relevant regression test. Use [`hot-reload-aot-parity.sh`](../../../tests/hot-reload-aot-parity.sh) when the changed behavior needs a comparison with AOT output.
+- For reload latency work, use [`hot-reload-latency.sh`](../../../tests/hot-reload-latency.sh) and report watcher, compile/publish, and native apply timings separately.

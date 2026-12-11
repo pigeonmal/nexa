@@ -4,13 +4,6 @@
 
 Agent goals: enhance or fix Nexa, create `.nx` apps, and create native plugins. Nexa compiles declarative apps ahead of time into native SwiftUI and Jetpack Compose; generated apps stay statically typed and free of a bundled interpreter, while plugins use typed `.nxid` contracts.
 
-Quick start (warm Cargo cache):
-
-```bash
-export CARGO_TARGET_DIR=/tmp/nexa-verification-target
-python3 scripts/test-workspace-parallel.py --tier fast
-```
-
 ## Workspace
 
 | Crate | Responsibility |
@@ -59,17 +52,17 @@ Use the focused guide when the task fits; shared rules and verification remain h
 
 ## Verification
 
-Reuse one incremental target directory; do not delete build artifacts. During edits, run the narrowest useful check. Use the fast tier for feedback (about 10 seconds with a warm cache); it skips only named expensive native-toolchain/cross-target cases, and still runs other tests in those binaries. No tests are removed. Run full workspace gates once before finishing; CI must retain full integration and doctest coverage.
+Choose the smallest check that covers the task.
 
-```bash
-export CARGO_TARGET_DIR=/tmp/nexa-verification-target
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets
-python3 scripts/test-workspace-parallel.py --tier fast
-cargo test --workspace
-```
+| Situation | What to run |
+|---|---|
+| Prose, agent instructions, or Git operations only | Review the diff and relevant links or Git status. If code-owned reference data or generated output changed, run its gate below. |
+| Focused code change | Run the smallest test that exercises the affected behavior, for example `cargo test -p <crate> --test <suite> <filter>`. Use `cargo check -p <crate> --all-targets` when you only need compile feedback. |
+| Shared change with effects beyond the focused tests | Run `python3 scripts/test-workspace-parallel.py --tier fast` after the changes are in place. It builds the workspace and defers selected expensive native and cross-target cases. Run any deferred case directly if the change affects it. |
+| Workspace-wide changes to dependencies, builds, or the test runner, or a request for full verification | Run `python3 scripts/test-workspace-parallel.py --tier full` or `cargo test --workspace` once on the final changes. |
+| Release verification | Run `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets`, one full suite, and the applicable [release gates](docs/release-checklist.md). |
 
-`python3 scripts/test-workspace-parallel.py --tier full` is the bounded parallel full-suite equivalent. Use `--locked` when Cargo.lock must not change. The fast target assumes warm artifacts; Rust changes or a cold cache take longer.
+For lint changes, run Clippy on the affected crate or workspace. The full suite includes integration tests and doctests and covers the fast tier. CI retains full integration and doctest coverage. Reuse an existing Cargo target directory (for example `CARGO_TARGET_DIR=/tmp/nexa-verification-target`) and keep its build artifacts. Use `--locked` when `Cargo.lock` must stay fixed.
 
 ### Generated documentation
 
