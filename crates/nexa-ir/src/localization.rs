@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Expr, InterpolatedPart, Module, NumericType, Type,
+    Expr, InterpolatedPart, Module, Node, NumericType, Type,
     walk::{walk_actions, walk_expression, walk_ir},
 };
 
@@ -220,11 +220,54 @@ pub fn widget_configuration_title(widget: &crate::Widget) -> String {
         .unwrap_or_else(|| widget_display_name(widget))
 }
 
+/// Retains the localization entries of UI bodies that did not change.
+#[derive(Default)]
+pub struct BodyTextCache {
+    bodies: Vec<Option<CachedBodyText>>,
+}
+
+struct CachedBodyText {
+    body: Vec<Node>,
+    entries: Vec<TextEntry>,
+}
+
+impl CachedBodyText {
+    fn new(body: &[Node]) -> Self {
+        let mut entries = Vec::new();
+        extract_body(body, &mut |entry| entries.push(entry));
+        Self {
+            body: body.to_vec(),
+            entries,
+        }
+    }
+}
+
+impl BodyTextCache {
+    fn entries(&mut self, index: usize, body: &[Node]) -> &[TextEntry] {
+        if self.bodies.len() <= index {
+            self.bodies.resize_with(index + 1, || None);
+        }
+        let cached = self.bodies[index].get_or_insert_with(|| CachedBodyText::new(body));
+        if cached.body != body {
+            *cached = CachedBodyText::new(body);
+        }
+        &cached.entries
+    }
+}
+
 /// Extract localized UI literals and explicit `Locale.localized` values from
 /// the full module, including functions used by native APIs. Repeated source
 /// text has one entry; distinct translator comments are retained in stable
 /// order.
 pub fn extract(module: &Module) -> BTreeMap<String, TextEntry> {
+    extract_with_cache(module, None)
+}
+
+/// Use the same extraction order and merge rules as AOT.
+pub fn extract_with_cache(
+    module: &Module,
+    mut cache: Option<&mut BodyTextCache>,
+) -> BTreeMap<String, TextEntry> {
     let mut entries = BTreeMap::<String, TextEntry>::new();
     for widget in &module.widgets {
         for value in [widget_display_name(widget), widget_description(widget)] {
@@ -257,54 +300,23 @@ pub fn extract(module: &Module) -> BTreeMap<String, TextEntry> {
             }
         }
     }
-    for nodes in std::iter::once(&module.body)
+    let bodies = std::iter::once(&module.body)
         .chain(module.screens.iter().map(|screen| &screen.body))
         .chain(module.components.iter().map(|component| &component.body))
-        .chain(module.widgets.iter().map(|widget| &widget.body))
-    {
-        walk_ir(
-            nodes,
-            &mut |node| {
-                if let crate::Node::AppBottomBar { tabs, .. } = node {
-                    for tab in tabs {
-                        match &tab.label {
-                            crate::StringExpression::Static(text) => {
-                                insert_text(&mut entries, text.clone(), tab.comment.clone());
-                            }
-                            crate::StringExpression::Dynamic(expr) => {
-                                insert_localized_expression(&mut entries, expr);
-                            }
-                        }
-                        if let Some(nav_title) = &tab.navigation_title {
-                            for expr in [
-                                nav_title.title.as_ref(),
-                                nav_title.subtitle.as_ref(),
-                                nav_title.search_prompt.as_ref(),
-                                nav_title.back_title.as_ref(),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            {
-                                insert_localized_expression(&mut entries, expr);
-                            }
-                        }
-                    }
-                }
-                if let crate::Node::TextInput {
-                    placeholder,
-                    comment,
-                    ..
-                } = node
-                    && !placeholder.trim().is_empty()
-                {
-                    insert_text(&mut entries, placeholder.clone(), comment.clone());
-                }
-            },
-            &mut |_| {},
-        );
-        walk_ir(nodes, &mut |_| {}, &mut |expression| {
-            insert_localized_expression(&mut entries, expression)
-        });
+        .chain(module.widgets.iter().map(|widget| &widget.body));
+    for (index, nodes) in bodies.enumerate() {
+        if let Some(cache) = cache.as_deref_mut() {
+            for entry in cache.entries(index, nodes) {
+                insert_entry(&mut entries, entry.clone());
+            }
+        } else {
+            extract_body(nodes, &mut |entry| insert_entry(&mut entries, entry));
+        }
+    }
+    if let Some(cache) = cache {
+        cache
+            .bodies
+            .truncate(1 + module.screens.len() + module.components.len() + module.widgets.len());
     }
 
     for function in &module.functions {
@@ -423,14 +435,72 @@ pub fn extract(module: &Module) -> BTreeMap<String, TextEntry> {
     entries
 }
 
+fn extract_body(nodes: &[Node], visit: &mut impl FnMut(TextEntry)) {
+    walk_ir(
+        nodes,
+        &mut |node| {
+            if let crate::Node::AppBottomBar { tabs, .. } = node {
+                for tab in tabs {
+                    match &tab.label {
+                        crate::StringExpression::Static(text) => {
+                            visit(text_entry(text.clone(), tab.comment.clone()));
+                        }
+                        crate::StringExpression::Dynamic(expr) => {
+                            localized_expression_entry(expr)
+                                .into_iter()
+                                .for_each(&mut *visit);
+                        }
+                    }
+                    if let Some(nav_title) = &tab.navigation_title {
+                        for expr in [
+                            nav_title.title.as_ref(),
+                            nav_title.subtitle.as_ref(),
+                            nav_title.search_prompt.as_ref(),
+                            nav_title.back_title.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            localized_expression_entry(expr)
+                                .into_iter()
+                                .for_each(&mut *visit);
+                        }
+                    }
+                }
+            }
+            if let crate::Node::TextInput {
+                placeholder,
+                comment,
+                ..
+            } = node
+                && !placeholder.trim().is_empty()
+            {
+                visit(text_entry(placeholder.clone(), comment.clone()));
+            }
+        },
+        &mut |_| {},
+    );
+    walk_ir(nodes, &mut |_| {}, &mut |expression| {
+        localized_expression_entry(expression)
+            .into_iter()
+            .for_each(&mut *visit)
+    });
+}
+
 fn insert_localized_expression(entries: &mut BTreeMap<String, TextEntry>, expression: &Expr) {
+    if let Some(entry) = localized_expression_entry(expression) {
+        insert_entry(entries, entry);
+    }
+}
+
+fn localized_expression_entry(expression: &Expr) -> Option<TextEntry> {
     let Expr::LocalizedText {
         key,
         value,
         comment,
     } = expression
     else {
-        return;
+        return None;
     };
     let mut arguments = Vec::new();
     let mut argument_types = Vec::new();
@@ -438,46 +508,31 @@ fn insert_localized_expression(entries: &mut BTreeMap<String, TextEntry>, expres
         arguments.push(argument_name(argument, index));
         argument_types.push(argument_type_name(argument));
     }
-    let Some(apple_value) = apple_format_value(value) else {
-        return;
-    };
-    let Some(apple_key) = apple_catalog_key(value) else {
-        return;
-    };
-    let Some(android_value) = android_format_value(value) else {
-        return;
-    };
-    insert_entry(
-        entries,
-        TextEntry {
-            key: key.clone(),
-            comment: comment.clone(),
-            arguments,
-            argument_types,
-            apple_key,
-            apple_value,
-            android_value,
-        },
-    );
+    Some(TextEntry {
+        key: key.clone(),
+        comment: comment.clone(),
+        arguments,
+        argument_types,
+        apple_key: apple_catalog_key(value)?,
+        apple_value: apple_format_value(value)?,
+        android_value: android_format_value(value)?,
+    })
 }
 
 fn insert_plain_text(entries: &mut BTreeMap<String, TextEntry>, value: String) {
-    insert_text(entries, value, None);
+    insert_entry(entries, text_entry(value, None));
 }
 
-fn insert_text(entries: &mut BTreeMap<String, TextEntry>, value: String, comment: Option<String>) {
-    insert_entry(
-        entries,
-        TextEntry {
-            key: value.clone(),
-            comment,
-            arguments: Vec::new(),
-            argument_types: Vec::new(),
-            apple_key: value.clone(),
-            apple_value: value.clone(),
-            android_value: value,
-        },
-    );
+fn text_entry(value: String, comment: Option<String>) -> TextEntry {
+    TextEntry {
+        key: value.clone(),
+        comment,
+        arguments: Vec::new(),
+        argument_types: Vec::new(),
+        apple_key: value.clone(),
+        apple_value: value.clone(),
+        android_value: value,
+    }
 }
 
 fn insert_entry(entries: &mut BTreeMap<String, TextEntry>, new_entry: TextEntry) {

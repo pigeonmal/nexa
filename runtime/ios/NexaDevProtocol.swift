@@ -197,8 +197,18 @@ final class NexaDevRuntime: ObservableObject {
                     } onCancel: {
                         socket.cancel(with: .goingAway, reason: nil)
                     }
-                    guard case let .string(text) = message else { continue }
-                    receive(text)
+                    switch message {
+                    case let .string(text):
+                        receive(text)
+                    case let .data(data):
+                        guard let frame = await NexaDevProgramFrame.decode(data) else {
+                            throw URLError(.cannotDecodeContentData)
+                        }
+                        guard !Task.isCancelled else { return }
+                        receive(frame)
+                    @unknown default:
+                        throw URLError(.cannotDecodeContentData)
+                    }
                 }
             } catch {
                 print("Nexa dev connection ended: \(error); retrying")
@@ -234,9 +244,34 @@ final class NexaDevRuntime: ObservableObject {
             let message = payload[NexaDevKeys.reason] as? String ?? "Dev host rebuild required."
             diagnostics = [NexaDevDiagnostic(file: "<dev-protocol>", line: 1, column: 1, message: message)]
             print(message)
-        case NexaDevKeys.msgFullModule:
-            guard let devModule = payload[NexaDevKeys.module] as? [String: Any],
-                  let nextModule = devModule[NexaDevKeys.module] as? [String: Any]
+        case NexaDevKeys.msgDiagnostics:
+            diagnostics = (payload[NexaDevKeys.diagnostics] as? [[String: Any]] ?? []).map { diagnostic in
+                let file = diagnostic[NexaDevKeys.file] as? String ?? "<unknown>"
+                let line = max(diagnostic[NexaDevKeys.line] as? Int ?? 1, 1)
+                let column = max(diagnostic[NexaDevKeys.column] as? Int ?? 1, 1)
+                let message = diagnostic[NexaDevKeys.message] as? String ?? "compile error"
+                let value = NexaDevDiagnostic(file: file, line: line, column: column, message: message)
+                print("\(value.sourceLocation): \(message)")
+                return value
+            }
+        case NexaDevKeys.msgRestart:
+            if let module { store.hotRestart(module: module) }
+            print("Nexa dev hot restart: \(payload[NexaDevKeys.reason] ?? "requested")")
+        case NexaDevKeys.msgPerformanceOverlay:
+            performanceOverlayEnabled = payload[NexaDevKeys.enabled] as? Bool ?? false
+        case NexaDevKeys.msgRuntimeTrace:
+            store.runtimeTraceEnabled = payload[NexaDevKeys.enabled] as? Bool ?? false
+        case NexaDevKeys.msgFrameFence:
+            frameFence.configure(enabled: payload[NexaDevKeys.enabled] as? Bool ?? false)
+        default:
+            break
+        }
+    }
+
+    private func receive(_ frame: NexaDevProgramFrame) {
+        switch frame {
+        case let .snapshot(devModule):
+            guard let nextModule = devModule[NexaDevKeys.module] as? [String: Any]
             else { return }
             let payloadFormat = devModule[NexaDevKeys.protocolVersion] as? Int
             guard payloadFormat == NexaDevSchema.devIRFormatVersion else {
@@ -259,10 +294,9 @@ final class NexaDevRuntime: ObservableObject {
                 acknowledge(revision)
             }
             print("Nexa iOS DevRuntime applied module \(currentRevision ?? "unknown")")
-        case NexaDevKeys.msgPatch:
+        case let .delta(patch):
             let patchStarted = DispatchTime.now().uptimeNanoseconds
-            guard let patch = payload[NexaDevKeys.msgPatch] as? [String: Any],
-                  let baseRevision = patch[NexaDevKeys.baseRevision] as? String,
+            guard let baseRevision = patch[NexaDevKeys.baseRevision] as? String,
                   let revision = patch[NexaDevKeys.revision] as? String,
                   let operations = patch[NexaDevKeys.operations] as? [[String: Any]],
                   module != nil
@@ -311,27 +345,6 @@ final class NexaDevRuntime: ObservableObject {
             acknowledge(revision)
             NSLog("Nexa iOS DevRuntime applied patch %@ (patch work %.2fms / %lluµs)", revision, patchWorkMs, patchNanos / 1000)
             print("Nexa iOS DevRuntime applied patch \(revision) (patch work \(String(format: "%.2f", patchWorkMs))ms / \(patchNanos / 1000)µs)")
-        case NexaDevKeys.msgDiagnostics:
-            diagnostics = (payload[NexaDevKeys.diagnostics] as? [[String: Any]] ?? []).map { diagnostic in
-                let file = diagnostic[NexaDevKeys.file] as? String ?? "<unknown>"
-                let line = max(diagnostic[NexaDevKeys.line] as? Int ?? 1, 1)
-                let column = max(diagnostic[NexaDevKeys.column] as? Int ?? 1, 1)
-                let message = diagnostic[NexaDevKeys.message] as? String ?? "compile error"
-                let value = NexaDevDiagnostic(file: file, line: line, column: column, message: message)
-                print("\(value.sourceLocation): \(message)")
-                return value
-            }
-        case NexaDevKeys.msgRestart:
-            if let module { store.hotRestart(module: module) }
-            print("Nexa dev hot restart: \(payload[NexaDevKeys.reason] ?? "requested")")
-        case NexaDevKeys.msgPerformanceOverlay:
-            performanceOverlayEnabled = payload[NexaDevKeys.enabled] as? Bool ?? false
-        case NexaDevKeys.msgRuntimeTrace:
-            store.runtimeTraceEnabled = payload[NexaDevKeys.enabled] as? Bool ?? false
-        case NexaDevKeys.msgFrameFence:
-            frameFence.configure(enabled: payload[NexaDevKeys.enabled] as? Bool ?? false)
-        default:
-            break
         }
     }
 
@@ -381,14 +394,14 @@ final class NexaDevRuntime: ObservableObject {
     ) -> Bool {
         let root = NexaDevPatchTrie()
         for operation in operations {
-            guard let kind = operation[NexaDevKeys.opSet] as? String ?? operation["op"] as? String,
-                  let path = operation[NexaDevKeys.opPath] as? String
+            guard let kind = operation["op"] as? String,
+                  let tokens = operation[NexaDevKeys.opPath] as? [String]
             else { return false }
             guard kind == NexaDevKeys.opSet || kind == NexaDevKeys.opRemove else { return false }
-            let tokens = pointerSegments(path)
             guard !tokens.isEmpty else { return false }
             var node = root
             for token in tokens.dropLast() {
+                guard node.change == nil else { return false }
                 if let child = node.children[token] {
                     node = child
                 } else {
@@ -398,7 +411,8 @@ final class NexaDevRuntime: ObservableObject {
                 }
             }
             let leaf = tokens[tokens.count - 1]
-            let change = node.children[leaf] ?? NexaDevPatchTrie()
+            guard node.change == nil, node.children[leaf] == nil else { return false }
+            let change = NexaDevPatchTrie()
             change.change = (kind, operation[NexaDevKeys.opValue])
             node.children[leaf] = change
         }
@@ -406,13 +420,6 @@ final class NexaDevRuntime: ObservableObject {
         guard let updated = applying(root, to: module) as? [String: Any] else { return false }
         module = updated
         return true
-    }
-
-    private static func pointerSegments(_ path: String) -> [String] {
-        guard path.hasPrefix("/") else { return [] }
-        return path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-            .map { String($0).replacingOccurrences(of: "~1", with: "/")
-                .replacingOccurrences(of: "~0", with: "~") }
     }
 
     private static func applying(_ node: NexaDevPatchTrie, to current: Any) -> Any? {
@@ -436,7 +443,7 @@ final class NexaDevRuntime: ObservableObject {
                     object[key] = updated
                 }
             }
-            return object
+            return NSDictionary(dictionary: object)
         }
         if let arrayValue = current as? [Any] {
             var array = arrayValue
@@ -450,7 +457,7 @@ final class NexaDevRuntime: ObservableObject {
                     array[index] = updated
                 }
             }
-            return array
+            return NSArray(array: array)
         }
         return nil
     }

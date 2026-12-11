@@ -8,14 +8,13 @@ use crossterm::{
         enable_raw_mode, size,
     },
 };
-use notify::{EventKind, RecursiveMode, Watcher};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     env, fs,
     io::{self, BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::Sender,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,6 +22,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+mod dev_watch;
+
+use dev_watch::{DevSourceEvents, DevWatchContext, background_tasks_by_target, watch_sources};
+#[cfg(test)]
+use dev_watch::{coalesce_source_changes, parse_dev_diagnostic, start_dev_source_watcher};
 
 pub(super) fn run(args: Vec<String>) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -731,14 +736,21 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
             .transpose()?;
         let dependencies = crate::config::load_plugin_dependencies(&root.join("nexa.config.nx"))?;
         let mut plugin_roots = crate::dependencies::resolve(&root, &dependencies)?.plugin_roots;
-        let mut dev_compiler = nexa_compiler::IncrementalProjectCompiler::default();
+        let mut dev_compiler = crate::project::DevProjectCompiler::default();
+        let source_events = if compile_only {
+            None
+        } else {
+            let events = DevSourceEvents::start(&root, &plugin_roots)?;
+            dev_compiler.sources.use_native_source_watcher(&root)?;
+            Some(events)
+        };
         let modules = super::project::compile_dev_modules_with_compiler(
             &entry,
             &platform,
             &plugin_roots,
             &mut dev_compiler,
         )?;
-        let mut background_tasks = background_task_fingerprint(&modules)?;
+        let mut background_tasks = background_tasks_by_target(&modules);
         let server = nexa_dev_server::DevServer::bind(modules)?;
         if std::env::var("NEXA_DEV_FRAME_FENCE").as_deref() == Ok("1") {
             server.set_frame_fence(true);
@@ -787,6 +799,7 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
             &mut background_tasks,
             &mut dev_compiler,
             &mut plugin_roots,
+            source_events.ok_or("Nexa dev source watcher is unavailable")?,
         )
     } else {
         super::project::run(&project_args)?;
@@ -1021,322 +1034,6 @@ pub(crate) fn report_in_language_tests(
             report.passed,
             report.failures.len()
         ))
-    }
-}
-
-struct DevWatchContext<'a> {
-    root: &'a Path,
-    entry: &'a Path,
-    platform: &'a str,
-    project_name: &'a str,
-    output: &'a Path,
-    project_args: &'a [String],
-    server: &'a nexa_dev_server::DevServer,
-}
-
-fn watch_sources(
-    context: &DevWatchContext<'_>,
-    background_tasks: &mut String,
-    compiler: &mut nexa_compiler::IncrementalProjectCompiler,
-    plugin_roots: &mut HashMap<String, PathBuf>,
-) -> Result<(), String> {
-    let mut performance_overlay_enabled = false;
-    let mut runtime_trace_enabled = false;
-    let mut native_rebuild_pending = false;
-    let mut active_device: Option<(String, String)> = None;
-    let (device_log_sender, device_log_receiver) = mpsc::channel();
-    let mut dashboard = DevDashboard::new(context);
-    let mut device_log_streams =
-        start_device_log_streams(context, &device_log_sender, &mut dashboard);
-    let mut log_deduplicator = DeviceLogDeduplicator::default();
-    let (command_sender, console_commands, _raw_terminal) = start_dev_console_input();
-    let _source_watcher =
-        start_dev_source_watcher(context.root, plugin_roots, command_sender.clone())?;
-    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
-        println!("Watching .nx sources. Press Ctrl-C to stop.");
-    }
-    let translation_catalog_path = context.root.join("locales/translations.json");
-    let mut translation_catalog_snapshot = read_translation_catalog(&translation_catalog_path);
-    let mut pending_commands = VecDeque::new();
-    loop {
-        while let Ok(event) = device_log_receiver.try_recv() {
-            match event {
-                DeviceLogEvent::Line(line) => {
-                    for output in log_deduplicator.push(line, Instant::now()) {
-                        dashboard.device_log(output);
-                    }
-                }
-                DeviceLogEvent::Ended {
-                    platform,
-                    device_id,
-                } => dashboard.warning(format!(
-                    "[{platform}] device log stream ended ({device_id})"
-                )),
-                DeviceLogEvent::Error {
-                    platform,
-                    device_id,
-                    message,
-                } => dashboard.warning(format!(
-                    "[{platform}] device log stream failed ({device_id}): {message}"
-                )),
-            }
-        }
-        for output in log_deduplicator.flush_expired(Instant::now()) {
-            dashboard.device_log(output);
-        }
-        let command = pending_commands.pop_front().or_else(|| {
-            console_commands
-                .recv_timeout(Duration::from_millis(50))
-                .ok()
-        });
-        match command {
-            Some(DevConsoleCommand::HotReload) => {
-                dashboard.set_status("Reloading Nexa source".to_owned());
-                dashboard.info("Hot reloading Nexa source...");
-                let detected_at = Instant::now();
-                compiler.mark_all_sources_changed();
-                match dashboard.with_terminal_output(|| {
-                    reload_or_rebuild_dev_app(
-                        context,
-                        background_tasks,
-                        compiler,
-                        plugin_roots,
-                        detected_at,
-                    )
-                }) {
-                    Ok(true) => {
-                        translation_catalog_snapshot =
-                            read_translation_catalog(&translation_catalog_path);
-                        dashboard.info("Native app rebuilt for background task changes.");
-                        refresh_device_log_streams(
-                            context,
-                            &device_log_sender,
-                            &mut device_log_streams,
-                            &mut dashboard,
-                        );
-                        dashboard.set_status("Watching .nx sources".to_owned());
-                    }
-                    Ok(false) => {
-                        translation_catalog_snapshot =
-                            read_translation_catalog(&translation_catalog_path);
-                        dashboard.info("Nexa source reloaded in the running app.");
-                        dashboard.set_status("Watching .nx sources".to_owned());
-                    }
-                    Err(error) => {
-                        dashboard.error(error.clone());
-                        dashboard.set_status("Reload failed".to_owned());
-                        publish_dev_error(context.server, context.entry, context.platform, error);
-                    }
-                }
-            }
-            Some(DevConsoleCommand::HotRestart) => {
-                dashboard.set_status("Restarting app state".to_owned());
-                dashboard.info("Hot restarting Nexa app state...");
-                let detected_at = Instant::now();
-                compiler.mark_all_sources_changed();
-                match dashboard.with_terminal_output(|| {
-                    reload_or_rebuild_dev_app(
-                        context,
-                        background_tasks,
-                        compiler,
-                        plugin_roots,
-                        detected_at,
-                    )
-                }) {
-                    Ok(rebuilt) => {
-                        translation_catalog_snapshot =
-                            read_translation_catalog(&translation_catalog_path);
-                        if !rebuilt {
-                            context.server.publish_restart("hot restart requested");
-                        } else {
-                            refresh_device_log_streams(
-                                context,
-                                &device_log_sender,
-                                &mut device_log_streams,
-                                &mut dashboard,
-                            );
-                        }
-                        dashboard.info("Nexa app state restarted in the running app.");
-                        dashboard.set_status("Watching .nx sources".to_owned());
-                    }
-                    Err(error) => {
-                        dashboard.error(error.clone());
-                        dashboard.set_status("Restart failed".to_owned());
-                        publish_dev_error(context.server, context.entry, context.platform, error);
-                    }
-                }
-            }
-            Some(DevConsoleCommand::Rebuild) => {
-                dashboard.set_status("Rebuilding native app".to_owned());
-                dashboard.info("Rebuilding native app...");
-                let rebuilt = match dashboard
-                    .with_terminal_output(|| rebuild_dev_app(context, compiler, plugin_roots))
-                {
-                    Ok(task_fingerprint) => {
-                        *background_tasks = task_fingerprint;
-                        dashboard.info("Native app rebuilt and relaunched.");
-                        true
-                    }
-                    Err(error) => {
-                        dashboard.error(format!("native dev rebuild failed: {error}"));
-                        dashboard.set_status("Native rebuild failed".to_owned());
-                        false
-                    }
-                };
-                if rebuilt {
-                    translation_catalog_snapshot =
-                        read_translation_catalog(&translation_catalog_path);
-                    refresh_device_log_streams(
-                        context,
-                        &device_log_sender,
-                        &mut device_log_streams,
-                        &mut dashboard,
-                    );
-                }
-                if rebuilt {
-                    native_rebuild_pending = false;
-                    dashboard.set_status("Watching .nx sources".to_owned());
-                }
-                dashboard.render();
-                continue;
-            }
-            Some(DevConsoleCommand::NextDevice) => {
-                match dashboard.with_terminal_output(|| cycle_dev_device(context, &active_device)) {
-                    Ok(device) => {
-                        dashboard.info(format!(
-                            "Selected [{}] {} ({})",
-                            device.platform, device.name, device.id
-                        ));
-                        dashboard.set_device(&device);
-                        active_device = Some((device.platform.clone(), device.id.clone()));
-                        let platform = display_device_platform(&device.platform);
-                        device_log_streams.retain(|stream| stream.platform != platform);
-                        match start_device_log_stream(context, &device, device_log_sender.clone()) {
-                            Ok(stream) => device_log_streams.push(stream),
-                            Err(error) => dashboard.warning(format!("warning: {error}")),
-                        }
-                    }
-                    Err(error) => dashboard.warning(format!("device selector: {error}")),
-                }
-            }
-            Some(DevConsoleCommand::TogglePerformanceOverlay) => {
-                performance_overlay_enabled = !performance_overlay_enabled;
-                context
-                    .server
-                    .set_performance_overlay(performance_overlay_enabled);
-                dashboard.set_overlay(performance_overlay_enabled);
-                let state = if performance_overlay_enabled {
-                    "on"
-                } else {
-                    "off"
-                };
-                dashboard.info(format!("Nexa performance overlay {state}."));
-            }
-            Some(DevConsoleCommand::ToggleRuntimeTrace) => {
-                runtime_trace_enabled = !runtime_trace_enabled;
-                context.server.set_runtime_trace(runtime_trace_enabled);
-                let state = if runtime_trace_enabled { "on" } else { "off" };
-                dashboard.info(format!(
-                    "Nexa runtime trace {state}. Trace events omit values."
-                ));
-            }
-            Some(DevConsoleCommand::ClearConsole) => {
-                dashboard.clear();
-            }
-            Some(DevConsoleCommand::Stop) => {
-                dashboard.finish("Stopping Nexa dev.");
-                return Ok(());
-            }
-            Some(DevConsoleCommand::SourceChanges { paths, detected_at }) => {
-                let changes = coalesce_source_changes(
-                    paths,
-                    detected_at,
-                    &console_commands,
-                    &mut pending_commands,
-                );
-                let changed = discard_unchanged_translation_catalog_event(
-                    changes.paths,
-                    &translation_catalog_path,
-                    translation_catalog_snapshot.as_deref(),
-                );
-                if changed.is_empty() {
-                    continue;
-                }
-                let host_changed = changed
-                    .iter()
-                    .any(|path| requires_native_rebuild(path, plugin_roots));
-                if host_changed {
-                    if !native_rebuild_pending {
-                        dashboard.info(
-                            "Native host changes are waiting. Press 'b' to rebuild and relaunch the app.",
-                        );
-                    }
-                    native_rebuild_pending = true;
-                    dashboard.set_status("Native host changes waiting for rebuild".to_owned());
-                } else if native_rebuild_pending {
-                    continue;
-                } else {
-                    for path in &changed {
-                        compiler.mark_source_changed(path);
-                    }
-                    dashboard.set_status("Reloading changed .nx files".to_owned());
-                    match dashboard.with_terminal_output(|| {
-                        reload_or_rebuild_dev_app(
-                            context,
-                            background_tasks,
-                            compiler,
-                            plugin_roots,
-                            changes.detected_at,
-                        )
-                    }) {
-                        Ok(true) => {
-                            translation_catalog_snapshot =
-                                read_translation_catalog(&translation_catalog_path);
-                            native_rebuild_pending = false;
-                            dashboard.info(
-                                "Background task changes rebuilt and relaunched the native app.",
-                            );
-                            refresh_device_log_streams(
-                                context,
-                                &device_log_sender,
-                                &mut device_log_streams,
-                                &mut dashboard,
-                            );
-                            dashboard.set_status("Watching .nx sources".to_owned());
-                        }
-                        Ok(false) => {
-                            translation_catalog_snapshot =
-                                read_translation_catalog(&translation_catalog_path);
-                            dashboard.info("Nexa source reloaded in the running app.");
-                            dashboard.set_status("Watching .nx sources".to_owned());
-                        }
-                        Err(error) => {
-                            dashboard.error(error.clone());
-                            dashboard.set_status("Reload failed".to_owned());
-                            publish_dev_error(
-                                context.server,
-                                context.entry,
-                                context.platform,
-                                error,
-                            );
-                        }
-                    }
-                }
-            }
-            Some(DevConsoleCommand::WatchError(error)) => {
-                dashboard.warning(format!("file watcher: {error}"));
-            }
-            None => {}
-        }
-        if let Some(request) = context.server.try_recv_editor_request()
-            && let Err(error) = open_editor_location(&request.file, request.line, request.column)
-        {
-            dashboard.warning(format!(
-                "cannot open {}:{}:{} in an editor: {error}",
-                request.file, request.line, request.column
-            ));
-        }
-        dashboard.render();
     }
 }
 
@@ -2166,13 +1863,7 @@ impl Drop for RawTerminalGuard {
     }
 }
 
-fn start_dev_console_input() -> (
-    Sender<DevConsoleCommand>,
-    Receiver<DevConsoleCommand>,
-    Option<RawTerminalGuard>,
-) {
-    let (sender, receiver) = mpsc::channel();
-    let input_sender = sender.clone();
+fn start_dev_console_input(input_sender: Sender<DevConsoleCommand>) -> Option<RawTerminalGuard> {
     if io::stdin().is_terminal() {
         match RawTerminalGuard::enable() {
             Ok(guard) => {
@@ -2219,7 +1910,7 @@ fn start_dev_console_input() -> (
                         }
                     }
                 });
-                return (sender, receiver, Some(guard));
+                return Some(guard);
             }
             Err(error) => eprintln!("{error}; using line input instead."),
         }
@@ -2250,217 +1941,7 @@ fn start_dev_console_input() -> (
             }
         }
     });
-    (sender, receiver, None)
-}
-
-fn start_dev_source_watcher(
-    root: &Path,
-    plugin_roots: &HashMap<String, PathBuf>,
-    sender: Sender<DevConsoleCommand>,
-) -> Result<notify::RecommendedWatcher, String> {
-    let project_root = fs::canonicalize(root)
-        .map_err(|error| format!("cannot watch {}: {error}", root.display()))?;
-    let mut canonical_plugin_roots = Vec::new();
-    for path in plugin_roots.values() {
-        if !path.is_dir() {
-            continue;
-        }
-        let path = fs::canonicalize(path)
-            .map_err(|error| format!("cannot watch plugin {}: {error}", path.display()))?;
-        if !canonical_plugin_roots.contains(&path) {
-            canonical_plugin_roots.push(path);
-        }
-    }
-    let watched_plugin_roots = canonical_plugin_roots.clone();
-    let external_plugin_roots = canonical_plugin_roots
-        .into_iter()
-        .filter(|path| !path.starts_with(&project_root))
-        .collect::<Vec<_>>();
-    let callback_root = project_root.clone();
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
-            Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
-                let paths = event
-                    .paths
-                    .into_iter()
-                    .filter(|path| {
-                        is_relevant_dev_path(path, &callback_root, &watched_plugin_roots)
-                    })
-                    .collect::<Vec<_>>();
-                if !paths.is_empty() {
-                    let _ = sender.send(DevConsoleCommand::SourceChanges {
-                        paths,
-                        detected_at: Instant::now(),
-                    });
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let _ = sender.send(DevConsoleCommand::WatchError(error.to_string()));
-            }
-        })
-        .map_err(|error| format!("cannot start Nexa file watcher: {error}"))?;
-
-    watcher
-        .watch(&project_root, RecursiveMode::Recursive)
-        .map_err(|error| format!("cannot watch {}: {error}", project_root.display()))?;
-    for path in external_plugin_roots {
-        watcher
-            .watch(&path, RecursiveMode::Recursive)
-            .map_err(|error| format!("cannot watch plugin {}: {error}", path.display()))?;
-    }
-    Ok(watcher)
-}
-
-struct SourceChangeBatch {
-    paths: Vec<PathBuf>,
-    detected_at: Instant,
-}
-
-fn coalesce_source_changes(
-    paths: Vec<PathBuf>,
-    detected_at: Instant,
-    receiver: &Receiver<DevConsoleCommand>,
-    pending: &mut VecDeque<DevConsoleCommand>,
-) -> SourceChangeBatch {
-    // Editors often save one file through multiple writes or a temporary-file
-    // rename. Wait for the complete save burst before compiling, even when the
-    // first notification names only one path.
-    let quiet_window = Duration::from_millis(40);
-    let mut changed = paths.into_iter().collect::<BTreeSet<_>>();
-    let mut first_detected_at = detected_at;
-    let mut deadline = Instant::now() + quiet_window;
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match receiver.recv_timeout(deadline - now) {
-            Ok(DevConsoleCommand::SourceChanges { paths, detected_at }) => {
-                changed.extend(paths);
-                first_detected_at = first_detected_at.min(detected_at);
-                deadline = Instant::now() + quiet_window;
-            }
-            Ok(command) => pending.push_back(command),
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    SourceChangeBatch {
-        paths: changed.into_iter().collect(),
-        detected_at: first_detected_at,
-    }
-}
-
-fn read_translation_catalog(path: &Path) -> Option<Vec<u8>> {
-    fs::read(path).ok()
-}
-
-fn discard_unchanged_translation_catalog_event(
-    paths: Vec<PathBuf>,
-    catalog_path: &Path,
-    compiled_snapshot: Option<&[u8]>,
-) -> Vec<PathBuf> {
-    let Some(compiled_snapshot) = compiled_snapshot else {
-        return paths;
-    };
-
-    paths
-        .into_iter()
-        .filter(|path| {
-            path != catalog_path
-                || fs::read(path).map_or(true, |current| current.as_slice() != compiled_snapshot)
-        })
-        .collect()
-}
-
-fn reload_or_rebuild_dev_app(
-    context: &DevWatchContext<'_>,
-    background_tasks: &mut String,
-    compiler: &mut nexa_compiler::IncrementalProjectCompiler,
-    plugin_roots: &mut HashMap<String, PathBuf>,
-    detected_at: Instant,
-) -> Result<bool, String> {
-    let compile_started = Instant::now();
-    let modules = super::project::compile_dev_modules_with_compiler(
-        context.entry,
-        context.platform,
-        plugin_roots,
-        compiler,
-    )?;
-    let compile_elapsed = compile_started.elapsed();
-    let event_to_compile_elapsed = detected_at.elapsed();
-    let next_fingerprint = background_task_fingerprint(&modules)?;
-    if next_fingerprint != *background_tasks {
-        println!(
-            "Background task declarations or actions changed; rebuilding the native host because the OS runs compiled handlers."
-        );
-        *background_tasks = rebuild_dev_app(context, compiler, plugin_roots)?;
-        return Ok(true);
-    }
-    let publish_started = Instant::now();
-    for (target, module) in modules {
-        context
-            .server
-            .publish_module_with_timing(target, module, detected_at, compile_elapsed)?;
-    }
-    let publish_elapsed = publish_started.elapsed();
-    let stats = compiler.last_compile_stats();
-    println!(
-        "Nexa dev reload: file event->compile {} ms, compile/IR {} ms, publish {} ms ({} parsed, {} reused source files; semantic cache: {} env, {} functions reused / {} lowered, {} screens reused / {} lowered)",
-        event_to_compile_elapsed.as_millis(),
-        compile_elapsed.as_millis(),
-        publish_elapsed.as_millis(),
-        stats.parsed_source_files,
-        stats.reused_source_files,
-        stats.reused_program_environments,
-        stats.reused_functions,
-        stats.lowered_functions,
-        stats.reused_screens,
-        stats.lowered_screens,
-    );
-    Ok(false)
-}
-
-fn rebuild_dev_app(
-    context: &DevWatchContext<'_>,
-    compiler: &mut nexa_compiler::IncrementalProjectCompiler,
-    plugin_roots: &mut HashMap<String, PathBuf>,
-) -> Result<String, String> {
-    let dependencies =
-        crate::config::load_plugin_dependencies(&context.root.join("nexa.config.nx"))?;
-    let refreshed_plugin_roots =
-        crate::dependencies::resolve(context.root, &dependencies)?.plugin_roots;
-    let modules = super::project::compile_dev_modules_with_compiler(
-        context.entry,
-        context.platform,
-        &refreshed_plugin_roots,
-        compiler,
-    )?;
-    let task_fingerprint = background_task_fingerprint(&modules)?;
-    super::project::run(context.project_args)?;
-    build_platforms(
-        context.output,
-        context.project_name,
-        context.platform,
-        BuildMode::Dev,
-        Some(context.server.address().port()),
-    )?;
-    for (target, module) in modules {
-        context.server.publish_module(target, module)?;
-    }
-    *plugin_roots = refreshed_plugin_roots;
-    Ok(task_fingerprint)
-}
-
-fn background_task_fingerprint(
-    modules: &[(nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevModule)],
-) -> Result<String, String> {
-    let task_sets = modules
-        .iter()
-        .map(|(_, module)| &module.module.background_tasks)
-        .collect::<Vec<_>>();
-    serde_json::to_string(&task_sets)
-        .map_err(|error| format!("could not fingerprint background tasks: {error}"))
+    None
 }
 
 #[cfg(test)]
@@ -2477,38 +1958,6 @@ fn changed_paths(
     changed.sort();
     changed.dedup();
     changed
-}
-
-fn publish_dev_error(
-    server: &nexa_dev_server::DevServer,
-    entry: &Path,
-    platform: &str,
-    message: String,
-) {
-    let diagnostic = parse_dev_diagnostic(entry, &message);
-    for target in dev_targets(platform) {
-        let _ = server.publish_diagnostics(target, vec![diagnostic.clone()]);
-    }
-}
-
-fn parse_dev_diagnostic(entry: &Path, message: &str) -> nexa_dev_protocol::Diagnostic {
-    let parsed = message.lines().find_map(|line| {
-        let (location, detail) = line.split_once(": error: ")?;
-        let mut parts = location.rsplitn(3, ':');
-        let column = parts.next()?.parse::<u32>().ok()?;
-        let line_number = parts.next()?.parse::<u32>().ok()?;
-        let file = parts.next()?;
-        Some((file, line_number, column, detail))
-    });
-    let (file, line, column, detail) =
-        parsed.unwrap_or((entry.to_str().unwrap_or("<unknown>"), 1, 1, message));
-    nexa_dev_protocol::Diagnostic {
-        severity: nexa_dev_protocol::Severity::Error,
-        file: file.to_owned(),
-        line,
-        column,
-        message: detail.to_owned(),
-    }
 }
 
 fn open_editor_location(file: &str, line: u32, column: u32) -> Result<(), String> {
@@ -4158,6 +3607,35 @@ mod tests {
             ]
         );
         assert_eq!(changes.detected_at, first_detected_at);
+    }
+
+    #[test]
+    fn catalog_write_does_not_extend_a_source_save_window() {
+        let (sender, receiver) = mpsc::channel();
+        let start = Instant::now();
+        for (path, elapsed) in [("locales/translations.json", 30), ("Later.nx", 55)] {
+            sender
+                .send(DevConsoleCommand::SourceChanges {
+                    paths: vec![PathBuf::from(path)],
+                    detected_at: start + Duration::from_millis(elapsed),
+                })
+                .expect("enqueue watcher notification");
+        }
+        let mut pending = VecDeque::new();
+        let batch = coalesce_source_changes(
+            vec![PathBuf::from("App.nx")],
+            start,
+            &receiver,
+            &mut pending,
+        );
+        assert_eq!(
+            batch.paths,
+            [
+                PathBuf::from("App.nx"),
+                PathBuf::from("locales/translations.json")
+            ]
+        );
+        assert_eq!(pending.len(), 1);
     }
 
     #[test]

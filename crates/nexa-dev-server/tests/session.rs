@@ -7,7 +7,7 @@ use std::{
 use nexa_dev_ir::{DevModule, lower};
 use nexa_dev_protocol::{
     ClientMessage, Diagnostic, PROTOCOL_VERSION, ServerMessage, Severity, TargetPlatform,
-    decode_server, encode_client,
+    decode_program_frame, decode_server, encode_client,
 };
 use nexa_dev_server::DevServer;
 use nexa_ir::Module;
@@ -71,6 +71,7 @@ fn connect(server: &DevServer, token: &str, target: TargetPlatform) -> WebSocket
 fn read_server_message(websocket: &mut WebSocket<TcpStream>) -> ServerMessage {
     match websocket.read().expect("read server frame") {
         Message::Text(text) => decode_server(text.as_str()).expect("decode server frame"),
+        Message::Binary(bytes) => decode_program_frame(&bytes).expect("decode program frame"),
         message => panic!("unexpected server frame: {message:?}"),
     }
 }

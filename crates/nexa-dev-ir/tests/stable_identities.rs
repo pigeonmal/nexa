@@ -153,7 +153,12 @@ fn double_tap_action_changes_are_carried_by_a_hot_reload_patch() {
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("changed action is patchable");
     assert_eq!(patch.operations.len(), 1);
-    assert!(patch.operations[0].path.contains("/double_tap_actions/"));
+    assert!(
+        patch.operations[0]
+            .path
+            .iter()
+            .any(|segment| segment == "double_tap_actions")
+    );
     assert_eq!(patch.operations[0].value, Some(serde_json::json!("2")));
 }
 
@@ -183,7 +188,12 @@ fn pinch_callback_changes_are_carried_by_a_hot_reload_patch() {
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("pinch callback is patchable");
     assert_eq!(patch.operations.len(), 1);
-    assert!(patch.operations[0].path.contains("/pinch_actions/"));
+    assert!(
+        patch.operations[0]
+            .path
+            .iter()
+            .any(|segment| segment == "pinch_actions")
+    );
     assert_eq!(patch.operations[0].value, Some(serde_json::json!("1.5")));
 }
 
@@ -208,7 +218,7 @@ fn long_press_duration_changes_are_carried_by_a_hot_reload_patch() {
     assert_eq!(patch.operations.len(), 1);
     assert_eq!(
         patch.operations[0].path,
-        "/body/0/Pressable/long_press_duration_ms/Static"
+        ["body", "0", "Pressable", "long_press_duration_ms", "Static"]
     );
     assert_eq!(patch.operations[0].value, Some(serde_json::json!(750)));
 }
@@ -232,7 +242,7 @@ fn conditional_transition_changes_are_carried_by_a_hot_reload_patch() {
     assert_eq!(payload["body"][0]["If"]["transition"], "Fade");
     let patch = nexa_dev_ir::diff(&original, &updated).expect("transition change is patchable");
     assert_eq!(patch.operations.len(), 1);
-    assert_eq!(patch.operations[0].path, "/body/0/If/transition");
+    assert_eq!(patch.operations[0].path, ["body", "0", "If", "transition"]);
     assert_eq!(patch.operations[0].value, Some(serde_json::json!("Fade")));
 }
 
@@ -262,7 +272,7 @@ fn navigation_transition_updates_preserve_the_navigation_node_identity() {
     assert_eq!(patch.operations.len(), 1);
     assert_eq!(
         patch.operations[0].path,
-        "/body/0/NavigationStack/transition"
+        ["body", "0", "NavigationStack", "transition"]
     );
     assert_eq!(patch.operations[0].value, Some(serde_json::json!("Fade")));
 }
@@ -406,18 +416,53 @@ fn diff_sends_only_the_changed_expression_path() {
     );
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("module change should be patchable");
-    let original_json = serde_json::to_value(&original.module).expect("serialize source module");
-    let updated_json = serde_json::to_value(&updated.module).expect("serialize updated module");
-    let cached_patch =
-        nexa_dev_ir::diff_with_module_values(&original, &original_json, &updated, &updated_json)
-            .expect("cached module values should be patchable");
-
-    assert_eq!(cached_patch, patch);
     assert_eq!(patch.base_revision, "revision-1");
     assert_eq!(patch.revision, "revision-2");
     assert_eq!(patch.operations.len(), 1);
-    assert_eq!(patch.operations[0].path, "/body/0/Text/value/String");
+    assert_eq!(
+        patch.operations[0].path,
+        ["body", "0", "Text", "value", "String"]
+    );
     assert_eq!(patch.operations[0].value, Some(serde_json::json!("After")));
+}
+
+#[test]
+fn incremental_lowering_reuses_identity_records_for_value_edits() {
+    let before = lower(
+        &module(vec![text("Before")], Type::Numeric(NumericType::Int32)),
+        "before",
+    );
+    let after_module = module(vec![text("After")], Type::Numeric(NumericType::Int32));
+    let after = nexa_dev_ir::lower_incremental(
+        after_module.clone(),
+        "after",
+        std::collections::BTreeMap::new(),
+        None,
+        Some(&before),
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &before.identities,
+        &after.identities
+    ));
+    assert_eq!(after.identities, lower(&after_module, "clean").identities);
+
+    let mut structural_module = after_module;
+    structural_module.body.push(text("Added"));
+    let structural = nexa_dev_ir::lower_incremental(
+        structural_module.clone(),
+        "structural",
+        std::collections::BTreeMap::new(),
+        None,
+        Some(&after),
+    );
+    assert!(!std::sync::Arc::ptr_eq(
+        &after.identities,
+        &structural.identities
+    ));
+    assert_eq!(
+        structural.identities,
+        lower(&structural_module, "clean").identities
+    );
 }
 
 #[test]
@@ -437,7 +482,7 @@ fn diff_replaces_an_array_when_its_shape_changes() {
     let patch = nexa_dev_ir::diff(&original, &updated).expect("module change should be patchable");
 
     assert_eq!(patch.operations.len(), 1);
-    assert_eq!(patch.operations[0].path, "/body");
+    assert_eq!(patch.operations[0].path, ["body"]);
     assert!(patch.operations[0].value.is_some());
 }
 
@@ -485,11 +530,11 @@ fn diff_hot_reloads_custom_component_renames_and_removals() {
         .expect("renaming a custom component should be patchable");
 
     assert!(rename_patch.operations.iter().any(|operation| {
-        operation.path == "/components/0/name"
+        operation.path == ["components", "0", "name"]
             && operation.value == Some(serde_json::json!("ProductCard"))
     }));
     assert!(rename_patch.operations.iter().any(|operation| {
-        operation.path == "/body/0/ComponentCall/name"
+        operation.path == ["body", "0", "ComponentCall", "name"]
             && operation.value == Some(serde_json::json!("ProductCard"))
     }));
 
@@ -503,10 +548,10 @@ fn diff_hot_reloads_custom_component_renames_and_removals() {
         nexa_dev_ir::diff(&renamed, &removed).expect("removing a component should be patchable");
 
     assert!(remove_patch.operations.iter().any(|operation| {
-        operation.path == "/components" && operation.value == Some(serde_json::json!([]))
+        operation.path == ["components"] && operation.value == Some(serde_json::json!([]))
     }));
     assert!(remove_patch.operations.iter().any(|operation| {
-        operation.path == "/body/0/Text"
+        operation.path == ["body", "0", "Text"]
             && operation
                 .value
                 .as_ref()

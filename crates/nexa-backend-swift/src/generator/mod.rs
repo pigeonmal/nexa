@@ -6271,7 +6271,7 @@ pub(super) fn generate_for_dev_units_with_font_catalog_and_project_features(
     features.uses_native_library = true;
     let project_features = project_features_from_analysis(&features);
     (
-        generate_with_analysis_mode(module, features, true, false),
+        generate_with_analysis_mode(&module.native_dev_host(), features, true, false),
         project_features,
     )
 }

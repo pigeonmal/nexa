@@ -34,6 +34,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -69,6 +70,10 @@ private fun Context.findNexaViewModelStoreOwner(): ViewModelStoreOwner? {
         if (current !is ContextWrapper) return null
         current = current.baseContext
     }
+}
+
+private class NexaDevFramePresentation {
+    var lastDrawnRevision = 0
 }
 
 @Composable
@@ -126,12 +131,16 @@ internal fun NexaDevRuntimeRoot(serverURL: String, sessionToken: String) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    // Wait until Compose submits the new module frame before notifying
-    // accessibility clients or acknowledging it to the render-fence harness.
-    LaunchedEffect(store, runtimeView) {
-        snapshotFlow { store.moduleRevision }.collect { revision ->
-            if (revision != 0) {
-                withFrameNanos { }
+    val revision = store.moduleRevision
+    val presentation = remember(runtimeView) { NexaDevFramePresentation() }
+    // A draw that uses this composition's revision is the frame fence. The
+    // main-loop callback runs after the draw traversal and sends the event once.
+    Surface(Modifier.fillMaxSize().drawWithContent {
+        drawContent()
+        if (revision != 0 && presentation.lastDrawnRevision != revision) {
+            presentation.lastDrawnRevision = revision
+            runtimeView.post {
+                store.frameFence.presented(revision)
                 if (accessibilityManager?.isEnabled == true && runtimeView.isAttachedToWindow) {
                     val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
                         contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE
@@ -139,14 +148,12 @@ internal fun NexaDevRuntimeRoot(serverURL: String, sessionToken: String) {
                     try {
                         runtimeView.sendAccessibilityEventUnchecked(event)
                     } catch (_: IllegalStateException) {
-                        // Accessibility services can disconnect between the check and dispatch.
+                        // The accessibility service can disconnect before dispatch.
                     }
                 }
-                store.frameFence.presented(revision)
             }
         }
-    }
-    Surface(Modifier.fillMaxSize()) {
+    }) {
         NexaSafeAreaProvider {
             Box(Modifier.fillMaxSize()) {
             if (module == null) {

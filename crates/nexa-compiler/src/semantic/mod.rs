@@ -1660,8 +1660,6 @@ fn lower_with_warnings_in_mode(
             on_blur,
             navigation_title,
         };
-        let mut struct_names = HashSet::new();
-        crate::optimize::collect_screen_struct_names(&lowered_screen, &mut struct_names);
         screens.push(lowered_screen.clone());
         if let Some(source) = current_source {
             next_cached_screens.insert(
@@ -1669,7 +1667,6 @@ fn lower_with_warnings_in_mode(
                 CachedScreen {
                     source: source.to_owned(),
                     screen: lowered_screen,
-                    struct_names,
                 },
             );
         }
@@ -1678,10 +1675,6 @@ fn lower_with_warnings_in_mode(
     if let Some(cache) = dev_function_cache.as_mut() {
         cache.screen_environment = screen_environment;
         cache.pure_functions.clone_from(&pure_functions);
-        cache.screen_struct_facts = next_cached_screens
-            .iter()
-            .map(|(name, cached)| (name.clone(), cached.struct_names.clone()))
-            .collect();
         cache.screens = next_cached_screens;
         cache.unchanged_screen_indices = unchanged_screen_indices.clone();
         cache.last_stats.reused_screens = unchanged_screen_indices.len();
@@ -2230,8 +2223,6 @@ fn lower_with_warnings_in_mode(
             &mut module,
             &cache.unchanged_function_names,
             &cache.optimization_facts,
-            Some(&cache.unchanged_screen_indices),
-            Some(&cache.screen_struct_facts),
         );
         cache.update_cached_functions(&module);
         if allow_nullable_generic_plugin_reads {
@@ -3415,7 +3406,6 @@ pub(crate) struct DevFunctionLoweringCache {
     program_environment_key: Option<String>,
     screens: HashMap<String, CachedScreen>,
     unchanged_screen_indices: Vec<usize>,
-    screen_struct_facts: HashMap<String, HashSet<String>>,
     cached_warnings: Option<Vec<CompileWarning>>,
     program_env: Option<Arc<ProgramEnvironment>>,
     cached_app_body: Option<CachedAppBody>,
@@ -3489,7 +3479,6 @@ struct CachedFunction {
 struct CachedScreen {
     source: String,
     screen: Screen,
-    struct_names: HashSet<String>,
 }
 
 impl DevFunctionLoweringCache {

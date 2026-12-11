@@ -193,7 +193,7 @@ fn adding_optional_presentation_property_emits_set_and_matches_full_module() {
         patch
             .operations
             .iter()
-            .any(|op| op.path.ends_with("/font_size"))
+            .any(|op| op.path.last().is_some_and(|field| field == "font_size"))
     );
 
     let mut current_json = serde_json::to_value(&dev1.module).expect("serialize dev1");
@@ -229,7 +229,17 @@ fn static_background_color_patch_uses_nested_color_value_paths() {
     let patch = diff(&previous, &next).expect("background changes produce a patch");
 
     assert!(patch.operations.iter().any(|operation| {
-        operation.path == "/body/0/Layout/style/background/Static/Static/red"
+        operation.path
+            == [
+                "body",
+                "0",
+                "Layout",
+                "style",
+                "background",
+                "Static",
+                "Static",
+                "red",
+            ]
     }));
 
     let mut patched = serde_json::to_value(&previous.module).expect("serialize previous module");

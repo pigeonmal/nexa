@@ -1,6 +1,7 @@
 use nexa_dev_protocol::{
     ClientMessage, Diagnostic, PROTOCOL_VERSION, ServerMessage, Severity, TargetPlatform,
-    decode_client, decode_server, encode_client, encode_server,
+    decode_client, decode_program_frame, decode_server, encode_client, encode_program_frame,
+    encode_server,
 };
 
 #[test]
@@ -43,7 +44,7 @@ fn client_hello_with_host_capabilities_round_trips() {
 }
 
 #[test]
-fn server_full_module_round_trips_json_payloads() {
+fn server_full_module_round_trips_binary_payload() {
     let typed_module = nexa_ir::Module {
         widgets: Vec::new(),
         app_name: "Demo".to_owned(),
@@ -75,10 +76,20 @@ fn server_full_module_round_trips_json_payloads() {
         module: Box::new(nexa_dev_ir::lower(&typed_module, "sha256:abc123")),
     };
 
-    let frame = encode_server(&message).expect("server message should serialize");
-    let decoded = decode_server(&frame).expect("server message should deserialize");
+    assert!(encode_server(&message).is_err());
+    let frame = encode_program_frame(&message)
+        .expect("encode snapshot")
+        .expect("program frame");
+    let decoded = decode_program_frame(&frame).expect("decode snapshot");
 
-    assert_eq!(encode_server(&decoded).expect("re-encode message"), frame);
+    assert_eq!(
+        encode_program_frame(&decoded).expect("re-encode snapshot"),
+        Some(frame.clone())
+    );
+    assert!(decode_program_frame(&frame[..frame.len() - 1]).is_err());
+    let mut trailing = frame;
+    trailing.push(0xc0);
+    assert!(decode_program_frame(&trailing).is_err());
 }
 
 #[test]
@@ -121,10 +132,53 @@ fn server_patch_round_trips_path_level_operations() {
         patch: Box::new(patch),
     };
 
-    let frame = encode_server(&message).expect("patch should serialize");
-    let decoded = decode_server(&frame).expect("patch should deserialize");
+    let frame = encode_program_frame(&message)
+        .expect("encode delta")
+        .expect("program frame");
+    let decoded = decode_program_frame(&frame).expect("decode delta");
 
-    assert_eq!(encode_server(&decoded).expect("re-encode patch"), frame);
+    assert_eq!(
+        encode_program_frame(&decoded).expect("re-encode delta"),
+        Some(frame)
+    );
+}
+
+#[test]
+fn binary_patch_distinguishes_setting_null_from_removing_a_field() {
+    let patch = nexa_dev_ir::DevDelta {
+        protocol_version: nexa_dev_ir::DEV_IR_FORMAT_VERSION,
+        base_revision: "before".to_owned(),
+        revision: "after".to_owned(),
+        operations: vec![
+            nexa_dev_ir::DevDeltaOperation {
+                op: nexa_dev_ir::DevDeltaOperationKind::Set,
+                path: vec!["body".to_owned(), "0".to_owned(), "new".to_owned()],
+                value: Some(serde_json::Value::Null),
+            },
+            nexa_dev_ir::DevDeltaOperation {
+                op: nexa_dev_ir::DevDeltaOperationKind::Remove,
+                path: vec!["body".to_owned(), "0".to_owned(), "old".to_owned()],
+                value: None,
+            },
+        ],
+        identities: None,
+        translations: None,
+        font_assets: None,
+    };
+    let frame = encode_program_frame(&ServerMessage::Patch {
+        patch: Box::new(patch.clone()),
+    })
+    .expect("encode delta")
+    .expect("binary delta");
+    let ServerMessage::Patch { patch: decoded } =
+        decode_program_frame(&frame).expect("decode delta")
+    else {
+        panic!("expected delta");
+    };
+    assert_eq!(*decoded, patch);
+    let mut previous = serde_json::json!({"body": [{"old": "remove me"}]});
+    nexa_dev_ir::apply_patch(&mut previous, &decoded).expect("apply decoded delta");
+    assert_eq!(previous, serde_json::json!({"body": [{"new": null}]}));
 }
 
 #[test]

@@ -388,7 +388,7 @@ fn stable_properties_lower_and_emit_typed_value_expressions() {
             let dev = nexa_dev_ir::lower(&dev.module, "property-contract");
             let wire = serde_json::to_value(&dev.module).expect("serialize Dev IR");
             let mut paths = BTreeSet::new();
-            for identity in &dev.identities {
+            for identity in dev.identities.iter() {
                 if let Some(path) = &identity.path {
                     assert!(paths.insert(path), "{} shares a node path", identity.id);
                     assert!(

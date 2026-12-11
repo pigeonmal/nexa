@@ -1742,9 +1742,9 @@ struct NexaDevNodeList: View {
         identity: String,
         isFirstFormSection: Bool = false,
         isNativeMenuItem: Bool = false
-    ) -> AnyView {
+    ) -> some View {
         let stableIdentity = store.stableNodeIdentity(for: rawNode, scope: scope, fallback: identity)
-        return AnyView(NexaDevNodeRevisionView(revision: store.nodeRevisionObserver(for: stableIdentity)) {
+        return NexaDevNodeRevisionView(revision: store.nodeRevisionObserver(for: stableIdentity)) {
             store.withNodeEvaluation(identity: stableIdentity, scope: scope) {
                 renderNodeContent(
                     rawNode,
@@ -1756,7 +1756,7 @@ struct NexaDevNodeList: View {
                 )
                 .environment(\.nexaDevNodeIdentity, stableIdentity)
             }
-        })
+        }
     }
 
     private func renderToolbarItem(

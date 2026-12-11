@@ -142,7 +142,7 @@ pub(crate) fn fold_constant_expression(expression: Expr) -> Expr {
 
 pub(crate) fn optimize(module: &mut Module) {
     let recorder = OptimizationRecorder::default();
-    optimize_with_recorder(module, &recorder, None, None, None);
+    optimize_with_recorder(module, &recorder, None);
 }
 
 /// Skips folding function bodies that came from the semantic cache while
@@ -151,22 +151,18 @@ pub(crate) fn optimize_with_cached_function_names(
     module: &mut Module,
     unchanged_functions: &HashSet<String>,
     cached_function_facts: &HashMap<String, FunctionOptimizationFacts>,
-    unchanged_screens: Option<&[usize]>,
-    cached_screen_facts: Option<&HashMap<String, HashSet<String>>>,
 ) {
     let recorder = OptimizationRecorder::default();
     optimize_with_recorder(
         module,
         &recorder,
         Some((unchanged_functions, cached_function_facts)),
-        unchanged_screens,
-        cached_screen_facts,
     );
 }
 
 pub(crate) fn optimize_with_report(module: &mut Module) -> OptimizationReport {
     let recorder = OptimizationRecorder::new(true);
-    optimize_with_recorder(module, &recorder, None, None, None);
+    optimize_with_recorder(module, &recorder, None);
     recorder.finish().unwrap_or_default()
 }
 
@@ -177,8 +173,6 @@ fn optimize_with_recorder(
         &HashSet<String>,
         &HashMap<String, FunctionOptimizationFacts>,
     )>,
-    unchanged_screens: Option<&[usize]>,
-    cached_screen_facts: Option<&HashMap<String, HashSet<String>>>,
 ) {
     let mut folder = IrOptimizer { recorder };
     let profile = cached_functions.is_some();
@@ -203,48 +197,43 @@ fn optimize_with_recorder(
     }
     log_profile_elapsed("function bodies", functions_started);
     let tree_started = profile.then(Instant::now);
-    if unchanged_screens.is_none() {
-        for task in &mut module.background_tasks {
-            task.actions = folder.fold_actions(std::mem::take(&mut task.actions));
-        }
-        module.states.iter_mut().for_each(|state| {
-            folder.fold_state_initial(state);
-        });
-        module.globals.iter_mut().for_each(|state| {
-            folder.fold_state_initial(state);
-        });
-        // Both backends wrap a multi-node app body in an implicit
-        // `Column { spacing: 0 }` before rendering it, so two adjacent
-        // zero-spaced plain columns at the top level merge into exactly that
-        // wrapper and the wrapper disappears with them.
-        let optimized_body = folder.fold_nodes(std::mem::take(&mut module.body));
-        module.body = hoist_nested_layouts(
-            optimized_body,
-            LayoutKind::Column,
-            &nexa_ir::NumberExpression::Static(0.0),
-            &ViewStyle::default(),
-            recorder,
-        );
-        if let Some(actions) = &mut module.on_appear {
-            *actions = folder.fold_actions(std::mem::take(actions));
-        }
-        if let Some(actions) = &mut module.on_disappear {
-            *actions = folder.fold_actions(std::mem::take(actions));
-        }
-        if let Some(actions) = &mut module.on_active {
-            *actions = folder.fold_actions(std::mem::take(actions));
-        }
-        if let Some(actions) = &mut module.on_inactive {
-            *actions = folder.fold_actions(std::mem::take(actions));
-        }
-        if let Some(actions) = &mut module.on_background {
-            *actions = folder.fold_actions(std::mem::take(actions));
-        }
+    for task in &mut module.background_tasks {
+        task.actions = folder.fold_actions(std::mem::take(&mut task.actions));
     }
-    for (index, screen) in module.screens.iter_mut().enumerate() {
-        if unchanged_screens.is_some_and(|indices| indices.contains(&index)) {
-            continue;
-        }
+    module.states.iter_mut().for_each(|state| {
+        folder.fold_state_initial(state);
+    });
+    module.globals.iter_mut().for_each(|state| {
+        folder.fold_state_initial(state);
+    });
+    // Both backends wrap a multi-node app body in an implicit
+    // `Column { spacing: 0 }` before rendering it, so two adjacent
+    // zero-spaced plain columns at the top level merge into exactly that
+    // wrapper and the wrapper disappears with them.
+    let optimized_body = folder.fold_nodes(std::mem::take(&mut module.body));
+    module.body = hoist_nested_layouts(
+        optimized_body,
+        LayoutKind::Column,
+        &nexa_ir::NumberExpression::Static(0.0),
+        &ViewStyle::default(),
+        recorder,
+    );
+    if let Some(actions) = &mut module.on_appear {
+        *actions = folder.fold_actions(std::mem::take(actions));
+    }
+    if let Some(actions) = &mut module.on_disappear {
+        *actions = folder.fold_actions(std::mem::take(actions));
+    }
+    if let Some(actions) = &mut module.on_active {
+        *actions = folder.fold_actions(std::mem::take(actions));
+    }
+    if let Some(actions) = &mut module.on_inactive {
+        *actions = folder.fold_actions(std::mem::take(actions));
+    }
+    if let Some(actions) = &mut module.on_background {
+        *actions = folder.fold_actions(std::mem::take(actions));
+    }
+    for screen in &mut module.screens {
         for state in &mut screen.states {
             folder.fold_state_initial(state);
         }
@@ -256,47 +245,42 @@ fn optimize_with_recorder(
             *actions = folder.fold_actions(std::mem::take(actions));
         }
     }
-    if unchanged_screens.is_none() {
-        for widget in &mut module.widgets {
-            widget.entry_provider = folder.fold_expr(std::mem::replace(
-                &mut widget.entry_provider,
+    for widget in &mut module.widgets {
+        widget.entry_provider = folder.fold_expr(std::mem::replace(
+            &mut widget.entry_provider,
+            Expr::Bool(false),
+        ));
+        if let Some(placeholder) = &mut widget.placeholder_provider {
+            *placeholder = folder.fold_expr(std::mem::replace(placeholder, Expr::Bool(false)));
+        }
+        if let Some(configuration) = &mut widget.configuration {
+            configuration.default = folder.fold_expr(std::mem::replace(
+                &mut configuration.default,
                 Expr::Bool(false),
             ));
-            if let Some(placeholder) = &mut widget.placeholder_provider {
-                *placeholder = folder.fold_expr(std::mem::replace(placeholder, Expr::Bool(false)));
-            }
-            if let Some(configuration) = &mut widget.configuration {
-                configuration.default = folder.fold_expr(std::mem::replace(
-                    &mut configuration.default,
-                    Expr::Bool(false),
-                ));
-            }
-            widget.body = folder.fold_nodes(std::mem::take(&mut widget.body));
         }
+        widget.body = folder.fold_nodes(std::mem::take(&mut widget.body));
     }
-    if unchanged_screens.is_none() {
-        for component in &mut module.components {
-            component.body = folder.fold_nodes(std::mem::take(&mut component.body));
-            for method in &mut component.ref_methods {
-                method.body =
-                    folder.fold_expr(std::mem::replace(&mut method.body, Expr::Bool(false)));
-                if let Some(actions) = &mut method.body_actions {
-                    *actions = folder.fold_actions(std::mem::take(actions));
-                }
-                for local in &mut method.locals {
-                    local.initial =
-                        folder.fold_expr(std::mem::replace(&mut local.initial, Expr::Bool(false)));
-                }
-            }
-            if let Some(actions) = &mut component.on_appear {
+    for component in &mut module.components {
+        component.body = folder.fold_nodes(std::mem::take(&mut component.body));
+        for method in &mut component.ref_methods {
+            method.body = folder.fold_expr(std::mem::replace(&mut method.body, Expr::Bool(false)));
+            if let Some(actions) = &mut method.body_actions {
                 *actions = folder.fold_actions(std::mem::take(actions));
             }
-            if let Some(actions) = &mut component.on_disappear {
-                *actions = folder.fold_actions(std::mem::take(actions));
+            for local in &mut method.locals {
+                local.initial =
+                    folder.fold_expr(std::mem::replace(&mut local.initial, Expr::Bool(false)));
             }
-            for state in &mut component.states {
-                folder.fold_state_initial(state);
-            }
+        }
+        if let Some(actions) = &mut component.on_appear {
+            *actions = folder.fold_actions(std::mem::take(actions));
+        }
+        if let Some(actions) = &mut component.on_disappear {
+            *actions = folder.fold_actions(std::mem::take(actions));
+        }
+        for state in &mut component.states {
+            folder.fold_state_initial(state);
         }
     }
     log_profile_elapsed("app/screens/components", tree_started);
@@ -318,20 +302,14 @@ fn optimize_with_recorder(
         prune_unused_states(module);
         log_profile_elapsed("prune states", stage_started);
         let stage_started = profile.then(Instant::now);
-        prune_unused_structs(
-            module,
-            unchanged_functions,
-            cached_function_facts,
-            unchanged_screens,
-            cached_screen_facts,
-        );
+        prune_unused_structs(module, unchanged_functions, cached_function_facts);
         log_profile_elapsed("prune structs", stage_started);
         let stage_started = profile.then(Instant::now);
         prune_unused_plugins(module);
         log_profile_elapsed("prune plugins", stage_started);
     }
     let stage_started = profile.then(Instant::now);
-    mark_animated_presentation_reads(module, unchanged_screens);
+    mark_animated_presentation_reads(module);
     log_profile_elapsed("mark animations", stage_started);
     log_profile_elapsed("reachability/animation", analysis_started);
     if let Some(before) = before {
@@ -417,7 +395,7 @@ impl OptimizationInventory {
     }
 }
 
-fn mark_animated_presentation_reads(module: &mut Module, unchanged_screens: Option<&[usize]>) {
+fn mark_animated_presentation_reads(module: &mut Module) {
     let mut app_targets = HashSet::new();
     collect_animated_targets(&module.body, &mut app_targets);
     collect_actions_targets(
@@ -459,10 +437,7 @@ fn mark_animated_presentation_reads(module: &mut Module, unchanged_screens: Opti
     mark_nodes(&mut module.body, &app_targets);
     let mut app_reads = animated_presentation_reads(&module.body);
 
-    for (index, screen) in module.screens.iter_mut().enumerate() {
-        if unchanged_screens.is_some_and(|indices| indices.contains(&index)) {
-            continue;
-        }
+    for screen in &mut module.screens {
         let mut screen_targets = app_targets.clone();
         collect_animated_targets(&screen.body, &mut screen_targets);
         collect_actions_targets(
@@ -1165,8 +1140,6 @@ fn prune_unused_structs(
     module: &mut Module,
     unchanged_functions: Option<&HashSet<String>>,
     cached_function_facts: Option<&HashMap<String, FunctionOptimizationFacts>>,
-    unchanged_screens: Option<&[usize]>,
-    cached_screen_facts: Option<&HashMap<String, HashSet<String>>>,
 ) {
     let declarations = module
         .structs
@@ -1251,13 +1224,7 @@ fn prune_unused_structs(
         }
         collect_node_struct_names(&widget.body, &mut used);
     }
-    for (index, screen) in module.screens.iter().enumerate() {
-        if unchanged_screens.is_some_and(|indices| indices.contains(&index))
-            && let Some(facts) = cached_screen_facts.and_then(|facts| facts.get(&screen.name))
-        {
-            used.extend(facts.iter().cloned());
-            continue;
-        }
+    for screen in &module.screens {
         collect_screen_struct_names(screen, &mut used);
     }
     if let Some(actions) = &module.on_appear {
@@ -1301,7 +1268,7 @@ fn prune_unused_structs(
         .retain(|declaration| used.contains(declaration.name.as_str()));
 }
 
-pub(crate) fn collect_screen_struct_names(screen: &nexa_ir::Screen, used: &mut HashSet<String>) {
+fn collect_screen_struct_names(screen: &nexa_ir::Screen, used: &mut HashSet<String>) {
     for state in &screen.states {
         collect_type_struct_names(&state.ty, used);
         collect_expression_struct_names(&state.initial, used);
@@ -1750,9 +1717,14 @@ fn collect_node_state_references(nodes: &[Node], used: &mut HashSet<String>) {
             | Node::SegmentedControl { state, .. }
             | Node::Picker { state, .. }
             | Node::Dialog { state, .. }
-            | Node::ConfirmationDialog { state, .. }
-            | Node::PagePager { state, .. } => {
+            | Node::ConfirmationDialog { state, .. } => {
                 bindings.push(state.clone());
+            }
+            Node::PagePager {
+                state, progress, ..
+            } => {
+                bindings.push(state.clone());
+                bindings.extend(progress.iter().cloned());
             }
             Node::PickerDate { props } => {
                 bindings.extend(props.timestamp_state.iter().cloned());

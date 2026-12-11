@@ -14,6 +14,30 @@ fn normalize_module_ir(module: &nexa_ir::Module) -> serde_json::Value {
     serde_json::to_value(module).expect("serialize module to JSON")
 }
 
+fn first_difference(
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+    at: &str,
+) -> Option<String> {
+    use serde_json::Value;
+    if left == right {
+        return None;
+    }
+    match (left, right) {
+        (Value::Object(left), Value::Object(right)) if left.keys().eq(right.keys()) => left
+            .iter()
+            .find_map(|(key, value)| first_difference(value, &right[key], &format!("{at}/{key}"))),
+        (Value::Array(left), Value::Array(right)) if left.len() == right.len() => left
+            .iter()
+            .zip(right)
+            .enumerate()
+            .find_map(|(index, (left, right))| {
+                first_difference(left, right, &format!("{at}/{index}"))
+            }),
+        _ => Some(format!("{at}: warm {left}, clean {right}")),
+    }
+}
+
 #[test]
 fn test_50_plus_incremental_edits_match_clean_compilation_identically() {
     let project = TestProject::new("clean-vs-cached-history");
@@ -33,9 +57,12 @@ app CleanCachedEquivalence {
     );
 
     let roots: HashMap<String, std::path::PathBuf> = HashMap::new();
-    let target = Target::Swift;
+    let targets = [Target::Swift, Target::Kotlin];
 
     let mut warm_compiler = IncrementalProjectCompiler::default();
+    warm_compiler
+        .use_native_source_watcher(entry.parent().expect("project root"))
+        .expect("initialize watched compiler");
 
     // Generate 52 sequential, realistic developer edits
     let mut revisions = Vec::new();
@@ -177,36 +204,37 @@ app CleanCachedEquivalence {{
 
     for (idx, source) in revisions.iter().enumerate() {
         fs::write(&entry, source).expect("write edited source");
+        warm_compiler.mark_source_changed(&entry);
 
         // 1. Warm incremental compilation
         let warm_compilations = warm_compiler
             .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
-                &entry,
-                &[target],
-                &roots,
+                &entry, &targets, &roots,
             )
             .unwrap_or_else(|e| panic!("Warm compile failed at revision {}: {:?}", idx + 1, e));
-
-        let warm_ir = normalize_module_ir(&warm_compilations[0].module);
 
         // 2. Fresh clean compilation
         let mut cold_compiler = IncrementalProjectCompiler::default();
         let cold_compilations = cold_compiler
-            .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
-                &entry,
-                &[target],
-                &roots,
-            )
+            .compile_file_with_warnings_for_targets_and_plugin_roots(&entry, &targets, &roots)
             .unwrap_or_else(|e| panic!("Cold compile failed at revision {}: {:?}", idx + 1, e));
 
-        let cold_ir = normalize_module_ir(&cold_compilations[0].module);
-
-        // Invariant: Warm compiler output == Cold compiler output
-        assert_eq!(
-            warm_ir,
-            cold_ir,
-            "Revision {} diverged between incremental cached compile and clean cold compile!",
-            idx + 1
-        );
+        for ((target, warm), aot) in targets
+            .into_iter()
+            .zip(warm_compilations)
+            .zip(cold_compilations)
+        {
+            let difference = first_difference(
+                &normalize_module_ir(&warm.module),
+                &normalize_module_ir(&aot.module),
+                "",
+            );
+            assert!(
+                difference.is_none(),
+                "DevRuntime IR diverged from clean AOT IR on {target:?} after edit {}: {}",
+                idx + 1,
+                difference.unwrap_or_default(),
+            );
+        }
     }
 }

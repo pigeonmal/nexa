@@ -155,7 +155,8 @@ internal class NexaDevSocketClient(
                 while (active.get()) {
                     val frame = readFrame(input) ?: break
                     when (frame.first) {
-                        0x1 -> handle(frame.second, output)
+                        0x1 -> handle(frame.second.toString(Charsets.UTF_8), output)
+                        0x2 -> handle(NexaDevProgramFrame.decode(frame.second), output)
                         0x8 -> break
                         0x9 -> sendFrame(output, 0xA, frame.second)
                     }
@@ -195,97 +196,6 @@ internal class NexaDevSocketClient(
                 mainHandler.post {
                     store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-protocol>", 1, 1, message)))
                 }
-            }
-            NexaDevKeys.MSG_FULL_MODULE -> {
-                val devModule = payload.optJSONObject(NexaDevKeys.MODULE) ?: return
-                val payloadFormat = devModule.optInt(NexaDevKeys.PROTOCOL_VERSION, -1)
-                if (payloadFormat != NexaDevSchema.DEV_IR_FORMAT_VERSION) {
-                    val message = "Incompatible Dev IR module v$payloadFormat; host supports v${NexaDevSchema.DEV_IR_FORMAT_VERSION}. Rebuild the dev host."
-                    android.util.Log.e("NexaDevRuntime", message)
-                    mainHandler.post {
-                        store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-ir>", 1, 1, message)))
-                    }
-                    return
-                }
-                val module = devModule.optJSONObject(NexaDevKeys.MODULE) ?: return
-                currentRevision = devModule.optString(NexaDevKeys.REVISION).takeIf(String::isNotEmpty)
-                val revision = currentRevision ?: return
-                NexaDevFontRegistry.install(store.context, devModule.optJSONObject(NexaDevKeys.FONT_ASSETS))
-                val translations = devModule.optJSONObject("translations")
-                var committedGeneration = 0
-                onMainAndWait {
-                    store.installTranslations(translations)
-                    store.install(module, devModule.optJSONArray(NexaDevKeys.IDENTITIES))
-                    store.publishDiagnostics(emptyList())
-                    committedGeneration = store.moduleRevision
-                    // Arm before returning to the UI loop. Compose can draw
-                    // the installed revision immediately after this callback,
-                    // so arming on the websocket thread would miss its frame.
-                    store.frameFence.arm(revision, committedGeneration)
-                }
-                acknowledge(output, revision)
-                android.util.Log.i("NexaDevRuntime", "Applied module $revision")
-            }
-            NexaDevKeys.MSG_PATCH -> {
-                val patch = payload.optJSONObject(NexaDevKeys.MSG_PATCH) ?: return
-                val payloadFormat = patch.optInt(NexaDevKeys.PROTOCOL_VERSION, -1)
-                if (payloadFormat != NexaDevSchema.DEV_IR_FORMAT_VERSION) {
-                    val message = "Incompatible Dev IR patch v$payloadFormat; host supports v${NexaDevSchema.DEV_IR_FORMAT_VERSION}. Rebuild the dev host."
-                    android.util.Log.e("NexaDevRuntime", message)
-                    mainHandler.post {
-                        store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-ir>", 1, 1, message)))
-                    }
-                    return
-                }
-                val baseRevision = patch.optString(NexaDevKeys.BASE_REVISION)
-                if (currentRevision != baseRevision) {
-                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
-                    return
-                }
-                val revision = patch.optString(NexaDevKeys.REVISION).takeIf(String::isNotEmpty) ?: return
-                val patchStarted = SystemClock.elapsedRealtimeNanos()
-                val base = store.snapshotModule()
-                val operations = patch.optJSONArray("operations")
-                if (base == null || operations == null) {
-                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
-                    return
-                }
-                // Preparation is side-effect free and runs here on the worker:
-                // it validates JSON pointers and builds a copy-on-write
-                // candidate without touching the installed module.
-                val prepared = NexaDevJsonPatch.prepare(base, operations)
-                if (prepared == null) {
-                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
-                    return
-                }
-                val translations = patch.optJSONObject("translations")
-                patch.optJSONObject(NexaDevKeys.FONT_ASSETS)?.let { NexaDevFontRegistry.install(store.context, it) }
-                val committed = AtomicBoolean(false)
-                var committedGeneration = 0
-                onMainAndWait {
-                    if (store.commitPreparedPatch(
-                            prepared,
-                            translations,
-                            patch.optJSONArray(NexaDevKeys.IDENTITIES),
-                        )
-                    ) {
-                        committedGeneration = store.moduleRevision
-                        store.frameFence.arm(revision, committedGeneration)
-                        committed.set(true)
-                    }
-                }
-                if (!committed.get()) {
-                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
-                    return
-                }
-                currentRevision = revision
-                acknowledge(output, revision)
-                val patchNanos = SystemClock.elapsedRealtimeNanos() - patchStarted
-                val patchMs = patchNanos / 1_000_000.0
-                android.util.Log.i(
-                    "NexaDevRuntime",
-                    "Nexa Android dev runtime applied patch $revision (patch work ${String.format(java.util.Locale.US, "%.2f", patchMs)}ms / ${patchNanos / 1000}µs)",
-                )
             }
             NexaDevKeys.MSG_DIAGNOSTICS -> {
                 val entries = payload.optJSONArray(NexaDevKeys.MSG_DIAGNOSTICS) ?: JSONArray()
@@ -340,6 +250,102 @@ internal class NexaDevSocketClient(
         failure?.let { throw it }
     }
 
+    private fun handle(frame: NexaDevProgramFrame, output: BufferedOutputStream) {
+        when (frame) {
+            is NexaDevProgramFrame.Snapshot -> {
+                val devModule = frame.payload
+                val payloadFormat = devModule.optInt(NexaDevKeys.PROTOCOL_VERSION, -1)
+                if (payloadFormat != NexaDevSchema.DEV_IR_FORMAT_VERSION) {
+                    val message = "Incompatible Dev IR module v$payloadFormat; host supports v${NexaDevSchema.DEV_IR_FORMAT_VERSION}. Rebuild the dev host."
+                    android.util.Log.e("NexaDevRuntime", message)
+                    mainHandler.post {
+                        store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-ir>", 1, 1, message)))
+                    }
+                    return
+                }
+                val module = devModule.optJSONObject(NexaDevKeys.MODULE) ?: return
+                currentRevision = devModule.optString(NexaDevKeys.REVISION).takeIf(String::isNotEmpty)
+                val revision = currentRevision ?: return
+                NexaDevFontRegistry.install(store.context, devModule.optJSONObject(NexaDevKeys.FONT_ASSETS))
+                val translations = devModule.optJSONObject("translations")
+                var committedGeneration = 0
+                onMainAndWait {
+                    store.installTranslations(translations)
+                    store.install(module, devModule.optJSONArray(NexaDevKeys.IDENTITIES))
+                    store.publishDiagnostics(emptyList())
+                    committedGeneration = store.moduleRevision
+                    // Arm before returning to the UI loop. Compose can draw
+                    // the installed revision immediately after this callback,
+                    // so arming on the websocket thread would miss its frame.
+                    store.frameFence.arm(revision, committedGeneration)
+                }
+                acknowledge(output, revision)
+                android.util.Log.i("NexaDevRuntime", "Applied module $revision")
+            }
+            is NexaDevProgramFrame.Delta -> {
+                val patch = frame.payload
+                val payloadFormat = patch.optInt(NexaDevKeys.PROTOCOL_VERSION, -1)
+                if (payloadFormat != NexaDevSchema.DEV_IR_FORMAT_VERSION) {
+                    val message = "Incompatible Dev IR patch v$payloadFormat; host supports v${NexaDevSchema.DEV_IR_FORMAT_VERSION}. Rebuild the dev host."
+                    android.util.Log.e("NexaDevRuntime", message)
+                    mainHandler.post {
+                        store.publishDiagnostics(listOf(NexaDevDiagnostic("<dev-ir>", 1, 1, message)))
+                    }
+                    return
+                }
+                val baseRevision = patch.optString(NexaDevKeys.BASE_REVISION)
+                if (currentRevision != baseRevision) {
+                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
+                    return
+                }
+                val revision = patch.optString(NexaDevKeys.REVISION).takeIf(String::isNotEmpty) ?: return
+                val patchStarted = SystemClock.elapsedRealtimeNanos()
+                val base = store.snapshotModule()
+                val operations = patch.optJSONArray("operations")
+                if (base == null || operations == null) {
+                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
+                    return
+                }
+                // Preparation is side-effect free and runs here on the worker:
+                // it validates paths and builds a copy-on-write
+                // candidate without touching the installed module.
+                val prepared = NexaDevProgramPatch.prepare(base, operations)
+                if (prepared == null) {
+                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
+                    return
+                }
+                val translations = patch.optJSONObject("translations")
+                patch.optJSONObject(NexaDevKeys.FONT_ASSETS)?.let { NexaDevFontRegistry.install(store.context, it) }
+                val committed = AtomicBoolean(false)
+                var committedGeneration = 0
+                onMainAndWait {
+                    if (store.commitPreparedPatch(
+                            prepared,
+                            translations,
+                            patch.optJSONArray(NexaDevKeys.IDENTITIES),
+                        )
+                    ) {
+                        committedGeneration = store.moduleRevision
+                        store.frameFence.arm(revision, committedGeneration)
+                        committed.set(true)
+                    }
+                }
+                if (!committed.get()) {
+                    sendFrame(output, 0x1, JSONObject().put(NexaDevKeys.TYPE, NexaDevKeys.MSG_REQUEST_FULL_MODULE).toString())
+                    return
+                }
+                currentRevision = revision
+                acknowledge(output, revision)
+                val patchNanos = SystemClock.elapsedRealtimeNanos() - patchStarted
+                val patchMs = patchNanos / 1_000_000.0
+                android.util.Log.i(
+                    "NexaDevRuntime",
+                    "Nexa Android dev runtime applied patch $revision (patch work ${String.format(java.util.Locale.US, "%.2f", patchMs)}ms / ${patchNanos / 1000}µs)",
+                )
+            }
+        }
+    }
+
     private fun acknowledge(output: BufferedOutputStream, revision: String) {
         val payload = "{\"${NexaDevKeys.TYPE}\":\"${NexaDevKeys.MSG_ACKNOWLEDGE}\",\"${NexaDevKeys.PAYLOAD}\":{\"${NexaDevKeys.REVISION}\":\"$revision\"}}"
         sendFrame(output, 0x1, payload)
@@ -359,7 +365,7 @@ internal class NexaDevSocketClient(
         return bytes.toByteArray().toString(Charsets.ISO_8859_1)
     }
 
-    private fun readFrame(input: BufferedInputStream): Pair<Int, String>? {
+    private fun readFrame(input: BufferedInputStream): Pair<Int, ByteArray>? {
         val first = input.read()
         if (first < 0) return null
         val second = input.read()
@@ -376,12 +382,15 @@ internal class NexaDevSocketClient(
         val payload = ByteArray(length.toInt())
         readFully(input, payload)
         if (mask != null) payload.indices.forEach { index -> payload[index] = (payload[index].toInt() xor mask[index % 4].toInt()).toByte() }
-        return (first and 0x0f) to payload.toString(Charsets.UTF_8)
+        return (first and 0x0f) to payload
     }
 
     private fun sendFrame(output: BufferedOutputStream, opcode: Int, text: String) {
+        sendFrame(output, opcode, text.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun sendFrame(output: BufferedOutputStream, opcode: Int, payload: ByteArray) {
         synchronized(output) {
-            val payload = text.toByteArray(Charsets.UTF_8)
             val mask = ByteArray(4).also(SecureRandom()::nextBytes)
             output.write(0x80 or opcode)
             when {

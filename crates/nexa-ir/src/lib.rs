@@ -58,6 +58,40 @@ pub struct Module {
     pub on_background: Option<Vec<Action>>,
 }
 
+impl Module {
+    /// The debug host mounts the interpreted UI. Native extensions still
+    /// execute generated declarations and may reference the app's types,
+    /// functions, components, and state.
+    pub fn native_dev_host(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.background_tasks.is_empty() || !self.widgets.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        std::borrow::Cow::Owned(Self {
+            app_name: self.app_name.clone(),
+            plugins: self.plugins.clone(),
+            plugin_assets: self.plugin_assets.clone(),
+            enums: self.enums.clone(),
+            structs: self.structs.clone(),
+            functions: Vec::new(),
+            background_tasks: Vec::new(),
+            states: Vec::new(),
+            globals: Vec::new(),
+            screens: Vec::new(),
+            widgets: Vec::new(),
+            components: Vec::new(),
+            body: Vec::new(),
+            status_bar: None,
+            direction: None,
+            on_appear: None,
+            on_appear_async: false,
+            on_disappear: None,
+            on_active: None,
+            on_inactive: None,
+            on_background: None,
+        })
+    }
+}
+
 /// A native plugin referenced by the module: identity plus a pointer to its
 /// IDL contract. Packaging and project facts (sources, frameworks, resources,
 /// permissions, manifests) live in the CLI's `PluginPackage` model, not in

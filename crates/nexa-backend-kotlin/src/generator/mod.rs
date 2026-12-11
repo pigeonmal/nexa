@@ -290,7 +290,7 @@ pub(super) fn generate_for_dev_units_with_font_catalog_and_project_features(
     features.expose_permissions_to_dev_runtime = true;
     features.uses_native_library = true;
     let project_features = project_features_from_analysis(module, &features);
-    let generated = generate_with_analysis(module, &features, true);
+    let generated = generate_with_analysis(&module.native_dev_host(), &features, true);
     (generated, project_features)
 }
 

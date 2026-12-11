@@ -2,6 +2,15 @@
 
 Pipeline: `.nx` → parser/AST → semantic compiler → typed IR → SwiftUI or Compose source. DevRuntime interprets typed IR in debug builds only; releases remain AOT. See `crates/` for implementation and measure generated builds before drawing performance conclusions.
 
+## Hot reload
+
+The CLI notification coordinator in `commands/dev_watch.rs` owns the 40 ms save window and native host rebuilds. The warm compiler uses notifications to invalidate cached files under the watched project root. Other callers and source files outside that root use filesystem metadata. Development hosts without native widgets or background handlers omit the duplicate generated app body.
+
+The authenticated WebSocket carries MessagePack program snapshots and deltas. Program frame tags are defined by `nexa-dev-protocol` and inserted into both native decoders by the CLI. Deltas carry base and next revisions and paths as field and index segments. Control messages and diagnostics use JSON. The server retains the last compiled typed program and resends it after a reconnect or rejected delta.
+
+Run `bash tests/hot-reload-large-latency.sh <nexa> <ios|android|all> <new-project-dir>` to measure the visible text, component argument, and function edits on a large project. The default p95 gate includes the save window and waits for the runtime's frame signal. Benchmark results are written to the fixture's `latency-*.json` files.
+
+
 ## Engine Comparison
 
 | Feature | React Native | Flutter | Capacitor / Ionic | Nexa |

@@ -98,30 +98,6 @@ internal class NexaDevFrameFence {
     }
 }
 
-internal val NEXA_DEV_PRESENTATION_PATCH_FIELDS = setOf(
-    "text", "label", "placeholder", "icon", "icon_spec", "source", "tint",
-    "color", "background", "background_color", "picker_background_color",
-    "border_color", "border_width", "corner_radius", "corner_radius_bottom",
-    "padding", "padding_horizontal", "padding_vertical", "margin", "width", "height",
-    "min_width", "max_width", "min_height", "max_height", "opacity", "alignment",
-    "horizontal_arrangement", "vertical_arrangement", "font_size", "font_weight",
-    "font_family", "font_style", "font_design", "line_limit", "line_height",
-    "letter_spacing", "strikethrough", "italic", "underline", "text_alignment",
-    "scale", "scale_y", "rotation", "blur", "z_index", "shadow", "effects",
-    "offset_x", "offset_y", "accessibility_label", "style", "value",
-    "loading", "disabled", "gap", "scroll_enabled", "progress", "size", "thickness",
-    "min", "max", "step", "show_step_indicators", "track_color", "thumb_color",
-    "track_height", "thumb_size", "hit_slop", "fill", "max_length",
-    "text_color", "placeholder_color", "selected_text_color",
-    "start_color", "end_color", "hide_back_button", "back_title", "title",
-    "subtitle", "badge", "minimum", "maximum", "locale", "time_zone",
-    "is_24_hour", "enabled", "content_padding", "show_drag_indicator",
-    "allows_dismissal", "allows_background_interaction",
-    "should_dismiss_on_back_press", "scrim_color", "focused_input_offset",
-    "guard", "long_press_duration_ms", "layer_colors", "props",
-    "top", "bottom", "leading", "trailing", "x", "y", "radius", "selector",
-)
-
 private fun sourceLocation(fields: JSONObject): NexaDevSourceLocation? {
     val file = fields.optString("source_file").takeIf(String::isNotBlank) ?: return null
     val span = fields.optJSONObject("source_span") ?: return null
@@ -760,14 +736,6 @@ internal class NexaDevStateStore(internal val context: Context) {
         return Pair(installedFunctions, installedClassTypes)
     }
 
-    private fun installFunctionRegistry(next: JSONObject) {
-        val (installedFunctions, installedClassTypes) = buildFunctionRegistry(next)
-        functions = installedFunctions
-        classTypes = installedClassTypes
-        functionPrograms.clear()
-        uncompiledFunctions.clear()
-    }
-
     private fun invalidateExpressionPrograms() {
         expressionPrograms.clear()
         uncompiledExpressions.clear()
@@ -1086,21 +1054,25 @@ internal class NexaDevStateStore(internal val context: Context) {
         if (installed !== prepared.baseModule) return false
         val candidate = prepared.candidate
         val nextIdentities = identities ?: stableIdentities ?: JSONArray()
-        val nextNodeIdentityIndex = nodeIdentityIndex(candidate, nextIdentities) ?: return false
+        val nextNodeIdentityIndex = if (prepared.functionIndices != null && identities == null) {
+            nodeIdentityByObject
+        } else {
+            nodeIdentityIndex(candidate, nextIdentities) ?: return false
+        }
 
-        // Capture previous state snapshots for rollback on failure
+        val needsStateReconciliation = !prepared.presentationOnly && prepared.functionIndices == null
         val prevTranslations = hotTranslations
         val prevFunctions = functions
         val prevClassTypes = classTypes
-        val prevValuesSnapshot = HashMap(values)
-        val prevTypeSignaturesSnapshot = HashMap(typeSignatures)
+        val prevValuesSnapshot = if (needsStateReconciliation) HashMap(values) else null
+        val prevTypeSignaturesSnapshot = if (needsStateReconciliation) HashMap(typeSignatures) else null
         val prevCurrentModule = currentModule
         val prevModule = module
 
         val committed = try {
             val ok = when {
                 prepared.presentationOnly -> true
-                prepared.functionBodiesOnly -> installPatchedFunctions(candidate)
+                prepared.functionIndices != null -> installPatchedFunctions(candidate, prepared.functionIndices)
                 prepared.screenIndices != null -> installPatchedScreens(candidate, prepared.screenIndices)
                 else -> {
                     val fullPrep = prepareFullInstall(candidate)
@@ -1112,17 +1084,8 @@ internal class NexaDevStateStore(internal val context: Context) {
                 hotTranslations = translations
             }
             ok
-        } catch (error: Throwable) {
+        } catch (error: Exception) {
             android.util.Log.e("NexaDevRuntime", "Rejected Dev IR patch during installation, rolled back", error)
-            hotTranslations = prevTranslations
-            functions = prevFunctions
-            classTypes = prevClassTypes
-            currentModule = prevCurrentModule
-            module = prevModule
-            values.clear()
-            values.putAll(prevValuesSnapshot)
-            typeSignatures.clear()
-            typeSignatures.putAll(prevTypeSignaturesSnapshot)
             false
         }
         if (!committed) {
@@ -1131,14 +1094,19 @@ internal class NexaDevStateStore(internal val context: Context) {
             classTypes = prevClassTypes
             currentModule = prevCurrentModule
             module = prevModule
-            values.clear()
-            values.putAll(prevValuesSnapshot)
-            typeSignatures.clear()
-            typeSignatures.putAll(prevTypeSignaturesSnapshot)
+            if (prevValuesSnapshot != null && prevTypeSignaturesSnapshot != null) {
+                values.clear()
+                values.putAll(prevValuesSnapshot)
+                typeSignatures.clear()
+                typeSignatures.putAll(prevTypeSignaturesSnapshot)
+            }
             return false
         }
 
-        invalidateExpressionPrograms()
+        if (prepared.functionIndices == null) {
+            expressionPrograms.clear()
+            uncompiledExpressions.clear()
+        }
         currentModule = candidate
         module = candidate
         stableIdentities = nextIdentities
@@ -1154,10 +1122,20 @@ internal class NexaDevStateStore(internal val context: Context) {
     }
 
     /** Update only changed function entries for body-only hot reloads. */
-    private fun installPatchedFunctions(next: JSONObject): Boolean {
+    private fun installPatchedFunctions(next: JSONObject, indices: Set<Int>): Boolean {
         val declarations = next.optJSONArray("functions") ?: return false
-        if (declarations.length() == 0 && functions.isEmpty()) return false
-        installFunctionRegistry(next)
+        val replacements = HashMap<String, JSONObject>(indices.size)
+        for (index in indices) {
+            val declaration = declarations.optJSONObject(index) ?: return false
+            val name = declaration.optString("name").takeIf(String::isNotEmpty) ?: return false
+            if (!functions.containsKey(name)) return false
+            replacements[name] = declaration
+        }
+        functions = HashMap(functions).apply { putAll(replacements) }
+        for (name in replacements.keys) {
+            functionPrograms.remove(name)
+            uncompiledFunctions.remove(name)
+        }
         return true
     }
 

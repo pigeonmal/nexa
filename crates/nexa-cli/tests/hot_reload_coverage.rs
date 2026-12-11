@@ -1243,24 +1243,33 @@ app StatusBarOptionCoverage {
     let swift_dev = SwiftBackend.generate_for_dev(&swift);
     let (kotlin_dev, _) = KotlinBackend.generate_for_dev_with_project_features(&kotlin);
 
-    for output in [&swift_aot, &swift_dev] {
-        assert_eq!(output.matches(".statusBarHidden(true)").count(), 3);
-        assert!(output.contains(".modifier(NexaStatusBarStylePrimitive(colorScheme: .dark))"));
-        assert!(output.contains(".modifier(NexaStatusBarStylePrimitive(colorScheme: .light))"));
-        assert!(!output.contains(".preferredColorScheme(.dark)"));
-        assert!(!output.contains(".preferredColorScheme(.light)"));
-    }
-    for output in [&kotlin_aot, &kotlin_dev] {
-        assert!(output.contains("nexaStatusBarContext is android.content.ContextWrapper"));
-        assert_eq!(
-            output
-                .matches("nexaController.hide(WindowInsetsCompat.Type.statusBars())")
-                .count(),
-            3
+    assert_eq!(swift_aot.matches(".statusBarHidden(true)").count(), 3);
+    assert!(swift_aot.contains(".modifier(NexaStatusBarStylePrimitive(colorScheme: .dark))"));
+    assert!(swift_aot.contains(".modifier(NexaStatusBarStylePrimitive(colorScheme: .light))"));
+    assert!(!swift_aot.contains(".preferredColorScheme(.dark)"));
+    assert!(!swift_aot.contains(".preferredColorScheme(.light)"));
+    assert!(kotlin_aot.contains("nexaStatusBarContext is android.content.ContextWrapper"));
+    assert_eq!(
+        kotlin_aot
+            .matches("nexaController.hide(WindowInsetsCompat.Type.statusBars())")
+            .count(),
+        3
+    );
+    assert!(kotlin_aot.contains("nexaController.isAppearanceLightStatusBars = false"));
+    assert!(kotlin_aot.contains("nexaController.isAppearanceLightStatusBars = true"));
+
+    for module in [&swift, &kotlin] {
+        let dev = nexa_dev_ir::lower(module, "status-bar-coverage");
+        assert_eq!(dev.module.screens.len(), 6);
+        assert!(
+            dev.module
+                .screens
+                .iter()
+                .all(|screen| screen.status_bar.is_some())
         );
-        assert!(output.contains("nexaController.isAppearanceLightStatusBars = false"));
-        assert!(output.contains("nexaController.isAppearanceLightStatusBars = true"));
     }
+    assert!(!swift_dev.contains(".statusBarHidden(true)"));
+    assert!(!kotlin_dev.contains("nexaController.hide(WindowInsetsCompat.Type.statusBars())"));
 
     assert_eq!(
         swift_aot
@@ -3665,7 +3674,7 @@ fn dev_runtime_roots_preserve_aot_layout_background_and_binding_updates() {
     assert!(swift_state.contains("func setValue(_ name: String, value: Any, scope: String)"));
     assert!(swift_state.contains("current.isEqual(next)"));
     assert!(swift_state.contains("invalidateReaders(of: storageKey, sourceScope: scope)"));
-    assert!(kotlin_root.contains("Surface(Modifier.fillMaxSize()) {"));
+    assert!(kotlin_root.contains("Surface(Modifier.fillMaxSize().drawWithContent {"));
     assert!(kotlin_root.contains("modifier = Modifier.fillMaxSize(),"));
     assert!(
         !kotlin_root
@@ -5280,7 +5289,7 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
 
     // Android patch preparation is side-effect free and copy-on-write: it
     // builds a candidate module without touching the installed one.
-    assert!(android_patch.contains("internal object NexaDevJsonPatch"));
+    assert!(android_patch.contains("internal object NexaDevProgramPatch"));
     assert!(android_patch.contains("fun prepare(base: JSONObject, operations: JSONArray)"));
     assert!(android_patch.contains("val baseModule: JSONObject,"));
     assert!(android_patch.contains("val candidate: JSONObject,"));
@@ -5306,7 +5315,7 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
     assert!(commit.contains("Looper.myLooper() == Looper.getMainLooper()"));
     assert!(commit.contains("if (installed !== prepared.baseModule) return false"));
     assert!(commit.contains("prepared.presentationOnly -> true"));
-    assert!(commit.contains("prepared.functionBodiesOnly -> installPatchedFunctions(candidate)"));
+    assert!(commit.contains("installPatchedFunctions(candidate, prepared.functionIndices)"));
     assert!(commit.contains(
         "prepared.screenIndices != null -> installPatchedScreens(candidate, prepared.screenIndices)"
     ));
@@ -5318,14 +5327,11 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
     );
 
     let patch_handler = android_protocol
-        .split_once("NexaDevKeys.MSG_PATCH -> {")
+        .split_once("is NexaDevProgramFrame.Delta -> {")
         .expect("find Android patch handler")
-        .1
-        .split_once("NexaDevKeys.MSG_DIAGNOSTICS -> {")
-        .expect("find end of Android patch handler")
-        .0;
+        .1;
     let prepared = patch_handler
-        .find("val prepared = NexaDevJsonPatch.prepare(base, operations)")
+        .find("val prepared = NexaDevProgramPatch.prepare(base, operations)")
         .expect("prepare the patch on the worker thread");
     let committed = patch_handler
         .find("store.commitPreparedPatch(")
@@ -5347,12 +5353,9 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
     );
 
     let ios_patch_handler = ios_protocol
-        .split_once("case NexaDevKeys.msgPatch:")
+        .split_once("case let .delta(patch):")
         .expect("find iOS patch handler")
-        .1
-        .split_once("case NexaDevKeys.msgDiagnostics:")
-        .expect("find end of iOS patch handler")
-        .0;
+        .1;
     let ios_apply = ios_patch_handler
         .find("Self.apply(operations, to: &nextModule)")
         .expect("validate iOS patch operations");
@@ -5368,16 +5371,8 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
     );
     assert!(ios_patch_handler.contains("requestFullModule()"));
 
-    // The patch engine parses each JSON pointer exactly once and then walks
-    // the pre-split segments, so a styling patch never re-scans path strings.
-    assert!(android_patch.contains("private fun parsePointer(raw: String): List<String>?"));
-    assert!(
-        android_patch.contains("private fun update(node: Any, operation: Operation, depth: Int)")
-    );
-    assert!(
-        !android_patch.contains("path.split('/')"),
-        "patch preparation should split a JSON pointer once, not per traversal step"
-    );
+    assert!(android_patch.contains("operation.optJSONArray(\"path\")"));
+    assert!(android_patch.contains("path.opt(segmentIndex) as? String"));
     assert!(
         !android_state.contains("JSONObject(root.toString())")
             && !android_patch.contains("JSONObject(base.toString())"),

@@ -1984,3 +1984,37 @@ fn tab_custom_icon_renders_image_on_ios_and_compose_on_android() {
     assert!(kotlin.contains("NexaIconContent("), "{kotlin}");
     assert!(kotlin.contains("brand_icons"), "{kotlin}");
 }
+
+#[test]
+fn page_pager_keeps_its_write_only_progress_binding_in_both_targets() {
+    let source = r#"
+app Paging {
+    state selected: Int32 = 0
+    state progress: Float32 = 0
+    screen Content {
+        PagePager(selected: selected, progress: progress) {
+            Tab(index: 0) { Text("First") }
+            Tab(index: 1) { Text("Second") }
+        }
+    }
+    NavigationStack(root: Content)
+}
+"#;
+    for target in [nexa_compiler::Target::Swift, nexa_compiler::Target::Kotlin] {
+        let compilation = nexa_compiler::compile_with_warnings_for_target(source, target)
+            .expect("compile pager with a write-only progress binding");
+        assert!(
+            compilation
+                .module
+                .states
+                .iter()
+                .any(|state| state.name == "progress"),
+            "{target:?} optimization removed the pager's write target"
+        );
+        if target == Target::Swift {
+            let swift = nexa_backend_swift::SwiftBackend.generate(&compilation.module);
+            assert!(swift.contains("@Binding private var nexa_progress: Float"));
+            assert!(swift.contains("nexa_progress: $nexa_progress"));
+        }
+    }
+}

@@ -59,10 +59,22 @@ impl CatalogEntry {
 
 impl Catalog {
     pub(super) fn synchronize(source_root: &Path, modules: &[&Module]) -> Result<Self, String> {
+        Self::synchronize_entries(
+            source_root,
+            modules
+                .iter()
+                .map(|module| nexa_ir::localization::extract(module)),
+        )
+    }
+
+    pub(super) fn synchronize_entries(
+        source_root: &Path,
+        entries: impl IntoIterator<Item = BTreeMap<String, TextEntry>>,
+    ) -> Result<Self, String> {
         let path = source_root.join("locales/translations.json");
         let mut extracted = BTreeMap::<String, TextEntry>::new();
-        for module in modules {
-            for (key, entry) in nexa_ir::localization::extract(module) {
+        for module in entries {
+            for (key, entry) in module {
                 match extracted.get_mut(&key) {
                     Some(existing) => {
                         if let Some(comment) = entry.comment {
@@ -212,6 +224,15 @@ impl Catalog {
         }
         translations
     }
+}
+
+pub(super) type DevTranslations = BTreeMap<String, BTreeMap<String, Value>>;
+
+pub(super) fn read_dev_translations(path: &Path) -> Result<DevTranslations, String> {
+    let _guard = CATALOG_SYNC_LOCK
+        .lock()
+        .map_err(|_| "localization catalog synchronization lock is poisoned".to_owned())?;
+    Ok(read_new_catalog(path)?.map_or_else(BTreeMap::new, |catalog| catalog.dev_translations()))
 }
 
 fn read_new_catalog(path: &Path) -> Result<Option<Catalog>, String> {
@@ -535,13 +556,6 @@ fn xml_escape(value: &str) -> String {
 
 pub(super) fn synchronize(source_root: &Path, module: &Module) -> Result<Catalog, String> {
     Catalog::synchronize(source_root, &[module])
-}
-
-pub(super) fn synchronize_modules(
-    source_root: &Path,
-    modules: &[&Module],
-) -> Result<Catalog, String> {
-    Catalog::synchronize(source_root, modules)
 }
 
 #[cfg(test)]

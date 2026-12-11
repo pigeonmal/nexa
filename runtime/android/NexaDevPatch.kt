@@ -16,12 +16,14 @@ internal class NexaDevPreparedPatch(
     val baseModule: JSONObject,
     val candidate: JSONObject,
     val presentationOnly: Boolean,
-    val functionBodiesOnly: Boolean,
+    val functionIndices: Set<Int>?,
     val screenIndices: Set<Int>?,
     val operationCount: Int,
-)
+) {
+    val functionBodiesOnly: Boolean get() = functionIndices != null
+}
 
-internal object NexaDevJsonPatch {
+internal object NexaDevProgramPatch {
     private enum class Kind { Set, Remove }
 
     private class Operation(val kind: Kind, val segments: List<String>, val value: Any?)
@@ -42,8 +44,14 @@ internal object NexaDevJsonPatch {
                 "remove" -> Kind.Remove
                 else -> return reject("operation $index has unsupported op ${operation.optString("op")}")
             }
-            val segments = parsePointer(operation.optString("path"))
-                ?: return reject("operation $index has an invalid JSON pointer")
+            val path = operation.optJSONArray("path")
+                ?: return reject("operation $index has no path")
+            val segments = ArrayList<String>(path.length())
+            for (segmentIndex in 0 until path.length()) {
+                val segment = path.opt(segmentIndex) as? String
+                    ?: return reject("operation $index has an invalid path segment")
+                segments.add(segment)
+            }
             if (segments.isEmpty()) {
                 if (kind != Kind.Set) return reject("operation $index cannot remove root module")
                 if (operations.length() > 1) return reject("operation $index cannot batch root replacement with other operations")
@@ -88,27 +96,18 @@ internal object NexaDevJsonPatch {
                 operation.segments.drop(nodePropertiesStart)
                     .any { it in NEXA_DEV_PRESENTATION_PATCH_FIELDS }
         }
-        val functionBodiesOnly = !presentationOnly && parsed.isNotEmpty() && parsed.all { operation ->
-            operation.segments.size >= 3 &&
-                operation.segments[0] == "functions" &&
-                (operation.segments[2] == "body" || operation.segments[2] == "body_actions")
-        }
-        val screenIndices: Set<Int>? = if (!presentationOnly && !functionBodiesOnly) {
-            val indices = mutableSetOf<Int>()
-            var screenScoped = true
-            for (operation in parsed) {
-                if (operation.segments.size < 2 || operation.segments[0] != "screens") {
-                    screenScoped = false
-                    break
-                }
-                val value = operation.segments[1].toIntOrNull()
-                if (value == null) {
-                    screenScoped = false
-                    break
-                }
-                indices.add(value)
+        val functionIndices = if (parsed.all { operation ->
+                operation.segments.size >= 3 &&
+                    operation.segments[0] == "functions" &&
+                    (operation.segments[2] == "body" || operation.segments[2] == "body_actions")
             }
-            indices.takeIf { screenScoped }
+        ) {
+            collectIndices(parsed, "functions") ?: return reject("invalid function index")
+        } else {
+            null
+        }
+        val screenIndices = if (!presentationOnly && functionIndices == null) {
+            collectIndices(parsed, "screens")
         } else {
             null
         }
@@ -117,10 +116,20 @@ internal object NexaDevJsonPatch {
             baseModule = base,
             candidate = candidateObject,
             presentationOnly = presentationOnly,
-            functionBodiesOnly = functionBodiesOnly,
+            functionIndices = functionIndices,
             screenIndices = screenIndices,
             operationCount = parsed.size,
         )
+    }
+
+    private fun collectIndices(operations: List<Operation>, field: String): Set<Int>? {
+        val indices = mutableSetOf<Int>()
+        for (operation in operations) {
+            if (operation.segments.firstOrNull() != field) return null
+            val index = operation.segments.getOrNull(1)?.toIntOrNull() ?: return null
+            indices.add(index)
+        }
+        return indices
     }
 
     private fun reject(reason: String): NexaDevPreparedPatch? {
@@ -137,35 +146,6 @@ internal object NexaDevJsonPatch {
         // Equal paths or a parent/child pair would make the result depend on
         // operation order and could resurrect a removed subtree.
         return true
-    }
-
-    private fun parsePointer(raw: String): List<String>? {
-        if (raw.isEmpty()) return emptyList()
-        if (raw[0] != '/') return null
-        val segments = raw.substring(1).split('/')
-        val decoded = ArrayList<String>(segments.size)
-        for (segment in segments) {
-            if (segment.isEmpty()) return null
-            val value = StringBuilder(segment.length)
-            var index = 0
-            while (index < segment.length) {
-                val character = segment[index]
-                if (character == '~') {
-                    if (index + 1 >= segment.length) return null
-                    when (segment[index + 1]) {
-                        '0' -> value.append('~')
-                        '1' -> value.append('/')
-                        else -> return null
-                    }
-                    index += 2
-                } else {
-                    value.append(character)
-                    index += 1
-                }
-            }
-            decoded.add(value.toString())
-        }
-        return decoded
     }
 
     private fun update(node: Any, operation: Operation, depth: Int): Step {

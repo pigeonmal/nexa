@@ -7,18 +7,18 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use nexa_dev_ir::{DevDeltaOperation, DevProgram, JsonPatchKind};
+use nexa_dev_ir::DevProgram;
 use nexa_dev_protocol::{
     ClientMessage, Diagnostic, EditorRequest, PROTOCOL_VERSION, ServerMessage, TargetPlatform,
-    decode_client, encode_server,
+    decode_client, encode_program_frame, encode_server,
 };
-use tungstenite::{Bytes, Message, Utf8Bytes, WebSocket, accept};
+use tungstenite::{Message, WebSocket, accept};
 
 // The blocking WebSocket read also waits on this interval before the loop can
 // observe a newly published module. Keep that delivery bound small enough for
@@ -29,22 +29,20 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 struct Client {
     target: TargetPlatform,
-    sender: Sender<Arc<ClientUpdate>>,
+    sender: SyncSender<Arc<ClientUpdate>>,
 }
 
 /// One encoded broadcast frame shared by all clients that receive the update.
 struct ClientUpdate {
-    frame: Utf8Bytes,
+    frame: Message,
     revision: Option<String>,
     is_patch: bool,
 }
 
-/// Keep the last serialized IR shape so diffing a reload does not serialize the
-/// previous full module again. The JSON and full-frame size are lazy because
-/// a disconnected dev session only needs to retain its latest typed module.
+/// The latest typed program and the last measured snapshot size. Clients
+/// that reconnect or fall behind can request a fresh snapshot at any point.
 struct PublishedModule {
-    module: DevProgram,
-    json: Option<serde_json::Value>,
+    module: Arc<DevProgram>,
     full_frame_len: Option<usize>,
 }
 
@@ -73,6 +71,7 @@ fn duration_percentile_ms(samples: &VecDeque<Duration>, fraction: f64) -> f64 {
 struct SharedState {
     modules: HashMap<TargetPlatform, PublishedModule>,
     reload_timings: HashMap<(TargetPlatform, String), ReloadTiming>,
+    reload_timing_order: VecDeque<(TargetPlatform, String)>,
     diagnostics: HashMap<TargetPlatform, Vec<Diagnostic>>,
     clients: HashMap<u64, Client>,
     performance_overlay_enabled: bool,
@@ -94,8 +93,8 @@ pub struct DevServer {
 impl DevServer {
     /// Bind an ephemeral TCP port on IPv4 loopback and start serving the given
     /// platform-specific, last-known-good modules.
-    pub fn bind(
-        modules: impl IntoIterator<Item = (TargetPlatform, DevProgram)>,
+    pub fn bind<P: Into<Arc<DevProgram>>>(
+        modules: impl IntoIterator<Item = (TargetPlatform, P)>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .map_err(|error| format!("cannot bind Nexa dev server to loopback: {error}"))?;
@@ -108,6 +107,7 @@ impl DevServer {
 
         let mut state = SharedState::default();
         for (target, module) in modules {
+            let module = module.into();
             if module.protocol_version != nexa_dev_ir::DEV_IR_FORMAT_VERSION {
                 return Err(format!(
                     "unsupported Dev IR format {}; this server supports {}",
@@ -115,22 +115,13 @@ impl DevServer {
                     nexa_dev_ir::DEV_IR_FORMAT_VERSION
                 ));
             }
-            let json = serde_json::to_value(&module.module)
-                .map_err(|error| format!("cannot cache the {target:?} dev module: {error}"))?;
-            let full_frame_len = encode_update(&ServerMessage::FullModule {
-                revision: module.revision.clone(),
-                module: Box::new(module.clone()),
-            })?
-            .frame
-            .len();
             if state
                 .modules
                 .insert(
                     target,
                     PublishedModule {
                         module,
-                        json: Some(json),
-                        full_frame_len: Some(full_frame_len),
+                        full_frame_len: None,
                     },
                 )
                 .is_some()
@@ -215,8 +206,12 @@ impl DevServer {
 
     /// Publish a newly compiled module. The update is routed only to clients
     /// connected to the matching platform; this becomes the last-good module.
-    pub fn publish_module(&self, target: TargetPlatform, module: DevProgram) -> Result<(), String> {
-        self.publish_module_inner(target, module, None)
+    pub fn publish_module(
+        &self,
+        target: TargetPlatform,
+        module: impl Into<Arc<DevProgram>>,
+    ) -> Result<(), String> {
+        self.publish_module_inner(target, module.into(), None)
     }
 
     /// Publish an update with the file-event and compilation timestamps used
@@ -224,13 +219,13 @@ impl DevServer {
     pub fn publish_module_with_timing(
         &self,
         target: TargetPlatform,
-        module: DevProgram,
+        module: impl Into<Arc<DevProgram>>,
         detected_at: Instant,
         compile_elapsed: Duration,
     ) -> Result<(), String> {
         self.publish_module_inner(
             target,
-            module,
+            module.into(),
             Some(ReloadTiming {
                 detected_at,
                 compile_elapsed,
@@ -241,7 +236,7 @@ impl DevServer {
     fn publish_module_inner(
         &self,
         target: TargetPlatform,
-        module: DevProgram,
+        module: Arc<DevProgram>,
         reload_timing: Option<ReloadTiming>,
     ) -> Result<(), String> {
         if module.protocol_version != nexa_dev_ir::DEV_IR_FORMAT_VERSION {
@@ -264,9 +259,6 @@ impl DevServer {
                 target,
                 PublishedModule {
                     module,
-                    json: None,
-                    // A disconnected update can change the module size by an
-                    // arbitrary amount. Force a full publish after reconnect.
                     full_frame_len: None,
                 },
             );
@@ -275,41 +267,45 @@ impl DevServer {
         }
 
         let revision = module.revision.clone();
-        let patch = state.modules.get(&target).and_then(|previous| {
-            previous.json.as_ref().map_or_else(
-                || nexa_dev_ir::diff(&previous.module, &module),
-                |previous_json| {
-                    nexa_dev_ir::diff_module_with_values(&previous.module, previous_json, &module)
-                },
-            )
-        });
-        // A source edit can change comments or whitespace without changing
-        // the typed module. Check the native IR before allocating a JSON tree
-        // or recursively diffing it, while preserving the last revision known
-        // to connected runtimes.
+        let patch = state
+            .modules
+            .get(&target)
+            .and_then(|previous| nexa_dev_ir::diff(&previous.module, &module));
+        // A formatting-only edit does not advance the installed revision.
+        // It can still repair a compile failure and clear the diagnostics.
         if patch.as_ref().is_some_and(|patch| {
             patch.operations.is_empty()
                 && patch.identities.is_none()
                 && patch.translations.is_none()
                 && patch.font_assets.is_none()
         }) {
+            if state.diagnostics.remove(&target).is_some() {
+                broadcast(
+                    &mut state,
+                    Some(target),
+                    ServerMessage::Diagnostics {
+                        diagnostics: Vec::new(),
+                    },
+                )?;
+            }
             return Ok(());
         }
         if let Some(reload_timing) = reload_timing {
-            state
-                .reload_timings
-                .insert((target, revision.clone()), reload_timing);
-            if state.reload_timings.len() > 128
-                && let Some(oldest_revision) = state.reload_timings.keys().next().cloned()
+            let key = (target, revision.clone());
+            if !state.reload_timings.contains_key(&key) {
+                state.reload_timing_order.push_back(key.clone());
+            }
+            state.reload_timings.insert(key, reload_timing);
+            if state.reload_timing_order.len() > 128
+                && let Some(expired) = state.reload_timing_order.pop_front()
             {
-                state.reload_timings.remove(&oldest_revision);
+                state.reload_timings.remove(&expired);
             }
         }
         let patch_message = patch
-            .as_ref()
             .map(|patch| {
                 encode_update(&ServerMessage::Patch {
-                    patch: Box::new(patch.clone()),
+                    patch: Box::new(patch),
                 })
             })
             .transpose()?;
@@ -324,48 +320,20 @@ impl DevServer {
         let patch_is_clearly_smaller = patch_message.as_ref().is_some_and(|patch| {
             previous_full_frame_len.is_some_and(|full_len| patch.frame.len() < full_len / 2)
         });
-        let patch_state_applied = if patch_is_clearly_smaller {
-            let operations = patch.as_ref().map(|patch| patch.operations.as_slice());
-            state
-                .modules
-                .get_mut(&target)
-                .and_then(|previous| previous.json.as_mut())
-                .zip(operations)
-                .is_some_and(|(json, operations)| apply_json_patch(json, operations).is_ok())
+        let (update, full_frame_len) = if patch_is_clearly_smaller {
+            (
+                patch_message.ok_or_else(|| "missing encoded Nexa dev patch".to_owned())?,
+                previous_full_frame_len,
+            )
         } else {
-            false
+            let full_update = encode_snapshot(&module)?;
+            let full_frame_len = full_update.frame.len();
+            (full_update, Some(full_frame_len))
         };
-        let (update, full_frame_len, module_json) =
-            if patch_is_clearly_smaller && patch_state_applied {
-                let previous = state
-                    .modules
-                    .get_mut(&target)
-                    .ok_or_else(|| format!("no dev session was started for {target:?}"))?;
-                (
-                    patch_message.ok_or_else(|| "missing encoded Nexa dev patch".to_owned())?,
-                    previous_full_frame_len,
-                    previous.json.take(),
-                )
-            } else {
-                if patch_is_clearly_smaller && let Some(previous) = state.modules.get_mut(&target) {
-                    // A failed cache update must not leave the old typed module
-                    // paired with a partially updated JSON view.
-                    previous.json = None;
-                }
-                let full_update = encode_update(&ServerMessage::FullModule {
-                    revision: revision.clone(),
-                    module: Box::new(module.clone()),
-                })?;
-                let full_frame_len = full_update.frame.len();
-                let module_json = serde_json::to_value(&module.module)
-                    .map_err(|error| format!("cannot cache the {target:?} dev module: {error}"))?;
-                (full_update, Some(full_frame_len), Some(module_json))
-            };
         state.modules.insert(
             target,
             PublishedModule {
                 module,
-                json: module_json,
                 full_frame_len,
             },
         );
@@ -449,21 +417,36 @@ impl Drop for DevServer {
     }
 }
 
+fn encode_snapshot(module: &DevProgram) -> Result<Arc<ClientUpdate>, String> {
+    let frame = nexa_dev_protocol::encode_snapshot(module)?;
+    Ok(Arc::new(ClientUpdate {
+        frame: Message::Binary(frame.into()),
+        revision: Some(module.revision.clone()),
+        is_patch: false,
+    }))
+}
+
 fn encode_update(message: &ServerMessage) -> Result<Arc<ClientUpdate>, String> {
     let (revision, is_patch) = match message {
         ServerMessage::FullModule { revision, .. } => (Some(revision.clone()), false),
         ServerMessage::Patch { patch } => (Some(patch.revision.clone()), true),
         _ => (None, false),
     };
-    let frame = encode_server(message)
-        .map_err(|error| format!("cannot encode Nexa dev update: {error}"))?;
-    let frame = Utf8Bytes::try_from(Bytes::from(frame))
-        .map_err(|error| format!("cannot encode Nexa dev update as UTF-8: {error}"))?;
+    let frame = encode_frame(message)?;
     Ok(Arc::new(ClientUpdate {
         frame,
         revision,
         is_patch,
     }))
+}
+
+fn encode_frame(message: &ServerMessage) -> Result<Message, String> {
+    if let Some(frame) = encode_program_frame(message)? {
+        return Ok(Message::Binary(frame.into()));
+    }
+    let frame = encode_server(message)
+        .map_err(|error| format!("cannot encode Nexa dev control message: {error}"))?;
+    Ok(Message::Text(frame.into()))
 }
 
 fn broadcast(
@@ -485,7 +468,7 @@ fn broadcast_encoded(
         if target.is_some_and(|target| target != client.target) {
             return true;
         }
-        client.sender.send(Arc::clone(&update)).is_ok()
+        client.sender.try_send(Arc::clone(&update)).is_ok()
     });
 }
 
@@ -498,7 +481,9 @@ fn serve_client(
     editor_requests: Sender<EditorRequest>,
 ) {
     let _ = stream.set_nodelay(true);
-    if stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err() {
+    if stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).is_err()
+    {
         return;
     }
     let mut websocket = match accept(stream) {
@@ -585,7 +570,9 @@ fn serve_client(
     };
     eprintln!("Nexa dev client connected for {target:?}");
 
-    let (updates_tx, updates_rx) = mpsc::channel::<Arc<ClientUpdate>>();
+    // A client that cannot consume this bounded queue reconnects and gets the
+    // latest snapshot. Publishing never waits for a slow or suspended host.
+    let (updates_tx, updates_rx) = mpsc::sync_channel::<Arc<ClientUpdate>>(8);
     let (
         module,
         diagnostics,
@@ -605,19 +592,6 @@ fn serve_client(
             let _ = websocket.close(None);
             return;
         };
-        if let Some(published) = shared.modules.get_mut(&target) {
-            if published.json.is_none() {
-                published.json = serde_json::to_value(&published.module.module).ok();
-            }
-            if published.full_frame_len.is_none() {
-                published.full_frame_len = encode_update(&ServerMessage::FullModule {
-                    revision: published.module.revision.clone(),
-                    module: Box::new(published.module.clone()),
-                })
-                .ok()
-                .map(|u| u.frame.len());
-            }
-        }
         shared.clients.insert(
             client_id,
             Client {
@@ -653,12 +627,13 @@ fn serve_client(
         unregister(&state, client_id);
         return;
     }
-    let initial = ServerMessage::FullModule {
-        revision: revision.clone(),
-        module: Box::new(module),
+    let Ok(initial) = encode_snapshot(&module) else {
+        unregister(&state, client_id);
+        return;
     };
-    let initial_sent_at = std::time::Instant::now();
-    if send(&mut websocket, &initial).is_err() {
+    remember_snapshot_size(&state, target, &revision, initial.frame.len());
+    let initial_sent_at = Instant::now();
+    if websocket.send(initial.frame.clone()).is_err() {
         unregister(&state, client_id);
         return;
     }
@@ -692,17 +667,22 @@ fn serve_client(
     let _ = websocket.get_mut().set_nodelay(true);
     let _ = websocket.get_mut().set_read_timeout(Some(READ_TIMEOUT));
 
+    let mut pending_revisions = VecDeque::with_capacity(64);
     let mut pending_patch_revisions = std::collections::HashSet::new();
     let mut pending_apply_times = HashMap::new();
     let mut pending_frame_times = HashMap::new();
     let mut recent_reload_frames = VecDeque::with_capacity(64);
+    pending_revisions.push_back(revision.clone());
     pending_apply_times.insert(revision.clone(), initial_sent_at);
     pending_frame_times.insert(revision, initial_sent_at);
     while !stopping.load(Ordering::Acquire) {
         match updates_rx.recv_timeout(READ_TIMEOUT) {
             Ok(update) => {
+                if let Some(revision) = &update.revision {
+                    pending_revisions.push_back(revision.clone());
+                }
                 let sent_at = std::time::Instant::now();
-                if websocket.send(Message::Text(update.frame.clone())).is_err() {
+                if websocket.send(update.frame.clone()).is_err() {
                     break;
                 }
                 let _ = websocket.flush();
@@ -722,6 +702,14 @@ fn serve_client(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        if pending_revisions.len() > 64
+            && let Some(expired) = pending_revisions.pop_front()
+        {
+            pending_patch_revisions.remove(&expired);
+            pending_apply_times.remove(&expired);
+            pending_frame_times.remove(&expired);
         }
 
         match websocket.read() {
@@ -800,15 +788,17 @@ fn serve_client(
                         break;
                     };
                     let revision = module.revision.clone();
-                    let message = ServerMessage::FullModule {
-                        revision: revision.clone(),
-                        module: Box::new(module),
+                    let Ok(update) = encode_snapshot(&module) else {
+                        break;
                     };
+                    remember_snapshot_size(&state, target, &revision, update.frame.len());
                     pending_patch_revisions.remove(&revision);
-                    let sent_at = std::time::Instant::now();
-                    if send(&mut websocket, &message).is_err() {
+                    let sent_at = Instant::now();
+                    if websocket.send(update.frame.clone()).is_err() {
                         break;
                     }
+                    pending_revisions.retain(|pending| pending != &revision);
+                    pending_revisions.push_back(revision.clone());
                     pending_apply_times.insert(revision.clone(), sent_at);
                     pending_frame_times.insert(revision.clone(), sent_at);
                 }
@@ -867,97 +857,24 @@ fn send<S: io::Read + io::Write>(
     websocket: &mut WebSocket<S>,
     message: &ServerMessage,
 ) -> Result<(), tungstenite::Error> {
-    let frame = encode_server(message).map_err(|error| {
+    let frame = encode_frame(message).map_err(|error| {
         tungstenite::Error::Io(io::Error::new(io::ErrorKind::InvalidData, error))
     })?;
-    websocket.send(Message::Text(frame.into()))
+    websocket.send(frame)
 }
 
-fn apply_json_patch(
-    root: &mut serde_json::Value,
-    operations: &[DevDeltaOperation],
-) -> Result<(), String> {
-    for operation in operations {
-        let value = match operation.op {
-            JsonPatchKind::Set => operation
-                .value
-                .clone()
-                .ok_or_else(|| format!("set operation has no value at {}", operation.path))?,
-            JsonPatchKind::Remove => serde_json::Value::Null,
-        };
-        if operation.path.is_empty() {
-            if matches!(operation.op, JsonPatchKind::Remove) {
-                *root = serde_json::Value::Null;
-            } else {
-                *root = value;
-            }
-            continue;
-        }
-        let segments = operation
-            .path
-            .strip_prefix('/')
-            .ok_or_else(|| format!("invalid JSON patch path {}", operation.path))?
-            .split('/')
-            .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
-            .collect::<Vec<_>>();
-        let (last, parents) = segments
-            .split_last()
-            .ok_or_else(|| format!("invalid JSON patch path {}", operation.path))?;
-        let parent = value_at_mut(root, parents)
-            .ok_or_else(|| format!("missing JSON patch parent at {}", operation.path))?;
-        match (parent, &operation.op) {
-            (serde_json::Value::Object(object), JsonPatchKind::Set) => {
-                object.insert(last.clone(), value);
-            }
-            (serde_json::Value::Array(array), JsonPatchKind::Set) => {
-                let index = last
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid array index in {}", operation.path))?;
-                if index == array.len() {
-                    array.push(value);
-                } else if let Some(slot) = array.get_mut(index) {
-                    *slot = value;
-                } else {
-                    return Err(format!(
-                        "array index is out of bounds in {}",
-                        operation.path
-                    ));
-                }
-            }
-            (serde_json::Value::Object(object), JsonPatchKind::Remove) => {
-                object.remove(last);
-            }
-            (serde_json::Value::Array(array), JsonPatchKind::Remove) => {
-                let index = last
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid array index in {}", operation.path))?;
-                if index >= array.len() {
-                    return Err(format!(
-                        "array index is out of bounds in {}",
-                        operation.path
-                    ));
-                }
-                array.remove(index);
-            }
-            _ => return Err(format!("invalid JSON patch parent at {}", operation.path)),
-        }
+fn remember_snapshot_size(
+    state: &Mutex<SharedState>,
+    target: TargetPlatform,
+    revision: &str,
+    size: usize,
+) {
+    if let Ok(mut state) = state.lock()
+        && let Some(published) = state.modules.get_mut(&target)
+        && published.module.revision == revision
+    {
+        published.full_frame_len = Some(size);
     }
-    Ok(())
-}
-
-fn value_at_mut<'a>(
-    root: &'a mut serde_json::Value,
-    segments: &[String],
-) -> Option<&'a mut serde_json::Value> {
-    let mut value = root;
-    for segment in segments {
-        value = match value {
-            serde_json::Value::Object(object) => object.get_mut(segment)?,
-            serde_json::Value::Array(array) => array.get_mut(segment.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-    }
-    Some(value)
 }
 
 fn unregister(state: &Arc<Mutex<SharedState>>, client_id: u64) {

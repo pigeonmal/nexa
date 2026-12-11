@@ -119,6 +119,8 @@ struct PluginAnalysis {
 pub struct IncrementalProjectCompiler {
     parsed_sources: HashMap<PathBuf, CachedProgram>,
     forced_source_reads: HashSet<PathBuf>,
+    native_watch_root: Option<PathBuf>,
+    dev_icon_registry: Option<std::sync::Arc<nexa_icon_font::IconRegistry>>,
     analyzers: HashMap<String, AnalyzerProcess>,
     dev_function_caches: Mutex<HashMap<Target, semantic::DevFunctionLoweringCache>>,
     last_dev_change_hints: Mutex<HashMap<Target, crate::DevChangeHint>>,
@@ -194,12 +196,39 @@ fn component_source_snippets(
 }
 
 impl IncrementalProjectCompiler {
+    /// Reuse known sources under a recursively watched root until notified
+    /// that they changed. The caller must start watching before the initial
+    /// compile and invalidate all cached sources on an event overflow.
+    pub fn use_native_source_watcher(&mut self, root: &Path) -> Result<(), String> {
+        let root = fs::canonicalize(root).map_err(|error| {
+            format!(
+                "cannot resolve watched source root {}: {error}",
+                root.display()
+            )
+        })?;
+        self.mark_all_sources_changed();
+        self.native_watch_root = Some(root);
+        Ok(())
+    }
+
+    /// The CLI calls this when a watched icon input or native host input changes.
+    pub fn invalidate_dev_icon_registry(&mut self) {
+        self.dev_icon_registry = None;
+    }
+
     /// Marks a file reported by the native watcher as changed. Its source is
     /// read on the next compile even when the filesystem timestamp and size
     /// still match the cached metadata.
     pub fn mark_source_changed(&mut self, path: impl AsRef<Path>) {
         let path = path.as_ref();
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let cached_path = self.canonical_paths.remove(path);
+        let canonical = fs::canonicalize(path)
+            .ok()
+            .or_else(|| cached_path.clone())
+            .unwrap_or_else(|| path.to_owned());
+        if let Some(previous) = cached_path {
+            self.forced_source_reads.insert(previous);
+        }
         self.forced_source_reads.insert(canonical);
     }
 
@@ -207,6 +236,8 @@ impl IncrementalProjectCompiler {
     pub fn mark_all_sources_changed(&mut self) {
         self.forced_source_reads
             .extend(self.parsed_sources.keys().cloned());
+        self.canonical_paths.clear();
+        self.dev_icon_registry = None;
     }
 
     /// Counts source files freshly parsed and reused by the last compilation
@@ -315,13 +346,28 @@ impl IncrementalProjectCompiler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         let entry_path = path.as_ref();
-        self.mark_source_changed(entry_path);
+        let use_watch = dev_runtime && self.native_watch_root.is_some();
+        if !use_watch {
+            self.mark_source_changed(entry_path);
+        }
         let project_load_started = Instant::now();
-        let custom_icons = project_icon_registry(entry_path)?;
+        let custom_icons = if use_watch {
+            match &self.dev_icon_registry {
+                Some(registry) => std::sync::Arc::clone(registry),
+                None => {
+                    let registry = std::sync::Arc::new(project_icon_registry(entry_path)?);
+                    self.dev_icon_registry = Some(std::sync::Arc::clone(&registry));
+                    registry
+                }
+            }
+        } else {
+            std::sync::Arc::new(project_icon_registry(entry_path)?)
+        };
         let mut context = ProjectLoadContext {
             active: HashSet::new(),
             loaded_paths: HashSet::new(),
             loaded: LoadedProject::default(),
+            use_watch,
             plugin_roots,
             source_overrides,
             compiler: self,
@@ -758,17 +804,18 @@ impl IncrementalProjectCompiler {
         mtime: Option<std::time::SystemTime>,
         file_size: u64,
     ) -> Result<nexa_syntax::ast::Program, CompileError> {
-        self.forced_source_reads.remove(path);
         if let Some(cached) = self.parsed_sources.get_mut(path)
             && cached.source == source
         {
             cached.mtime = mtime;
             cached.file_size = file_size;
+            self.forced_source_reads.remove(path);
             self.last_stats.reused_source_files += 1;
             return Ok(cached.program.clone());
         }
         let program = nexa_syntax::parse_program(&source)
             .map_err(|error| error.with_file(path.display().to_string()))?;
+        self.forced_source_reads.remove(path);
         self.last_stats.parsed_source_files += 1;
         self.modified_paths.insert(path.to_owned());
         self.parsed_sources.insert(
@@ -1090,6 +1137,7 @@ struct ProjectLoadContext<'a> {
     active: HashSet<PathBuf>,
     loaded_paths: HashSet<PathBuf>,
     loaded: LoadedProject,
+    use_watch: bool,
     plugin_roots: &'a HashMap<String, PathBuf>,
     source_overrides: &'a HashMap<PathBuf, String>,
     compiler: &'a mut IncrementalProjectCompiler,
@@ -1152,15 +1200,25 @@ fn load_file(
             .compiler
             .parse_source(&canonical_path, source.clone(), None, 0)?,
         None => {
+            let trusted_path = context.use_watch
+                && context
+                    .compiler
+                    .native_watch_root
+                    .as_ref()
+                    .is_some_and(|root| canonical_path.starts_with(root));
             if !context
                 .compiler
                 .forced_source_reads
                 .contains(&canonical_path)
                 && let Some(cached) = context.compiler.parsed_sources.get(&canonical_path)
-                && let Ok(metadata) = fs::metadata(&canonical_path)
-                && let Ok(mtime) = metadata.modified()
-                && cached.mtime == Some(mtime)
-                && cached.file_size == metadata.len()
+                && (trusted_path
+                    || fs::metadata(&canonical_path).is_ok_and(|metadata| {
+                        metadata
+                            .modified()
+                            .ok()
+                            .is_some_and(|mtime| cached.mtime == Some(mtime))
+                            && cached.file_size == metadata.len()
+                    }))
             {
                 context.compiler.last_stats.reused_source_files += 1;
                 cached.program.clone()

@@ -110,31 +110,13 @@ enum NexaDevPatchInstallResult: Equatable {
     case fullInstallRequired
 }
 
+private struct NexaDevNodeIdentityRecord {
+    let id: String
+    let path: [String]
+}
+
 @MainActor
 final class NexaDevStateStore: ObservableObject {
-    private static let presentationPatchFields: Set<String> = [
-        "text", "label", "placeholder", "icon", "icon_spec", "source", "tint",
-        "color", "background", "background_color", "picker_background_color",
-        "border_color", "border_width", "corner_radius", "corner_radius_bottom",
-        "padding", "padding_horizontal", "padding_vertical", "margin", "width", "height",
-        "min_width", "max_width", "min_height", "max_height", "opacity", "alignment",
-        "horizontal_arrangement", "vertical_arrangement", "font_size", "font_weight",
-        "font_family", "font_style", "font_design", "line_limit", "line_height",
-        "letter_spacing", "strikethrough", "italic", "underline", "text_alignment",
-        "scale", "scale_y", "rotation", "blur", "z_index", "shadow", "effects",
-        "offset_x", "offset_y", "accessibility_label", "style", "value",
-        "loading", "disabled", "gap", "scroll_enabled", "progress", "size", "thickness",
-        "min", "max", "step", "show_step_indicators", "track_color", "thumb_color",
-        "track_height", "thumb_size", "hit_slop", "fill", "max_length",
-        "text_color", "placeholder_color", "selected_text_color",
-        "start_color", "end_color", "hide_back_button", "back_title", "title",
-        "subtitle", "badge", "minimum", "maximum", "locale", "time_zone",
-        "is_24_hour", "enabled", "content_padding", "show_drag_indicator",
-        "allows_dismissal", "allows_background_interaction",
-        "should_dismiss_on_back_press", "scrim_color", "focused_input_offset",
-        "guard", "long_press_duration_ms", "layer_colors", "props",
-        "top", "bottom", "leading", "trailing", "x", "y", "radius", "selector",
-    ]
     var onRuntimeFailure: ((Error, String) -> Void)?
     private(set) var revision = 0
     /// Advances only when a new module revision is installed. The test-only
@@ -189,6 +171,8 @@ final class NexaDevStateStore: ObservableObject {
     private var activeNodeIdentity: String?
     private var stableIdentities: [[String: Any]] = []
     private var nodeIdentityByObject: [ObjectIdentifier: String] = [:]
+    private var identityRecordsByGroup: [[String]: [NexaDevNodeIdentityRecord]] = [:]
+    private var indexedNodesByGroup: [[String]: [ObjectIdentifier]] = [:]
     private var stateCommandRevisions: [String: Int] = [:]
 
     func stableNodeIdentity(for rawNode: Any, scope: String, fallback: String) -> String {
@@ -210,11 +194,10 @@ final class NexaDevStateStore: ObservableObject {
     private static func value(at path: [String], in root: Any) -> Any? {
         var value = root
         for segment in path {
-            if let array = value as? [Any] {
-                guard let index = Int(segment), array.indices.contains(index) else { return nil }
-                value = array[index]
-            } else if let object = value as? [String: Any], let next = object[segment] {
-                value = next
+            if let array = value as? NSArray {
+                guard let index = Int(segment), index >= 0, index < array.count
+                else { return nil }
+                value = array.object(at: index)
             } else if let object = value as? NSDictionary, let next = object.object(forKey: segment) {
                 value = next
             } else {
@@ -224,34 +207,76 @@ final class NexaDevStateStore: ObservableObject {
         return value
     }
 
-    private static func nodeIdentityIndex(
-        module: [String: Any],
-        identities: [[String: Any]]
-    ) -> [ObjectIdentifier: String]? {
-        var result: [ObjectIdentifier: String] = [:]
-        var expectedCount = 0
-        for identity in identities where identity[NexaDevKeys.kind] as? String == "node" {
-            expectedCount += 1
-            guard let stableID = identity[NexaDevKeys.id] as? String,
-                  let path = identity[NexaDevKeys.path] as? [String],
-                  let rawNode = value(at: path, in: module),
-                  rawNode is NSDictionary || rawNode is [String: Any]
-            else { return nil }
-            result[ObjectIdentifier(rawNode as AnyObject)] = stableID
-        }
-        return result.count == expectedCount ? result : nil
-    }
-
     private func installNodeIdentityIndex(module: [String: Any], identities: [[String: Any]]) {
         stableIdentities = identities
-        if let index = Self.nodeIdentityIndex(module: module, identities: identities) {
-            nodeIdentityByObject = index
-        } else {
-            nodeIdentityByObject.removeAll(keepingCapacity: true)
-            if identities.contains(where: { $0[NexaDevKeys.kind] as? String == "node" }) {
-                NSLog("Nexa DevRuntime could not resolve stable node paths; using positional identities")
+        identityRecordsByGroup.removeAll(keepingCapacity: true)
+        indexedNodesByGroup.removeAll(keepingCapacity: true)
+        nodeIdentityByObject.removeAll(keepingCapacity: true)
+        for identity in identities where identity[NexaDevKeys.kind] as? String == "node" {
+            guard let id = identity[NexaDevKeys.id] as? String,
+                  let path = identity[NexaDevKeys.path] as? [String],
+                  path.count >= 2 else { continue }
+            let group = Array(path.prefix(2))
+            identityRecordsByGroup[group, default: []].append(NexaDevNodeIdentityRecord(id: id, path: path))
+        }
+        let groups = Set(identityRecordsByGroup.keys)
+        if !refreshNodeIdentityGroups(groups, in: module) {
+            NSLog("Nexa DevRuntime could not resolve stable node paths; using positional identities")
+        }
+    }
+
+    private func refreshNodeIdentityGroups(
+        _ groups: Set<[String]>,
+        in module: [String: Any]
+    ) -> Bool {
+        var replacements: [[String]: [ObjectIdentifier: String]] = [:]
+        for group in groups {
+            guard let records = identityRecordsByGroup[group] else { continue }
+            var entries = [ObjectIdentifier: String](minimumCapacity: records.count)
+            for record in records {
+                guard let node = Self.value(at: record.path, in: module) as? NSDictionary
+                else { return false }
+                entries[ObjectIdentifier(node)] = record.id
+            }
+            guard entries.count == records.count else { return false }
+            replacements[group] = entries
+        }
+        for (group, entries) in replacements {
+            for object in indexedNodesByGroup[group] ?? [] {
+                nodeIdentityByObject.removeValue(forKey: object)
+            }
+            indexedNodesByGroup[group] = Array(entries.keys)
+            for (object, identity) in entries {
+                nodeIdentityByObject[object] = identity
             }
         }
+        return true
+    }
+
+    private func updatePatchedNodeIdentities(
+        in module: [String: Any],
+        operations: [[String: Any]],
+        identities: [[String: Any]]?
+    ) -> Bool {
+        if let identities {
+            installNodeIdentityIndex(module: module, identities: identities)
+            return true
+        }
+        var groups = Set<[String]>()
+        for operation in operations {
+            guard let path = operation["path"] as? [String], let field = path.first else { return false }
+            switch field {
+            case "body", "screens", "components", "widgets":
+                if path.count == 1 {
+                    groups.formUnion(identityRecordsByGroup.keys.filter { $0.first == field })
+                } else {
+                    groups.insert(Array(path.prefix(2)))
+                }
+            default:
+                break
+            }
+        }
+        return refreshNodeIdentityGroups(groups, in: module)
     }
 
     func revisionObserver(for scope: String) -> NexaDevScopeRevision {
@@ -669,21 +694,29 @@ final class NexaDevStateStore: ObservableObject {
         operations: [[String: Any]],
         identities: [[String: Any]]? = nil
     ) -> NexaDevPatchInstallResult {
-        let nextIdentities = identities ?? stableIdentities
+        guard updatePatchedNodeIdentities(in: module, operations: operations, identities: identities)
+        else { return .fullInstallRequired }
         if operations.isEmpty || isPresentationPatch(operations) {
             clearExpressionPrograms()
             currentModule = module
-            installNodeIdentityIndex(module: module, identities: nextIdentities)
             moduleGeneration += 1
+            if let affectedScreens = screenScopedIndices(operations),
+               let screens = module["screens"] as? NSArray {
+                for index in affectedScreens where index >= 0 && index < screens.count {
+                    if let screen = screens.object(at: index) as? NSDictionary,
+                       let name = screen["name"] as? String {
+                        invalidateScreenScopes(named: name)
+                    }
+                }
+                return .screenOnly
+            }
             return .render
         }
         if isFunctionBodyPatch(operations) {
             if !installPatchedFunctions(module, operations: operations) {
                 installFunctionRegistry(module)
             }
-            clearExpressionPrograms()
             currentModule = module
-            installNodeIdentityIndex(module: module, identities: nextIdentities)
             moduleGeneration += 1
             return .functionsOnly
         }
@@ -691,7 +724,6 @@ final class NexaDevStateStore: ObservableObject {
             installPatchedScreens(module, screenIndices: affectedScreens)
             clearExpressionPrograms()
             currentModule = module
-            installNodeIdentityIndex(module: module, identities: nextIdentities)
             moduleGeneration += 1
             return .screenOnly
         }
@@ -705,8 +737,8 @@ final class NexaDevStateStore: ObservableObject {
     ) -> Bool {
         guard let declarations = module["functions"] as? [[String: Any]] else { return false }
         for operation in operations {
-            let segments = pointerSegments(operation["path"] as? String ?? "")
-            guard segments.count >= 3,
+            guard let segments = operation["path"] as? [String],
+                  segments.count >= 3,
                   segments[0] == "functions",
                   (segments[2] == "body" || segments[2] == "body_actions"),
                   let index = Int(segments[1]), declarations.indices.contains(index),
@@ -720,17 +752,9 @@ final class NexaDevStateStore: ObservableObject {
         return true
     }
 
-    private func pointerSegments(_ path: String) -> [String] {
-        guard path.hasPrefix("/") else { return [] }
-        return path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-            .map { String($0).replacingOccurrences(of: "~1", with: "/")
-                .replacingOccurrences(of: "~0", with: "~") }
-    }
-
     private func isPresentationPatch(_ operations: [[String: Any]]) -> Bool {
         for operation in operations {
-            guard let path = operation["path"] as? String else { return false }
-            let segments = pointerSegments(path)
+            guard let segments = operation["path"] as? [String] else { return false }
             let bodyIndex: Int
             switch segments.first {
             case "body": bodyIndex = 0
@@ -741,7 +765,7 @@ final class NexaDevStateStore: ObservableObject {
             let nodePropertiesStart = bodyIndex + 3
             guard segments.count >= bodyIndex + 4,
                   segments.dropFirst(nodePropertiesStart).contains(where: {
-                      Self.presentationPatchFields.contains($0)
+                      nexaDevPresentationPatchFields.contains($0)
                   })
             else { return false }
         }
@@ -751,8 +775,7 @@ final class NexaDevStateStore: ObservableObject {
     private func isFunctionBodyPatch(_ operations: [[String: Any]]) -> Bool {
         guard !operations.isEmpty else { return false }
         return operations.allSatisfy { operation in
-            guard let path = operation["path"] as? String else { return false }
-            let segments = pointerSegments(path)
+            guard let segments = operation["path"] as? [String] else { return false }
             return segments.count >= 3 && segments[0] == "functions"
                 && (segments[2] == "body" || segments[2] == "body_actions")
         }
@@ -762,8 +785,7 @@ final class NexaDevStateStore: ObservableObject {
         guard !operations.isEmpty else { return nil }
         var indices = Set<Int>()
         for operation in operations {
-            guard let path = operation["path"] as? String else { return nil }
-            let segments = pointerSegments(path)
+            guard let segments = operation["path"] as? [String] else { return nil }
             guard segments.count >= 2, segments[0] == "screens",
                   let index = Int(segments[1])
             else { return nil }

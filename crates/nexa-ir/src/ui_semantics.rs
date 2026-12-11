@@ -1210,9 +1210,133 @@ impl_kind_descriptor!(
     BinaryOperationKind
 );
 
+// Wire fields whose value may change without replacing a mounted UI scope.
+const PRESENTATION_PATCH_FIELDS: &[&str] = &[
+    "text",
+    "label",
+    "placeholder",
+    "icon",
+    "icon_spec",
+    "source",
+    "tint",
+    "color",
+    "background",
+    "background_color",
+    "picker_background_color",
+    "border_color",
+    "border_width",
+    "corner_radius",
+    "corner_radius_bottom",
+    "padding",
+    "padding_horizontal",
+    "padding_vertical",
+    "margin",
+    "width",
+    "height",
+    "min_width",
+    "max_width",
+    "min_height",
+    "max_height",
+    "opacity",
+    "alignment",
+    "horizontal_arrangement",
+    "vertical_arrangement",
+    "font_size",
+    "font_weight",
+    "font_family",
+    "font_style",
+    "font_design",
+    "line_limit",
+    "line_height",
+    "letter_spacing",
+    "strikethrough",
+    "italic",
+    "underline",
+    "text_alignment",
+    "scale",
+    "scale_y",
+    "rotation",
+    "blur",
+    "z_index",
+    "shadow",
+    "effects",
+    "offset_x",
+    "offset_y",
+    "accessibility_label",
+    "style",
+    "value",
+    "loading",
+    "disabled",
+    "gap",
+    "scroll_enabled",
+    "progress",
+    "size",
+    "thickness",
+    "min",
+    "max",
+    "step",
+    "show_step_indicators",
+    "track_color",
+    "thumb_color",
+    "track_height",
+    "thumb_size",
+    "hit_slop",
+    "fill",
+    "max_length",
+    "text_color",
+    "placeholder_color",
+    "selected_text_color",
+    "start_color",
+    "end_color",
+    "hide_back_button",
+    "back_title",
+    "title",
+    "subtitle",
+    "badge",
+    "minimum",
+    "maximum",
+    "locale",
+    "time_zone",
+    "is_24_hour",
+    "enabled",
+    "content_padding",
+    "show_drag_indicator",
+    "allows_dismissal",
+    "allows_background_interaction",
+    "should_dismiss_on_back_press",
+    "scrim_color",
+    "focused_input_offset",
+    "guard",
+    "long_press_duration_ms",
+    "layer_colors",
+    "props",
+    "top",
+    "bottom",
+    "leading",
+    "trailing",
+    "x",
+    "y",
+    "radius",
+    "selector",
+];
+
+fn render_presentation_patch_fields(output: &mut String) {
+    for chunk in PRESENTATION_PATCH_FIELDS.chunks(5) {
+        output.push_str("    ");
+        for field in chunk {
+            output.push('"');
+            output.push_str(field);
+            output.push_str("\", ");
+        }
+        output.push('\n');
+    }
+}
+
 /// Generates the static Swift kind tables consumed by the iOS DevRuntime.
 pub fn render_swift_kind_catalogs() -> String {
-    let mut output = String::new();
+    let mut output = String::from("let nexaDevPresentationPatchFields: Set<String> = [\n");
+    render_presentation_patch_fields(&mut output);
+    output.push_str("]\n\n");
     output.push_str(&render_swift_property_catalog(
         "NexaDevShapeProperty",
         SHAPE_PROPERTIES,
@@ -1268,7 +1392,9 @@ pub fn render_swift_kind_catalogs() -> String {
 
 /// Generates the static Kotlin kind tables consumed by the Android DevRuntime.
 pub fn render_kotlin_kind_catalogs() -> String {
-    let mut output = String::new();
+    let mut output = String::from("internal val NEXA_DEV_PRESENTATION_PATCH_FIELDS = setOf(\n");
+    render_presentation_patch_fields(&mut output);
+    output.push_str(")\n\n");
     output.push_str(&render_kotlin_property_catalog(
         "NexaDevShapeProperty",
         SHAPE_PROPERTIES,

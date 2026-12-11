@@ -590,14 +590,20 @@ fn optional_generic_compound_values_generate_aot_and_dev_codecs() {
     )
     .expect("generate both Dev hosts for a nullable generic plugin argument");
 
-    let swift =
-        nexa_testkit::TestProject::collect_sources_in(&output.join("ios/OptionalCodec"), "swift")
-            .into_iter()
-            .map(|path| fs::read_to_string(path).expect("read generated Swift source"))
-            .collect::<Vec<_>>()
-            .join("\n");
+    let aot_output = project.path().join("aot");
+    nexa_cli::generate_project(&entry, "all", &aot_output, "OptionalCodec")
+        .expect("generate matching Swift and Compose AOT hosts");
+
+    let swift = nexa_testkit::TestProject::collect_sources_in(
+        &aot_output.join("ios/OptionalCodec"),
+        "swift",
+    )
+    .into_iter()
+    .map(|path| fs::read_to_string(path).expect("read generated Swift source"))
+    .collect::<Vec<_>>()
+    .join("\n");
     let kotlin = nexa_testkit::TestProject::collect_sources_in(
-        &output.join("android/app/src/main/java"),
+        &aot_output.join("android/app/src/main/java"),
         "kt",
     )
     .into_iter()

@@ -10,7 +10,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -22,6 +25,7 @@ use nexa_ir::{Module, TextFontStyle, system_icons::SHARED_ICONS};
 use crate::{cache, config, config::ProjectConfig};
 
 mod assets;
+mod dev_catalog;
 mod file_ops;
 pub mod plan;
 use self::plan::ProjectPlan;
@@ -609,14 +613,58 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
     Ok(())
 }
 
+pub(crate) type DevTargetProgram = (
+    nexa_dev_protocol::TargetPlatform,
+    Arc<nexa_dev_ir::DevProgram>,
+);
+
+#[derive(Default)]
+pub(crate) struct DevProjectCompiler {
+    pub(crate) sources: nexa_compiler::IncrementalProjectCompiler,
+    translations: Option<localization::DevTranslations>,
+    catalog_sync: Option<dev_catalog::DevCatalogSync>,
+    previous_programs: HashMap<nexa_dev_protocol::TargetPlatform, Arc<nexa_dev_ir::DevProgram>>,
+    icon_fonts: Option<BTreeMap<String, Vec<u8>>>,
+}
+
+impl DevProjectCompiler {
+    pub(crate) fn invalidate_icon_assets(&mut self) {
+        self.sources.invalidate_dev_icon_registry();
+        self.icon_fonts = None;
+    }
+
+    pub(crate) fn catalog_changed(&mut self, path: &Path) -> Result<bool, String> {
+        let translations = localization::read_dev_translations(path)?;
+        if self.translations.as_ref() == Some(&translations) {
+            return Ok(false);
+        }
+        self.translations = Some(translations);
+        Ok(true)
+    }
+
+    pub(crate) fn synchronize_dev_catalog(
+        &mut self,
+        root: &Path,
+        modules: Vec<DevTargetProgram>,
+    ) -> Result<(), String> {
+        if self.catalog_sync.is_none() {
+            self.catalog_sync = Some(dev_catalog::DevCatalogSync::start(root.to_owned())?);
+        }
+        if let Some(sync) = &self.catalog_sync {
+            sync.synchronize(modules);
+        }
+        Ok(())
+    }
+}
+
 /// Compile the current project into the serializable representation consumed
 /// by Nexa's debug development server. Release generation never calls this.
 pub(crate) fn compile_dev_modules_with_compiler(
     entry: &Path,
     platform: &str,
     plugin_roots: &HashMap<String, PathBuf>,
-    compiler: &mut nexa_compiler::IncrementalProjectCompiler,
-) -> Result<Vec<(nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevProgram)>, String> {
+    compiler: &mut DevProjectCompiler,
+) -> Result<Vec<DevTargetProgram>, String> {
     let targets: &[Target] = match platform {
         "ios" => &[Target::Swift],
         "android" => &[Target::Kotlin],
@@ -626,6 +674,7 @@ pub(crate) fn compile_dev_modules_with_compiler(
     let project_root = entry.parent().unwrap_or_else(|| Path::new("."));
     let compile_started = Instant::now();
     let compilations = compiler
+        .sources
         .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
             entry,
             targets,
@@ -634,12 +683,14 @@ pub(crate) fn compile_dev_modules_with_compiler(
         .map_err(|error| error.to_string())?;
     let compile_elapsed = compile_started.elapsed();
     let localization_started = Instant::now();
-    let translation_modules = compilations
-        .iter()
-        .map(|compilation| &compilation.module)
-        .collect::<Vec<_>>();
-    let translations = localization::synchronize_modules(project_root, &translation_modules)?;
-    let dev_translations = translations.dev_translations();
+    if compiler.translations.is_none() {
+        let entries = compilations
+            .iter()
+            .map(|compilation| nexa_ir::localization::extract(&compilation.module));
+        let translations = localization::Catalog::synchronize_entries(project_root, entries)?;
+        compiler.translations = Some(translations.dev_translations());
+    }
+    let dev_translations = compiler.translations.clone().unwrap_or_default();
     let localization_elapsed = localization_started.elapsed();
     // Dev revisions guard patch application; stable state identity is carried
     // separately. Do not content-hash source and plugin trees on every edit.
@@ -664,17 +715,18 @@ pub(crate) fn compile_dev_modules_with_compiler(
                 Target::All => unreachable!("dev compiler targets are concrete"),
             };
             let revision = format!("{cache_target}-{generation}");
-            let change_hint = compiler.last_dev_change_hint(target).map(|hint| {
+            let change_hint = compiler.sources.last_dev_change_hint(target).map(|hint| {
                 nexa_dev_ir::DevModuleChangeHint {
                     unchanged_function_indices: hint.unchanged_function_indices,
                     unchanged_screen_indices: hint.unchanged_screen_indices,
                 }
             });
-            (platform, compilation, revision, change_hint)
+            let previous = compiler.previous_programs.get(&platform).map(Arc::as_ref);
+            (platform, compilation, revision, change_hint, previous)
         })
         .collect::<Vec<_>>();
     let result = if prepared.len() == 1 {
-        let (platform, compilation, revision, change_hint) =
+        let (platform, compilation, revision, change_hint, previous) =
             prepared.into_iter().next().ok_or("missing Dev IR target")?;
         Ok(vec![lower_dev_compilation(
             platform,
@@ -682,12 +734,13 @@ pub(crate) fn compile_dev_modules_with_compiler(
             revision,
             dev_translations,
             change_hint,
+            previous,
         )])
     } else {
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(prepared.len());
             let mut first_error = None;
-            for (platform, compilation, revision, change_hint) in prepared {
+            for (platform, compilation, revision, change_hint, previous) in prepared {
                 let translations = dev_translations.clone();
                 let worker_name = format!("nexa-dev-ir-{platform:?}");
                 let worker = std::thread::Builder::new()
@@ -700,6 +753,7 @@ pub(crate) fn compile_dev_modules_with_compiler(
                             revision,
                             translations,
                             change_hint,
+                            previous,
                         )
                     });
                 match worker {
@@ -735,11 +789,22 @@ pub(crate) fn compile_dev_modules_with_compiler(
         localization_elapsed.as_millis(),
         dev_ir_elapsed.as_millis(),
     );
-    let mut modules = result?;
-    let icon_fonts = dev_icon_font_assets(project_root)?;
-    for (_, module) in &mut modules {
-        module.font_assets = icon_fonts.clone();
+    if compiler.icon_fonts.is_none() {
+        compiler.icon_fonts = Some(dev_icon_font_assets(project_root)?);
     }
+    let modules = result?
+        .into_iter()
+        .map(|(target, mut module)| {
+            if let Some(icon_fonts) = &compiler.icon_fonts {
+                module.font_assets.clone_from(icon_fonts);
+            }
+            let module = Arc::new(module);
+            compiler
+                .previous_programs
+                .insert(target, Arc::clone(&module));
+            (target, module)
+        })
+        .collect();
     Ok(modules)
 }
 
@@ -763,14 +828,16 @@ fn lower_dev_compilation(
     revision: String,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     change_hint: Option<nexa_dev_ir::DevModuleChangeHint>,
+    previous: Option<&nexa_dev_ir::DevProgram>,
 ) -> (nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevProgram) {
     (
         platform,
-        nexa_dev_ir::lower_owned_with_change_hint(
+        nexa_dev_ir::lower_incremental(
             compilation.module,
             revision,
             translations,
             change_hint,
+            previous,
         ),
     )
 }
@@ -907,6 +974,10 @@ const IOS_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
         include_str!("../../../runtime/ios/NexaDevSchema.swift"),
     ),
     (
+        "NexaDevProgramFrame.swift",
+        include_str!("../../../runtime/ios/NexaDevProgramFrame.swift"),
+    ),
+    (
         "NexaDevProtocol.swift",
         include_str!("../../../runtime/ios/NexaDevProtocol.swift"),
     ),
@@ -963,6 +1034,10 @@ const ANDROID_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaDevSchema.kt",
         include_str!("../../../runtime/android/NexaDevSchema.kt"),
+    ),
+    (
+        "NexaDevProgramFrame.kt",
+        include_str!("../../../runtime/android/NexaDevProgramFrame.kt"),
     ),
     (
         "NexaDevProtocol.kt",

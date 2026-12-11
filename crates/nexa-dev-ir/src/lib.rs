@@ -5,7 +5,10 @@
 //! connected native development renderer can replace the complete module and
 //! preserve compatible values across later revisions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use nexa_ir::walk::IrFolder;
 use nexa_ir::{Action, Expr, Function, Module, Node, State, walk};
@@ -36,7 +39,9 @@ pub struct DevProgram {
     pub protocol_version: u16,
     pub revision: String,
     pub module: Module,
-    pub identities: Vec<StableIdentity>,
+    pub identities: Arc<[StableIdentity]>,
+    #[serde(skip)]
+    identity_section_sizes: Vec<usize>,
     #[serde(default)]
     pub translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     /// Versioned icon fonts delivered to DevRuntime so SVG edits can refresh
@@ -57,7 +62,7 @@ pub struct DevModuleChangeHint {
     pub unchanged_screen_indices: Vec<usize>,
 }
 
-/// A set of path-level edits to a DevModule's typed `Module` JSON.
+/// A set of edits to individual values in a development program.
 /// The native runtime applies these only when it already has `base_revision`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DevDelta {
@@ -66,7 +71,7 @@ pub struct DevDelta {
     pub revision: String,
     pub operations: Vec<DevDeltaOperation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub identities: Option<Vec<StableIdentity>>,
+    pub identities: Option<Arc<[StableIdentity]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub translations: Option<BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,9 +81,8 @@ pub struct DevDelta {
 /// Compatibility name retained for existing server integrations.
 pub type DevModulePatch = DevDelta;
 
-/// One operation in the JSON-pointer subset used for development module
-/// patches. Array entries are updated by index only when their array shape is
-/// unchanged; structural changes replace the containing array.
+/// One operation on the given sequence of fields or array indices.
+/// Structural changes replace the containing array.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DevDeltaOperationKind {
@@ -92,72 +96,29 @@ pub type JsonPatchKind = DevDeltaOperationKind;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DevDeltaOperation {
     pub op: DevDeltaOperationKind,
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_patch_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub value: Option<serde_json::Value>,
+}
+
+fn present_patch_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 /// Compatibility name retained for existing patch helpers.
 pub type JsonPatchOperation = DevDeltaOperation;
 
-/// Build a deterministic patch between compatible Dev IR protocol versions.
-/// Object values and same-length arrays are diffed recursively. An array whose
-/// length changes is replaced as one unit to avoid shifting positional paths.
+/// Compare typed values first and serialize only the changed declarations.
 pub fn diff(previous: &DevProgram, next: &DevProgram) -> Option<DevDelta> {
     if previous.protocol_version != next.protocol_version
         || next.protocol_version != DEV_IR_FORMAT_VERSION
         || previous.revision == next.revision
-    {
-        return None;
-    }
-    let previous_fields = serde_json::to_value(&previous.module).ok()?;
-    let next_fields = serde_json::to_value(&next.module).ok()?;
-    diff_with_module_values(previous, &previous_fields, next, &next_fields)
-}
-
-/// Build a deterministic patch from cached JSON representations of two Dev IR
-/// modules. DevServer uses this to reuse the previous serialized shape instead
-/// of serializing the last-good module on every hot reload.
-pub fn diff_with_module_values(
-    previous: &DevProgram,
-    previous_fields: &serde_json::Value,
-    next: &DevProgram,
-    next_fields: &serde_json::Value,
-) -> Option<DevDelta> {
-    if previous.protocol_version != next.protocol_version
-        || next.protocol_version != DEV_IR_FORMAT_VERSION
-        || previous.revision == next.revision
-        || !previous_fields.is_object()
-        || !next_fields.is_object()
-    {
-        return None;
-    }
-    let mut operations = Vec::new();
-    diff_json(previous_fields, next_fields, "", &mut operations);
-    Some(DevDelta {
-        protocol_version: next.protocol_version,
-        base_revision: previous.revision.clone(),
-        revision: next.revision.clone(),
-        operations,
-        identities: (previous.identities != next.identities).then(|| next.identities.clone()),
-        translations: (previous.translations != next.translations)
-            .then(|| next.translations.clone()),
-        font_assets: (previous.font_assets != next.font_assets).then(|| next.font_assets.clone()),
-    })
-}
-
-/// Diff a new typed module against a cached JSON view of the previous module.
-/// The typed equality checks avoid serializing unchanged module sections; only
-/// changed declaration entries are converted to JSON for patch generation.
-pub fn diff_module_with_values(
-    previous: &DevProgram,
-    previous_fields: &serde_json::Value,
-    next: &DevProgram,
-) -> Option<DevDelta> {
-    if previous.protocol_version != next.protocol_version
-        || next.protocol_version != DEV_IR_FORMAT_VERSION
-        || previous.revision == next.revision
-        || !previous_fields.is_object()
     {
         return None;
     }
@@ -168,21 +129,7 @@ pub fn diff_module_with_values(
             diff_slice(
                 &previous.module.$field,
                 &next.module.$field,
-                previous_fields.get(stringify!($field))?,
                 stringify!($field),
-                None,
-                &mut operations,
-            )?;
-        };
-    }
-    macro_rules! diff_hint_vec {
-        ($field:ident, $hint:ident) => {
-            diff_slice(
-                &previous.module.$field,
-                &next.module.$field,
-                previous_fields.get(stringify!($field))?,
-                stringify!($field),
-                next.change_hint.as_ref().map(|hint| hint.$hint.as_slice()),
                 &mut operations,
             )?;
         };
@@ -192,7 +139,6 @@ pub fn diff_module_with_values(
             diff_field(
                 &previous.module.$field,
                 &next.module.$field,
-                previous_fields.get(stringify!($field))?,
                 stringify!($field),
                 &mut operations,
             )?;
@@ -204,11 +150,11 @@ pub fn diff_module_with_values(
     diff_vec!(plugin_assets);
     diff_vec!(enums);
     diff_vec!(structs);
-    diff_hint_vec!(functions, unchanged_function_indices);
+    diff_vec!(functions);
     diff_vec!(background_tasks);
     diff_vec!(states);
     diff_vec!(globals);
-    diff_hint_vec!(screens, unchanged_screen_indices);
+    diff_vec!(screens);
     diff_vec!(widgets);
     diff_vec!(components);
     diff_vec!(body);
@@ -228,7 +174,9 @@ pub fn diff_module_with_values(
         base_revision: previous.revision.clone(),
         revision: next.revision.clone(),
         operations,
-        identities: (previous.identities != next.identities).then(|| next.identities.clone()),
+        identities: (!Arc::ptr_eq(&previous.identities, &next.identities)
+            && previous.identities != next.identities)
+            .then(|| Arc::clone(&next.identities)),
         translations: (previous.translations != next.translations)
             .then(|| next.translations.clone()),
         font_assets,
@@ -238,69 +186,53 @@ pub fn diff_module_with_values(
 fn diff_field<T: PartialEq + Serialize>(
     previous: &T,
     next: &T,
-    previous_json: &serde_json::Value,
     field: &str,
     operations: &mut Vec<DevDeltaOperation>,
 ) -> Option<()> {
-    if previous == next {
-        return Some(());
+    if previous != next {
+        diff_values(previous, next, vec![field.to_owned()], operations)?;
     }
-    let next_json = serde_json::to_value(next).ok()?;
-    diff_json(previous_json, &next_json, &format!("/{field}"), operations);
     Some(())
 }
 
 fn diff_slice<T: PartialEq + Serialize>(
     previous: &[T],
     next: &[T],
-    previous_json: &serde_json::Value,
     field: &str,
-    known_unchanged_indices: Option<&[usize]>,
     operations: &mut Vec<DevDeltaOperation>,
 ) -> Option<()> {
-    if known_unchanged_indices.is_none() && previous == next {
-        return Some(());
+    if previous.len() != next.len() {
+        return diff_values(&previous, &next, vec![field.to_owned()], operations);
     }
-    let previous_array = previous_json.as_array()?;
-    let path = format!("/{field}");
-    if previous.len() != next.len() || previous_array.len() != previous.len() {
-        let next_json = serde_json::to_value(next).ok()?;
-        diff_json(previous_json, &next_json, &path, operations);
-        return Some(());
-    }
-    if known_unchanged_indices.is_some_and(|indices| {
-        indices.len() == previous.len()
-            && indices
-                .iter()
-                .copied()
-                .enumerate()
-                .all(|(expected, actual)| expected == actual)
-    }) {
-        return Some(());
-    }
-    for (index, (previous_item, next_item)) in previous.iter().zip(next).enumerate() {
-        if known_unchanged_indices.is_some_and(|indices| indices.binary_search(&index).is_ok()) {
-            continue;
+    for (index, (previous, next)) in previous.iter().zip(next).enumerate() {
+        if previous != next {
+            diff_values(
+                previous,
+                next,
+                vec![field.to_owned(), index.to_string()],
+                operations,
+            )?;
         }
-        if previous_item == next_item {
-            continue;
-        }
-        let previous_item_json = previous_array.get(index)?;
-        let next_item_json = serde_json::to_value(next_item).ok()?;
-        diff_json(
-            previous_item_json,
-            &next_item_json,
-            &format!("{path}/{index}"),
-            operations,
-        );
     }
     Some(())
 }
 
-fn diff_json(
+fn diff_values<T: Serialize>(
+    previous: &T,
+    next: &T,
+    mut path: Vec<String>,
+    operations: &mut Vec<DevDeltaOperation>,
+) -> Option<()> {
+    let previous = serde_json::to_value(previous).ok()?;
+    let next = serde_json::to_value(next).ok()?;
+    diff_values_at_path(&previous, &next, &mut path, operations);
+    Some(())
+}
+
+fn diff_values_at_path(
     previous: &serde_json::Value,
     next: &serde_json::Value,
-    path: &str,
+    path: &mut Vec<String>,
     operations: &mut Vec<DevDeltaOperation>,
 ) {
     if previous == next {
@@ -309,51 +241,45 @@ fn diff_json(
     match (previous, next) {
         (serde_json::Value::Object(previous), serde_json::Value::Object(next)) => {
             for name in previous.keys().filter(|name| !next.contains_key(*name)) {
+                path.push(name.clone());
                 operations.push(DevDeltaOperation {
-                    op: JsonPatchKind::Remove,
-                    path: format!("{path}/{}", escape_pointer_segment(name)),
+                    op: DevDeltaOperationKind::Remove,
+                    path: path.clone(),
                     value: None,
                 });
+                path.pop();
             }
             for (name, next_value) in next {
-                let next_path = format!("{path}/{}", escape_pointer_segment(name));
+                path.push(name.clone());
                 if let Some(previous_value) = previous.get(name) {
-                    diff_json(previous_value, next_value, &next_path, operations);
+                    diff_values_at_path(previous_value, next_value, path, operations);
                 } else {
                     operations.push(DevDeltaOperation {
-                        op: JsonPatchKind::Set,
-                        path: next_path,
+                        op: DevDeltaOperationKind::Set,
+                        path: path.clone(),
                         value: Some(next_value.clone()),
                     });
                 }
+                path.pop();
             }
         }
         (serde_json::Value::Array(previous), serde_json::Value::Array(next))
             if previous.len() == next.len() =>
         {
             for (index, (previous_value, next_value)) in previous.iter().zip(next).enumerate() {
-                diff_json(
-                    previous_value,
-                    next_value,
-                    &format!("{path}/{index}"),
-                    operations,
-                );
+                if previous_value != next_value {
+                    path.push(index.to_string());
+                    diff_values_at_path(previous_value, next_value, path, operations);
+                    path.pop();
+                }
             }
         }
         _ => operations.push(DevDeltaOperation {
-            op: JsonPatchKind::Set,
-            path: path.to_owned(),
+            op: DevDeltaOperationKind::Set,
+            path: path.clone(),
             value: Some(next.clone()),
         }),
     }
-}
-
-fn escape_pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
-}
-
-pub fn unescape_pointer_segment(segment: &str) -> String {
-    segment.replace("~1", "/").replace("~0", "~")
 }
 
 /// Applies a `DevDelta` to a JSON representation of its retained program.
@@ -374,35 +300,22 @@ pub fn apply_operation(root: &mut serde_json::Value, op: &DevDeltaOperation) -> 
         return Err("invalid root operation".to_string());
     }
 
-    if !op.path.starts_with('/') {
-        return Err(format!("JSON pointer must start with '/': {}", op.path));
-    }
-
-    let tokens: Vec<String> = op.path[1..]
-        .split('/')
-        .map(unescape_pointer_segment)
-        .collect();
-
-    if tokens.is_empty() {
-        return Err("empty tokens in pointer".to_string());
-    }
-
-    let (parent_tokens, last_token) = tokens.split_at(tokens.len() - 1);
+    let (parent_tokens, last_token) = op.path.split_at(op.path.len() - 1);
     let mut current = root;
     for token in parent_tokens {
         match current {
             serde_json::Value::Object(map) => {
                 current = map
                     .get_mut(token)
-                    .ok_or_else(|| format!("path segment not found: {} in {}", token, op.path))?;
+                    .ok_or_else(|| format!("path segment not found: {} in {:?}", token, op.path))?;
             }
             serde_json::Value::Array(arr) => {
                 let idx: usize = token
                     .parse()
-                    .map_err(|_| format!("invalid array index {} in {}", token, op.path))?;
-                current = arr
-                    .get_mut(idx)
-                    .ok_or_else(|| format!("array index out of bounds: {} in {}", idx, op.path))?;
+                    .map_err(|_| format!("invalid array index {} in {:?}", token, op.path))?;
+                current = arr.get_mut(idx).ok_or_else(|| {
+                    format!("array index out of bounds: {} in {:?}", idx, op.path)
+                })?;
             }
             _ => {
                 return Err(format!(
@@ -429,7 +342,7 @@ pub fn apply_operation(root: &mut serde_json::Value, op: &DevDeltaOperation) -> 
                         arr.push(val);
                     } else {
                         let idx: usize = target_key.parse().map_err(|_| {
-                            format!("invalid array index {} in {}", target_key, op.path)
+                            format!("invalid array index {} in {:?}", target_key, op.path)
                         })?;
                         if idx < arr.len() {
                             arr[idx] = val;
@@ -446,7 +359,7 @@ pub fn apply_operation(root: &mut serde_json::Value, op: &DevDeltaOperation) -> 
                 }
                 _ => {
                     return Err(format!(
-                        "cannot set property on non-container at {}",
+                        "cannot set property on non-container at {:?}",
                         op.path
                     ));
                 }
@@ -459,7 +372,7 @@ pub fn apply_operation(root: &mut serde_json::Value, op: &DevDeltaOperation) -> 
             serde_json::Value::Array(arr) => {
                 let idx: usize = target_key
                     .parse()
-                    .map_err(|_| format!("invalid array index {} in {}", target_key, op.path))?;
+                    .map_err(|_| format!("invalid array index {} in {:?}", target_key, op.path))?;
                 if idx < arr.len() {
                     arr.remove(idx);
                 } else {
@@ -472,7 +385,7 @@ pub fn apply_operation(root: &mut serde_json::Value, op: &DevDeltaOperation) -> 
             }
             _ => {
                 return Err(format!(
-                    "cannot remove property from non-container at {}",
+                    "cannot remove property from non-container at {:?}",
                     op.path
                 ));
             }
@@ -530,92 +443,25 @@ pub fn lower_owned_with_translations(
 /// Lower an owned module and attach unchanged-entry hints from the incremental
 /// compiler for the paired DevRuntime session.
 pub fn lower_owned_with_change_hint(
-    mut module: Module,
+    module: Module,
     revision: impl Into<String>,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     change_hint: Option<DevModuleChangeHint>,
 ) -> DevProgram {
-    let mut identities = Vec::new();
-    for state in &module.states {
-        identities.push(StableIdentity {
-            id: format!("app/state/{}", escape_segment(&state.name)),
-            kind: IdentityKind::AppState,
-            path: None,
-        });
-    }
-    collect_nodes(
-        &mut identities,
-        "app/body",
-        &module.body,
-        &["body".into()],
-        true,
-    );
+    lower_incremental(module, revision, translations, change_hint, None)
+}
 
-    for (index, screen) in module.screens.iter().enumerate() {
-        let screen_path = format!("screen/{}", escape_segment(&screen.name));
-        identities.push(StableIdentity {
-            id: screen_path.clone(),
-            kind: IdentityKind::Screen,
-            path: None,
-        });
-        for state in &screen.states {
-            identities.push(StableIdentity {
-                id: format!("{screen_path}/state/{}", escape_segment(&state.name)),
-                kind: IdentityKind::ScreenState,
-                path: None,
-            });
-        }
-        let screen_wire_path = vec!["screens".into(), index.to_string(), "body".into()];
-        collect_nodes(
-            &mut identities,
-            &format!("{screen_path}/body"),
-            &screen.body,
-            &screen_wire_path,
-            true,
-        );
-    }
+/// Reuse identity records when changes leave node kinds and paths intact.
+pub fn lower_incremental(
+    mut module: Module,
+    revision: impl Into<String>,
+    translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    change_hint: Option<DevModuleChangeHint>,
+    previous: Option<&DevProgram>,
+) -> DevProgram {
+    let (identities, identity_section_sizes) = stable_identities(&module, previous);
 
-    for (index, widget) in module.widgets.iter().enumerate() {
-        let widget_path = format!("widget/{}/body", escape_segment(&widget.name));
-        let widget_wire_path = vec!["widgets".into(), index.to_string(), "body".into()];
-        collect_nodes(
-            &mut identities,
-            &widget_path,
-            &widget.body,
-            &widget_wire_path,
-            true,
-        );
-    }
-
-    for (index, component) in module.components.iter().enumerate() {
-        let component_path = format!("component/{}", escape_segment(&component.name));
-        identities.push(StableIdentity {
-            id: component_path.clone(),
-            kind: IdentityKind::Component,
-            path: None,
-        });
-        for state in &component.states {
-            identities.push(StableIdentity {
-                id: format!("{component_path}/state/{}", escape_segment(&state.name)),
-                kind: IdentityKind::ComponentState,
-                path: None,
-            });
-        }
-        let component_wire_path = vec!["components".into(), index.to_string(), "body".into()];
-        collect_nodes(
-            &mut identities,
-            &format!("{component_path}/body"),
-            &component.body,
-            &component_wire_path,
-            true,
-        );
-    }
-
-    // Runtime diagnostics consume only line and column. Absolute byte offsets
-    // make a one-character edit near the top of a file rewrite every later
-    // expression in the Dev IR patch, turning a tiny edit into thousands of
-    // JSON operations. Keep stable source coordinates while removing offsets
-    // that are meaningful only inside the compiler process.
+    // Keep diagnostic line and column without populating the wire with byte offsets.
     strip_source_offsets(&mut module, change_hint.as_ref());
 
     DevProgram {
@@ -623,10 +469,179 @@ pub fn lower_owned_with_change_hint(
         revision: revision.into(),
         module,
         identities,
+        identity_section_sizes,
         translations,
         font_assets: BTreeMap::new(),
         change_hint,
     }
+}
+
+struct IdentitySection<'a> {
+    field: &'static str,
+    index: usize,
+    name: &'a str,
+    owner_kind: Option<IdentityKind>,
+    state_kind: IdentityKind,
+    states: &'a [State],
+    body: &'a [Node],
+}
+
+impl IdentitySection<'_> {
+    fn has_same_inputs(&self, previous: &Self) -> bool {
+        self.field == previous.field
+            && self.index == previous.index
+            && self.name == previous.name
+            && self.body == previous.body
+            && self
+                .states
+                .iter()
+                .map(|state| &state.name)
+                .eq(previous.states.iter().map(|state| &state.name))
+    }
+
+    fn collect(&self, identities: &mut Vec<StableIdentity>) {
+        let root = match self.field {
+            "body" => "app".to_owned(),
+            "screens" => format!("screen/{}", escape_segment(self.name)),
+            "widgets" => format!("widget/{}", escape_segment(self.name)),
+            "components" => format!("component/{}", escape_segment(self.name)),
+            _ => unreachable!("identity sections are defined by identity_sections"),
+        };
+        if let Some(kind) = self.owner_kind {
+            identities.push(StableIdentity {
+                id: root.clone(),
+                kind,
+                path: None,
+            });
+        }
+        identities.extend(self.states.iter().map(|state| StableIdentity {
+            id: format!("{root}/state/{}", escape_segment(&state.name)),
+            kind: self.state_kind,
+            path: None,
+        }));
+        let wire_parent = if self.field == "body" {
+            vec!["body".to_owned()]
+        } else {
+            vec![
+                self.field.to_owned(),
+                self.index.to_string(),
+                "body".to_owned(),
+            ]
+        };
+        collect_nodes(
+            identities,
+            &format!("{root}/body"),
+            self.body,
+            &wire_parent,
+            true,
+        );
+    }
+}
+
+fn identity_sections(module: &Module) -> impl Iterator<Item = IdentitySection<'_>> {
+    std::iter::once(IdentitySection {
+        field: "body",
+        index: 0,
+        name: "",
+        owner_kind: None,
+        state_kind: IdentityKind::AppState,
+        states: &module.states,
+        body: &module.body,
+    })
+    .chain(
+        module
+            .screens
+            .iter()
+            .enumerate()
+            .map(|(index, screen)| IdentitySection {
+                field: "screens",
+                index,
+                name: &screen.name,
+                owner_kind: Some(IdentityKind::Screen),
+                state_kind: IdentityKind::ScreenState,
+                states: &screen.states,
+                body: &screen.body,
+            }),
+    )
+    .chain(
+        module
+            .widgets
+            .iter()
+            .enumerate()
+            .map(|(index, widget)| IdentitySection {
+                field: "widgets",
+                index,
+                name: &widget.name,
+                owner_kind: None,
+                state_kind: IdentityKind::AppState,
+                states: &[],
+                body: &widget.body,
+            }),
+    )
+    .chain(
+        module
+            .components
+            .iter()
+            .enumerate()
+            .map(|(index, component)| IdentitySection {
+                field: "components",
+                index,
+                name: &component.name,
+                owner_kind: Some(IdentityKind::Component),
+                state_kind: IdentityKind::ComponentState,
+                states: &component.states,
+                body: &component.body,
+            }),
+    )
+}
+
+fn stable_identities(
+    module: &Module,
+    previous: Option<&DevProgram>,
+) -> (Arc<[StableIdentity]>, Vec<usize>) {
+    if let Some(previous) = previous
+        && reuse_identity_sections(module, previous)
+    {
+        return (
+            Arc::clone(&previous.identities),
+            previous.identity_section_sizes.clone(),
+        );
+    }
+    let mut identities = Vec::new();
+    let mut sizes = Vec::new();
+    for section in identity_sections(module) {
+        let start = identities.len();
+        section.collect(&mut identities);
+        sizes.push(identities.len() - start);
+    }
+    (identities.into(), sizes)
+}
+
+fn reuse_identity_sections(module: &Module, previous: &DevProgram) -> bool {
+    if module.screens.len() != previous.module.screens.len()
+        || module.widgets.len() != previous.module.widgets.len()
+        || module.components.len() != previous.module.components.len()
+        || previous.identity_section_sizes.len()
+            != 1 + module.screens.len() + module.widgets.len() + module.components.len()
+    {
+        return false;
+    }
+    let mut updated = Vec::new();
+    let mut offset = 0;
+    for ((next, old), size) in identity_sections(module)
+        .zip(identity_sections(&previous.module))
+        .zip(previous.identity_section_sizes.iter().copied())
+    {
+        if !next.has_same_inputs(&old) {
+            updated.clear();
+            next.collect(&mut updated);
+            if previous.identities.get(offset..offset + size) != Some(updated.as_slice()) {
+                return false;
+            }
+        }
+        offset += size;
+    }
+    true
 }
 
 struct DevSourceOffsetStripper;

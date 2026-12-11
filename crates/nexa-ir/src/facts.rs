@@ -2216,9 +2216,14 @@ fn collect_node_state_refs(node: &Node, out: &mut BTreeSet<String>) {
         | Node::Switch { state, .. }
         | Node::Slider { state, .. }
         | Node::SegmentedControl { state, .. }
-        | Node::Picker { state, .. }
-        | Node::PagePager { state, .. } => {
+        | Node::Picker { state, .. } => {
             out.insert(state.clone());
+        }
+        Node::PagePager {
+            state, progress, ..
+        } => {
+            out.insert(state.clone());
+            out.extend(progress.iter().cloned());
         }
         Node::PickerDate { props } => {
             for extra in [

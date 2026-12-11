@@ -805,3 +805,49 @@ fn imported_screen_diagnostics_keep_their_source_file() {
         error.file
     );
 }
+
+#[test]
+fn watched_compile_keeps_an_invalid_edit_dirty_until_it_is_repaired() {
+    let project = TestProject::new("watched-compile-recovery");
+    let entry = project.write_app("import \"Text.nx\"\napp Demo { Body() }");
+    let body = project.write("Text.nx", "component Body() { Text(\"Ready\") }");
+    let mut compiler = IncrementalProjectCompiler::default();
+    compiler
+        .use_native_source_watcher(entry.parent().expect("project root"))
+        .expect("initialize watched compiler");
+    let targets = [Target::Swift, Target::Kotlin];
+    let plugin_roots = HashMap::new();
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &plugin_roots,
+        )
+        .expect("preload watched project");
+
+    project.write("Text.nx", "component Body() {");
+    compiler.mark_source_changed(&body);
+    for _ in 0..2 {
+        assert!(
+            compiler
+                .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+                    &entry,
+                    &targets,
+                    &plugin_roots,
+                )
+                .is_err(),
+            "a retry must still diagnose the broken file"
+        );
+    }
+
+    project.write("Text.nx", "component Body() { Text(\"Recovered\") }");
+    compiler.mark_source_changed(&body);
+    compiler
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &plugin_roots,
+        )
+        .expect("valid edit replaces the broken source");
+    assert_eq!(compiler.last_compile_stats().parsed_source_files, 1);
+}

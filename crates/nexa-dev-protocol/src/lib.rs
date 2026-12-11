@@ -4,7 +4,10 @@
 use nexa_dev_ir::DevDelta;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 16;
+mod program_frame;
+pub use program_frame::{decode_program_frame, encode_program_frame, encode_snapshot};
+
+pub const PROTOCOL_VERSION: u16 = 17;
 
 /// Template token for native DevRuntime protocol schemas.
 pub const PROTOCOL_VERSION_TOKEN: &str = "__NEXA_PROTOCOL_VERSION__";
@@ -31,7 +34,7 @@ pub fn render_runtime_schema(source: &str) -> String {
             nexa_dev_ir::STABLE_IDENTITY_PATH_TOKEN,
             nexa_dev_ir::STABLE_IDENTITY_PATH_KEY,
         );
-    with_protocol_version
+    program_frame::render_tags(&with_protocol_version)
         .replace(
             "__NEXA_UI_SEMANTICS_SWIFT__",
             &nexa_ir::ui_semantics::render_swift_kind_catalogs(),
@@ -107,10 +110,12 @@ pub enum ServerMessage {
         dev_ir_format_version: Option<u16>,
         revision: String,
     },
+    #[serde(skip)]
     FullModule {
         revision: String,
         module: Box<nexa_dev_ir::DevProgram>,
     },
+    #[serde(skip)]
     Patch {
         patch: Box<DevDelta>,
     },
