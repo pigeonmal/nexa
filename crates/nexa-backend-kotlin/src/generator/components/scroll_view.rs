@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Node, ViewStyle, adaptive_layout::ScrollAxis};
+use nexa_ir::{Node, NodeKind, ViewStyle, adaptive_layout::ScrollAxis};
 
 use crate::generator::{
     components::render_children,
@@ -61,9 +61,12 @@ pub(crate) fn render_scroll_view(
     let reference = component_ref
         .map(expression)
         .unwrap_or_else(|| "null".to_owned());
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ScrollView)
+        .kotlin_primitive
+        .expect("ScrollView primitive must come from its shared component contract");
     indent(out, depth);
     out.push_str(&format!(
-        "NexaScrollViewPrimitive(\n{}axis = \"{axis_name}\",\n{}componentRef = {reference},\n{}modifier = nexaSafeAreaScrollViewportModifier(\"{axis_name}\")",
+        "{primitive}(\n{}axis = \"{axis_name}\",\n{}componentRef = {reference},\n{}modifier = nexaSafeAreaScrollViewportModifier(\"{axis_name}\")",
         " ".repeat((depth + 1) * 4),
         " ".repeat((depth + 1) * 4),
         " ".repeat((depth + 1) * 4),

@@ -93,7 +93,7 @@ fn server_full_module_round_trips_binary_payload() {
 }
 
 #[test]
-fn server_patch_round_trips_path_level_operations() {
+fn server_delta_round_trips_function_bodies_and_typed_declarations() {
     let module = nexa_ir::Module {
         widgets: Vec::new(),
         app_name: "Demo".to_owned(),
@@ -101,7 +101,21 @@ fn server_patch_round_trips_path_level_operations() {
         plugin_assets: Vec::new(),
         enums: Vec::new(),
         structs: Vec::new(),
-        functions: Vec::new(),
+        functions: vec![nexa_ir::Function {
+            name: "heading".to_owned(),
+            receiver: None,
+            class_initializers: Vec::new(),
+            is_async: false,
+            is_throwing: false,
+            failure_type: None,
+            parameters: Vec::new(),
+            locals: Vec::new(),
+            return_type: nexa_ir::Type::String,
+            body: nexa_ir::Expr::String("before".to_owned()),
+            body_actions: Some(vec![nexa_ir::Action::Return {
+                value: nexa_ir::Expr::String("before".to_owned()),
+            }]),
+        }],
         background_tasks: Vec::new(),
         globals: Vec::new(),
         states: Vec::new(),
@@ -126,10 +140,19 @@ fn server_patch_round_trips_path_level_operations() {
         value: nexa_ir::Expr::String("After".to_owned()),
         style: nexa_ir::TextStyle::default(),
     }];
-    let patch = nexa_dev_ir::diff(&previous, &nexa_dev_ir::lower(&next_module, "r2"))
-        .expect("changed module should produce a patch");
-    let message = ServerMessage::Patch {
-        patch: Box::new(patch),
+    next_module.functions[0].body = nexa_ir::Expr::String("after".to_owned());
+    next_module.functions[0].body_actions = None;
+    let next = nexa_dev_ir::lower(&next_module, "r2");
+    let patch = nexa_dev_ir::diff(&previous, &next).expect("changed module should produce a patch");
+    assert!(patch.function_bodies.contains_key("heading"));
+    assert!(patch.replacements.iter().all(|change| {
+        change.id.kind != nexa_dev_ir::DevDeclarationKind::Function
+    }));
+    assert!(patch.replacements.iter().any(|change| {
+        change.id.kind == nexa_dev_ir::DevDeclarationKind::AppBody
+    }));
+    let message = ServerMessage::Delta {
+        delta: Box::new(patch),
     };
 
     let frame = encode_program_frame(&message)
@@ -141,44 +164,69 @@ fn server_patch_round_trips_path_level_operations() {
         encode_program_frame(&decoded).expect("re-encode delta"),
         Some(frame)
     );
+    let ServerMessage::Delta { delta: patch } = decoded else {
+        panic!("expected delta");
+    };
+    let mut installed = previous.clone();
+    nexa_dev_ir::apply_delta(&mut installed, &patch).expect("apply decoded delta");
+    assert_eq!(
+        serde_json::to_value(installed.module).expect("serialize installed module"),
+        serde_json::to_value(next.module).expect("serialize snapshot"),
+    );
 }
 
 #[test]
-fn binary_patch_distinguishes_setting_null_from_removing_a_field() {
+fn binary_delta_round_trips_typed_replacements_and_optional_module_values() {
+    let node = nexa_ir::Node::Text {
+        value: nexa_ir::Expr::String("After".to_owned()),
+        style: nexa_ir::TextStyle::default(),
+    };
     let patch = nexa_dev_ir::DevDelta {
         protocol_version: nexa_dev_ir::DEV_IR_FORMAT_VERSION,
         base_revision: "before".to_owned(),
         revision: "after".to_owned(),
-        operations: vec![
-            nexa_dev_ir::DevDeltaOperation {
-                op: nexa_dev_ir::DevDeltaOperationKind::Set,
-                path: vec!["body".to_owned(), "0".to_owned(), "new".to_owned()],
-                value: Some(serde_json::Value::Null),
+        replacements: vec![nexa_dev_ir::DevDeclarationReplacement {
+            id: nexa_dev_ir::DevDeclarationId {
+                kind: nexa_dev_ir::DevDeclarationKind::AppBody,
+                name: "app".to_owned(),
             },
-            nexa_dev_ir::DevDeltaOperation {
-                op: nexa_dev_ir::DevDeltaOperationKind::Remove,
-                path: vec!["body".to_owned(), "0".to_owned(), "old".to_owned()],
-                value: None,
+            declaration: nexa_dev_ir::DevDeclaration::AppBody(vec![node]),
+        }],
+        removals: Vec::new(),
+        orderings: Vec::new(),
+        module_updates: vec![nexa_dev_ir::DevModuleUpdate::StatusBar(None)],
+        resource_replacements: vec![nexa_dev_ir::DevResourceReplacement {
+            id: nexa_dev_ir::DevResourceId {
+                kind: nexa_dev_ir::DevResourceKind::Translation,
+                namespace: "fr".to_owned(),
+                name: "After".to_owned(),
             },
-        ],
+            value: nexa_dev_ir::DevResourceValue::Translation(serde_json::json!("Après")),
+        }],
+        resource_removals: vec![nexa_dev_ir::DevResourceId {
+            kind: nexa_dev_ir::DevResourceKind::FontAsset,
+            namespace: String::new(),
+            name: "NexaIcons".to_owned(),
+        }],
         identities: None,
-        translations: None,
-        font_assets: None,
+        function_bodies: Default::default(),
     };
-    let frame = encode_program_frame(&ServerMessage::Patch {
-        patch: Box::new(patch.clone()),
+    let frame = encode_program_frame(&ServerMessage::Delta {
+        delta: Box::new(patch.clone()),
     })
     .expect("encode delta")
     .expect("binary delta");
-    let ServerMessage::Patch { patch: decoded } =
+    let ServerMessage::Delta { delta: decoded } =
         decode_program_frame(&frame).expect("decode delta")
     else {
         panic!("expected delta");
     };
     assert_eq!(*decoded, patch);
-    let mut previous = serde_json::json!({"body": [{"old": "remove me"}]});
-    nexa_dev_ir::apply_patch(&mut previous, &decoded).expect("apply decoded delta");
-    assert_eq!(previous, serde_json::json!({"body": [{"new": null}]}));
+    assert!(matches!(decoded.module_updates.as_slice(), [nexa_dev_ir::DevModuleUpdate::StatusBar(None)]));
+    assert!(matches!(
+        &decoded.replacements[0].declaration,
+        nexa_dev_ir::DevDeclaration::AppBody(_)
+    ));
 }
 
 #[test]

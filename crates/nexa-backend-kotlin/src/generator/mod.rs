@@ -382,6 +382,10 @@ const NEXA_SHARED_COMPONENT_PRIMITIVES: &str = concat!(
     r#"// nexa-codegen: NexaSafeAreaEdge
 internal enum class NexaSafeAreaEdge { Top, Bottom, Leading, Trailing }
 
+// nexa-codegen: LocalNexaFastListSwipePagerLock
+internal val LocalNexaFastListSwipePagerLock =
+    androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.runtime.MutableState<Boolean>?> { null }
+
 // nexa-codegen: NexaSafeAreaInsets
 internal data class NexaSafeAreaInsets(
     val top: androidx.compose.ui.unit.Dp = 0.dp,
@@ -4319,6 +4323,89 @@ internal fun NexaPageIndicatorRow(
         }
     }
 }
+
+// nexa-codegen: NexaPagePagerPrimitive
+@androidx.compose.runtime.Composable
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+internal fun NexaPagePagerPrimitive(
+    pageCount: Int,
+    selectedIndex: Int,
+    showIndicator: Boolean,
+    onSelect: (Int) -> Unit,
+    onProgress: ((Float) -> Unit)? = null,
+    modifier: androidx.compose.ui.Modifier = androidx.compose.ui.Modifier,
+    page: @androidx.compose.runtime.Composable (Int) -> Unit,
+) {
+    val pagerState = androidx.compose.foundation.pager.rememberPagerState(
+        initialPage = selectedIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
+        pageCount = { pageCount },
+    )
+    val selection = androidx.compose.runtime.rememberUpdatedState(onSelect)
+    val progress = androidx.compose.runtime.rememberUpdatedState(onProgress)
+    val pageStateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    val pagerScope = androidx.compose.runtime.rememberCoroutineScope()
+    val swipeRowGestureActive = androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
+    androidx.compose.runtime.LaunchedEffect(selectedIndex, pageCount) {
+        if (selectedIndex in 0 until pageCount && pagerState.settledPage != selectedIndex) {
+            pagerState.animateScrollToPage(selectedIndex)
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(pagerState.settledPage) {
+        selection.value(pagerState.settledPage)
+    }
+    androidx.compose.runtime.LaunchedEffect(pagerState, pageCount, onProgress != null) {
+        if (onProgress != null) {
+            kotlinx.coroutines.flow.snapshotFlow {
+                (pagerState.currentPage.toFloat() + pagerState.currentPageOffsetFraction)
+                    .coerceIn(0f, (pageCount - 1).coerceAtLeast(0).toFloat())
+            }.collect { progress.value?.invoke(it) }
+        }
+    }
+    val containerModifier = if (modifier == androidx.compose.ui.Modifier) {
+        androidx.compose.ui.Modifier.fillMaxSize()
+    } else {
+        modifier.fillMaxWidth()
+    }
+    androidx.compose.foundation.layout.Column(modifier = containerModifier) {
+        androidx.compose.foundation.pager.HorizontalPager(
+            state = pagerState,
+            key = { it },
+            modifier = androidx.compose.ui.Modifier.weight(1f),
+            overscrollEffect = null,
+            userScrollEnabled = !swipeRowGestureActive.value,
+            pageNestedScrollConnection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {},
+        ) { index ->
+            pageStateHolder.SaveableStateProvider(key = index) {
+                androidx.compose.runtime.CompositionLocalProvider(
+                    LocalNexaFastListSwipePagerLock provides swipeRowGestureActive,
+                ) {
+                    androidx.compose.foundation.layout.Box(
+                        modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+                        contentAlignment = androidx.compose.ui.Alignment.Center,
+                        propagateMinConstraints = true,
+                    ) {
+                        page(index)
+                    }
+                }
+            }
+        }
+        if (showIndicator && pageCount > 1) {
+            NexaPageIndicatorRow(
+                pageCount = pageCount,
+                currentPage = pagerState.currentPage,
+                pageProgress = {
+                    (pagerState.currentPage.toFloat() + pagerState.currentPageOffsetFraction)
+                        .coerceIn(0f, (pageCount - 1).coerceAtLeast(0).toFloat())
+                },
+                onSelect = { index ->
+                    pagerScope.launch { pagerState.animateScrollToPage(index) }
+                },
+            )
+        }
+    }
+}
 "#
 );
 
@@ -6744,14 +6831,14 @@ mod tests {
 
         let dev_renderer = include_str!("../../../../runtime/android/NexaDevRenderer.kt");
         let dev_insets_dispatch = dev_renderer
-            .split("NexaDevNodeKind.VIEW_INSETS -> {")
+            .split("NexaDevNodeTag.VIEW_INSETS -> {")
             .nth(1)
-            .and_then(|source| source.split("NexaDevNodeKind.SAFE_AREA_INSET -> {").next())
+            .and_then(|source| source.split("NexaDevNodeTag.SAFE_AREA_INSET -> {").next())
             .unwrap_or_default();
         let dev_form = dev_renderer
-            .split("NexaDevNodeKind.FORM -> {")
+            .split("NexaDevNodeTag.FORM -> {")
             .nth(1)
-            .and_then(|source| source.split("NexaDevNodeKind.FORM_SECTION -> {").next())
+            .and_then(|source| source.split("NexaDevNodeTag.FORM_SECTION -> {").next())
             .unwrap_or_default();
         assert!(dev_insets_dispatch.contains("if (child.has(NexaDevNodeKind.FORM))"));
         assert!(dev_insets_dispatch.contains("formContentPadding = PaddingValues("));

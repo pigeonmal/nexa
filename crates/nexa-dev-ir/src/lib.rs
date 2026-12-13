@@ -11,10 +11,13 @@ use std::{
 };
 
 use nexa_ir::walk::IrFolder;
-use nexa_ir::{Action, Expr, Function, Module, Node, State, walk};
+use nexa_ir::{
+    Action, BackgroundTask, Component, DirectionConfig, EnumDecl, Expr, Function, Module, Node,
+    Plugin, PluginAsset, Screen, State, StatusBarConfig, StructDecl, Widget, walk,
+};
 use serde::{Deserialize, Serialize};
 
-pub const DEV_IR_FORMAT_VERSION: u16 = 97;
+pub const DEV_IR_FORMAT_VERSION: u16 = 99;
 
 /// Template token for native DevRuntime schemas. Native hosts receive this
 /// value from the same constant used to encode and validate Dev IR modules.
@@ -25,13 +28,222 @@ pub const STABLE_IDENTITY_PATH_TOKEN: &str = "__NEXA_STABLE_IDENTITY_PATH__";
 pub const STABLE_IDENTITY_ID_KEY: &str = "id";
 pub const STABLE_IDENTITY_KIND_KEY: &str = "kind";
 pub const STABLE_IDENTITY_PATH_KEY: &str = "path";
+const FUNCTION_BODIES_TOKEN: &str = "__NEXA_FUNCTION_BODIES__";
+const FUNCTION_BODIES_KEY: &str = "function_bodies";
+const DECLARATION_SCHEMA_SWIFT_TOKEN: &str = "__NEXA_DEV_DECLARATION_SCHEMA_SWIFT__";
+const DECLARATION_SCHEMA_KOTLIN_TOKEN: &str = "__NEXA_DEV_DECLARATION_SCHEMA_KOTLIN__";
+const DECLARATION_VALUES_SWIFT_TOKEN: &str = "__NEXA_DEV_DECLARATION_VALUES_SWIFT__";
+const DECLARATION_VALUES_KOTLIN_TOKEN: &str = "__NEXA_DEV_DECLARATION_VALUES_KOTLIN__";
+const MODULE_UPDATE_SCHEMA_SWIFT_TOKEN: &str = "__NEXA_DEV_MODULE_UPDATE_SCHEMA_SWIFT__";
+const MODULE_UPDATE_SCHEMA_KOTLIN_TOKEN: &str = "__NEXA_DEV_MODULE_UPDATE_SCHEMA_KOTLIN__";
+const MODULE_UPDATE_VALUES_SWIFT_TOKEN: &str = "__NEXA_DEV_MODULE_UPDATE_VALUES_SWIFT__";
+const MODULE_UPDATE_VALUES_KOTLIN_TOKEN: &str = "__NEXA_DEV_MODULE_UPDATE_VALUES_KOTLIN__";
+const VALUE_SCHEMA_SWIFT_TOKEN: &str = "__NEXA_DEV_VALUE_SCHEMA_SWIFT__";
+const VALUE_SCHEMA_KOTLIN_TOKEN: &str = "__NEXA_DEV_VALUE_SCHEMA_KOTLIN__";
+const IDENTITY_SCHEMA_SWIFT_TOKEN: &str = "__NEXA_DEV_IDENTITY_SCHEMA_SWIFT__";
+const IDENTITY_SCHEMA_KOTLIN_TOKEN: &str = "__NEXA_DEV_IDENTITY_SCHEMA_KOTLIN__";
 
 /// Injects the canonical Dev IR format version into a native runtime template.
 pub fn render_dev_ir_format_version(source: &str) -> String {
-    source.replace(
-        DEV_IR_FORMAT_VERSION_TOKEN,
-        &DEV_IR_FORMAT_VERSION.to_string(),
-    )
+    source
+        .replace(
+            DEV_IR_FORMAT_VERSION_TOKEN,
+            &DEV_IR_FORMAT_VERSION.to_string(),
+        )
+        .replace(FUNCTION_BODIES_TOKEN, FUNCTION_BODIES_KEY)
+        .replace(DECLARATION_SCHEMA_SWIFT_TOKEN, &render_swift_declaration_schema())
+        .replace(DECLARATION_SCHEMA_KOTLIN_TOKEN, &render_kotlin_declaration_schema())
+        .replace(DECLARATION_VALUES_SWIFT_TOKEN, &render_swift_declaration_values())
+        .replace(DECLARATION_VALUES_KOTLIN_TOKEN, &render_kotlin_declaration_values())
+        .replace(MODULE_UPDATE_SCHEMA_SWIFT_TOKEN, &render_swift_module_update_schema())
+        .replace(MODULE_UPDATE_SCHEMA_KOTLIN_TOKEN, &render_kotlin_module_update_schema())
+        .replace(MODULE_UPDATE_VALUES_SWIFT_TOKEN, &render_swift_module_update_values())
+        .replace(MODULE_UPDATE_VALUES_KOTLIN_TOKEN, &render_kotlin_module_update_values())
+        .replace(VALUE_SCHEMA_SWIFT_TOKEN, &render_swift_value_schema())
+        .replace(VALUE_SCHEMA_KOTLIN_TOKEN, &render_kotlin_value_schema())
+        .replace(IDENTITY_SCHEMA_SWIFT_TOKEN, &render_swift_identity_schema())
+        .replace(IDENTITY_SCHEMA_KOTLIN_TOKEN, &render_kotlin_identity_schema())
+}
+
+/// Native immutable representation of values decoded from Dev IR. Keep this
+/// schema generated from Rust so declaration payloads and evaluator operands
+/// use the same cross-platform value forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DevValueKind {
+    Null,
+    Boolean,
+    Signed,
+    Unsigned,
+    Floating,
+    String,
+    Array,
+    Object,
+}
+
+impl DevValueKind {
+    const ALL: &'static [Self] = &[
+        Self::Null,
+        Self::Boolean,
+        Self::Signed,
+        Self::Unsigned,
+        Self::Floating,
+        Self::String,
+        Self::Array,
+        Self::Object,
+    ];
+
+    const fn swift_case(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Null => ("null", None),
+            Self::Boolean => ("boolean", Some("Bool")),
+            Self::Signed => ("signed", Some("Int64")),
+            Self::Unsigned => ("unsigned", Some("UInt64")),
+            Self::Floating => ("floating", Some("Double")),
+            Self::String => ("string", Some("String")),
+            Self::Array => ("array", Some("[NexaDevValue]")),
+            Self::Object => ("object", Some("[String: NexaDevValue]")),
+        }
+    }
+
+    const fn kotlin_case(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Null => ("Null", None),
+            Self::Boolean => ("BooleanValue", Some("val value: Boolean")),
+            Self::Signed => ("IntegerValue", Some("val value: Long")),
+            Self::Unsigned => ("UnsignedValue", Some("val value: ULong")),
+            Self::Floating => ("DecimalValue", Some("val value: Double")),
+            Self::String => ("StringValue", Some("val value: String")),
+            Self::Array => ("ArrayValue", Some("val values: List<NexaDevValue>")),
+            Self::Object => ("ObjectValue", Some("val values: Map<String, NexaDevValue>")),
+        }
+    }
+}
+
+fn render_swift_value_schema() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("indirect enum NexaDevValue: Sendable {\n");
+    for kind in DevValueKind::ALL {
+        let (name, payload) = kind.swift_case();
+        match payload {
+            Some(payload) => {
+                let _ = writeln!(output, "    case {name}({payload})");
+            }
+            None => {
+                let _ = writeln!(output, "    case {name}");
+            }
+        }
+    }
+    output.push_str("}\n");
+    output
+}
+
+fn render_kotlin_value_schema() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("internal sealed interface NexaDevValue {\n");
+    for kind in DevValueKind::ALL {
+        let (name, payload) = kind.kotlin_case();
+        match payload {
+            Some(payload) => {
+                let _ = writeln!(output, "    data class {name}({payload}) : NexaDevValue");
+            }
+            None => {
+                let _ = writeln!(output, "    data object {name} : NexaDevValue");
+            }
+        }
+    }
+    output.push_str("}\n");
+    output
+}
+
+fn render_swift_identity_schema() -> String {
+    let mut output = String::from("enum NexaDevIdentityKind: String {\n");
+    for kind in IdentityKind::ALL {
+        output.push_str(&format!(
+            "    case {} = \"{}\"\n",
+            kind.swift_name(),
+            kind.wire_name(),
+        ));
+    }
+    output.push_str(
+        r#"}
+
+struct NexaDevStableIdentity {
+    let id: String
+    let kind: NexaDevIdentityKind
+    let path: [String]?
+
+    var wireValue: NexaDevValue {
+        var fields: [String: NexaDevValue] = ["id": .string(id), "kind": .string(kind.rawValue)]
+        if let path { fields["path"] = .array(path.map(NexaDevValue.string)) }
+        return .object(fields)
+    }
+
+    static func decode(_ value: NexaDevValue) -> Self? {
+        guard let fields = value.objectValue,
+              let id = fields["id"]?.stringValue, !id.isEmpty,
+              let kind = fields["kind"]?.stringValue.flatMap(NexaDevIdentityKind.init(rawValue:))
+        else { return nil }
+        let path: [String]?
+        if let rawPath = fields["path"] {
+            guard let values = rawPath.arrayValue else { return nil }
+            let strings = values.compactMap(\.stringValue)
+            guard strings.count == values.count, strings.count >= 2 else { return nil }
+            path = strings
+        } else {
+            path = nil
+        }
+        guard (kind == .node) == (path != nil) else { return nil }
+        return Self(id: id, kind: kind, path: path)
+    }
+}
+"#,
+    );
+    output
+}
+
+fn render_kotlin_identity_schema() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("internal enum class NexaDevIdentityKind(val wireValue: String) {\n");
+    for kind in IdentityKind::ALL {
+        let _ = writeln!(output, "    {}(\"{}\"),", kind.kotlin_name(), kind.wire_name());
+    }
+    output.push_str(
+        r#"}
+
+internal data class NexaDevStableIdentity(
+    val id: String,
+    val kind: NexaDevIdentityKind,
+    val path: List<String>?,
+) {
+    val wireValue: NexaDevValue
+        get() = NexaDevValue.ObjectValue(buildMap {
+            put("id", NexaDevValue.StringValue(id))
+            put("kind", NexaDevValue.StringValue(kind.wireValue))
+            path?.let { values -> put("path", NexaDevValue.ArrayValue(values.map(NexaDevValue::StringValue))) }
+        })
+
+    companion object {
+        fun decode(value: NexaDevValue): NexaDevStableIdentity? {
+            val fields = value.objectValue ?: return null
+            val id = fields["id"]?.stringValue?.takeIf(String::isNotEmpty) ?: return null
+            val kindName = fields["kind"]?.stringValue ?: return null
+            val kind = NexaDevIdentityKind.values().firstOrNull { it.wireValue == kindName } ?: return null
+            val path = when (val rawPath = fields["path"]) {
+                null -> null
+                is NexaDevValue.ArrayValue -> rawPath.values.map { it.stringValue ?: return null }
+                else -> return null
+            }
+            if ((kind == NexaDevIdentityKind.Node) != (path != null) || (path != null && path.size < 2)) return null
+            return NexaDevStableIdentity(id, kind, path)
+        }
+    }
+}
+"#,
+    );
+    output
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,57 +274,617 @@ pub struct DevModuleChangeHint {
     pub unchanged_screen_indices: Vec<usize>,
 }
 
-/// A set of edits to individual values in a development program.
-/// The native runtime applies these only when it already has `base_revision`.
+/// A set of typed declaration, module, and resource updates to a development
+/// program. The native runtime applies these only when it already has
+/// `base_revision`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DevDelta {
     pub protocol_version: u16,
     pub base_revision: String,
     pub revision: String,
-    pub operations: Vec<DevDeltaOperation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<DevDeclarationReplacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removals: Vec<DevDeclarationId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orderings: Vec<DevDeclarationOrdering>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_updates: Vec<DevModuleUpdate>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub function_bodies: BTreeMap<String, DevFunctionBody>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_replacements: Vec<DevResourceReplacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_removals: Vec<DevResourceId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identities: Option<Arc<[StableIdentity]>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub translations: Option<BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub font_assets: Option<BTreeMap<String, Vec<u8>>>,
 }
 
-/// Compatibility name retained for existing server integrations.
-pub type DevModulePatch = DevDelta;
+/// Stable identity for one top-level declaration or the app's rendered body.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DevDeclarationId {
+    pub kind: DevDeclarationKind,
+    pub name: String,
+}
 
-/// One operation on the given sequence of fields or array indices.
-/// Structural changes replace the containing array.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DevDeltaOperationKind {
-    Set,
-    Remove,
+pub enum DevDeclarationKind {
+    AppBody,
+    Plugin,
+    PluginAsset,
+    Enum,
+    Struct,
+    Function,
+    BackgroundTask,
+    State,
+    Global,
+    Screen,
+    Widget,
+    Component,
 }
 
-/// Compatibility name retained for existing patch helpers.
-pub type JsonPatchKind = DevDeltaOperationKind;
+impl DevDeclarationKind {
+    pub const ALL: &'static [Self] = &[
+        Self::AppBody,
+        Self::Plugin,
+        Self::PluginAsset,
+        Self::Enum,
+        Self::Struct,
+        Self::Function,
+        Self::BackgroundTask,
+        Self::State,
+        Self::Global,
+        Self::Screen,
+        Self::Widget,
+        Self::Component,
+    ];
+
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::AppBody => "app_body",
+            Self::Plugin => "plugin",
+            Self::PluginAsset => "plugin_asset",
+            Self::Enum => "enum",
+            Self::Struct => "struct",
+            Self::Function => "function",
+            Self::BackgroundTask => "background_task",
+            Self::State => "state",
+            Self::Global => "global",
+            Self::Screen => "screen",
+            Self::Widget => "widget",
+            Self::Component => "component",
+        }
+    }
+
+    pub const fn swift_name(self) -> &'static str {
+        match self {
+            Self::AppBody => "appBody",
+            Self::Plugin => "plugin",
+            Self::PluginAsset => "pluginAsset",
+            Self::Enum => "enumeration",
+            Self::Struct => "structure",
+            Self::Function => "function",
+            Self::BackgroundTask => "backgroundTask",
+            Self::State => "state",
+            Self::Global => "global",
+            Self::Screen => "screen",
+            Self::Widget => "widget",
+            Self::Component => "component",
+        }
+    }
+
+    pub const fn kotlin_name(self) -> &'static str {
+        match self {
+            Self::AppBody => "AppBody",
+            Self::Plugin => "Plugin",
+            Self::PluginAsset => "PluginAsset",
+            Self::Enum => "Enum",
+            Self::Struct => "Struct",
+            Self::Function => "Function",
+            Self::BackgroundTask => "BackgroundTask",
+            Self::State => "State",
+            Self::Global => "Global",
+            Self::Screen => "Screen",
+            Self::Widget => "Widget",
+            Self::Component => "Component",
+        }
+    }
+
+    pub const fn collection_identity(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::AppBody => None,
+            Self::Plugin => Some(("plugins", "namespace")),
+            Self::PluginAsset => Some(("plugin_assets", "root")),
+            Self::Enum => Some(("enums", "name")),
+            Self::Struct => Some(("structs", "name")),
+            Self::Function => Some(("functions", "name")),
+            Self::BackgroundTask => Some(("background_tasks", "name")),
+            Self::State => Some(("states", "name")),
+            Self::Global => Some(("globals", "name")),
+            Self::Screen => Some(("screens", "name")),
+            Self::Widget => Some(("widgets", "name")),
+            Self::Component => Some(("components", "name")),
+        }
+    }
+}
+
+/// Emit the native stable declaration identity enum from the Dev IR source of
+/// truth. Collection names and identity fields stay synchronized with Rust
+/// delta application.
+pub fn render_swift_declaration_schema() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("enum NexaDevDeclarationKind: String, Hashable, CaseIterable {\n");
+    for kind in DevDeclarationKind::ALL {
+        let _ = writeln!(
+            output,
+            "    case {} = \"{}\"",
+            kind.swift_name(),
+            kind.wire_name(),
+        );
+    }
+    output.push_str("\n    var collection: (key: String, identity: String)? {\n        switch self {\n");
+    for kind in DevDeclarationKind::ALL {
+        let value = kind.collection_identity().map_or_else(
+            || "nil".to_owned(),
+            |(collection, identity)| format!("(\"{collection}\", \"{identity}\")"),
+        );
+        let _ = writeln!(
+            output,
+            "        case .{}: return {}",
+            kind.swift_name(),
+            value,
+        );
+    }
+    output.push_str("        }\n    }\n}\n");
+    output
+}
+
+/// Emit the native stable declaration identity enum from the Dev IR source of
+/// truth. Collection names and identity fields stay synchronized with Rust
+/// delta application.
+pub fn render_kotlin_declaration_schema() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from(
+        "internal enum class NexaDevDeclarationKind(val wireValue: String, val collection: String? = null, val identityField: String? = null) {\n",
+    );
+    for kind in DevDeclarationKind::ALL {
+        let parameters = kind.collection_identity().map_or_else(
+            || format!("\"{}\"", kind.wire_name()),
+            |(collection, identity)| {
+                format!(
+                    "\"{}\", \"{collection}\", \"{identity}\"",
+                    kind.wire_name()
+                )
+            },
+        );
+        let _ = writeln!(output, "    {}({parameters}),", kind.kotlin_name());
+    }
+    output.push_str("}\n");
+    output
+}
+
+/// Emit native typed declaration records. App bodies decode into tagged node
+/// records; other declarations retain immutable typed field values.
+pub fn render_swift_declaration_values() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("enum NexaDevDeclaration {\n");
+    for kind in DevDeclarationKind::ALL {
+        let payload = if *kind == DevDeclarationKind::AppBody {
+            "[NexaDevNodeRecord]"
+        } else {
+            "[String: NexaDevValue]"
+        };
+        let _ = writeln!(output, "    case {}({payload})", kind.swift_name());
+    }
+    output.push_str(
+        "\n    var kind: NexaDevDeclarationKind {\n        switch self {\n",
+    );
+    for kind in DevDeclarationKind::ALL {
+        let _ = writeln!(
+            output,
+            "        case .{}: .{}",
+            kind.swift_name(),
+            kind.swift_name(),
+        );
+    }
+    output.push_str("        }\n    }\n\n    var wireValue: NexaDevValue {\n        switch self {\n");
+    for kind in DevDeclarationKind::ALL {
+        let value = if *kind == DevDeclarationKind::AppBody {
+            "NexaDevValue.array(value.map(\\.wireValue))"
+        } else {
+            "NexaDevValue.object(value)"
+        };
+        let _ = writeln!(
+            output,
+            "        case let .{}(value): {value}",
+            kind.swift_name(),
+        );
+    }
+    output.push_str(
+        "        }\n    }\n\n    static func decode(kind: NexaDevDeclarationKind, value: NexaDevValue) -> Self? {\n        switch kind {\n",
+    );
+    for kind in DevDeclarationKind::ALL {
+        if *kind == DevDeclarationKind::AppBody {
+            output.push_str(
+                "        case .appBody:\n            guard case let .array(values) = value else { return nil }\n            let nodes = values.compactMap(NexaDevNodeRecord.decode)\n            guard nodes.count == values.count else { return nil }\n            return .appBody(nodes)\n",
+            );
+            continue;
+        }
+        let (payload, pattern) = if *kind == DevDeclarationKind::AppBody {
+            ("nodes", "array")
+        } else {
+            ("record", "object")
+        };
+        let _ = writeln!(
+            output,
+            "        case .{}:\n            guard case let .{pattern}({payload}) = value else {{ return nil }}\n            return .{}({payload})",
+            kind.swift_name(),
+            kind.swift_name(),
+        );
+    }
+    output.push_str("        }\n    }\n}\n");
+    output
+}
+
+/// Emit native typed declaration records. App bodies decode into tagged node
+/// records; named declarations retain immutable typed field values.
+pub fn render_kotlin_declaration_values() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("internal sealed interface NexaDevDeclaration {\n    val kind: NexaDevDeclarationKind\n    val wireValue: NexaDevValue\n\n");
+    for kind in DevDeclarationKind::ALL {
+        let class_name = kind.kotlin_name();
+        let (payload, type_name) = if *kind == DevDeclarationKind::AppBody {
+            ("nodes", "List<NexaDevNodeRecord>")
+        } else {
+            ("record", "Map<String, NexaDevValue>")
+        };
+        let wire_value = if *kind == DevDeclarationKind::AppBody {
+            format!("NexaDevValue.ArrayValue({payload}.map {{ it.wireValue }})")
+        } else {
+            format!("NexaDevValue.ObjectValue({payload})")
+        };
+        let _ = writeln!(
+            output,
+        "    data class {class_name}(val {payload}: {type_name}) : NexaDevDeclaration {{\n        override val kind = NexaDevDeclarationKind.{class_name}\n        override val wireValue: NexaDevValue get() = {wire_value}\n    }}"
+        );
+    }
+    output.push_str("\n    companion object {\n        fun decode(kind: NexaDevDeclarationKind, value: NexaDevValue): NexaDevDeclaration = when (kind) {\n");
+    for kind in DevDeclarationKind::ALL {
+        let class_name = kind.kotlin_name();
+        let (payload, type_name) = if *kind == DevDeclarationKind::AppBody {
+            ("nodes", "ArrayValue")
+        } else {
+            ("record", "ObjectValue")
+        };
+        if *kind == DevDeclarationKind::AppBody {
+            let _ = writeln!(
+                output,
+                "            NexaDevDeclarationKind.{class_name} -> {{\n                val typed = value as? NexaDevValue.{type_name} ?: error(\"Invalid {} declaration\")\n                {class_name}(typed.values.map {{ NexaDevTaggedRecord.node(it) }})\n            }}",
+                kind.wire_name(),
+            );
+        } else {
+            let _ = writeln!(
+                output,
+                "            NexaDevDeclarationKind.{class_name} -> {{\n                val typed = value as? NexaDevValue.{type_name} ?: error(\"Invalid {} declaration\")\n                {class_name}(typed.values)\n            }}",
+                kind.wire_name(),
+            );
+        }
+    }
+    output.push_str("        }\n    }\n}\n");
+    output
+}
+
+pub fn render_swift_module_update_schema() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("enum NexaDevModuleUpdateKind: String, Hashable {\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let _ = writeln!(
+            output,
+            "    case {} = \"{}\"",
+            kind.swift_name(),
+            kind.wire_name(),
+        );
+    }
+    output.push_str("}\n");
+    output
+}
+
+pub fn render_kotlin_module_update_schema() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("internal enum class NexaDevModuleUpdateKind(val wireValue: String) {\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let _ = writeln!(
+            output,
+            "    {}(\"{}\"),",
+            kind.kotlin_name(),
+            kind.wire_name(),
+        );
+    }
+    output.push_str("}\n");
+    output
+}
+
+pub fn render_swift_module_update_values() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("enum NexaDevModuleUpdate {\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let value_type = match kind.value_kind() {
+            "string" => "String",
+            "bool" => "Bool",
+            "record_or_null" | "actions_or_null" => "NexaDevValue?",
+            _ => unreachable!("DevModuleUpdateKind must declare its native payload"),
+        };
+        let _ = writeln!(output, "    case {}({value_type})", kind.swift_name());
+    }
+    output.push_str("\n    var kind: NexaDevModuleUpdateKind {\n        switch self {\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let _ = writeln!(
+            output,
+            "        case .{}: .{}",
+            kind.swift_name(),
+            kind.swift_name(),
+        );
+    }
+    output.push_str("        }\n    }\n\n    var wireValue: NexaDevValue {\n        switch self {\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let value = match kind.value_kind() {
+            "string" => "NexaDevValue.string(value)".to_owned(),
+            "bool" => "NexaDevValue.boolean(value)".to_owned(),
+            "record_or_null" | "actions_or_null" => "value ?? .null".to_owned(),
+            _ => unreachable!("DevModuleUpdateKind must declare its native payload"),
+        };
+        let _ = writeln!(
+            output,
+            "        case let .{}(value): {value}",
+            kind.swift_name(),
+        );
+    }
+    output.push_str("        }\n    }\n\n    static func decode(kind: NexaDevModuleUpdateKind, value: NexaDevValue) -> Self? {\n        switch kind {\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let payload = match kind.value_kind() {
+            "string" => format!(
+                "guard case let .string(typed) = value else {{ return nil }}\n            return .{}(typed)",
+                kind.swift_name()
+            ),
+            "bool" => format!(
+                "guard case let .boolean(typed) = value else {{ return nil }}\n            return .{}(typed)",
+                kind.swift_name()
+            ),
+            "record_or_null" => format!(
+                "if case .null = value {{ return .{}(nil) }}\n            guard case .object = value else {{ return nil }}\n            return .{}(value)",
+                kind.swift_name(),
+                kind.swift_name()
+            ),
+            "actions_or_null" => format!(
+                "if case .null = value {{ return .{}(nil) }}\n            guard case .array = value else {{ return nil }}\n            return .{}(value)",
+                kind.swift_name(),
+                kind.swift_name()
+            ),
+            _ => unreachable!("DevModuleUpdateKind must declare its native payload"),
+        };
+        let _ = writeln!(
+            output,
+            "        case .{}:\n            {payload}",
+            kind.swift_name(),
+        );
+    }
+    output.push_str("        }\n    }\n}\n");
+    output
+}
+
+pub fn render_kotlin_module_update_values() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("internal sealed interface NexaDevModuleUpdate {\n    val kind: NexaDevModuleUpdateKind\n    val wireValue: NexaDevValue\n\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let (payload_name, value_type) = match kind.value_kind() {
+            "string" => ("value", "String"),
+            "bool" => ("value", "Boolean"),
+            "record_or_null" | "actions_or_null" => ("value", "NexaDevValue?"),
+            _ => unreachable!("DevModuleUpdateKind must declare its native payload"),
+        };
+        let wire_value = match kind.value_kind() {
+            "string" => "NexaDevValue.StringValue(value)",
+            "bool" => "NexaDevValue.BooleanValue(value)",
+            "record_or_null" | "actions_or_null" => "value ?: NexaDevValue.Null",
+            _ => unreachable!("DevModuleUpdateKind must declare its native payload"),
+        };
+        let class_name = kind.kotlin_name();
+        let _ = writeln!(
+            output,
+            "    data class {class_name}(val {payload_name}: {value_type}) : NexaDevModuleUpdate {{\n        override val kind = NexaDevModuleUpdateKind.{class_name}\n        override val wireValue: NexaDevValue get() = {wire_value}\n    }}"
+        );
+    }
+    output.push_str("\n    companion object {\n        fun decode(kind: NexaDevModuleUpdateKind, value: NexaDevValue): NexaDevModuleUpdate = when (kind) {\n");
+    for kind in DevModuleUpdateKind::ALL {
+        let class_name = kind.kotlin_name();
+        let expression = match kind.value_kind() {
+            "string" => format!("(value as? NexaDevValue.StringValue)?.value ?: error(\"Invalid {} update\")", kind.wire_name()),
+            "bool" => format!("(value as? NexaDevValue.BooleanValue)?.value ?: error(\"Invalid {} update\")", kind.wire_name()),
+            "record_or_null" => format!("when (value) {{ NexaDevValue.Null -> null; is NexaDevValue.ObjectValue -> value; else -> error(\"Invalid {} update\") }}", kind.wire_name()),
+            "actions_or_null" => format!("when (value) {{ NexaDevValue.Null -> null; is NexaDevValue.ArrayValue -> value; else -> error(\"Invalid {} update\") }}", kind.wire_name()),
+            _ => unreachable!("DevModuleUpdateKind must declare its native payload"),
+        };
+        let _ = writeln!(
+            output,
+            "            NexaDevModuleUpdateKind.{class_name} -> {class_name}({expression})"
+        );
+    }
+    output.push_str("        }\n    }\n}\n");
+    output
+}
+
+/// A typed replacement keyed by the declaration's stable identity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DevDeclarationReplacement {
+    pub id: DevDeclarationId,
+    pub declaration: DevDeclaration,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DevDeltaOperation {
-    pub op: DevDeltaOperationKind,
-    pub path: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "present_patch_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub value: Option<serde_json::Value>,
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DevDeclaration {
+    AppBody(Vec<Node>),
+    Plugin(Plugin),
+    PluginAsset(PluginAsset),
+    Enum(EnumDecl),
+    Struct(StructDecl),
+    Function(Function),
+    BackgroundTask(BackgroundTask),
+    State(State),
+    Global(State),
+    Screen(Screen),
+    Widget(Widget),
+    Component(Component),
 }
 
-fn present_patch_value<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
-    serde_json::Value::deserialize(deserializer).map(Some)
+/// Reorders one declaration collection after replacements and removals.
+/// Names are unique within each collection and are stable declaration IDs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DevDeclarationOrdering {
+    pub kind: DevDeclarationKind,
+    pub names: Vec<String>,
 }
 
-/// Compatibility name retained for existing patch helpers.
-pub type JsonPatchOperation = DevDeltaOperation;
+/// Typed updates to module fields that are not declarations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DevModuleUpdate {
+    AppName(String),
+    StatusBar(Option<StatusBarConfig>),
+    Direction(Option<DirectionConfig>),
+    OnAppear(Option<Vec<Action>>),
+    OnAppearAsync(bool),
+    OnDisappear(Option<Vec<Action>>),
+    OnActive(Option<Vec<Action>>),
+    OnInactive(Option<Vec<Action>>),
+    OnBackground(Option<Vec<Action>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevModuleUpdateKind {
+    AppName,
+    StatusBar,
+    Direction,
+    OnAppear,
+    OnAppearAsync,
+    OnDisappear,
+    OnActive,
+    OnInactive,
+    OnBackground,
+}
+
+impl DevModuleUpdateKind {
+    pub const ALL: &'static [Self] = &[
+        Self::AppName,
+        Self::StatusBar,
+        Self::Direction,
+        Self::OnAppear,
+        Self::OnAppearAsync,
+        Self::OnDisappear,
+        Self::OnActive,
+        Self::OnInactive,
+        Self::OnBackground,
+    ];
+
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::AppName => "app_name",
+            Self::StatusBar => "status_bar",
+            Self::Direction => "direction",
+            Self::OnAppear => "on_appear",
+            Self::OnAppearAsync => "on_appear_async",
+            Self::OnDisappear => "on_disappear",
+            Self::OnActive => "on_active",
+            Self::OnInactive => "on_inactive",
+            Self::OnBackground => "on_background",
+        }
+    }
+
+    pub const fn swift_name(self) -> &'static str {
+        match self {
+            Self::AppName => "appName",
+            Self::StatusBar => "statusBar",
+            Self::Direction => "direction",
+            Self::OnAppear => "onAppear",
+            Self::OnAppearAsync => "onAppearAsync",
+            Self::OnDisappear => "onDisappear",
+            Self::OnActive => "onActive",
+            Self::OnInactive => "onInactive",
+            Self::OnBackground => "onBackground",
+        }
+    }
+
+    pub const fn kotlin_name(self) -> &'static str {
+        match self {
+            Self::AppName => "AppName",
+            Self::StatusBar => "StatusBar",
+            Self::Direction => "Direction",
+            Self::OnAppear => "OnAppear",
+            Self::OnAppearAsync => "OnAppearAsync",
+            Self::OnDisappear => "OnDisappear",
+            Self::OnActive => "OnActive",
+            Self::OnInactive => "OnInactive",
+            Self::OnBackground => "OnBackground",
+        }
+    }
+
+    const fn value_kind(self) -> &'static str {
+        match self {
+            Self::AppName => "string",
+            Self::OnAppearAsync => "bool",
+            Self::StatusBar | Self::Direction => "record_or_null",
+            Self::OnAppear | Self::OnDisappear | Self::OnActive | Self::OnInactive
+            | Self::OnBackground => "actions_or_null",
+        }
+    }
+}
+
+/// A replacement for the executable code of an unchanged function declaration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DevFunctionBody {
+    pub body: Expr,
+    pub body_actions: Option<Vec<Action>>,
+}
+
+/// Resource identity shared by localization entries and native font assets.
+/// Translation keys use `namespace` for the locale; font assets use an empty
+/// namespace and store the stable family name in `name`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DevResourceId {
+    pub kind: DevResourceKind,
+    pub namespace: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevResourceKind {
+    Translation,
+    FontAsset,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DevResourceReplacement {
+    pub id: DevResourceId,
+    pub value: DevResourceValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DevResourceValue {
+    Translation(serde_json::Value),
+    FontAsset(Vec<u8>),
+}
 
 /// Compare typed values first and serialize only the changed declarations.
 pub fn diff(previous: &DevProgram, next: &DevProgram) -> Option<DevDelta> {
@@ -123,275 +895,755 @@ pub fn diff(previous: &DevProgram, next: &DevProgram) -> Option<DevDelta> {
         return None;
     }
 
-    let mut operations = Vec::new();
-    macro_rules! diff_vec {
-        ($field:ident) => {
-            diff_slice(
-                &previous.module.$field,
-                &next.module.$field,
-                stringify!($field),
-                &mut operations,
-            )?;
+    let mut replacements = Vec::new();
+    let mut removals = Vec::new();
+    let mut orderings = Vec::new();
+    let mut module_updates = Vec::new();
+
+    diff_named_declarations(
+        &previous.module.plugins,
+        &next.module.plugins,
+        DevDeclarationKind::Plugin,
+        |value| value.namespace.clone(),
+        DevDeclaration::Plugin,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    diff_named_declarations(
+        &previous.module.plugin_assets,
+        &next.module.plugin_assets,
+        DevDeclarationKind::PluginAsset,
+        |value| value.root.clone(),
+        DevDeclaration::PluginAsset,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    diff_named_declarations(
+        &previous.module.enums,
+        &next.module.enums,
+        DevDeclarationKind::Enum,
+        |value| value.name.clone(),
+        DevDeclaration::Enum,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    diff_named_declarations(
+        &previous.module.structs,
+        &next.module.structs,
+        DevDeclarationKind::Struct,
+        |value| value.name.clone(),
+        DevDeclaration::Struct,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    let unchanged_function_indices = next
+        .change_hint
+        .as_ref()
+        .map_or(&[][..], |hint| hint.unchanged_function_indices.as_slice());
+    let unchanged_screen_indices = next
+        .change_hint
+        .as_ref()
+        .map_or(&[][..], |hint| hint.unchanged_screen_indices.as_slice());
+    let function_bodies =
+        match diff_function_bodies(
+            &previous.module.functions,
+            &next.module.functions,
+            unchanged_function_indices,
+        ) {
+            Some(changes) => changes,
+            None => {
+                diff_named_declarations_with_hint(
+                    &previous.module.functions,
+                    &next.module.functions,
+                    DevDeclarationKind::Function,
+                    |value| value.name.clone(),
+                    DevDeclaration::Function,
+                    &mut replacements,
+                    &mut removals,
+                    &mut orderings,
+                    unchanged_function_indices,
+                )?;
+                BTreeMap::new()
+            }
         };
+    diff_named_declarations(
+        &previous.module.background_tasks,
+        &next.module.background_tasks,
+        DevDeclarationKind::BackgroundTask,
+        |value| value.name.clone(),
+        DevDeclaration::BackgroundTask,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    diff_named_declarations(
+        &previous.module.states,
+        &next.module.states,
+        DevDeclarationKind::State,
+        |value| value.name.clone(),
+        DevDeclaration::State,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    diff_named_declarations(
+        &previous.module.globals,
+        &next.module.globals,
+        DevDeclarationKind::Global,
+        |value| value.name.clone(),
+        DevDeclaration::Global,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    diff_named_declarations_with_hint(
+        &previous.module.screens,
+        &next.module.screens,
+        DevDeclarationKind::Screen,
+        |value| value.name.clone(),
+        DevDeclaration::Screen,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+        unchanged_screen_indices,
+    )?;
+    diff_named_declarations(
+        &previous.module.widgets,
+        &next.module.widgets,
+        DevDeclarationKind::Widget,
+        |value| value.name.clone(),
+        DevDeclaration::Widget,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    diff_named_declarations(
+        &previous.module.components,
+        &next.module.components,
+        DevDeclarationKind::Component,
+        |value| value.name.clone(),
+        DevDeclaration::Component,
+        &mut replacements,
+        &mut removals,
+        &mut orderings,
+    )?;
+    if previous.module.body != next.module.body {
+        replacements.push(DevDeclarationReplacement {
+            id: DevDeclarationId {
+                kind: DevDeclarationKind::AppBody,
+                name: "app".to_owned(),
+            },
+            declaration: DevDeclaration::AppBody(next.module.body.clone()),
+        });
     }
-    macro_rules! diff_value {
-        ($field:ident) => {
-            diff_field(
-                &previous.module.$field,
-                &next.module.$field,
-                stringify!($field),
-                &mut operations,
-            )?;
-        };
+    if previous.module.app_name != next.module.app_name {
+        module_updates.push(DevModuleUpdate::AppName(next.module.app_name.clone()));
+    }
+    if previous.module.status_bar != next.module.status_bar {
+        module_updates.push(DevModuleUpdate::StatusBar(next.module.status_bar));
+    }
+    if previous.module.direction != next.module.direction {
+        module_updates.push(DevModuleUpdate::Direction(next.module.direction));
+    }
+    if previous.module.on_appear != next.module.on_appear {
+        module_updates.push(DevModuleUpdate::OnAppear(next.module.on_appear.clone()));
+    }
+    if previous.module.on_appear_async != next.module.on_appear_async {
+        module_updates.push(DevModuleUpdate::OnAppearAsync(next.module.on_appear_async));
+    }
+    if previous.module.on_disappear != next.module.on_disappear {
+        module_updates.push(DevModuleUpdate::OnDisappear(
+            next.module.on_disappear.clone(),
+        ));
+    }
+    if previous.module.on_active != next.module.on_active {
+        module_updates.push(DevModuleUpdate::OnActive(next.module.on_active.clone()));
+    }
+    if previous.module.on_inactive != next.module.on_inactive {
+        module_updates.push(DevModuleUpdate::OnInactive(
+            next.module.on_inactive.clone(),
+        ));
+    }
+    if previous.module.on_background != next.module.on_background {
+        module_updates.push(DevModuleUpdate::OnBackground(
+            next.module.on_background.clone(),
+        ));
     }
 
-    diff_value!(app_name);
-    diff_vec!(plugins);
-    diff_vec!(plugin_assets);
-    diff_vec!(enums);
-    diff_vec!(structs);
-    diff_vec!(functions);
-    diff_vec!(background_tasks);
-    diff_vec!(states);
-    diff_vec!(globals);
-    diff_vec!(screens);
-    diff_vec!(widgets);
-    diff_vec!(components);
-    diff_vec!(body);
-    diff_value!(status_bar);
-    diff_value!(direction);
-    diff_value!(on_appear);
-    diff_value!(on_appear_async);
-    diff_value!(on_disappear);
-    diff_value!(on_active);
-    diff_value!(on_inactive);
-    diff_value!(on_background);
-
-    let font_assets = (previous.font_assets != next.font_assets).then(|| next.font_assets.clone());
+    let (resource_replacements, resource_removals) =
+        diff_resources(previous, next);
 
     Some(DevDelta {
         protocol_version: next.protocol_version,
         base_revision: previous.revision.clone(),
         revision: next.revision.clone(),
-        operations,
+        replacements,
+        removals,
+        orderings,
+        module_updates,
+        function_bodies,
+        resource_replacements,
+        resource_removals,
         identities: (!Arc::ptr_eq(&previous.identities, &next.identities)
             && previous.identities != next.identities)
             .then(|| Arc::clone(&next.identities)),
-        translations: (previous.translations != next.translations)
-            .then(|| next.translations.clone()),
-        font_assets,
     })
 }
 
-fn diff_field<T: PartialEq + Serialize>(
-    previous: &T,
-    next: &T,
-    field: &str,
-    operations: &mut Vec<DevDeltaOperation>,
-) -> Option<()> {
-    if previous != next {
-        diff_values(previous, next, vec![field.to_owned()], operations)?;
+fn diff_resources(
+    previous: &DevProgram,
+    next: &DevProgram,
+) -> (Vec<DevResourceReplacement>, Vec<DevResourceId>) {
+    let mut previous_resources = BTreeMap::new();
+    for (locale, entries) in &previous.translations {
+        for (key, value) in entries {
+            previous_resources.insert(
+                DevResourceId {
+                    kind: DevResourceKind::Translation,
+                    namespace: locale.clone(),
+                    name: key.clone(),
+                },
+                DevResourceValue::Translation(value.clone()),
+            );
+        }
     }
-    Some(())
+    for (family, bytes) in &previous.font_assets {
+        previous_resources.insert(
+            DevResourceId {
+                kind: DevResourceKind::FontAsset,
+                namespace: String::new(),
+                name: family.clone(),
+            },
+            DevResourceValue::FontAsset(bytes.clone()),
+        );
+    }
+
+    let mut next_resources = BTreeMap::new();
+    for (locale, entries) in &next.translations {
+        for (key, value) in entries {
+            next_resources.insert(
+                DevResourceId {
+                    kind: DevResourceKind::Translation,
+                    namespace: locale.clone(),
+                    name: key.clone(),
+                },
+                DevResourceValue::Translation(value.clone()),
+            );
+        }
+    }
+    for (family, bytes) in &next.font_assets {
+        next_resources.insert(
+            DevResourceId {
+                kind: DevResourceKind::FontAsset,
+                namespace: String::new(),
+                name: family.clone(),
+            },
+            DevResourceValue::FontAsset(bytes.clone()),
+        );
+    }
+
+    let replacements = next_resources
+        .iter()
+        .filter(|(id, value)| previous_resources.get(*id) != Some(*value))
+        .map(|(id, value)| DevResourceReplacement {
+            id: id.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    let removals = previous_resources
+        .keys()
+        .filter(|id| !next_resources.contains_key(*id))
+        .cloned()
+        .collect();
+    (replacements, removals)
 }
 
-fn diff_slice<T: PartialEq + Serialize>(
+fn diff_named_declarations<T, F, D>(
     previous: &[T],
     next: &[T],
-    field: &str,
-    operations: &mut Vec<DevDeltaOperation>,
-) -> Option<()> {
+    kind: DevDeclarationKind,
+    identity: F,
+    declaration: D,
+    replacements: &mut Vec<DevDeclarationReplacement>,
+    removals: &mut Vec<DevDeclarationId>,
+    orderings: &mut Vec<DevDeclarationOrdering>,
+) -> Option<()>
+where
+    T: Clone + PartialEq,
+    F: Fn(&T) -> String,
+    D: Fn(T) -> DevDeclaration,
+{
+    diff_named_declarations_with_hint(
+        previous,
+        next,
+        kind,
+        identity,
+        declaration,
+        replacements,
+        removals,
+        orderings,
+        &[],
+    )
+}
+
+fn diff_named_declarations_with_hint<T, F, D>(
+    previous: &[T],
+    next: &[T],
+    kind: DevDeclarationKind,
+    identity: F,
+    declaration: D,
+    replacements: &mut Vec<DevDeclarationReplacement>,
+    removals: &mut Vec<DevDeclarationId>,
+    orderings: &mut Vec<DevDeclarationOrdering>,
+    unchanged_indices: &[usize],
+) -> Option<()>
+where
+    T: Clone + PartialEq,
+    F: Fn(&T) -> String,
+    D: Fn(T) -> DevDeclaration,
+{
+    let mut previous_by_id = BTreeMap::new();
+    for value in previous {
+        let name = identity(value);
+        if name.is_empty() || previous_by_id.insert(name, value).is_some() {
+            return None;
+        }
+    }
+    let mut next_names = Vec::with_capacity(next.len());
+    let mut seen = HashSet::with_capacity(next.len());
+    let unchanged_indices: HashSet<_> = unchanged_indices.iter().copied().collect();
+    for (index, value) in next.iter().enumerate() {
+        let name = identity(value);
+        if name.is_empty() || !seen.insert(name.clone()) {
+            return None;
+        }
+        next_names.push(name.clone());
+        let unchanged_at_index = unchanged_indices.contains(&index)
+            && previous
+                .get(index)
+                .is_some_and(|old| identity(old) == name);
+        if !unchanged_at_index && previous_by_id.get(&name).map_or(true, |old| *old != value) {
+            replacements.push(DevDeclarationReplacement {
+                id: DevDeclarationId {
+                    kind,
+                    name,
+                },
+                declaration: declaration(value.clone()),
+            });
+        }
+    }
+    let previous_names: Vec<_> = previous.iter().map(|value| identity(value)).collect();
+    for name in previous_by_id.keys() {
+        if !seen.contains(name) {
+            removals.push(DevDeclarationId {
+                kind,
+                name: name.clone(),
+            });
+        }
+    }
+    if previous_names != next_names {
+        orderings.push(DevDeclarationOrdering {
+            kind,
+            names: next_names,
+        });
+    }
+    Some(())
+}
+
+fn diff_function_bodies(
+    previous: &[Function],
+    next: &[Function],
+    unchanged_indices: &[usize],
+) -> Option<BTreeMap<String, DevFunctionBody>> {
     if previous.len() != next.len() {
-        return diff_values(&previous, &next, vec![field.to_owned()], operations);
+        return None;
     }
-    for (index, (previous, next)) in previous.iter().zip(next).enumerate() {
-        if previous != next {
-            diff_values(
-                previous,
-                next,
-                vec![field.to_owned(), index.to_string()],
-                operations,
-            )?;
+
+    let mut names = HashSet::with_capacity(next.len());
+    let mut updates = BTreeMap::new();
+    let unchanged_indices: HashSet<_> = unchanged_indices.iter().copied().collect();
+    for (index, (before, after)) in previous.iter().zip(next).enumerate() {
+        if !names.insert(after.name.as_str()) {
+            return None;
         }
+        if unchanged_indices.contains(&index) && before.name == after.name {
+            continue;
+        }
+        if before == after {
+            continue;
+        }
+        if function_declaration(before) != function_declaration(after) {
+            return None;
+        }
+        updates.insert(
+            after.name.clone(),
+            DevFunctionBody {
+                body: after.body.clone(),
+                body_actions: after.body_actions.clone(),
+            },
+        );
     }
-    Some(())
+    Some(updates)
 }
 
-fn diff_values<T: Serialize>(
-    previous: &T,
-    next: &T,
-    mut path: Vec<String>,
-    operations: &mut Vec<DevDeltaOperation>,
-) -> Option<()> {
-    let previous = serde_json::to_value(previous).ok()?;
-    let next = serde_json::to_value(next).ok()?;
-    diff_values_at_path(&previous, &next, &mut path, operations);
-    Some(())
+fn function_declaration(function: &Function) -> impl PartialEq + '_ {
+    let Function {
+        name,
+        receiver,
+        class_initializers,
+        is_async,
+        is_throwing,
+        failure_type,
+        parameters,
+        locals,
+        return_type,
+        body: _,
+        body_actions: _,
+    } = function;
+    (
+        name,
+        receiver,
+        class_initializers,
+        is_async,
+        is_throwing,
+        failure_type,
+        parameters,
+        locals,
+        return_type,
+    )
 }
 
-fn diff_values_at_path(
-    previous: &serde_json::Value,
-    next: &serde_json::Value,
-    path: &mut Vec<String>,
-    operations: &mut Vec<DevDeltaOperation>,
-) {
-    if previous == next {
-        return;
+/// Applies a typed delta transactionally to the retained typed program.
+/// This is also the compiler/protocol parity reference for native installers.
+pub fn apply_delta(target: &mut DevProgram, delta: &DevDelta) -> Result<(), String> {
+    validate_delta(delta)?;
+    if delta.protocol_version != DEV_IR_FORMAT_VERSION
+        || target.protocol_version != delta.protocol_version
+        || target.revision != delta.base_revision
+    {
+        return Err("delta base revision or protocol version does not match".to_owned());
     }
-    match (previous, next) {
-        (serde_json::Value::Object(previous), serde_json::Value::Object(next)) => {
-            for name in previous.keys().filter(|name| !next.contains_key(*name)) {
-                path.push(name.clone());
-                operations.push(DevDeltaOperation {
-                    op: DevDeltaOperationKind::Remove,
-                    path: path.clone(),
-                    value: None,
-                });
-                path.pop();
-            }
-            for (name, next_value) in next {
-                path.push(name.clone());
-                if let Some(previous_value) = previous.get(name) {
-                    diff_values_at_path(previous_value, next_value, path, operations);
-                } else {
-                    operations.push(DevDeltaOperation {
-                        op: DevDeltaOperationKind::Set,
-                        path: path.clone(),
-                        value: Some(next_value.clone()),
-                    });
-                }
-                path.pop();
-            }
+    let mut candidate = target.clone();
+    for id in &delta.removals {
+        remove_declaration(&mut candidate.module, id)?;
+    }
+    for replacement in &delta.replacements {
+        replace_declaration(&mut candidate.module, replacement)?;
+    }
+    for ordering in &delta.orderings {
+        apply_ordering(&mut candidate.module, ordering)?;
+    }
+    for update in &delta.module_updates {
+        apply_module_update(&mut candidate.module, update);
+    }
+    for (name, update) in &delta.function_bodies {
+        let matches = candidate
+            .module
+            .functions
+            .iter_mut()
+            .filter(|function| function.name == *name)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(format!("expected one function declaration named {name}"));
         }
-        (serde_json::Value::Array(previous), serde_json::Value::Array(next))
-            if previous.len() == next.len() =>
+        let function = matches
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing function declaration {name}"))?;
+        function.body.clone_from(&update.body);
+        function.body_actions.clone_from(&update.body_actions);
+    }
+    for id in &delta.resource_removals {
+        remove_resource(&mut candidate, id);
+    }
+    for replacement in &delta.resource_replacements {
+        install_resource(&mut candidate, replacement);
+    }
+    if let Some(identities) = &delta.identities {
+        candidate.identities = Arc::clone(identities);
+    }
+    candidate.revision.clone_from(&delta.revision);
+    *target = candidate;
+    Ok(())
+}
+
+trait NamedDeclaration {
+    fn declaration_name(&self) -> &str;
+}
+
+macro_rules! named_declaration {
+    ($type:ty, $field:ident) => {
+        impl NamedDeclaration for $type {
+            fn declaration_name(&self) -> &str { &self.$field }
+        }
+    };
+}
+
+named_declaration!(Plugin, namespace);
+named_declaration!(PluginAsset, root);
+named_declaration!(EnumDecl, name);
+named_declaration!(StructDecl, name);
+named_declaration!(Function, name);
+named_declaration!(BackgroundTask, name);
+named_declaration!(State, name);
+named_declaration!(Screen, name);
+named_declaration!(Widget, name);
+named_declaration!(Component, name);
+
+fn remove_named<T: NamedDeclaration>(values: &mut Vec<T>, name: &str) -> Result<(), String> {
+    let matches = values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| (value.declaration_name() == name).then_some(index))
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(format!("expected one declaration named {name}"));
+    }
+    values.remove(matches[0]);
+    Ok(())
+}
+
+fn upsert_named<T: NamedDeclaration>(
+    values: &mut Vec<T>,
+    name: &str,
+    value: T,
+) -> Result<(), String> {
+    if value.declaration_name() != name {
+        return Err("declaration ID does not match replacement identity".to_owned());
+    }
+    let matches = values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, existing)| (existing.declaration_name() == name).then_some(index))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [index] => values[*index] = value,
+        [] => values.push(value),
+        _ => return Err(format!("duplicate declaration named {name}")),
+    }
+    Ok(())
+}
+
+fn order_named<T: NamedDeclaration>(values: &mut Vec<T>, names: &[String]) -> Result<(), String> {
+    let mut by_name = BTreeMap::new();
+    for value in std::mem::take(values) {
+        let name = value.declaration_name().to_owned();
+        if by_name.insert(name.clone(), value).is_some() {
+            return Err(format!("duplicate declaration named {name}"));
+        }
+    }
+    let mut ordered = Vec::with_capacity(names.len());
+    for name in names {
+        ordered.push(
+            by_name
+                .remove(name)
+                .ok_or_else(|| format!("missing declaration {name} in ordering"))?,
+        );
+    }
+    if !by_name.is_empty() {
+        return Err("declaration ordering does not include every declaration".to_owned());
+    }
+    *values = ordered;
+    Ok(())
+}
+
+fn remove_declaration(module: &mut Module, id: &DevDeclarationId) -> Result<(), String> {
+    match id.kind {
+        DevDeclarationKind::Plugin => remove_named(&mut module.plugins, &id.name),
+        DevDeclarationKind::PluginAsset => remove_named(&mut module.plugin_assets, &id.name),
+        DevDeclarationKind::Enum => remove_named(&mut module.enums, &id.name),
+        DevDeclarationKind::Struct => remove_named(&mut module.structs, &id.name),
+        DevDeclarationKind::Function => remove_named(&mut module.functions, &id.name),
+        DevDeclarationKind::BackgroundTask => remove_named(&mut module.background_tasks, &id.name),
+        DevDeclarationKind::State => remove_named(&mut module.states, &id.name),
+        DevDeclarationKind::Global => remove_named(&mut module.globals, &id.name),
+        DevDeclarationKind::Screen => remove_named(&mut module.screens, &id.name),
+        DevDeclarationKind::Widget => remove_named(&mut module.widgets, &id.name),
+        DevDeclarationKind::Component => remove_named(&mut module.components, &id.name),
+        DevDeclarationKind::AppBody => Err("the app body cannot be removed".to_owned()),
+    }
+}
+
+fn replace_declaration(module: &mut Module, replacement: &DevDeclarationReplacement) -> Result<(), String> {
+    let id = &replacement.id;
+    match &replacement.declaration {
+        DevDeclaration::AppBody(nodes) if id.kind == DevDeclarationKind::AppBody && id.name == "app" => {
+            module.body.clone_from(nodes);
+            Ok(())
+        }
+        DevDeclaration::Plugin(value) if id.kind == DevDeclarationKind::Plugin => upsert_named(&mut module.plugins, &id.name, value.clone()),
+        DevDeclaration::PluginAsset(value) if id.kind == DevDeclarationKind::PluginAsset => upsert_named(&mut module.plugin_assets, &id.name, value.clone()),
+        DevDeclaration::Enum(value) if id.kind == DevDeclarationKind::Enum => upsert_named(&mut module.enums, &id.name, value.clone()),
+        DevDeclaration::Struct(value) if id.kind == DevDeclarationKind::Struct => upsert_named(&mut module.structs, &id.name, value.clone()),
+        DevDeclaration::Function(value) if id.kind == DevDeclarationKind::Function => upsert_named(&mut module.functions, &id.name, value.clone()),
+        DevDeclaration::BackgroundTask(value) if id.kind == DevDeclarationKind::BackgroundTask => upsert_named(&mut module.background_tasks, &id.name, value.clone()),
+        DevDeclaration::State(value) if id.kind == DevDeclarationKind::State => upsert_named(&mut module.states, &id.name, value.clone()),
+        DevDeclaration::Global(value) if id.kind == DevDeclarationKind::Global => upsert_named(&mut module.globals, &id.name, value.clone()),
+        DevDeclaration::Screen(value) if id.kind == DevDeclarationKind::Screen => upsert_named(&mut module.screens, &id.name, value.clone()),
+        DevDeclaration::Widget(value) if id.kind == DevDeclarationKind::Widget => upsert_named(&mut module.widgets, &id.name, value.clone()),
+        DevDeclaration::Component(value) if id.kind == DevDeclarationKind::Component => upsert_named(&mut module.components, &id.name, value.clone()),
+        _ => Err("declaration ID does not match replacement type or identity".to_owned()),
+    }
+}
+
+fn apply_ordering(module: &mut Module, ordering: &DevDeclarationOrdering) -> Result<(), String> {
+    match ordering.kind {
+        DevDeclarationKind::Plugin => order_named(&mut module.plugins, &ordering.names),
+        DevDeclarationKind::PluginAsset => order_named(&mut module.plugin_assets, &ordering.names),
+        DevDeclarationKind::Enum => order_named(&mut module.enums, &ordering.names),
+        DevDeclarationKind::Struct => order_named(&mut module.structs, &ordering.names),
+        DevDeclarationKind::Function => order_named(&mut module.functions, &ordering.names),
+        DevDeclarationKind::BackgroundTask => order_named(&mut module.background_tasks, &ordering.names),
+        DevDeclarationKind::State => order_named(&mut module.states, &ordering.names),
+        DevDeclarationKind::Global => order_named(&mut module.globals, &ordering.names),
+        DevDeclarationKind::Screen => order_named(&mut module.screens, &ordering.names),
+        DevDeclarationKind::Widget => order_named(&mut module.widgets, &ordering.names),
+        DevDeclarationKind::Component => order_named(&mut module.components, &ordering.names),
+        DevDeclarationKind::AppBody => Err("the app body does not have declaration ordering".to_owned()),
+    }
+}
+
+fn apply_module_update(module: &mut Module, update: &DevModuleUpdate) {
+    match update {
+        DevModuleUpdate::AppName(value) => module.app_name.clone_from(value),
+        DevModuleUpdate::StatusBar(value) => module.status_bar.clone_from(value),
+        DevModuleUpdate::Direction(value) => module.direction.clone_from(value),
+        DevModuleUpdate::OnAppear(value) => module.on_appear.clone_from(value),
+        DevModuleUpdate::OnAppearAsync(value) => module.on_appear_async = *value,
+        DevModuleUpdate::OnDisappear(value) => module.on_disappear.clone_from(value),
+        DevModuleUpdate::OnActive(value) => module.on_active.clone_from(value),
+        DevModuleUpdate::OnInactive(value) => module.on_inactive.clone_from(value),
+        DevModuleUpdate::OnBackground(value) => module.on_background.clone_from(value),
+    }
+}
+
+fn remove_resource(program: &mut DevProgram, id: &DevResourceId) {
+    match id.kind {
+        DevResourceKind::Translation => {
+            let remove_locale = if let Some(entries) = program.translations.get_mut(&id.namespace) {
+                entries.remove(&id.name);
+                entries.is_empty()
+            } else {
+                false
+            };
+            if remove_locale { program.translations.remove(&id.namespace); }
+        }
+        DevResourceKind::FontAsset => { program.font_assets.remove(&id.name); }
+    }
+}
+
+fn install_resource(program: &mut DevProgram, replacement: &DevResourceReplacement) {
+    match &replacement.value {
+        DevResourceValue::Translation(value) => {
+            program.translations.entry(replacement.id.namespace.clone()).or_default()
+                .insert(replacement.id.name.clone(), value.clone());
+        }
+        DevResourceValue::FontAsset(bytes) => {
+            program.font_assets.insert(replacement.id.name.clone(), bytes.clone());
+        }
+    }
+}
+
+fn validate_delta(delta: &DevDelta) -> Result<(), String> {
+    let mut removals = HashSet::with_capacity(delta.removals.len());
+    for id in &delta.removals {
+        if id.name.is_empty() || !removals.insert(id.clone()) {
+            return Err("delta contains an invalid or duplicate removal".to_owned());
+        }
+        if id.kind == DevDeclarationKind::Function
+            && delta.function_bodies.contains_key(&id.name)
         {
-            for (index, (previous_value, next_value)) in previous.iter().zip(next).enumerate() {
-                if previous_value != next_value {
-                    path.push(index.to_string());
-                    diff_values_at_path(previous_value, next_value, path, operations);
-                    path.pop();
-                }
-            }
+            return Err("function removal and function body updates conflict".to_owned());
         }
-        _ => operations.push(DevDeltaOperation {
-            op: DevDeltaOperationKind::Set,
-            path: path.clone(),
-            value: Some(next.clone()),
-        }),
     }
-}
-
-/// Applies a `DevDelta` to a JSON representation of its retained program.
-pub fn apply_patch(target: &mut serde_json::Value, patch: &DevDelta) -> Result<(), String> {
-    for op in &patch.operations {
-        apply_operation(target, op)?;
+    let mut replacements = HashSet::with_capacity(delta.replacements.len());
+    for replacement in &delta.replacements {
+        if replacement.id.name.is_empty()
+            || !replacements.insert(replacement.id.clone())
+            || removals.contains(&replacement.id)
+        {
+            return Err("delta contains an invalid, duplicate, or conflicting replacement".to_owned());
+        }
+        let expected_kind = match &replacement.declaration {
+            DevDeclaration::AppBody(_) => DevDeclarationKind::AppBody,
+            DevDeclaration::Plugin(_) => DevDeclarationKind::Plugin,
+            DevDeclaration::PluginAsset(_) => DevDeclarationKind::PluginAsset,
+            DevDeclaration::Enum(_) => DevDeclarationKind::Enum,
+            DevDeclaration::Struct(_) => DevDeclarationKind::Struct,
+            DevDeclaration::Function(_) => DevDeclarationKind::Function,
+            DevDeclaration::BackgroundTask(_) => DevDeclarationKind::BackgroundTask,
+            DevDeclaration::State(_) => DevDeclarationKind::State,
+            DevDeclaration::Global(_) => DevDeclarationKind::Global,
+            DevDeclaration::Screen(_) => DevDeclarationKind::Screen,
+            DevDeclaration::Widget(_) => DevDeclarationKind::Widget,
+            DevDeclaration::Component(_) => DevDeclarationKind::Component,
+        };
+        if replacement.id.kind != expected_kind {
+            return Err("declaration ID does not match replacement type".to_owned());
+        }
+        if expected_kind == DevDeclarationKind::Function
+            && delta.function_bodies.contains_key(&replacement.id.name)
+        {
+            return Err("function declaration and function body updates conflict".to_owned());
+        }
+    }
+    if delta.function_bodies.keys().any(String::is_empty) {
+        return Err("delta contains an empty function body identity".to_owned());
+    }
+    let mut orderings = HashSet::with_capacity(delta.orderings.len());
+    if delta.orderings.iter().any(|ordering| !orderings.insert(ordering.kind)) {
+        return Err("delta contains duplicate declaration orderings".to_owned());
+    }
+    let mut module_updates = HashSet::new();
+    for update in &delta.module_updates {
+        let kind = match update {
+            DevModuleUpdate::AppName(_) => "app_name",
+            DevModuleUpdate::StatusBar(_) => "status_bar",
+            DevModuleUpdate::Direction(_) => "direction",
+            DevModuleUpdate::OnAppear(_) => "on_appear",
+            DevModuleUpdate::OnAppearAsync(_) => "on_appear_async",
+            DevModuleUpdate::OnDisappear(_) => "on_disappear",
+            DevModuleUpdate::OnActive(_) => "on_active",
+            DevModuleUpdate::OnInactive(_) => "on_inactive",
+            DevModuleUpdate::OnBackground(_) => "on_background",
+        };
+        if !module_updates.insert(kind) {
+            return Err("delta contains duplicate module updates".to_owned());
+        }
+    }
+    let mut resource_ids = HashSet::with_capacity(
+        delta.resource_replacements.len() + delta.resource_removals.len(),
+    );
+    for id in &delta.resource_removals {
+        if !valid_resource_id(id) || !resource_ids.insert(id.clone()) {
+            return Err("delta contains an invalid or duplicate resource removal".to_owned());
+        }
+    }
+    for replacement in &delta.resource_replacements {
+        if !valid_resource_id(&replacement.id) || !resource_ids.insert(replacement.id.clone()) {
+            return Err("delta contains an invalid, duplicate, or conflicting resource replacement".to_owned());
+        }
+        let value_kind = match &replacement.value {
+            DevResourceValue::Translation(_) => DevResourceKind::Translation,
+            DevResourceValue::FontAsset(_) => DevResourceKind::FontAsset,
+        };
+        if replacement.id.kind != value_kind {
+            return Err("resource ID does not match replacement type".to_owned());
+        }
     }
     Ok(())
 }
 
-/// Applies a single `DevDeltaOperation` to a target JSON value.
-pub fn apply_operation(root: &mut serde_json::Value, op: &DevDeltaOperation) -> Result<(), String> {
-    if op.path.is_empty() {
-        if let (JsonPatchKind::Set, Some(val)) = (&op.op, &op.value) {
-            *root = val.clone();
-            return Ok(());
+fn valid_resource_id(id: &DevResourceId) -> bool {
+    !id.name.is_empty()
+        && match id.kind {
+            DevResourceKind::Translation => !id.namespace.is_empty(),
+            DevResourceKind::FontAsset => id.namespace.is_empty(),
         }
-        return Err("invalid root operation".to_string());
-    }
-
-    let (parent_tokens, last_token) = op.path.split_at(op.path.len() - 1);
-    let mut current = root;
-    for token in parent_tokens {
-        match current {
-            serde_json::Value::Object(map) => {
-                current = map
-                    .get_mut(token)
-                    .ok_or_else(|| format!("path segment not found: {} in {:?}", token, op.path))?;
-            }
-            serde_json::Value::Array(arr) => {
-                let idx: usize = token
-                    .parse()
-                    .map_err(|_| format!("invalid array index {} in {:?}", token, op.path))?;
-                current = arr.get_mut(idx).ok_or_else(|| {
-                    format!("array index out of bounds: {} in {:?}", idx, op.path)
-                })?;
-            }
-            _ => {
-                return Err(format!(
-                    "cannot traverse through primitive at segment {}",
-                    token
-                ));
-            }
-        }
-    }
-
-    let target_key = &last_token[0];
-    match op.op {
-        JsonPatchKind::Set => {
-            let val = op
-                .value
-                .clone()
-                .ok_or_else(|| "missing value for set".to_string())?;
-            match current {
-                serde_json::Value::Object(map) => {
-                    map.insert(target_key.clone(), val);
-                }
-                serde_json::Value::Array(arr) => {
-                    if target_key == "-" {
-                        arr.push(val);
-                    } else {
-                        let idx: usize = target_key.parse().map_err(|_| {
-                            format!("invalid array index {} in {:?}", target_key, op.path)
-                        })?;
-                        if idx < arr.len() {
-                            arr[idx] = val;
-                        } else if idx == arr.len() {
-                            arr.push(val);
-                        } else {
-                            return Err(format!(
-                                "array index out of bounds for set: {} (len {})",
-                                idx,
-                                arr.len()
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    return Err(format!(
-                        "cannot set property on non-container at {:?}",
-                        op.path
-                    ));
-                }
-            }
-        }
-        JsonPatchKind::Remove => match current {
-            serde_json::Value::Object(map) => {
-                map.remove(target_key);
-            }
-            serde_json::Value::Array(arr) => {
-                let idx: usize = target_key
-                    .parse()
-                    .map_err(|_| format!("invalid array index {} in {:?}", target_key, op.path))?;
-                if idx < arr.len() {
-                    arr.remove(idx);
-                } else {
-                    return Err(format!(
-                        "array index out of bounds for remove: {} (len {})",
-                        idx,
-                        arr.len()
-                    ));
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "cannot remove property from non-container at {:?}",
-                    op.path
-                ));
-            }
-        },
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +1665,50 @@ pub enum IdentityKind {
     Component,
     ComponentState,
     Node,
+}
+
+impl IdentityKind {
+    pub const ALL: &'static [Self] = &[
+        Self::AppState,
+        Self::Screen,
+        Self::ScreenState,
+        Self::Component,
+        Self::ComponentState,
+        Self::Node,
+    ];
+
+    const fn wire_name(self) -> &'static str {
+        match self {
+            Self::AppState => "app_state",
+            Self::Screen => "screen",
+            Self::ScreenState => "screen_state",
+            Self::Component => "component",
+            Self::ComponentState => "component_state",
+            Self::Node => "node",
+        }
+    }
+
+    const fn swift_name(self) -> &'static str {
+        match self {
+            Self::AppState => "appState",
+            Self::Screen => "screen",
+            Self::ScreenState => "screenState",
+            Self::Component => "component",
+            Self::ComponentState => "componentState",
+            Self::Node => "node",
+        }
+    }
+
+    const fn kotlin_name(self) -> &'static str {
+        match self {
+            Self::AppState => "AppState",
+            Self::Screen => "Screen",
+            Self::ScreenState => "ScreenState",
+            Self::Component => "Component",
+            Self::ComponentState => "ComponentState",
+            Self::Node => "Node",
+        }
+    }
 }
 
 /// Lower a typed module into a full-replacement dev payload with stable,

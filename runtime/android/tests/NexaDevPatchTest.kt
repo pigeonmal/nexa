@@ -1,5 +1,6 @@
 package __NEXA_PACKAGE__
 
+import androidx.compose.runtime.snapshots.Snapshot
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -134,281 +135,155 @@ class NexaDevPatchTest {
         .put("functions", JSONArray(functions))
         .put("components", JSONArray(components))
 
-    private fun operations(vararg values: String): JSONArray = JSONArray().apply {
-        values.forEach { put(JSONObject(it)) }
+    private fun typed(module: JSONObject) = decodeNexaDevValue(module) as NexaDevValue.ObjectValue
+
+    private fun kind(value: String): NexaDevDeclarationKind =
+        NexaDevDeclarationKind.values().single { it.wireValue == value }
+
+    private fun id(kind: String, name: String) = NexaDevDeclarationId(kind(kind), name)
+
+    private fun bodyReplacement(nodes: JSONArray): List<NexaDevDeclarationReplacement> {
+        val typedNodes = decodeNexaDevValue(nodes) as NexaDevValue.ArrayValue
+        return listOf(NexaDevDeclarationReplacement(
+            id("app_body", "app"),
+            NexaDevDeclaration.AppBody(typedNodes.values.map { NexaDevTaggedRecord.node(it) }),
+        ))
     }
 
+    private fun declarationReplacement(wireKind: String, name: String, value: JSONObject) =
+        NexaDevDeclarationReplacement(
+            id(wireKind, name),
+            NexaDevDeclaration.decode(kind(wireKind), decodeNexaDevValue(value)),
+        )
+
     @Test
-    fun nestedSetBuildsCandidateWithoutMutatingBase() {
+    fun typedBodyReplacementBuildsCandidateWithoutMutatingBase() {
         val base = module(body = """[{"Text":{"text":"before"}}]""")
-        val before = base.toString()
+        val original = base.toString()
         val prepared = NexaDevProgramPatch.prepare(
+            typed(base),
             base,
-            operations("""{"op":"set","path":["body", "0", "Text", "text"],"value":"after"}"""),
+            bodyReplacement(JSONArray("""[{"Text":{"text":"after"}}]""")),
+            emptyList(),
+            emptyList(),
+            emptyList(),
         )
-        assertTrue(prepared != null)
-        prepared!!
-        assertEquals("before", base.getJSONArray("body").getJSONObject(0).getJSONObject("Text").getString("text"))
-        assertEquals("after", prepared.candidate.getJSONArray("body").getJSONObject(0).getJSONObject("Text").getString("text"))
-        assertEquals(before, base.toString())
-        assertNotSame(base, prepared.candidate)
-        assertSame(base, prepared.baseModule)
+
+        assertNotNull(prepared)
+        assertNotSame(base, prepared?.candidate)
+        assertEquals("after", prepared?.candidate?.optJSONArray("body")
+            ?.optJSONObject(0)?.optJSONObject("Text")?.optString("text"))
+        assertEquals(original, base.toString())
     }
 
     @Test
-    fun unchangedSiblingsShareTheOriginalBranch() {
-        val base = module(
-            body = """[{"Text":{"text":"a"}},{"Text":{"text":"b"}}]""",
-        )
+    fun typedScreenReplacementInvalidatesOnlyItsNamedScreenScope() {
+        val base = module(screens = """[{"name":"Home","states":[]},{"name":"Settings","states":[]}]""")
+        val next = JSONObject().put("name", "Settings").put("states", JSONArray())
+            .put("body", JSONArray("""[{"Text":{"text":"next"}}]"""))
         val prepared = NexaDevProgramPatch.prepare(
+            typed(base),
             base,
-            operations("""{"op":"set","path":["body", "1", "Text", "text"],"value":"c"}"""),
-        )!!
-        val originalRows = base.getJSONArray("body")
-        val candidateRows = prepared.candidate.getJSONArray("body")
-        // The patched row is copied; the untouched row keeps structural sharing.
-        assertSame(originalRows.get(0), candidateRows.get(0))
-        assertNotSame(originalRows.get(1), candidateRows.get(1))
-    }
-
-    @Test
-    fun invalidPointerIsRejected() {
-        val base = module()
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"set","path":"body/0","value":1}""")))
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"set","path":["body",2],"value":1}""")))
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"set","path":["body",null],"value":1}""")))
-    }
-
-    @Test
-    fun rootReplacementWithNonObjectIsRejected() {
-        val base = module()
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"set","path":[],"value":1}""")))
-    }
-
-    @Test
-    fun rootRemovalIsRejected() {
-        val base = module()
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"remove","path":[]}""")))
-    }
-
-    @Test
-    fun batchedRootReplacementIsRejected() {
-        val base = module()
-        val replacement = module(body = """[{"Text":{"text":"replaced"}}]""")
-        assertNull(
-            NexaDevProgramPatch.prepare(
-                base,
-                operations(
-                    """{"op":"set","path":[],"value":$replacement}""",
-                    """{"op":"set","path":["version"],"value":2}"""
-                )
-            )
+            listOf(declarationReplacement("screen", "Settings", next)),
+            emptyList(),
+            emptyList(),
+            emptyList(),
         )
+
+        assertNotNull(prepared)
+        assertEquals(setOf("Settings"), prepared?.screenNames)
+        assertEquals("Home", prepared?.candidate?.optJSONArray("screens")?.optJSONObject(0)?.optString("name"))
+        val textNode = prepared?.changedScreens?.get("Settings")
+            ?.optJSONArray("body")?.optJSONObject(0)
+        assertEquals(NexaDevNodeTag.TEXT, textNode?.let { prepared?.boundNodeKinds?.get(it) })
     }
 
     @Test
-    fun escapedPathSegmentsAreDecoded() {
-        val base = module(body = """[{"Text":{"~key":"x"}}]""")
-        val prepared = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":["body", "0", "Text", "~key"],"value":"y"}"""),
-        )!!
-        assertEquals(
-            "y",
-            prepared.candidate.getJSONArray("body").getJSONObject(0).getJSONObject("Text").getString("~key"),
-        )
+    fun explicitOrderingReordersDeclarationsAfterReplacement() {
+        val base = module(screens = """[{"name":"A"},{"name":"B"}]""")
+        val ordering = listOf(NexaDevDeclarationOrdering(kind("screen"), listOf("B", "A")))
+        val prepared = NexaDevProgramPatch.prepare(typed(base), base, emptyList(), emptyList(), ordering, emptyList())
+
+        assertNotNull(prepared)
+        val screens = prepared?.candidate?.optJSONArray("screens")
+        assertEquals("B", screens?.optJSONObject(0)?.optString("name"))
+        assertEquals("A", screens?.optJSONObject(1)?.optString("name"))
+        assertNull(prepared?.screenNames)
     }
 
     @Test
-    fun duplicateAndAncestorPathsAreRejected() {
-        val base = module(body = """[{"Text":{"text":"x"}}]""")
-        assertNull(
-            NexaDevProgramPatch.prepare(
-                base,
-                operations(
-                    """{"op":"set","path":["body", "0", "Text", "text"],"value":"a"}""",
-                    """{"op":"set","path":["body", "0", "Text", "text"],"value":"b"}""",
+    fun typedRemovalRemovesTheNamedDeclarationAndRetainsOtherRecords() {
+        val base = module(screens = """[{"name":"A"},{"name":"B"}]""")
+        val removals = listOf(id("screen", "A"))
+        val prepared = NexaDevProgramPatch.prepare(typed(base), base, emptyList(), removals, emptyList(), emptyList())
+
+        assertNotNull(prepared)
+        assertEquals(1, prepared?.candidate?.optJSONArray("screens")?.length())
+        assertEquals("B", prepared?.candidate?.optJSONArray("screens")?.optJSONObject(0)?.optString("name"))
+        assertNull(prepared?.screenNames)
+    }
+
+    @Test
+    fun mismatchedStableIdentityAndOrderingAreRejected() {
+        val base = module(screens = """[{"name":"A"}]""")
+        val wrongReplacement = listOf(declarationReplacement("screen", "A", JSONObject().put("name", "B")))
+        assertNull(NexaDevProgramPatch.prepare(typed(base), base, wrongReplacement, emptyList(), emptyList(), emptyList()))
+
+        val wrongOrdering = listOf(NexaDevDeclarationOrdering(kind("screen"), listOf("missing")))
+        assertNull(NexaDevProgramPatch.prepare(typed(base), base, emptyList(), emptyList(), wrongOrdering, emptyList()))
+        assertNull(NexaDevProgramPatch.prepare(typed(base), base, emptyList(), emptyList(), emptyList(), emptyList()))
+    }
+
+    @Test
+    fun functionBodyDeltaUsesTheCompiledFunctionPath() {
+        val function = JSONObject()
+            .put("name", "heading")
+            .put("parameters", JSONArray())
+            .put("locals", JSONArray())
+            .put("body", JSONObject().put("String", "after"))
+        val base = module(functions = """[{"name":"heading","parameters":[],"locals":[],"body":{"String":"before"}}]""")
+        val bodies = mapOf(
+            "heading" to NexaDevFunctionBody(
+                NexaDevTaggedRecord.expression(
+                    NexaDevValue.ObjectValue(mapOf("String" to NexaDevValue.StringValue("after"))),
                 ),
+                null,
             ),
         )
-        assertNull(
-            NexaDevProgramPatch.prepare(
-                base,
-                operations(
-                    """{"op":"remove","path":["body", "0"]}""",
-                    """{"op":"set","path":["body", "0", "Text"],"value":{}}""",
-                ),
-            ),
-        )
-    }
-
-    @Test
-    fun missingAndOutOfRangeTargetsAreRejected() {
-        val base = module(body = """[{"Text":{"text":"x"}}]""")
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"remove","path":["missing"]}""")))
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"set","path":["body", "4", "Text", "text"],"value":"a"}""")))
-    }
-
-    @Test
-    fun validArrayRemovalProducesAnEmptyBody() {
-        val base = module(body = """[{"Text":{"text":"x"}}]""")
         val prepared = NexaDevProgramPatch.prepare(
+            typed(base),
             base,
-            operations("""{"op":"remove","path":["body", "0"]}"""),
+            emptyList(),
+            emptyList(),
+            emptyList(),
+            emptyList(),
+            functionBodies = bodies,
         )
 
-        assertEquals(0, prepared?.candidate?.getJSONArray("body")?.length())
+        assertNotNull(prepared)
+        assertTrue(prepared?.functionBodiesOnly == true)
+        assertEquals("after", prepared?.candidate?.optJSONArray("functions")
+            ?.optJSONObject(0)?.optJSONObject("body")?.optString("String"))
+        assertNotNull(NexaDevFunctionProgram.compile(function))
     }
 
     @Test
-    fun candidateRootMustKeepTheModuleShape() {
+    fun typedOptionalModuleValueCanExplicitlyBecomeNull() {
+        val base = module().put("status_bar", JSONObject().put("hidden", false))
+        val updates = listOf(NexaDevModuleUpdate.StatusBar(NexaDevValue.Null))
+        val prepared = NexaDevProgramPatch.prepare(typed(base), base, emptyList(), emptyList(), emptyList(), updates)
+
+        assertNotNull(prepared)
+        assertTrue(prepared?.candidate?.isNull("status_bar") == true)
+    }
+
+    @Test
+    fun resourceOnlyDeltaMayCarryNoProgramDeclarations() {
         val base = module()
-        // Setting a whole required section to a non-array breaks the shape.
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"set","path":["body"],"value":"nope"}""")))
-    }
-
-    @Test
-    fun presentationOnlyClassificationRecognizesNestedPresentationValues() {
-        val base = module(body = """[{"Text":{"text":"x","font_size":12}}]""")
-        val presentation = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":["body", "0", "Text", "font_size"],"value":18}"""),
-        )!!
-        assertTrue(presentation.presentationOnly)
-        assertFalse(presentation.functionBodiesOnly)
-        assertNull(presentation.screenIndices)
-
-        val staticColor = NexaDevProgramPatch.prepare(
-            module(body = """[{"Column":{"style":{"background":{"Static":{"red":10,"green":20,"blue":30,"alpha":255}}}}}]"""),
-            operations("""{"op":"set","path":["body", "0", "Column", "style", "background", "Static", "red"],"value":240}"""),
-        )!!
-        assertTrue(staticColor.presentationOnly)
-
-        val textValue = NexaDevProgramPatch.prepare(
-            module(body = """[{"Text":{"value":{"String":"Before"}}}]"""),
-            operations("""{"op":"set","path":["body", "0", "Text", "value", "String"],"value":"After"}"""),
-        )!!
-        assertTrue(textValue.presentationOnly)
-
-        val structural = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":["body", "0", "Text"],"value":{}}"""),
-        )!!
-        assertFalse(structural.presentationOnly)
-    }
-
-    @Test
-    fun functionBodyOnlyClassificationIsDetected() {
-        val base = module(
-            functions = """[{"name":"increment","body":[],"body_actions":[]}]""",
+        val prepared = NexaDevProgramPatch.prepare(
+            typed(base), base, emptyList(), emptyList(), emptyList(), emptyList(), hasResourceChanges = true,
         )
-        val prepared = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":["functions", "0", "body"],"value":[]}"""),
-        )!!
-        assertTrue(prepared.functionBodiesOnly)
-        assertFalse(prepared.presentationOnly)
-
-        val actions = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":["functions", "0", "body_actions"],"value":[]}"""),
-        )!!
-        assertTrue(actions.functionBodiesOnly)
-    }
-
-    @Test
-    fun screenScopedClassificationCollectsIndices() {
-        val base = module(
-            screens = """[{"name":"Home","body":[]},{"name":"Settings","body":[]}]""",
-        )
-        val prepared = NexaDevProgramPatch.prepare(
-            base,
-            operations(
-                """{"op":"set","path":["screens", "0", "body"],"value":[]}""",
-                """{"op":"set","path":["screens", "1", "name"],"value":"Preferences"}""",
-            ),
-        )!!
-        assertEquals(setOf(0, 1), prepared.screenIndices)
-        assertFalse(prepared.presentationOnly)
-        assertFalse(prepared.functionBodiesOnly)
-    }
-
-    @Test
-    fun mixedScopeFallsBackToFullInstall() {
-        val base = module(screens = """[{"name":"Home","body":[]}]""")
-        val prepared = NexaDevProgramPatch.prepare(
-            base,
-            operations(
-                """{"op":"set","path":["screens", "0", "body"],"value":[]}""",
-                """{"op":"set","path":["app_name"],"value":"Renamed"}""",
-            ),
-        )!!
-        assertNull(prepared.screenIndices)
-        assertFalse(prepared.presentationOnly)
-        assertFalse(prepared.functionBodiesOnly)
-    }
-
-    @Test
-    fun nestedSetOnNewPropertyBuildsCandidateWithoutMutatingBase() {
-        val base = module(body = """[{"Text":{"text":"before"}}]""")
-        val before = base.toString()
-        val prepared = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":["body", "0", "Text", "font_size"],"value":18}"""),
-        )
-        assertTrue(prepared != null)
-        prepared!!
-        assertFalse(base.getJSONArray("body").getJSONObject(0).getJSONObject("Text").has("font_size"))
-        assertEquals(18, prepared.candidate.getJSONArray("body").getJSONObject(0).getJSONObject("Text").getInt("font_size"))
-        assertEquals("before", prepared.candidate.getJSONArray("body").getJSONObject(0).getJSONObject("Text").getString("text"))
-        assertEquals(before, base.toString())
-        assertTrue(prepared.presentationOnly)
-    }
-
-    @Test
-    fun arrayAppendAndRemoveOperations() {
-        val base = module(body = """[{"Text":{"text":"row0"}}]""")
-        val appended = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":["body", "-"],"value":{"Text":{"text":"row1"}}}"""),
-        )!!
-        assertEquals(2, appended.candidate.getJSONArray("body").length())
-        assertEquals("row1", appended.candidate.getJSONArray("body").getJSONObject(1).getJSONObject("Text").getString("text"))
-
-        val removed = NexaDevProgramPatch.prepare(
-            appended.candidate,
-            operations("""{"op":"remove","path":["body", "0"]}"""),
-        )!!
-        assertEquals(1, removed.candidate.getJSONArray("body").length())
-        assertEquals("row1", removed.candidate.getJSONArray("body").getJSONObject(0).getJSONObject("Text").getString("text"))
-    }
-
-    @Test
-    fun rootReplacementWithValidModule() {
-        val base = module(body = """[{"Text":{"text":"initial"}}]""")
-        val replacement = module(body = """[{"Text":{"text":"replaced"}}]""")
-        val prepared = NexaDevProgramPatch.prepare(
-            base,
-            operations("""{"op":"set","path":[],"value":$replacement}"""),
-        )!!
-        assertEquals("replaced", prepared.candidate.getJSONArray("body").getJSONObject(0).getJSONObject("Text").getString("text"))
-    }
-
-    @Test
-    fun removeNonexistentPropertyIsRejected() {
-        val base = module(body = """[{"Text":{"text":"x"}}]""")
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"remove","path":["body", "0", "Text", "nonexistent"]}""")))
-    }
-
-    @Test
-    fun unsupportedOperationKindsAreRejected() {
-        val base = module()
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"move","path":["body", "0"],"value":1}""")))
-        assertNull(NexaDevProgramPatch.prepare(base, operations("""{"op":"add","path":["body", "0"],"value":1}""")))
-    }
-
-    @Test
-    fun emptyOperationListIsRejected() {
-        assertNull(NexaDevProgramPatch.prepare(module(), JSONArray()))
+        assertNotNull(prepared)
+        assertEquals(0, prepared?.changeCount)
     }
 }

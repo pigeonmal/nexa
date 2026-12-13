@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{AccessibilityRole, Expr, Node};
+use nexa_ir::{AccessibilityRole, Expr, Node, NodeKind};
 
 use crate::generator::engine::imports::ImportSet;
 use crate::generator::{expressions::expression, features::Features};
@@ -75,10 +75,13 @@ pub(crate) fn render_accessibility_with_children(
     out: &mut SourceWriter,
     render_children: impl FnOnce(&[Node], usize, &mut SourceWriter),
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Accessibility)
+        .kotlin_primitive
+        .expect("Accessibility primitive must come from its shared component contract");
     let child_has_same_image_label = matches!((label, children),
         (Expr::String(label), [Node::Image { description, .. }]) if description == label
     );
-    out.line_at(depth, format_args!("NexaAccessibilityPrimitive("));
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("label = {},", expression(label)));
     out.line_at(
         depth + 1,

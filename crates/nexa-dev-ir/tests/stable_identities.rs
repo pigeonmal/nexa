@@ -7,6 +7,14 @@ use nexa_ir::{
     adaptive_layout::{LayoutEdge, SafeAreaInsetPlan, ScrollOwnerResolution},
 };
 
+fn has_app_body_replacement(delta: &nexa_dev_ir::DevDelta) -> bool {
+    delta.replacements.iter().any(|replacement| {
+        replacement.id.kind == nexa_dev_ir::DevDeclarationKind::AppBody
+            && replacement.id.name == "app"
+            && matches!(&replacement.declaration, nexa_dev_ir::DevDeclaration::AppBody(_))
+    })
+}
+
 fn module(body: Vec<Node>, state_type: Type) -> Module {
     Module {
         widgets: Vec::new(),
@@ -152,14 +160,8 @@ fn double_tap_action_changes_are_carried_by_a_hot_reload_patch() {
     assert_eq!(payload["body"][0]["Pressable"]["fill_max_size"], true);
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("changed action is patchable");
-    assert_eq!(patch.operations.len(), 1);
-    assert!(
-        patch.operations[0]
-            .path
-            .iter()
-            .any(|segment| segment == "double_tap_actions")
-    );
-    assert_eq!(patch.operations[0].value, Some(serde_json::json!("2")));
+    assert_eq!(patch.replacements.len(), 1);
+    assert!(has_app_body_replacement(&patch));
 }
 
 #[test]
@@ -187,14 +189,8 @@ fn pinch_callback_changes_are_carried_by_a_hot_reload_patch() {
     assert!(payload["body"][0]["Pressable"]["pinch_actions"].is_array());
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("pinch callback is patchable");
-    assert_eq!(patch.operations.len(), 1);
-    assert!(
-        patch.operations[0]
-            .path
-            .iter()
-            .any(|segment| segment == "pinch_actions")
-    );
-    assert_eq!(patch.operations[0].value, Some(serde_json::json!("1.5")));
+    assert_eq!(patch.replacements.len(), 1);
+    assert!(has_app_body_replacement(&patch));
 }
 
 #[test]
@@ -215,12 +211,8 @@ fn long_press_duration_changes_are_carried_by_a_hot_reload_patch() {
     );
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("duration is patchable");
-    assert_eq!(patch.operations.len(), 1);
-    assert_eq!(
-        patch.operations[0].path,
-        ["body", "0", "Pressable", "long_press_duration_ms", "Static"]
-    );
-    assert_eq!(patch.operations[0].value, Some(serde_json::json!(750)));
+    assert_eq!(patch.replacements.len(), 1);
+    assert!(has_app_body_replacement(&patch));
 }
 
 #[test]
@@ -241,9 +233,8 @@ fn conditional_transition_changes_are_carried_by_a_hot_reload_patch() {
     let payload = serde_json::to_value(&updated.module).expect("Dev IR serializes");
     assert_eq!(payload["body"][0]["If"]["transition"], "Fade");
     let patch = nexa_dev_ir::diff(&original, &updated).expect("transition change is patchable");
-    assert_eq!(patch.operations.len(), 1);
-    assert_eq!(patch.operations[0].path, ["body", "0", "If", "transition"]);
-    assert_eq!(patch.operations[0].value, Some(serde_json::json!("Fade")));
+    assert_eq!(patch.replacements.len(), 1);
+    assert!(has_app_body_replacement(&patch));
 }
 
 #[test]
@@ -269,12 +260,8 @@ fn navigation_transition_updates_preserve_the_navigation_node_identity() {
     assert_eq!(original.identities, updated.identities);
     let patch = nexa_dev_ir::diff(&original, &updated)
         .expect("a transition edit should patch the existing stack node");
-    assert_eq!(patch.operations.len(), 1);
-    assert_eq!(
-        patch.operations[0].path,
-        ["body", "0", "NavigationStack", "transition"]
-    );
-    assert_eq!(patch.operations[0].value, Some(serde_json::json!("Fade")));
+    assert_eq!(patch.replacements.len(), 1);
+    assert!(has_app_body_replacement(&patch));
 }
 
 fn component_call(name: &str) -> Node {
@@ -405,7 +392,7 @@ fn shape_primitive_has_a_stable_dev_identity_and_typed_payload() {
 }
 
 #[test]
-fn diff_sends_only_the_changed_expression_path() {
+fn diff_sends_a_typed_replacement_for_the_changed_rendered_scope() {
     let original = lower(
         &module(vec![text("Before")], Type::Numeric(NumericType::Int32)),
         "revision-1",
@@ -418,12 +405,8 @@ fn diff_sends_only_the_changed_expression_path() {
     let patch = nexa_dev_ir::diff(&original, &updated).expect("module change should be patchable");
     assert_eq!(patch.base_revision, "revision-1");
     assert_eq!(patch.revision, "revision-2");
-    assert_eq!(patch.operations.len(), 1);
-    assert_eq!(
-        patch.operations[0].path,
-        ["body", "0", "Text", "value", "String"]
-    );
-    assert_eq!(patch.operations[0].value, Some(serde_json::json!("After")));
+    assert_eq!(patch.replacements.len(), 1);
+    assert!(has_app_body_replacement(&patch));
 }
 
 #[test]
@@ -481,9 +464,8 @@ fn diff_replaces_an_array_when_its_shape_changes() {
 
     let patch = nexa_dev_ir::diff(&original, &updated).expect("module change should be patchable");
 
-    assert_eq!(patch.operations.len(), 1);
-    assert_eq!(patch.operations[0].path, ["body"]);
-    assert!(patch.operations[0].value.is_some());
+    assert_eq!(patch.replacements.len(), 1);
+    assert!(has_app_body_replacement(&patch));
 }
 
 #[test]
@@ -494,7 +476,10 @@ fn translation_edits_are_sent_as_patch_data_without_module_changes() {
         "before",
         BTreeMap::from([(
             "fr".to_owned(),
-            BTreeMap::from([("Save".to_owned(), serde_json::json!("Enregistrer"))]),
+            BTreeMap::from([
+                ("Save".to_owned(), serde_json::json!("Enregistrer")),
+                ("Remove".to_owned(), serde_json::json!("Supprimer")),
+            ]),
         )]),
     );
     let after = nexa_dev_ir::lower_with_translations(
@@ -507,8 +492,21 @@ fn translation_edits_are_sent_as_patch_data_without_module_changes() {
     );
 
     let patch = nexa_dev_ir::diff(&before, &after).expect("translation edit should be patchable");
-    assert!(patch.operations.is_empty());
-    assert_eq!(patch.translations, Some(after.translations));
+    assert!(patch.replacements.is_empty());
+    assert!(patch.removals.is_empty());
+    assert!(patch.orderings.is_empty());
+    assert!(patch.module_updates.is_empty());
+    assert!(patch.resource_replacements.iter().any(|resource| {
+        resource.id.kind == nexa_dev_ir::DevResourceKind::Translation
+            && resource.id.namespace == "fr"
+            && resource.id.name == "Save"
+    }));
+    assert!(patch.resource_removals.iter().any(|id| {
+        id.kind == nexa_dev_ir::DevResourceKind::Translation && id.name == "Remove"
+    }));
+    let mut installed = before.clone();
+    nexa_dev_ir::apply_delta(&mut installed, &patch).expect("apply translation delta");
+    assert_eq!(installed.translations, after.translations);
 }
 
 #[test]
@@ -529,14 +527,14 @@ fn diff_hot_reloads_custom_component_renames_and_removals() {
     let rename_patch = nexa_dev_ir::diff(&original, &renamed)
         .expect("renaming a custom component should be patchable");
 
-    assert!(rename_patch.operations.iter().any(|operation| {
-        operation.path == ["components", "0", "name"]
-            && operation.value == Some(serde_json::json!("ProductCard"))
+    assert!(rename_patch.replacements.iter().any(|replacement| {
+        replacement.id.kind == nexa_dev_ir::DevDeclarationKind::Component
+            && replacement.id.name == "ProductCard"
     }));
-    assert!(rename_patch.operations.iter().any(|operation| {
-        operation.path == ["body", "0", "ComponentCall", "name"]
-            && operation.value == Some(serde_json::json!("ProductCard"))
+    assert!(rename_patch.removals.iter().any(|id| {
+        id.kind == nexa_dev_ir::DevDeclarationKind::Component && id.name == "Card"
     }));
+    assert!(has_app_body_replacement(&rename_patch));
 
     let mut removed_module = module(
         vec![text("Standalone after component removal")],
@@ -547,17 +545,10 @@ fn diff_hot_reloads_custom_component_renames_and_removals() {
     let remove_patch =
         nexa_dev_ir::diff(&renamed, &removed).expect("removing a component should be patchable");
 
-    assert!(remove_patch.operations.iter().any(|operation| {
-        operation.path == ["components"] && operation.value == Some(serde_json::json!([]))
+    assert!(remove_patch.removals.iter().any(|id| {
+        id.kind == nexa_dev_ir::DevDeclarationKind::Component && id.name == "ProductCard"
     }));
-    assert!(remove_patch.operations.iter().any(|operation| {
-        operation.path == ["body", "0", "Text"]
-            && operation
-                .value
-                .as_ref()
-                .and_then(|node| node.pointer("/value/String"))
-                == Some(&serde_json::json!("Standalone after component removal"))
-    }));
+    assert!(has_app_body_replacement(&remove_patch));
 }
 
 #[test]

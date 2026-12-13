@@ -49,8 +49,11 @@ fn dev_ir_schema_fixture_matches_rust_protocol_and_native_runtimes() {
         schema["keys"]["keyboard_event_handler"]["actions"],
         "actions"
     );
+    for key in ["resource_replacements", "resource_removals"] {
+        assert_eq!(schema["keys"]["protocol"][key], key);
+    }
 
-    // 2. Verify platforms, message kinds, and patch operations
+    // 2. Verify platforms and message kinds for typed deltas.
     let platforms = schema["platforms"]
         .as_array()
         .expect("platforms array")
@@ -80,7 +83,7 @@ fn dev_ir_schema_fixture_matches_rust_protocol_and_native_runtimes() {
         .collect::<Vec<_>>();
     assert!(server_messages.contains(&"welcome".to_string()));
     assert!(server_messages.contains(&"full_module".to_string()));
-    assert!(server_messages.contains(&"patch".to_string()));
+    assert!(server_messages.contains(&"delta".to_string()));
     assert!(server_messages.contains(&"diagnostics".to_string()));
     assert!(server_messages.contains(&"reload".to_string()));
     assert!(server_messages.contains(&"restart".to_string()));

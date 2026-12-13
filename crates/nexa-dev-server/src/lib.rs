@@ -36,7 +36,7 @@ struct Client {
 struct ClientUpdate {
     frame: Message,
     revision: Option<String>,
-    is_patch: bool,
+    is_delta: bool,
 }
 
 /// The latest typed program and the last measured snapshot size. Clients
@@ -267,17 +267,21 @@ impl DevServer {
         }
 
         let revision = module.revision.clone();
-        let patch = state
+        let delta = state
             .modules
             .get(&target)
             .and_then(|previous| nexa_dev_ir::diff(&previous.module, &module));
         // A formatting-only edit does not advance the installed revision.
         // It can still repair a compile failure and clear the diagnostics.
-        if patch.as_ref().is_some_and(|patch| {
-            patch.operations.is_empty()
-                && patch.identities.is_none()
-                && patch.translations.is_none()
-                && patch.font_assets.is_none()
+        if delta.as_ref().is_some_and(|delta| {
+            delta.replacements.is_empty()
+                && delta.removals.is_empty()
+                && delta.orderings.is_empty()
+                && delta.module_updates.is_empty()
+                && delta.function_bodies.is_empty()
+                && delta.resource_replacements.is_empty()
+                && delta.resource_removals.is_empty()
+                && delta.identities.is_none()
         }) {
             if state.diagnostics.remove(&target).is_some() {
                 broadcast(
@@ -302,10 +306,10 @@ impl DevServer {
                 state.reload_timings.remove(&expired);
             }
         }
-        let patch_message = patch
-            .map(|patch| {
-                encode_update(&ServerMessage::Patch {
-                    patch: Box::new(patch),
+        let delta_message = delta
+            .map(|delta| {
+                encode_update(&ServerMessage::Delta {
+                    delta: Box::new(delta),
                 })
             })
             .transpose()?;
@@ -313,16 +317,16 @@ impl DevServer {
             .modules
             .get(&target)
             .and_then(|previous| previous.full_frame_len);
-        // Tiny patches are guaranteed to be much smaller than a full module
+        // Tiny deltas are guaranteed to be much smaller than a full module
         // frame at the last known size. Avoid cloning and encoding the full IR
         // on the common source-edit path; fall back to a full module for large
         // structural changes and refresh the cached size then.
-        let patch_is_clearly_smaller = patch_message.as_ref().is_some_and(|patch| {
-            previous_full_frame_len.is_some_and(|full_len| patch.frame.len() < full_len / 2)
+        let delta_is_clearly_smaller = delta_message.as_ref().is_some_and(|delta| {
+            previous_full_frame_len.is_some_and(|full_len| delta.frame.len() < full_len / 2)
         });
-        let (update, full_frame_len) = if patch_is_clearly_smaller {
+        let (update, full_frame_len) = if delta_is_clearly_smaller {
             (
-                patch_message.ok_or_else(|| "missing encoded Nexa dev patch".to_owned())?,
+                delta_message.ok_or_else(|| "missing encoded Nexa dev delta".to_owned())?,
                 previous_full_frame_len,
             )
         } else {
@@ -422,21 +426,21 @@ fn encode_snapshot(module: &DevProgram) -> Result<Arc<ClientUpdate>, String> {
     Ok(Arc::new(ClientUpdate {
         frame: Message::Binary(frame.into()),
         revision: Some(module.revision.clone()),
-        is_patch: false,
+        is_delta: false,
     }))
 }
 
 fn encode_update(message: &ServerMessage) -> Result<Arc<ClientUpdate>, String> {
-    let (revision, is_patch) = match message {
+    let (revision, is_delta) = match message {
         ServerMessage::FullModule { revision, .. } => (Some(revision.clone()), false),
-        ServerMessage::Patch { patch } => (Some(patch.revision.clone()), true),
+        ServerMessage::Delta { delta } => (Some(delta.revision.clone()), true),
         _ => (None, false),
     };
     let frame = encode_frame(message)?;
     Ok(Arc::new(ClientUpdate {
         frame,
         revision,
-        is_patch,
+        is_delta,
     }))
 }
 
@@ -668,7 +672,7 @@ fn serve_client(
     let _ = websocket.get_mut().set_read_timeout(Some(READ_TIMEOUT));
 
     let mut pending_revisions = VecDeque::with_capacity(64);
-    let mut pending_patch_revisions = std::collections::HashSet::new();
+    let mut pending_delta_revisions = std::collections::HashSet::new();
     let mut pending_apply_times = HashMap::new();
     let mut pending_frame_times = HashMap::new();
     let mut recent_reload_frames = VecDeque::with_capacity(64);
@@ -687,10 +691,10 @@ fn serve_client(
                 }
                 let _ = websocket.flush();
                 if let Some(revision) = update.revision.as_ref() {
-                    if update.is_patch {
-                        pending_patch_revisions.insert(revision.clone());
+                    if update.is_delta {
+                        pending_delta_revisions.insert(revision.clone());
                     } else {
-                        pending_patch_revisions.remove(revision);
+                        pending_delta_revisions.remove(revision);
                     }
                     pending_apply_times.insert(revision.clone(), sent_at);
                     pending_frame_times.insert(revision.clone(), sent_at);
@@ -707,7 +711,7 @@ fn serve_client(
         if pending_revisions.len() > 64
             && let Some(expired) = pending_revisions.pop_front()
         {
-            pending_patch_revisions.remove(&expired);
+            pending_delta_revisions.remove(&expired);
             pending_apply_times.remove(&expired);
             pending_frame_times.remove(&expired);
         }
@@ -718,9 +722,9 @@ fn serve_client(
                     let elapsed = pending_apply_times
                         .remove(&revision)
                         .map(|sent_at| sent_at.elapsed().as_millis());
-                    if pending_patch_revisions.remove(&revision) {
+                    if pending_delta_revisions.remove(&revision) {
                         println!(
-                            "Nexa {} dev runtime applied patch {revision}{}.",
+                            "Nexa {} dev runtime applied delta {revision}{}.",
                             target_name(target),
                             elapsed.map_or_else(String::new, |millis| format!(" in {millis} ms"))
                         );
@@ -792,7 +796,7 @@ fn serve_client(
                         break;
                     };
                     remember_snapshot_size(&state, target, &revision, update.frame.len());
-                    pending_patch_revisions.remove(&revision);
+                    pending_delta_revisions.remove(&revision);
                     let sent_at = Instant::now();
                     if websocket.send(update.frame.clone()).is_err() {
                         break;

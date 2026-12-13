@@ -3,6 +3,7 @@ package __NEXA_PACKAGE__
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -76,18 +77,19 @@ internal class NexaDevFrameFence {
         }
     }
 
-    fun presented(generation: Int) {
+    fun presented(generation: Int): Boolean {
         val revision: String
         val frameId: Long
         synchronized(lock) {
-            if (!enabled) return
-            val expected = pendingRevision ?: return
-            if (pendingGeneration != generation) return
+            if (!enabled) return false
+            val expected = pendingRevision ?: return false
+            if (pendingGeneration != generation) return false
             pendingRevision = null
             revision = expected
             frameId = ++frameCounter
         }
         onPresented?.invoke(revision, frameId)
+        return true
     }
 
     fun reset() {
@@ -226,18 +228,20 @@ internal class NexaDevStateStore(internal val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     internal val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     internal val foregroundTasks = ConcurrentHashMap<String, NexaDevForegroundTask>()
-    internal val values = mutableStateMapOf<String, Any>()
+    private val values = NexaDevStateSlots()
     private val stateCommandRevisions = mutableMapOf<String, Int>()
     /** Native component handles persist separately from hot-reload state. */
     internal val componentRefs = mutableMapOf<String, Any>()
     internal val animationSpecs = mutableStateMapOf<String, androidx.compose.animation.core.FiniteAnimationSpec<Float>>()
     internal var typeSignatures = mutableMapOf<String, String>()
     internal var functions = mutableMapOf<String, JSONObject>()
+    private val functionRevisions = HashMap<String, MutableIntState>()
     private val expressionPrograms = ConcurrentHashMap<JSONObject, NexaDevExpressionProgram>()
     private val uncompiledExpressions = ConcurrentHashMap.newKeySet<JSONObject>()
+    private val nodeKinds = IdentityHashMap<JSONObject, NexaDevNodeTag>()
     private val functionPrograms = ConcurrentHashMap<String, NexaDevFunctionProgram>()
     private val uncompiledFunctions = ConcurrentHashMap.newKeySet<String>()
-    private var stableIdentities: JSONArray? = null
+    @Volatile private var stableIdentities: List<NexaDevStableIdentity>? = null
     private var nodeIdentityByObject = IdentityHashMap<JSONObject, String>()
     internal var classTypes = mutableMapOf<String, JSONObject>()
     internal var moduleValues = mutableMapOf<String, Any>()
@@ -251,18 +255,27 @@ internal class NexaDevStateStore(internal val context: Context) {
 
     fun stableNodeIdentity(node: JSONObject): String? = nodeIdentityByObject[node]
 
-    private fun nodeIdentityIndex(module: JSONObject, identities: JSONArray): IdentityHashMap<JSONObject, String>? {
-        val result = IdentityHashMap<JSONObject, String>(identities.length())
+    /** Return the prebound exhaustive tag for a node, decoding once on a miss. */
+    fun nodeKind(node: JSONObject): NexaDevNodeTag? {
+        nodeKinds[node]?.let { return it }
+        val keys = node.keys()
+        if (!keys.hasNext()) return null
+        return NexaDevNodeTag.decode(keys.next())?.also { nodeKinds[node] = it }
+    }
+
+    private fun nodeIdentityIndex(
+        module: JSONObject,
+        identities: List<NexaDevStableIdentity>,
+    ): IdentityHashMap<JSONObject, String>? {
+        val result = IdentityHashMap<JSONObject, String>(identities.size)
         var expectedCount = 0
-        for (index in 0 until identities.length()) {
-            val identity = identities.optJSONObject(index) ?: continue
-            if (identity.optString(NexaDevKeys.KIND) != "node") continue
+        for (identity in identities) {
+            if (identity.kind != NexaDevIdentityKind.Node) continue
             expectedCount++
-            val stableId = identity.optString(NexaDevKeys.ID).takeIf(String::isNotEmpty) ?: return null
-            val path = identity.optJSONArray(NexaDevKeys.PATH) ?: return null
+            val stableId = identity.id
+            val path = identity.path ?: return null
             var value: Any? = module
-            for (pathIndex in 0 until path.length()) {
-                val segment = path.optString(pathIndex)
+            for (segment in path) {
                 value = when (val current = value) {
                     is JSONObject -> current.opt(segment).takeUnless { it === JSONObject.NULL }
                     is JSONArray -> segment.toIntOrNull()?.let { current.opt(it) }
@@ -275,16 +288,14 @@ internal class NexaDevStateStore(internal val context: Context) {
         return result.takeIf { it.size == expectedCount }
     }
 
-    private fun installNodeIdentityIndex(module: JSONObject, identities: JSONArray) {
+    private fun installNodeIdentityIndex(module: JSONObject, identities: List<NexaDevStableIdentity>) {
         stableIdentities = identities
         val index = nodeIdentityIndex(module, identities)
         if (index != null) {
             nodeIdentityByObject = index
         } else {
             nodeIdentityByObject = IdentityHashMap()
-            if ((0 until identities.length()).any {
-                    identities.optJSONObject(it)?.optString(NexaDevKeys.KIND) == "node"
-                }) {
+            if (identities.any { it.kind == NexaDevIdentityKind.Node }) {
                 android.util.Log.w(
                     "NexaDevRuntime",
                     "Could not resolve stable node paths; using positional identities",
@@ -514,20 +525,54 @@ internal class NexaDevStateStore(internal val context: Context) {
     internal val frameFence = NexaDevFrameFence()
     internal var pendingPluginFailure: NexaDevPluginFailure? = null
     private var hasInstalledModule = false
-    private var hotTranslations = JSONObject()
+    private var hotTranslations: Map<String, Map<String, NexaDevValue>> = emptyMap()
+    /** Screen declarations patched independently from the published root module. */
+    private val screenOverrides = androidx.compose.runtime.mutableStateMapOf<String, JSONObject>()
+    /** Full-install screen index used when routes resolve by declaration name. */
+    private var screenDeclarationsByName: MutableMap<String, JSONObject> = mutableMapOf()
+    private var componentDeclarationsByName: Map<String, JSONObject> = emptyMap()
+
+    fun screenDeclaration(name: String, fallback: JSONObject? = null): JSONObject? =
+        screenOverrides[name] ?: screenDeclarationsByName[name] ?: fallback
+
+    fun componentDeclaration(name: String): JSONObject? = componentDeclarationsByName[name]
 
     fun dispose() {
         clearNativeTasks()
         clearNativeEventSubscriptions()
         componentRefs.clear()
+        nodeKinds.clear()
+        screenOverrides.clear()
+        screenDeclarationsByName.clear()
+        componentDeclarationsByName = emptyMap()
         eventScope.cancel()
     }
 
-    fun installTranslations(translations: JSONObject?) {
-        // The protocol decoder owns this immutable patch tree for the lifetime
-        // of the installed translations. Retain it directly instead of
-        // stringifying and reparsing the complete translation catalog.
-        hotTranslations = translations ?: JSONObject()
+    fun installTranslations(translations: Map<String, Map<String, NexaDevValue>>) {
+        hotTranslations = translations
+    }
+
+    private fun applyResourceDelta(
+        replacements: List<NexaDevResourceReplacement>,
+        removals: List<NexaDevResourceId>,
+    ) {
+        if (replacements.isEmpty() && removals.isEmpty()) return
+        val nextTranslations = hotTranslations.toMutableMap()
+        val copiedLocales = mutableMapOf<String, MutableMap<String, NexaDevValue>>()
+        fun writableLocale(locale: String): MutableMap<String, NexaDevValue> =
+            copiedLocales.getOrPut(locale) {
+                nextTranslations[locale].orEmpty().toMutableMap().also { nextTranslations[locale] = it }
+            }
+        for (id in removals) {
+            if (id.kind != NexaDevResourceKind.Translation) continue
+            writableLocale(id.namespace).remove(id.name)
+        }
+        for (replacement in replacements) {
+            if (replacement.id.kind != NexaDevResourceKind.Translation) continue
+            val value = replacement.value as? NexaDevResourceValue.Translation ?: continue
+            writableLocale(replacement.id.namespace)[replacement.id.name] = value.value
+        }
+        hotTranslations = nextTranslations.mapValues { (locale, values) -> copiedLocales[locale]?.toMap() ?: values }
     }
 
     fun localizedText(
@@ -543,17 +588,17 @@ internal class NexaDevStateStore(internal val context: Context) {
             ?: Locale.getDefault()
         val language = locale.toLanguageTag().replace('_', '-')
         val baseLanguage = locale.language
-        val localized = hotTranslations.optJSONObject(language)?.opt(key)
-            ?: hotTranslations.optJSONObject(baseLanguage)?.opt(key)
+        val localized = hotTranslations[language]?.get(key)
+            ?: hotTranslations[baseLanguage]?.get(key)
             ?: return fallback
         val arguments = localizedArguments(sourceExpression, locals, scope)
         val count = arguments.firstOrNull { it.first == "count" }?.second?.let { number(it).toInt() }
         val template = when (localized) {
-            is String -> localized
-            is JSONObject -> {
+            is NexaDevValue.StringValue -> localized.value
+            is NexaDevValue.ObjectValue -> {
                 val category = pluralCategory(count ?: 0, baseLanguage)
-                localized.optString(category).takeIf(String::isNotEmpty)
-                    ?: localized.optString("other").takeIf(String::isNotEmpty)
+                localized.values[category]?.stringValue?.takeIf(String::isNotEmpty)
+                    ?: localized.values["other"]?.stringValue?.takeIf(String::isNotEmpty)
                     ?: fallback
             }
             else -> fallback
@@ -743,9 +788,22 @@ internal class NexaDevStateStore(internal val context: Context) {
         uncompiledFunctions.clear()
     }
 
-    fun install(next: JSONObject, identities: JSONArray? = null) {
+    fun install(
+        next: JSONObject,
+        identities: List<NexaDevStableIdentity>? = null,
+        boundNodeKinds: IdentityHashMap<JSONObject, NexaDevNodeTag>? = null,
+        boundExpressions: IdentityHashMap<JSONObject, NexaDevExpressionProgram>? = null,
+        uncompiledExpressions: Set<JSONObject> = emptySet(),
+    ) {
         val prep = prepareFullInstall(next)
-        commitFullInstall(prep, null, identities ?: stableIdentities ?: JSONArray())
+        commitFullInstall(
+            prep,
+            null,
+            identities ?: stableIdentities.orEmpty(),
+            boundNodeKinds = boundNodeKinds,
+            boundExpressions = boundExpressions,
+            uncompiledExpressions = uncompiledExpressions,
+        )
     }
 
     internal data class PreparedFullInstall(
@@ -762,6 +820,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         val currentRoot: String?,
         val currentScreensSignature: String,
         val screens: JSONArray,
+        val components: Map<String, JSONObject>,
     )
 
     private fun prepareFullInstall(next: JSONObject): PreparedFullInstall {
@@ -770,6 +829,12 @@ internal class NexaDevStateStore(internal val context: Context) {
         val states = next.optJSONArray("states") ?: JSONArray()
         val (installedFunctions, installedClassTypes) = buildFunctionRegistry(next)
         val nextComponents = next.optJSONArray("components") ?: JSONArray()
+        val componentsByName = LinkedHashMap<String, JSONObject>(nextComponents.length())
+        for (index in 0 until nextComponents.length()) {
+            val component = nextComponents.optJSONObject(index) ?: continue
+            val name = component.optString("name").takeIf(String::isNotEmpty) ?: continue
+            componentsByName[name] = component
+        }
         val nextStructs = next.optJSONArray("structs") ?: JSONArray()
         val installedStructs = LinkedHashMap<String, JSONArray>(nextStructs.length())
         for (index in 0 until nextStructs.length()) {
@@ -835,35 +900,30 @@ internal class NexaDevStateStore(internal val context: Context) {
             }
         }
         if (isHotReplacement) {
-            for ((identity, value) in values.toMap()) {
+            val retainedValues = values.snapshot()
+            for ((identity, value) in retainedValues) {
                 if (!identity.startsWith("component/")) continue
                 val separator = identity.lastIndexOf("/state/")
                 if (separator < 0) continue
                 val scope = identity.substring(0, separator)
                 val stateName = identity.substring(separator + "/state/".length)
                 val componentName = scope.removePrefix("component/").substringBefore('/')
+                val component = componentsByName[componentName] ?: continue
+                val componentStates = component.optJSONArray("states") ?: JSONArray()
                 var declaration: JSONObject? = null
-                for (componentIndex in 0 until nextComponents.length()) {
-                    val component = nextComponents.optJSONObject(componentIndex) ?: continue
-                    if (component.optString("name") != componentName) continue
-                    val componentStates = component.optJSONArray("states") ?: JSONArray()
-                    for (stateIndex in 0 until componentStates.length()) {
-                        val candidate = componentStates.optJSONObject(stateIndex) ?: continue
-                        if (candidate.optString("name") == stateName) {
-                            declaration = candidate
-                            break
-                        }
+                for (stateIndex in 0 until componentStates.length()) {
+                    val candidate = componentStates.optJSONObject(stateIndex) ?: continue
+                    if (candidate.optString("name") == stateName) {
+                        declaration = candidate
+                        break
                     }
-                    break
                 }
-                val signature = declaration?.let {
-                    stateShapeSignature(it.opt("ty"), installedEnumCases)
-                } ?: continue
+                val signature = declaration?.let { stateShapeSignature(it.opt("ty"), installedEnumCases) } ?: continue
                 if (typeSignatures[identity] != signature) continue
                 nextValues[identity] = value
                 nextTypes[identity] = signature
             }
-            for ((identity, value) in values) {
+            for ((identity, value) in retainedValues) {
                 if (identity.startsWith("entry/") || identity.startsWith("navigator/")) {
                     val stateName = identity.substringAfter("/state/", "")
                     if (stateName.isEmpty()) continue
@@ -910,14 +970,18 @@ internal class NexaDevStateStore(internal val context: Context) {
             currentRoot = currentRoot,
             currentScreensSignature = currentScreensSignature,
             screens = screens,
+            components = componentsByName,
         )
     }
 
     private fun commitFullInstall(
         prep: PreparedFullInstall,
         translations: JSONObject?,
-        identities: JSONArray,
+        identities: List<NexaDevStableIdentity>,
         nodeIndex: IdentityHashMap<JSONObject, String>? = null,
+        boundNodeKinds: IdentityHashMap<JSONObject, NexaDevNodeTag>? = null,
+        boundExpressions: IdentityHashMap<JSONObject, NexaDevExpressionProgram>? = null,
+        uncompiledExpressions: Set<JSONObject> = emptySet(),
     ) {
         val preparedNodeIndex = nodeIndex ?: nodeIdentityIndex(prep.next, identities)
         if (preparedNodeIndex == null) {
@@ -928,7 +992,18 @@ internal class NexaDevStateStore(internal val context: Context) {
             clearNativeTasks()
             animationSpecs.clear()
         }
+        val indexedScreens = LinkedHashMap<String, JSONObject>(prep.screens.length())
+        for (index in 0 until prep.screens.length()) {
+            val screen = prep.screens.optJSONObject(index) ?: continue
+            val name = screen.optString("name").takeIf(String::isNotEmpty) ?: continue
+            indexedScreens[name] = screen
+        }
         functions = prep.functions.toMutableMap()
+        functionRevisions.keys.retainAll(prep.functions.keys)
+        for (name in prep.functions.keys) {
+            val revision = functionRevisions.getOrPut(name) { mutableIntStateOf(0) }
+            revision.intValue++
+        }
         classTypes = prep.classTypes.toMutableMap()
         structs = prep.structs.toMutableMap()
         enumCases = prep.enumCases.toMutableMap()
@@ -959,9 +1034,16 @@ internal class NexaDevStateStore(internal val context: Context) {
         }
         currentModule = prep.next
         module = prep.next
+        screenDeclarationsByName = indexedScreens
+        componentDeclarationsByName = prep.components.toMutableMap()
+        nodeKinds.clear()
+        if (boundNodeKinds == null) bindNodeKinds(prep.next) else nodeKinds.putAll(boundNodeKinds)
+        boundExpressions?.let(expressionPrograms::putAll)
+        this.uncompiledExpressions.addAll(uncompiledExpressions)
         stableIdentities = identities
         nodeIdentityByObject = preparedNodeIndex ?: IdentityHashMap()
         if (prep.isHotReplacement) refreshNativeEventSubscriptions(prep.next)
+        screenOverrides.clear()
         moduleRevision++
         moduleGeneration++
         diagnostics = emptyList()
@@ -1034,6 +1116,78 @@ internal class NexaDevStateStore(internal val context: Context) {
      */
     fun snapshotModule(): JSONObject? = currentModule ?: module
 
+    internal class PreparedPatchIdentities(
+        val records: List<NexaDevStableIdentity>,
+        val replacementIndex: IdentityHashMap<JSONObject, String>?,
+    )
+
+    fun preparePatchIdentities(
+        prepared: NexaDevPreparedPatch,
+        identities: List<NexaDevStableIdentity>?,
+    ): PreparedPatchIdentities? {
+        val records = identities ?: stableIdentities.orEmpty()
+        if (identities == null && (prepared.functionBodiesOnly || prepared.changeCount == 0)) {
+            return PreparedPatchIdentities(records, replacementIndex = null)
+        }
+        if (prepared.screenNames != null) {
+            val replacement = nodeIdentityIndexForScreens(prepared.candidate, records, prepared.screenNames)
+                ?: return null
+            return PreparedPatchIdentities(records, replacement)
+        }
+        val replacement = nodeIdentityIndex(prepared.candidate, records) ?: return null
+        return PreparedPatchIdentities(records, replacement)
+    }
+
+    /** Reindex only replaced screen bodies; object identities in other screens remain mounted. */
+    private fun nodeIdentityIndexForScreens(
+        module: JSONObject,
+        identities: List<NexaDevStableIdentity>,
+        screenNames: Set<String>,
+    ): IdentityHashMap<JSONObject, String>? {
+        val screens = module.optJSONArray("screens") ?: return null
+        val changedIndexes = HashMap<Int, String>(screenNames.size)
+        for (index in 0 until screens.length()) {
+            val screen = screens.optJSONObject(index) ?: return null
+            val name = screen.optString("name")
+            if (name in screenNames) changedIndexes[index] = name
+        }
+        if (changedIndexes.size != screenNames.size) return null
+
+        val result = IdentityHashMap<JSONObject, String>(nodeIdentityByObject)
+        val prefixes = screenNames.mapTo(HashSet()) { "screen/${escapeIdentitySegment(it)}/" }
+        val iterator = result.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (prefixes.any { prefix -> entry.value.startsWith(prefix) }) iterator.remove()
+        }
+
+        var expectedCount = 0
+        for (identity in identities) {
+            if (identity.kind != NexaDevIdentityKind.Node) continue
+            val stableId = identity.id
+            if (prefixes.none { prefix -> stableId.startsWith(prefix) }) continue
+            val path = identity.path ?: return null
+            if (path.size < 2 || path[0] != "screens") return null
+            val screenIndex = path[1].toIntOrNull() ?: return null
+            if (screenIndex !in changedIndexes) return null
+            var value: Any? = module
+            for (segment in path) {
+                value = when (val current = value) {
+                    is JSONObject -> current.opt(segment).takeUnless { it === JSONObject.NULL }
+                    is JSONArray -> segment.toIntOrNull()?.let { current.opt(it) }
+                    else -> null
+                } ?: return null
+            }
+            result[value as? JSONObject ?: return null] = stableId
+            expectedCount++
+        }
+        val indexedChangedCount = result.values.count { stableId -> prefixes.any { stableId.startsWith(it) } }
+        return result.takeIf { indexedChangedCount == expectedCount }
+    }
+
+    private fun escapeIdentitySegment(value: String): String =
+        value.replace("%", "%25").replace("/", "%2F")
+
     /**
      * Commits one prepared candidate and its translations on the UI thread.
      *
@@ -1044,8 +1198,9 @@ internal class NexaDevStateStore(internal val context: Context) {
      */
     fun commitPreparedPatch(
         prepared: NexaDevPreparedPatch,
-        translations: JSONObject?,
-        identities: JSONArray?,
+        resourceReplacements: List<NexaDevResourceReplacement>,
+        resourceRemovals: List<NexaDevResourceId>,
+        identities: PreparedPatchIdentities,
     ): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper()) {
             "Nexa DevRuntime module commits must run on the main thread"
@@ -1053,43 +1208,48 @@ internal class NexaDevStateStore(internal val context: Context) {
         val installed = currentModule ?: module ?: return false
         if (installed !== prepared.baseModule) return false
         val candidate = prepared.candidate
-        val nextIdentities = identities ?: stableIdentities ?: JSONArray()
-        val nextNodeIdentityIndex = if (prepared.functionIndices != null && identities == null) {
-            nodeIdentityByObject
-        } else {
-            nodeIdentityIndex(candidate, nextIdentities) ?: return false
-        }
+        val nextIdentities = identities.records
+        val nextNodeIdentityIndex = identities.replacementIndex ?: nodeIdentityByObject
 
-        val needsStateReconciliation = !prepared.presentationOnly && prepared.functionIndices == null
-        val prevTranslations = hotTranslations
+        val needsStateReconciliation = prepared.changeCount > 0 && !prepared.functionBodiesOnly
         val prevFunctions = functions
         val prevClassTypes = classTypes
-        val prevValuesSnapshot = if (needsStateReconciliation) HashMap(values) else null
+        val prevValuesSnapshot = if (needsStateReconciliation) values.snapshot() else null
         val prevTypeSignaturesSnapshot = if (needsStateReconciliation) HashMap(typeSignatures) else null
         val prevCurrentModule = currentModule
         val prevModule = module
+        var screenPublication: PatchedScreenPublication? = null
 
         val committed = try {
             val ok = when {
-                prepared.presentationOnly -> true
-                prepared.functionIndices != null -> installPatchedFunctions(candidate, prepared.functionIndices)
-                prepared.screenIndices != null -> installPatchedScreens(candidate, prepared.screenIndices)
+                prepared.functionBodiesOnly -> installPatchedFunctions(prepared)
+                prepared.changeCount == 0 -> true
+                prepared.screenNames != null -> {
+                    screenPublication = installPatchedScreens(prepared)
+                    screenPublication != null
+                }
                 else -> {
                     val fullPrep = prepareFullInstall(candidate)
-                    commitFullInstall(fullPrep, translations, nextIdentities, nextNodeIdentityIndex)
+                    commitFullInstall(
+                        fullPrep,
+                        null,
+                        nextIdentities,
+                        nextNodeIdentityIndex,
+                        prepared.boundNodeKinds,
+                        prepared.boundScreenExpressions,
+                        prepared.uncompiledScreenExpressions,
+                    )
+                    applyResourceDelta(resourceReplacements, resourceRemovals)
                     return true
                 }
             }
-            if (ok && translations != null) {
-                hotTranslations = translations
-            }
+            if (ok) applyResourceDelta(resourceReplacements, resourceRemovals)
             ok
         } catch (error: Exception) {
             android.util.Log.e("NexaDevRuntime", "Rejected Dev IR patch during installation, rolled back", error)
             false
         }
         if (!committed) {
-            hotTranslations = prevTranslations
             functions = prevFunctions
             classTypes = prevClassTypes
             currentModule = prevCurrentModule
@@ -1103,65 +1263,171 @@ internal class NexaDevStateStore(internal val context: Context) {
             return false
         }
 
-        if (prepared.functionIndices == null) {
+        screenPublication?.let { publication ->
+            for ((name, change) in publication.changes) {
+                invalidateExpressionPrograms(change.previous)
+                publication.screens.put(change.index, change.replacement)
+                screenOverrides[name] = change.replacement
+                screenDeclarationsByName[name] = change.replacement
+            }
+            nodeKinds.putAll(prepared.boundNodeKinds)
+            expressionPrograms.putAll(prepared.boundScreenExpressions)
+            uncompiledExpressions.addAll(prepared.uncompiledScreenExpressions)
+        }
+
+        if (!prepared.functionBodiesOnly && prepared.screenNames == null) {
             expressionPrograms.clear()
             uncompiledExpressions.clear()
         }
-        currentModule = candidate
-        module = candidate
+        if (prepared.changeCount > 0) currentModule = candidate
+        // Function bodies invalidate only their mounted callers through
+        // functionRevisions. A screen declaration replacement is observed by
+        // that screen's navigation content through screenOverrides. Publishing
+        // the whole module for either update would recompose every screen.
+        if (prepared.changeCount > 0 && !prepared.functionBodiesOnly && prepared.screenNames == null) {
+            module = candidate
+        }
         stableIdentities = nextIdentities
         nodeIdentityByObject = nextNodeIdentityIndex
         diagnostics = emptyList()
-        moduleRevision += 1
-        moduleGeneration += 1
+        if (!prepared.functionBodiesOnly && prepared.screenNames == null) {
+            moduleRevision += 1
+            moduleGeneration += 1
+        }
         android.util.Log.i(
             "NexaDevRuntime",
-            "Committed patch ops=${prepared.operationCount} presentation=${prepared.presentationOnly} functionBodies=${prepared.functionBodiesOnly}",
+            "Committed typed delta changes=${prepared.changeCount} functionBodies=${prepared.functionBodiesOnly}",
         )
         return true
     }
 
     /** Update only changed function entries for body-only hot reloads. */
-    private fun installPatchedFunctions(next: JSONObject, indices: Set<Int>): Boolean {
-        val declarations = next.optJSONArray("functions") ?: return false
-        val replacements = HashMap<String, JSONObject>(indices.size)
-        for (index in indices) {
-            val declaration = declarations.optJSONObject(index) ?: return false
-            val name = declaration.optString("name").takeIf(String::isNotEmpty) ?: return false
-            if (!functions.containsKey(name)) return false
-            replacements[name] = declaration
-        }
+    private fun installPatchedFunctions(prepared: NexaDevPreparedPatch): Boolean {
+        val names = prepared.functionNames ?: return false
+        val replacements = prepared.changedFunctions
+        if (replacements.keys != names || replacements.any { (name, declaration) ->
+                name.isEmpty() || declaration.optString("name") != name || !functions.containsKey(name)
+            }
+        ) return false
+        val previousFunctions = HashMap<String, JSONObject>(names.size)
+        for (name in names) previousFunctions[name] = functions[name] ?: return false
         functions = HashMap(functions).apply { putAll(replacements) }
         for (name in replacements.keys) {
-            functionPrograms.remove(name)
-            uncompiledFunctions.remove(name)
+            invalidateExpressionPrograms(previousFunctions.getValue(name))
+            val program = prepared.boundFunctions[name]
+            if (program != null) {
+                functionPrograms[name] = program
+                uncompiledFunctions.remove(name)
+            } else {
+                functionPrograms.remove(name)
+                uncompiledFunctions.add(name)
+            }
+            functionRevisions[name]?.let { it.intValue++ }
         }
         return true
     }
 
-    private fun installPatchedScreens(next: JSONObject, screenIndices: Set<Int>): Boolean {
-        val plan = buildPatchedScreensPlan(next, screenIndices) ?: return false
-        val (obsolete, pendingTypes, pendingValues) = plan
-        for (key in obsolete) {
+    private data class PatchedScreenChange(
+        val index: Int,
+        val previous: JSONObject,
+        val replacement: JSONObject,
+    )
+
+    private data class PatchedScreenPublication(
+        val screens: JSONArray,
+        val changes: Map<String, PatchedScreenChange>,
+    )
+
+    private fun installPatchedScreens(prepared: NexaDevPreparedPatch): PatchedScreenPublication? {
+        val screenNames = prepared.screenNames ?: return null
+        val declarations = prepared.changedScreens
+        if (declarations.keys != screenNames) return null
+        val plan = buildPatchedScreensPlan(declarations) ?: return null
+        val publishedModule = module ?: return null
+        val publishedScreens = publishedModule.optJSONArray("screens") ?: return null
+        val screenIndexes = HashMap<String, Int>(screenNames.size)
+        for (index in 0 until publishedScreens.length()) {
+            val screen = publishedScreens.optJSONObject(index) ?: return null
+            val name = screen.optString("name").takeIf(String::isNotEmpty) ?: return null
+            if (name in screenNames && screenIndexes.put(name, index) != null) return null
+        }
+        if (screenIndexes.keys != screenNames) return null
+        val changes = HashMap<String, PatchedScreenChange>(screenNames.size)
+        for (name in screenNames) {
+            val index = screenIndexes.getValue(name)
+            val previous = publishedScreens.optJSONObject(index) ?: return null
+            changes[name] = PatchedScreenChange(index, previous, declarations.getValue(name))
+        }
+        for (key in plan.obsoleteStateKeys) {
             values.remove(key)
             typeSignatures.remove(key)
         }
-        for ((key, signature) in pendingTypes) typeSignatures[key] = signature
-        for ((key, value) in pendingValues) values[key] = value
-        return true
+        for ((key, signature) in plan.pendingTypes) typeSignatures[key] = signature
+        for ((key, value) in plan.pendingValues) values[key] = value
+        return PatchedScreenPublication(publishedScreens, changes)
     }
 
+    /** Drop cached operands and tags owned by a replaced declaration. */
+    private fun invalidateExpressionPrograms(declaration: JSONObject) {
+        val pending = ArrayDeque<Any>()
+        val visited = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        pending.add(declaration)
+        while (pending.isNotEmpty()) {
+            when (val value = pending.removeLast()) {
+                is JSONObject -> {
+                    if (!visited.add(value)) continue
+                    nodeKinds.remove(value)
+                    expressionPrograms.remove(value)
+                    uncompiledExpressions.remove(value)
+                    val keys = value.keys()
+                    while (keys.hasNext()) value.opt(keys.next())?.let(pending::add)
+                }
+                is JSONArray -> {
+                    if (!visited.add(value)) continue
+                    for (index in 0 until value.length()) value.opt(index)?.let(pending::add)
+                }
+            }
+        }
+    }
+
+    /** Bind typed node tags once for full installs and native rebuild deltas. */
+    private fun bindNodeKinds(module: JSONObject) {
+        val pending = ArrayDeque<Any>()
+        val visited = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        pending.add(module)
+        while (pending.isNotEmpty()) {
+            when (val value = pending.removeLast()) {
+                is JSONObject -> {
+                    if (!visited.add(value)) continue
+                    if (value.length() == 1) {
+                        val keys = value.keys()
+                        if (keys.hasNext()) NexaDevNodeTag.decode(keys.next())?.let { nodeKinds[value] = it }
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) value.opt(keys.next())?.let(pending::add)
+                }
+                is JSONArray -> {
+                    if (!visited.add(value)) continue
+                    for (index in 0 until value.length()) value.opt(index)?.let(pending::add)
+                }
+            }
+        }
+    }
+
+    private data class PatchedScreensPlan(
+        val obsoleteStateKeys: Set<String>,
+        val pendingTypes: Map<String, String>,
+        val pendingValues: Map<String, Any>,
+    )
+
     private fun buildPatchedScreensPlan(
-        next: JSONObject,
-        screenIndices: Set<Int>,
-    ): Triple<Set<String>, Map<String, String>, Map<String, Any>>? {
-        val screens = next.optJSONArray("screens") ?: return null
+        screenDeclarations: Map<String, JSONObject>,
+    ): PatchedScreensPlan? {
         val pendingValues = mutableMapOf<String, Any>()
         val pendingTypes = mutableMapOf<String, String>()
         val obsolete = mutableSetOf<String>()
-        for (screenIndex in screenIndices) {
-            val screen = screens.optJSONObject(screenIndex) ?: return null
-            val screenName = screen.optString("name").takeIf(String::isNotEmpty) ?: return null
+        for ((screenName, screen) in screenDeclarations) {
+            if (screenName.isEmpty() || screen.optString("name") != screenName) return null
             val scope = "screen/$screenName"
             val screenStates = screen.optJSONArray("states") ?: JSONArray()
             val currentScreenKeys = mutableSetOf<String>()
@@ -1181,7 +1447,7 @@ internal class NexaDevStateStore(internal val context: Context) {
             }
             obsolete.addAll(values.keys.filter { it.startsWith("$scope/state/") && it !in currentScreenKeys })
         }
-        return Triple(obsolete, pendingTypes, pendingValues)
+        return PatchedScreensPlan(obsolete, pendingTypes, pendingValues)
     }
 
     fun publishDiagnostics(next: List<NexaDevDiagnostic>) {
@@ -1258,6 +1524,7 @@ internal class NexaDevStateStore(internal val context: Context) {
         arithmetic(operation, left, right, type)
 
     private fun programFunction(name: String): NexaDevFunctionProgram? {
+        observeFunction(name)
         functionPrograms[name]?.let { return it }
         if (name in uncompiledFunctions) return null
         val program = functions[name]?.let(NexaDevFunctionProgram::compile)
@@ -1269,14 +1536,20 @@ internal class NexaDevStateStore(internal val context: Context) {
         return functionPrograms[name]
     }
 
+    private fun observeFunction(name: String) {
+        // Reading the revision subscribes the calling composition scope to
+        // this declaration, even when its executable program was cached.
+        functionRevisions[name]?.intValue
+    }
+
     internal fun invokeProgramFunction0(
         name: String,
-        rawCall: JSONObject,
+        rawCall: NexaDevValue.ObjectValue,
         locals: Map<String, Any>,
         scope: String,
     ): Any {
         val program = programFunction(name)
-        if (program == null) return invokeFunction(rawCall, locals, scope)
+        if (program == null) return invokeFunction(rawCall.toWireValue() as JSONObject, locals, scope)
         if (program.parameters.isNotEmpty() || !activeFunctions.add(name)) return JSONObject.NULL
         return try {
             program.invoke0(this, locals, scope)
@@ -1288,12 +1561,12 @@ internal class NexaDevStateStore(internal val context: Context) {
     internal fun invokeProgramFunction1(
         name: String,
         argument: Any,
-        rawCall: JSONObject,
+        rawCall: NexaDevValue.ObjectValue,
         locals: Map<String, Any>,
         scope: String,
     ): Any {
         val program = programFunction(name)
-        if (program == null) return invokeFunction(rawCall, locals, scope)
+        if (program == null) return invokeFunction(rawCall.toWireValue() as JSONObject, locals, scope)
         if (program.parameters.size != 1 || !activeFunctions.add(name)) return JSONObject.NULL
         return try {
             program.invoke1(this, argument, locals, scope)
@@ -1305,12 +1578,12 @@ internal class NexaDevStateStore(internal val context: Context) {
     internal fun invokeProgramFunction(
         name: String,
         arguments: Array<Any>,
-        rawCall: JSONObject,
+        rawCall: NexaDevValue.ObjectValue,
         locals: Map<String, Any>,
         scope: String,
     ): Any {
         val program = programFunction(name)
-        if (program == null) return invokeFunction(rawCall, locals, scope)
+        if (program == null) return invokeFunction(rawCall.toWireValue() as JSONObject, locals, scope)
         if (arguments.size != program.parameters.size || !activeFunctions.add(name)) return JSONObject.NULL
         return try {
             program.invoke(this, arguments, locals, scope)
@@ -2571,6 +2844,7 @@ internal class NexaDevStateStore(internal val context: Context) {
             }
             return result
         }
+        observeFunction(name)
         val declaration = functions[name] ?: return JSONObject.NULL
         if (!activeFunctions.add(name)) return JSONObject.NULL
         return try {

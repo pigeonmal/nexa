@@ -2234,7 +2234,10 @@ fn plugin_component_refs_validate_and_lower_typed_sync_async_methods() {
                 let videoRef = ComponentRef<Video.VideoView>()
 
                     onAppear async {
-                        await videoRef.currentSource()
+                        let source = await videoRef.currentSource()
+                        if source.isSuccess {
+                            Log.info(message: source.value ?? "")
+                        }
         }
                     Column {
                         Video.VideoView(source: "file:///lesson.mp4", ref: videoRef)

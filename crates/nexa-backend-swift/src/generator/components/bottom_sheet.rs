@@ -74,7 +74,10 @@ pub(crate) fn render_bottom_sheet(args: BottomSheetRenderArgs<'_>, out: &mut Sou
         || "nil".to_owned(),
         crate::generator::colors::expression_for_color,
     );
-    out.line_at(depth, format_args!("NexaBottomSheetPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::BottomSheet)
+        .swift_primitive
+        .expect("BottomSheet primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     let ref_expr = component_ref.map_or_else(
         || "nil".to_owned(),
         crate::generator::engine::expressions::expression,

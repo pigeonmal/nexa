@@ -1056,6 +1056,10 @@ const ANDROID_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
         include_str!("../../../runtime/android/NexaDevState.kt"),
     ),
     (
+        "NexaDevStateSlots.kt",
+        include_str!("../../../runtime/android/NexaDevStateSlots.kt"),
+    ),
+    (
         "NexaDevActions.kt",
         include_str!("../../../runtime/android/NexaDevActions.kt"),
     ),
@@ -3707,7 +3711,7 @@ mod tests {
         assert!(!runtime.contains("getIdentifier("));
         assert!(!runtime.contains("assets.open("));
         assert!(runtime.contains(
-            "NexaDevNodeKind.TEXT, NexaDevNodeKind.SPACER, NexaDevNodeKind.DIVIDER, NexaDevNodeKind.ICON, NexaDevNodeKind.SYSTEM_ICON, NexaDevNodeKind.FONT_ICON, NexaDevNodeKind.LINEAR_GRADIENT"
+            "NexaDevNodeTag.TEXT, NexaDevNodeTag.SPACER, NexaDevNodeTag.DIVIDER, NexaDevNodeTag.ICON, NexaDevNodeTag.SYSTEM_ICON, NexaDevNodeTag.FONT_ICON, NexaDevNodeTag.LINEAR_GRADIENT"
         ));
     }
 

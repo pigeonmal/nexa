@@ -1,7 +1,8 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    BottomBarTab, Capitalization, KeyboardType, Module, Node, ReturnKeyType, ToolbarPlacement,
+    BottomBarTab, Capitalization, KeyboardType, Module, Node, NodeKind, ReturnKeyType,
+    ToolbarPlacement,
 };
 
 use crate::generator::{
@@ -23,6 +24,8 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         "androidx.compose.foundation.layout.Box",
         "androidx.compose.foundation.layout.BoxWithConstraints",
         "androidx.compose.foundation.layout.Column",
+        "androidx.compose.foundation.layout.height",
+        "androidx.compose.foundation.layout.width",
         "androidx.compose.foundation.layout.fillMaxSize",
         "androidx.compose.foundation.layout.fillMaxWidth",
         "androidx.compose.ui.input.nestedscroll.nestedScroll",
@@ -37,6 +40,40 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         "androidx.compose.runtime.remember",
         "androidx.compose.ui.text.style.TextOverflow",
         "androidx.compose.ui.text.font.FontWeight",
+    ] {
+        imports.add(true, value);
+    }
+    // The full DevRuntime primitive set is emitted even when the initial app
+    // has no pager, so its dependencies must be available for a later reload
+    // that introduces one. ImportSet de-duplicates overlap with app-specific
+    // imports below.
+    for value in [
+        "androidx.compose.foundation.gestures.detectTapGestures",
+        "androidx.compose.ui.input.pointer.pointerInput",
+        "androidx.compose.ui.semantics.onClick",
+        "androidx.compose.ui.semantics.clearAndSetSemantics",
+        "androidx.compose.ui.semantics.semantics",
+        "androidx.compose.foundation.pager.HorizontalPager",
+        "androidx.compose.foundation.pager.rememberPagerState",
+        "androidx.compose.runtime.saveable.rememberSaveableStateHolder",
+        "androidx.compose.runtime.snapshotFlow",
+        "kotlinx.coroutines.flow.collect",
+        "androidx.compose.runtime.LaunchedEffect",
+        "androidx.compose.runtime.rememberCoroutineScope",
+        "androidx.compose.runtime.rememberUpdatedState",
+        "kotlinx.coroutines.launch",
+        "androidx.compose.foundation.shape.CircleShape",
+        "androidx.compose.ui.Alignment",
+        "androidx.compose.ui.graphics.Color",
+        "androidx.compose.ui.draw.clip",
+        "androidx.compose.ui.Modifier",
+        "androidx.compose.foundation.background",
+        "androidx.compose.foundation.layout.Arrangement",
+        "androidx.compose.foundation.layout.Row",
+        "androidx.compose.foundation.layout.padding",
+        "androidx.compose.foundation.layout.size",
+        "androidx.compose.ui.unit.dp",
+        "androidx.compose.material3.MaterialTheme",
     ] {
         imports.add(true, value);
     }
@@ -323,6 +360,9 @@ pub(crate) fn render_app_bottom_bar(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::AppBottomBar)
+        .kotlin_primitive
+        .expect("AppBottomBar primitive must come from its shared component contract");
     let is_auto = state.is_empty();
     let selected = if is_auto {
         "nexaAutoTab".to_owned()
@@ -408,7 +448,7 @@ pub(crate) fn render_app_bottom_bar(
     let has_grouped_surface_tab = tabs
         .iter()
         .any(|tab| tab_contains_form(&tab.children) || tab_contains_native_list(&tab.children));
-    out.line_at(depth, format_args!("NexaAppBottomBarPrimitive("));
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("tint = {tint},"));
     out.line_at(
         depth + 1,
@@ -945,117 +985,34 @@ pub(crate) fn render_page_pager(
     out: &mut SourceWriter,
 ) {
     let selected = state_name(state);
-    let page_state = format!("{}Pager", state_name(state));
-    let coroutine_scope = format!("{}PagerScope", state_name(state));
-    let state_holder = format!("{}PageStateHolder", state_name(state));
-    let swipe_row_lock = features.facts.ui.lists.swipe_actions;
-    if swipe_row_lock {
-        out.line_at(
-            depth,
-            format_args!("val nexaSwipeRowGestureActive = remember {{ mutableStateOf(false) }}"),
-        );
-    }
-    out.line_at(
-        depth,
-        format_args!("val {coroutine_scope} = rememberCoroutineScope()"),
-    );
-    out.line_at(
-        depth,
-        format_args!(
-            "val {page_state} = rememberPagerState(initialPage = {selected}, pageCount = {{ {} }})",
-            pages.len()
-        ),
-    );
-    out.line_at(
-        depth,
-        format_args!(
-            "LaunchedEffect({selected}) {{ if ({page_state}.settledPage != {selected}) {page_state}.animateScrollToPage({selected}) }}"
-        ),
-    );
-    out.line_at(
-        depth,
-        format_args!(
-            "LaunchedEffect({page_state}.settledPage) {{ {selected} = {page_state}.settledPage }}"
-        ),
-    );
-    let max_page = pages.len().saturating_sub(1);
+    let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::PagePager)
+        .kotlin_primitive
+        .expect("PagePager primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
+    out.line_at(depth + 1, format_args!("pageCount = {},", pages.len()));
+    out.line_at(depth + 1, format_args!("selectedIndex = {selected},"));
+    out.line_at(depth + 1, format_args!("showIndicator = {show_indicator},"));
+    out.line_at(depth + 1, format_args!("onSelect = {{ {selected} = it }},"));
     if let Some(progress) = progress {
         let progress = state_name(progress);
-        out.line_at(depth, format_args!("LaunchedEffect({page_state}) {{"));
         out.line_at(
             depth + 1,
-            format_args!(
-                "snapshotFlow {{ ({page_state}.currentPage.toFloat() + {page_state}.currentPageOffsetFraction).coerceIn(0f, {max_page}f) }}.collect {{ {progress} = it }}"
-            ),
-        );
-        out.line_at(depth, format_args!("}}"));
-    }
-    out.line_at(
-        depth,
-        format_args!("val {state_holder} = rememberSaveableStateHolder()"),
-    );
-    out.line_at(
-        depth,
-        format_args!("Column(modifier = Modifier.fillMaxSize()) {{"),
-    );
-    out.line_at(
-        depth + 1,
-        format_args!(
-            "HorizontalPager(state = {page_state}, key = {{ it }}, modifier = Modifier.weight(1f), overscrollEffect = null, userScrollEnabled = {}, pageNestedScrollConnection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {{}}) {{ page ->",
-            if swipe_row_lock { "!nexaSwipeRowGestureActive.value" } else { "true" },
-        ),
-    );
-    out.line_at(
-        depth + 2,
-        format_args!("{state_holder}.SaveableStateProvider(key = page) {{"),
-    );
-    if swipe_row_lock {
-        out.line_at(
-            depth + 3,
-            format_args!(
-                "CompositionLocalProvider(LocalNexaFastListSwipePagerLock provides nexaSwipeRowGestureActive) {{"
-            ),
+            format_args!("onProgress = {{ {progress} = it }},"),
         );
     }
-    let page_box_depth = depth + if swipe_row_lock { 4 } else { 3 };
-    out.line_at(
-        page_box_depth,
-        format_args!(
-            "Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center, propagateMinConstraints = true) {{"
-        ),
-    );
-    let page_when_depth = page_box_depth + 1;
-    out.line_at(page_when_depth, format_args!("when (page) {{"));
+    out.line_at(depth + 1, format_args!("page = {{ page ->"));
+    out.line_at(depth + 2, format_args!("when (page) {{"));
     for (index, page) in pages.iter().enumerate() {
-        out.line_at(page_when_depth + 1, format_args!("{index} -> {{"));
-        render_children(page, module, features, page_when_depth + 2, out);
+        out.line_at(depth + 3, format_args!("{index} -> {{"));
+        render_children(page, module, features, depth + 4, out);
         out.push('\n');
-        indent(out, page_when_depth + 1);
+        indent(out, depth + 3);
         out.push_str("}\n");
     }
-    out.line_at(page_when_depth + 1, format_args!("else -> {{}}"));
-    out.line_at(page_when_depth, format_args!("}}"));
-    out.line_at(page_box_depth, format_args!("}}"));
-    if swipe_row_lock {
-        out.line_at(depth + 3, format_args!("}}"));
-    }
+    out.line_at(depth + 3, format_args!("else -> Unit"));
     out.line_at(depth + 2, format_args!("}}"));
     out.line_at(depth + 1, format_args!("}}"));
-    if show_indicator && pages.len() > 1 {
-        out.line_at(
-            depth + 1,
-            format_args!(
-                "NexaPageIndicatorRow(pageCount = {}, currentPage = {page_state}.currentPage, pageProgress = {{ ({page_state}.currentPage.toFloat() + {page_state}.currentPageOffsetFraction).coerceIn(0f, {max_page}f) }}) {{ page ->",
-                pages.len()
-            ),
-        );
-        out.line_at(
-            depth + 2,
-            format_args!("{coroutine_scope}.launch {{ {page_state}.animateScrollToPage(page) }}"),
-        );
-        out.line_at(depth + 1, format_args!("}}"));
-    }
-    out.line_at(depth, format_args!("}}"));
+    out.line_at(depth, format_args!("));"));
 }
 
 #[cfg(test)]

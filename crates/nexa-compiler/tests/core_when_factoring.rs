@@ -329,9 +329,10 @@ app FactoredReload {
     }
     let encoded = scope.to_string();
     assert_eq!(encoded.matches("\"State\":[\"selection\"").count(), 1);
-    nexa_dev_ir::apply_patch(&mut wire, &patch).expect("apply typed property patch");
+    let mut installed = before.clone();
+    nexa_dev_ir::apply_delta(&mut installed, &patch).expect("apply typed property delta");
     assert_eq!(
-        wire,
+        serde_json::to_value(installed.module).expect("serialize installed module"),
         serde_json::to_value(&after.module).expect("serialize updated module")
     );
 }

@@ -350,6 +350,9 @@ final class NexaRenderParityTests: XCTestCase {
 
         try tap("Back to previous screen", app: app)
         XCTAssertTrue(app.staticTexts["Parity heading"].waitForExistence(timeout: 10))
+        let controlsTab = app.tabBars.buttons["Controls"]
+        XCTAssertTrue(controlsTab.waitForExistence(timeout: 5))
+        waitForElementToSettle(controlsTab)
         try capture("navigation-root-restored", app: app)
     }
 

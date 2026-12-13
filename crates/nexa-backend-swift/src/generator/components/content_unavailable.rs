@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{ColorExpression, Expr};
+use nexa_ir::{ColorExpression, Expr, NodeKind};
 
 use crate::generator::{colors, engine::expressions::localized_text_view};
 
@@ -19,10 +19,13 @@ pub(crate) fn render(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ContentUnavailable)
+        .swift_primitive
+        .expect("ContentUnavailable primitive must come from its shared component contract");
     out.line_at(
         depth,
         format_args!(
-            "NexaContentUnavailablePrimitive(title: {}, icon: {}, description: {}, titleColor: {}, descriptionColor: {}, iconTint: {}, background: {})",
+            "{primitive}(title: {}, icon: {}, description: {}, titleColor: {}, descriptionColor: {}, iconTint: {}, background: {})",
             localized_text_view(title, None),
             crate::generator::engine::expressions::expression(icon),
             description

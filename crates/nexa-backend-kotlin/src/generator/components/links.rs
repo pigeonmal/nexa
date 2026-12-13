@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Expr, Module, Node};
+use nexa_ir::{Expr, Module, Node, NodeKind};
 
 use crate::generator::{components::render_children, expressions::expression, features::Features};
 
@@ -22,10 +22,13 @@ pub(crate) fn render_link(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Link)
+        .kotlin_primitive
+        .expect("Link primitive must come from its shared component contract");
     out.line_at(
         depth,
         format_args!(
-            "NexaLinkPrimitive(onClick = {{ nexaLaunchLink(nexaLinkContext, android.net.Uri.parse({})) }}) {{",
+            "{primitive}(onClick = {{ nexaLaunchLink(nexaLinkContext, android.net.Uri.parse({})) }}) {{",
             expression(url)
         ),
     );

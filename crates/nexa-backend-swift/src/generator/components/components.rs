@@ -1,8 +1,8 @@
 use nexa_codegen::SourceWriter;
 use nexa_ir::adaptive_layout::LayoutEdge;
 use nexa_ir::{
-    Dimension, DimensionExpression, EdgeInsets, LayoutKind, Module, Node, NumberExpression,
-    ToolbarPlacement, ViewStyle,
+    Dimension, DimensionExpression, EdgeInsets, LayoutKind, Module, Node, NodeKind,
+    NumberExpression, ToolbarPlacement, ViewStyle,
 };
 
 use super::RenderScope;
@@ -63,10 +63,13 @@ pub(crate) fn render_node(
                 let uses_scroll_margin_layout = matches!(child.as_ref(), Node::ScrollView { .. });
                 let padding = swift_insets(padding.as_ref());
                 let margin = swift_insets(margin.as_ref());
+                let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ViewInsets)
+                    .swift_primitive
+                    .expect("ViewInsets primitive must come from its shared component contract");
                 out.line_at(
                     depth,
                     format_args!(
-                        "NexaViewInsetsPrimitive(padding: {padding}, margin: {margin}, scrollContent: {scroll_content}, usesScrollMarginLayout: {uses_scroll_margin_layout}) {{"
+                        "{primitive}(padding: {padding}, margin: {margin}, scrollContent: {scroll_content}, usesScrollMarginLayout: {uses_scroll_margin_layout}) {{"
                     ),
                 );
                 render_node(child, module, features, depth + 1, out);
@@ -89,10 +92,13 @@ pub(crate) fn render_node(
                 nexa_ir::adaptive_layout::ScrollOwnerResolution::Unique(_)
                     | nexa_ir::adaptive_layout::ScrollOwnerResolution::RouteHost
             );
+            let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::SafeAreaInset)
+                .swift_primitive
+                .expect("SafeAreaInset primitive must come from its shared component contract");
             out.line_at(
                 depth,
                 format_args!(
-                    "NexaSafeAreaInsetPrimitive(edge: {edge}, accommodatesEndpoint: {accommodates_endpoint}) {{"
+                    "{primitive}(edge: {edge}, accommodatesEndpoint: {accommodates_endpoint}) {{"
                 ),
             );
             render_children(children, module, features, depth + 1, out);
@@ -115,9 +121,12 @@ pub(crate) fn render_node(
         ),
         Node::Appearance { mode, children } => {
             let mode = crate::generator::engine::expressions::expression(mode);
+            let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Appearance)
+                .swift_primitive
+                .expect("Appearance primitive must come from its shared component contract");
             out.line_at(
                 depth,
-                format_args!("NexaAppearancePrimitive(mode: {mode}) {{"),
+                format_args!("{primitive}(mode: {mode}) {{"),
             );
             render_children(children, module, features, depth + 1, out);
             out.line_at(depth, format_args!("}}"));
@@ -368,10 +377,13 @@ pub(crate) fn render_node(
                         crate::generator::engine::expressions::expression(expression)
                     ),
                 };
+                let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Divider)
+                    .swift_primitive
+                    .expect("Divider primitive must come from its shared component contract");
                 out.line_at(
                     depth,
                     format_args!(
-                        "NexaDividerPrimitive(color: {}, thickness: {})",
+                        "{primitive}(color: {}, thickness: {})",
                         colors::expression_for_color(color),
                         thickness,
                     ),
@@ -733,10 +745,13 @@ pub(crate) fn render_node(
                 nexa_ir::GradientDirection::LeadingToTrailing => (".leading", ".trailing"),
                 nexa_ir::GradientDirection::TrailingToLeading => (".trailing", ".leading"),
             };
+            let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::LinearGradient)
+                .swift_primitive
+                .expect("LinearGradient primitive must come from its shared component contract");
             out.line_at(
                 depth,
                 format_args!(
-                    "NexaLinearGradientPrimitive(colors: [{}, {}], startPoint: {}, endPoint: {}, height: {})",
+                    "{primitive}(colors: [{}, {}], startPoint: {}, endPoint: {}, height: {})",
                     crate::generator::engine::colors::expression_for_color(start_color),
                     crate::generator::engine::colors::expression_for_color(end_color),
                     start,
@@ -1170,10 +1185,13 @@ fn render_form(
     } else {
         ""
     };
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Form)
+        .swift_primitive
+        .expect("Form primitive must come from its shared component contract");
     out.line_at(
         depth,
         format_args!(
-            "NexaFormPrimitive(background: {background}, hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}{form_insets}{first_section_padding}) {{"
+            "{primitive}(background: {background}, hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}{form_insets}{first_section_padding}) {{"
         ),
     );
     for (index, child) in children.iter().enumerate() {
@@ -1336,12 +1354,15 @@ fn render_text_with_catalog(
     } else {
         crate::generator::expressions::localized_text_view(value, None)
     };
+    let text_primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Text)
+        .swift_primitive
+        .expect("Text primitive must come from its shared component contract");
     let primitive = if style.number_flow.is_some() {
         "NexaNumberFlowPrimitive("
     } else if style.reveal.is_some() {
         "NexaTextRevealPrimitive("
     } else {
-        "NexaTextPrimitive("
+        text_primitive
     };
     out.line_at(depth, format_args!("{primitive}"));
     if let Some(number_flow) = &style.number_flow {

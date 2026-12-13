@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Node, adaptive_layout::ScrollHeaderBehavior};
+use nexa_ir::{Node, NodeKind, adaptive_layout::ScrollHeaderBehavior};
 
 use crate::generator::{
     components::render_children,
@@ -25,9 +25,12 @@ pub(crate) fn render_scroll_header(
         .collapsed_height
         .as_ref()
         .map_or_else(|| "56".to_owned(), property_number_expression);
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ScrollHeader)
+        .swift_primitive
+        .expect("ScrollHeader primitive must come from its shared component contract");
     indent(out, depth);
     out.push_str(&format!(
-        "NexaAdaptiveScrollHeaderPrimitive(behavior: .{behavior}, collapsedHeight: {collapsed_height}, header: {{\n",
+        "{primitive}(behavior: .{behavior}, collapsedHeight: {collapsed_height}, header: {{\n",
     ));
     render_children(header, module, features, depth + 1, out);
     out.push('\n');

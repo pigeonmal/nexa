@@ -2,7 +2,7 @@ use nexa_codegen::SourceWriter;
 use nexa_ir::adaptive_layout::{LayoutEdge, ScrollOwnerResolution};
 use nexa_ir::{
     Dimension, DimensionExpression, EdgeInsets, Expr, IconSource, LayoutKind, Module, Node,
-    NumberExpression, SystemIcon, ToolbarPlacement, ViewStyle,
+    NodeKind, NumberExpression, SystemIcon, ToolbarPlacement, ViewStyle,
 };
 
 use crate::generator::{
@@ -76,9 +76,12 @@ pub(crate) fn render_node_with_linear_parent(
                         | Node::KeyboardAware { .. }
                         | Node::RefreshControl { .. }
                 );
+                let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ViewInsets)
+                    .kotlin_primitive
+                    .expect("ViewInsets primitive must come from its shared component contract");
                 out.line_at(
                     depth,
-                    format_args!("NexaViewInsetsPrimitive({padding}, {margin}, scrollContent = {scroll_content}) {{"),
+                    format_args!("{primitive}({padding}, {margin}, scrollContent = {scroll_content}) {{"),
                 );
                 render_node(child, module, features, depth + 1, out);
                 out.line_at(depth, format_args!("}}"));
@@ -99,10 +102,13 @@ pub(crate) fn render_node_with_linear_parent(
                 plan.scroll_owner,
                 ScrollOwnerResolution::Unique(_) | ScrollOwnerResolution::RouteHost
             );
+            let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::SafeAreaInset)
+                .kotlin_primitive
+                .expect("SafeAreaInset primitive must come from its shared component contract");
             out.line_at(
                 depth,
                 format_args!(
-                    "NexaSafeAreaInsetPrimitive(edge = {edge}, accommodatesEndpoint = {accommodates_endpoint}, content = {{"
+                    "{primitive}(edge = {edge}, accommodatesEndpoint = {accommodates_endpoint}, content = {{"
                 ),
             );
             render_children(children, module, features, depth + 1, out);
@@ -256,10 +262,13 @@ pub(crate) fn render_node_with_linear_parent(
                 },
                 _ => "Icon".to_owned(),
             };
+            let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ContentUnavailable)
+                .kotlin_primitive
+                .expect("ContentUnavailable primitive must come from its shared component contract");
             out.line_at(
                 depth,
                 format_args!(
-                    "NexaContentUnavailablePrimitive(title = {}, description = {}, icon = {}, iconDescription = {}, titleColor = {}, descriptionColor = {}, iconTint = {}, background = {})",
+                    "{primitive}(title = {}, description = {}, icon = {}, iconDescription = {}, titleColor = {}, descriptionColor = {}, iconTint = {}, background = {})",
                     crate::generator::engine::expressions::text_expression(title),
                     description.as_ref().map(crate::generator::engine::expressions::text_expression).unwrap_or_else(|| "null".to_owned()),
                     crate::generator::engine::expressions::expression(icon),
@@ -362,10 +371,13 @@ pub(crate) fn render_node_with_linear_parent(
                         crate::generator::engine::expressions::expression(expression)
                     ),
                 };
+                let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Divider)
+                    .kotlin_primitive
+                    .expect("Divider primitive must come from its shared component contract");
                 out.line_at(
                     depth,
                     format_args!(
-                        "NexaDividerPrimitive(color = {}, thickness = {})",
+                        "{primitive}(color = {}, thickness = {})",
                         crate::generator::engine::colors::expression_for_color(color),
                         thickness
                     ),
@@ -606,10 +618,13 @@ pub(crate) fn render_node_with_linear_parent(
                     crate::generator::engine::expressions::property_number_expression(height)
                 }
             };
+            let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::LinearGradient)
+                .kotlin_primitive
+                .expect("LinearGradient primitive must come from its shared component contract");
             out.line_at(
                 depth,
                 format_args!(
-                    "NexaLinearGradientPrimitive(startColor = {}, endColor = {}, horizontal = {}, reversed = {}, height = {}.dp)",
+                    "{primitive}(startColor = {}, endColor = {}, horizontal = {}, reversed = {}, height = {}.dp)",
                     crate::generator::engine::colors::expression_for_color(start_color),
                     crate::generator::engine::colors::expression_for_color(end_color),
                     matches!(direction, nexa_ir::GradientDirection::LeadingToTrailing | nexa_ir::GradientDirection::TrailingToLeading),

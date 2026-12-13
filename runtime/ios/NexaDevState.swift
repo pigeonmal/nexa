@@ -119,10 +119,13 @@ private struct NexaDevNodeIdentityRecord {
 final class NexaDevStateStore: ObservableObject {
     var onRuntimeFailure: ((Error, String) -> Void)?
     private(set) var revision = 0
-    /// Advances only when a new module revision is installed. The test-only
-    /// frame fence uses it so ordinary state mutations cannot masquerade as a
-    /// rendered module update.
+    /// App lifecycle generation. Only a full install or explicit restart
+    /// advances it; a scoped screen/function edit must not relaunch unrelated
+    /// component tasks.
     @Published private(set) var moduleGeneration = 0
+    /// Advances for every committed revision and is observed by the frame
+    /// fence independently of app lifecycle work.
+    @Published private(set) var renderGeneration = 0
     @Published private(set) var appLifecycleEpoch = 0
     /// Advances on full module replacements so app-level onAppear can run for the new module.
     @Published private(set) var appOnAppearRevision = 0
@@ -132,6 +135,11 @@ final class NexaDevStateStore: ObservableObject {
     /// Disabled by default; the dev console can opt into value-free trace events.
     var runtimeTraceEnabled = false
     var currentModule: [String: Any] = [:]
+    /// Name lookup for screen declarations. Rendered navigation scopes ask for
+    /// their screen on every body update, so scanning the module array here
+    /// turns state changes into work proportional to the app's screen count.
+    private var screenDeclarationsByName: [String: [String: Any]] = [:]
+    private var componentDeclarationsByName: [String: [String: Any]] = [:]
     var values: [String: Any] = [:]
     /// Native component handles survive module replacement independently of
     /// app state values, while their key includes the owning UI scope.
@@ -161,16 +169,23 @@ final class NexaDevStateStore: ObservableObject {
     var activeScreenParameters: [String: [String: Any]] = [:]
     var pendingPluginFailure: NexaDevPluginFailure?
     var hasInstalledModule = false
-    private var hotTranslations: [String: [String: Any]] = [:]
+    private var hotTranslations: [String: [String: NexaDevValue]] = [:]
     private var scopeRevisions: [String: NexaDevScopeRevision] = [:]
+    /// Mounted scopes and nodes are indexed by their owning screen so a
+    /// screen-only patch does not scan every mounted navigation destination.
+    private var scopesByScreen: [String: Set<String>] = [:]
+    private var nodeIdentitiesByScope: [String: Set<String>] = [:]
     private var stateReaders: [String: Set<String>] = [:]
     private var nodeRevisions: [String: NexaDevScopeRevision] = [:]
     private var nodeStateReaders: [String: Set<String>] = [:]
     private var nodeDependencies: [String: Set<String>] = [:]
     private var nodeScopes: [String: String] = [:]
+    private var nodeFunctionDependencies: [String: Set<String>] = [:]
+    private var functionCallers: [String: Set<String>] = [:]
     private var activeNodeIdentity: String?
-    private var stableIdentities: [[String: Any]] = []
+    private var stableIdentities: [NexaDevStableIdentity] = []
     private var nodeIdentityByObject: [ObjectIdentifier: String] = [:]
+    private var nodeTagsByObject: [ObjectIdentifier: NexaDevNodeTag] = [:]
     private var identityRecordsByGroup: [[String]: [NexaDevNodeIdentityRecord]] = [:]
     private var indexedNodesByGroup: [[String]: [ObjectIdentifier]] = [:]
     private var stateCommandRevisions: [String: Int] = [:]
@@ -191,6 +206,14 @@ final class NexaDevStateStore: ObservableObject {
         return result
     }
 
+    func nodeTag(for rawNode: Any, wireName: String) -> NexaDevNodeTag? {
+        let object = ObjectIdentifier(rawNode as AnyObject)
+        if let tag = nodeTagsByObject[object] { return tag }
+        guard let tag = NexaDevNodeTag.decode(wireName) else { return nil }
+        nodeTagsByObject[object] = tag
+        return tag
+    }
+
     private static func value(at path: [String], in root: Any) -> Any? {
         var value = root
         for segment in path {
@@ -207,17 +230,17 @@ final class NexaDevStateStore: ObservableObject {
         return value
     }
 
-    private func installNodeIdentityIndex(module: [String: Any], identities: [[String: Any]]) {
+    private func installNodeIdentityIndex(module: [String: Any], identities: [NexaDevStableIdentity]) {
         stableIdentities = identities
         identityRecordsByGroup.removeAll(keepingCapacity: true)
         indexedNodesByGroup.removeAll(keepingCapacity: true)
         nodeIdentityByObject.removeAll(keepingCapacity: true)
-        for identity in identities where identity[NexaDevKeys.kind] as? String == "node" {
-            guard let id = identity[NexaDevKeys.id] as? String,
-                  let path = identity[NexaDevKeys.path] as? [String],
+        nodeTagsByObject.removeAll(keepingCapacity: true)
+        for identity in identities where identity.kind == .node {
+            guard let path = identity.path,
                   path.count >= 2 else { continue }
             let group = Array(path.prefix(2))
-            identityRecordsByGroup[group, default: []].append(NexaDevNodeIdentityRecord(id: id, path: path))
+            identityRecordsByGroup[group, default: []].append(NexaDevNodeIdentityRecord(id: identity.id, path: path))
         }
         let groups = Set(identityRecordsByGroup.keys)
         if !refreshNodeIdentityGroups(groups, in: module) {
@@ -230,24 +253,36 @@ final class NexaDevStateStore: ObservableObject {
         in module: [String: Any]
     ) -> Bool {
         var replacements: [[String]: [ObjectIdentifier: String]] = [:]
+        var replacementTags: [[String]: [ObjectIdentifier: NexaDevNodeTag]] = [:]
         for group in groups {
             guard let records = identityRecordsByGroup[group] else { continue }
             var entries = [ObjectIdentifier: String](minimumCapacity: records.count)
+            var tags = [ObjectIdentifier: NexaDevNodeTag](minimumCapacity: records.count)
             for record in records {
                 guard let node = Self.value(at: record.path, in: module) as? NSDictionary
                 else { return false }
-                entries[ObjectIdentifier(node)] = record.id
+                let object = ObjectIdentifier(node)
+                entries[object] = record.id
+                if let wireName = node.allKeys.first as? String,
+                   let tag = NexaDevNodeTag.decode(wireName) {
+                    tags[object] = tag
+                }
             }
             guard entries.count == records.count else { return false }
             replacements[group] = entries
+            replacementTags[group] = tags
         }
         for (group, entries) in replacements {
             for object in indexedNodesByGroup[group] ?? [] {
                 nodeIdentityByObject.removeValue(forKey: object)
+                nodeTagsByObject.removeValue(forKey: object)
             }
             indexedNodesByGroup[group] = Array(entries.keys)
             for (object, identity) in entries {
                 nodeIdentityByObject[object] = identity
+            }
+            for (object, tag) in replacementTags[group] ?? [:] {
+                nodeTagsByObject[object] = tag
             }
         }
         return true
@@ -255,26 +290,61 @@ final class NexaDevStateStore: ObservableObject {
 
     private func updatePatchedNodeIdentities(
         in module: [String: Any],
-        operations: [[String: Any]],
-        identities: [[String: Any]]?
+        screenNames: Set<String>?,
+        identities: [NexaDevStableIdentity]?
     ) -> Bool {
         if let identities {
+            if let screenNames {
+                return installPatchedScreenNodeIdentities(
+                    in: module,
+                    identities: identities,
+                    screenNames: screenNames
+                )
+            }
             installNodeIdentityIndex(module: module, identities: identities)
             return true
         }
+        guard let screenNames else { return true }
+        let screens = module["screens"] as? [[String: Any]] ?? []
         var groups = Set<[String]>()
-        for operation in operations {
-            guard let path = operation["path"] as? [String], let field = path.first else { return false }
-            switch field {
-            case "body", "screens", "components", "widgets":
-                if path.count == 1 {
-                    groups.formUnion(identityRecordsByGroup.keys.filter { $0.first == field })
-                } else {
-                    groups.insert(Array(path.prefix(2)))
-                }
-            default:
-                break
+        for (index, screen) in screens.enumerated() {
+            guard let name = screen["name"] as? String else { return false }
+            if screenNames.contains(name) {
+                groups.insert(["screens", String(index)])
             }
+        }
+        return refreshNodeIdentityGroups(groups, in: module)
+    }
+
+    /// Rebuild only the changed screen groups while retaining the other
+    /// mounted node object identities across a body-only screen replacement.
+    private func installPatchedScreenNodeIdentities(
+        in module: [String: Any],
+        identities: [NexaDevStableIdentity],
+        screenNames: Set<String>
+    ) -> Bool {
+        let screens = module["screens"] as? [[String: Any]] ?? []
+        var targetIndexes: [Int] = []
+        for (index, screen) in screens.enumerated() {
+            guard let name = screen["name"] as? String else { return false }
+            if screenNames.contains(name) { targetIndexes.append(index) }
+        }
+        guard targetIndexes.count == screenNames.count else { return false }
+
+        stableIdentities = identities
+        var groups = Set<[String]>()
+        for index in targetIndexes {
+            let group = ["screens", String(index)]
+            let records = identities.compactMap { identity -> NexaDevNodeIdentityRecord? in
+                guard identity.kind == .node,
+                      let path = identity.path,
+                      path.count >= 2,
+                      Array(path.prefix(2)) == group
+                else { return nil }
+                return NexaDevNodeIdentityRecord(id: identity.id, path: path)
+            }
+            identityRecordsByGroup[group] = records
+            groups.insert(group)
         }
         return refreshNodeIdentityGroups(groups, in: module)
     }
@@ -283,7 +353,28 @@ final class NexaDevStateStore: ObservableObject {
         if let observer = scopeRevisions[scope] { return observer }
         let observer = NexaDevScopeRevision()
         scopeRevisions[scope] = observer
+        if let screen = owningScreenName(in: scope) {
+            scopesByScreen[screen, default: []].insert(scope)
+        }
         return observer
+    }
+
+    private func owningScreenName(in scope: String) -> String? {
+        let parts = scope.split(separator: "/")
+        guard let screenIndex = parts.lastIndex(of: "screen"),
+              parts.indices.contains(screenIndex + 1) else { return nil }
+        return String(parts[screenIndex + 1])
+    }
+
+    private func setNodeScope(_ identity: String, to scope: String) {
+        if let previous = nodeScopes[identity], previous != scope {
+            nodeIdentitiesByScope[previous]?.remove(identity)
+            if nodeIdentitiesByScope[previous]?.isEmpty == true {
+                nodeIdentitiesByScope.removeValue(forKey: previous)
+            }
+        }
+        nodeScopes[identity] = scope
+        nodeIdentitiesByScope[scope, default: []].insert(identity)
     }
 
     func nodeRevisionObserver(for identity: String) -> NexaDevScopeRevision {
@@ -298,7 +389,8 @@ final class NexaDevStateStore: ObservableObject {
     /// changed value instead of invalidating every view in the state scope.
     func withNodeEvaluation<T>(identity: String, scope: String, _ body: () -> T) -> T {
         clearNodeDependencies(for: identity)
-        nodeScopes[identity] = scope
+        clearFunctionDependencies(for: identity)
+        setNodeScope(identity, to: scope)
         let previousIdentity = activeNodeIdentity
         activeNodeIdentity = identity
         defer { activeNodeIdentity = previousIdentity }
@@ -314,6 +406,27 @@ final class NexaDevStateStore: ObservableObject {
         }
     }
 
+    private func clearFunctionDependencies(for identity: String) {
+        for name in nodeFunctionDependencies.removeValue(forKey: identity) ?? [] {
+            functionCallers[name]?.remove(identity)
+            if functionCallers[name]?.isEmpty == true {
+                functionCallers.removeValue(forKey: name)
+            }
+        }
+    }
+
+    private func recordFunctionCall(_ name: String) {
+        guard let identity = activeNodeIdentity else { return }
+        functionCallers[name, default: []].insert(identity)
+        nodeFunctionDependencies[identity, default: []].insert(name)
+    }
+
+    private func invalidateFunctionCallers(_ name: String) {
+        for identity in functionCallers[name] ?? [] {
+            nodeRevisions[identity]?.invalidate()
+        }
+    }
+
     private func clearAllNodeDependencies() {
         nodeStateReaders.removeAll(keepingCapacity: true)
         nodeDependencies.removeAll(keepingCapacity: true)
@@ -324,7 +437,7 @@ final class NexaDevStateStore: ObservableObject {
         if let identity = activeNodeIdentity {
             nodeStateReaders[key, default: []].insert(identity)
             nodeDependencies[identity, default: []].insert(key)
-            nodeScopes[identity] = scope
+            setNodeScope(identity, to: scope)
         } else {
             stateReaders[key, default: []].insert(scope)
         }
@@ -373,9 +486,32 @@ final class NexaDevStateStore: ObservableObject {
         onRuntimeFailure?(error, capturedStack)
     }
 
-    func installTranslations(_ raw: Any?) {
-        hotTranslations = raw as? [String: [String: Any]] ?? [:]
+    func installTranslations(_ translations: [String: [String: NexaDevValue]]) {
+        hotTranslations = translations
         invalidateAllScopes()
+    }
+
+    func applyResourceDelta(
+        replacements: [NexaDevResourceReplacement],
+        removals: [NexaDevResourceID]
+    ) {
+        for id in removals where id.kind == .translation {
+            let locale = id.namespace
+            let key = id.name
+            hotTranslations[locale]?.removeValue(forKey: key)
+            if hotTranslations[locale]?.isEmpty == true {
+                hotTranslations.removeValue(forKey: locale)
+            }
+        }
+        for replacement in replacements {
+            guard replacement.id.kind == .translation,
+                  case let .translation(value) = replacement.value
+            else { continue }
+            hotTranslations[replacement.id.namespace, default: [:]][replacement.id.name] = value
+        }
+        if !replacements.isEmpty || !removals.isEmpty {
+            invalidateAllScopes()
+        }
     }
 
     func localizedText(
@@ -385,7 +521,7 @@ final class NexaDevStateStore: ObservableObject {
         locals: [String: Any] = [:],
         scope: String = "app"
     ) -> String {
-        var translated: Any?
+        var translated: NexaDevValue?
         let override = UserDefaults.standard.string(forKey: "dev.nexa.locale.override")
         let preferredLanguages = override.map { code in
             [code] + Locale.preferredLanguages.filter {
@@ -409,13 +545,16 @@ final class NexaDevStateStore: ObservableObject {
         let arguments = localizedArguments(sourceExpression, locals: locals, scope: scope)
         let count = arguments.first { $0.name == "count" }.map { Int(number($0.value)) }
         let template: String
-        if let value = translated as? String {
+        if case let .string(value)? = translated {
             template = value
-        } else if let forms = translated as? [String: String] {
+        } else if case let .object(forms)? = translated {
             let language = Locale(identifier: override ?? Locale.current.identifier)
                 .language.languageCode?.identifier ?? "en"
             let category = Self.pluralCategory(count ?? 0, language: language)
-            template = forms[category] ?? forms["other"] ?? forms.values.first ?? fallback
+            template = forms[category]?.stringValue
+                ?? forms["other"]?.stringValue
+                ?? forms.values.compactMap(\.stringValue).first
+                ?? fallback
         } else {
             return fallback
         }
@@ -569,6 +708,55 @@ final class NexaDevStateStore: ObservableObject {
         staticWhenCaseBodies.removeAll(keepingCapacity: true)
     }
 
+    /// Evict compiled operands and static branches owned by changed screens.
+    /// Unchanged declarations keep their compiled programs across a patch.
+    private func invalidateExpressionPrograms(forScreenNames names: Set<String>) {
+        var sourceKeys = Set<String>()
+        for name in names {
+            if let declaration = screen(named: name) {
+                collectSourceExpressionProgramKeys(in: declaration, into: &sourceKeys)
+            }
+        }
+        func belongsToChangedScreen(_ key: String) -> Bool {
+            names.contains { name in
+                key.hasPrefix("node:screen/\(name)/node/") ||
+                    key.contains("/screen/\(name)/node/")
+            }
+        }
+        expressionPrograms = expressionPrograms.filter { key, _ in
+            !belongsToChangedScreen(key) && !sourceKeys.contains(key)
+        }
+        staticWhenCaseBodies = staticWhenCaseBodies.filter { key, _ in
+            !belongsToChangedScreen(key)
+        }
+    }
+
+    private func collectSourceExpressionProgramKeys(in value: Any, into keys: inout Set<String>) {
+        if let fields = value as? [String: Any] {
+            if let located = fields[NexaDevExprKind.located] as? [String: Any],
+               let sourceFile = located["source_file"] as? String,
+               let span = located["source_span"] as? [String: Any],
+               let start = (span["start"] as? NSNumber)?.intValue,
+               let end = (span["end"] as? NSNumber)?.intValue {
+                keys.insert("__nexa_source_expr:\(sourceFile):\(start):\(end)")
+            }
+            for child in fields.values {
+                collectSourceExpressionProgramKeys(in: child, into: &keys)
+            }
+        } else if let values = value as? [Any] {
+            for child in values {
+                collectSourceExpressionProgramKeys(in: child, into: &keys)
+            }
+        }
+    }
+
+    private func invalidateSourceExpressionPrograms(in value: Any) {
+        var sourceKeys = Set<String>()
+        collectSourceExpressionProgramKeys(in: value, into: &sourceKeys)
+        guard !sourceKeys.isEmpty else { return }
+        expressionPrograms = expressionPrograms.filter { key, _ in !sourceKeys.contains(key) }
+    }
+
     func cachedStaticWhenCaseBodies(
         _ cases: [[String: Any]],
         cacheKey: String
@@ -645,6 +833,24 @@ final class NexaDevStateStore: ObservableObject {
         return try await program.invoke(store: self, arguments: arguments, parent: locals, scope: scope)
     }
 
+    func invokeProgramFunction(
+        _ name: String,
+        arguments: [Any],
+        call: [String: NexaDevValue],
+        locals: NexaDevProgramLocals,
+        scope: String
+    ) async throws -> Any {
+        guard let program = compiledFunctionProgram(named: name),
+              program.parameters.count == arguments.count
+        else {
+            let legacyCall = call.mapValues(\.wireValue)
+            return try await invokeFunctionAsync(legacyCall, locals: locals.dictionary(), scope: scope)
+        }
+        guard activeFunctions.insert(name).inserted else { return NSNull() }
+        defer { activeFunctions.remove(name) }
+        return try await program.invoke(store: self, arguments: arguments, parent: locals, scope: scope)
+    }
+
     func canInvokeProgramFunctionSynchronously(
         named name: String,
         visitingFunctions: Set<String>
@@ -685,168 +891,195 @@ final class NexaDevStateStore: ObservableObject {
     }
 
     func screen(named name: String) -> [String: Any]? {
-        let screens = currentModule["screens"] as? [[String: Any]] ?? []
-        return screens.first(where: { $0["name"] as? String == name })
+        screenDeclarationsByName[name]
+    }
+
+    func componentDeclaration(named name: String) -> [String: Any]? {
+        componentDeclarationsByName[name]
     }
 
     func installPatchedModule(
         _ module: [String: Any],
-        operations: [[String: Any]],
-        identities: [[String: Any]]? = nil
+        replacements: [NexaDevDeclarationReplacement],
+        removals: [NexaDevDeclarationID],
+        orderings: [NexaDevDeclarationOrdering],
+        moduleUpdates: [NexaDevModuleUpdate],
+        screenDeclarations: [String: [String: Any]],
+        preparedExpressionPrograms: [String: NexaDevExpressionProgram],
+        functionDeclarations: [String: [String: Any]],
+        functionPrograms: [String: NexaDevFunctionProgram],
+        functionNames: Set<String> = [],
+        functionBodies: [String: NexaDevFunctionBody] = [:],
+        identities: [NexaDevStableIdentity]? = nil
     ) -> NexaDevPatchInstallResult {
-        guard updatePatchedNodeIdentities(in: module, operations: operations, identities: identities)
+        let screenNames = screenScopedNames(
+            replacements: replacements,
+            removals: removals,
+            orderings: orderings,
+            moduleUpdates: moduleUpdates
+        )
+        guard updatePatchedNodeIdentities(in: module, screenNames: screenNames, identities: identities)
         else { return .fullInstallRequired }
-        if operations.isEmpty || isPresentationPatch(operations) {
-            clearExpressionPrograms()
+        if !functionNames.isEmpty {
+            guard replacements.isEmpty, removals.isEmpty, orderings.isEmpty, moduleUpdates.isEmpty,
+                  installPatchedFunctions(
+                    functionDeclarations: functionDeclarations,
+                    functionPrograms: functionPrograms,
+                    functionNames: functionNames,
+                    functionBodies: functionBodies
+                  )
+            else { return .fullInstallRequired }
             currentModule = module
-            moduleGeneration += 1
-            if let affectedScreens = screenScopedIndices(operations),
-               let screens = module["screens"] as? NSArray {
-                for index in affectedScreens where index >= 0 && index < screens.count {
-                    if let screen = screens.object(at: index) as? NSDictionary,
-                       let name = screen["name"] as? String {
-                        invalidateScreenScopes(named: name)
-                    }
-                }
-                return .screenOnly
-            }
-            return .render
-        }
-        if isFunctionBodyPatch(operations) {
-            if !installPatchedFunctions(module, operations: operations) {
-                installFunctionRegistry(module)
-            }
-            currentModule = module
-            moduleGeneration += 1
+            renderGeneration += 1
             return .functionsOnly
         }
-        if let affectedScreens = screenScopedIndices(operations) {
-            installPatchedScreens(module, screenIndices: affectedScreens)
-            clearExpressionPrograms()
+        if let screenNames {
+            guard installPatchedScreens(screenDeclarations, screenNames: screenNames) else { return .fullInstallRequired }
+            invalidateExpressionPrograms(forScreenNames: screenNames)
+            expressionPrograms.merge(preparedExpressionPrograms) { _, prepared in prepared }
+            currentModule = module
+            renderGeneration += 1
+            for name in screenNames { invalidateScreenScopes(named: name) }
+            return .screenOnly
+        }
+        if replacements.isEmpty && removals.isEmpty && orderings.isEmpty && moduleUpdates.isEmpty {
             currentModule = module
             moduleGeneration += 1
-            return .screenOnly
+            renderGeneration += 1
+            return .render
         }
         return .fullInstallRequired
     }
 
     /// Update only changed function entries for body-only hot reloads.
     private func installPatchedFunctions(
-        _ module: [String: Any],
-        operations: [[String: Any]]
+        functionDeclarations: [String: [String: Any]],
+        functionPrograms preparedPrograms: [String: NexaDevFunctionProgram],
+        functionNames: Set<String>,
+        functionBodies: [String: NexaDevFunctionBody]
     ) -> Bool {
-        guard let declarations = module["functions"] as? [[String: Any]] else { return false }
-        for operation in operations {
-            guard let segments = operation["path"] as? [String],
-                  segments.count >= 3,
-                  segments[0] == "functions",
-                  (segments[2] == "body" || segments[2] == "body_actions"),
-                  let index = Int(segments[1]), declarations.indices.contains(index),
-                  let name = declarations[index]["name"] as? String
-            else { return false }
-            functions[name] = declarations[index]
-            functionPrograms.removeValue(forKey: name)
+        guard functionDeclarations.count == functionNames.count,
+              Set(functionDeclarations.keys) == functionNames,
+              Set(preparedPrograms.keys).isSubset(of: functionNames) else { return false }
+        for (name, declaration) in functionDeclarations {
+            guard declaration["name"] as? String == name,
+                  functions[name] != nil else { return false }
+            if let previous = functions[name] {
+                invalidateSourceExpressionPrograms(in: previous)
+            }
+            functions[name] = declaration
+            if functionBodies[name] != nil {
+                if let program = preparedPrograms[name] {
+                    functionPrograms[name] = program
+                } else {
+                    functionPrograms.removeValue(forKey: name)
+                }
+            } else {
+                functionPrograms.removeValue(forKey: name)
+            }
             synchronousFunctionFrames.removeValue(forKey: name)
             uncompiledFunctionPrograms.remove(name)
+            invalidateFunctionCallers(name)
         }
         return true
     }
 
-    private func isPresentationPatch(_ operations: [[String: Any]]) -> Bool {
-        for operation in operations {
-            guard let segments = operation["path"] as? [String] else { return false }
-            let bodyIndex: Int
-            switch segments.first {
-            case "body": bodyIndex = 0
-            case "screens" where segments.count > 2 && segments[2] == "body": bodyIndex = 2
-            case "components" where segments.count > 2 && segments[2] == "body": bodyIndex = 2
-            default: return false
-            }
-            let nodePropertiesStart = bodyIndex + 3
-            guard segments.count >= bodyIndex + 4,
-                  segments.dropFirst(nodePropertiesStart).contains(where: {
-                      nexaDevPresentationPatchFields.contains($0)
-                  })
-            else { return false }
+    private func screenScopedNames(
+        replacements: [NexaDevDeclarationReplacement],
+        removals: [NexaDevDeclarationID],
+        orderings: [NexaDevDeclarationOrdering],
+        moduleUpdates: [NexaDevModuleUpdate]
+    ) -> Set<String>? {
+        guard moduleUpdates.isEmpty else { return nil }
+        var names = Set<String>()
+        for replacement in replacements {
+            guard replacement.id.kind == .screen else { return nil }
+            names.insert(replacement.id.name)
         }
-        return true
-    }
-
-    private func isFunctionBodyPatch(_ operations: [[String: Any]]) -> Bool {
-        guard !operations.isEmpty else { return false }
-        return operations.allSatisfy { operation in
-            guard let segments = operation["path"] as? [String] else { return false }
-            return segments.count >= 3 && segments[0] == "functions"
-                && (segments[2] == "body" || segments[2] == "body_actions")
+        for removal in removals {
+            guard removal.kind == .screen else { return nil }
+            // Screen indices are embedded in navigation references. Removing
+            // a declaration can shift those indices and invalidate routes,
+            // so let the full installer reconcile the navigation graph.
+            return nil
         }
-    }
-
-    private func screenScopedIndices(_ operations: [[String: Any]]) -> Set<Int>? {
-        guard !operations.isEmpty else { return nil }
-        var indices = Set<Int>()
-        for operation in operations {
-            guard let segments = operation["path"] as? [String] else { return nil }
-            guard segments.count >= 2, segments[0] == "screens",
-                  let index = Int(segments[1])
-            else { return nil }
-            indices.insert(index)
+        for ordering in orderings {
+            guard ordering.kind == .screen else { return nil }
+            // An ordering change can change the target of every ScreenId.
+            return nil
         }
-        return indices
+        return names.isEmpty ? nil : names
     }
 
     private func installPatchedScreens(
-        _ module: [String: Any],
-        screenIndices: Set<Int>
-    ) {
-        let screens = module["screens"] as? [[String: Any]] ?? []
-        for index in screenIndices {
-            guard screens.indices.contains(index) else { continue }
-            let screen = screens[index]
-            guard let name = screen["name"] as? String else { continue }
+        screenDeclarations: [String: [String: Any]],
+        screenNames: Set<String>
+    ) -> Bool {
+        guard Set(screenDeclarations.keys) == screenNames else { return false }
+        var pendingValues: [String: Any] = [:]
+        var pendingTypes: [String: String] = [:]
+        var obsoleteStateKeys = Set<String>()
+        for name in screenNames {
             let scope = "screen/\(name)"
+            guard let screen = screenDeclarations[name], screen["name"] as? String == name else { return false }
             var activeKeys = Set<String>()
             for state in screen["states"] as? [[String: Any]] ?? [] {
-                guard let stateName = state["name"] as? String else { continue }
+                guard let stateName = state["name"] as? String else { return false }
                 let identity = "\(scope)/state/\(stateName)"
                 activeKeys.insert(identity)
                 let signature = Self.stateShapeSignature(state["ty"], enumCases: enumCases)
                 if typeSignatures[identity] != signature || values[identity] == nil {
-                    typeSignatures[identity] = signature
-                    if let initial = state["initial"] {
-                        let evaluated = evaluate(initial, locals: [:], scope: scope)
-                        values[identity] = evaluated
-                    }
+                    guard let initial = state["initial"] else { return false }
+                    pendingTypes[identity] = signature
+                    pendingValues[identity] = evaluate(initial, locals: [:], scope: scope)
                 }
             }
-            for key in values.keys where key.hasPrefix("\(scope)/state/") && !activeKeys.contains(key) {
-                values.removeValue(forKey: key)
-                typeSignatures.removeValue(forKey: key)
-            }
-            invalidateScreenScopes(named: name)
+            obsoleteStateKeys.formUnion(values.keys.filter {
+                $0.hasPrefix("\(scope)/state/") && !activeKeys.contains($0)
+            })
         }
+
+        // Validate every replacement before changing state or publishing any
+        // screen declaration. A rejected patch must leave the mounted program
+        // and its compatible state untouched.
+        for key in obsoleteStateKeys {
+            values.removeValue(forKey: key)
+            typeSignatures.removeValue(forKey: key)
+        }
+        for (key, signature) in pendingTypes { typeSignatures[key] = signature }
+        for (key, value) in pendingValues { values[key] = value }
+        for name in screenNames {
+            guard let screen = screenDeclarations[name] else { return false }
+            invalidateScreenScopes(named: name)
+            screenDeclarationsByName[name] = screen
+        }
+        return true
     }
 
     private func invalidateScreenScopes(named name: String) {
-        let rootScope = "screen/\(name)"
-        for (scope, observer) in scopeRevisions
-        where scope == rootScope || scope.hasSuffix("/\(rootScope)") {
-            observer.invalidate()
-        }
-        for (identity, scope) in nodeScopes
-        where scope == rootScope || scope.hasSuffix("/\(rootScope)") {
-            nodeRevisions[identity]?.invalidate()
+        for scope in scopesByScreen[name] ?? [] {
+            scopeRevisions[scope]?.invalidate()
+            for identity in nodeIdentitiesByScope[scope] ?? [] {
+                nodeRevisions[identity]?.invalidate()
+            }
         }
     }
 
-    func install(module: [String: Any], identities: [[String: Any]]? = nil) {
+    func install(
+        module: [String: Any],
+        identities: [NexaDevStableIdentity]? = nil,
+        expressionPrograms preparedExpressionPrograms: [String: NexaDevExpressionProgram] = [:]
+    ) {
         appOnAppearRevision += 1
         currentModule = module
+        screenDeclarationsByName = Self.buildScreenDeclarationIndex(in: module)
+        componentDeclarationsByName = Self.buildComponentDeclarationIndex(in: module)
         installNodeIdentityIndex(module: module, identities: identities ?? stableIdentities)
         let isHotReplacement = hasInstalledModule
         let screens = module["screens"] as? [[String: Any]] ?? []
         let appStates = module["states"] as? [[String: Any]] ?? []
-        let componentDeclarations = module["components"] as? [[String: Any]] ?? []
         installFunctionRegistry(module)
+        expressionPrograms.merge(preparedExpressionPrograms) { _, prepared in prepared }
         let structDeclarations = module["structs"] as? [[String: Any]] ?? []
         var installedStructs: [String: [[String: Any]]] = [:]
         installedStructs.reserveCapacity(structDeclarations.count)
@@ -917,9 +1150,7 @@ final class NexaDevStateStore: ObservableObject {
                         .split(separator: "/")
                         .first
                         .map(String.init),
-                      let component = componentDeclarations.first(where: {
-                          $0["name"] as? String == componentName
-                      }),
+                      let component = componentDeclarationsByName[componentName],
                       let declaration = (component["states"] as? [[String: Any]])?.first(where: {
                           $0["name"] as? String == parts[1]
                       })
@@ -984,6 +1215,7 @@ final class NexaDevStateStore: ObservableObject {
         // first module. The render fence observes this value to wait for the
         // frame produced by the newly installed Dev IR.
         moduleGeneration += 1
+        renderGeneration += 1
     }
 
     func navigationPath(for stackIdentity: String) -> [NexaDevRoute] {
@@ -1333,6 +1565,8 @@ final class NexaDevStateStore: ObservableObject {
 
     func hotRestart(module: [String: Any]) {
         currentModule = module
+        screenDeclarationsByName = Self.buildScreenDeclarationIndex(in: module)
+        componentDeclarationsByName = Self.buildComponentDeclarationIndex(in: module)
         clearNativeTasks()
         clearNativeEventSubscriptions()
         activeScreenParameters.removeAll(keepingCapacity: true)
@@ -1364,6 +1598,26 @@ final class NexaDevStateStore: ObservableObject {
         clearAllNodeDependencies()
         invalidateAllScopes()
         appLifecycleEpoch += 1
+        moduleGeneration += 1
+        renderGeneration += 1
+    }
+
+    private static func buildScreenDeclarationIndex(in module: [String: Any]) -> [String: [String: Any]] {
+        var declarations: [String: [String: Any]] = [:]
+        for screen in module["screens"] as? [[String: Any]] ?? [] {
+            guard let name = screen["name"] as? String, !name.isEmpty else { continue }
+            declarations[name] = screen
+        }
+        return declarations
+    }
+
+    private static func buildComponentDeclarationIndex(in module: [String: Any]) -> [String: [String: Any]] {
+        var declarations: [String: [String: Any]] = [:]
+        for component in module["components"] as? [[String: Any]] ?? [] {
+            guard let name = component["name"] as? String, !name.isEmpty else { continue }
+            declarations[name] = component
+        }
+        return declarations
     }
 
     func value(_ name: String, scope: String = "app") -> Any {
@@ -1504,13 +1758,17 @@ final class NexaDevStateStore: ObservableObject {
 
     func clearScope(scope: String) {
         activeScreenParameters.removeValue(forKey: scope)
-        let scopedNodes = nodeScopes.compactMap { identity, nodeScope in
-            nodeScope == scope ? identity : nil
-        }
+        let scopedNodes = nodeIdentitiesByScope.removeValue(forKey: scope) ?? []
         for identity in scopedNodes {
             clearNodeDependencies(for: identity)
             nodeScopes.removeValue(forKey: identity)
             nodeRevisions.removeValue(forKey: identity)
+        }
+        if let screen = owningScreenName(in: scope) {
+            scopesByScreen[screen]?.remove(scope)
+            if scopesByScreen[screen]?.isEmpty == true {
+                scopesByScreen.removeValue(forKey: screen)
+            }
         }
         for key in Array(stateReaders.keys) {
             stateReaders[key]?.remove(scope)
@@ -1558,10 +1816,11 @@ final class NexaDevStateStore: ObservableObject {
         scope: String = "app",
         programKey: String? = nil
     ) -> Any {
-        if let programKey {
-            let program = expressionPrograms[programKey] ?? NexaDevExpressionProgram.compile(expression)
+        let resolvedProgramKey = sourceExpressionProgramKey(expression) ?? programKey
+        if let resolvedProgramKey {
+            let program = expressionPrograms[resolvedProgramKey] ?? NexaDevExpressionProgram.compile(expression)
             if let program {
-                expressionPrograms[programKey] = program
+                expressionPrograms[resolvedProgramKey] = program
                 if let value = program.evaluateSynchronously(
                     store: self,
                     locals: NexaDevProgramLocals(parent: locals),
@@ -2053,6 +2312,7 @@ final class NexaDevStateStore: ObservableObject {
                 }
                 return makeUserClassInstance(classType, arguments: arguments, scope: scope)
             }
+            recordFunctionCall(name)
             guard let function = functions[name], activeFunctions.insert(name).inserted else { return NSNull() }
             defer { activeFunctions.remove(name) }
             let parameters = function["parameters"] as? [[String: Any]] ?? []
@@ -2853,7 +3113,9 @@ final class NexaDevStateStore: ObservableObject {
             }
             return makeUserClassInstance(classType, arguments: arguments, scope: scope)
         }
-        guard let name = call["name"] as? String, let function = functions[name] else { return NSNull() }
+        guard let name = call["name"] as? String else { return NSNull() }
+        recordFunctionCall(name)
+        guard let function = functions[name] else { return NSNull() }
         let arguments = call["arguments"] as? [Any] ?? []
         if let program = compiledFunctionProgram(named: name), program.parameters.count == arguments.count {
             var values: [Any] = []

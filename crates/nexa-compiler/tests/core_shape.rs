@@ -113,10 +113,10 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
 
     let swift_dev = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
     let shape = swift_dev
-        .split_once("case NexaDevNodeKind.shape:")
+        .split_once("case .shape:")
         .expect("Swift shape renderer")
         .1
-        .split_once("case NexaDevNodeKind.content:")
+        .split_once("case .content:")
         .expect("end of Swift shape renderer")
         .0;
     assert!(shape.contains("guard let animation else { return positioned }"));

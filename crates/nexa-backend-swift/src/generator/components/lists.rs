@@ -2,7 +2,7 @@ use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
     Action, BoolExpression, Expr, FastListMove, FastListRefresh, FastListSwipeActions,
-    FastListSwipeEdge, ListAxis, ListPlan, Module, Node, NumberExpression,
+    FastListSwipeEdge, ListAxis, ListPlan, Module, Node, NodeKind, NumberExpression,
 };
 
 use crate::generator::{
@@ -750,6 +750,9 @@ fn list_constructor(config: ListConstructorConfig<'_>) -> String {
     let component_ref_argument = component_ref
         .map(|reference| format!(", componentRef: {}", expression(reference)))
         .unwrap_or_default();
+    let vertical_primitive = nexa_ir::ui_semantics::component_contract(NodeKind::FastList)
+        .swift_primitive
+        .expect("FastList primitive must come from its shared component contract");
     match axis {
         ListAxis::Vertical => {
             let reverse = if reverse_layout {
@@ -759,7 +762,7 @@ fn list_constructor(config: ListConstructorConfig<'_>) -> String {
             };
             let page_snap = if page_snap { ", pageSnap: true" } else { "" };
             format!(
-                "NexaFastListPrimitive(rowCount: {row_count}, rowHeight: {extent}{spacing_argument}, showDividers: {show_dividers}{scrollbar_arguments}{scroll_enabled_argument}{key}{reverse}{page_snap}{component_ref_argument})"
+                "{vertical_primitive}(rowCount: {row_count}, rowHeight: {extent}{spacing_argument}, showDividers: {show_dividers}{scrollbar_arguments}{scroll_enabled_argument}{key}{reverse}{page_snap}{component_ref_argument})"
             )
         }
         ListAxis::Horizontal => {

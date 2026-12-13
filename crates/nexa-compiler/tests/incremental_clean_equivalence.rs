@@ -202,6 +202,7 @@ app CleanCachedEquivalence {{
 
     assert!(revisions.len() >= 50, "Must test at least 50 revisions");
 
+    let mut installed = [None, None];
     for (idx, source) in revisions.iter().enumerate() {
         fs::write(&entry, source).expect("write edited source");
         warm_compiler.mark_source_changed(&entry);
@@ -219,10 +220,11 @@ app CleanCachedEquivalence {{
             .compile_file_with_warnings_for_targets_and_plugin_roots(&entry, &targets, &roots)
             .unwrap_or_else(|e| panic!("Cold compile failed at revision {}: {:?}", idx + 1, e));
 
-        for ((target, warm), aot) in targets
+        for (((target, warm), aot), retained) in targets
             .into_iter()
             .zip(warm_compilations)
             .zip(cold_compilations)
+            .zip(&mut installed)
         {
             let difference = first_difference(
                 &normalize_module_ir(&warm.module),
@@ -235,6 +237,33 @@ app CleanCachedEquivalence {{
                 idx + 1,
                 difference.unwrap_or_default(),
             );
+
+            let revision = format!("revision-{idx}");
+            let next = nexa_dev_ir::lower(&warm.module, &revision);
+            let snapshot = nexa_dev_ir::lower(&aot.module, &revision);
+            let expected = normalize_module_ir(&snapshot.module);
+            let (current, retained_program) = if let Some((previous, mut current)) = retained.take() {
+                let delta =
+                    nexa_dev_ir::diff(&previous, &next).expect("new revision produces a delta");
+                assert_eq!(
+                    delta.identities.as_deref().unwrap_or(&previous.identities),
+                    snapshot.identities.as_ref(),
+                    "identities diverged from snapshot on {target:?} after edit {}",
+                    idx + 1,
+                );
+                nexa_dev_ir::apply_delta(&mut current, &delta).expect("apply incremental update");
+                (normalize_module_ir(&current.module), current)
+            } else {
+                (normalize_module_ir(&next.module), next.clone())
+            };
+            let difference = first_difference(&current, &expected, "");
+            assert!(
+                difference.is_none(),
+                "Applied delta diverged from clean snapshot on {target:?} after edit {}: {}",
+                idx + 1,
+                difference.unwrap_or_default(),
+            );
+            *retained = Some((next, retained_program));
         }
     }
 }

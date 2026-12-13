@@ -4,6 +4,12 @@
 //! catalogs centralize the names and tree slots shared by DevRuntime and the
 //! native backends.
 
+mod component_contract;
+pub use component_contract::{
+    ComponentContract, NativeArgument, NativeChildSlot, NativeEventBinding, NativeModifierStage,
+    component_contract,
+};
+
 macro_rules! define_kind_catalog {
     ($name:ident { $($variant:ident => ($wire:literal, $swift:literal, $kotlin:literal)),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,6 +110,25 @@ define_kind_catalog! {
     }
 }
 
+/// Native rendering family shared by the generated backends and DevRuntime.
+/// The family is a routing hint only: each backend still emits or calls its
+/// concrete native primitive, while the exhaustive mapping keeps both paths
+/// aligned as node kinds are added.
+define_kind_catalog! {
+    NodeRenderFamily {
+        Structural => ("Structural", "structural", "STRUCTURAL"),
+        Layout => ("Layout", "layout", "LAYOUT"),
+        Text => ("Text", "text", "TEXT"),
+        Geometry => ("Geometry", "geometry", "GEOMETRY"),
+        Control => ("Control", "control", "CONTROL"),
+        List => ("List", "list", "LIST"),
+        Collection => ("Collection", "collection", "COLLECTION"),
+        Navigation => ("Navigation", "navigation", "NAVIGATION"),
+        Plugin => ("Plugin", "plugin", "PLUGIN"),
+        Lifecycle => ("Lifecycle", "lifecycle", "LIFECYCLE")
+    }
+}
+
 // Stable structural child slots shared by development identity paths and
 // native runtime schemas. Indexed variants use these names as prefixes.
 define_kind_catalog! {
@@ -201,7 +226,41 @@ define_kind_catalog! {
 pub enum PropertyValueType {
     Expression,
     String,
+    OptionalString,
+    OptionalStringExpression,
     NodeList,
+    OptionalNodeList,
+    NamedExpressionArguments,
+    NativeEventHandlerList,
+    StringList,
+    ExpressionList,
+    Float32List,
+    ColorExpressionList,
+    IconGlyphLayerList,
+    CanvasDrawList,
+    BottomBarTabList,
+    PickerDateProps,
+    WhenCaseList,
+    BoolExpression,
+    Float64Expression,
+    IntExpression,
+    OptionalIntExpression,
+    OptionalInt32,
+    Int64Expression,
+    OptionalInt64Expression,
+    ScreenId,
+    OptionalFloat32,
+    OptionalNumberExpression,
+    OptionalActionList,
+    OptionalEnumValue,
+    OptionalTextInputFont,
+    OptionalTextInputChange,
+    OptionalSwitchChange,
+    OptionalSliderChange,
+    OptionalSliderEditingChanged,
+    OptionalProgressBarStyle,
+    OptionalProgressRingStyle,
+    ListPlan,
     LayoutKind,
     ViewStyle,
     TextStyle,
@@ -210,6 +269,34 @@ pub enum PropertyValueType {
     ButtonShape,
     Float32,
     NumberExpression,
+    EdgeInsets,
+    OptionalEdgeInsets,
+    OptionalDimensionExpression,
+    ImageSource,
+    ImageScale,
+    SystemIcon,
+    GradientDirection,
+    StatusBarConfig,
+    DirectionConfig,
+    NavigationTitleConfig,
+    NavigationTitleMode,
+    NavigationTitleAlignment,
+    NavigationTransitionPreset,
+    OptionalNavigationTransitionPreset,
+    ViewTransition,
+    OptionalViewTransition,
+    KeyboardDismissMode,
+    KeyboardBehavior,
+    OptionalKeyboardEventHandler,
+    AccessibilityRole,
+    SharedTransitionKind,
+    NavigationPresentation,
+    ToolbarPlacement,
+    Type,
+    SafeAreaInsetPlan,
+    ScrollHeaderPlan,
+    EnumValue,
+    OptionalBoolean,
     Boolean,
     ColorValue,
     ColorExpression,
@@ -225,11 +312,133 @@ pub enum PropertyValueType {
 }
 
 impl PropertyValueType {
+    pub const ALL: &'static [Self] = &[
+        Self::Expression,
+        Self::String,
+        Self::OptionalString,
+        Self::OptionalStringExpression,
+        Self::NodeList,
+        Self::OptionalNodeList,
+        Self::NamedExpressionArguments,
+        Self::NativeEventHandlerList,
+        Self::StringList,
+        Self::ExpressionList,
+        Self::Float32List,
+        Self::ColorExpressionList,
+        Self::IconGlyphLayerList,
+        Self::CanvasDrawList,
+        Self::BottomBarTabList,
+        Self::PickerDateProps,
+        Self::WhenCaseList,
+        Self::BoolExpression,
+        Self::Float64Expression,
+        Self::IntExpression,
+        Self::OptionalIntExpression,
+        Self::OptionalInt32,
+        Self::Int64Expression,
+        Self::OptionalInt64Expression,
+        Self::ScreenId,
+        Self::OptionalFloat32,
+        Self::OptionalNumberExpression,
+        Self::OptionalActionList,
+        Self::OptionalEnumValue,
+        Self::OptionalTextInputFont,
+        Self::OptionalTextInputChange,
+        Self::OptionalSwitchChange,
+        Self::OptionalSliderChange,
+        Self::OptionalSliderEditingChanged,
+        Self::OptionalProgressBarStyle,
+        Self::OptionalProgressRingStyle,
+        Self::ListPlan,
+        Self::LayoutKind,
+        Self::ViewStyle,
+        Self::TextStyle,
+        Self::ButtonStyle,
+        Self::ButtonSize,
+        Self::ButtonShape,
+        Self::Float32,
+        Self::NumberExpression,
+        Self::EdgeInsets,
+        Self::OptionalEdgeInsets,
+        Self::OptionalDimensionExpression,
+        Self::ImageSource,
+        Self::ImageScale,
+        Self::SystemIcon,
+        Self::GradientDirection,
+        Self::StatusBarConfig,
+        Self::DirectionConfig,
+        Self::NavigationTitleConfig,
+        Self::NavigationTitleMode,
+        Self::NavigationTitleAlignment,
+        Self::NavigationTransitionPreset,
+        Self::OptionalNavigationTransitionPreset,
+        Self::ViewTransition,
+        Self::OptionalViewTransition,
+        Self::KeyboardDismissMode,
+        Self::KeyboardBehavior,
+        Self::OptionalKeyboardEventHandler,
+        Self::AccessibilityRole,
+        Self::SharedTransitionKind,
+        Self::NavigationPresentation,
+        Self::ToolbarPlacement,
+        Self::Type,
+        Self::SafeAreaInsetPlan,
+        Self::ScrollHeaderPlan,
+        Self::EnumValue,
+        Self::OptionalBoolean,
+        Self::Boolean,
+        Self::ColorValue,
+        Self::ColorExpression,
+        Self::OptionalExpression,
+        Self::OptionalBoolExpression,
+        Self::OptionalButtonStyle,
+        Self::OptionalButtonSize,
+        Self::OptionalButtonShape,
+        Self::OptionalColorExpression,
+        Self::ActionList,
+        Self::ShapeMeasurement,
+        Self::OptionalAnimationSpec,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Expression => "Expr",
             Self::String => "String",
+            Self::OptionalString => "Option<String>",
+            Self::OptionalStringExpression => "Option<StringExpression>",
             Self::NodeList => "Array<Node>",
+            Self::OptionalNodeList => "Option<Array<Node>>",
+            Self::NamedExpressionArguments => "Array<(String, Expr)>",
+            Self::NativeEventHandlerList => "Array<NativeComponentEventHandler>",
+            Self::StringList => "Array<String>",
+            Self::ExpressionList => "Array<Expr>",
+            Self::Float32List => "Array<Float32>",
+            Self::ColorExpressionList => "Array<ColorExpression>",
+            Self::IconGlyphLayerList => "Array<IconGlyphLayer>",
+            Self::CanvasDrawList => "Array<CanvasDraw>",
+            Self::BottomBarTabList => "Array<BottomBarTab>",
+            Self::PickerDateProps => "PickerDateProps",
+            Self::WhenCaseList => "Array<WhenCase>",
+            Self::BoolExpression => "BoolExpression",
+            Self::Float64Expression => "Float64Expression",
+            Self::IntExpression => "IntExpression",
+            Self::OptionalIntExpression => "Option<IntExpression>",
+            Self::OptionalInt32 => "Option<i32>",
+            Self::Int64Expression => "Int64Expression",
+            Self::OptionalInt64Expression => "Option<Int64Expression>",
+            Self::ScreenId => "ScreenId",
+            Self::OptionalFloat32 => "Option<Float32>",
+            Self::OptionalNumberExpression => "Option<NumberExpression>",
+            Self::OptionalActionList => "Option<Array<Action>>",
+            Self::OptionalEnumValue => "Option<EnumValue>",
+            Self::OptionalTextInputFont => "Option<TextInputFont>",
+            Self::OptionalTextInputChange => "Option<TextInputChange>",
+            Self::OptionalSwitchChange => "Option<SwitchChange>",
+            Self::OptionalSliderChange => "Option<SliderChange>",
+            Self::OptionalSliderEditingChanged => "Option<SliderEditingChanged>",
+            Self::OptionalProgressBarStyle => "Option<ProgressBarStyle>",
+            Self::OptionalProgressRingStyle => "Option<ProgressRingStyle>",
+            Self::ListPlan => "ListPlan",
             Self::LayoutKind => "LayoutKind",
             Self::ViewStyle => "ViewStyle",
             Self::TextStyle => "TextStyle",
@@ -238,6 +447,34 @@ impl PropertyValueType {
             Self::ButtonShape => "ButtonShape",
             Self::Float32 => "Float32",
             Self::NumberExpression => "NumberExpression",
+            Self::EdgeInsets => "EdgeInsets",
+            Self::OptionalEdgeInsets => "Option<EdgeInsets>",
+            Self::OptionalDimensionExpression => "Option<DimensionExpression>",
+            Self::ImageSource => "ImageSource",
+            Self::ImageScale => "ImageScale",
+            Self::SystemIcon => "SystemIcon",
+            Self::GradientDirection => "GradientDirection",
+            Self::StatusBarConfig => "StatusBarConfig",
+            Self::DirectionConfig => "DirectionConfig",
+            Self::NavigationTitleConfig => "NavigationTitleConfig",
+            Self::NavigationTitleMode => "NavigationTitleMode",
+            Self::NavigationTitleAlignment => "NavigationTitleAlignment",
+            Self::NavigationTransitionPreset => "NavigationTransitionPreset",
+            Self::OptionalNavigationTransitionPreset => "Option<NavigationTransitionPreset>",
+            Self::ViewTransition => "ViewTransition",
+            Self::OptionalViewTransition => "Option<ViewTransition>",
+            Self::KeyboardDismissMode => "KeyboardDismissMode",
+            Self::KeyboardBehavior => "KeyboardBehavior",
+            Self::OptionalKeyboardEventHandler => "Option<KeyboardEventHandler>",
+            Self::AccessibilityRole => "AccessibilityRole",
+            Self::SharedTransitionKind => "SharedTransitionKind",
+            Self::NavigationPresentation => "NavigationPresentation",
+            Self::ToolbarPlacement => "ToolbarPlacement",
+            Self::Type => "Type",
+            Self::SafeAreaInsetPlan => "SafeAreaInsetPlan",
+            Self::ScrollHeaderPlan => "ScrollHeaderPlan",
+            Self::EnumValue => "EnumValue",
+            Self::OptionalBoolean => "Option<Bool>",
             Self::Boolean => "Bool",
             Self::ColorValue => "ColorValue",
             Self::ColorExpression => "ColorExpression",
@@ -1127,6 +1364,469 @@ fn render_swift_kind_catalog<T: KindDescriptor>(name: &str, kinds: &[T]) -> Stri
     output
 }
 
+fn render_swift_dispatch_kind<T: KindDescriptor>(name: &str, kinds: &[T]) -> String {
+    let mut output = format!("enum {name}: String {{\n");
+    for kind in kinds {
+        output.push_str(&format!(
+            "    case {} = \"{}\"\n",
+            kind.swift_name(),
+            kind.wire_name(),
+        ));
+    }
+    output.push_str("}\n\n");
+    output.push_str(&format!("extension {name} {{\n    static func decode(_ wireName: String) -> Self? {{\n        switch wireName {{\n"));
+    for kind in kinds {
+        output.push_str(&format!(
+            "        case \"{}\": return .{}\n",
+            kind.wire_name(),
+            kind.swift_name(),
+        ));
+    }
+    output.push_str("        default: return nil\n        }\n    }\n}\n\n");
+    output
+}
+
+fn render_swift_node_tags() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("enum NexaDevNodeTag: String {\n");
+    for kind in NodeKind::ALL {
+        let _ = writeln!(
+            output,
+            "    case {} = \"{}\"",
+            kind.swift_name(),
+            kind.wire_name(),
+        );
+    }
+    output.push_str("}\n\n");
+    output.push_str("extension NexaDevNodeTag {\n    static func decode(_ wireName: String) -> Self? {\n        switch wireName {\n");
+    for kind in NodeKind::ALL {
+        let _ = writeln!(
+            output,
+            "        case \"{}\": return .{}",
+            kind.wire_name(),
+            kind.swift_name(),
+        );
+    }
+    output.push_str("        default: return nil\n        }\n    }\n}\n\n");
+    output.push_str("enum NexaDevRenderFamily: String {\n");
+    for family in NodeRenderFamily::ALL {
+        let _ = writeln!(
+            output,
+            "    case {} = \"{}\"",
+            family.swift_name(),
+            family.wire_name()
+        );
+    }
+    output.push_str("}\n\n");
+    output.push_str("extension NexaDevNodeTag {\n    var renderFamily: NexaDevRenderFamily {\n        switch self {\n");
+    for kind in NodeKind::ALL {
+        let contract = component_contract(*kind);
+        let _ = writeln!(
+            output,
+            "        case .{}: return .{}",
+            kind.swift_name(),
+            contract.family.swift_name(),
+        );
+    }
+    output.push_str("        }\n    }\n}\n");
+    output
+}
+
+fn render_kotlin_node_tags() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from(
+        "internal enum class NexaDevNodeTag(val wireName: String, val renderFamily: NexaDevRenderFamily) {\n",
+    );
+    for kind in NodeKind::ALL {
+        let contract = component_contract(*kind);
+        let _ = writeln!(
+            output,
+            "    {}(NexaDevNodeKind.{}, NexaDevRenderFamily.{}),",
+            kind.kotlin_name(),
+            kind.kotlin_name(),
+            contract.family.kotlin_name(),
+        );
+    }
+    output.push_str("    ;\n\n    companion object {\n        fun decode(wireName: String): NexaDevNodeTag? = when (wireName) {\n");
+    for kind in NodeKind::ALL {
+        let _ = writeln!(
+            output,
+            "            \"{}\" -> {}",
+            kind.wire_name(),
+            kind.kotlin_name(),
+        );
+    }
+    output.push_str("            else -> null\n        }\n    }\n}\n");
+    output.push_str("\nenum class NexaDevRenderFamily {\n");
+    for family in NodeRenderFamily::ALL {
+        let _ = writeln!(output, "    {},", family.kotlin_name());
+    }
+    output.push_str("}\n");
+    output
+}
+
+fn native_value_type_case(value_type: PropertyValueType) -> (&'static str, &'static str) {
+    match value_type {
+        PropertyValueType::Expression => ("expression", "EXPRESSION"),
+        PropertyValueType::String => ("string", "STRING"),
+        PropertyValueType::OptionalString => ("optionalString", "OPTIONAL_STRING"),
+        PropertyValueType::OptionalStringExpression => {
+            ("optionalStringExpression", "OPTIONAL_STRING_EXPRESSION")
+        }
+        PropertyValueType::NodeList => ("nodeList", "NODE_LIST"),
+        PropertyValueType::OptionalNodeList => ("optionalNodeList", "OPTIONAL_NODE_LIST"),
+        PropertyValueType::NamedExpressionArguments => {
+            ("namedExpressionArguments", "NAMED_EXPRESSION_ARGUMENTS")
+        }
+        PropertyValueType::NativeEventHandlerList => {
+            ("nativeEventHandlerList", "NATIVE_EVENT_HANDLER_LIST")
+        }
+        PropertyValueType::StringList => ("stringList", "STRING_LIST"),
+        PropertyValueType::ExpressionList => ("expressionList", "EXPRESSION_LIST"),
+        PropertyValueType::Float32List => ("float32List", "FLOAT32_LIST"),
+        PropertyValueType::ColorExpressionList => ("colorExpressionList", "COLOR_EXPRESSION_LIST"),
+        PropertyValueType::IconGlyphLayerList => ("iconGlyphLayerList", "ICON_GLYPH_LAYER_LIST"),
+        PropertyValueType::CanvasDrawList => ("canvasDrawList", "CANVAS_DRAW_LIST"),
+        PropertyValueType::BottomBarTabList => ("bottomBarTabList", "BOTTOM_BAR_TAB_LIST"),
+        PropertyValueType::PickerDateProps => ("pickerDateProps", "PICKER_DATE_PROPS"),
+        PropertyValueType::WhenCaseList => ("whenCaseList", "WHEN_CASE_LIST"),
+        PropertyValueType::BoolExpression => ("boolExpression", "BOOL_EXPRESSION"),
+        PropertyValueType::Float64Expression => ("float64Expression", "FLOAT64_EXPRESSION"),
+        PropertyValueType::IntExpression => ("intExpression", "INT_EXPRESSION"),
+        PropertyValueType::OptionalIntExpression => {
+            ("optionalIntExpression", "OPTIONAL_INT_EXPRESSION")
+        }
+        PropertyValueType::OptionalInt32 => ("optionalInt32", "OPTIONAL_INT32"),
+        PropertyValueType::Int64Expression => ("int64Expression", "INT64_EXPRESSION"),
+        PropertyValueType::OptionalInt64Expression => {
+            ("optionalInt64Expression", "OPTIONAL_INT64_EXPRESSION")
+        }
+        PropertyValueType::ScreenId => ("screenId", "SCREEN_ID"),
+        PropertyValueType::OptionalFloat32 => ("optionalFloat32", "OPTIONAL_FLOAT32"),
+        PropertyValueType::OptionalNumberExpression => {
+            ("optionalNumberExpression", "OPTIONAL_NUMBER_EXPRESSION")
+        }
+        PropertyValueType::OptionalActionList => ("optionalActionList", "OPTIONAL_ACTION_LIST"),
+        PropertyValueType::OptionalEnumValue => ("optionalEnumValue", "OPTIONAL_ENUM_VALUE"),
+        PropertyValueType::OptionalTextInputFont => {
+            ("optionalTextInputFont", "OPTIONAL_TEXT_INPUT_FONT")
+        }
+        PropertyValueType::OptionalTextInputChange => {
+            ("optionalTextInputChange", "OPTIONAL_TEXT_INPUT_CHANGE")
+        }
+        PropertyValueType::OptionalSwitchChange => {
+            ("optionalSwitchChange", "OPTIONAL_SWITCH_CHANGE")
+        }
+        PropertyValueType::OptionalSliderChange => {
+            ("optionalSliderChange", "OPTIONAL_SLIDER_CHANGE")
+        }
+        PropertyValueType::OptionalSliderEditingChanged => (
+            "optionalSliderEditingChanged",
+            "OPTIONAL_SLIDER_EDITING_CHANGED",
+        ),
+        PropertyValueType::OptionalProgressBarStyle => {
+            ("optionalProgressBarStyle", "OPTIONAL_PROGRESS_BAR_STYLE")
+        }
+        PropertyValueType::OptionalProgressRingStyle => {
+            ("optionalProgressRingStyle", "OPTIONAL_PROGRESS_RING_STYLE")
+        }
+        PropertyValueType::ListPlan => ("listPlan", "LIST_PLAN"),
+        PropertyValueType::LayoutKind => ("layoutKind", "LAYOUT_KIND"),
+        PropertyValueType::ViewStyle => ("viewStyle", "VIEW_STYLE"),
+        PropertyValueType::TextStyle => ("textStyle", "TEXT_STYLE"),
+        PropertyValueType::ButtonStyle => ("buttonStyle", "BUTTON_STYLE"),
+        PropertyValueType::ButtonSize => ("buttonSize", "BUTTON_SIZE"),
+        PropertyValueType::ButtonShape => ("buttonShape", "BUTTON_SHAPE"),
+        PropertyValueType::Float32 => ("float32", "FLOAT32"),
+        PropertyValueType::NumberExpression => ("numberExpression", "NUMBER_EXPRESSION"),
+        PropertyValueType::EdgeInsets => ("edgeInsets", "EDGE_INSETS"),
+        PropertyValueType::OptionalEdgeInsets => ("optionalEdgeInsets", "OPTIONAL_EDGE_INSETS"),
+        PropertyValueType::OptionalDimensionExpression => (
+            "optionalDimensionExpression",
+            "OPTIONAL_DIMENSION_EXPRESSION",
+        ),
+        PropertyValueType::ImageSource => ("imageSource", "IMAGE_SOURCE"),
+        PropertyValueType::ImageScale => ("imageScale", "IMAGE_SCALE"),
+        PropertyValueType::SystemIcon => ("systemIcon", "SYSTEM_ICON"),
+        PropertyValueType::GradientDirection => ("gradientDirection", "GRADIENT_DIRECTION"),
+        PropertyValueType::StatusBarConfig => ("statusBarConfig", "STATUS_BAR_CONFIG"),
+        PropertyValueType::DirectionConfig => ("directionConfig", "DIRECTION_CONFIG"),
+        PropertyValueType::NavigationTitleConfig => {
+            ("navigationTitleConfig", "NAVIGATION_TITLE_CONFIG")
+        }
+        PropertyValueType::NavigationTitleMode => ("navigationTitleMode", "NAVIGATION_TITLE_MODE"),
+        PropertyValueType::NavigationTitleAlignment => {
+            ("navigationTitleAlignment", "NAVIGATION_TITLE_ALIGNMENT")
+        }
+        PropertyValueType::NavigationTransitionPreset => {
+            ("navigationTransitionPreset", "NAVIGATION_TRANSITION_PRESET")
+        }
+        PropertyValueType::OptionalNavigationTransitionPreset => (
+            "optionalNavigationTransitionPreset",
+            "OPTIONAL_NAVIGATION_TRANSITION_PRESET",
+        ),
+        PropertyValueType::ViewTransition => ("viewTransition", "VIEW_TRANSITION"),
+        PropertyValueType::OptionalViewTransition => {
+            ("optionalViewTransition", "OPTIONAL_VIEW_TRANSITION")
+        }
+        PropertyValueType::KeyboardDismissMode => ("keyboardDismissMode", "KEYBOARD_DISMISS_MODE"),
+        PropertyValueType::KeyboardBehavior => ("keyboardBehavior", "KEYBOARD_BEHAVIOR"),
+        PropertyValueType::OptionalKeyboardEventHandler => (
+            "optionalKeyboardEventHandler",
+            "OPTIONAL_KEYBOARD_EVENT_HANDLER",
+        ),
+        PropertyValueType::AccessibilityRole => ("accessibilityRole", "ACCESSIBILITY_ROLE"),
+        PropertyValueType::SharedTransitionKind => {
+            ("sharedTransitionKind", "SHARED_TRANSITION_KIND")
+        }
+        PropertyValueType::NavigationPresentation => {
+            ("navigationPresentation", "NAVIGATION_PRESENTATION")
+        }
+        PropertyValueType::ToolbarPlacement => ("toolbarPlacement", "TOOLBAR_PLACEMENT"),
+        PropertyValueType::Type => ("type", "TYPE"),
+        PropertyValueType::SafeAreaInsetPlan => ("safeAreaInsetPlan", "SAFE_AREA_INSET_PLAN"),
+        PropertyValueType::ScrollHeaderPlan => ("scrollHeaderPlan", "SCROLL_HEADER_PLAN"),
+        PropertyValueType::EnumValue => ("enumValue", "ENUM_VALUE"),
+        PropertyValueType::OptionalBoolean => ("optionalBoolean", "OPTIONAL_BOOLEAN"),
+        PropertyValueType::Boolean => ("boolean", "BOOLEAN"),
+        PropertyValueType::ColorValue => ("colorValue", "COLOR_VALUE"),
+        PropertyValueType::ColorExpression => ("colorExpression", "COLOR_EXPRESSION"),
+        PropertyValueType::OptionalExpression => ("optionalExpression", "OPTIONAL_EXPRESSION"),
+        PropertyValueType::OptionalBoolExpression => {
+            ("optionalBoolExpression", "OPTIONAL_BOOL_EXPRESSION")
+        }
+        PropertyValueType::OptionalButtonStyle => ("optionalButtonStyle", "OPTIONAL_BUTTON_STYLE"),
+        PropertyValueType::OptionalButtonSize => ("optionalButtonSize", "OPTIONAL_BUTTON_SIZE"),
+        PropertyValueType::OptionalButtonShape => ("optionalButtonShape", "OPTIONAL_BUTTON_SHAPE"),
+        PropertyValueType::OptionalColorExpression => {
+            ("optionalColorExpression", "OPTIONAL_COLOR_EXPRESSION")
+        }
+        PropertyValueType::ActionList => ("actionList", "ACTION_LIST"),
+        PropertyValueType::ShapeMeasurement => ("shapeMeasurement", "SHAPE_MEASUREMENT"),
+        PropertyValueType::OptionalAnimationSpec => {
+            ("optionalAnimationSpec", "OPTIONAL_ANIMATION_SPEC")
+        }
+    }
+}
+
+fn property_default_name(default: PropertyDefault) -> &'static str {
+    match default {
+        PropertyDefault::Required => "required",
+        PropertyDefault::Null => "null",
+        PropertyDefault::ShapeMeasurementNone => "shapeMeasurementNone",
+    }
+}
+
+fn modifier_stage_name(stage: NativeModifierStage) -> &'static str {
+    match stage {
+        NativeModifierStage::Layout => "layout",
+        NativeModifierStage::Background => "background",
+        NativeModifierStage::Border => "border",
+        NativeModifierStage::Shadow => "shadow",
+        NativeModifierStage::Effects => "effects",
+        NativeModifierStage::Accessibility => "accessibility",
+        NativeModifierStage::Animation => "animation",
+    }
+}
+
+fn property_default_kotlin_name(default: PropertyDefault) -> &'static str {
+    match default {
+        PropertyDefault::Required => "REQUIRED",
+        PropertyDefault::Null => "NULL",
+        PropertyDefault::ShapeMeasurementNone => "SHAPE_MEASUREMENT_NONE",
+    }
+}
+
+fn modifier_stage_kotlin_name(stage: NativeModifierStage) -> &'static str {
+    match stage {
+        NativeModifierStage::Layout => "LAYOUT",
+        NativeModifierStage::Background => "BACKGROUND",
+        NativeModifierStage::Border => "BORDER",
+        NativeModifierStage::Shadow => "SHADOW",
+        NativeModifierStage::Effects => "EFFECTS",
+        NativeModifierStage::Accessibility => "ACCESSIBILITY",
+        NativeModifierStage::Animation => "ANIMATION",
+    }
+}
+
+fn render_swift_component_contracts() -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("enum NexaDevNativeValueType: String {\n");
+    for value_type in PropertyValueType::ALL {
+        let (swift, _) = native_value_type_case(*value_type);
+        let _ = writeln!(output, "    case {swift} = \"{}\"", value_type.name());
+    }
+    output
+        .push_str("}\n\nenum NexaDevNativeDefault { case required, null, shapeMeasurementNone }\n");
+    output.push_str("enum NexaDevModifierStage { case layout, background, border, shadow, effects, accessibility, animation }\n");
+    output.push_str("struct NexaDevNativeArgument { let name: String; let type: NexaDevNativeValueType; let defaultValue: NexaDevNativeDefault }\n");
+    output.push_str(
+        "struct NexaDevChildSlot { let name: String; let repeated: Bool; let optional: Bool }\n",
+    );
+    output.push_str(
+        "struct NexaDevEventBinding { let property: String; let parameters: [String] }\n",
+    );
+    output.push_str("struct NexaDevComponentContract { let family: NexaDevRenderFamily; let swiftPrimitive: String?; let kotlinPrimitive: String?; let arguments: [NexaDevNativeArgument]; let childSlots: [NexaDevChildSlot]; let bindings: [NexaDevEventBinding]; let modifierOrder: [NexaDevModifierStage] }\n\n");
+    output.push_str(
+        "let nexaDevComponentContracts: [NexaDevNodeTag: NexaDevComponentContract] = [\n",
+    );
+    for kind in NodeKind::ALL {
+        let contract = component_contract(*kind);
+        let _ = writeln!(
+            output,
+            "    .{}: NexaDevComponentContract(family: .{}, swiftPrimitive: {}, kotlinPrimitive: {}, arguments: [",
+            kind.swift_name(),
+            contract.family.swift_name(),
+            swift_optional_literal(contract.swift_primitive),
+            swift_optional_literal(contract.kotlin_primitive)
+        );
+        for argument in contract.arguments {
+            let (value_type, _) = native_value_type_case(argument.value_type);
+            let _ = writeln!(
+                output,
+                "        NexaDevNativeArgument(name: \"{}\", type: .{}, defaultValue: .{}),",
+                argument.name,
+                value_type,
+                property_default_name(argument.default)
+            );
+        }
+        output.push_str("    ], childSlots: [");
+        for slot in contract.child_slots {
+            let _ = write!(
+                output,
+                "NexaDevChildSlot(name: \"{}\", repeated: {}, optional: {}), ",
+                slot.name, slot.repeated, slot.optional
+            );
+        }
+        output.push_str("], bindings: [");
+        for binding in contract.bindings {
+            let parameters = binding
+                .parameters
+                .iter()
+                .map(|value| format!("\"{value}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(
+                output,
+                "NexaDevEventBinding(property: \"{}\", parameters: [{}]), ",
+                binding.property, parameters
+            );
+        }
+        output.push_str("], modifierOrder: [");
+        for modifier in contract.modifier_order {
+            let _ = write!(output, ".{}, ", modifier_stage_name(*modifier));
+        }
+        output.push_str(" ]),\n");
+    }
+    output.push_str("]\nfunc nexaDevComponentContract(for tag: NexaDevNodeTag) -> NexaDevComponentContract {\n    switch tag {\n");
+    for kind in NodeKind::ALL {
+        let _ = writeln!(
+            output,
+            "    case .{}: return nexaDevComponentContracts[.{}]!",
+            kind.swift_name(),
+            kind.swift_name(),
+        );
+    }
+    output.push_str("    }\n}\n");
+    output
+}
+
+fn swift_optional_literal(value: Option<&str>) -> String {
+    value.map_or_else(|| "nil".to_owned(), |value| format!("\"{value}\""))
+}
+
+fn render_kotlin_component_contracts() -> String {
+    use std::fmt::Write as _;
+
+    let mut output =
+        String::from("internal enum class NexaDevNativeValueType(val wireName: String) {\n");
+    for value_type in PropertyValueType::ALL {
+        let (_, kotlin) = native_value_type_case(*value_type);
+        let _ = writeln!(output, "    {kotlin}(\"{}\"),", value_type.name());
+    }
+    output.push_str(
+        "}\nenum class NexaDevNativeDefault { REQUIRED, NULL, SHAPE_MEASUREMENT_NONE }\n",
+    );
+    output.push_str("enum class NexaDevModifierStage { LAYOUT, BACKGROUND, BORDER, SHADOW, EFFECTS, ACCESSIBILITY, ANIMATION }\n");
+    output.push_str("internal data class NexaDevNativeArgument(val name: String, val type: NexaDevNativeValueType, val defaultValue: NexaDevNativeDefault)\n");
+    output.push_str("internal data class NexaDevChildSlot(val name: String, val repeated: Boolean, val optional: Boolean)\n");
+    output.push_str("internal data class NexaDevEventBinding(val property: String, val parameters: List<String>)\n");
+    output.push_str("internal data class NexaDevComponentContract(val family: NexaDevRenderFamily, val swiftPrimitive: String?, val kotlinPrimitive: String?, val arguments: List<NexaDevNativeArgument>, val childSlots: List<NexaDevChildSlot>, val bindings: List<NexaDevEventBinding>, val modifierOrder: List<NexaDevModifierStage>)\n");
+    output.push_str("internal object NexaDevComponentContracts {\n    val all: Map<NexaDevNodeTag, NexaDevComponentContract> = mapOf(\n");
+    for kind in NodeKind::ALL {
+        let contract = component_contract(*kind);
+        let swift_primitive = contract
+            .swift_primitive
+            .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+        let kotlin_primitive = contract
+            .kotlin_primitive
+            .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+        let _ = writeln!(
+            output,
+            "        NexaDevNodeTag.{} to NexaDevComponentContract(NexaDevRenderFamily.{}, {}, {}, listOf(",
+            kind.kotlin_name(),
+            contract.family.kotlin_name(),
+            swift_primitive,
+            kotlin_primitive
+        );
+        for argument in contract.arguments {
+            let (_, value_type) = native_value_type_case(argument.value_type);
+            let _ = writeln!(
+                output,
+                "            NexaDevNativeArgument(\"{}\", NexaDevNativeValueType.{}, NexaDevNativeDefault.{}),",
+                argument.name,
+                value_type,
+                property_default_kotlin_name(argument.default)
+            );
+        }
+        output.push_str("        ), listOf(");
+        for slot in contract.child_slots {
+            let _ = write!(
+                output,
+                "NexaDevChildSlot(\"{}\", {}, {}), ",
+                slot.name, slot.repeated, slot.optional
+            );
+        }
+        output.push_str("), listOf(");
+        for binding in contract.bindings {
+            let parameters = binding
+                .parameters
+                .iter()
+                .map(|value| format!("\"{value}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(
+                output,
+                "NexaDevEventBinding(\"{}\", listOf({})), ",
+                binding.property, parameters
+            );
+        }
+        output.push_str("), listOf(");
+        for modifier in contract.modifier_order {
+            let _ = write!(
+                output,
+                "NexaDevModifierStage.{}, ",
+                modifier_stage_kotlin_name(*modifier)
+            );
+        }
+        output.push_str(")),\n");
+    }
+    output.push_str("    )\n\n    fun forKind(kind: NexaDevNodeTag): NexaDevComponentContract = when (kind) {\n");
+    for kind in NodeKind::ALL {
+        let _ = writeln!(
+            output,
+            "        NexaDevNodeTag.{} -> all.getValue(NexaDevNodeTag.{})",
+            kind.kotlin_name(),
+            kind.kotlin_name(),
+        );
+    }
+    output.push_str("    }\n}\n");
+    output
+}
+
 fn render_kotlin_kind_catalog<T: KindDescriptor>(name: &str, kinds: &[T]) -> String {
     let mut output = format!("internal object {name} {{\n");
     for kind in kinds {
@@ -1137,6 +1837,29 @@ fn render_kotlin_kind_catalog<T: KindDescriptor>(name: &str, kinds: &[T]) -> Str
         ));
     }
     output.push_str("}\n");
+    output
+}
+
+fn render_kotlin_dispatch_kind<T: KindDescriptor>(name: &str, kinds: &[T]) -> String {
+    let mut output = format!("internal enum class {name}(val wireName: String) {{\n");
+    for kind in kinds {
+        output.push_str(&format!(
+            "    {}(\"{}\"),\n",
+            kind.kotlin_name(),
+            kind.wire_name(),
+        ));
+    }
+    output.push_str("    ;\n\n    companion object {\n        fun decode(wireName: String): ");
+    output.push_str(name);
+    output.push_str("? = when (wireName) {\n");
+    for kind in kinds {
+        output.push_str(&format!(
+            "            \"{}\" -> {}\n",
+            kind.wire_name(),
+            kind.kotlin_name(),
+        ));
+    }
+    output.push_str("            else -> null\n        }\n    }\n}\n\n");
     output
 }
 
@@ -1210,133 +1933,9 @@ impl_kind_descriptor!(
     BinaryOperationKind
 );
 
-// Wire fields whose value may change without replacing a mounted UI scope.
-const PRESENTATION_PATCH_FIELDS: &[&str] = &[
-    "text",
-    "label",
-    "placeholder",
-    "icon",
-    "icon_spec",
-    "source",
-    "tint",
-    "color",
-    "background",
-    "background_color",
-    "picker_background_color",
-    "border_color",
-    "border_width",
-    "corner_radius",
-    "corner_radius_bottom",
-    "padding",
-    "padding_horizontal",
-    "padding_vertical",
-    "margin",
-    "width",
-    "height",
-    "min_width",
-    "max_width",
-    "min_height",
-    "max_height",
-    "opacity",
-    "alignment",
-    "horizontal_arrangement",
-    "vertical_arrangement",
-    "font_size",
-    "font_weight",
-    "font_family",
-    "font_style",
-    "font_design",
-    "line_limit",
-    "line_height",
-    "letter_spacing",
-    "strikethrough",
-    "italic",
-    "underline",
-    "text_alignment",
-    "scale",
-    "scale_y",
-    "rotation",
-    "blur",
-    "z_index",
-    "shadow",
-    "effects",
-    "offset_x",
-    "offset_y",
-    "accessibility_label",
-    "style",
-    "value",
-    "loading",
-    "disabled",
-    "gap",
-    "scroll_enabled",
-    "progress",
-    "size",
-    "thickness",
-    "min",
-    "max",
-    "step",
-    "show_step_indicators",
-    "track_color",
-    "thumb_color",
-    "track_height",
-    "thumb_size",
-    "hit_slop",
-    "fill",
-    "max_length",
-    "text_color",
-    "placeholder_color",
-    "selected_text_color",
-    "start_color",
-    "end_color",
-    "hide_back_button",
-    "back_title",
-    "title",
-    "subtitle",
-    "badge",
-    "minimum",
-    "maximum",
-    "locale",
-    "time_zone",
-    "is_24_hour",
-    "enabled",
-    "content_padding",
-    "show_drag_indicator",
-    "allows_dismissal",
-    "allows_background_interaction",
-    "should_dismiss_on_back_press",
-    "scrim_color",
-    "focused_input_offset",
-    "guard",
-    "long_press_duration_ms",
-    "layer_colors",
-    "props",
-    "top",
-    "bottom",
-    "leading",
-    "trailing",
-    "x",
-    "y",
-    "radius",
-    "selector",
-];
-
-fn render_presentation_patch_fields(output: &mut String) {
-    for chunk in PRESENTATION_PATCH_FIELDS.chunks(5) {
-        output.push_str("    ");
-        for field in chunk {
-            output.push('"');
-            output.push_str(field);
-            output.push_str("\", ");
-        }
-        output.push('\n');
-    }
-}
-
 /// Generates the static Swift kind tables consumed by the iOS DevRuntime.
 pub fn render_swift_kind_catalogs() -> String {
-    let mut output = String::from("let nexaDevPresentationPatchFields: Set<String> = [\n");
-    render_presentation_patch_fields(&mut output);
-    output.push_str("]\n\n");
+    let mut output = String::new();
     output.push_str(&render_swift_property_catalog(
         "NexaDevShapeProperty",
         SHAPE_PROPERTIES,
@@ -1358,6 +1957,8 @@ pub fn render_swift_kind_catalogs() -> String {
         BUTTON_PROPERTIES,
     ));
     output.push_str(&render_swift_kind_catalog("NexaDevNodeKind", NodeKind::ALL));
+    output.push_str(&render_swift_node_tags());
+    output.push_str(&render_swift_component_contracts());
     output.push_str(&render_swift_kind_catalog(
         "NexaDevLayoutKind",
         LayoutKind::ALL,
@@ -1370,11 +1971,23 @@ pub fn render_swift_kind_catalogs() -> String {
         "NexaDevActionKind",
         ActionKind::ALL,
     ));
+    output.push_str(&render_swift_dispatch_kind(
+        "NexaDevActionDispatchKind",
+        ActionKind::ALL,
+    ));
     output.push_str(&render_swift_kind_catalog(
         "NexaDevCollectionMutationKind",
         CollectionMutationKind::ALL,
     ));
+    output.push_str(&render_swift_dispatch_kind(
+        "NexaDevCollectionMutationDispatchKind",
+        CollectionMutationKind::ALL,
+    ));
     output.push_str(&render_swift_kind_catalog("NexaDevExprKind", ExprKind::ALL));
+    output.push_str(&render_swift_dispatch_kind(
+        "NexaDevExprDispatchKind",
+        ExprKind::ALL,
+    ));
     output.push_str(&render_swift_kind_catalog(
         "NexaDevCollectionTransformKind",
         CollectionTransformKind::ALL,
@@ -1392,9 +2005,7 @@ pub fn render_swift_kind_catalogs() -> String {
 
 /// Generates the static Kotlin kind tables consumed by the Android DevRuntime.
 pub fn render_kotlin_kind_catalogs() -> String {
-    let mut output = String::from("internal val NEXA_DEV_PRESENTATION_PATCH_FIELDS = setOf(\n");
-    render_presentation_patch_fields(&mut output);
-    output.push_str(")\n\n");
+    let mut output = String::new();
     output.push_str(&render_kotlin_property_catalog(
         "NexaDevShapeProperty",
         SHAPE_PROPERTIES,
@@ -1419,6 +2030,8 @@ pub fn render_kotlin_kind_catalogs() -> String {
         "NexaDevNodeKind",
         NodeKind::ALL,
     ));
+    output.push_str(&render_kotlin_node_tags());
+    output.push_str(&render_kotlin_component_contracts());
     output.push_str(&render_kotlin_kind_catalog(
         "NexaDevLayoutKind",
         LayoutKind::ALL,
@@ -1431,12 +2044,24 @@ pub fn render_kotlin_kind_catalogs() -> String {
         "NexaDevActionKind",
         ActionKind::ALL,
     ));
+    output.push_str(&render_kotlin_dispatch_kind(
+        "NexaDevActionDispatchKind",
+        ActionKind::ALL,
+    ));
     output.push_str(&render_kotlin_kind_catalog(
         "NexaDevCollectionMutationKind",
         CollectionMutationKind::ALL,
     ));
+    output.push_str(&render_kotlin_dispatch_kind(
+        "NexaDevCollectionMutationDispatchKind",
+        CollectionMutationKind::ALL,
+    ));
     output.push_str(&render_kotlin_kind_catalog(
         "NexaDevExprKind",
+        ExprKind::ALL,
+    ));
+    output.push_str(&render_kotlin_dispatch_kind(
+        "NexaDevExprDispatchKind",
         ExprKind::ALL,
     ));
     output.push_str(&render_kotlin_kind_catalog(
@@ -2153,9 +2778,11 @@ mod tests {
         ActionKind, ArithmeticOperationKind, BUTTON_PROPERTIES, BinaryOperationKind,
         ButtonProperty, ChildGroupKind, CollectionMutationKind, CollectionTransformKind, ExprKind,
         FOREACH_PROPERTIES, ForEachProperty, KindDescriptor, LAYOUT_PROPERTIES, LayoutKind,
-        LayoutProperty, NodeKind, PropertyDefault, PropertyDescriptor, PropertyValueType,
-        SHAPE_PROPERTIES, ShapeProperty, TEXT_PROPERTIES, TextProperty,
-        render_kotlin_kind_catalogs, render_swift_kind_catalogs,
+        LayoutProperty, NodeKind, NodeRenderFamily, PropertyDefault, PropertyDescriptor,
+        PropertyValueType, SHAPE_PROPERTIES, ShapeProperty, TEXT_PROPERTIES, TextProperty,
+        component_contract, render_kotlin_component_contracts, render_kotlin_kind_catalogs,
+        render_kotlin_node_tags, render_swift_component_contracts, render_swift_kind_catalogs,
+        render_swift_node_tags,
     };
     use std::collections::HashSet;
 
@@ -2198,6 +2825,38 @@ mod tests {
         }
     }
 
+    fn assert_dispatch_catalog_is_generated<T: KindDescriptor>(
+        name: &str,
+        kinds: &[T],
+        swift: &str,
+        kotlin: &str,
+    ) {
+        assert!(swift.contains(&format!("enum {name}: String {{")));
+        assert!(kotlin.contains(&format!("enum class {name}(val wireName: String) {{")));
+        for kind in kinds {
+            assert!(
+                swift.contains(&format!(
+                    "case {} = \"{}\"",
+                    kind.swift_name(),
+                    kind.wire_name()
+                )),
+                "Swift {name} dispatch omitted {}",
+                kind.wire_name()
+            );
+            assert!(
+                kotlin.contains(&format!(
+                    "{}(\"{}\")",
+                    kind.kotlin_name(),
+                    kind.wire_name()
+                )),
+                "Kotlin {name} dispatch omitted {}",
+                kind.wire_name()
+            );
+            assert!(swift.contains(&format!("case \"{}\": return .{}", kind.wire_name(), kind.swift_name())));
+            assert!(kotlin.contains(&format!("\"{}\" -> {}", kind.wire_name(), kind.kotlin_name())));
+        }
+    }
+
     fn assert_node_fields_match_catalog<P: KindDescriptor>(
         node: crate::Node,
         variant: &str,
@@ -2234,6 +2893,92 @@ mod tests {
         assert_catalog_is_unique_and_generated(CollectionTransformKind::ALL, &swift, &kotlin);
         assert_catalog_is_unique_and_generated(ArithmeticOperationKind::ALL, &swift, &kotlin);
         assert_catalog_is_unique_and_generated(BinaryOperationKind::ALL, &swift, &kotlin);
+        assert_dispatch_catalog_is_generated(
+            "NexaDevActionDispatchKind",
+            ActionKind::ALL,
+            &swift,
+            &kotlin,
+        );
+        assert_dispatch_catalog_is_generated(
+            "NexaDevExprDispatchKind",
+            ExprKind::ALL,
+            &swift,
+            &kotlin,
+        );
+        assert_dispatch_catalog_is_generated(
+            "NexaDevCollectionMutationDispatchKind",
+            CollectionMutationKind::ALL,
+            &swift,
+            &kotlin,
+        );
+    }
+
+    #[test]
+    fn component_contracts_generate_exhaustive_native_dispatch_metadata() {
+        let swift_tags = render_swift_node_tags();
+        let kotlin_tags = render_kotlin_node_tags();
+        let swift_contracts = render_swift_component_contracts();
+        let kotlin_contracts = render_kotlin_component_contracts();
+
+        for kind in NodeKind::ALL {
+            let contract = component_contract(*kind);
+            assert_eq!(contract.kind, *kind);
+            assert!(NodeRenderFamily::ALL.contains(&contract.family));
+            assert!(swift_tags.contains(&format!("case {} =", kind.swift_name())));
+            assert!(swift_tags.contains(&format!(
+                "case \"{}\": return .{}",
+                kind.wire_name(),
+                kind.swift_name()
+            )));
+            assert!(kotlin_tags.contains(&format!(
+                "\"{}\" -> {}",
+                kind.wire_name(),
+                kind.kotlin_name()
+            )));
+            assert!(swift_tags.contains(&format!(
+                "case .{}: return .{}",
+                kind.swift_name(),
+                contract.family.swift_name()
+            )));
+            assert!(kotlin_tags.contains(&format!(
+                "{}(NexaDevNodeKind.{}, NexaDevRenderFamily.{}),",
+                kind.kotlin_name(),
+                kind.kotlin_name(),
+                contract.family.kotlin_name()
+            )));
+            assert!(swift_contracts.contains(&format!(
+                ".{}: NexaDevComponentContract",
+                kind.swift_name()
+            )));
+            assert!(swift_contracts.contains(&format!(
+                "case .{}: return nexaDevComponentContracts[.{}]!",
+                kind.swift_name(),
+                kind.swift_name()
+            )));
+            assert!(kotlin_contracts.contains(&format!(
+                "NexaDevNodeTag.{} to NexaDevComponentContract",
+                kind.kotlin_name()
+            )));
+            assert!(kotlin_contracts.contains(&format!(
+                "NexaDevNodeTag.{} -> all.getValue(NexaDevNodeTag.{})",
+                kind.kotlin_name(),
+                kind.kotlin_name()
+            )));
+
+            let argument_names = contract.arguments.iter().map(|argument| argument.name).collect::<HashSet<_>>();
+            assert_eq!(argument_names.len(), contract.arguments.len(), "duplicate argument in {}", kind.wire_name());
+            let child_names = contract.child_slots.iter().map(|slot| slot.name).collect::<HashSet<_>>();
+            assert_eq!(child_names.len(), contract.child_slots.len(), "duplicate child slot in {}", kind.wire_name());
+            let binding_names = contract.bindings.iter().map(|binding| binding.property).collect::<HashSet<_>>();
+            assert_eq!(binding_names.len(), contract.bindings.len(), "duplicate event binding in {}", kind.wire_name());
+
+            if let Some(primitive) = contract.swift_primitive {
+                assert!(swift_contracts.contains(primitive), "Swift primitive missing for {}", kind.wire_name());
+            }
+            if let Some(primitive) = contract.kotlin_primitive {
+                assert!(kotlin_contracts.contains(primitive), "Kotlin primitive missing for {}", kind.wire_name());
+            }
+        }
     }
 
     #[test]

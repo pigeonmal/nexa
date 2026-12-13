@@ -1,6 +1,6 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
-use nexa_ir::{Action, Module, Node};
+use nexa_ir::{Action, Module, Node, NodeKind};
 
 use crate::generator::{
     components::render_children, controls::render_actions, features::Features, utils::indent,
@@ -19,8 +19,11 @@ pub(crate) fn render_refresh_control(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::RefreshControl)
+        .kotlin_primitive
+        .expect("RefreshControl primitive must come from its shared component contract");
     indent(out, depth);
-    out.push_str("NexaRefreshControlPrimitive(\n");
+    out.push_str(&format!("{primitive}(\n"));
     out.line_at(
         depth + 1,
         format_args!("isRefreshing = {},", state_name(state)),

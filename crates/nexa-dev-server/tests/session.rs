@@ -212,10 +212,10 @@ fn unchanged_revisions_skip_empty_patches_and_keep_runtime_base_revision() {
         .expect("publish next semantic change");
     assert!(matches!(
         read_server_message(&mut client),
-        ServerMessage::Patch { patch }
-            if patch.base_revision == "android-1"
-                && patch.revision == "android-3"
-                && !patch.operations.is_empty()
+        ServerMessage::Delta { delta }
+            if delta.base_revision == "android-1"
+                && delta.revision == "android-3"
+                && !delta.replacements.is_empty()
     ));
     assert!(matches!(
         read_server_message(&mut client),
@@ -275,7 +275,7 @@ fn valid_recompilation_replaces_only_the_matching_platform_module() {
         .expect("publish iOS module");
     assert!(matches!(
         read_server_message(&mut ios),
-        ServerMessage::Patch { patch }
+        ServerMessage::Delta { delta: patch }
             if patch.base_revision == "ios-1" && patch.revision == "ios-2"
     ));
     assert!(matches!(
@@ -342,7 +342,7 @@ fn one_encoded_module_update_reaches_multiple_same_platform_runtimes() {
     for client in [&mut first, &mut second] {
         assert!(matches!(
             read_server_message(client),
-            ServerMessage::Patch { patch }
+            ServerMessage::Delta { delta: patch }
                 if patch.base_revision == "ios-1" && patch.revision == "ios-2"
         ));
         assert!(matches!(

@@ -11,7 +11,7 @@ internal object NexaDevSchema {
 }
 
 /**
- * Strongly-typed string constants for dynamic Dev IR JSON keys and message types.
+ * Wire keys for Dev IR typed declaration deltas and control messages.
  */
 internal object NexaDevKeys {
     // Protocol envelope keys
@@ -24,7 +24,13 @@ internal object NexaDevKeys {
     const val REVISION = "revision"
     const val BASE_REVISION = "base_revision"
     const val MODULE = "module"
-    const val OPERATIONS = "operations"
+    const val REPLACEMENTS = "replacements"
+    const val REMOVALS = "removals"
+    const val ORDERINGS = "orderings"
+    const val MODULE_UPDATES = "module_updates"
+    const val RESOURCE_REPLACEMENTS = "resource_replacements"
+    const val RESOURCE_REMOVALS = "resource_removals"
+    const val FUNCTION_BODIES = "__NEXA_FUNCTION_BODIES__"
     const val IDENTITIES = "identities"
     const val DIAGNOSTICS = "diagnostics"
     const val ENABLED = "enabled"
@@ -42,7 +48,7 @@ internal object NexaDevKeys {
     // Server message types
     const val MSG_WELCOME = "welcome"
     const val MSG_FULL_MODULE = "full_module"
-    const val MSG_PATCH = "patch"
+    const val MSG_DELTA = "delta"
     const val MSG_DIAGNOSTICS = "diagnostics"
     const val MSG_RELOAD = "reload"
     const val MSG_RESTART = "restart"
@@ -50,13 +56,6 @@ internal object NexaDevKeys {
     const val MSG_PERFORMANCE_OVERLAY = "performance_overlay"
     const val MSG_RUNTIME_TRACE = "runtime_trace"
     const val MSG_FRAME_FENCE = "frame_fence"
-
-    // Patch operations
-    const val OP = "op"
-    const val OP_SET = "set"
-    const val OP_REMOVE = "remove"
-    const val OP_PATH = "path"
-    const val OP_VALUE = "value"
 
     // Identity fields
     const val ID = "__NEXA_STABLE_IDENTITY_ID__"

@@ -365,13 +365,15 @@ internal fun RenderNavigationStack(
     val screens = module.optJSONArray("screens") ?: JSONArray()
     val showNavigationBar = fields.optBoolean("show_navigation_bar", true)
     val modalDestination = modalRoute?.route?.removePrefix("nexa/")?.let(store::decodeScreenRoute)
-    val rootScreen = if (modalDestination == null) {
+    val rootScreenBase = if (modalDestination == null) {
         screens.optJSONObject(fields.optInt("root", -1))
     } else {
         val name = modalDestination.optString("screen")
         (0 until screens.length()).asSequence().mapNotNull(screens::optJSONObject)
             .firstOrNull { it.optString("name") == name }
     } ?: return
+    val rootScreenNameCandidate = rootScreenBase.optString("name")
+    val rootScreen = store.screenDeclaration(rootScreenNameCandidate, rootScreenBase) ?: return
     val rootScreenName = rootScreen.optString("name")
     val stackIdentity = modalRoute?.stackIdentity
         ?: LocalNexaTabNavigationStackIdentity.current?.let { "$it/$rootScreenName" }
@@ -553,9 +555,12 @@ internal fun RenderNavigationStack(
                 // the back-stack entry and mounted native component identity survive.
                 val activeModule = store.module ?: module
                 val activeScreens = activeModule.optJSONArray("screens") ?: JSONArray()
-                val screen = (0 until activeScreens.length())
+                val screenBase = (0 until activeScreens.length())
                     .mapNotNull(activeScreens::optJSONObject)
                     .firstOrNull { it.optString("name") == screenName }
+                val screen = screenBase?.let { base ->
+                    store.screenDeclaration(base.optString("name"), base)
+                }
                 if (screen != null && destination != null) {
                     val animatedVisibilityScope = this
                     val parameters = store.screenParameters(

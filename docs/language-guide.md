@@ -54,7 +54,7 @@ For integer division and remainder, a zero divisor causes a runtime arithmetic f
 
 ## 2. Declarations
 
-Nexa code is organized into top-level declarations: `app`, `screen`, `component`, `class`, `struct`, `enum`, and `fn`.
+Source files can import `.nx` modules and declare plugins, file-scope `let` values, types, components, functions, screens, widgets, tests, and one app entry. Apps own reactive state, themes, lifecycle hooks, and OS-scheduled background tasks.
 
 ### 2.1 Structs (Value Types)
 
@@ -136,6 +136,7 @@ app Welcome {
 
 - `let`: Immutable local binding or constant. Assigned once, cannot be mutated.
 - `state`: Reactive mutable state. Modifying a `state` variable automatically triggers fine-grained UI re-rendering.
+- `derived`: Immutable reactive value recomputed from state it reads. Use it for filtered collections and summaries instead of storing duplicate mutable state, e.g. `derived visible = items.filter { item -> item.startsWith(query) }`.
 
 ```nexa
 app CounterApp {
@@ -152,7 +153,7 @@ app CounterApp {
 
 ### 2.5 Functions, loops, and asynchronous work
 
-Functions declare parameter and return types. They can be top-level helpers or members of an `app`, `screen`, `component`, or `class`. A `for` loop iterates typed arrays and sets; `return` can exit from inside the loop.
+Functions declare parameter and return types. They can be top-level helpers or members of an `app`, `screen`, `component`, or `class`. `for item in values` iterates arrays and sets; `for (key, value) in map` iterates map entries; `for index in start..<end step amount` iterates a numeric range. `while condition` repeats while true. Use `break` to exit or `continue` to skip to the next iteration.
 
 ```nexa
 struct Delivery { id: Int32, title: String, delivered: Bool }
@@ -216,6 +217,26 @@ Nexa async functions suspend in the task that called them; they do not create a 
 
 Use `TaskExecutor` to choose where a launched task starts. An `async fn` alone does not move CPU work off the UI executor; use a background task for CPU-heavy work and keep blocking I/O inside an API or plugin that handles its native I/O dispatcher.
 
+For periodic work that may run after the app leaves the foreground, declare an OS-scheduled task inside the app. It is separate from view-owned `Task.launch` and app lifecycle hooks:
+
+```nexa
+app BackgroundSync {
+    background task Refresh(
+        identifier: "dev.example.app.refresh",
+        everyMinutes: 60
+    ) {
+        Storage.setString(
+            key: "background.lastRefresh",
+            value: Time.iso8601(timestamp: Time.now())
+        )
+    }
+
+    Text("Background refresh is scheduled by the system")
+}
+```
+
+Scheduling is best-effort; `everyMinutes` is not an exact run time and must be at least 15. Use a unique reverse-domain identifier. The task cannot read or mutate UI state; persist results through storage or another native API. iOS requires a deployment target of 16.0 or later; Android requires `minSdk` 23 or later.
+
 Use `when` to show one UI branch for a value. A closed enum can list every case without `else`; a `Bool` can use both `true` and `false`. Partial matches, strings, and numbers need an explicit `else` because they may have values the listed cases do not cover.
 
 ```nexa
@@ -233,6 +254,75 @@ app DeliveryStatusCard {
 ```
 
 When the cases are complete, Nexa emits an exhaustive native `switch` on iOS and `when` on Android. Add `else: { ... }` when a listed value set is incomplete.
+
+### Multi-file projects
+
+Import `.nx` files with top-level quoted paths relative to the importing file. Imported files contribute declarations to the same project; only the entry file may declare the single `app`. File-scope `let` values are immutable project-wide bindings, useful for sharing long-lived native handles across modules:
+
+```nexa
+import "screens/Home.nx"
+import "screens/Details.nx"
+import "tabs/HomeTab.nx"
+import "tabs/ProfileTab.nx"
+
+app ModularNavigation {
+    NavigationStack(root: Home)
+}
+```
+
+Use relative `../` paths for sibling directories. See the [modular navigation example](../examples/modular-navigation/App.nx).
+
+### App theme tokens
+
+Declare typed design tokens in an app's `theme` block and reference them with `Theme.Name` where the component parameter accepts that token type. Tokens are statically checked; colors require both light and dark values and adapt to the system appearance:
+
+```nexa
+app ThemedCard {
+    theme {
+        color Surface(light: "#FFFFFF", dark: "#242428")
+        spacing CardGap: 12
+        radius CardCorner: 16
+        fontFamily Default: "Inter"
+        fontStyle Headline(size: 22, weight: Bold, family: "Inter")
+    }
+
+    Column(gap: Theme.CardGap, padding: 16, background: Theme.Surface) {
+        Text("Order summary", fontStyle: Headline)
+    }
+}
+```
+
+Token kinds are `color`, `spacing`, `radius`, `fontSize`, `fontFamily`, and `fontStyle`. `fontStyle` tokens override matching text roles such as `Headline`; `fontFamily Default` sets the app's default text family. Use the same token kind as the target property.
+
+### Reusable component ref methods
+
+A reusable component can expose typed methods over its own state or parameters. Create a matching `ComponentRef<T>`, pass it through `ref:`, then call its methods from the owning screen or app:
+
+```nexa
+component QuantityStepper(startingQuantity: Int32) {
+    state quantity: Int32 = startingQuantity
+
+    fn add(amount: Int32) -> Int32 {
+        quantity = quantity + amount
+        return quantity
+    }
+
+    Text("Quantity: \(quantity)")
+}
+
+app Cart {
+    let stepperRef = ComponentRef<QuantityStepper>()
+
+    Column {
+        QuantityStepper(startingQuantity: 1, ref: stepperRef)
+        Button("Add two") {
+            stepperRef.add(amount: 2)
+        }
+    }
+}
+```
+
+Calls return `Result<T, ComponentRefError<Failure>>`; detached components return `notAttached`. Async methods require `await`. A method may return a Nexa `Result` or propagate one declared plugin error with `throws`, but cannot use both. Built-in and plugin ref signatures are listed in the [core API reference](#core-api-reference); plugin contracts are documented in [plugins.md](plugins.md).
 
 ---
 
@@ -678,6 +768,38 @@ Time APIs use milliseconds for Unix timestamps. `Time.now()` is wall-clock time 
 
 The generated [component reference](components/README.md) documents component argument spellings; built-in method signatures are defined in this guide and the owning crate APIs.
 
+### Localization
+
+Text literals and interpolations supplied to localized UI text parameters are extracted as source-text keys during compilation. Interpolation keys use named placeholders, for example `Text("Hello, \(name)!", comment: "Greeting shown at the top of the screen")` produces the key `Hello, {name}!`. A component's `comment` supplies translator context. Repeated identical source text shares one catalog entry. Use `Locale.localized` when source text is passed to a non-UI API; its argument must be a string literal or source-text interpolation.
+
+Compilation synchronizes `locales/translations.json` in the app project. It preserves translations for keys that still exist and removes entries for source text no longer extracted. Keep this file under version control. `sourceLanguage` defaults to `en`; use canonical BCP 47 tags such as `fr` and `pt-BR`. A changed source phrase is a new key and needs a new translation.
+
+Add translations under each key's `translations` map. Plain strings translate directly; preserve named placeholders, which translators may reorder. An integer `{count}` argument creates a plural entry; supply the locale's plural categories as an object:
+
+```json
+{
+  "format": 1,
+  "sourceLanguage": "en",
+  "strings": {
+    "{count} task": {
+      "source": "{count} task",
+      "arguments": ["count"],
+      "argument_types": ["Int32"],
+      "translations": {
+        "fr": {
+          "one": "{count} tâche",
+          "other": "{count} tâches"
+        }
+      }
+    }
+  }
+}
+```
+
+The build emits an Apple `Localizable.xcstrings` catalog and Android `strings.xml` resources from this file. Missing translations use source text. `Locale.setLanguageOverride("fr")` persists an app language override; `Locale.setLanguageOverride(null)` returns to the device language. `Locale.currentLanguageCode()` and `Locale.preferredLanguageCodes()` report the selected and device preferences. Date APIs that take a locale should use `Locale.currentLanguageCode()` when they must follow the app override.
+
+Source of truth: [`nexa_ir::localization`](../crates/nexa-ir/src/localization.rs) extracts keys; [`project/localization.rs`](../crates/nexa-cli/src/project/localization.rs) synchronizes the catalog and generates native resources.
+
 ### Secure storage
 
 Use `SecureStorage` for small secrets such as refresh tokens. Its asynchronous operations can fail and must be handled with `try`/`catch`. Pass `scope` to keep feature data separate; `clear(scope:)` removes only that feature's values, while `clear()` removes all secure values managed by the app. Omitting `scope` uses the existing app-wide key space.
@@ -944,7 +1066,6 @@ All callable built-in APIs below execute at runtime. Compile-time values come fr
 | `Storage.set<T>` | `(key: String, value: T) -> Void` | Saves a typed JSON value using Nexa's generated codec for T. |
 | `Locale.displayName` | `(languageCode: String) -> String?` | Returns the localized language name when available. |
 | `Locale.localized` | `(sourceText: String) -> String` | Localizes source text or a source-text interpolation. |
-| `Locale.setLanguageOverride` | `(languageCode: String?) -> Void` | Persists an app language override; null returns localization to the device language. |
 | `Navigation.push` | `(ScreenName(arguments...)) -> Void` | Pushes a declared screen using its statically checked route parameters. |
 | `Navigation.back` | `() -> Void` | Pops one route; does nothing at the navigation root. |
 | `Navigation.pop` | `(count: Int32 = 1) -> Void` | Pops `count` routes from the current navigation stack. |

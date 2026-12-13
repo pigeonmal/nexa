@@ -326,7 +326,10 @@ pub(crate) fn render_form_section(
     depth: usize,
     out: &mut SourceWriter,
 ) {
-    out.line_at(depth, format_args!("NexaFormSectionPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::FormSection)
+        .swift_primitive
+        .expect("FormSection primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(
         depth + 1,
         format_args!(

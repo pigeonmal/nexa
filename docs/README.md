@@ -12,6 +12,7 @@ Agent goals: enhance/fix Nexa, create `.nx` apps, and create native plugins. Loa
 | App setup, config, CLI | [`getting-started.md`](getting-started.md); CLI source: `crates/nexa-cli/src/` |
 | State, screens, routing, lifecycle, navigation implementation | [`state-and-navigation.md`](state-and-navigation.md) |
 | Compiler pipeline / backend constraints | [`architecture.md`](architecture.md); implementation: `crates/` |
+| LSP and editor implementation | [`architecture.md#editor-service`](architecture.md#editor-service); implementation: `crates/nexa-lsp/`, `editors/vscode/` |
 | Native plugin contracts and generation | [`plugins.md`](plugins.md); source: `crates/nexa-plugin-idl/`, `crates/nexa-codegen/` |
 | Animation semantics | [`animations.md`](animations.md) |
 | System / custom icons | [`system-icons.md`](system-icons.md), [`custom-icons.md`](custom-icons.md) |

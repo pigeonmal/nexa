@@ -1942,7 +1942,7 @@ fn development_runtime_renders_bottom_sheets_on_both_platforms_inner() {
     );
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case NexaDevNodeKind.bottomSheet:"));
+    assert!(swift.contains("case .bottomSheet:"));
     assert!(swift.contains("NexaBottomSheetPrimitive("));
     assert!(swift.contains("fields[\"component_ref\"]"));
     assert!(swift.contains("componentRef: componentRef"));
@@ -2067,7 +2067,7 @@ fn development_runtime_renders_dialogs_on_both_platforms() {
     .expect("generate dialog dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case NexaDevNodeKind.dialog:"));
+    assert!(swift.contains("case .dialog:"));
     assert!(swift.contains("NexaAlertDialogPrimitive("));
     let swift_primitives =
         fs::read_to_string(output.join("ios/RuntimeSmoke/NexaGenerated_types.swift"))
@@ -2108,7 +2108,7 @@ fn development_runtime_renders_segmented_controls_on_both_platforms() {
     .expect("generate segmented-control dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case NexaDevNodeKind.segmentedControl:"));
+    assert!(swift.contains("case .segmentedControl:"));
     assert!(swift.contains("NexaSegmentedControlPrimitive(items: items, selection: Binding("));
     assert!(swift.contains("animation: nexaDevAnimation(fields[\"animation\"])"));
     assert!(swift.contains("tint: color(\"tint\")"));
@@ -2179,7 +2179,7 @@ fn development_runtime_renders_bottom_tabs_on_both_platforms() {
     .expect("generate bottom-bar dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("case NexaDevNodeKind.appBottomBar:"));
+    assert!(swift.contains("case .appBottomBar:"));
     assert!(swift.contains("TabView(selection: selection)"));
     assert!(swift.contains("private func nexaDevTabBadge("));
     assert!(swift.contains(

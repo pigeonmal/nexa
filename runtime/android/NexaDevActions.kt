@@ -1036,19 +1036,21 @@ private fun NexaDevStateStore.applyCollectionMutation(
     scope: String,
     arguments: List<Any>,
 ) {
-    when (mutation.optString("operation")) {
-        NexaDevCollectionMutationKind.ARRAY_APPEND -> {
+    val operation = NexaDevCollectionMutationDispatchKind.decode(mutation.optString("operation"))
+        ?: return
+    when (operation) {
+        NexaDevCollectionMutationDispatchKind.ARRAY_APPEND -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             if (arguments.isNotEmpty()) target.add(arguments[0])
             setState(name, target, scope)
         }
-        NexaDevCollectionMutationKind.ARRAY_REMOVE_AT -> {
+        NexaDevCollectionMutationDispatchKind.ARRAY_REMOVE_AT -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             val index = (arguments.firstOrNull() as? Number)?.toInt() ?: -1
             if (index in 0 until target.size) target.removeAt(index)
             setState(name, target, scope)
         }
-        NexaDevCollectionMutationKind.ARRAY_MOVE -> {
+        NexaDevCollectionMutationDispatchKind.ARRAY_MOVE -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             val from = (arguments.getOrNull(0) as? Number)?.toInt() ?: -1
             val to = (arguments.getOrNull(1) as? Number)?.toInt() ?: -1
@@ -1057,7 +1059,7 @@ private fun NexaDevStateStore.applyCollectionMutation(
             }
             setState(name, target, scope)
         }
-        NexaDevCollectionMutationKind.ARRAY_MOVE_SUBSET -> {
+        NexaDevCollectionMutationDispatchKind.ARRAY_MOVE_SUBSET -> {
             val target = (state(name, scope) as? List<*>)?.toMutableList() ?: mutableListOf<Any?>()
             val subset = arguments.getOrNull(2) as? List<*> ?: return
             val from = (arguments.getOrNull(0) as? Number)?.toInt() ?: -1
@@ -1077,27 +1079,29 @@ private fun NexaDevStateStore.applyCollectionMutation(
                 }
             }
         }
-        NexaDevCollectionMutationKind.SET_INSERT, NexaDevCollectionMutationKind.SET_REMOVE -> {
+        NexaDevCollectionMutationDispatchKind.SET_INSERT,
+        NexaDevCollectionMutationDispatchKind.SET_REMOVE -> {
             val target = (state(name, scope) as? Set<*>)?.filterNotNull()?.toMutableSet() ?: mutableSetOf()
             val item = arguments.firstOrNull()
             if (item != null) {
-                if (mutation.optString("operation") == NexaDevCollectionMutationKind.SET_INSERT) target.add(item) else target.remove(item)
+                if (operation == NexaDevCollectionMutationDispatchKind.SET_INSERT) target.add(item) else target.remove(item)
             }
             setState(name, target, scope)
         }
         // A collection state keeps its identity: only the contents are
         // replaced, which is what the generated code does too.
-        NexaDevCollectionMutationKind.REPLACE -> {
+        NexaDevCollectionMutationDispatchKind.REPLACE -> {
             val replacement = arguments.firstOrNull()
             if (replacement != null) {
                 setState(name, replacement, scope)
             }
         }
-        NexaDevCollectionMutationKind.MAP_SET, NexaDevCollectionMutationKind.MAP_REMOVE -> {
+        NexaDevCollectionMutationDispatchKind.MAP_SET,
+        NexaDevCollectionMutationDispatchKind.MAP_REMOVE -> {
             val target = (state(name, scope) as? Map<*, *>)?.mapKeys { stringify(it.key ?: JSONObject.NULL) }?.toMutableMap() ?: mutableMapOf()
             val key = arguments.firstOrNull()?.let { stringify(it) }
             if (key != null) {
-                if (mutation.optString("operation") == NexaDevCollectionMutationKind.MAP_SET && arguments.size > 1) {
+                if (operation == NexaDevCollectionMutationDispatchKind.MAP_SET && arguments.size > 1) {
                     target[key] = arguments[1]
                 } else {
                     target.remove(key)
@@ -1105,7 +1109,7 @@ private fun NexaDevStateStore.applyCollectionMutation(
             }
             setState(name, target, scope)
         }
-        NexaDevCollectionMutationKind.MAP_CLEAR -> {
+        NexaDevCollectionMutationDispatchKind.MAP_CLEAR -> {
             setState(name, emptyMap<String, Any?>(), scope)
         }
     }

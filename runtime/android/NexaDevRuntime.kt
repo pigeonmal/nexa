@@ -72,10 +72,6 @@ private fun Context.findNexaViewModelStoreOwner(): ViewModelStoreOwner? {
     }
 }
 
-private class NexaDevFramePresentation {
-    var lastDrawnRevision = 0
-}
-
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun NexaDevRuntimeRoot(serverURL: String, sessionToken: String) {
@@ -132,16 +128,16 @@ internal fun NexaDevRuntimeRoot(serverURL: String, sessionToken: String) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val revision = store.moduleRevision
-    val presentation = remember(runtimeView) { NexaDevFramePresentation() }
     // A draw that uses this composition's revision is the frame fence. The
-    // main-loop callback runs after the draw traversal and sends the event once.
+    // main-loop callback runs after the draw traversal and emits only when an
+    // installation is pending. A function-only delta can be drawn after its
+    // caller scopes recompose without republishing the whole module state.
     Surface(Modifier.fillMaxSize().drawWithContent {
         drawContent()
-        if (revision != 0 && presentation.lastDrawnRevision != revision) {
-            presentation.lastDrawnRevision = revision
+        if (revision != 0) {
             runtimeView.post {
-                store.frameFence.presented(revision)
-                if (accessibilityManager?.isEnabled == true && runtimeView.isAttachedToWindow) {
+                val presented = store.frameFence.presented(revision)
+                if (presented && accessibilityManager?.isEnabled == true && runtimeView.isAttachedToWindow) {
                     val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
                         contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE
                     }

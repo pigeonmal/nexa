@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Node, ViewStyle, adaptive_layout::ScrollAxis};
+use nexa_ir::{Node, NodeKind, ViewStyle, adaptive_layout::ScrollAxis};
 
 use crate::generator::{
     components::render_children, engine::expressions::expression, utils::indent,
@@ -39,9 +39,12 @@ pub(crate) fn render_scroll_view(
     let reference = component_ref
         .map(expression)
         .unwrap_or_else(|| "nil".to_owned());
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ScrollView)
+        .swift_primitive
+        .expect("ScrollView primitive must come from its shared component contract");
     indent(out, depth);
     out.push_str(&format!(
-        "NexaScrollViewPrimitive(axis: {axis}, hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}, componentRef: {reference}) {{\n"
+        "{primitive}(axis: {axis}, hideHorizontalScrollbar: {hide_horizontal_scrollbar}, hideVerticalScrollbar: {hide_vertical_scrollbar}, componentRef: {reference}) {{\n"
     ));
     out.line_at(depth + 1, format_args!("NexaScrollContent {{"));
     match axis {

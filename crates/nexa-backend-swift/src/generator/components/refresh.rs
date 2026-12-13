@@ -1,6 +1,6 @@
 use nexa_codegen::SourceWriter;
 use nexa_ir::walk::contains_scrollable;
-use nexa_ir::{Action, Module, Node};
+use nexa_ir::{Action, Module, Node, NodeKind};
 
 use crate::generator::features::Features;
 use crate::generator::{components::render_children, controls::render_actions, utils::indent};
@@ -14,9 +14,12 @@ pub(crate) fn render_refresh_control(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::RefreshControl)
+        .swift_primitive
+        .expect("RefreshControl primitive must come from its shared component contract");
     indent(out, depth);
     out.push_str(&format!(
-        "NexaRefreshPrimitive(hasNativeScrollOwner: {}) {{\n",
+        "{primitive}(hasNativeScrollOwner: {}) {{\n",
         contains_scrollable(children)
     ));
     render_children(children, module, features, depth + 1, out);

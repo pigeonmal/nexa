@@ -843,16 +843,18 @@ extension NexaDevStateStore {
         scope: String,
         arguments: [Any]
     ) {
-        switch mutation["operation"] as? String {
-        case NexaDevCollectionMutationKind.arrayAppend:
+        guard let operation = (mutation["operation"] as? String)
+            .flatMap(NexaDevCollectionMutationDispatchKind.init(rawValue:)) else { return }
+        switch operation {
+        case .arrayAppend:
             var array = value(name, scope: scope) as? [Any] ?? []
             if let item = arguments.first { array.append(item) }
             setValue(name, value: array, scope: scope)
-        case NexaDevCollectionMutationKind.arrayRemoveAt:
+        case .arrayRemoveAt:
             var array = value(name, scope: scope) as? [Any] ?? []
             if let index = (arguments.first as? NSNumber)?.intValue, array.indices.contains(index) { array.remove(at: index) }
             setValue(name, value: array, scope: scope)
-        case NexaDevCollectionMutationKind.arrayMove:
+        case .arrayMove:
             var array = value(name, scope: scope) as? [Any] ?? []
             if arguments.count >= 2,
                let from = (arguments[0] as? NSNumber)?.intValue,
@@ -862,7 +864,7 @@ extension NexaDevStateStore {
                 array.insert(item, at: to)
             }
             setValue(name, value: array, scope: scope)
-        case NexaDevCollectionMutationKind.arrayMoveSubset:
+        case .arrayMoveSubset:
             var array = value(name, scope: scope) as? [Any] ?? []
             guard arguments.count >= 3,
                   let from = (arguments[0] as? NSNumber)?.intValue,
@@ -880,26 +882,25 @@ extension NexaDevStateStore {
                 }
             }
             if cursor == subset.count { setValue(name, value: array, scope: scope) }
-        case NexaDevCollectionMutationKind.setInsert, NexaDevCollectionMutationKind.setRemove:
+        case .setInsert, .setRemove:
             var set = NexaDevValueCodec.asSet(value(name, scope: scope)) ?? []
             if let item = arguments.first.map(NexaDevHashableValue.init) {
-                if mutation["operation"] as? String == NexaDevCollectionMutationKind.setInsert { set.insert(item) } else { set.remove(item) }
+                if operation == .setInsert { set.insert(item) } else { set.remove(item) }
             }
             setValue(name, value: set, scope: scope)
-        case NexaDevCollectionMutationKind.replace:
+        case .replace:
             // A collection state keeps its identity: only the contents are
             // replaced, which is what the generated code does too.
             if let replacement = arguments.first { setValue(name, value: replacement, scope: scope) }
-        case NexaDevCollectionMutationKind.mapSet, NexaDevCollectionMutationKind.mapRemove:
+        case .mapSet, .mapRemove:
             var map = value(name, scope: scope) as? [String: Any] ?? [:]
             if let key = arguments.first.map(stringify) {
-                if mutation["operation"] as? String == NexaDevCollectionMutationKind.mapSet, arguments.count > 1 { map[key] = arguments[1] }
+                if operation == .mapSet, arguments.count > 1 { map[key] = arguments[1] }
                 else { map.removeValue(forKey: key) }
             }
             setValue(name, value: map, scope: scope)
-        case NexaDevCollectionMutationKind.mapClear:
+        case .mapClear:
             setValue(name, value: [String: Any](), scope: scope)
-        default: break
         }
     }
 

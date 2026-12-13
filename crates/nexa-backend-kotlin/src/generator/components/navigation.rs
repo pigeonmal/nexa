@@ -185,7 +185,10 @@ pub(crate) fn render_link(
             )
         }
     };
-    out.line_at(depth, format_args!("NexaNavigationLinkPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationLink)
+        .kotlin_primitive
+        .expect("NavigationLink primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("enabled = {enabled},"));
     out.line_at(depth + 1, format_args!("onClick = {{ {on_click} }},"));
     let is_disclosure_label = presentation == nexa_ir::NavigationPresentation::Card

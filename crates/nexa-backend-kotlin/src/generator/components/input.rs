@@ -1,8 +1,8 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
-    Action, AutofillType, Capitalization, ColorExpression, Expr, KeyboardType, ReturnKeyType,
-    SystemIcon, TextInputChange, TextInputFont,
+    Action, AutofillType, Capitalization, ColorExpression, Expr, KeyboardType, NodeKind,
+    ReturnKeyType, SystemIcon, TextInputChange, TextInputFont,
 };
 
 use crate::generator::{
@@ -123,6 +123,9 @@ pub(crate) fn imports(
 }
 
 pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &mut SourceWriter) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::TextInput)
+        .kotlin_primitive
+        .expect("TextInput primitive must come from its shared component contract");
     let TextInputProps {
         state,
         placeholder,
@@ -175,7 +178,7 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
         ));
     }
     indent(out, depth);
-    out.push_str("NexaTextInputPrimitive(\n");
+    out.push_str(&format!("{primitive}(\n"));
     let initial_focus = focused
         .map(crate::generator::engine::expressions::expression)
         .unwrap_or_else(|| "false".to_owned());

@@ -4880,6 +4880,26 @@ fn lower_plugin_call(
     })
 }
 
+fn component_ref_method_result(return_type: Type, signature: &FunctionSignature) -> Type {
+    let (success, declared_failure) = match return_type {
+        Type::Result(success, failure) => (*success, Some(*failure)),
+        value => (value, None),
+    };
+    let failure = signature
+        .error_type
+        .as_ref()
+        .map(|error| Type::Plugin {
+            namespace: error.namespace.clone(),
+            name: error.name.clone(),
+        })
+        .or(declared_failure)
+        .unwrap_or(Type::Void);
+    Type::Result(
+        Box::new(success),
+        Box::new(Type::ComponentRefError(Box::new(failure))),
+    )
+}
+
 fn lower_plugin_method_call(
     base: &ast::Expr,
     name: &str,
@@ -5028,23 +5048,7 @@ fn lower_plugin_method_call(
         ),
     };
     let return_type = if is_component_ref {
-        let (success, declared_failure) = match return_type {
-            Type::Result(success, failure) => (*success, Some(*failure)),
-            value => (value, None),
-        };
-        let failure = signature
-            .error_type
-            .as_ref()
-            .map(|error| Type::Plugin {
-                namespace: error.namespace.clone(),
-                name: error.name.clone(),
-            })
-            .or(declared_failure)
-            .unwrap_or(Type::Void);
-        Type::Result(
-            Box::new(success),
-            Box::new(Type::ComponentRefError(Box::new(failure))),
-        )
+        component_ref_method_result(return_type, signature)
     } else {
         return_type
     };
@@ -5648,6 +5652,26 @@ pub(super) fn infer_expr_type(
                         )
                     });
             }
+            if let Some(receiver) = infer_expr_type(base, symbols, functions)
+                && let Type::ComponentRef {
+                    namespace,
+                    name: component,
+                } = &receiver
+            {
+                let signature = functions.get(&format!("{namespace}.{component}.{name}"))?;
+                if signature.receiver.as_ref() != Some(&receiver) {
+                    return None;
+                }
+                return infer_call_return_type(
+                    signature,
+                    type_arguments,
+                    arguments,
+                    named_arguments,
+                    symbols,
+                    functions,
+                )
+                .map(|result| component_ref_method_result(result, signature));
+            }
             if let Some(Type::Plugin { name: class, .. } | Type::Class { name: class, .. }) =
                 infer_expr_type(base, symbols, functions)
             {
@@ -6089,7 +6113,9 @@ pub(super) fn parse_type(syntax: &ast::TypeSyntax) -> Result<Type, CompileError>
                         "ComponentRefError expects one failure type argument",
                     ));
                 };
-                return Ok(Type::ComponentRefError(Box::new(parse_type(error_type)?)));
+                return Ok(Type::ComponentRefError(Box::new(parse_return_type(
+                    error_type,
+                )?)));
             }
             let types = arguments
                 .iter()

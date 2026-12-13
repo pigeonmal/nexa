@@ -43,7 +43,7 @@ pub fn encode_snapshot(program: &DevProgram) -> Result<Vec<u8>, String> {
 pub fn encode_program_frame(message: &ServerMessage) -> Result<Option<Vec<u8>>, String> {
     match message {
         ServerMessage::FullModule { module, .. } => encode_snapshot(module).map(Some),
-        ServerMessage::Patch { patch } => encode(ProgramFrameKind::Delta, patch).map(Some),
+        ServerMessage::Delta { delta } => encode(ProgramFrameKind::Delta, delta).map(Some),
         _ => Ok(None),
     }
 }
@@ -65,10 +65,10 @@ pub fn decode_program_frame(frame: &[u8]) -> Result<ServerMessage, String> {
             module: Box::new(module),
         }
     } else if kind == ProgramFrameKind::Delta as u8 {
-        let patch: DevDelta =
+        let delta: DevDelta =
             serde::Deserialize::deserialize(&mut decoder).map_err(|error| error.to_string())?;
-        ServerMessage::Patch {
-            patch: Box::new(patch),
+        ServerMessage::Delta {
+            delta: Box::new(delta),
         }
     } else {
         return Err(format!("unknown program frame type {kind}"));

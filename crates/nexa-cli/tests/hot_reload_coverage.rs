@@ -172,6 +172,27 @@ fn ios_screen_scoped_hot_reload_renders_the_latest_screen_body() {
         .1;
     assert!(screen_renderer.contains("screenName: name"));
     assert!(state.contains("invalidateScreenScopes(named: name)"));
+    assert!(state.contains("screenDeclarationsByName[name]"));
+    assert!(!state.contains("screens.first(where: { $0[\"name\"] as? String == name })"));
+    assert!(swift.contains("compileSourceLocatedExpressions(Array(screenDeclarations.values))"));
+}
+
+#[test]
+fn component_declaration_lookup_is_indexed_in_both_dev_runtimes() {
+    let (root, _) = fixture();
+    let swift_state = fs::read_to_string(root.join("../../runtime/ios/NexaDevState.swift"))
+        .expect("read iOS DevRuntime state store");
+    let swift_renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
+        .expect("read iOS DevRuntime renderer");
+    let kotlin_state = fs::read_to_string(root.join("../../runtime/android/NexaDevState.kt"))
+        .expect("read Android DevRuntime state store");
+    let kotlin_renderer = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
+        .expect("read Android DevRuntime renderer");
+
+    assert!(swift_state.contains("componentDeclaration(named name: String)"));
+    assert!(swift_renderer.contains("store.componentDeclaration(named: name)"));
+    assert!(kotlin_state.contains("fun componentDeclaration(name: String): JSONObject?"));
+    assert!(kotlin_renderer.contains("store.componentDeclaration(name)"));
 }
 
 #[test]
@@ -2047,7 +2068,11 @@ fn android_dev_runtime_animates_content_before_size_modifiers() {
             "content-size animation must precede {sizing_modifier}"
         );
     }
-    let insets = section(&renderer, "\"ViewInsets\" -> {", "\"SafeAreaInset\" -> {");
+    let insets = section(
+        &renderer,
+        "NexaDevNodeTag.VIEW_INSETS -> {",
+        "NexaDevNodeTag.SAFE_AREA_INSET -> {",
+    );
     assert!(insets.contains("fields.optJSONObject(\"padding\")"));
     assert!(insets.contains("fields.optJSONObject(\"margin\")"));
 }
@@ -2143,7 +2168,11 @@ fn android_dev_runtime_maps_glass_effect_to_material_surface() {
     assert!(layout.contains(".background(surfaceColor, glassShape)"));
     assert!(layout.contains("effects.optJSONObject(\"glass\")"));
     assert!(!layout.contains("style.optDouble(\"padding\")"));
-    let insets = section(&renderer, "\"ViewInsets\" -> {", "\"SafeAreaInset\" -> {");
+    let insets = section(
+        &renderer,
+        "NexaDevNodeTag.VIEW_INSETS -> {",
+        "NexaDevNodeTag.SAFE_AREA_INSET -> {",
+    );
     assert!(insets.contains("inset(padding, \"top\")"));
     assert!(
         !layout.contains(".border(1.dp, MaterialTheme.colorScheme.outlineVariant, glassShape)")
@@ -2371,70 +2400,24 @@ fn keyed_fast_list_module(with_reordering: bool) -> Module {
 }
 
 #[test]
-fn every_view_node_has_aot_and_dev_dispatch_on_both_platforms() {
-    let (root, inventory) = fixture();
+fn shared_node_dispatch_catalog_covers_every_ir_node() {
+    let (root, _) = fixture();
     let ir_source =
         fs::read_to_string(root.join("../nexa-ir/src/lib.rs")).expect("read IR declarations");
-    let swift_dispatch = fs::read_to_string(
-        root.join("../nexa-backend-swift/src/generator/components/components.rs"),
-    )
-    .expect("read Swift AOT dispatcher");
-    let kotlin_dispatch = fs::read_to_string(
-        root.join("../nexa-backend-kotlin/src/generator/components/components.rs"),
-    )
-    .expect("read Kotlin AOT dispatcher");
-    let swift_runtime = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
-        .expect("read iOS DevRuntime renderer");
-    let kotlin_runtime = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
-        .expect("read Android DevRuntime renderer");
     let expected = variants(&ir_source, "Node");
-    let actual = inventory["ir_variants"]["Node"]
-        .as_array()
-        .expect("Node coverage inventory")
+    // Identity paths distinguish layout axes. The native dispatchers receive
+    // the Layout variant and read its axis from the payload.
+    let actual = nexa_ir::ui_semantics::NodeKind::ALL
         .iter()
-        .map(|entry| entry["name"].as_str().expect("node variant").to_owned())
+        .filter(|kind| {
+            !matches!(
+                kind,
+                nexa_ir::NodeKind::Column | nexa_ir::NodeKind::Row | nexa_ir::NodeKind::Stack
+            )
+        })
+        .map(|kind| kind.wire_name().to_owned())
         .collect::<BTreeSet<_>>();
-    assert_eq!(actual, expected, "Node coverage inventory is stale");
-
-    // These IR entries are module metadata handled by the DevRuntime roots,
-    // rather than components passed through the node renderer.
-    let root_metadata = [
-        "StatusBar",
-        "Direction",
-        "OnAppear",
-        "OnDisappear",
-        "OnFocus",
-        "OnBlur",
-        "OnActive",
-        "OnInactive",
-        "OnBackground",
-        "NavigationTitle",
-    ];
-    for variant in expected {
-        if root_metadata.contains(&variant.as_str()) {
-            continue;
-        }
-        assert!(
-            swift_dispatch.contains(&format!("Node::{variant}")),
-            "Swift AOT has no Node::{variant} mapping"
-        );
-        assert!(
-            kotlin_dispatch.contains(&format!("Node::{variant}")),
-            "Kotlin AOT has no Node::{variant} mapping"
-        );
-        let kind = nexa_ir::ui_semantics::NodeKind::ALL
-            .iter()
-            .find(|kind| kind.wire_name() == variant)
-            .unwrap_or_else(|| panic!("shared node catalog has no {variant} entry"));
-        assert!(
-            swift_runtime.contains(&format!("NexaDevNodeKind.{}", kind.swift_name())),
-            "iOS DevRuntime does not dispatch {variant} through the shared catalog"
-        );
-        assert!(
-            kotlin_runtime.contains(&format!("NexaDevNodeKind.{}", kind.kotlin_name())),
-            "Android DevRuntime does not dispatch {variant} through the shared catalog"
-        );
-    }
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -3451,35 +3434,6 @@ fn aot_prunes_unreachable_shared_components_while_dev_hosts_preload_them() {
     }
 }
 
-fn assert_runtime_dispatch(runtime: &str, enum_name: &str, variant: &str, platform: &str) {
-    let names = match enum_name {
-        "Node" => nexa_ir::ui_semantics::NodeKind::ALL
-            .iter()
-            .find(|kind| kind.wire_name() == variant)
-            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
-        "Expr" => nexa_ir::ui_semantics::ExprKind::ALL
-            .iter()
-            .find(|kind| kind.wire_name() == variant)
-            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
-        "Action" => nexa_ir::ui_semantics::ActionKind::ALL
-            .iter()
-            .find(|kind| kind.wire_name() == variant)
-            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
-        "CollectionMutation" => nexa_ir::ui_semantics::CollectionMutationKind::ALL
-            .iter()
-            .find(|kind| kind.wire_name() == variant)
-            .map(|kind| (kind.swift_name(), kind.kotlin_name())),
-        _ => None,
-    }
-    .unwrap_or_else(|| panic!("shared semantics catalog has no {enum_name}::{variant}"));
-    let symbol = if platform == "iOS" { names.0 } else { names.1 };
-    let marker = format!("NexaDev{enum_name}Kind.{symbol}");
-    assert!(
-        runtime.contains(&marker),
-        "{platform} dev runtime does not dispatch {enum_name}::{variant} through {marker}"
-    );
-}
-
 fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     let start = shared_semantic_marker(source, start);
     let end = shared_semantic_marker(source, end);
@@ -3559,6 +3513,16 @@ fn shared_semantic_marker(source: &str, marker: &str) -> String {
                 let constant = format!("{prefix}.{name}");
                 resolved = resolved.replace(&quoted, &constant);
             }
+        }
+    }
+    if node_renderer && !source.contains(&resolved) {
+        let typed = if swift {
+            resolved.replace("case NexaDevNodeKind.", "case .")
+        } else {
+            resolved.replace("NexaDevNodeKind.", "NexaDevNodeTag.")
+        };
+        if source.contains(&typed) {
+            return typed;
         }
     }
     resolved
@@ -3683,73 +3647,49 @@ fn dev_runtime_roots_preserve_aot_layout_background_and_binding_updates() {
 }
 
 #[test]
-fn hot_reload_interpreter_variants_have_both_native_dispatches() {
-    let (root, fixture) = fixture();
-    let inventory = fixture["ir_variants"]
-        .as_object()
-        .expect("IR inventory object");
-    let swift_dir = root.join("../../runtime/ios");
-    let swift = fs::read_dir(&swift_dir)
-        .expect("read iOS runtime directory")
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "swift"))
-        .filter(|entry| entry.file_name() != "NexaDevSchema.swift")
-        .map(|entry| fs::read_to_string(entry.path()).expect("read swift runtime file"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let kotlin_dir = root.join("../../runtime/android");
-    let kotlin = fs::read_dir(&kotlin_dir)
-        .expect("read Android runtime directory")
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "kt"))
-        .filter(|entry| entry.file_name() != "NexaDevSchema.kt")
-        .map(|entry| fs::read_to_string(entry.path()).expect("read kotlin runtime file"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // This is an inventory guard: it checks for dispatch markers, not semantic
-    // parity or successful execution of every variant. Device acceptance needs
-    // separate runtime tests.
-    let dispatched_enums = ["Expr", "Action", "CollectionMutation"];
-    for enum_name in dispatched_enums {
-        for entry in inventory[enum_name]
-            .as_array()
-            .unwrap_or_else(|| panic!("missing {enum_name} inventory"))
-        {
-            let variant = entry["name"].as_str().expect("variant name");
-            if dev_boundary(enum_name, variant).is_some()
-                || is_semantically_probed_plugin_variant(enum_name, variant)
-            {
-                continue;
-            }
-            assert_runtime_dispatch(&swift, enum_name, variant, "iOS");
-            assert_runtime_dispatch(&kotlin, enum_name, variant, "Android");
+fn hot_reload_dispatch_types_are_generated_for_both_native_hosts() {
+    let swift = nexa_dev_protocol::render_runtime_schema(include_str!(
+        "../../../runtime/ios/NexaDevSchema.swift"
+    ));
+    let kotlin = nexa_dev_protocol::render_runtime_schema(include_str!(
+        "../../../runtime/android/NexaDevSchema.kt"
+    ));
+    let assert_catalog = |swift_enum: &str,
+                          kotlin_enum: &str,
+                          kinds: Vec<(&str, &str, &str)>| {
+        assert!(swift.contains(&format!("enum {swift_enum}: String {{")));
+        assert!(kotlin.contains(&format!(
+            "enum class {kotlin_enum}(val wireName: String) {{"
+        )));
+        for (wire, swift_name, kotlin_name) in kinds {
+            assert!(swift.contains(&format!("case {swift_name} = \"{wire}\"")));
+            assert!(kotlin.contains(&format!("{kotlin_name}(\"{wire}\")")));
         }
-    }
-
-    let node_metadata = [
-        "StatusBar",
-        "Direction",
-        "OnAppear",
-        "OnDisappear",
-        "OnFocus",
-        "OnBlur",
-        "OnActive",
-        "OnInactive",
-        "OnBackground",
-        "NavigationTitle",
-    ];
-    for entry in inventory["Node"].as_array().expect("Node inventory") {
-        let variant = entry["name"].as_str().expect("variant name");
-        if node_metadata.contains(&variant)
-            || dev_boundary("Node", variant).is_some()
-            || is_semantically_probed_plugin_variant("Node", variant)
-        {
-            continue;
-        }
-        assert_runtime_dispatch(&swift, "Node", variant, "iOS");
-        assert_runtime_dispatch(&kotlin, "Node", variant, "Android");
-    }
+    };
+    assert_catalog(
+        "NexaDevExprDispatchKind",
+        "NexaDevExprDispatchKind",
+        nexa_ir::ui_semantics::ExprKind::ALL
+            .iter()
+            .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+            .collect(),
+    );
+    assert_catalog(
+        "NexaDevActionDispatchKind",
+        "NexaDevActionDispatchKind",
+        nexa_ir::ui_semantics::ActionKind::ALL
+            .iter()
+            .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+            .collect(),
+    );
+    assert_catalog(
+        "NexaDevCollectionMutationDispatchKind",
+        "NexaDevCollectionMutationDispatchKind",
+        nexa_ir::ui_semantics::CollectionMutationKind::ALL
+            .iter()
+            .map(|kind| (kind.wire_name(), kind.swift_name(), kind.kotlin_name()))
+            .collect(),
+    );
 }
 
 #[test]
@@ -4764,12 +4704,12 @@ fn appearance_wrapper_is_rendered_by_both_dev_runtimes() {
             .expect("read Android navigation renderer");
     let (kotlin_dev_host, _) =
         KotlinBackend.generate_for_dev_with_project_features(&empty_module(Vec::new()));
-    assert!(swift.contains("case NexaDevNodeKind.appearance:"));
+    assert!(swift.contains("case .appearance:"));
     assert!(swift.contains("let resolvedColorScheme: ColorScheme"));
     assert!(swift.contains("case \"dark\": resolvedColorScheme = .dark"));
     assert!(swift.contains("case \"light\": resolvedColorScheme = .light"));
     assert!(swift.contains("content.environment(\\.colorScheme, resolvedColorScheme)"));
-    assert!(kotlin.contains("NexaDevNodeKind.APPEARANCE -> {"));
+    assert!(kotlin.contains("NexaDevNodeTag.APPEARANCE -> {"));
     assert!(kotlin.contains("NexaAppearancePrimitive(mode = mode)"));
     assert!(kotlin_navigation.contains("NexaAppearancePrimitive(mode = appearanceMode)"));
     assert!(kotlin_dev_host.contains("internal fun NexaAppearancePrimitive("));
@@ -4798,11 +4738,7 @@ fn ios_dev_page_pager_fills_the_page_root_without_implicit_insets() {
     let (root, _) = fixture();
     let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS renderer");
-    let dispatch = section(
-        &swift,
-        "case NexaDevNodeKind.pagePager:",
-        "case NexaDevNodeKind.toolbar:",
-    );
+    let dispatch = section(&swift, "case .pagePager:", "case .toolbar:");
     let pager = section(
         &swift,
         "private struct NexaDevPagePagerView: View {",
@@ -5275,7 +5211,7 @@ fn dev_renderers_keep_release_native_structure_for_common_controls() {
 }
 
 #[test]
-fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits() {
+fn hot_reload_typed_delta_application_is_transactional_and_scope_aware() {
     let (root, _) = fixture();
     let android_state = fs::read_to_string(root.join("../../runtime/android/NexaDevState.kt"))
         .expect("read Android dev state store");
@@ -5287,20 +5223,18 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
     let ios_protocol = fs::read_to_string(root.join("../../runtime/ios/NexaDevProtocol.swift"))
         .expect("read iOS dev protocol");
 
-    // Android patch preparation is side-effect free and copy-on-write: it
-    // builds a candidate module without touching the installed one.
+    // Android delta preparation is side-effect free and copy-on-write. Its
+    // records are keyed by declaration identity rather than field paths.
     assert!(android_patch.contains("internal object NexaDevProgramPatch"));
-    assert!(android_patch.contains("fun prepare(base: JSONObject, operations: JSONArray)"));
     assert!(android_patch.contains("val baseModule: JSONObject,"));
     assert!(android_patch.contains("val candidate: JSONObject,"));
-    assert!(
-        android_patch.contains("private fun update(node: Any, operation: Operation, depth: Int)")
-    );
-    assert!(android_patch.contains("shallowCopyObject(node)"));
-    assert!(android_patch.contains("shallowCopyArray(node)"));
+    assert!(android_patch.contains("private fun applyReplacements("));
+    assert!(android_patch.contains("private fun applyOrderings("));
+    assert!(android_patch.contains("private fun applyModuleUpdates("));
+    assert!(!android_patch.contains("\"path\""));
     assert!(
         !android_patch.contains("base.put(") && !android_patch.contains("base.remove("),
-        "patch preparation must never mutate the frozen base module"
+        "delta preparation must never mutate the frozen base module"
     );
 
     // Commit happens on the main thread and verifies the identity of the base
@@ -5314,11 +5248,9 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
         .0;
     assert!(commit.contains("Looper.myLooper() == Looper.getMainLooper()"));
     assert!(commit.contains("if (installed !== prepared.baseModule) return false"));
-    assert!(commit.contains("prepared.presentationOnly -> true"));
-    assert!(commit.contains("installPatchedFunctions(candidate, prepared.functionIndices)"));
-    assert!(commit.contains(
-        "prepared.screenIndices != null -> installPatchedScreens(candidate, prepared.screenIndices)"
-    ));
+    assert!(commit.contains("prepared.functionBodiesOnly -> installPatchedFunctions(prepared)"));
+    assert!(commit.contains("screenPublication = installPatchedScreens(prepared)"));
+    assert!(commit.contains("prepared.changeCount == 0 -> true"));
     assert!(commit.contains("currentModule = candidate"));
     assert!(commit.contains("moduleRevision += 1"));
     assert!(
@@ -5328,51 +5260,48 @@ fn hot_reload_patch_application_avoids_full_module_clones_and_long_retry_waits()
 
     let patch_handler = android_protocol
         .split_once("is NexaDevProgramFrame.Delta -> {")
-        .expect("find Android patch handler")
+        .expect("find Android typed delta handler")
         .1;
     let prepared = patch_handler
-        .find("val prepared = NexaDevProgramPatch.prepare(base, operations)")
-        .expect("prepare the patch on the worker thread");
+        .find("val prepared = NexaDevProgramPatch.prepare(")
+        .expect("prepare the delta on the worker thread");
     let committed = patch_handler
         .find("store.commitPreparedPatch(")
         .expect("commit the prepared patch on the main thread");
     let rejected_patch = patch_handler
         .find("if (!committed.get())")
-        .expect("request a full module when Android rejects a patch");
+        .expect("request a snapshot when Android rejects a delta");
     let advanced_revision = patch_handler
         .find("currentRevision = revision")
         .expect("advance revision after successful patch application");
     assert!(
         prepared < committed && committed < rejected_patch && rejected_patch < advanced_revision,
-        "Android must prepare, commit, and only then acknowledge a patch"
+        "Android must prepare, commit, and only then acknowledge a delta"
     );
     assert!(patch_handler.contains("onMainAndWait {"));
     assert!(
         patch_handler[rejected_patch..advanced_revision]
-            .contains("NexaDevKeys.MSG_REQUEST_FULL_MODULE")
+            .contains("requestSnapshot(output)")
     );
 
     let ios_patch_handler = ios_protocol
-        .split_once("case let .delta(patch):")
-        .expect("find iOS patch handler")
+        .split_once("case let .delta(update):")
+        .expect("find iOS typed delta handler")
         .1;
-    let ios_apply = ios_patch_handler
-        .find("Self.apply(operations, to: &nextModule)")
-        .expect("validate iOS patch operations");
     let ios_install = ios_patch_handler
-        .find("store.install(\n                    module: nextModule,")
-        .expect("install iOS module only after applying patch");
+        .find("store.installPatchedModule(")
+        .expect("install the prepared iOS module");
     let ios_revision = ios_patch_handler
         .find("currentRevision = revision")
-        .expect("advance iOS revision after installing the patch");
+        .expect("advance iOS revision after installing the delta");
     assert!(
-        ios_apply < ios_install && ios_install < ios_revision,
-        "iOS must validate and install a patch before advancing its revision"
+        ios_install < ios_revision,
+        "iOS must validate and install a delta before advancing its revision"
     );
     assert!(ios_patch_handler.contains("requestFullModule()"));
 
-    assert!(android_patch.contains("operation.optJSONArray(\"path\")"));
-    assert!(android_patch.contains("path.opt(segmentIndex) as? String"));
+    assert!(!android_patch.contains("operation.optJSONArray(\"path\")"));
+    assert!(!android_patch.contains("path.opt(segmentIndex) as? String"));
     assert!(
         !android_state.contains("JSONObject(root.toString())")
             && !android_patch.contains("JSONObject(base.toString())"),
@@ -6862,7 +6791,7 @@ fn ios_async_interpreter_runs_pure_expressions_through_compiled_programs() {
 fn ios_sync_function_statements_compile_to_fixed_slot_instructions() {
     let program = include_str!("../../../runtime/ios/NexaDevProgram.swift");
     let functions = program
-        .split_once("struct NexaDevFunctionProgram {")
+        .split_once("struct NexaDevFunctionProgram: Sendable {")
         .expect("compiled iOS function program")
         .1
         .split_once("private indirect enum NexaDevFunctionInstruction")

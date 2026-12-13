@@ -2,7 +2,7 @@ use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
     Action, AnimationEasing, AnimationSpec, BoolExpression, CollectionMutation, ErrorCatchArm,
-    Expr, Float64Expression, HapticStyle, Int64Expression, IntExpression, Module, Node,
+    Expr, Float64Expression, HapticStyle, Int64Expression, IntExpression, Module, Node, NodeKind,
     NumberExpression, ScreenId, StringExpression, TaskExecutor, Type,
 };
 use std::cell::RefCell;
@@ -138,7 +138,10 @@ pub(crate) fn render_button_node(
     let disabled = disabled.map_or_else(|| "false".to_owned(), property_bool_expression);
     let accessibility_label = accessibility_label.map_or_else(|| expression(label), expression);
 
-    out.line_at(depth, format_args!("NexaButtonPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Button)
+        .swift_primitive
+        .expect("Button primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("style: {style},"));
     out.line_at(depth + 1, format_args!("size: {size},"));
     out.line_at(depth + 1, format_args!("shape: {shape},"));
@@ -389,10 +392,13 @@ pub(crate) fn render_switch(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Switch)
+        .swift_primitive
+        .expect("Switch primitive must come from its shared component contract");
     out.text_at(
         depth,
         format_args!(
-            "NexaSwitchPrimitive(label: {}, isOn: ${}, onChange: ",
+            "{primitive}(label: {}, isOn: ${}, onChange: ",
             crate::generator::expressions::localized_text_view(label, None),
             state_name(state),
         ),
@@ -434,7 +440,10 @@ pub(crate) fn render_slider(
     let optional_number = |value: Option<&NumberExpression>| {
         value.map_or_else(|| "nil".to_owned(), property_number_expression)
     };
-    out.line_at(depth, format_args!("NexaSliderPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Slider)
+        .swift_primitive
+        .expect("Slider primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(
         depth + 1,
         format_args!(
@@ -495,6 +504,9 @@ pub(crate) fn render_progress_bar(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ProgressBar)
+        .swift_primitive
+        .expect("ProgressBar primitive must come from its shared component contract");
     let tint = style.and_then(|style| style.tint.as_ref());
     let track_color = style.and_then(|style| style.track_color.as_ref());
     let thickness = style
@@ -516,7 +528,7 @@ pub(crate) fn render_progress_bar(
     out.line_at(
         depth,
         format_args!(
-            "NexaProgressBarPrimitive(progress: {}, tint: {}, trackColor: {}, thickness: {}, cornerRadius: {})",
+            "{primitive}(progress: {}, tint: {}, trackColor: {}, thickness: {}, cornerRadius: {})",
             progress.map_or_else(|| "nil".to_owned(), progress_double_expression),
             tint,
             track_color,
@@ -532,6 +544,9 @@ pub(crate) fn render_progress_ring(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ProgressRing)
+        .swift_primitive
+        .expect("ProgressRing primitive must come from its shared component contract");
     let tint = style.and_then(|style| style.tint.as_ref()).map_or_else(
         || "nil".to_owned(),
         crate::generator::colors::expression_for_color,
@@ -553,7 +568,7 @@ pub(crate) fn render_progress_ring(
     out.line_at(
         depth,
         format_args!(
-            "NexaProgressRingPrimitive(progress: {}, tint: {}, trackColor: {}, size: {}, thickness: {})",
+            "{primitive}(progress: {}, tint: {}, trackColor: {}, size: {}, thickness: {})",
             progress.map_or_else(|| "nil".to_owned(), progress_double_expression),
             tint,
             track_color,
@@ -604,6 +619,9 @@ pub(crate) fn render_segmented_control(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::SegmentedControl)
+        .swift_primitive
+        .expect("SegmentedControl primitive must come from its shared component contract");
     let animation = animation.map_or_else(|| "nil".to_owned(), swift_animation);
     let color = |value: Option<&nexa_ir::ColorExpression>| {
         value.map_or_else(
@@ -638,7 +656,7 @@ pub(crate) fn render_segmented_control(
     out.line_at(
         depth,
         format_args!(
-            "NexaSegmentedControlPrimitive(items: {}, selection: ${}, animation: {}, tint: {}, background: {}, textColor: {}, selectedTextColor: {}, fontSize: {}, fontWeight: {}, height: {}, cornerRadius: {}, borderColor: {}, borderWidth: {})",
+            "{primitive}(items: {}, selection: ${}, animation: {}, tint: {}, background: {}, textColor: {}, selectedTextColor: {}, fontSize: {}, fontWeight: {}, height: {}, cornerRadius: {}, borderColor: {}, borderWidth: {})",
             expression(items),
             state_name(state),
             animation,
@@ -699,10 +717,13 @@ pub(crate) fn render_picker_node(
         crate::generator::colors::expression_for_color,
     );
     let has_label = label.is_some();
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Picker)
+        .swift_primitive
+        .expect("Picker primitive must come from its shared component contract");
     out.line_at(
         depth,
         format_args!(
-            "NexaPickerPrimitive(selection: ${selected}, items: {}, itemIcons: {item_icons}, icon: {icon}, tint: {tint}, hasLabel: {has_label}) {{",
+            "{primitive}(selection: ${selected}, items: {}, itemIcons: {item_icons}, icon: {icon}, tint: {tint}, hasLabel: {has_label}) {{",
             expression(items),
         ),
     );
@@ -786,7 +807,10 @@ pub(crate) fn render_picker_date(node: &Node, depth: usize, out: &mut SourceWrit
         value.map_or_else(|| "nil".to_owned(), property_number_expression)
     };
 
-    out.line_at(depth, format_args!("NexaDatePickerPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::PickerDate)
+        .swift_primitive
+        .expect("PickerDate primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(
         depth + 1,
         format_args!("timestamp: {},", binding(timestamp_state)),

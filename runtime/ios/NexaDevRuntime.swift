@@ -4,103 +4,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-private struct NexaDevSafeAreaInsetsPadding: ViewModifier {
-    let insets: EdgeInsets
-
-    func body(content: Content) -> some View {
-        content.padding(insets)
-    }
-}
-
-private struct NexaDevNativeSafeAreaInset<Attached: View>: ViewModifier {
-    let edge: Edge
-    @ViewBuilder let attached: () -> Attached
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        switch edge {
-        case .top:
-            content.safeAreaInset(edge: .top, spacing: 0) { attached() }
-        case .bottom:
-            content.safeAreaInset(edge: .bottom, spacing: 0) { attached() }
-        case .leading:
-            content.safeAreaInset(edge: .leading, spacing: 0) { attached() }
-        case .trailing:
-            content.safeAreaInset(edge: .trailing, spacing: 0) { attached() }
-        }
-    }
-}
-
-struct NexaDevSafeAreaInsetPrimitive<Content: View, Attached: View>: View {
-    let edge: Edge
-    let accommodatesEndpoint: Bool
-    @ViewBuilder let content: () -> Content
-    @ViewBuilder let attachedContent: () -> Attached
-    @Environment(\.nexaVisualSafeAreaInsets) private var safeAreaSnapshot
-    @Environment(\.layoutDirection) private var layoutDirection
-
-    private var safeInsets: EdgeInsets { safeAreaSnapshot.logical(layoutDirection) }
-
-    var body: some View {
-        if accommodatesEndpoint {
-            content()
-                .environment(
-                    \.nexaVisualSafeAreaInsets,
-                    safeAreaSnapshot.removing(edge, direction: layoutDirection)
-                )
-                .modifier(NexaDevNativeSafeAreaInset(edge: edge) {
-                    attachedContent()
-                        .modifier(NexaDevSafeAreaInsetsPadding(insets: safeInsets.devPerpendicular(to: edge)))
-                        .environment(
-                            \.nexaVisualSafeAreaInsets,
-                            safeAreaSnapshot.removing(edge, direction: layoutDirection)
-                        )
-                })
-        } else {
-            GeometryReader { proxy in
-                content()
-                    .environment(\.nexaSafeAreaRootFillsWidth, true)
-                    .environment(
-                        \.nexaVisualSafeAreaInsets,
-                        safeAreaSnapshot.removing(edge, direction: layoutDirection)
-                    )
-                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
-                    .overlay(alignment: edge.devAlignment) {
-                        attachedContent()
-                            .modifier(NexaDevSafeAreaInsetsPadding(insets: safeInsets.devPerpendicular(to: edge)))
-                            .environment(
-                                \.nexaVisualSafeAreaInsets,
-                                safeAreaSnapshot.removing(edge, direction: layoutDirection)
-                            )
-                    }
-            }
-        }
-    }
-}
-
-private extension EdgeInsets {
-    func devPerpendicular(to edge: Edge) -> EdgeInsets {
-        switch edge {
-        case .top, .bottom:
-            return EdgeInsets(top: 0, leading: leading, bottom: 0, trailing: trailing)
-        case .leading, .trailing:
-            return EdgeInsets(top: top, leading: 0, bottom: bottom, trailing: 0)
-        }
-    }
-
-}
-
-private extension Edge {
-    var devAlignment: Alignment {
-        switch self {
-        case .top: return .top
-        case .bottom: return .bottom
-        case .leading: return .leading
-        case .trailing: return .trailing
-        }
-    }
-}
-
 private func nexaDevRootOwnsNavigationSafeArea(_ nodes: [Any]) -> Bool {
     nodes.contains { node in
         guard let tagged = node as? [String: Any] else { return false }
@@ -109,7 +12,7 @@ private func nexaDevRootOwnsNavigationSafeArea(_ nodes: [Any]) -> Bool {
 }
 
 /// Zero-size probe that tells the render fence when SwiftUI evaluated the tree
-/// for a newly installed module generation. It is inert in release builds.
+/// for a newly installed render generation. It is inert in release builds.
 private struct NexaDevFrameFenceProbe: View {
     @ObservedObject var store: NexaDevStateStore
     let fence: NexaDevFrameFence
@@ -119,7 +22,7 @@ private struct NexaDevFrameFenceProbe: View {
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            .onChange(of: store.moduleGeneration) { generation in
+            .onChange(of: store.renderGeneration) { generation in
                 fence.noteComposed(generation: generation)
             }
     }

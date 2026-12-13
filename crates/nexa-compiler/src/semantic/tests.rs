@@ -416,6 +416,7 @@ pub(super) fn lower_tests(
 
     Ok(TestSuite {
         functions: Vec::new(),
+        globals: Vec::new(),
         components: components.to_vec(),
         tests: lowered_tests,
     })

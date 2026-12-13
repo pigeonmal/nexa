@@ -976,7 +976,7 @@ private struct NexaNativeSafeAreaInset<Attached: View>: ViewModifier {
     }
 }
 
-private struct NexaSafeAreaInsetPrimitive<Content: View, Attached: View>: View {
+struct NexaSafeAreaInsetPrimitive<Content: View, Attached: View>: View {
     let edge: Edge
     let accommodatesEndpoint: Bool
     @ViewBuilder let content: () -> Content
@@ -6462,7 +6462,7 @@ mod tests {
         assert!(NEXA_SHARED_COMPONENT_PRIMITIVES.contains("NexaViewInsetsPrimitive"));
 
         let safe_area_inset = NEXA_SHARED_COMPONENT_PRIMITIVES
-            .split("private struct NexaSafeAreaInsetPrimitive<Content: View, Attached: View>")
+            .split("struct NexaSafeAreaInsetPrimitive<Content: View, Attached: View>")
             .nth(1)
             .and_then(|source| source.split("private extension Edge {").next())
             .unwrap_or_default();
@@ -6512,31 +6512,12 @@ mod tests {
         assert!(!dev_runtime.contains("NexaDevSafeAreaInsetsProbe"));
         assert!(!dev_runtime.contains("NexaDevSafeAreaEdgePadding"));
         assert!(!dev_runtime.contains("NexaDevSafeAreaPaddingPrimitive"));
+        assert!(!dev_runtime.contains("NexaDevSafeAreaInsetPrimitive"));
         let dev_renderer = include_str!("../../../../runtime/ios/NexaDevRenderer.swift");
-        assert!(dev_renderer.contains("case NexaDevNodeKind.viewInsets:"));
+        assert!(dev_renderer.contains("case .viewInsets:"));
         assert!(dev_renderer.contains(".environment(\\.nexaEdgeToEdgeRoot, true)"));
-
-        let dev_safe_area_inset = dev_runtime
-            .split("struct NexaDevSafeAreaInsetPrimitive<Content: View, Attached: View>: View {")
-            .nth(1)
-            .and_then(|source| source.split("private extension EdgeInsets {").next())
-            .unwrap_or_default();
-        assert!(dev_safe_area_inset.contains("safeAreaSnapshot.logical(layoutDirection)"));
-        assert!(
-            dev_safe_area_inset
-                .contains("safeAreaSnapshot.removing(edge, direction: layoutDirection)")
-        );
-        let dev_native_safe_area_inset = dev_safe_area_inset
-            .split("if accommodatesEndpoint {")
-            .nth(1)
-            .and_then(|source| source.split("} else {").next())
-            .unwrap_or_default();
-        assert!(dev_native_safe_area_inset.contains("NexaDevNativeSafeAreaInset(edge: edge)"));
-        assert!(dev_runtime.contains("content.safeAreaInset(edge: .bottom, spacing: 0)"));
-        assert!(dev_native_safe_area_inset.contains(
-            "NexaDevSafeAreaInsetsPadding(insets: safeInsets.devPerpendicular(to: edge))"
-        ));
-        assert!(!dev_safe_area_inset.contains("NexaDevSafeAreaEdgePadding"));
+        assert!(dev_renderer.contains("NexaSafeAreaInsetPrimitive("));
+        assert!(dev_renderer.contains("NexaAppearancePrimitive(mode: mode)"));
 
         let primitives = shared_component_primitives(false);
         let form = primitives
@@ -6657,9 +6638,9 @@ mod tests {
             ".scrollDisabled(!scrollEnabled)\n        .ignoresSafeArea(.container, edges: .all)"
         ));
         let form_insets_dispatch = dev_renderer
-            .split("case NexaDevNodeKind.viewInsets:")
+            .split("case .viewInsets:")
             .nth(1)
-            .and_then(|source| source.split("case NexaDevNodeKind.safeAreaInset:").next())
+            .and_then(|source| source.split("case .safeAreaInset:").next())
             .unwrap_or_default();
         assert!(form_insets_dispatch.contains("taggedChild[NexaDevNodeKind.form] != nil"));
         assert!(form_insets_dispatch.contains("formContentPadding: padding"));

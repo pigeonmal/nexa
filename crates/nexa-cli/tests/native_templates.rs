@@ -66,9 +66,9 @@ fn dev_for_each_uses_the_generic_renderer() {
     let ios_renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
     let android_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
 
-    assert!(ios_renderer.contains("case NexaDevNodeKind.forEach:"));
+    assert!(ios_renderer.contains("case .forEach:"));
     assert!(ios_renderer.contains("ForEach(values.indices, id: \\.self)"));
-    assert!(android_renderer.contains("NexaDevNodeKind.FOR_EACH -> {"));
+    assert!(android_renderer.contains("NexaDevNodeTag.FOR_EACH -> {"));
     assert!(android_renderer.contains("NexaDevForEachLocals("));
     for source in [ios_program, android_program, ios_renderer, android_renderer] {
         assert!(!source.contains("NexaDevCircleListProgram"));

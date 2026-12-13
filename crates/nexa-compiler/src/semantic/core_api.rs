@@ -280,11 +280,6 @@ const SPECIAL_API_ROWS: &[(&str, &str, &str)] = &[
         "Localizes source text or a source-text interpolation.",
     ),
     (
-        "Locale.setLanguageOverride",
-        "`(languageCode: String?) -> Void`",
-        "Persists an app language override; null returns localization to the device language.",
-    ),
-    (
         "Navigation.push",
         "`(ScreenName(arguments...)) -> Void`",
         "Pushes a declared screen using its statically checked route parameters.",

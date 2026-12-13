@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -28,6 +29,7 @@ pub struct TestComponentMount {
 pub struct TestSuite {
     /// Host-only copies of pure app functions referenced by test blocks.
     pub functions: Vec<Function>,
+    pub globals: Vec<nexa_ir::State>,
     /// Custom components available to headless test mounts. These copies
     /// exist only in the host-side test suite, never in generated apps.
     pub components: Vec<Component>,
@@ -105,11 +107,19 @@ pub struct TestRunReport {
 /// Evaluates deterministic, typed test expressions on the host. This evaluator
 /// is used by `nexa test` only and is never included in generated apps.
 pub fn run_tests(suite: &TestSuite) -> TestRunReport {
-    let function_map = suite
-        .functions
-        .iter()
-        .map(|function| (function.name.as_str(), function))
-        .collect::<HashMap<_, _>>();
+    let context = EvaluationContext {
+        functions: suite
+            .functions
+            .iter()
+            .map(|value| (value.name.as_str(), value))
+            .collect(),
+        globals: suite
+            .globals
+            .iter()
+            .map(|value| (value.name.as_str(), &value.initial))
+            .collect(),
+        initialized_globals: RefCell::new(HashMap::new()),
+    };
     let component_map = suite
         .components
         .iter()
@@ -117,7 +127,7 @@ pub fn run_tests(suite: &TestSuite) -> TestRunReport {
         .collect::<HashMap<_, _>>();
     let mut report = TestRunReport::default();
     for test in &suite.tests {
-        match run_test(&function_map, &component_map, test) {
+        match run_test(&context, &component_map, test) {
             Ok(()) => {
                 report.passed += 1;
                 report.passed_names.push(test.name.clone());
@@ -148,14 +158,19 @@ enum Value {
     Map(Vec<(Value, Value)>),
     Pair(Box<Value>, Box<Value>),
     Triple(Box<Value>, Box<Value>, Box<Value>),
+    Result(Result<Box<Value>, Box<Value>>),
     Struct(String, Vec<(String, Value)>),
 }
 
 type Environment = HashMap<String, Value>;
-type FunctionMap<'a> = HashMap<&'a str, &'a Function>;
+struct EvaluationContext<'a> {
+    functions: HashMap<&'a str, &'a Function>,
+    globals: HashMap<&'a str, &'a Expr>,
+    initialized_globals: RefCell<HashMap<String, Value>>,
+}
 
 fn run_test(
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     components: &HashMap<&str, &Component>,
     test: &TestCase,
 ) -> Result<(), (Span, String)> {
@@ -343,7 +358,7 @@ fn run_test(
 fn eval_test_string(
     expression: &Expr,
     environment: &Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     span: Span,
 ) -> Result<String, (Span, String)> {
     match eval_expr(expression, environment, functions, 0).map_err(|message| (span, message))? {
@@ -417,14 +432,14 @@ struct RenderSnapshot {
 }
 
 struct HeadlessRuntime<'a> {
-    functions: &'a FunctionMap<'a>,
+    functions: &'a EvaluationContext<'a>,
     components: &'a HashMap<&'a str, &'a Component>,
     instances: HashMap<String, ComponentInstance>,
 }
 
 impl<'a> HeadlessRuntime<'a> {
     fn mount(
-        functions: &'a FunctionMap<'a>,
+        functions: &'a EvaluationContext<'a>,
         components: &'a HashMap<&'a str, &'a Component>,
         mount: &TestComponentMount,
     ) -> Result<Self, String> {
@@ -466,7 +481,7 @@ impl<'a> HeadlessRuntime<'a> {
     fn new_environment(
         component: &Component,
         arguments: Vec<Value>,
-        functions: &FunctionMap<'_>,
+        functions: &EvaluationContext<'_>,
     ) -> Result<Environment, String> {
         let mut environment =
             Environment::with_capacity(component.parameters.len() + component.states.len());
@@ -1317,7 +1332,7 @@ fn node_name(node: &Node) -> &'static str {
 fn run_actions(
     actions: &[Action],
     environment: &mut Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     depth: usize,
 ) -> Result<(), String> {
     match run_action_sequence(actions, environment, functions, depth)? {
@@ -1340,7 +1355,7 @@ enum HeadlessActionFlow {
 fn run_action_sequence(
     actions: &[Action],
     environment: &mut Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     depth: usize,
 ) -> Result<HeadlessActionFlow, String> {
     if depth >= 128 {
@@ -1533,7 +1548,7 @@ fn mutate_collection(
     operation: CollectionMutation,
     arguments: &[Expr],
     environment: &mut Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     depth: usize,
 ) -> Result<(), String> {
     let values = arguments
@@ -1651,7 +1666,7 @@ fn mutate_collection(
 fn eval_function(
     function: &Function,
     arguments: Vec<Value>,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     depth: usize,
 ) -> Result<Value, String> {
     if depth >= 128 {
@@ -1699,7 +1714,7 @@ fn eval_function(
 fn eval_expr(
     expression: &Expr,
     environment: &Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     depth: usize,
 ) -> Result<Value, String> {
     if depth >= 128 {
@@ -1710,10 +1725,25 @@ fn eval_expr(
         Expr::LocalizedText { value, .. } => eval_expr(value, environment, functions, depth + 1),
         Expr::Bool(value) => Ok(Value::Bool(*value)),
         Expr::Number { raw, ty } => parse_number(raw, *ty),
-        Expr::State(name, _) => environment
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unknown test value `{name}`")),
+        Expr::State(name, _) => {
+            if let Some(value) = environment.get(name) {
+                return Ok(value.clone());
+            }
+            if let Some(value) = functions.initialized_globals.borrow().get(name.as_str()) {
+                return Ok(value.clone());
+            }
+            let initial = functions
+                .globals
+                .get(name.as_str())
+                .ok_or_else(|| format!("unknown test value `{name}`"))?;
+            let value = eval_expr(initial, &Environment::new(), functions, depth + 1)?;
+            functions
+                .initialized_globals
+                .borrow_mut()
+                .insert(name.clone(), value.clone());
+            Ok(value)
+        }
+
         Expr::EnumValue {
             enum_name,
             case_name,
@@ -1935,6 +1965,15 @@ fn eval_expr(
                 (MemberKind::CollectionIsEmpty, Value::Map(values)) => {
                     Ok(Value::Bool(values.is_empty()))
                 }
+                (MemberKind::ResultIsSuccess, Value::Result(result)) => {
+                    Ok(Value::Bool(result.is_ok()))
+                }
+                (MemberKind::ResultValue, Value::Result(result)) => {
+                    Ok(result.ok().map_or(Value::Null, |value| *value))
+                }
+                (MemberKind::ResultError, Value::Result(result)) => {
+                    Ok(result.err().map_or(Value::Null, |value| *value))
+                }
                 (MemberKind::TupleIndex(TuplePosition::First), Value::Pair(first, _))
                 | (MemberKind::TupleIndex(TuplePosition::First), Value::Triple(first, _, _)) => {
                     Ok(*first)
@@ -1955,6 +1994,24 @@ fn eval_expr(
                 )),
                 _ => Err("unsupported headless member access".to_owned()),
             }
+        }
+        Expr::NativeCall {
+            receiver,
+            namespace,
+            name,
+            arguments,
+            return_type,
+            ..
+        } if matches!(namespace.as_str(), "__NexaString" | "Regex" | "Json") => {
+            let receiver = receiver
+                .as_deref()
+                .map(|value| eval_expr(value, environment, functions, depth + 1))
+                .transpose()?;
+            let arguments = arguments
+                .iter()
+                .map(|(_, argument)| eval_expr(argument, environment, functions, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?;
+            eval_pure_native_call(namespace, name, receiver, &arguments, return_type)
         }
         Expr::NativeCall {
             receiver: Some(receiver),
@@ -2233,7 +2290,7 @@ fn eval_expr(
                     "value constructor `{name}` cannot run in a test expression"
                 ));
             }
-            if let Some(function) = functions.get(name.as_str()) {
+            if let Some(function) = functions.functions.get(name.as_str()) {
                 return eval_function(function, arguments, functions, depth + 1);
             }
             cast_builtin(name, arguments, return_type)
@@ -2274,6 +2331,83 @@ fn eval_expr(
     }
 }
 
+// Models deterministic host operations only. Device APIs still require a
+// native test host. The Rust regex engine accepts the portable subset shared
+// by the two native regex engines and reports unsupported patterns directly.
+fn eval_pure_native_call(
+    namespace: &str,
+    name: &str,
+    receiver: Option<Value>,
+    arguments: &[Value],
+    return_type: &Type,
+) -> Result<Value, String> {
+    match (namespace, name, receiver, arguments) {
+        ("__NexaString", name, Some(Value::String(text)), args) => match (name, args) {
+            ("trim", []) => Ok(Value::String(text.trim().to_owned())),
+            ("toLowercase", []) => Ok(Value::String(text.to_lowercase())),
+            ("toUppercase", []) => Ok(Value::String(text.to_uppercase())),
+            ("split", [Value::String(delimiter)]) if !delimiter.is_empty() => Ok(Value::Array(
+                text.split(delimiter)
+                    .map(|part| Value::String(part.to_owned()))
+                    .collect(),
+            )),
+            ("contains", [Value::String(part)]) => Ok(Value::Bool(text.contains(part))),
+            ("startsWith", [Value::String(prefix)]) => Ok(Value::Bool(text.starts_with(prefix))),
+            ("endsWith", [Value::String(suffix)]) => Ok(Value::Bool(text.ends_with(suffix))),
+            _ => Err(format!("unsupported headless String method `{name}`")),
+        },
+        ("Regex", name, None, [Value::String(pattern), Value::String(text), tail @ ..]) => {
+            let expression = regex::Regex::new(pattern)
+                .map_err(|error| format!("unsupported headless regex pattern: {error}"))?;
+            match (name, tail) {
+                ("isMatch", []) => Ok(Value::Bool(expression.is_match(text))),
+                ("matches", []) => Ok(Value::Array(
+                    expression
+                        .find_iter(text)
+                        .map(|matched| Value::String(matched.as_str().to_owned()))
+                        .collect(),
+                )),
+                ("replace", [Value::String(replacement)]) => Ok(Value::String(
+                    expression.replace_all(text, replacement).into_owned(),
+                )),
+                _ => Err(format!("unsupported headless Regex operation `{name}`")),
+            }
+        }
+        ("Json", "parse", None, [Value::String(text)]) => eval_json_integer(text, return_type),
+        _ => Err(format!("unsupported headless API `{namespace}.{name}`")),
+    }
+}
+
+fn eval_json_integer(text: &str, return_type: &Type) -> Result<Value, String> {
+    let Type::Result(success_type, _) = return_type else {
+        return Err("headless Json.parse requires a Result type".to_owned());
+    };
+    let int32 = match **success_type {
+        Type::Numeric(NumericType::Int32) => true,
+        Type::Numeric(NumericType::Int64) => false,
+        _ => return Err("headless Json.parse currently supports Int32 and Int64".to_owned()),
+    };
+    let failure = |case: &str| {
+        Value::Result(Err(Box::new(Value::Enum(
+            "JsonError".to_owned(),
+            case.to_owned(),
+        ))))
+    };
+    let json = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => value,
+        Err(_) => return Ok(failure("invalidJson")),
+    };
+    let Some(value) = json.as_i64() else {
+        return Ok(failure("typeMismatch"));
+    };
+    if int32 && i32::try_from(value).is_err() {
+        return Ok(failure("invalidValue"));
+    }
+    Ok(Value::Result(Ok(Box::new(Value::Integer(i128::from(
+        value,
+    ))))))
+}
+
 fn compare_sort_values(left: &Value, right: &Value) -> Result<Ordering, String> {
     match (left, right) {
         (Value::String(left), Value::String(right)) => Ok(left.cmp(right)),
@@ -2309,7 +2443,7 @@ fn expression_name(expression: &Expr) -> &'static str {
 fn eval_bool(
     expression: &Expr,
     environment: &Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
 ) -> Result<bool, String> {
     match eval_expr(expression, environment, functions, 0)? {
         Value::Bool(value) => Ok(value),
@@ -2320,7 +2454,7 @@ fn eval_bool(
 fn eval_range_bound(
     expression: Option<&Expr>,
     environment: &Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     depth: usize,
 ) -> Result<i128, String> {
     match expression {
@@ -2347,7 +2481,7 @@ fn eval_integer_range(
     inclusive: bool,
     step: Option<&Expr>,
     environment: &Environment,
-    functions: &FunctionMap<'_>,
+    functions: &EvaluationContext<'_>,
     depth: usize,
 ) -> Result<Value, String> {
     let start = eval_range_bound(Some(start), environment, functions, depth + 1)?;
@@ -2520,6 +2654,8 @@ fn display_value(value: Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Result(Ok(value)) => format!("Ok({})", display_value(*value)),
+        Value::Result(Err(error)) => format!("Err({})", display_value(*error)),
         Value::Array(values) => format!(
             "[{}]",
             values

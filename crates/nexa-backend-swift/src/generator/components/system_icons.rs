@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{IconSource, IconSpec, SystemIcon};
+use nexa_ir::{IconSource, IconSpec, NodeKind, SystemIcon};
 
 use crate::generator::{colors, utils::swift_string};
 
@@ -149,10 +149,13 @@ pub(crate) fn render_font(icon: FontIconRenderArgs<'_>, depth: usize, out: &mut 
         ),
         None => "nil".to_owned(),
     };
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::FontIcon)
+        .swift_primitive
+        .expect("FontIcon primitive must come from its shared component contract");
     out.line_at(
         depth,
         format_args!(
-            "NexaFontIconPrimitive(glyph: {}, fontFamily: {}, description: {}, size: {size_arg}, tint: {}, layers: [{}]{layer_colors})",
+            "{primitive}(glyph: {}, fontFamily: {}, description: {}, size: {size_arg}, tint: {}, layers: [{}]{layer_colors})",
             crate::generator::engine::expressions::expression(icon.glyph),
             swift_string(icon.font_family),
             icon.description

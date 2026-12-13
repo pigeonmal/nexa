@@ -8,7 +8,7 @@ import SwiftUI
 ///
 /// An acknowledgement proves that Dev IR was committed, not that SwiftUI has
 /// presented a frame that reads it. The store arms this fence with the installed
-/// module generation; a probe view reports the next body evaluation at that
+/// render generation; a probe view reports the next body evaluation at that
 /// generation; the first display-link tick after that evaluation is treated as
 /// the presented frame. Harnesses wait for this signal before capturing pixels.
 @MainActor
@@ -77,11 +77,6 @@ final class NexaDevFrameFence {
     }
 }
 
-private final class NexaDevPatchTrie {
-    var change: (kind: String, value: Any?)?
-    var children: [String: NexaDevPatchTrie] = [:]
-}
-
 struct NexaDevDiagnostic: Identifiable, Equatable {
     let id = UUID()
     let file: String
@@ -120,6 +115,11 @@ final class NexaDevRuntime: ObservableObject {
     private var connectionTask: Task<Void, Never>?
     private var isConnecting = false
     private var currentRevision: String?
+    private var typedProgram: NexaDevValue?
+    /// Latest native bridge for worker-side copy-on-write delta preparation.
+    /// Kept separate so function-only and screen-only edits do not publish a
+    /// root module replacement and invalidate unrelated SwiftUI scopes.
+    private var typedNativeModule: [String: Any]?
     private var storeSubscription: AnyCancellable?
 
     init(serverURL: String, sessionToken: String) {
@@ -201,8 +201,17 @@ final class NexaDevRuntime: ObservableObject {
                     case let .string(text):
                         receive(text)
                     case let .data(data):
-                        guard let frame = await NexaDevProgramFrame.decode(data) else {
-                            throw URLError(.cannotDecodeContentData)
+                        let base = currentRevision.flatMap { revision in
+                            guard let typedProgram, let nativeModule = typedNativeModule else { return nil }
+                            return NexaDevProgramBase(
+                                revision: revision,
+                                module: typedProgram,
+                                nativeModule: nativeModule
+                            )
+                        }
+                        guard let frame = await NexaDevProgramFrame.decode(data, base: base) else {
+                            requestFullModule()
+                            continue
                         }
                         guard !Task.isCancelled else { return }
                         receive(frame)
@@ -270,78 +279,79 @@ final class NexaDevRuntime: ObservableObject {
 
     private func receive(_ frame: NexaDevProgramFrame) {
         switch frame {
-        case let .snapshot(devModule):
-            guard let nextModule = devModule[NexaDevKeys.module] as? [String: Any]
-            else { return }
-            let payloadFormat = devModule[NexaDevKeys.protocolVersion] as? Int
-            guard payloadFormat == NexaDevSchema.devIRFormatVersion else {
-                let message = "Incompatible Dev IR module v\(payloadFormat.map(String.init) ?? "?"); host supports v\(NexaDevSchema.devIRFormatVersion). Rebuild the dev host."
-                diagnostics = [NexaDevDiagnostic(file: "<dev-ir>", line: 1, column: 1, message: message)]
-                print(message)
-                return
-            }
-            installDevFontAssets(devModule[NexaDevKeys.fontAssets])
-            store.installTranslations(devModule["translations"])
+        case let .snapshot(snapshot):
+            let nextModule = snapshot.nativeModule
             store.install(
                 module: nextModule,
-                identities: devModule[NexaDevKeys.identities] as? [[String: Any]]
+                identities: snapshot.identities,
+                expressionPrograms: snapshot.expressionPrograms
             )
-            currentRevision = devModule[NexaDevKeys.revision] as? String
+            store.installTranslations(snapshot.translations)
+            installDevFontAssets(snapshot.fontAssets)
+            currentRevision = snapshot.revision
+            typedProgram = snapshot.module
+            typedNativeModule = nextModule
             diagnostics = []
             module = nextModule
-            if let revision = currentRevision {
-                frameFence.arm(revision: revision, generation: store.moduleGeneration)
-                acknowledge(revision)
-            }
-            print("Nexa iOS DevRuntime applied module \(currentRevision ?? "unknown")")
-        case let .delta(patch):
-            let patchStarted = DispatchTime.now().uptimeNanoseconds
-            guard let baseRevision = patch[NexaDevKeys.baseRevision] as? String,
-                  let revision = patch[NexaDevKeys.revision] as? String,
-                  let operations = patch[NexaDevKeys.operations] as? [[String: Any]],
-                  module != nil
-            else { return }
-            let payloadFormat = patch[NexaDevKeys.protocolVersion] as? Int
-            guard payloadFormat == NexaDevSchema.devIRFormatVersion else {
-                let message = "Incompatible Dev IR patch v\(payloadFormat.map(String.init) ?? "?"); host supports v\(NexaDevSchema.devIRFormatVersion). Rebuild the dev host."
-                diagnostics = [NexaDevDiagnostic(file: "<dev-ir>", line: 1, column: 1, message: message)]
-                print(message)
-                return
-            }
-            var nextModule = store.currentModule
-            guard currentRevision == baseRevision else {
+            frameFence.arm(revision: snapshot.revision, generation: store.renderGeneration)
+            acknowledge(snapshot.revision)
+            print("Nexa iOS DevRuntime applied module \(snapshot.revision)")
+        case .snapshotRequired:
+            requestFullModule()
+        case let .incompatibleFormat(format):
+            let message = "Incompatible Dev IR v\(format.map(String.init) ?? "?"); host supports v\(NexaDevSchema.devIRFormatVersion). Rebuild the dev host."
+            diagnostics = [NexaDevDiagnostic(file: "<dev-ir>", line: 1, column: 1, message: message)]
+            print(message)
+        case let .delta(update):
+            guard currentRevision == update.baseRevision else {
                 requestFullModule()
                 return
             }
-            guard Self.apply(operations, to: &nextModule) else {
-                requestFullModule()
-                return
-            }
-            if let translations = patch["translations"] {
-                store.installTranslations(translations)
-            }
-            if let fonts = patch[NexaDevKeys.fontAssets] {
-                installDevFontAssets(fonts)
-            }
+            let nextModule = update.nativeModule
+            let identities = update.identities
             let installResult = store.installPatchedModule(
                 nextModule,
-                operations: operations,
-                identities: patch[NexaDevKeys.identities] as? [[String: Any]]
+                replacements: update.replacements,
+                removals: update.removals,
+                orderings: update.orderings,
+                moduleUpdates: update.moduleUpdates,
+                screenDeclarations: update.screenDeclarations,
+                preparedExpressionPrograms: update.expressionPrograms,
+                functionDeclarations: update.functionDeclarations,
+                functionPrograms: update.functionPrograms,
+                functionNames: Set(update.functionBodies.keys),
+                functionBodies: update.functionBodies,
+                identities: identities
             )
             if installResult == .fullInstallRequired {
                 store.install(
                     module: nextModule,
-                    identities: patch[NexaDevKeys.identities] as? [[String: Any]]
+                    identities: identities,
+                    expressionPrograms: update.expressionPrograms
                 )
             }
+            // Publish resources only after the candidate program has committed.
+            // A rejected delta must leave the visible, last-known-good runtime
+            // unchanged while the host requests a fresh snapshot.
+            store.applyResourceDelta(
+                replacements: update.resourceReplacements,
+                removals: update.resourceRemovals
+            )
+            NexaDevFontRegistry.applyDelta(
+                replacements: update.resourceReplacements,
+                removals: update.resourceRemovals
+            )
+            let revision = update.revision
             currentRevision = revision
+            typedProgram = update.module
+            typedNativeModule = nextModule
             diagnostics = []
             if installResult != .functionsOnly && installResult != .screenOnly {
                 module = nextModule
             }
-            let patchNanos = DispatchTime.now().uptimeNanoseconds - patchStarted
+            let patchNanos = DispatchTime.now().uptimeNanoseconds - update.startedAt
             let patchWorkMs = Double(patchNanos) / 1_000_000.0
-            frameFence.arm(revision: revision, generation: store.moduleGeneration)
+            frameFence.arm(revision: revision, generation: store.renderGeneration)
             acknowledge(revision)
             NSLog("Nexa iOS DevRuntime applied patch %@ (patch work %.2fms / %lluµs)", revision, patchWorkMs, patchNanos / 1000)
             print("Nexa iOS DevRuntime applied patch \(revision) (patch work \(String(format: "%.2f", patchWorkMs))ms / \(patchNanos / 1000)µs)")
@@ -388,80 +398,6 @@ final class NexaDevRuntime: ObservableObject {
         }
     }
 
-    private static func apply(
-        _ operations: [[String: Any]],
-        to module: inout [String: Any]
-    ) -> Bool {
-        let root = NexaDevPatchTrie()
-        for operation in operations {
-            guard let kind = operation["op"] as? String,
-                  let tokens = operation[NexaDevKeys.opPath] as? [String]
-            else { return false }
-            guard kind == NexaDevKeys.opSet || kind == NexaDevKeys.opRemove else { return false }
-            guard !tokens.isEmpty else { return false }
-            var node = root
-            for token in tokens.dropLast() {
-                guard node.change == nil else { return false }
-                if let child = node.children[token] {
-                    node = child
-                } else {
-                    let child = NexaDevPatchTrie()
-                    node.children[token] = child
-                    node = child
-                }
-            }
-            let leaf = tokens[tokens.count - 1]
-            guard node.change == nil, node.children[leaf] == nil else { return false }
-            let change = NexaDevPatchTrie()
-            change.change = (kind, operation[NexaDevKeys.opValue])
-            node.children[leaf] = change
-        }
-
-        guard let updated = applying(root, to: module) as? [String: Any] else { return false }
-        module = updated
-        return true
-    }
-
-    private static func applying(_ node: NexaDevPatchTrie, to current: Any) -> Any? {
-        if let objectValue = current as? [String: Any] {
-            var object = objectValue
-            for (key, childNode) in node.children {
-                if let change = childNode.change {
-                    switch change.kind {
-                    case NexaDevKeys.opSet:
-                        guard let value = change.value else { return nil }
-                        object[key] = value
-                    case NexaDevKeys.opRemove:
-                        object.removeValue(forKey: key)
-                    default:
-                        return nil
-                    }
-                } else {
-                    guard let child = object[key],
-                          let updated = applying(childNode, to: child)
-                    else { return nil }
-                    object[key] = updated
-                }
-            }
-            return NSDictionary(dictionary: object)
-        }
-        if let arrayValue = current as? [Any] {
-            var array = arrayValue
-            for (key, childNode) in node.children {
-                guard let index = Int(key), array.indices.contains(index) else { return nil }
-                if let change = childNode.change {
-                    guard change.kind == NexaDevKeys.opSet, let value = change.value else { return nil }
-                    array[index] = value
-                } else {
-                    guard let updated = applying(childNode, to: array[index]) else { return nil }
-                    array[index] = updated
-                }
-            }
-            return NSArray(array: array)
-        }
-        return nil
-    }
-
     private static func encode(_ object: [String: Any]) throws -> String {
         let data = try JSONSerialization.data(withJSONObject: object)
         guard let value = String(data: data, encoding: .utf8) else {
@@ -475,8 +411,28 @@ final class NexaDevRuntime: ObservableObject {
 private enum NexaDevFontRegistry {
     private static var installed: [String: (url: URL, data: Data)] = [:]
 
-    static func install(_ raw: Any?) {
-        let encodedAssets = raw as? [String: [NSNumber]] ?? [:]
+    static func applyDelta(
+        replacements: [NexaDevResourceReplacement],
+        removals: [NexaDevResourceID]
+    ) {
+        guard replacements.contains(where: { $0.id.kind == .fontAsset })
+                || removals.contains(where: { $0.kind == .fontAsset }) else {
+            return
+        }
+        var assets = installed.mapValues { Array($0.data) }
+        for id in removals where id.kind == .fontAsset {
+            assets.removeValue(forKey: id.name)
+        }
+        for replacement in replacements {
+            guard replacement.id.kind == .fontAsset,
+                  case let .fontAsset(bytes) = replacement.value
+            else { continue }
+            assets[replacement.id.name] = bytes
+        }
+        install(assets)
+    }
+
+    static func install(_ encodedAssets: [String: [UInt8]]) {
         let assets = encodedAssets.reduce(into: [String: Data]()) { result, entry in
             let (family, values) = entry
             guard !values.isEmpty,
@@ -486,7 +442,7 @@ private enum NexaDevFontRegistry {
             else {
                 return
             }
-            result[family] = Data(values.map { UInt8(truncatingIfNeeded: $0.intValue) })
+            result[family] = Data(values)
         }
 
         let staleFamilies = installed.compactMap { family, previous in
@@ -519,6 +475,6 @@ private enum NexaDevFontRegistry {
 }
 
 @MainActor
-private func installDevFontAssets(_ raw: Any?) {
-    NexaDevFontRegistry.install(raw)
+private func installDevFontAssets(_ assets: [String: [UInt8]]) {
+    NexaDevFontRegistry.install(assets)
 }

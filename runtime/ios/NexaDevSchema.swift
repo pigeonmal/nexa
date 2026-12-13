@@ -13,7 +13,7 @@ public enum NexaDevSchema {
     public static let targetPlatform = "ios"
 }
 
-/// Strongly-typed string constants for dynamic Dev IR dictionary keys and message types.
+/// Wire keys for Dev IR typed declaration deltas and control messages.
 public enum NexaDevKeys {
     // Protocol envelope keys
     public static let type = "type"
@@ -25,7 +25,13 @@ public enum NexaDevKeys {
     public static let revision = "revision"
     public static let baseRevision = "base_revision"
     public static let module = "module"
-    public static let operations = "operations"
+    public static let replacements = "replacements"
+    public static let removals = "removals"
+    public static let orderings = "orderings"
+    public static let moduleUpdates = "module_updates"
+    public static let resourceReplacements = "resource_replacements"
+    public static let resourceRemovals = "resource_removals"
+    public static let functionBodies = "__NEXA_FUNCTION_BODIES__"
     public static let identities = "identities"
     public static let diagnostics = "diagnostics"
     public static let enabled = "enabled"
@@ -43,7 +49,7 @@ public enum NexaDevKeys {
     // Server message types
     public static let msgWelcome = "welcome"
     public static let msgFullModule = "full_module"
-    public static let msgPatch = "patch"
+    public static let msgDelta = "delta"
     public static let msgDiagnostics = "diagnostics"
     public static let msgReload = "reload"
     public static let msgRestart = "restart"
@@ -51,13 +57,6 @@ public enum NexaDevKeys {
     public static let msgPerformanceOverlay = "performance_overlay"
     public static let msgRuntimeTrace = "runtime_trace"
     public static let msgFrameFence = "frame_fence"
-
-    // Patch operations
-    public static let op = "op"
-    public static let opSet = "set"
-    public static let opRemove = "remove"
-    public static let opPath = "path"
-    public static let opValue = "value"
 
     // Identity fields
     public static let id = "__NEXA_STABLE_IDENTITY_ID__"

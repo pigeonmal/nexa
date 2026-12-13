@@ -10,6 +10,12 @@ The authenticated WebSocket carries MessagePack program snapshots and deltas. Pr
 
 Run `bash tests/hot-reload-large-latency.sh <nexa> <ios|android|all> <new-project-dir>` to measure the visible text, component argument, and function edits on a large project. The default p95 gate includes the save window and waits for the runtime's frame signal. Benchmark results are written to the fixture's `latency-*.json` files.
 
+## Editor service
+
+`nexa-lsp` is a stdio JSON-RPC server launched by the VS Code extension. For app files in a project, it uses the incremental compiler across the imported source graph for diagnostics; standalone files receive single-document checks. Completions are context-aware and can include custom icon names discovered from project assets. The server provides diagnostics, completion, hover, signature help, document symbols, definition and references, formatting, quick fixes, and full-document semantic tokens. It uses full-document sync.
+
+LSP positions use UTF-16 code units while compiler spans use UTF-8 byte offsets. Convert only at the protocol boundary with `crates/nexa-lsp/src/line_index.rs`. The server and feature implementations live under `crates/nexa-lsp/src/`; editor integration and user settings live under `editors/vscode/`.
+
 
 ## Engine Comparison
 

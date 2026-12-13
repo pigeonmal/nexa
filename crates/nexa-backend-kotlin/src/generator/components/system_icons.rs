@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{IconSource, IconSpec, SystemIcon};
+use nexa_ir::{IconSource, IconSpec, NodeKind, SystemIcon};
 
 use crate::generator::{
     colors,
@@ -211,10 +211,13 @@ pub(crate) fn render_font(icon: FontIconRenderArgs<'_>, depth: usize, out: &mut 
         ),
         None => "null".to_owned(),
     };
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::FontIcon)
+        .kotlin_primitive
+        .expect("FontIcon primitive must come from its shared component contract");
     out.line_at(
         depth,
         format_args!(
-            "NexaFontIconPrimitive(glyph = {}, fontResource = R.font.{resource_name}, description = {}, size = {size_arg}, tint = {}, layers = listOf({}){layer_colors})",
+            "{primitive}(glyph = {}, fontResource = R.font.{resource_name}, description = {}, size = {size_arg}, tint = {}, layers = listOf({}){layer_colors})",
             crate::generator::engine::expressions::expression(icon.glyph),
             icon.description.map(kotlin_string).unwrap_or_else(|| "null".to_owned()),
             icon.tint.map(colors::expression_for_color).unwrap_or_else(|| "null".to_owned()),

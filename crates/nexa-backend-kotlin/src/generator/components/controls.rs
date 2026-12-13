@@ -2,8 +2,8 @@ use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
     Action, AnimationEasing, AnimationSpec, BoolExpression, CollectionMutation, ErrorCatchArm,
-    Expr, Float64Expression, HapticStyle, Int64Expression, Module, Node, NumberExpression,
-    ScreenId, StringExpression, TaskExecutor,
+    Expr, Float64Expression, HapticStyle, Int64Expression, Module, Node, NodeKind,
+    NumberExpression, ScreenId, StringExpression, TaskExecutor,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -476,7 +476,10 @@ pub(crate) fn render_button_node(
         )
         && is_empty_button_label(label);
 
-    out.line_at(depth, format_args!("NexaButtonPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Button)
+        .kotlin_primitive
+        .expect("Button primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("label = {},", expression(label)));
     out.line_at(depth + 1, format_args!("icon = {icon},"));
     out.line_at(depth + 1, format_args!("style = {style},"));
@@ -517,8 +520,11 @@ pub(crate) fn render_switch(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Switch)
+        .kotlin_primitive
+        .expect("Switch primitive must come from its shared component contract");
     let label = crate::generator::engine::expressions::text_expression(label);
-    out.line_at(depth, format_args!("NexaSwitchPrimitive("));
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("label = {label},"));
     out.line_at(depth + 1, format_args!("checked = {},", state_name(state)));
     out.line_at(depth + 1, format_args!("onCheckedChange = {{ value ->"));
@@ -575,6 +581,9 @@ pub(crate) fn render_slider(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Slider)
+        .kotlin_primitive
+        .expect("Slider primitive must come from its shared component contract");
     let min_value = property_f64_expression(min);
     let max_value = property_f64_expression(max);
     let on_value_change = match step {
@@ -618,7 +627,7 @@ pub(crate) fn render_slider(
             },
         )
     };
-    out.line_at(depth, format_args!("NexaSliderPrimitive("));
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("value = {value}.toFloat(),"));
     out.line_at(depth + 1, format_args!("onValueChange = {{ next ->"));
     out.line_at(depth + 2, format_args!("val nextValue = {on_value_change}"));
@@ -677,6 +686,9 @@ pub(crate) fn render_progress_bar(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ProgressBar)
+        .kotlin_primitive
+        .expect("ProgressBar primitive must come from its shared component contract");
     let tint = style.and_then(|style| style.tint.as_ref());
     let track_color = style.and_then(|style| style.track_color.as_ref());
     let thickness = style
@@ -710,7 +722,7 @@ pub(crate) fn render_progress_bar(
             property_bool_expression(android_wave)
         ));
     }
-    out.line_at(depth, format_args!("NexaProgressBarPrimitive({arguments})"));
+    out.line_at(depth, format_args!("{primitive}({arguments})"));
 }
 
 pub(crate) fn render_progress_ring(
@@ -719,6 +731,9 @@ pub(crate) fn render_progress_ring(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ProgressRing)
+        .kotlin_primitive
+        .expect("ProgressRing primitive must come from its shared component contract");
     let tint = style.and_then(|style| style.tint.as_ref()).map_or_else(
         || "null".to_owned(),
         crate::generator::colors::expression_for_color,
@@ -751,10 +766,7 @@ pub(crate) fn render_progress_ring(
             property_bool_expression(android_wave)
         ));
     }
-    out.line_at(
-        depth,
-        format_args!("NexaProgressRingPrimitive({arguments})"),
-    );
+    out.line_at(depth, format_args!("{primitive}({arguments})"));
 }
 
 fn progress_value_expression(value: &NumberExpression) -> String {
@@ -796,6 +808,9 @@ pub(crate) fn render_segmented_control(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::SegmentedControl)
+        .kotlin_primitive
+        .expect("SegmentedControl primitive must come from its shared component contract");
     let options = expression(items);
     let selected = state_name(state);
     let animation = animation.map_or_else(|| "null".to_owned(), kotlin_animation);
@@ -850,7 +865,7 @@ pub(crate) fn render_segmented_control(
     out.line_at(
         depth,
         format_args!(
-            "NexaSegmentedControlPrimitive(items = {options}, selected = {selected}, animation = {animation}, tint = {tint}, background = {background}, textColor = {text_color}, selectedTextColor = {selected_text_color}, fontSize = {font_size}, fontWeight = {font_weight}, height = {height}, cornerRadius = {corner_radius}, borderColor = {border_color}, borderWidth = {border_width}, onSelected = {{ {selected} = it }})"
+            "{primitive}(items = {options}, selected = {selected}, animation = {animation}, tint = {tint}, background = {background}, textColor = {text_color}, selectedTextColor = {selected_text_color}, fontSize = {font_size}, fontWeight = {font_weight}, height = {height}, cornerRadius = {corner_radius}, borderColor = {border_color}, borderWidth = {border_width}, onSelected = {{ {selected} = it }})"
         ),
     );
 }
@@ -893,6 +908,9 @@ pub(crate) fn render_picker_node(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Picker)
+        .kotlin_primitive
+        .expect("Picker primitive must come from its shared component contract");
     let selected = state_name(state);
     let icon = icon.map_or_else(|| "null".to_owned(), expression);
     let item_icons = item_icons.map_or_else(|| "emptyList()".to_owned(), expression);
@@ -905,7 +923,7 @@ pub(crate) fn render_picker_node(
     out.line_at(
         depth,
         format_args!(
-            "NexaPickerPrimitive(items = {}, itemIcons = {item_icons}, selected = {selected}, icon = {icon}, label = {label}, tint = {tint}, fillMaxWidth = {fill_max_width}) {{ {selected} = it }}",
+            "{primitive}(items = {}, itemIcons = {item_icons}, selected = {selected}, icon = {icon}, label = {label}, tint = {tint}, fillMaxWidth = {fill_max_width}) {{ {selected} = it }}",
             expression(items),
         ),
     );
@@ -997,7 +1015,10 @@ pub(crate) fn render_picker_date(node: &Node, depth: usize, out: &mut SourceWrit
         ),
         _ => "null".to_owned(),
     };
-    out.line_at(depth, format_args!("NexaDatePickerPrimitive("));
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::PickerDate)
+        .kotlin_primitive
+        .expect("PickerDate primitive must come from its shared component contract");
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(
         depth + 1,
         format_args!("timestamp = {},", binding(timestamp_state)),

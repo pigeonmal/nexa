@@ -1,6 +1,6 @@
 use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
-use nexa_ir::{BottomBarTab, Module, Node, ToolbarPlacement, walk::walk_ir};
+use nexa_ir::{BottomBarTab, Module, Node, NodeKind, ToolbarPlacement, walk::walk_ir};
 use std::collections::HashSet;
 
 use crate::generator::{
@@ -162,6 +162,9 @@ pub(crate) fn render_page_pager(
     out: &mut SourceWriter,
 ) {
     let selected = state_name(state);
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::PagePager)
+        .swift_primitive
+        .expect("PagePager primitive must come from its shared component contract");
     let progress_callback = progress
         .map(|state| {
             let state = state_name(state);
@@ -172,7 +175,7 @@ pub(crate) fn render_page_pager(
     out.line_at(
         depth,
         format_args!(
-            "NexaPagePagerPrimitive(pageCount: {}, selectedIndex: Int({selected}), showIndicator: {show_indicator}, onSelect: {{ nexaPageIndex in {selected} = Int32(nexaPageIndex) }}, onProgress: {progress_callback}) {{ nexaPageIndex in",
+            "{primitive}(pageCount: {}, selectedIndex: Int({selected}), showIndicator: {show_indicator}, onSelect: {{ nexaPageIndex in {selected} = Int32(nexaPageIndex) }}, onProgress: {progress_callback}) {{ nexaPageIndex in",
             pages.len()
         ),
     );
@@ -209,6 +212,9 @@ pub(crate) fn render_app_bottom_bar(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::AppBottomBar)
+        .swift_primitive
+        .expect("AppBottomBar primitive must come from its shared component contract");
     let is_auto = state.is_empty();
     let prefix = if is_auto {
         "nexa_auto_tab".to_owned()
@@ -264,7 +270,7 @@ pub(crate) fn render_app_bottom_bar(
         ""
     };
     out.push_str(&format!(
-        "}}.modifier(NexaAppBottomBarPrimitive(tint: {tint}, adaptiveStyle: {}, activatesSearchTab: {activates_search}{minimize_arg}))",
+        "}}.modifier({primitive}(tint: {tint}, adaptiveStyle: {}, activatesSearchTab: {activates_search}{minimize_arg}))",
         custom_bar.is_none()
     ));
     out.push_str(&format!(
@@ -323,7 +329,7 @@ pub(crate) fn render_app_bottom_bar(
     indent(out, inner_depth + 1);
     out.push('}');
     out.push_str(&format!(
-        ".modifier(NexaAppBottomBarPrimitive(tint: {tint}, adaptiveStyle: false, activatesSearchTab: false))"
+        ".modifier({primitive}(tint: {tint}, adaptiveStyle: false, activatesSearchTab: false))"
     ));
     out.push_str(&format!(
         ".environment(\\.nexaHideTabBarWhenPushed, {hide_when_pushed}).environment(\\.nexaTabReselectToRoot, {reselect_to_root}).environment(\\.nexaSelectedTabIndex, {selected_value})"

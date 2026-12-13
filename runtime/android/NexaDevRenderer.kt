@@ -379,10 +379,48 @@ private fun nexaDevBoolProperty(
 internal object NexaDevFontRegistry {
     private val families = java.util.concurrent.ConcurrentHashMap<String, androidx.compose.ui.text.font.FontFamily>()
     private val developmentFonts = java.util.concurrent.ConcurrentHashMap<String, File>()
+    private val assetBytes = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
 
-    fun install(context: Context, assets: JSONObject?) {
+    fun install(context: Context, assets: Map<String, ByteArray>) {
+        assetBytes.clear()
+        for ((familyName, bytes) in assets) {
+            if (!validFamilyName(familyName) || bytes.isEmpty()) continue
+            assetBytes[familyName] = bytes
+        }
+        installCurrent(context)
+    }
+
+    fun applyDelta(
+        context: Context,
+        replacements: List<NexaDevResourceReplacement>,
+        removals: List<NexaDevResourceId>,
+    ) {
+        var changed = false
+        for (id in removals) {
+            if (id.kind == NexaDevResourceKind.FontAsset) {
+                changed = assetBytes.remove(id.name) != null || changed
+            }
+        }
+        for (replacement in replacements) {
+            if (replacement.id.kind != NexaDevResourceKind.FontAsset) continue
+            val value = replacement.value as? NexaDevResourceValue.FontAsset ?: continue
+            val familyName = replacement.id.name
+            val bytes = value.bytes
+            if (!validFamilyName(familyName) || bytes.isEmpty()) continue
+            val previous = assetBytes.put(familyName, bytes)
+            if (previous == null || !previous.contentEquals(bytes)) changed = true
+        }
+        if (changed) installCurrent(context)
+    }
+
+    private fun validFamilyName(familyName: String): Boolean =
+        familyName.isNotEmpty() && familyName.all {
+            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-'
+        }
+
+    private fun installCurrent(context: Context) {
         val directory = File(context.cacheDir, "nexa-dev-fonts")
-        if (assets == null || assets.length() == 0) {
+        if (assetBytes.isEmpty()) {
             families.clear()
             developmentFonts.values.forEach { font -> font.delete() }
             developmentFonts.clear()
@@ -390,18 +428,9 @@ internal object NexaDevFontRegistry {
         }
         if (!directory.exists() && !directory.mkdirs()) return
 
-        val activeFamilies = HashSet<String>(assets.length())
-        val iterator = assets.keys()
-        while (iterator.hasNext()) {
-            val familyName = iterator.next()
-            if (familyName.isEmpty() || familyName.any {
-                    !(it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-')
-                }) {
-                continue
-            }
-            val encoded = assets.optJSONArray(familyName) ?: continue
-            if (encoded.length() == 0) continue
-            val bytes = ByteArray(encoded.length()) { index -> encoded.optInt(index).toByte() }
+        val activeFamilies = HashSet<String>(assetBytes.size)
+        for ((familyName, bytes) in assetBytes) {
+            if (!validFamilyName(familyName) || bytes.isEmpty()) continue
             val fontFile = File(directory, "$familyName.ttf")
             runCatching {
                 if (!fontFile.isFile || fontFile.length() != bytes.size.toLong() || !fontFile.readBytes().contentEquals(bytes)) {
@@ -1007,6 +1036,51 @@ internal fun NexaDevNode(
 }
 
 @Composable
+private fun NexaDevRenderPluginComponentNode(
+    fields: JSONObject,
+    module: JSONObject,
+    store: NexaDevStateStore,
+    locals: Map<String, Any>,
+    scope: String,
+) {
+    val namespace = fields.optString("namespace")
+    val name = fields.optString("name")
+    val arguments = mutableMapOf<String, Any>()
+    val rawArguments = fields.optJSONArray("arguments") ?: JSONArray()
+    for (index in 0 until rawArguments.length()) {
+        val argument = rawArguments.optJSONArray(index) ?: continue
+        val argumentName = argument.optString(0)
+        if (argumentName.isNotEmpty()) {
+            arguments[argumentName] = store.evaluatePresented(argument.opt(1), locals, scope)
+        }
+    }
+    val events = mutableMapOf<String, (List<Any>) -> Unit>()
+    val handlers = fields.optJSONArray("event_handlers") ?: JSONArray()
+    for (index in 0 until handlers.length()) {
+        val handler = handlers.optJSONObject(index) ?: continue
+        val property = handler.optString("property")
+        if (property.isNotEmpty()) {
+            events[property] = store.devNativeEventHandler(
+                handler.optJSONArray("actions") ?: JSONArray(),
+                parameterNames = handler.optJSONArray("parameters") ?: JSONArray(),
+                scope = scope,
+                locals = locals,
+            )
+        }
+    }
+    val children = fields.optJSONArray("children") ?: JSONArray()
+    val componentRef = fields.opt(NexaDevKeys.COMPONENT_REF)
+        ?.takeIf { it != JSONObject.NULL }
+        ?.let { store.evaluatePresented(it, locals, scope) }
+    val rendered = NexaDevPluginBridge.renderComponent(namespace, name, arguments, events, componentRef) {
+        NexaDevNodeList(children, module, store, parameters = locals, scope = scope)
+    }
+    if (!rendered) {
+        android.util.Log.w("NexaDevRuntime", "Native component is unsupported: $namespace.$name")
+    }
+}
+
+@Composable
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 private fun NexaDevNodeContent(
     node: JSONObject,
@@ -1019,13 +1093,19 @@ private fun NexaDevNodeContent(
     formContentPadding: PaddingValues?,
     buttonPresentation: NexaDevButtonPresentation,
 ) {
-    val kind = node.keys().asSequence().firstOrNull() ?: return
-    val fields = node.optJSONObject(kind) ?: JSONObject()
+    val kind = store.nodeKind(node) ?: return
+    val wireName = kind.wireName
+    val componentContract = NexaDevComponentContracts.forKind(kind)
+    val fields = node.optJSONObject(wireName) ?: JSONObject()
+    if (componentContract.family == NexaDevRenderFamily.PLUGIN) {
+        NexaDevRenderPluginComponentNode(fields, module, store, locals, scope)
+        return
+    }
     when (kind) {
-        NexaDevNodeKind.CANVAS -> {
+        NexaDevNodeTag.CANVAS -> {
             NexaDevRenderCanvasNode(fields, store, locals, scope, modifier)
         }
-        NexaDevNodeKind.SHARED_TRANSITION -> {
+        NexaDevNodeTag.SHARED_TRANSITION -> {
             val child = fields.optJSONObject("child") ?: return
             val id = store.stringify(store.evaluatePresented(fields.opt("id"), locals, scope))
             val sharedModifier = if (fields.optString("kind") == "Container") {
@@ -1037,7 +1117,7 @@ private fun NexaDevNodeContent(
                 NexaDevNode(child, module, store, locals, scope, Modifier)
             }
         }
-        NexaDevNodeKind.VIEW_INSETS -> {
+        NexaDevNodeTag.VIEW_INSETS -> {
             val padding = fields.optJSONObject("padding") ?: JSONObject()
             val margin = fields.optJSONObject("margin") ?: JSONObject()
             @Composable
@@ -1105,7 +1185,7 @@ private fun NexaDevNodeContent(
                     ),
             )
         }
-        NexaDevNodeKind.SAFE_AREA_INSET -> {
+        NexaDevNodeTag.SAFE_AREA_INSET -> {
             val plan = fields.optJSONObject("plan") ?: JSONObject()
             val edge = when (plan.optString("edge")) {
                 "Top" -> NexaSafeAreaEdge.Top
@@ -1139,7 +1219,7 @@ private fun NexaDevNodeContent(
                 },
             )
         }
-        NexaDevNodeKind.SCROLL_HEADER -> {
+        NexaDevNodeTag.SCROLL_HEADER -> {
             val plan = fields.optJSONObject("plan") ?: JSONObject()
             val header = fields.optJSONArray("header") ?: JSONArray()
             val children = fields.optJSONArray("children") ?: JSONArray()
@@ -1166,7 +1246,7 @@ private fun NexaDevNodeContent(
                 },
             )
         }
-        NexaDevNodeKind.APPEARANCE -> {
+        NexaDevNodeTag.APPEARANCE -> {
             val mode = store.stringify(store.evaluatePresented(fields.opt("mode") ?: "system", locals, scope))
             NexaAppearancePrimitive(mode = mode) {
                 NexaDevNodeList(
@@ -1178,7 +1258,7 @@ private fun NexaDevNodeContent(
                 )
             }
         }
-        NexaDevNodeKind.FORM -> {
+        NexaDevNodeTag.FORM -> {
             val showDividers = fields.optBoolean("show_dividers", true)
             NexaFormPrimitive(
                 background = nexaDevColorExpression(fields.opt("background"), isSystemInDarkTheme(), store, locals, scope),
@@ -1216,7 +1296,7 @@ private fun NexaDevNodeContent(
                 }
             }
         }
-        NexaDevNodeKind.FORM_SECTION -> {
+        NexaDevNodeTag.FORM_SECTION -> {
             val rawShowDividers = fields.opt("show_dividers")
             val showDividers = if (rawShowDividers == null || rawShowDividers == JSONObject.NULL) {
                 formShowDividers
@@ -1251,7 +1331,7 @@ private fun NexaDevNodeContent(
                 }
             }
         }
-        NexaDevNodeKind.CONTENT -> {
+        NexaDevNodeTag.CONTENT -> {
             val slot = LocalNexaDevContentSlot.current ?: return
             NexaDevNodeList(
                 slot.nodes,
@@ -1261,18 +1341,9 @@ private fun NexaDevNodeContent(
                 scope = slot.scope,
             )
         }
-        NexaDevNodeKind.COMPONENT_CALL -> {
+        NexaDevNodeTag.COMPONENT_CALL -> {
             val name = fields.optString("name")
-            val components = module.optJSONArray("components") ?: JSONArray()
-            var component: JSONObject? = null
-            for (index in 0 until components.length()) {
-                val candidate = components.optJSONObject(index) ?: continue
-                if (candidate.optString("name") == name) {
-                    component = candidate
-                    break
-                }
-            }
-            val resolved = component ?: return
+            val resolved = store.componentDeclaration(name) ?: return
             val parameters = mutableMapOf<String, Any>()
             val navCtrl = LocalNexaDevNavController.current ?: (locals["__nexa_navigation_controller"] as? androidx.navigation.NavHostController)
             if (navCtrl != null) {
@@ -1346,42 +1417,7 @@ private fun NexaDevNodeContent(
                 )
             }
         }
-        NexaDevNodeKind.NATIVE_COMPONENT_CALL -> {
-            val namespace = fields.optString("namespace")
-            val name = fields.optString("name")
-            val arguments = mutableMapOf<String, Any>()
-            val rawArguments = fields.optJSONArray("arguments") ?: JSONArray()
-            for (index in 0 until rawArguments.length()) {
-                val argument = rawArguments.optJSONArray(index) ?: continue
-                val argumentName = argument.optString(0)
-                if (argumentName.isNotEmpty()) {
-                    arguments[argumentName] = store.evaluatePresented(argument.opt(1), locals, scope)
-                }
-            }
-            val events = mutableMapOf<String, (List<Any>) -> Unit>()
-            val handlers = fields.optJSONArray("event_handlers") ?: JSONArray()
-            for (index in 0 until handlers.length()) {
-                val handler = handlers.optJSONObject(index) ?: continue
-                val property = handler.optString("property")
-                if (property.isNotEmpty()) {
-                    events[property] = store.devNativeEventHandler(
-                        handler.optJSONArray("actions") ?: JSONArray(),
-                        parameterNames = handler.optJSONArray("parameters") ?: JSONArray(),
-                        scope = scope,
-                        locals = locals,
-                    )
-                }
-            }
-            val children = fields.optJSONArray("children") ?: JSONArray()
-            val componentRef = fields.opt(NexaDevKeys.COMPONENT_REF)
-                ?.takeIf { it != JSONObject.NULL }
-                ?.let { store.evaluatePresented(it, locals, scope) }
-            val rendered = NexaDevPluginBridge.renderComponent(namespace, name, arguments, events, componentRef) {
-                NexaDevNodeList(children, module, store, parameters = locals, scope = scope)
-            }
-            if (!rendered) android.util.Log.w("NexaDevRuntime", "Native component is unsupported: $namespace.$name")
-        }
-        NexaDevNodeKind.SCROLL_VIEW -> {
+        NexaDevNodeTag.SCROLL_VIEW -> {
             val axis = fields.optString(NexaDevKeys.AXIS, "Vertical").takeIf { it == "Horizontal" } ?: "Vertical"
             val children = fields.optJSONArray("children") ?: JSONArray()
             val componentRef = fields.opt(NexaDevKeys.COMPONENT_REF)
@@ -1544,7 +1580,7 @@ private fun NexaDevNodeContent(
                 }
             }
         }
-        NexaDevNodeKind.LAYOUT -> {
+        NexaDevNodeTag.LAYOUT -> {
             val children = fields.optJSONArray(NexaDevLayoutProperty.CHILDREN) ?: JSONArray()
             val spacing = (nexaDevNumberExpression(
                 fields.opt(NexaDevLayoutProperty.GAP), store, locals, scope
@@ -1609,7 +1645,7 @@ private fun NexaDevNodeContent(
             } else layoutContent(modifier)
 
         }
-        NexaDevNodeKind.CONTENT_UNAVAILABLE -> {
+        NexaDevNodeTag.CONTENT_UNAVAILABLE -> {
             val title = store.stringify(store.evaluatePresented(fields.opt("title"), locals, scope))
             val description = fields.opt("description")
                 ?.takeUnless { it === JSONObject.NULL }
@@ -1640,9 +1676,7 @@ private fun NexaDevNodeContent(
                 background = color("background"),
             )
         }
-        NexaDevNodeKind.TEXT, NexaDevNodeKind.SPACER, NexaDevNodeKind.DIVIDER, NexaDevNodeKind.ICON, NexaDevNodeKind.SYSTEM_ICON, NexaDevNodeKind.FONT_ICON, NexaDevNodeKind.LINEAR_GRADIENT, NexaDevNodeKind.SHAPE ->
-            NexaDevRenderTextNode(kind, fields, module, store, locals, scope, modifier)
-        NexaDevNodeKind.FOR_EACH -> {
+        NexaDevNodeTag.FOR_EACH -> {
             val values = store.evaluatePresented(fields.opt(NexaDevForEachProperty.COLLECTION), locals, scope) as? List<*> ?: emptyList<Any?>()
             val itemName = fields.optString(NexaDevForEachProperty.ITEM, "item")
             val indexName = fields.optString(NexaDevForEachProperty.INDEX, "index")
@@ -1661,15 +1695,22 @@ private fun NexaDevNodeContent(
                 }
             }
         }
-        NexaDevNodeKind.BUTTON, NexaDevNodeKind.PRESSABLE, NexaDevNodeKind.TEXT_INPUT, NexaDevNodeKind.FAST_LIST, NexaDevNodeKind.SWITCH, NexaDevNodeKind.SLIDER,
-        NexaDevNodeKind.PROGRESS_BAR, NexaDevNodeKind.PROGRESS_RING, NexaDevNodeKind.SEGMENTED_CONTROL, NexaDevNodeKind.PICKER, NexaDevNodeKind.PICKER_DATE ->
-            NexaDevRenderControlNode(kind, fields, module, store, locals, scope, modifier, buttonPresentation)
-        NexaDevNodeKind.IMAGE, NexaDevNodeKind.REFRESH_CONTROL ->
-            NexaDevRenderListNode(kind, fields, module, store, locals, scope, modifier)
-        NexaDevNodeKind.IF, NexaDevNodeKind.WHEN, NexaDevNodeKind.SELECTION_SCOPE, NexaDevNodeKind.LINK, NexaDevNodeKind.ACCESSIBILITY, NexaDevNodeKind.KEYBOARD_AWARE, NexaDevNodeKind.APP_BOTTOM_BAR,
-        NexaDevNodeKind.PAGE_PAGER, NexaDevNodeKind.TOOLBAR, NexaDevNodeKind.BOTTOM_SHEET, NexaDevNodeKind.DIALOG, NexaDevNodeKind.CONFIRMATION_DIALOG,
-        NexaDevNodeKind.NAVIGATION_STACK, NexaDevNodeKind.NAVIGATION_SPLIT_VIEW, NexaDevNodeKind.NAVIGATION_LINK ->
-            NexaDevRenderNavigationNode(kind, fields, module, store, locals, scope, modifier)
+        else -> when (componentContract.family) {
+            NexaDevRenderFamily.TEXT ->
+                NexaDevRenderTextNode(wireName, fields, module, store, locals, scope, modifier)
+            NexaDevRenderFamily.CONTROL ->
+                NexaDevRenderControlNode(wireName, fields, module, store, locals, scope, modifier, buttonPresentation)
+            NexaDevRenderFamily.LIST ->
+                NexaDevRenderListNode(wireName, fields, module, store, locals, scope, modifier)
+            NexaDevRenderFamily.NAVIGATION ->
+                NexaDevRenderNavigationNode(wireName, fields, module, store, locals, scope, modifier)
+            NexaDevRenderFamily.LIFECYCLE -> Unit // Identity aliases and lifecycle metadata are consumed by their owners.
+            NexaDevRenderFamily.STRUCTURAL,
+            NexaDevRenderFamily.LAYOUT,
+            NexaDevRenderFamily.GEOMETRY,
+            NexaDevRenderFamily.COLLECTION,
+            NexaDevRenderFamily.PLUGIN -> error("Node $wireName was not handled by its native host scope")
+        }
     }
 }
 
@@ -3282,63 +3323,18 @@ private fun NexaDevRenderNavigationNode(
             val showIndicator = fields.optBoolean("show_indicator", true)
             val pages = fields.optJSONArray("pages") ?: JSONArray()
             val selected = (store.state(state, scope) as? Number)?.toInt() ?: 0
-            val pageState = rememberPagerState(initialPage = selected) { pages.length() }
-            val pageStateHolder = rememberSaveableStateHolder()
-            val pageCoroutineScope = rememberCoroutineScope()
-            val swipeRowGestureActive = remember { mutableStateOf(false) }
-            val lastSyncedPage = remember { mutableIntStateOf(selected) }
-            LaunchedEffect(pageState.settledPage) {
-                lastSyncedPage.intValue = pageState.settledPage
-                store.setState(state, pageState.settledPage, scope)
-            }
-            LaunchedEffect(selected) {
-                if (selected in 0 until pages.length() && selected != lastSyncedPage.intValue && selected != pageState.currentPage) {
-                    lastSyncedPage.intValue = selected
-                    pageState.animateScrollToPage(selected)
-                }
-            }
-            if (progressState != null) {
-                LaunchedEffect(pageState, progressState) {
-                    val maxPage = (pages.length() - 1).coerceAtLeast(0).toFloat()
-                    snapshotFlow {
-                        (pageState.currentPage.toFloat() + pageState.currentPageOffsetFraction)
-                            .coerceIn(0f, maxPage)
-                    }.collect { progress -> store.setState(progressState, progress, scope) }
-                }
-            }
-            Column(modifier = if (modifier == Modifier) Modifier.fillMaxSize() else modifier.fillMaxWidth()) {
-                HorizontalPager(
-                    state = pageState,
-                    key = { it },
-                    modifier = Modifier.weight(1f),
-                    overscrollEffect = null,
-                    userScrollEnabled = !swipeRowGestureActive.value,
-                ) { page ->
-                    val children = pages.optJSONArray(page) ?: JSONArray()
-                    pageStateHolder.SaveableStateProvider(key = page) {
-                        CompositionLocalProvider(LocalNexaFastListSwipePagerLock provides swipeRowGestureActive) {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center,
-                                propagateMinConstraints = true,
-                            ) {
-                                RenderChildren(children, module, store, locals, scope)
-                            }
-                        }
-                    }
-                }
-                if (showIndicator && pages.length() > 1) {
-                    NexaPageIndicatorRow(
-                        pageCount = pages.length(),
-                        currentPage = pageState.currentPage,
-                        pageProgress = {
-                            (pageState.currentPage.toFloat() + pageState.currentPageOffsetFraction)
-                                .coerceIn(0f, (pages.length() - 1).coerceAtLeast(0).toFloat())
-                        },
-                    ) { page ->
-                        pageCoroutineScope.launch { pageState.animateScrollToPage(page) }
-                    }
-                }
+            NexaPagePagerPrimitive(
+                pageCount = pages.length(),
+                selectedIndex = selected,
+                showIndicator = showIndicator,
+                onSelect = { page -> store.setState(state, page, scope) },
+                onProgress = progressState?.let { name ->
+                    { progress -> store.setState(name, progress, scope) }
+                },
+                modifier = modifier,
+            ) { page ->
+                val children = pages.optJSONArray(page) ?: JSONArray()
+                RenderChildren(children, module, store, locals, scope)
             }
         }
         NexaDevNodeKind.TOOLBAR -> {
@@ -3498,7 +3494,10 @@ private fun NexaDevRenderNavigationNode(
         }
         NexaDevNodeKind.NAVIGATION_LINK -> {
             val screens = module.optJSONArray("screens") ?: JSONArray()
-            val destination = screens.optJSONObject(fields.optInt("destination", -1))
+            val destinationBase = screens.optJSONObject(fields.optInt("destination", -1))
+            val destination = destinationBase?.let { base ->
+                store.screenDeclaration(base.optString("name"), base)
+            }
             val children = fields.optJSONArray("children") ?: JSONArray()
             val guard = fields.opt("guard")
             val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: true
@@ -5104,7 +5103,10 @@ internal fun RenderTabToolbarItems(
             }
 
             val screens = module.optJSONArray("screens") ?: JSONArray()
-            val destination = screens.optJSONObject(fields.optInt("destination", -1))
+            val destinationBase = screens.optJSONObject(fields.optInt("destination", -1))
+            val destination = destinationBase?.let { base ->
+                store.screenDeclaration(base.optString("name"), base)
+            }
             val linkChildren = fields.optJSONArray("children") ?: JSONArray()
             val guard = fields.opt("guard")
             val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: true

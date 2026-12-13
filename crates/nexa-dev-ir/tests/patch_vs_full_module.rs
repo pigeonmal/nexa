@@ -1,13 +1,20 @@
-//! Differential test proving patch application equivalence with full module lowering.
+//! Differential test proving typed delta application matches full module lowering.
 //!
-//! For every revision edit, applying `diff(previous, next)` to `previous.module`
-//! MUST produce a JSON object equal to `next.module`.
+//! Applying `diff(previous, next)` to the retained typed program must produce
+//! the same typed module as a fresh lowering of `next`.
 
-use nexa_dev_ir::{apply_patch, diff, lower};
+use nexa_dev_ir::{apply_delta, diff, lower};
 use nexa_ir::{
     Action, Color, ColorExpression, ColorValue, DirectionConfig, DirectionStyle, Expr, LayoutKind,
     Module, Node, NumericType, Screen, ScreenId, State, TextStyle, Type, ViewStyle,
 };
+
+fn has_app_body_replacement(delta: &nexa_dev_ir::DevDelta) -> bool {
+    delta.replacements.iter().any(|replacement| {
+        replacement.id.kind == nexa_dev_ir::DevDeclarationKind::AppBody
+            && replacement.id.name == "app"
+    })
+}
 
 fn base_module(body: Vec<Node>) -> Module {
     Module {
@@ -68,10 +75,11 @@ fn single_styling_and_text_patch_equals_full_module() {
     let dev1 = lower(&m1, "rev:1");
     let dev2 = lower(&m2, "rev:2");
 
-    let patch = diff(&dev1, &dev2).expect("diff should produce patch");
-    let mut current_json = serde_json::to_value(&dev1.module).expect("serialize dev1");
-    apply_patch(&mut current_json, &patch).expect("apply patch should succeed");
+    let delta = diff(&dev1, &dev2).expect("diff should produce delta");
+    let mut current = dev1.clone();
+    apply_delta(&mut current, &delta).expect("apply typed delta should succeed");
 
+    let current_json = serde_json::to_value(current.module).expect("serialize installed module");
     let expected_json = serde_json::to_value(&dev2.module).expect("serialize dev2");
     assert_eq!(
         current_json, expected_json,
@@ -83,7 +91,6 @@ fn single_styling_and_text_patch_equals_full_module() {
 fn multi_step_patch_sequence_matches_each_full_module_revision() {
     let current_module = base_module(vec![text("Step 0")]);
     let mut current_dev = lower(&current_module, "rev:0");
-    let mut accumulated_json = serde_json::to_value(&current_dev.module).expect("serialize step 0");
 
     let steps = vec![
         // Step 1: Add a second node
@@ -153,11 +160,12 @@ fn multi_step_patch_sequence_matches_each_full_module_revision() {
         let rev = format!("rev:{}", i + 1);
         let next_dev = lower(&next_module, &rev);
 
-        let patch = diff(&current_dev, &next_dev)
-            .unwrap_or_else(|| panic!("diff should produce patch for step {}", i + 1));
-        apply_patch(&mut accumulated_json, &patch)
-            .unwrap_or_else(|e| panic!("apply patch failed at step {}: {}", i + 1, e));
+        let delta = diff(&current_dev, &next_dev)
+            .unwrap_or_else(|| panic!("diff should produce delta for step {}", i + 1));
+        apply_delta(&mut current_dev, &delta)
+            .unwrap_or_else(|e| panic!("apply delta failed at step {}: {}", i + 1, e));
 
+        let accumulated_json = serde_json::to_value(&current_dev.module).expect("serialize installed module");
         let expected_json = serde_json::to_value(&next_dev.module).expect("serialize next_dev");
         assert_eq!(
             accumulated_json,
@@ -165,13 +173,11 @@ fn multi_step_patch_sequence_matches_each_full_module_revision() {
             "Step {} accumulated patch output must match full module lowering",
             i + 1
         );
-
-        current_dev = next_dev;
     }
 }
 
 #[test]
-fn adding_optional_presentation_property_emits_set_and_matches_full_module() {
+fn adding_optional_presentation_property_replaces_the_typed_body_and_matches_full_module() {
     let m1 = base_module(vec![Node::Text {
         value: Expr::String("Title".to_owned()),
         style: TextStyle::default(),
@@ -187,18 +193,13 @@ fn adding_optional_presentation_property_emits_set_and_matches_full_module() {
     let dev1 = lower(&m1, "rev:1");
     let dev2 = lower(&m2, "rev:2");
 
-    let patch = diff(&dev1, &dev2).expect("diff should produce patch");
-    assert!(!patch.operations.is_empty());
-    assert!(
-        patch
-            .operations
-            .iter()
-            .any(|op| op.path.last().is_some_and(|field| field == "font_size"))
-    );
+    let delta = diff(&dev1, &dev2).expect("diff should produce delta");
+    assert!(has_app_body_replacement(&delta));
 
-    let mut current_json = serde_json::to_value(&dev1.module).expect("serialize dev1");
-    apply_patch(&mut current_json, &patch).expect("apply patch should succeed");
+    let mut current = dev1.clone();
+    apply_delta(&mut current, &delta).expect("apply delta should succeed");
 
+    let current_json = serde_json::to_value(current.module).expect("serialize installed module");
     let expected_json = serde_json::to_value(&dev2.module).expect("serialize dev2");
     assert_eq!(
         current_json, expected_json,
@@ -207,7 +208,7 @@ fn adding_optional_presentation_property_emits_set_and_matches_full_module() {
 }
 
 #[test]
-fn static_background_color_patch_uses_nested_color_value_paths() {
+fn static_background_color_delta_replaces_the_typed_body() {
     let make_module = |red| {
         base_module(vec![Node::Layout {
             kind: LayoutKind::Column,
@@ -226,26 +227,14 @@ fn static_background_color_patch_uses_nested_color_value_paths() {
     };
     let previous = lower(&make_module(20), "color:1");
     let next = lower(&make_module(240), "color:2");
-    let patch = diff(&previous, &next).expect("background changes produce a patch");
+    let delta = diff(&previous, &next).expect("background changes produce a delta");
 
-    assert!(patch.operations.iter().any(|operation| {
-        operation.path
-            == [
-                "body",
-                "0",
-                "Layout",
-                "style",
-                "background",
-                "Static",
-                "Static",
-                "red",
-            ]
-    }));
+    assert!(has_app_body_replacement(&delta));
 
-    let mut patched = serde_json::to_value(&previous.module).expect("serialize previous module");
-    apply_patch(&mut patched, &patch).expect("apply background patch");
+    let mut patched = previous.clone();
+    apply_delta(&mut patched, &delta).expect("apply background delta");
     assert_eq!(
-        patched,
+        serde_json::to_value(patched.module).expect("serialize installed module"),
         serde_json::to_value(&next.module).expect("serialize next module")
     );
 }

@@ -609,6 +609,9 @@ pub(crate) fn render_form_section(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::FormSection)
+        .kotlin_primitive
+        .expect("FormSection primitive must come from its shared component contract");
     let title = options
         .title
         .map(crate::generator::engine::expressions::text_expression)
@@ -617,7 +620,7 @@ pub(crate) fn render_form_section(
         .footer
         .map(crate::generator::engine::expressions::text_expression)
         .unwrap_or_else(|| "null".to_owned());
-    out.line_at(depth, format_args!("NexaFormSectionPrimitive("));
+    out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("title = {title},"));
     out.line_at(depth + 1, format_args!("footer = {footer},"));
     out.line_at(
@@ -680,6 +683,9 @@ pub(crate) fn render_form(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::Form)
+        .kotlin_primitive
+        .expect("Form primitive must come from its shared component contract");
     let background = background
         .as_ref()
         .map(crate::generator::engine::colors::expression_for_color)
@@ -695,7 +701,7 @@ pub(crate) fn render_form(
     }
     out.line_at(
         depth,
-        format_args!("NexaFormPrimitive({form_arguments}) {{"),
+        format_args!("{primitive}({form_arguments}) {{"),
     );
     for (index, child) in children.iter().enumerate() {
         if let Node::FormSection {

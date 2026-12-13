@@ -19,7 +19,7 @@ func nexaDevNumericDouble(_ value: Any) -> Double? {
 
 /// A shared field layout lets interpreted struct values use indexed storage
 /// instead of allocating and hashing a Swift dictionary for every constructor.
-final class NexaDevStructLayout {
+final class NexaDevStructLayout: Sendable {
     let name: String
     let fields: [String]
     private let indexes: [String: Int]
@@ -33,14 +33,14 @@ final class NexaDevStructLayout {
     func index(of field: String) -> Int? { indexes[field] }
 }
 
-final class NexaDevStructFieldAccessor {
+final class NexaDevStructFieldAccessor: @unchecked Sendable {
     let name: String
     private var cachedLayout: NexaDevStructLayout?
     private var cachedIndex: Int?
 
     init(_ name: String) { self.name = name }
 
-    func value(in source: Any) -> Any? {
+    @MainActor func value(in source: Any) -> Any? {
         if let record = source as? NexaDevStructRecord {
             if cachedLayout === record.layout,
                let cachedIndex,
@@ -56,13 +56,13 @@ final class NexaDevStructFieldAccessor {
         return (source as? [String: Any])?[name]
     }
 
-    func doubleValue(in source: Any) -> Double? {
+    @MainActor func doubleValue(in source: Any) -> Double? {
         guard let value = value(in: source) else { return nil }
         return nexaDevNumericDouble(value)
     }
 }
 
-final class NexaDevProgramArgumentBuffer {
+final class NexaDevProgramArgumentBuffer: @unchecked Sendable {
     var values: [Any] = []
 
     init(capacity: Int) { values.reserveCapacity(capacity) }
@@ -173,15 +173,123 @@ struct NexaDevStructRecord: CustomStringConvertible {
     var description: String { String(describing: dictionaryValue) }
 }
 
+/// Immutable scalar and collection values shared by typed Dev IR records,
+/// resources, and compiled expression operands. Keeping decoded records in
+/// this form avoids retaining a Foundation JSON object graph in their caches.
+__NEXA_DEV_VALUE_SCHEMA_SWIFT__
+
+extension NexaDevValue {
+    var objectValue: [String: NexaDevValue]? {
+        guard case let .object(values) = self else { return nil }
+        return values
+    }
+
+    var arrayValue: [NexaDevValue]? {
+        guard case let .array(values) = self else { return nil }
+        return values
+    }
+
+    var stringValue: String? {
+        guard case let .string(value) = self else { return nil }
+        return value
+    }
+
+    var booleanValue: Bool? {
+        guard case let .boolean(value) = self else { return nil }
+        return value
+    }
+
+    var integerValue: Int? {
+        switch self {
+        case .signed(let value) where value >= Int64(Int.min) && value <= Int64(Int.max):
+            return Int(value)
+        case .unsigned(let value) where value <= UInt64(Int.max):
+            return Int(value)
+        default:
+            return nil
+        }
+    }
+
+    static func decode(_ value: Any?) -> NexaDevValue {
+        guard let value else { return .null }
+        if value is NSNull { return .null }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return .boolean(number.boolValue) }
+            if CFNumberIsFloatType(number as CFNumber) { return .floating(number.doubleValue) }
+            if String(cString: number.objCType).first == "Q" || String(cString: number.objCType).first == "I" {
+                return .unsigned(number.uint64Value)
+            }
+            return .signed(number.int64Value)
+        }
+        if let value = value as? String { return .string(value) }
+        if let values = value as? [Any] { return .array(values.map(decode)) }
+        if let values = value as? [String: Any] {
+            return .object(values.mapValues(decode))
+        }
+        return .null
+    }
+
+    var wireValue: Any {
+        switch self {
+        case .null: return NSNull()
+        case .boolean(let value): return value
+        case .signed(let value): return value
+        case .unsigned(let value): return value
+        case .floating(let value): return value
+        case .string(let value): return value
+        case .array(let values): return values.map(\.wireValue)
+        case .object(let values): return values.mapValues(\.wireValue)
+        }
+    }
+}
+
+/// A statically tagged node, expression, or action. The tag enum is emitted
+/// from Nexa's typed IR catalog; the payload remains an immutable typed value.
+struct NexaDevTaggedRecord<Tag: RawRepresentable & Sendable>: Sendable where Tag.RawValue == String {
+    let tag: Tag
+    let payload: NexaDevValue
+    let isUnit: Bool
+
+    static func decode(_ value: NexaDevValue) -> Self? {
+        if case let .string(name) = value, let tag = Tag(rawValue: name) {
+            return Self(tag: tag, payload: .null, isUnit: true)
+        }
+        guard case let .object(fields) = value,
+              fields.count == 1,
+              let (name, payload) = fields.first,
+              let tag = Tag(rawValue: name) else { return nil }
+        return Self(tag: tag, payload: payload, isUnit: false)
+    }
+
+    var wireValue: NexaDevValue {
+        if isUnit { return .string(tag.rawValue) }
+        return .object([tag.rawValue: payload])
+    }
+}
+
+typealias NexaDevNodeRecord = NexaDevTaggedRecord<NexaDevNodeTag>
+typealias NexaDevExpressionRecord = NexaDevTaggedRecord<NexaDevExprDispatchKind>
+typealias NexaDevActionRecord = NexaDevTaggedRecord<NexaDevActionDispatchKind>
+
+/// A typed operand with a lazily cached compatibility value. Constant and
+/// fallback operands that stay unused do not allocate a second value tree.
+final class NexaDevPreboundValue: @unchecked Sendable {
+    let typedValue: NexaDevValue
+    private(set) lazy var nativeValue: Any = typedValue.wireValue
+
+    init(_ typedValue: NexaDevValue) {
+        self.typedValue = typedValue
+    }
+}
+
 /// Compiled expression records for the iOS DevRuntime hot path.
 ///
-/// Dev IR remains a versioned JSON wire format, but expressions in functions
+/// MessagePack supplies the versioned program tree. Expressions in functions
 /// and collection transforms are decoded once and evaluated through these
-/// records. Unsupported expressions keep using the compatibility evaluator.
-@MainActor
-indirect enum NexaDevExpressionProgram {
-    case raw(Any)
-    case constant(Any)
+/// records; unsupported operations retain the compatibility evaluator.
+indirect enum NexaDevExpressionProgram: Sendable {
+    case raw(NexaDevPreboundValue)
+    case constant(NexaDevPreboundValue)
     case state(String, Bool)
     case local(Int)
     case member(NexaDevExpressionProgram, String, Bool, NexaDevStructFieldAccessor)
@@ -197,15 +305,26 @@ indirect enum NexaDevExpressionProgram {
     case concat(NexaDevExpressionProgram, NexaDevExpressionProgram)
     case not(NexaDevExpressionProgram)
     case index(NexaDevExpressionProgram, NexaDevExpressionProgram)
+    case collectionLiteral([NexaDevExpressionProgram], isSet: Bool)
+    case mapLiteral([(NexaDevExpressionProgram, NexaDevExpressionProgram)])
+    case tuple([NexaDevExpressionProgram])
     case call(
         String,
         [String],
         [NexaDevExpressionProgram],
-        [String: Any],
+        [String: NexaDevValue],
         NexaDevStructLayout?,
         NexaDevProgramArgumentBuffer
     )
     case map(NexaDevExpressionProgram, Int, [String: Int], NexaDevExpressionProgram)
+
+    static func raw(_ value: NexaDevValue) -> Self {
+        .raw(NexaDevPreboundValue(value))
+    }
+
+    static func constant(_ value: NexaDevValue) -> Self {
+        .constant(NexaDevPreboundValue(value))
+    }
 
     var isCompileTimeConstant: Bool {
         if case .constant = self { return true }
@@ -214,7 +333,7 @@ indirect enum NexaDevExpressionProgram {
 
     private var isFloat64Program: Bool {
         switch self {
-        case .constant(let value): return value is Double
+        case .constant(let value): return value.nativeValue is Double
         case .add(_, _, let type): return type == "Float64"
         case .arithmetic(_, _, _, let type): return type == "Float64"
         case .conditional(_, let thenValue, let elseValue):
@@ -226,14 +345,14 @@ indirect enum NexaDevExpressionProgram {
     /// Keep Float64 subtrees unboxed while evaluating hot pure functions.
     /// The enclosing generic DevRuntime still receives a normal `Any` result,
     /// but intermediate arithmetic does not repeatedly bridge through NSNumber.
-    func evaluateFloat64Synchronously(
+    @MainActor func evaluateFloat64Synchronously(
         store: NexaDevStateStore,
         locals: NexaDevProgramLocals,
         scope: String
     ) -> Double? {
         switch self {
         case .constant(let value):
-            return nexaDevNumericDouble(value)
+            return nexaDevNumericDouble(value.nativeValue)
         case .state(let name, let animated):
             let value = store.evaluateProgramState(name, animated: animated, locals: locals, scope: scope)
             return nexaDevNumericDouble(value)
@@ -277,14 +396,14 @@ indirect enum NexaDevExpressionProgram {
         }
     }
 
-    private func evaluateBooleanSynchronously(
+    @MainActor private func evaluateBooleanSynchronously(
         store: NexaDevStateStore,
         locals: NexaDevProgramLocals,
         scope: String
     ) -> Bool? {
         switch self {
         case .constant(let value):
-            return value as? Bool
+            return value.nativeValue as? Bool
         case .not(let expression):
             if let value = expression.evaluateBooleanSynchronously(store: store, locals: locals, scope: scope) {
                 return !value
@@ -339,7 +458,7 @@ indirect enum NexaDevExpressionProgram {
         }
     }
 
-    func evaluate(
+    @MainActor func evaluate(
         store: NexaDevStateStore,
         locals: NexaDevProgramLocals,
         scope: String
@@ -350,9 +469,9 @@ indirect enum NexaDevExpressionProgram {
         }
         switch self {
         case .raw(let expression):
-            return try await store.evaluateAsync(expression, locals: locals.dictionary(), scope: scope)
+            return try await store.evaluateAsync(expression.nativeValue, locals: locals.dictionary(), scope: scope)
         case .constant(let value):
-            return value
+            return value.nativeValue
         case .state(let name, let animated):
             return store.evaluateProgramState(name, animated: animated, locals: locals, scope: scope)
         case .local(let slot):
@@ -440,22 +559,46 @@ indirect enum NexaDevExpressionProgram {
                 mapped.append(try await body.evaluate(store: store, locals: closureLocals, scope: scope))
             }
             return mapped
+        case .collectionLiteral(let elements, let isSet):
+            var values: [Any] = []
+            values.reserveCapacity(elements.count)
+            for element in elements {
+                values.append(try await element.evaluate(store: store, locals: locals, scope: scope))
+            }
+            if isSet { return Set(values.map(NexaDevHashableValue.init)) }
+            return values
+        case .mapLiteral(let entries):
+            var values: [String: Any] = [:]
+            values.reserveCapacity(entries.count)
+            for (keyProgram, valueProgram) in entries {
+                let key = try await keyProgram.evaluate(store: store, locals: locals, scope: scope)
+                let value = try await valueProgram.evaluate(store: store, locals: locals, scope: scope)
+                values[store.stringify(key)] = value
+            }
+            return values
+        case .tuple(let elements):
+            var values: [Any] = []
+            values.reserveCapacity(elements.count)
+            for element in elements {
+                values.append(try await element.evaluate(store: store, locals: locals, scope: scope))
+            }
+            return values
         }
     }
 
     /// Synchronous subset used while SwiftUI builds native nodes. The renderer
     /// must not bridge through the async interpreter for ordinary typed values
     /// such as state, struct fields, arithmetic, and collection transforms.
-    func evaluateSynchronously(
+    @MainActor func evaluateSynchronously(
         store: NexaDevStateStore,
         locals: NexaDevProgramLocals,
         scope: String
     ) -> Any? {
         switch self {
         case .raw(let expression):
-            return store.evaluateLegacy(expression, locals: locals.dictionary(), scope: scope)
+            return store.evaluateLegacy(expression.nativeValue, locals: locals.dictionary(), scope: scope)
         case .constant(let value):
-            return value
+            return value.nativeValue
         case .state(let name, let animated):
             return store.evaluateProgramState(name, animated: animated, locals: locals, scope: scope)
         case .local(let slot):
@@ -567,10 +710,37 @@ indirect enum NexaDevExpressionProgram {
                 mapped.append(result)
             }
             return mapped
+        case .collectionLiteral(let elements, let isSet):
+            var values: [Any] = []
+            values.reserveCapacity(elements.count)
+            for element in elements {
+                guard let value = element.evaluateSynchronously(store: store, locals: locals, scope: scope) else { return nil }
+                values.append(value)
+            }
+            if isSet { return Set(values.map(NexaDevHashableValue.init)) }
+            return values
+        case .mapLiteral(let entries):
+            var values: [String: Any] = [:]
+            values.reserveCapacity(entries.count)
+            for (keyProgram, valueProgram) in entries {
+                guard let key = keyProgram.evaluateSynchronously(store: store, locals: locals, scope: scope),
+                      let value = valueProgram.evaluateSynchronously(store: store, locals: locals, scope: scope)
+                else { return nil }
+                values[store.stringify(key)] = value
+            }
+            return values
+        case .tuple(let elements):
+            var values: [Any] = []
+            values.reserveCapacity(elements.count)
+            for element in elements {
+                guard let value = element.evaluateSynchronously(store: store, locals: locals, scope: scope) else { return nil }
+                values.append(value)
+            }
+            return values
         }
     }
 
-    func canEvaluateSynchronously(
+    @MainActor func canEvaluateSynchronously(
         store: NexaDevStateStore,
         visitingFunctions: Set<String>
     ) -> Bool {
@@ -608,38 +778,51 @@ indirect enum NexaDevExpressionProgram {
         case .map(let collection, _, _, let body):
             return collection.canEvaluateSynchronously(store: store, visitingFunctions: visitingFunctions)
                 && body.canEvaluateSynchronously(store: store, visitingFunctions: visitingFunctions)
+        case .collectionLiteral(let elements, _), .tuple(let elements):
+            return elements.allSatisfy {
+                $0.canEvaluateSynchronously(store: store, visitingFunctions: visitingFunctions)
+            }
+        case .mapLiteral(let entries):
+            return entries.allSatisfy { key, value in
+                key.canEvaluateSynchronously(store: store, visitingFunctions: visitingFunctions)
+                    && value.canEvaluateSynchronously(store: store, visitingFunctions: visitingFunctions)
+            }
         }
     }
 
     static func compile(_ raw: Any, slots: [String: Int] = [:]) -> NexaDevExpressionProgram? {
         guard let expression = raw as? [String: Any],
-              let (kind, payload) = expression.first
+              let (wireKind, payload) = expression.first,
+              let kind = NexaDevExprDispatchKind.decode(wireKind)
         else { return nil }
 
         func child(_ value: Any?) -> NexaDevExpressionProgram {
-            guard let value else { return .constant(NSNull()) }
-            return compile(value, slots: slots) ?? .raw(value)
+            guard let value else { return .constant(.null) }
+            return compile(value, slots: slots) ?? .raw(NexaDevValue.decode(value))
         }
 
         switch kind {
-        case NexaDevExprKind.located:
+        case .located:
             return child((payload as? [String: Any])?["expression"])
-        case NexaDevExprKind.literalString:
-            return .constant(payload as? String ?? "")
-        case NexaDevExprKind.adaptiveColor:
-            return .constant(payload as? [String: Any] ?? [:])
-        case NexaDevExprKind.literalBool:
-            return .constant(payload as? Bool ?? false)
-        case NexaDevExprKind.nullValue:
-            return .constant(NSNull())
-        case NexaDevExprKind.literalNumber:
+        case .literalString:
+            return .constant(.string(payload as? String ?? ""))
+        case .enumValue, .pluginEnumValue:
+            let fields = payload as? [String: Any] ?? [:]
+            return .constant(.string(fields["case_name"] as? String ?? ""))
+        case .adaptiveColor:
+            return .constant(NexaDevValue.decode(payload as? [String: Any] ?? [:]))
+        case .literalBool:
+            return .constant(.boolean(payload as? Bool ?? false))
+        case .nullValue:
+            return .constant(.null)
+        case .literalNumber:
             guard let fields = payload as? [String: Any] else { return nil }
-            return .constant(parseNumber(fields["raw"] as? String ?? "0", type: fields["ty"] as? String ?? "Int32"))
-        case NexaDevExprKind.state, NexaDevExprKind.animatedState:
+            return .constant(NexaDevValue.decode(parseNumber(fields["raw"] as? String ?? "0", type: fields["ty"] as? String ?? "Int32")))
+        case .state, .local, .animatedState:
             guard let parts = payload as? [Any], let name = parts.first as? String, !name.isEmpty else { return nil }
             if let slot = slots[name] { return .local(slot) }
-            return .state(name, kind == NexaDevExprKind.animatedState)
-        case NexaDevExprKind.member:
+            return .state(name, kind == .animatedState)
+        case .member:
             guard let fields = payload as? [String: Any],
                   let name = fields["name"] as? String,
                   let memberKind = fields["kind"] as? [String: Any],
@@ -651,7 +834,7 @@ indirect enum NexaDevExpressionProgram {
                 fields["optional"] as? Bool ?? false,
                 NexaDevStructFieldAccessor(name)
             )
-        case NexaDevExprKind.arithmetic:
+        case .arithmetic:
             guard let fields = payload as? [String: Any],
                   let operation = fields["op"] as? String,
                   [NexaDevArithmeticOperationKind.subtract, NexaDevArithmeticOperationKind.multiply,
@@ -663,7 +846,7 @@ indirect enum NexaDevExpressionProgram {
                 child(fields["right"]),
                 fields["ty"] as? String ?? "Int32"
             )
-        case NexaDevExprKind.binary:
+        case .binary:
             guard let fields = payload as? [String: Any],
                   let operation = fields["op"] as? String,
                   [NexaDevBinaryOperationKind.and, NexaDevBinaryOperationKind.or,
@@ -673,10 +856,27 @@ indirect enum NexaDevExpressionProgram {
                    NexaDevBinaryOperationKind.greaterEqual].contains(operation)
             else { return nil }
             return .binary(operation, child(fields["left"]), child(fields["right"]))
-        case NexaDevExprKind.conditional:
+        case .conditional:
             guard let fields = payload as? [String: Any] else { return nil }
             return .conditional(child(fields["condition"]), child(fields["then_value"]), child(fields["else_value"]))
-        case NexaDevExprKind.selection:
+        case .array, .set:
+            let rawValues = payload as? [Any] ?? []
+            return .collectionLiteral(rawValues.map(child), isSet: kind == .set)
+        case .map:
+            let rawEntries = payload as? [[Any]] ?? []
+            var entries: [(NexaDevExpressionProgram, NexaDevExpressionProgram)] = []
+            entries.reserveCapacity(rawEntries.count)
+            for entry in rawEntries {
+                guard entry.count == 2 else { return nil }
+                entries.append((child(entry[0]), child(entry[1])))
+            }
+            return .mapLiteral(entries)
+        case .pair, .triple:
+            let rawValues = payload as? [Any] ?? []
+            let expectedCount = kind == .pair ? 2 : 3
+            guard rawValues.count == expectedCount else { return nil }
+            return .tuple(rawValues.map(child))
+        case .selection:
             guard let fields = payload as? [String: Any],
                   let selector = fields["value"]
             else { return nil }
@@ -689,28 +889,28 @@ indirect enum NexaDevExpressionProgram {
             }
             let fallback = fields["else_value"].map(child)
             return .selection(child(selector), cases, fallback)
-        case NexaDevExprKind.add, NexaDevExprKind.concat:
+        case .add, .concat:
             guard let parts = payload as? [Any], parts.count >= 2 else { return nil }
             let left = child(parts[0])
             let right = child(parts[1])
-            if kind == NexaDevExprKind.add {
+            if kind == .add {
                 return .add(left, right, parts.count > 2 ? parts[2] as? String : nil)
             }
             return .concat(left, right)
-        case NexaDevExprKind.negate:
+        case .negate:
             guard let fields = payload as? [String: Any] else { return nil }
             return .arithmetic(
                 NexaDevArithmeticOperationKind.subtract,
-                .constant(parseNumber("0", type: fields["ty"] as? String ?? "Int32")),
+                .constant(NexaDevValue.decode(parseNumber("0", type: fields["ty"] as? String ?? "Int32"))),
                 child(fields["value"]),
                 fields["ty"] as? String ?? "Int32"
             )
-        case NexaDevExprKind.not:
+        case .not:
             return .not(child(payload))
-        case NexaDevExprKind.index:
+        case .index:
             guard let fields = payload as? [String: Any] else { return nil }
             return .index(child(fields["collection"]), child(fields["index"]))
-        case NexaDevExprKind.call:
+        case .call:
             guard let call = payload as? [String: Any],
                   let name = call["name"] as? String, !name.isEmpty
             else { return nil }
@@ -720,11 +920,11 @@ indirect enum NexaDevExpressionProgram {
             for argument in rawArguments { arguments.append(child(argument)) }
             if call["is_constructor"] as? Bool == true,
                let layout = structConstructorLayout(call), layout.fields.count == arguments.count {
-                return .call(name, layout.fields, arguments, call, layout, NexaDevProgramArgumentBuffer(capacity: arguments.count))
+                return .call(name, layout.fields, arguments, call.mapValues(NexaDevValue.decode), layout, NexaDevProgramArgumentBuffer(capacity: arguments.count))
             }
             guard call["is_constructor"] as? Bool != true else { return nil }
-            return .call(name, [], arguments, call, nil, NexaDevProgramArgumentBuffer(capacity: arguments.count))
-        case NexaDevExprKind.collectionTransform:
+            return .call(name, [], arguments, call.mapValues(NexaDevValue.decode), nil, NexaDevProgramArgumentBuffer(capacity: arguments.count))
+        case .collectionTransform:
             guard let fields = payload as? [String: Any],
                   fields["operation"] as? String == NexaDevCollectionTransformKind.map,
                   let closure = (fields["closure"] as? [String: Any])?[NexaDevExprKind.closure] as? [String: Any],
@@ -734,8 +934,157 @@ indirect enum NexaDevExpressionProgram {
             else { return nil }
             let closureSlots = [parameters[0]: 0]
             return .map(child(fields["collection"]), 0, closureSlots, child(body))
-        default:
+        case .thisValue, .localizedText, .interpolation, .pluginEnumConstructor,
+             .pluginEnumOptionalConstructor, .componentRefCreate,
+             .contains, .collectionUtility, .nativeCall, .networkFetch, .networkDownload,
+             .pathJoin, .fileExists, .fileReadText, .fileReadBytes, .fileWriteText,
+             .fileWriteBytes, .fileDelete, .bytesFromText, .bytesFromArray, .bytesCount,
+             .timeCall, .logCall, .permissionOp, .range, .coalesce, .awaitExpr,
+             .tryAwait, .icon, .iconWith, .resultOk, .resultErr, .tryExpr,
+             .isRegularWidth, .isCompactWidth, .isRegularHeight, .isCompactHeight,
+             .screenWidth, .screenHeight, .systemInset, .navigationCanGoBack,
+             .navigationPushForResult:
             return nil
+        }
+    }
+
+    /// Compiles a decoded Dev IR expression without bridging its payload back
+    /// through `[String: Any]`. Unsupported variants keep the typed operand in
+    /// `.raw` and cross into the compatibility evaluator only when evaluated.
+    static func compile(_ raw: NexaDevValue, slots: [String: Int] = [:]) -> NexaDevExpressionProgram? {
+        guard let expression = NexaDevExpressionRecord.decode(raw) else { return nil }
+        let fields = expression.payload.objectValue ?? [:]
+        func child(_ value: NexaDevValue?) -> NexaDevExpressionProgram {
+            guard let value else { return .constant(.null) }
+            return compile(value, slots: slots) ?? .raw(value)
+        }
+
+        switch expression.tag {
+        case .located:
+            return child(fields["expression"])
+        case .literalString:
+            guard case .string(_) = expression.payload else { return nil }
+            return .constant(expression.payload)
+        case .enumValue, .pluginEnumValue:
+            return .constant(.string(fields["case_name"]?.stringValue ?? ""))
+        case .adaptiveColor:
+            return .constant(expression.payload)
+        case .literalBool:
+            guard case .boolean(_) = expression.payload else { return nil }
+            return .constant(expression.payload)
+        case .nullValue:
+            return .constant(.null)
+        case .literalNumber:
+            guard let rawNumber = fields["raw"]?.stringValue else { return nil }
+            return .constant(NexaDevValue.decode(parseNumber(rawNumber, type: fields["ty"]?.stringValue ?? "Int32")))
+        case .state, .local, .animatedState:
+            guard let values = expression.payload.arrayValue,
+                  let name = values.first?.stringValue, !name.isEmpty else { return nil }
+            if let slot = slots[name] { return .local(slot) }
+            return .state(name, expression.tag == .animatedState)
+        case .member:
+            guard let name = fields["name"]?.stringValue,
+                  let memberKind = fields["kind"]?.objectValue,
+                  memberKind["StructField"] != nil || memberKind["ClassField"] != nil
+            else { return nil }
+            return .member(
+                child(fields["base"]),
+                name,
+                fields["optional"]?.booleanValue ?? false,
+                NexaDevStructFieldAccessor(name)
+            )
+        case .arithmetic:
+            guard let operation = fields["op"]?.stringValue,
+                  [NexaDevArithmeticOperationKind.subtract, NexaDevArithmeticOperationKind.multiply,
+                   NexaDevArithmeticOperationKind.divide, NexaDevArithmeticOperationKind.remainder].contains(operation)
+            else { return nil }
+            return .arithmetic(
+                operation,
+                child(fields["left"]),
+                child(fields["right"]),
+                fields["ty"]?.stringValue ?? "Int32"
+            )
+        case .binary:
+            guard let operation = fields["op"]?.stringValue,
+                  [NexaDevBinaryOperationKind.and, NexaDevBinaryOperationKind.or,
+                   NexaDevBinaryOperationKind.contains, NexaDevBinaryOperationKind.equal,
+                   NexaDevBinaryOperationKind.notEqual, NexaDevBinaryOperationKind.less,
+                   NexaDevBinaryOperationKind.lessEqual, NexaDevBinaryOperationKind.greater,
+                   NexaDevBinaryOperationKind.greaterEqual].contains(operation)
+            else { return nil }
+            return .binary(operation, child(fields["left"]), child(fields["right"]))
+        case .conditional:
+            return .conditional(child(fields["condition"]), child(fields["then_value"]), child(fields["else_value"]))
+        case .array, .set:
+            let values = expression.payload.arrayValue ?? []
+            return .collectionLiteral(values.map { child($0) }, isSet: expression.tag == .set)
+        case .map:
+            guard let values = expression.payload.arrayValue else { return nil }
+            var entries: [(NexaDevExpressionProgram, NexaDevExpressionProgram)] = []
+            entries.reserveCapacity(values.count)
+            for value in values {
+                guard let pair = value.arrayValue, pair.count == 2 else { return nil }
+                entries.append((child(pair[0]), child(pair[1])))
+            }
+            return .mapLiteral(entries)
+        case .pair, .triple:
+            guard let values = expression.payload.arrayValue,
+                  values.count == (expression.tag == .pair ? 2 : 3) else { return nil }
+            return .tuple(values.map { child($0) })
+        case .selection:
+            guard let selector = fields["value"] else { return nil }
+            let rawCases = fields["cases"]?.arrayValue ?? []
+            var cases: [(NexaDevExpressionProgram, NexaDevExpressionProgram)] = []
+            cases.reserveCapacity(rawCases.count)
+            for value in rawCases {
+                guard let item = value.objectValue,
+                      let candidate = item["value"], let result = item["result"] else { return nil }
+                cases.append((child(candidate), child(result)))
+            }
+            return .selection(child(selector), cases, fields["else_value"].map(child))
+        case .add, .concat:
+            guard let values = expression.payload.arrayValue, values.count >= 2 else { return nil }
+            if expression.tag == .add {
+                return .add(child(values[0]), child(values[1]), values.count > 2 ? values[2].stringValue : nil)
+            }
+            return .concat(child(values[0]), child(values[1]))
+        case .negate:
+            let type = fields["ty"]?.stringValue ?? "Int32"
+            return .arithmetic(
+                NexaDevArithmeticOperationKind.subtract,
+                .constant(NexaDevValue.decode(parseNumber("0", type: type))),
+                child(fields["value"]),
+                type
+            )
+        case .not:
+            return .not(child(expression.payload))
+        case .index:
+            return .index(child(fields["collection"]), child(fields["index"]))
+        case .call:
+            guard let name = fields["name"]?.stringValue, !name.isEmpty else { return nil }
+            if fields["is_constructor"]?.booleanValue == true { return .raw(raw) }
+            let rawArguments = fields["arguments"]?.arrayValue ?? []
+            let arguments = rawArguments.map { child($0) }
+            return .call(
+                name,
+                [],
+                arguments,
+                fields,
+                nil,
+                NexaDevProgramArgumentBuffer(capacity: arguments.count)
+            )
+        case .collectionTransform:
+            guard fields["operation"]?.stringValue == NexaDevCollectionTransformKind.map,
+                  let closureFields = fields["closure"]?.objectValue?[NexaDevExprKind.closure]?.objectValue,
+                  let rawParameters = closureFields["parameters"]?.arrayValue,
+                  rawParameters.count == 1,
+                  let parameter = rawParameters.first?.stringValue, !parameter.isEmpty,
+                  let body = closureFields["body"]
+            else { return .raw(raw) }
+            let closureSlots = [parameter: 0]
+            return .map(child(fields["collection"]), 0, closureSlots, child(body))
+        default:
+            return .raw(raw)
         }
     }
 
@@ -819,15 +1168,14 @@ final class NexaDevProgramLocals {
     }
 }
 
-@MainActor
-struct NexaDevFunctionProgram {
+struct NexaDevFunctionProgram: Sendable {
     let parameters: [String]
     let slots: [String: Int]
     let locals: [(Int, NexaDevExpressionProgram)]
     let body: NexaDevExpressionProgram?
     private let actionBody: NexaDevFunctionActionBody?
 
-    func invoke(
+    @MainActor func invoke(
         store: NexaDevStateStore,
         arguments: [Any],
         parent: NexaDevProgramLocals,
@@ -849,7 +1197,7 @@ struct NexaDevFunctionProgram {
         }
     }
 
-    func canInvokeSynchronously(
+    @MainActor func canInvokeSynchronously(
         store: NexaDevStateStore,
         visitingFunctions: Set<String>
     ) -> Bool {
@@ -860,7 +1208,7 @@ struct NexaDevFunctionProgram {
             ?? false)
     }
 
-    func invokeSynchronously(
+    @MainActor func invokeSynchronously(
         store: NexaDevStateStore,
         arguments: [Any],
         frame: NexaDevProgramLocals,
@@ -882,12 +1230,16 @@ struct NexaDevFunctionProgram {
         return NSNull()
     }
 
-    static func compile(_ declaration: [String: Any]) -> NexaDevFunctionProgram? {
+    static func compile(
+        _ declaration: [String: Any],
+        typedBody: NexaDevFunctionBody? = nil
+    ) -> NexaDevFunctionProgram? {
         guard let rawParameters = declaration["parameters"] as? [[String: Any]],
               (declaration["body"] != nil || declaration["body_actions"] != nil)
         else { return nil }
         let bodyActions = declaration["body_actions"] as? [Any]
         guard declaration["body_actions"] == nil || bodyActions != nil else { return nil }
+        let typedActions = typedBody?.actions
         var parameters: [String] = []
         var slots: [String: Int] = [:]
         parameters.reserveCapacity(rawParameters.count)
@@ -897,7 +1249,11 @@ struct NexaDevFunctionProgram {
             slots[name] = slots.count
             parameters.append(name)
         }
-        if let bodyActions, !collectFunctionActionSlots(bodyActions, slots: &slots) { return nil }
+        if let typedActions {
+            if !collectFunctionActionSlots(typedActions, slots: &slots) { return nil }
+        } else if let bodyActions, !collectFunctionActionSlots(bodyActions, slots: &slots) {
+            return nil
+        }
         let rawLocals = declaration["locals"] as? [[String: Any]] ?? []
         var localNames: [String] = []
         localNames.reserveCapacity(rawLocals.count)
@@ -916,16 +1272,28 @@ struct NexaDevFunctionProgram {
             locals.append((slot, expression))
         }
         let compiledBody: NexaDevExpressionProgram?
-        if bodyActions == nil {
-            guard let rawBody = declaration["body"],
-                  let compiled = NexaDevExpressionProgram.compile(rawBody, slots: slots)
-            else { return nil }
+        if bodyActions == nil && typedActions == nil {
+            let compiled: NexaDevExpressionProgram?
+            if let typedBody {
+                compiled = NexaDevExpressionProgram.compile(typedBody.expression.wireValue, slots: slots)
+            } else if let rawBody = declaration["body"] {
+                compiled = NexaDevExpressionProgram.compile(rawBody, slots: slots)
+            } else {
+                return nil
+            }
+            guard let compiled else { return nil }
             compiledBody = compiled
         } else {
             compiledBody = nil
         }
-        let compiledActions = bodyActions.flatMap { NexaDevFunctionActionBody.compile($0, slots: slots) }
-        if bodyActions != nil && compiledActions == nil { return nil }
+        let compiledActions: NexaDevFunctionActionBody?
+        if let typedActions {
+            guard let compiled = NexaDevFunctionActionBody.compile(typedActions, slots: slots) else { return nil }
+            compiledActions = compiled
+        } else {
+            compiledActions = bodyActions.flatMap { NexaDevFunctionActionBody.compile($0, slots: slots) }
+            if bodyActions != nil && compiledActions == nil { return nil }
+        }
         return NexaDevFunctionProgram(
             parameters: parameters,
             slots: slots,
@@ -936,8 +1304,7 @@ struct NexaDevFunctionProgram {
     }
 }
 
-@MainActor
-private indirect enum NexaDevFunctionInstruction {
+private indirect enum NexaDevFunctionInstruction: Sendable {
     case bind(Int, NexaDevExpressionProgram)
     case returned(NexaDevExpressionProgram)
     case assign(String, Int?, NexaDevExpressionProgram)
@@ -945,11 +1312,10 @@ private indirect enum NexaDevFunctionInstruction {
     case branch(NexaDevExpressionProgram, NexaDevFunctionActionBody, NexaDevFunctionActionBody?)
 }
 
-@MainActor
-private struct NexaDevFunctionActionBody {
+private struct NexaDevFunctionActionBody: Sendable {
     let instructions: [NexaDevFunctionInstruction]
 
-    func canEvaluateSynchronously(store: NexaDevStateStore, visitingFunctions: Set<String>) -> Bool {
+    @MainActor func canEvaluateSynchronously(store: NexaDevStateStore, visitingFunctions: Set<String>) -> Bool {
         instructions.allSatisfy { instruction in
             switch instruction {
             case .bind(_, let expression), .returned(let expression), .assign(_, _, let expression), .expression(let expression):
@@ -962,7 +1328,7 @@ private struct NexaDevFunctionActionBody {
         }
     }
 
-    func executeSynchronously(
+    @MainActor func executeSynchronously(
         store: NexaDevStateStore,
         locals: NexaDevProgramLocals,
         scope: String
@@ -993,7 +1359,7 @@ private struct NexaDevFunctionActionBody {
         return .normal
     }
 
-    func execute(
+    @MainActor func execute(
         store: NexaDevStateStore,
         locals: NexaDevProgramLocals,
         scope: String
@@ -1025,10 +1391,13 @@ private struct NexaDevFunctionActionBody {
         var instructions: [NexaDevFunctionInstruction] = []
         instructions.reserveCapacity(actions.count)
         for raw in actions {
-            guard let action = raw as? [String: Any], let (kind, payload) = action.first else { return nil }
+            guard let action = raw as? [String: Any],
+                  let (wireKind, payload) = action.first,
+                  let kind = NexaDevActionDispatchKind.decode(wireKind)
+            else { return nil }
             let instruction: NexaDevFunctionInstruction
             switch kind {
-            case NexaDevActionKind.letBinding:
+            case .letBinding:
                 guard let binding = payload as? [String: Any],
                       let name = binding["name"] as? String,
                       let slot = slots[name],
@@ -1036,23 +1405,23 @@ private struct NexaDevFunctionActionBody {
                       let value = NexaDevExpressionProgram.compile(rawValue, slots: slots)
                 else { return nil }
                 instruction = .bind(slot, value)
-            case NexaDevActionKind.returnAction:
+            case .returnAction:
                 guard let returned = payload as? [String: Any],
                       let rawValue = returned["value"],
                       let value = NexaDevExpressionProgram.compile(rawValue, slots: slots)
                 else { return nil }
                 instruction = .returned(value)
-            case NexaDevActionKind.assign:
+            case .assign:
                 guard let assignment = payload as? [String: Any],
                       let name = assignment["name"] as? String, !name.isEmpty,
                       let rawValue = assignment["value"],
                       let value = NexaDevExpressionProgram.compile(rawValue, slots: slots)
                 else { return nil }
                 instruction = .assign(name, slots[name], value)
-            case NexaDevActionKind.expression:
+            case .expression:
                 guard let value = NexaDevExpressionProgram.compile(payload, slots: slots) else { return nil }
                 instruction = .expression(value)
-            case NexaDevActionKind.ifAction:
+            case .ifAction:
                 guard let branch = payload as? [String: Any],
                       let rawCondition = branch["condition"],
                       let condition = NexaDevExpressionProgram.compile(rawCondition, slots: slots),
@@ -1066,34 +1435,143 @@ private struct NexaDevFunctionActionBody {
                     elseBody = nil
                 }
                 instruction = .branch(condition, thenBody, elseBody)
-            default:
+            case .navigationPush, .navigationBack, .navigationBackWithResult,
+                 .navigationCommand, .nativePropertyAssign, .nativeEventSubscribe,
+                 .networkStatusSubscribe, .collectionMutation, .taskLaunch, .taskCancel,
+                 .withAnimation, .forLoop, .forMap, .whileLoop, .tryCatch,
+                 .breakAction, .continueAction:
                 return nil
             }
             instructions.append(instruction)
         }
         return NexaDevFunctionActionBody(instructions: instructions)
     }
+
+    static func compile(_ actions: [NexaDevActionRecord], slots: [String: Int]) -> NexaDevFunctionActionBody? {
+        var instructions: [NexaDevFunctionInstruction] = []
+        instructions.reserveCapacity(actions.count)
+        for action in actions {
+            let fields = action.payload.objectValue ?? [:]
+            let instruction: NexaDevFunctionInstruction
+            switch action.tag {
+            case .letBinding:
+                guard let bindingName = fields["name"]?.stringValue,
+                      let slot = slots[bindingName],
+                      let rawValue = fields["value"],
+                      let value = NexaDevExpressionProgram.compile(rawValue, slots: slots)
+                else { return nil }
+                instruction = .bind(slot, value)
+            case .returnAction:
+                guard let rawValue = fields["value"],
+                      let value = NexaDevExpressionProgram.compile(rawValue, slots: slots)
+                else { return nil }
+                instruction = .returned(value)
+            case .assign:
+                guard let name = fields["name"]?.stringValue, !name.isEmpty,
+                      let rawValue = fields["value"],
+                      let value = NexaDevExpressionProgram.compile(rawValue, slots: slots)
+                else { return nil }
+                instruction = .assign(name, slots[name], value)
+            case .expression:
+                guard let value = NexaDevExpressionProgram.compile(action.payload, slots: slots) else { return nil }
+                instruction = .expression(value)
+            case .ifAction:
+                let thenValue = fields["then_branch"] ?? .array([])
+                guard let rawCondition = fields["condition"],
+                      let condition = NexaDevExpressionProgram.compile(rawCondition, slots: slots),
+                      let thenActions = decodeNexaDevActions(thenValue),
+                      let thenBody = compile(thenActions, slots: slots)
+                else { return nil }
+                let elseBody: NexaDevFunctionActionBody?
+                if let elseValue = fields["else_branch"], case .null = elseValue {
+                    elseBody = nil
+                } else if let elseValue = fields["else_branch"] {
+                    guard let elseActions = decodeNexaDevActions(elseValue),
+                          let compiled = compile(elseActions, slots: slots) else { return nil }
+                    elseBody = compiled
+                } else {
+                    elseBody = nil
+                }
+                instruction = .branch(condition, thenBody, elseBody)
+            case .navigationPush, .navigationBack, .navigationBackWithResult,
+                 .navigationCommand, .nativePropertyAssign, .nativeEventSubscribe,
+                 .networkStatusSubscribe, .collectionMutation, .taskLaunch, .taskCancel,
+                 .withAnimation, .forLoop, .forMap, .whileLoop, .tryCatch,
+                 .breakAction, .continueAction:
+                return nil
+            }
+            instructions.append(instruction)
+        }
+        return NexaDevFunctionActionBody(instructions: instructions)
+    }
+
 }
 
-@MainActor
+private func decodeNexaDevActions(_ value: NexaDevValue) -> [NexaDevActionRecord]? {
+    guard let values = value.arrayValue else { return nil }
+    var actions: [NexaDevActionRecord] = []
+    actions.reserveCapacity(values.count)
+    for value in values {
+        guard let action = NexaDevActionRecord.decode(value) else { return nil }
+        actions.append(action)
+    }
+    return actions
+}
+
 private func collectFunctionActionSlots(_ actions: [Any], slots: inout [String: Int]) -> Bool {
     for raw in actions {
-        guard let action = raw as? [String: Any], let (kind, payload) = action.first else { return false }
+        guard let action = raw as? [String: Any],
+              let (wireKind, payload) = action.first,
+              let kind = NexaDevActionDispatchKind.decode(wireKind)
+        else { return false }
         switch kind {
-        case NexaDevActionKind.letBinding:
+        case .letBinding:
             guard let binding = payload as? [String: Any],
                   let name = binding["name"] as? String, !name.isEmpty,
                   slots[name] == nil
             else { return false }
             slots[name] = slots.count
-        case NexaDevActionKind.ifAction:
+        case .ifAction:
             guard let branch = payload as? [String: Any],
                   collectFunctionActionSlots(branch["then_branch"] as? [Any] ?? [], slots: &slots)
             else { return false }
             if let rawElse = branch["else_branch"] {
                 guard let actions = rawElse as? [Any], collectFunctionActionSlots(actions, slots: &slots) else { return false }
             }
-        default:
+        case .expression, .navigationPush, .navigationBack, .navigationBackWithResult,
+             .navigationCommand, .returnAction, .assign, .nativePropertyAssign,
+             .nativeEventSubscribe, .networkStatusSubscribe, .collectionMutation,
+             .taskLaunch, .taskCancel, .withAnimation, .forLoop, .forMap, .whileLoop,
+             .tryCatch, .breakAction, .continueAction:
+            continue
+        }
+    }
+    return true
+}
+
+private func collectFunctionActionSlots(_ actions: [NexaDevActionRecord], slots: inout [String: Int]) -> Bool {
+    for action in actions {
+        let fields = action.payload.objectValue ?? [:]
+        switch action.tag {
+        case .letBinding:
+            guard let name = fields["name"]?.stringValue, !name.isEmpty, slots[name] == nil else { return false }
+            slots[name] = slots.count
+        case .ifAction:
+            let thenValue = fields["then_branch"] ?? .array([])
+            guard let thenActions = decodeNexaDevActions(thenValue),
+                  collectFunctionActionSlots(thenActions, slots: &slots) else { return false }
+            if let elseValue = fields["else_branch"] {
+                if case .null = elseValue {
+                    continue
+                }
+                guard let elseActions = decodeNexaDevActions(elseValue),
+                      collectFunctionActionSlots(elseActions, slots: &slots) else { return false }
+            }
+        case .expression, .navigationPush, .navigationBack, .navigationBackWithResult,
+             .navigationCommand, .returnAction, .assign, .nativePropertyAssign,
+             .nativeEventSubscribe, .networkStatusSubscribe, .collectionMutation,
+             .taskLaunch, .taskCancel, .withAnimation, .forLoop, .forMap, .whileLoop,
+             .tryCatch, .breakAction, .continueAction:
             continue
         }
     }

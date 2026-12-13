@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Expr, Module, Node};
+use nexa_ir::{Expr, Module, Node, NodeKind};
 
 use crate::generator::{components::render_children, expressions::expression};
 
@@ -18,10 +18,13 @@ pub(crate) fn render_link(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Link)
+        .swift_primitive
+        .expect("Link primitive must come from its shared component contract");
     out.line_at(
         depth,
         format_args!(
-            "NexaLinkPrimitive(destination: URL(string: {})) {{",
+            "{primitive}(destination: URL(string: {})) {{",
             expression(url)
         ),
     );

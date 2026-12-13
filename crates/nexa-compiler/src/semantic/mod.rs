@@ -2163,11 +2163,14 @@ fn lower_with_warnings_in_mode(
             })
         })
         .collect();
-    let global_states = states
+    let global_states: Vec<_> = states
         .iter()
         .filter(|state| global_names.contains(&state.name) || state.name.contains("::"))
         .cloned()
         .collect();
+    if !test_suite.tests.is_empty() {
+        test_suite.globals.clone_from(&global_states);
+    }
     states.retain(|state| !global_names.contains(&state.name) && !state.name.contains("::"));
     let mut module = Module {
         app_name: app.name,

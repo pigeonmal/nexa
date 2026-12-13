@@ -1,5 +1,5 @@
 use nexa_codegen::SourceWriter;
-use nexa_ir::{Expr, NumberExpression, TextStyle};
+use nexa_ir::{Expr, NodeKind, NumberExpression, TextStyle};
 
 use crate::generator::{
     colors,
@@ -93,9 +93,12 @@ pub(crate) fn render_with_catalog(
             format_args!("NexaTextRevealPrimitive(text = {}", text_expression(value)),
         );
     } else {
+        let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Text)
+            .kotlin_primitive
+            .expect("Text primitive must come from its shared component contract");
         out.text_at(
             depth,
-            format_args!("NexaTextPrimitive(text = {}", text_expression(value)),
+            format_args!("{primitive}(text = {}", text_expression(value)),
         );
     }
     if let Some(color) = style.color.as_ref() {

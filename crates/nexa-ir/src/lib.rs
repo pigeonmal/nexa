@@ -1634,6 +1634,77 @@ pub enum Node {
     },
 }
 
+impl Node {
+    /// Return the canonical shared UI semantics kind for this IR node.
+    /// Keeping this mapping exhaustive makes every new node participate in
+    /// component contract generation for both AOT backends and DevRuntime.
+    pub const fn kind(&self) -> NodeKind {
+        match self {
+            Self::ViewInsets { .. } => NodeKind::ViewInsets,
+            Self::SafeAreaInset { .. } => NodeKind::SafeAreaInset,
+            Self::ScrollHeader { .. } => NodeKind::ScrollHeader,
+            Self::Appearance { .. } => NodeKind::Appearance,
+            Self::StatusBar { .. } => NodeKind::StatusBar,
+            Self::Direction { .. } => NodeKind::Direction,
+            Self::OnAppear { .. } => NodeKind::OnAppear,
+            Self::OnDisappear { .. } => NodeKind::OnDisappear,
+            Self::OnFocus { .. } => NodeKind::OnFocus,
+            Self::OnBlur { .. } => NodeKind::OnBlur,
+            Self::NavigationTitle(_) => NodeKind::NavigationTitle,
+            Self::SharedTransition { .. } => NodeKind::SharedTransition,
+            Self::OnActive { .. } => NodeKind::OnActive,
+            Self::OnInactive { .. } => NodeKind::OnInactive,
+            Self::OnBackground { .. } => NodeKind::OnBackground,
+            Self::Layout { .. } => NodeKind::Layout,
+            Self::ScrollView { .. } => NodeKind::ScrollView,
+            Self::Form { .. } => NodeKind::Form,
+            Self::FormSection { .. } => NodeKind::FormSection,
+            Self::Text { .. } => NodeKind::Text,
+            Self::ContentUnavailable { .. } => NodeKind::ContentUnavailable,
+            Self::Spacer { .. } => NodeKind::Spacer,
+            Self::Divider { .. } => NodeKind::Divider,
+            Self::Shape { .. } => NodeKind::Shape,
+            Self::Canvas { .. } => NodeKind::Canvas,
+            Self::Button { .. } => NodeKind::Button,
+            Self::TextInput { .. } => NodeKind::TextInput,
+            Self::Switch { .. } => NodeKind::Switch,
+            Self::Slider { .. } => NodeKind::Slider,
+            Self::ProgressBar { .. } => NodeKind::ProgressBar,
+            Self::ProgressRing { .. } => NodeKind::ProgressRing,
+            Self::SegmentedControl { .. } => NodeKind::SegmentedControl,
+            Self::Picker { .. } => NodeKind::Picker,
+            Self::PickerDate { .. } => NodeKind::PickerDate,
+            Self::Image { .. } => NodeKind::Image,
+            Self::SystemIcon { .. } => NodeKind::SystemIcon,
+            Self::FontIcon { .. } => NodeKind::FontIcon,
+            Self::Icon { .. } => NodeKind::Icon,
+            Self::LinearGradient { .. } => NodeKind::LinearGradient,
+            Self::Pressable { .. } => NodeKind::Pressable,
+            Self::NavigationStack { .. } => NodeKind::NavigationStack,
+            Self::NavigationSplitView { .. } => NodeKind::NavigationSplitView,
+            Self::NavigationLink { .. } => NodeKind::NavigationLink,
+            Self::Link { .. } => NodeKind::Link,
+            Self::Accessibility { .. } => NodeKind::Accessibility,
+            Self::KeyboardAware { .. } => NodeKind::KeyboardAware,
+            Self::BottomSheet { .. } => NodeKind::BottomSheet,
+            Self::Dialog { .. } => NodeKind::Dialog,
+            Self::ConfirmationDialog { .. } => NodeKind::ConfirmationDialog,
+            Self::RefreshControl { .. } => NodeKind::RefreshControl,
+            Self::AppBottomBar { .. } => NodeKind::AppBottomBar,
+            Self::PagePager { .. } => NodeKind::PagePager,
+            Self::Toolbar { .. } => NodeKind::Toolbar,
+            Self::ForEach { .. } => NodeKind::ForEach,
+            Self::FastList { .. } => NodeKind::FastList,
+            Self::If { .. } => NodeKind::If,
+            Self::When { .. } => NodeKind::When,
+            Self::SelectionScope { .. } => NodeKind::SelectionScope,
+            Self::Content => NodeKind::Content,
+            Self::ComponentCall { .. } => NodeKind::ComponentCall,
+            Self::NativeComponentCall { .. } => NodeKind::NativeComponentCall,
+        }
+    }
+}
+
 /// Dimensions whose typed expressions can be read in native measurement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShapeMeasurement {

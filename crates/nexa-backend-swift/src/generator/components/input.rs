@@ -1,7 +1,7 @@
 use nexa_codegen::SourceWriter;
 use nexa_ir::{
-    Action, AutofillType, Capitalization, ColorExpression, Expr, KeyboardType, ReturnKeyType,
-    TextInputChange, TextInputFont,
+    Action, AutofillType, Capitalization, ColorExpression, Expr, KeyboardType, NodeKind,
+    ReturnKeyType, TextInputChange, TextInputFont,
 };
 
 use nexa_codegen::names::state_name;
@@ -42,6 +42,9 @@ pub(crate) struct TextInputProps<'a> {
 }
 
 pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &mut SourceWriter) {
+    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::TextInput)
+        .swift_primitive
+        .expect("TextInput primitive must come from its shared component contract");
     let TextInputProps {
         state,
         placeholder,
@@ -122,7 +125,7 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
     );
     indent(out, depth);
     out.push_str(&format!(
-        "NexaTextInputPrimitive(text: ${}, placeholder: {placeholder}, secure: {secure}, multiline: {multiline}, searchable: {searchable}, maxLength: {max_length}, fontSize: {font_size}, fontFamily: {font_family}, fontRelativeTo: {font_relative_to}, fontDefaultSize: {default_font_size}, textColor: {text_color}, placeholderColor: {placeholder_color}, clearable: {clearable}, minLines: {min_lines}, maxLines: {max_lines}, keyboard: {keyboard}, returnKey: {return_key}, autofill: {autofill}, autocorrect: {autocorrect}, capitalization: {capitalization}, initialFocus: {initial_focus}, componentRef: {component_ref}", state_name(state)
+        "{primitive}(text: ${}, placeholder: {placeholder}, secure: {secure}, multiline: {multiline}, searchable: {searchable}, maxLength: {max_length}, fontSize: {font_size}, fontFamily: {font_family}, fontRelativeTo: {font_relative_to}, fontDefaultSize: {default_font_size}, textColor: {text_color}, placeholderColor: {placeholder_color}, clearable: {clearable}, minLines: {min_lines}, maxLines: {max_lines}, keyboard: {keyboard}, returnKey: {return_key}, autofill: {autofill}, autocorrect: {autocorrect}, capitalization: {capitalization}, initialFocus: {initial_focus}, componentRef: {component_ref}", state_name(state)
     ));
     if let Some(actions) = on_focus {
         out.push_str(", onFocusAction: {\n");

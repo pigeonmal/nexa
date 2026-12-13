@@ -60,6 +60,9 @@ pub(crate) fn render_link(
     );
     match presentation {
         nexa_ir::NavigationPresentation::Card => {
+            let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationLink)
+                .swift_primitive
+                .expect("NavigationLink primitive must come from its shared component contract");
             let link_depth = if let Some(key) = source_key {
                 out.line_at(
                     depth,
@@ -75,7 +78,7 @@ pub(crate) fn render_link(
             let is_disclosure_label = matches!(children, [Node::Text { .. }]);
             out.line_at(
                 link_depth,
-                format_args!("NexaNavigationLinkPrimitive(enabled: {enabled}, isDisclosureLabel: {is_disclosure_label}, onClick: {{ nexaNavigationPath.wrappedValue.append({route}) }}) {{"),
+                format_args!("{primitive}(enabled: {enabled}, isDisclosureLabel: {is_disclosure_label}, onClick: {{ nexaNavigationPath.wrappedValue.append({route}) }}) {{"),
             );
             render_children(children, scope.module, scope.features, link_depth + 1, out);
             out.push('\n');
@@ -161,10 +164,13 @@ pub(crate) fn render_navigation_stack(
     } = title;
     let app_appearance_mode = super::appearance::module_mode(module, root);
     if let Some(appearance_mode) = &app_appearance_mode {
+        let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::Appearance)
+            .swift_primitive
+            .expect("Appearance primitive must come from its shared component contract");
         out.line_at(
             depth,
             format_args!(
-                "NexaAppearancePrimitive(mode: {}) {{",
+                "{primitive}(mode: {}) {{",
                 expression(appearance_mode)
             ),
         );

@@ -116,8 +116,8 @@ pub enum ServerMessage {
         module: Box<nexa_dev_ir::DevProgram>,
     },
     #[serde(skip)]
-    Patch {
-        patch: Box<DevDelta>,
+    Delta {
+        delta: Box<DevDelta>,
     },
     Diagnostics {
         diagnostics: Vec<Diagnostic>,

@@ -22,9 +22,6 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 // nexa-codegen: NexaFastListSwipePrimitive
-internal val LocalNexaFastListSwipePagerLock =
-    androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.runtime.MutableState<Boolean>?> { null }
-
 internal enum class NexaFastListSwipeEdge { Leading, Trailing }
 
 private enum class NexaFastListSwipePosition { Closed, Open, FullSwipe }
