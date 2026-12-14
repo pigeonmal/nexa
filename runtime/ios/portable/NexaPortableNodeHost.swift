@@ -27,7 +27,18 @@ struct NexaPortableNodeHost: View {
     var body: some View {
         switch node {
         case let .text(_, source):
-            NexaPortableNativePrimitives.text(text(for: source))
+            switch source {
+            case let .extraction(extraction, fallback):
+                NexaPortableExtractionReader(
+                    bindings: bindings,
+                    source: extraction,
+                    rowIndex: rowIndex
+                ) { value in
+                    NexaPortableNativePrimitives.text(nexaPortableFormat(value, fallback: fallback))
+                }
+            case .constant, .binding:
+                NexaPortableNativePrimitives.text(text(for: source))
+            }
         case let .image(_, resourceKey, byteLength, sha256, fill, accessibilityDescription):
             NexaPortableImageHost(
                 resourceURL: resourceResolver?.url(
@@ -51,8 +62,21 @@ struct NexaPortableNodeHost: View {
                 }
             }
         case let .button(_, title, functionID):
-            NexaPortableNativePrimitives.button(text(for: title)) {
-                dispatch(functionID, node.id)
+            switch title {
+            case let .extraction(extraction, fallback):
+                NexaPortableExtractionReader(
+                    bindings: bindings,
+                    source: extraction,
+                    rowIndex: rowIndex
+                ) { value in
+                    NexaPortableNativePrimitives.button(nexaPortableFormat(value, fallback: fallback)) {
+                        dispatch(functionID, node.id)
+                    }
+                }
+            case .constant, .binding:
+                NexaPortableNativePrimitives.button(text(for: title)) {
+                    dispatch(functionID, node.id)
+                }
             }
         case let .stack(_, children):
             NexaPortableNativePrimitives.stack {
@@ -66,15 +90,42 @@ struct NexaPortableNodeHost: View {
             }
         case let .navigate(_, title, destination):
             NavigationLink(value: destination) {
-                NexaPortableNativePrimitives.text(text(for: title))
+                switch title {
+                case let .extraction(extraction, fallback):
+                    NexaPortableExtractionReader(
+                        bindings: bindings,
+                        source: extraction,
+                        rowIndex: rowIndex
+                    ) { value in
+                        NexaPortableNativePrimitives.text(nexaPortableFormat(value, fallback: fallback))
+                    }
+                case .constant, .binding:
+                    NexaPortableNativePrimitives.text(text(for: title))
+                }
             }
         case let .virtualizedCount(_, count, rowTemplate):
-            NexaPortableFastList(
-                count: currentCount(for: count),
-                rowTemplate: rowTemplate,
-                bindings: bindings,
-                dispatch: dispatch
-            )
+            switch count {
+            case let .extraction(extraction, _):
+                NexaPortableExtractionReader(
+                    bindings: bindings,
+                    source: extraction,
+                    rowIndex: rowIndex
+                ) { value in
+                    NexaPortableFastList(
+                        count: count.resolvedCount(currentValue: value),
+                        rowTemplate: rowTemplate,
+                        bindings: bindings,
+                        dispatch: dispatch
+                    )
+                }
+            case .constant, .binding:
+                NexaPortableFastList(
+                    count: currentCount(for: count),
+                    rowTemplate: rowTemplate,
+                    bindings: bindings,
+                    dispatch: dispatch
+                )
+            }
         }
     }
 
@@ -126,8 +177,61 @@ struct NexaPortableNodeHost: View {
     }
 }
 
-private struct NexaPortableImageHost: View {
-    let resourceURL: URL?
+/// Formats one resolved extraction/binding value for a native text control.
+private func nexaPortableFormat(_ value: NexaPortableBindingValue?, fallback: String) -> String {
+    guard let value else { return fallback }
+    switch value {
+    case .null, .bytes, .composite: return fallback
+    case let .bool(value): return value ? "true" : "false"
+    case let .i32(value): return String(value)
+    case let .i64(value): return String(value)
+    case let .f32(value): return value.isFinite ? String(value) : fallback
+    case let .f64(value): return value.isFinite ? String(value) : fallback
+    case let .utf8(value): return value
+    }
+}
+
+/// Observes exactly one state identity's box (when present) and re-renders
+/// only when that box's value changes. The outer store observation is
+/// limited to structural changes (identity added or removed).
+private struct NexaPortableExtractionReader<Content: View>: View {
+    @ObservedObject var bindings: NexaPortableBindingStore
+    let source: NexaPortableExtractionSource
+    let rowIndex: Int?
+    let content: (NexaPortableBindingValue?) -> Content
+
+    init(
+        bindings: NexaPortableBindingStore,
+        source: NexaPortableExtractionSource,
+        rowIndex: Int?,
+        @ViewBuilder content: @escaping (NexaPortableBindingValue?) -> Content
+    ) {
+        self.bindings = bindings
+        self.source = source
+        self.rowIndex = rowIndex
+        self.content = content
+    }
+
+    var body: some View {
+        if let box = bindings.stateBox(for: source, rowIndex: rowIndex) {
+            NexaPortableStateBoxReader(box: box, source: source, content: content)
+        } else {
+            content(nil)
+        }
+    }
+}
+
+private struct NexaPortableStateBoxReader<Content: View>: View {
+    @ObservedObject var box: NexaPortableStateBox
+    let source: NexaPortableExtractionSource
+    let content: (NexaPortableBindingValue?) -> Content
+
+    var body: some View {
+        content(nexaPortableApplyExtraction(box.entry.value, path: source.path) ?? source.fallbackValue)
+    }
+}
+
+private struct NexaPortableImageHost: View {    let resourceURL: URL?
     let fill: Bool
     let accessibilityDescription: String
 

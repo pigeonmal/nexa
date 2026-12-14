@@ -3997,6 +3997,204 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_invalid_delta_leaves_active_generation_program_and_state_usable() {
+        let active = NexaRuntime::new(0);
+        let active_ptr = &active as *const _ as *mut _;
+        let encoded = portable_state_program()
+            .encode()
+            .expect("portable state program");
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_at_revision_v1(
+                    active_ptr,
+                    encoded.as_ptr(),
+                    encoded.len() as u32,
+                    1,
+                    5,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+
+        let mut result = NexaVmResult {
+            value_tag: TAG_NULL,
+            reserved: [0; 3],
+            value: NexaValuePayload { i64_value: 0 },
+        };
+        let mut required = 0;
+        assert_eq!(
+            unsafe {
+                nexa_runtime_invoke_v1(
+                    active_ptr,
+                    7,
+                    &mut result,
+                    ptr::null_mut(),
+                    0,
+                    &mut required,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(unsafe { result.value.i32_value }, 43);
+
+        let before_state = copy_snapshot(active_ptr);
+        let mut before_info = NexaRuntimeSnapshotInfo::default();
+        assert_eq!(
+            unsafe { nexa_runtime_program_snapshot_info_v1(active_ptr, &mut before_info) },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(before_info.generation, 1);
+        assert_eq!(before_info.state_revision, 1);
+        let mut before_revision = u64::MAX;
+        assert_eq!(
+            unsafe { nexa_runtime_program_revision_v1(active_ptr, &mut before_revision) },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(before_revision, 5);
+
+        let delta = |base_revision, next_revision| {
+            let mut delta = ProgramDelta {
+                base_revision,
+                next_revision,
+                functions: ReplaceOrRemove::default(),
+                templates: ReplaceOrRemove::default(),
+                declarations: ReplaceOrRemove::default(),
+                state_schema: StateSchemaDelta::default(),
+                resources: ReplaceOrRemove::default(),
+                required_capabilities: BTreeSet::new(),
+            };
+            delta.functions.replace(
+                FunctionId(7),
+                FunctionBody {
+                    id: FunctionId(7),
+                    registers: vec![RegisterType::I32],
+                    instructions: vec![Instruction::Return { value: None }],
+                },
+            );
+            delta
+        };
+
+        // A delta against a stale base yields no candidate.
+        let stale = delta(4, 5).encode().expect("valid stale NXPD");
+        let mut candidate = ptr::dangling_mut::<NexaRuntime>();
+        assert_eq!(
+            unsafe {
+                nexa_runtime_fork_program_delta_v1(
+                    active_ptr,
+                    stale.as_ptr(),
+                    stale.len() as u32,
+                    1,
+                    &mut candidate,
+                )
+            },
+            NexaFfiStatus::StaleGeneration
+        );
+        assert!(candidate.is_null());
+
+        // A structurally valid delta with an invalid candidate also yields no
+        // candidate.
+        let mut invalid_delta = delta(5, 6);
+        invalid_delta.functions.replace(
+            FunctionId(7),
+            FunctionBody {
+                id: FunctionId(7),
+                registers: vec![RegisterType::ValueType(0)],
+                instructions: vec![Instruction::Return { value: None }],
+            },
+        );
+        let invalid = invalid_delta.encode().expect("structurally valid NXPD");
+        candidate = ptr::dangling_mut::<NexaRuntime>();
+        assert_eq!(
+            unsafe {
+                nexa_runtime_fork_program_delta_v1(
+                    active_ptr,
+                    invalid.as_ptr(),
+                    invalid.len() as u32,
+                    1,
+                    &mut candidate,
+                )
+            },
+            NexaFfiStatus::InvalidProgram
+        );
+        assert!(candidate.is_null());
+
+        // Direct application reports the stale base and commits nothing.
+        assert_eq!(
+            unsafe {
+                nexa_runtime_apply_program_delta_v1(
+                    active_ptr,
+                    stale.as_ptr(),
+                    stale.len() as u32,
+                    1,
+                )
+            },
+            NexaFfiStatus::StaleGeneration
+        );
+
+        assert_eq!(copy_snapshot(active_ptr), before_state, "state untouched");
+        let mut after_info = NexaRuntimeSnapshotInfo::default();
+        assert_eq!(
+            unsafe { nexa_runtime_program_snapshot_info_v1(active_ptr, &mut after_info) },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(after_info.generation, before_info.generation);
+        assert_eq!(after_info.state_revision, before_info.state_revision);
+        assert_eq!(after_info.program_length, before_info.program_length);
+        let mut after_revision = u64::MAX;
+        assert_eq!(
+            unsafe { nexa_runtime_program_revision_v1(active_ptr, &mut after_revision) },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(after_revision, 5);
+
+        // The retained program and state still execute.
+        assert_eq!(
+            unsafe {
+                nexa_runtime_invoke_v1(
+                    active_ptr,
+                    7,
+                    &mut result,
+                    ptr::null_mut(),
+                    0,
+                    &mut required,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(unsafe { result.value.i32_value }, 44);
+
+        // A delta against the retained base still forks a usable candidate.
+        let valid = delta(5, 6).encode().expect("valid NXPD");
+        candidate = ptr::dangling_mut::<NexaRuntime>();
+        assert_eq!(
+            unsafe {
+                nexa_runtime_fork_program_delta_v1(
+                    active_ptr,
+                    valid.as_ptr(),
+                    valid.len() as u32,
+                    1,
+                    &mut candidate,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert!(!candidate.is_null());
+        let mut candidate_info = NexaRuntimeSnapshotInfo::default();
+        assert_eq!(
+            unsafe { nexa_runtime_program_snapshot_info_v1(candidate, &mut candidate_info) },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(candidate_info.generation, 2);
+        let mut candidate_revision = 0;
+        assert_eq!(
+            unsafe { nexa_runtime_program_revision_v1(candidate, &mut candidate_revision) },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(candidate_revision, 6);
+        unsafe { nexa_runtime_destroy_v1(candidate) };
+    }
+
+    #[test]
     fn failed_fork_nulls_candidate_output() {
         let active = NexaRuntime::new(0);
         let invalid_delta = [0xff];

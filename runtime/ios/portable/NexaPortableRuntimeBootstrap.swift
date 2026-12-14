@@ -47,7 +47,8 @@ enum NexaPortableRuntimeBootstrap {
             guard session.state.mountedProgram != nil else {
                 switch session.state.failure {
                 case let .runtime(status)?: return .runtimeFailure(status)
-                case .invalidProgram?, .noPendingLiveActivation?, nil: return .invalidProgram
+                case .invalidProgram?, .nativePreparationFailed?, .noPendingLiveActivation?, nil:
+                    return .invalidProgram
                 }
             }
             return .ready(session)

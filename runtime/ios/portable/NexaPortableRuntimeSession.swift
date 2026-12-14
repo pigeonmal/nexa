@@ -7,7 +7,13 @@ private let nexaPortableMaximumDeltaBytes = 32 * 1024 * 1024
 enum NexaPortableSessionFailure {
     case runtime(NexaFfiStatus)
     case invalidProgram
+    case nativePreparationFailed
     case noPendingLiveActivation
+}
+
+/// Structural problems found while preparing a decoded candidate tree.
+enum NexaPortableMountError: Error {
+    case invalidProgram
 }
 
 struct NexaPortableMountedProgram {
@@ -18,8 +24,9 @@ struct NexaPortableMountedProgram {
     let stateBindings: [UInt32: [NexaPortableBindingKey]]
     /// Full five-level identities observing each canonical entry.
     let stateIdentityBindings: [NexaPortableStateIdentity: [NexaPortableBindingKey]]
-    /// Complete decoded state (per-instance/composite included), mirrored
-    /// into `bindings.stateValues` for SwiftUI observation.
+    /// Complete decoded state (per-instance/composite included) captured when
+    /// this projection was prepared. Live values are observed per identity
+    /// through `bindings`; this array is the consistent snapshot record.
     let stateValues: [NexaPortableStateValue]
 }
 
@@ -46,11 +53,19 @@ enum NexaPortableAsyncDispatchResult {
 @MainActor
 final class NexaPortableRuntimeSession: ObservableObject {
     private var runtime: NexaPortableRuntime
+    private var activeBindings: NexaPortableBindingStore?
     private var pendingLiveActivation: NexaPortablePendingLiveActivation?
     private var asyncTasks: Set<NexaPortableAsyncTaskToken> = []
     private var hostSleepTasks: [NexaPortableAsyncTaskToken: Task<Void, Error>] = [:]
     private var asyncEffectPump: Task<Void, Never>?
     @Published private(set) var state: NexaPortableRuntimeSessionState
+
+    /// Test/host hook run after a candidate has been fully decoded and its
+    /// native projection built, immediately before the atomic swap. A throw
+    /// exercises the explicit rollback path: the candidate is discarded and
+    /// the active runtime, mounted tree, and state remain untouched.
+    /// Production hosts leave this nil.
+    var mountPreparation: ((NexaPortableMountedProgram) throws -> Void)?
 
     var hasPendingLiveActivation: Bool { pendingLiveActivation != nil }
 
@@ -283,11 +298,15 @@ final class NexaPortableRuntimeSession: ObservableObject {
 
     /// Re-decodes a consistent snapshot from the active runtime. This is also
     /// the entry point a host can use after another accepted update path.
+    /// Value-only refreshes reuse the same observable store, so unchanged
+    /// identities keep their boxes and only changed entries publish.
     @discardableResult
     func refresh() -> Bool {
         switch runtime.decodedProgramSnapshot() {
         case let .decoded(decoded):
-            let bindings = runtime.makeBindingStore()
+            let bindings = activeBindings.flatMap { $0.isOwned(by: runtime) ? $0 : nil }
+                ?? runtime.makeBindingStore()
+            activeBindings = bindings
             bindings.replaceSnapshot(decoded.initialBindings)
             bindings.replaceStateSnapshot(decoded.stateValues)
             state = NexaPortableRuntimeSessionState(
@@ -367,6 +386,20 @@ final class NexaPortableRuntimeSession: ObservableObject {
             stateValues: decoded.stateValues
         )
 
+        // Validate the decoded native tree and run any host preparation
+        // entirely on the candidate. Nothing below this point mutates the
+        // active session until the final two assignments, so a throw here
+        // (or in the hook) leaves the old handle, tree, and state in place;
+        // the local candidate and its binding store release the fork handle
+        // when this scope exits.
+        do {
+            try Self.validateMount(candidateMount)
+            if let mountPreparation { try mountPreparation(candidateMount) }
+        } catch {
+            publishFailure(.nativePreparationFailed)
+            return false
+        }
+
         // Retain the previous runtime and model as the last-known-good until
         // the caller confirms candidate health or explicitly rolls it back.
         let previousRuntime = runtime
@@ -375,11 +408,42 @@ final class NexaPortableRuntimeSession: ObservableObject {
             lastKnownGoodState: state
         )
         runtime = candidate
+        activeBindings = candidateBindings
         state = NexaPortableRuntimeSessionState(
             mountedProgram: candidateMount,
             failure: nil
         )
         return true
+    }
+
+    /// Checks the structural invariants a decoded native program must satisfy
+    /// before it may replace a mounted tree.
+    static func validateMount(_ mount: NexaPortableMountedProgram) throws {
+        let program = mount.app
+        guard !program.screens.isEmpty,
+              program.screens.contains(where: { $0.id == program.initialScreen }) else {
+            throw NexaPortableMountError.invalidProgram
+        }
+        var screenIDs = Set<UInt64>()
+        for screen in program.screens {
+            guard screenIDs.insert(screen.id).inserted else {
+                throw NexaPortableMountError.invalidProgram
+            }
+            try validateNode(screen.content)
+        }
+    }
+
+    private static func validateNode(_ node: NexaPortableNode) throws {
+        switch node {
+        case .text, .image, .button, .navigate:
+            return
+        case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
+            for child in children { try validateNode(child) }
+        case let .branch(_, _, child):
+            try validateNode(child)
+        case let .virtualizedCount(_, _, rowTemplate):
+            try validateNode(rowTemplate)
+        }
     }
 
     /// Releases the in-memory last-known-good runtime after the host has
@@ -439,6 +503,7 @@ final class NexaPortableRuntimeSession: ObservableObject {
         )
         let candidateRuntime = runtime
         runtime = lastKnownGood
+        activeBindings = restoredBindings
         pendingLiveActivation = nil
         state = NexaPortableRuntimeSessionState(
             mountedProgram: restoredMount,

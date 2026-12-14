@@ -23,6 +23,10 @@ struct NexaPortableProgramDecoderHarness {
             ("resolvesRecordFieldExtraction", resolvesRecordFieldExtraction),
             ("resolvesEnumPayloadExtraction", resolvesEnumPayloadExtractionWithFallback),
             ("resolvesRowIndexedExtraction", resolvesRowIndexedExtraction),
+            ("extractsEveryStepKind", extractsEveryStepKind),
+            ("bindsExtractionPathAtSixtyFourSteps", bindsExtractionPathAtSixtyFourSteps),
+            ("rejectsExtractionPathAboveBound", rejectsExtractionPathAboveBound),
+            ("decodesExtractionWireFixture", decodesExtractionWireFixture),
             ("rejectsExtractionBelowABI6", rejectsExtractionBelowABI6),
         ]
         for (name, check) in checks {
@@ -675,6 +679,121 @@ struct NexaPortableProgramDecoderHarness {
               // extraction the host applies per row.
               nexaPortableApplyExtraction(rowOne.value, path: source.path) == .i32(8) else {
             throw HarnessError.expectation
+        }
+    }
+
+    private static func extractsEveryStepKind() throws {
+        let value = NexaPortableCompositeValue.record(typeID: 4, fields: [
+            .list([
+                .enumValue(
+                    typeID: 9,
+                    variant: 1,
+                    payload: .list([.i32(5), .i32(6), .i32(7)])
+                ),
+            ]),
+        ])
+        let path: [StepFixture] = [.field(0), .index(0), .enumPayload(1), .listLength]
+        let snapshot = try extractionSnapshot(
+            stateValue: .composite(value),
+            path: path,
+            fallbackConstant: nil
+        )
+        let decoded = try NexaPortableProgramDecoder.decode(snapshot)
+        guard case let .text(_, .extraction(source, fallback)) = decoded.app.screens[0].content,
+              fallback == "3",
+              source.path == [.field(0), .index(0), .enumPayload(variant: 1), .listLength],
+              decoded.initialBindings.first?.value == .i32(3) else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func bindsExtractionPathAtSixtyFourSteps() throws {
+        var nested = NexaPortableCompositeValue.i32(7)
+        for _ in 0..<64 {
+            nested = .record(typeID: 1, fields: [nested])
+        }
+        let snapshot = try extractionSnapshot(
+            stateValue: .composite(nested),
+            path: Array(repeating: StepFixture.field(0), count: 64),
+            fallbackConstant: nil
+        )
+        let decoded = try NexaPortableProgramDecoder.decode(snapshot)
+        guard case let .text(_, .extraction(source, fallback)) = decoded.app.screens[0].content,
+              fallback == "7",
+              source.path.count == 64 else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func rejectsExtractionPathAboveBound() throws {
+        let snapshot = try extractionSnapshot(
+            stateValue: .composite(.record(typeID: 1, fields: [.i32(7)])),
+            path: Array(repeating: StepFixture.field(0), count: 65),
+            fallbackConstant: nil
+        )
+        do {
+            _ = try NexaPortableProgramDecoder.decode(snapshot)
+            throw HarnessError.expectation
+        } catch NexaPortableProgramDecodeError.invalidPayload {
+            return
+        }
+    }
+
+    /// Optional committed ABI 6 extraction fixture (Track 1's
+    /// `crates/nexa-compiler/tests/fixtures/portable-extraction-abi6.nxb`).
+    /// Asserts the exact pinned bytes, both binding modes, every step kind,
+    /// the ABI 6 gate, and the native mount subset through the production
+    /// tag-7 reader.
+    private static func decodesExtractionWireFixture() throws {
+        guard let path = CommandLine.arguments.dropFirst().first else { return }
+        let program = try Data(contentsOf: URL(fileURLWithPath: path))
+        let digest = SHA256.hash(data: program).map { String(format: "%02x", $0) }.joined()
+        guard digest == "37970782444481fcad1f1fc58e1bf8eb5b2c6c70ea186e4dfd2e19d94abe6971" else {
+            throw HarnessError.expectation
+        }
+
+        let records = try NexaPortableProgramDecoder.extractionWireRecords(in: program)
+        guard records == [
+            NexaPortableProgramDecoder.ExtractionWireRecord(
+                bindingID: 9,
+                rowIndexed: false,
+                path: [.field(3), .index(7), .listLength, .enumPayload(variant: 2)],
+                fallback: 1
+            ),
+            NexaPortableProgramDecoder.ExtractionWireRecord(
+                bindingID: 9,
+                rowIndexed: true,
+                path: [.enumPayload(variant: 1), .listLength, .index(4), .field(0)],
+                fallback: 0
+            ),
+        ] else {
+            throw HarnessError.expectation
+        }
+
+        // The same bytes must not parse below ABI 6 (aggregate constants and
+        // tag-7 extraction both require it).
+        do {
+            _ = try NexaPortableProgramDecoder.extractionWireRecords(
+                in: program,
+                minimumRuntimeABI: 5
+            )
+            throw HarnessError.expectation
+        } catch NexaPortableProgramDecodeError.unsupportedVersion {
+        }
+
+        // Tag-7 records parse, then the fixture's two-argument Text node is
+        // rejected by the mount subset before any tree is committed.
+        let emptyState = NexaPortableStateSnapshot(generation: 1, stateRevision: 0, values: [])
+        let snapshot = NexaPortableRuntimeSnapshot(
+            generation: 1,
+            stateRevision: 0,
+            program: program,
+            state: emptyState
+        )
+        do {
+            _ = try NexaPortableProgramDecoder.decode(snapshot)
+            throw HarnessError.expectation
+        } catch NexaPortableProgramDecodeError.unsupportedProgramShape("Text node payload") {
         }
     }
 

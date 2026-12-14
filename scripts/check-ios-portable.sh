@@ -118,6 +118,31 @@ xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
   runtime/ios/portable/NexaPortableNode.swift \
   runtime/ios/bindings/tests/NexaPortableProgramDecoderHarness.swift \
   -o "$module_dir/portable-decoder-harness"
-"$module_dir/portable-decoder-harness"
+decoder_fixture_args=()
+if [[ -f crates/nexa-compiler/tests/fixtures/portable-extraction-abi6.nxb ]]; then
+  decoder_fixture_args+=(crates/nexa-compiler/tests/fixtures/portable-extraction-abi6.nxb)
+fi
+# bash 3.2 treats an empty "${array[@]}" expansion as unbound under set -u.
+if [[ ${#decoder_fixture_args[@]} -gt 0 ]]; then
+  "$module_dir/portable-decoder-harness" "${decoder_fixture_args[@]}"
+else
+  "$module_dir/portable-decoder-harness"
+fi
+
+# Per-identity publication: unchanged entries keep their exact observed box,
+# changed entries update only their own box, and structure changes are the
+# only store-level publications.
+xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
+  -sdk "$host_sdk" -I runtime/ios/bindings -target "${host_arch}-apple-macosx14.0" \
+  -L "$target_dir/debug" -lnexa_runtime_ffi \
+  -Xlinker -rpath -Xlinker "$target_dir/debug" \
+  runtime/ios/bindings/NexaPortableAsync.swift \
+  runtime/ios/bindings/NexaPortableRuntime.swift \
+  runtime/ios/bindings/NexaPortableBindingStore.swift \
+  runtime/ios/portable/NexaPortableProgramDecoder.swift \
+  runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/bindings/tests/NexaPortableBindingStoreHarness.swift \
+  -o "$module_dir/portable-binding-store-harness"
+"$module_dir/portable-binding-store-harness"
 
 bash scripts/check-ios-portable-transport.sh

@@ -1,7 +1,18 @@
 package dev.nexa.runtime.portable
 
-import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
+
+/**
+ * Observable box for exactly one full state identity. Compose compositions
+ * that read [value] recompose only when this identity's value changes.
+ */
+internal class NexaPortableStateBox(initial: NexaPortableValue) {
+    var value by mutableStateOf(initial)
+}
 
 /**
  * Compose-visible typed slots updated only after Rust accepts a whole FFI
@@ -9,7 +20,7 @@ import androidx.compose.runtime.mutableStateMapOf
  */
 internal class NexaPortableBindingState : NexaPortableBindingSink {
     private val values = mutableStateMapOf<NexaBindingKey, NexaPortableValue>()
-    private val valuesByIdentity = mutableStateMapOf<NexaVmStateIdentity, NexaPortableValue>()
+    private val valuesByIdentity = mutableStateMapOf<NexaVmStateIdentity, NexaPortableStateBox>()
     private val fingerprintsByIdentity = mutableStateMapOf<NexaVmStateIdentity, ByteArray>()
 
     fun valueFor(key: NexaBindingKey): NexaPortableValue? = values[key]
@@ -19,10 +30,15 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
      * per-instance and composite values that no scalar binding consumes.
      * Entries are retained here instead of being silently dropped.
      */
-    fun valueForIdentity(identity: NexaVmStateIdentity): NexaPortableValue? = valuesByIdentity[identity]
+    fun valueForIdentity(identity: NexaVmStateIdentity): NexaPortableValue? =
+        valuesByIdentity[identity]?.value
+
+    /** Observable box for one identity, retained across unchanged snapshots. */
+    fun boxForIdentity(identity: NexaVmStateIdentity): NexaPortableStateBox? = valuesByIdentity[identity]
 
     /** The complete current identity projection, keyed by full state identity. */
-    fun stateValues(): Map<NexaVmStateIdentity, NexaPortableValue> = valuesByIdentity.toMap()
+    fun stateValues(): Map<NexaVmStateIdentity, NexaPortableValue> =
+        valuesByIdentity.mapValues { entry -> entry.value.value }
 
     /**
      * Resolves the base entry for one extraction source: the row-keyed
@@ -43,11 +59,11 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
         val canonical = valuesByIdentity.entries.firstOrNull { (identity, _) ->
             identity.isCanonical && matches(identity)
         }?.value
-        if (rowIndex == null) return canonical
+        if (rowIndex == null) return canonical?.value
         val wanted = NexaCollectionItemKey.I64(rowIndex.toLong())
         return valuesByIdentity.entries.firstOrNull { (identity, _) ->
             identity.collectionItemKey == wanted && matches(identity)
-        }?.value ?: canonical
+        }?.value?.value ?: canonical?.value
     }
 
     /**
@@ -81,24 +97,48 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
         }
     }
 
-    /** Joins the enclosing tree activation transaction used by the session. */
+    /**
+     * Joins the enclosing tree activation transaction used by the session.
+     * Only changed slots notify their Compose readers: unchanged identities
+     * keep the exact same box object, and the identity map itself is mutated
+     * only when entries are added or removed.
+     */
     internal fun replaceAllInSnapshot(
         updates: List<NexaPortableUpdate>,
         stateEntries: List<NexaVmStateEntry> = emptyList(),
     ) {
-        values.clear()
-        valuesByIdentity.clear()
-        fingerprintsByIdentity.clear()
-        updates.forEach { update -> values[update.key] = update.value }
+        val incomingKeys = updates.mapTo(HashSet()) { update -> update.key }
+        values.keys.filter { key -> key !in incomingKeys }.forEach { key -> values.remove(key) }
+        updates.forEach { update ->
+            if (values[update.key] != update.value) values[update.key] = update.value
+        }
+
+        val incoming = LinkedHashMap<NexaVmStateIdentity, NexaVmStateEntry>()
         stateEntries.forEach { entry ->
-            valuesByIdentity[entry.identity] = entry.value
-            fingerprintsByIdentity[entry.identity] = entry.typeFingerprint
+            if (!incoming.containsKey(entry.identity)) incoming[entry.identity] = entry
+        }
+        valuesByIdentity.keys.filter { identity -> identity !in incoming }.forEach { identity ->
+            valuesByIdentity.remove(identity)
+            fingerprintsByIdentity.remove(identity)
+        }
+        incoming.forEach { (identity, entry) ->
+            val box = valuesByIdentity[identity]
+            if (box == null) {
+                valuesByIdentity[identity] = NexaPortableStateBox(entry.value)
+            } else if (box.value != entry.value) {
+                box.value = entry.value
+            }
+            if (fingerprintsByIdentity[identity]?.contentEquals(entry.typeFingerprint) != true) {
+                fingerprintsByIdentity[identity] = entry.typeFingerprint
+            }
         }
     }
 
     override fun applyBatch(updates: List<NexaPortableUpdate>) {
         Snapshot.withMutableSnapshot {
-            updates.forEach { update -> values[update.key] = update.value }
+            updates.forEach { update ->
+                if (values[update.key] != update.value) values[update.key] = update.value
+            }
         }
     }
 }

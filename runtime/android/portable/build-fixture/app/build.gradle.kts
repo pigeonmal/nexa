@@ -48,3 +48,18 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     testImplementation("junit:junit:4.13.2")
 }
+
+// Optional native parity fixture: the ABI 6 extraction .nxb lives beside the
+// compiler fixtures in the repo. Derive the repo root from the required FFI
+// include property so JVM tests can read the exact committed bytes instead of
+// a duplicated copy.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    providers.gradleProperty("nexaFfiInclude").orNull?.let { includePath ->
+        var repoRoot = file(includePath)
+        repeat(3) { repoRoot = repoRoot.parentFile }
+        systemProperty(
+            "nexa.extractionFixture",
+            File(repoRoot, "crates/nexa-compiler/tests/fixtures/portable-extraction-abi6.nxb").absolutePath,
+        )
+    }
+}

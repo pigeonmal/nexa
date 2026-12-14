@@ -18,6 +18,9 @@ libc = "=0.2.189"
 
 [dev-dependencies]
 nexa-testkit = { path = "../nexa-testkit" }
+nexa-compiler = { path = "../nexa-compiler" }
+nexa-vm = { path = "../nexa-vm" }
+nexa-runtime-ffi = { path = "../nexa-runtime-ffi" }
 tokio = { version = "1", features = ["macros", "rt"] }
 tempfile = "3"
 

@@ -928,7 +928,9 @@ impl VerifiedProgram {
     ) -> Result<VmState, SnapshotCodecError> {
         let active_snapshot = previous.portable_snapshot(active)?;
         let mut schema = Vec::new();
+        let mut declared_fingerprints = std::collections::BTreeMap::new();
         for (identity, fingerprint) in self.state_schema_identities() {
+            declared_fingerprints.insert(identity.state_declaration, fingerprint);
             let initializer = match self.initializers().get(identity) {
                 Some(value) => Some(value_to_portable(value)?),
                 None => None,
@@ -937,6 +939,31 @@ impl VerifiedProgram {
                 identity: identity.clone(),
                 type_fingerprint: fingerprint,
                 initializer,
+            });
+        }
+        // Per-instance entries (mounted instances, collection items) are not
+        // declared in the canonical schema, but they belong to the same state
+        // declaration. Carry them through when the declaration survives with
+        // an unchanged fingerprint; no initializer exists for a non-canonical
+        // instance, so a type change drops the entry and the runtime re-creates
+        // it from the canonical initializer on next mount.
+        let canonical: std::collections::BTreeSet<_> =
+            schema.iter().map(|entry| entry.identity.clone()).collect();
+        for entry in active_snapshot.entries() {
+            if canonical.contains(&entry.identity) {
+                continue;
+            }
+            let Some(fingerprint) = declared_fingerprints.get(&entry.identity.state_declaration)
+            else {
+                continue;
+            };
+            if *fingerprint != entry.type_fingerprint {
+                continue;
+            }
+            schema.push(StateSchemaEntry {
+                identity: entry.identity,
+                type_fingerprint: *fingerprint,
+                initializer: None,
             });
         }
         let prepared = active_snapshot.prepare_reconciliation(&schema)?;
@@ -1116,21 +1143,24 @@ mod tests {
         active.set(identity(0, None), Value::I32(99));
         active.set(identity(7, None), Value::I32(55));
 
-        // Same fingerprint: the canonical slot transfers; the non-canonical
-        // mounted instance is not in the candidate schema and is removed.
+        // Same fingerprint: the canonical slot transfers and the
+        // non-canonical mounted instance of the same declaration survives.
         let same = verified(3);
         let reconciled = same
             .reconcile_state(&previous, &active)
             .expect("reconcile same fingerprint");
         assert_eq!(reconciled.get(&identity(0, None)), Some(&Value::I32(99)));
-        assert_eq!(reconciled.get(&identity(7, None)), None);
+        assert_eq!(reconciled.get(&identity(7, None)), Some(&Value::I32(55)));
 
-        // Changed fingerprint: the slot resets to its declared initializer.
+        // Changed fingerprint: the canonical slot resets to its declared
+        // initializer and the mounted instance (no initializer of its own) is
+        // dropped so the runtime re-creates it on next mount.
         let changed = verified(4);
         let reset = changed
             .reconcile_state(&previous, &active)
             .expect("reconcile changed fingerprint");
         assert_eq!(reset.get(&identity(0, None)), Some(&Value::I32(7)));
+        assert_eq!(reset.get(&identity(7, None)), None);
     }
 
     fn nested_list(lists: usize, leaf: Value) -> Value {

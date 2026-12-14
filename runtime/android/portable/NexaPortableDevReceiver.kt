@@ -81,9 +81,21 @@ internal class NexaPortableDevReceiver(
 
     suspend fun receive(encodedFrame: ByteArray): NexaPortableReceiverResult =
         operationMutex.withLock {
-            val frame = try {
-                NexaPortableWireFrame.decode(encodedFrame)
-            } catch (_: IllegalArgumentException) {
+            receiveLocked(encodedFrame)
+        }
+
+    /**
+     * Network-free entry: accepts exactly one NXPD ProgramDelta frame and
+     * stages its candidate. The socket owner may call this directly for
+     * tests or local replay without any connection state.
+     */
+    suspend fun receiveDeltaFrame(encodedFrame: ByteArray): NexaPortableReceiverResult =
+        operationMutex.withLock {
+            val frame = decodeFrame(encodedFrame)
+                ?: return@withLock NexaPortableReceiverResult.Rejected(
+                    NexaPortableReceiverRejection.MALFORMED_FRAME,
+                )
+            if (frame !is NexaPortableWireFrame.Delta) {
                 return@withLock NexaPortableReceiverResult.Rejected(
                     NexaPortableReceiverRejection.MALFORMED_FRAME,
                 )
@@ -93,11 +105,30 @@ internal class NexaPortableDevReceiver(
                     NexaPortableReceiverRejection.CANDIDATE_PENDING,
                 )
             }
-            when (frame) {
-                is NexaPortableWireFrame.Baseline -> stageBaselineLocked(frame)
-                is NexaPortableWireFrame.Delta -> stageDeltaLocked(frame)
-            }
+            stageDeltaLocked(frame)
         }
+
+    private suspend fun receiveLocked(encodedFrame: ByteArray): NexaPortableReceiverResult {
+        val frame = decodeFrame(encodedFrame)
+            ?: return NexaPortableReceiverResult.Rejected(
+                NexaPortableReceiverRejection.MALFORMED_FRAME,
+            )
+        if (pendingCandidateKind != null) {
+            return NexaPortableReceiverResult.Rejected(
+                NexaPortableReceiverRejection.CANDIDATE_PENDING,
+            )
+        }
+        return when (frame) {
+            is NexaPortableWireFrame.Baseline -> stageBaselineLocked(frame)
+            is NexaPortableWireFrame.Delta -> stageDeltaLocked(frame)
+        }
+    }
+
+    private fun decodeFrame(encodedFrame: ByteArray): NexaPortableWireFrame? = try {
+        NexaPortableWireFrame.decode(encodedFrame)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 
     suspend fun confirmPendingCandidate(): NexaPortableReceiverResult =
         operationMutex.withLock { confirmPendingLocked(expectedKind = null) }
@@ -191,12 +222,17 @@ internal class NexaPortableDevReceiver(
 
         return when (val candidate = confirmedSession.forkLiveCandidate(delta.encoded)) {
             is NexaPortableSessionOpenResult.Ready -> {
-                withContext(NonCancellable) {
-                    publishState {
-                        presentedSession = candidate.session
-                        pendingRevision = delta.nextRevision
-                        pendingCandidateKind = NexaPortableCandidateKind.LIVE_DELTA
+                try {
+                    withContext(NonCancellable) {
+                        publishState {
+                            presentedSession = candidate.session
+                            pendingRevision = delta.nextRevision
+                            pendingCandidateKind = NexaPortableCandidateKind.LIVE_DELTA
+                        }
                     }
+                } catch (failure: Throwable) {
+                    withContext(NonCancellable) { candidate.session.close() }
+                    throw failure
                 }
                 NexaPortableReceiverResult.LiveDeltaPending(
                     baseRevision = delta.baseRevision,

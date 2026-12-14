@@ -1503,6 +1503,33 @@ const IOS_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Opt-in portable Dev socket/receiver sources. Generated Dev hosts stage
+/// these alongside the shared portable runtime so a host can negotiate
+/// `program_delta_v1`, mount an NXPF baseline, and apply NXPD deltas. The
+/// generated Dev IR root remains the default selection.
+const IOS_PORTABLE_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
+    (
+        "NexaPortableDevBaselineSlot.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableDevBaselineSlot.swift"),
+    ),
+    (
+        "NexaPortableDevProgramFrame.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableDevProgramFrame.swift"),
+    ),
+    (
+        "NexaPortableDevProgramReceiver.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableDevProgramReceiver.swift"),
+    ),
+    (
+        "NexaPortableDevConnection.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableDevConnection.swift"),
+    ),
+    (
+        "NexaPortableDevRuntimeRoot.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableDevRuntimeRoot.swift"),
+    ),
+];
+
 const ANDROID_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaOTAAppRoot.kt",
@@ -1571,6 +1598,19 @@ const ANDROID_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaAotStateHandoff.kt",
         include_str!("../../../runtime/android/portable/NexaAotStateHandoff.kt"),
+    ),
+];
+
+/// Opt-in portable Dev receiver/connection sources staged with the shared
+/// portable runtime in generated Dev hosts. The Dev IR root remains default.
+const ANDROID_PORTABLE_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
+    (
+        "NexaPortableDevReceiver.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableDevReceiver.kt"),
+    ),
+    (
+        "NexaPortableDevConnection.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableDevConnection.kt"),
     ),
 ];
 
@@ -2167,6 +2207,14 @@ fn generated_unit_names(plan: &ProjectPlan, dev_runtime: bool) -> Vec<String> {
         for (filename, _) in IOS_DEV_RUNTIME_FILES {
             names.push((*filename).to_owned());
         }
+        // Dev hosts also package the shared portable runtime and its typed
+        // NXPF/NXPD receiver; selection still defaults to the Dev IR root.
+        for (filename, _) in IOS_OTA_RUNTIME_FILES
+            .iter()
+            .chain(IOS_PORTABLE_DEV_RUNTIME_FILES)
+        {
+            names.push((*filename).to_owned());
+        }
     }
     names
 }
@@ -2591,13 +2639,29 @@ fn ios_plan(
                 ),
             );
         }
+        // Package the shared portable renderer/FFI adapters and the opt-in
+        // typed Dev receiver next to the Dev IR runtime. The generated app
+        // root still selects the Dev IR root until a host negotiates
+        // `program_delta_v1`.
+        for (filename, content) in IOS_OTA_RUNTIME_FILES
+            .iter()
+            .chain(IOS_PORTABLE_DEV_RUNTIME_FILES)
+        {
+            plan = plan.with_file(format!("{directory}/{filename}"), (*content).to_owned());
+        }
+        // A prior OTA generation may have staged the OTA app root; Dev hosts
+        // keep the Dev IR root and must not leave a second entry point.
+        plan = plan.with_removal(format!("{directory}/NexaOTAAppRoot.swift"));
     } else {
         for (filename, _) in IOS_DEV_RUNTIME_FILES {
             plan = plan.with_removal(format!("{directory}/{filename}"));
         }
+        for (filename, _) in IOS_PORTABLE_DEV_RUNTIME_FILES {
+            plan = plan.with_removal(format!("{directory}/{filename}"));
+        }
         plan = plan.with_removal(format!("{directory}/NexaDevPluginBridge.swift"));
     }
-    if ota_baseline.is_none() {
+    if ota_baseline.is_none() && !dev_runtime {
         for (filename, _) in IOS_OTA_RUNTIME_FILES {
             plan = plan.with_removal(format!("{directory}/{filename}"));
         }
@@ -2901,8 +2965,14 @@ fn generate_android(
             .with_removal(format!(
                 "{ota_cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"
             ));
-        for (filename, _) in ANDROID_OTA_RUNTIME_FILES {
-            plan = plan.with_removal(format!("{portable_source_directory}/{filename}"));
+        if dev_session.is_none() {
+            for (filename, _) in ANDROID_OTA_RUNTIME_FILES {
+                plan = plan.with_removal(format!("{portable_source_directory}/{filename}"));
+            }
+        } else {
+            // Dev hosts stage the shared portable runtime but keep the Dev IR
+            // root, so a leftover OTA entry point is removed explicitly.
+            plan = plan.with_removal(format!("{portable_source_directory}/NexaOTAAppRoot.kt"));
         }
         if !plugins.iter().any(plugins::plugin_has_cpp_sources) {
             plan = plan.with_removal(format!("{ota_cpp_directory}/CMakeLists.txt"));
@@ -3096,6 +3166,7 @@ fn android_plan(
 ) -> Result<ProjectPlan, String> {
     let dev_runtime = dev_session.is_some();
     let source_directory = format!("android/app/src/main/java/{package_path}");
+    let portable_source_directory = "android/app/src/main/java/dev/nexa/runtime/portable";
     let compose_root = match dev_session {
         Some(dev_session) => format!(
             "NexaDevRuntimeRoot(serverURL = \"{}\", sessionToken = \"{}\")",
@@ -3386,6 +3457,25 @@ fn android_plan(
                 dev_runtime_source_with_fonts(filename, content, package, module, font_catalog),
             );
         }
+        // Shared portable renderer/JNI adapters plus the opt-in typed Dev
+        // receiver. `NexaOTAAppRoot.kt` stays OTA-only; the Dev IR root is
+        // still the generated entry point until a host negotiates the typed
+        // transport.
+        for (filename, contents) in ANDROID_OTA_RUNTIME_FILES {
+            if *filename == "NexaOTAAppRoot.kt" {
+                continue;
+            }
+            plan = plan.with_file(
+                format!("{portable_source_directory}/{filename}"),
+                (*contents).to_owned(),
+            );
+        }
+        for (filename, contents) in ANDROID_PORTABLE_DEV_RUNTIME_FILES {
+            plan = plan.with_file(
+                format!("{portable_source_directory}/{filename}"),
+                (*contents).to_owned(),
+            );
+        }
         plan = plan.with_file(
             format!("android/app/src/test/java/{package_path}/NexaDevPatchTest.kt"),
             dev_runtime_source_with_fonts(
@@ -3423,6 +3513,9 @@ fn android_plan(
     } else {
         for (filename, _) in ANDROID_DEV_RUNTIME_FILES {
             plan = plan.with_removal(format!("{source_directory}/{filename}"));
+        }
+        for (filename, _) in ANDROID_PORTABLE_DEV_RUNTIME_FILES {
+            plan = plan.with_removal(format!("{portable_source_directory}/{filename}"));
         }
         plan = plan.with_removal(format!(
             "android/app/src/test/java/{package_path}/NexaDevPatchTest.kt"
@@ -4209,6 +4302,110 @@ mod tests {
                 .expect("regenerated AOT iOS project")
                 .contains("NexaRuntime.xcframework")
         );
+    }
+
+    #[test]
+    fn dev_host_generation_stages_portable_dev_runtime_and_aot_generation_removes_it() {
+        let project = TestProject::new("nexa-dev-portable-staging");
+        let entry = project.write_app(r#"app PortableDev { Text("dev baseline") }"#);
+        std::fs::write(
+            project.join("nexa.config.nx"),
+            "config { android { minSdk: 24 } }\n",
+        )
+        .expect("write DevRuntime minimum SDK config");
+        let output = project.join("generated");
+        crate::generate_dev_project(
+            &entry,
+            "all",
+            &output,
+            "PortableDev",
+            "ws://127.0.0.1:43210",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .expect("generate dev hosts");
+
+        let ios = output.join("ios/PortableDev");
+        let android = output.join("android");
+        let android_source = android.join("app/src/main/java/com/nexa/portabledev");
+        let android_portable = android.join("app/src/main/java/dev/nexa/runtime/portable");
+        for (filename, _) in super::IOS_DEV_RUNTIME_FILES
+            .iter()
+            .chain(super::IOS_OTA_RUNTIME_FILES)
+            .chain(super::IOS_PORTABLE_DEV_RUNTIME_FILES)
+        {
+            assert!(
+                ios.join(filename).is_file(),
+                "Dev iOS host stages {filename}"
+            );
+        }
+        for (filename, _) in super::ANDROID_DEV_RUNTIME_FILES {
+            assert!(
+                android_source.join(filename).is_file(),
+                "Dev Android host stages {filename}"
+            );
+        }
+        for (filename, _) in super::ANDROID_OTA_RUNTIME_FILES {
+            // The OTA entry point is generated only for OTA hosts.
+            if *filename == "NexaOTAAppRoot.kt" {
+                continue;
+            }
+            assert!(
+                android_portable.join(filename).is_file(),
+                "Dev Android host stages shared portable runtime {filename}"
+            );
+        }
+        for (filename, _) in super::ANDROID_PORTABLE_DEV_RUNTIME_FILES {
+            assert!(
+                android_portable.join(filename).is_file(),
+                "Dev Android host stages typed receiver {filename}"
+            );
+        }
+
+        // Packaging does not change selection: the Dev IR root remains the
+        // default until a host negotiates `program_delta_v1`.
+        assert!(
+            std::fs::read_to_string(ios.join("PortableDevApp.swift"))
+                .expect("generated iOS app entry")
+                .contains("NexaDevRuntimeRoot")
+        );
+        assert!(
+            std::fs::read_to_string(android_source.join("MainActivity.kt"))
+                .expect("generated Android activity")
+                .contains("NexaDevRuntimeRoot")
+        );
+        let dev_ios_project =
+            std::fs::read_to_string(output.join("ios/PortableDev.xcodeproj/project.pbxproj"))
+                .expect("generated Dev iOS project");
+        for (filename, _) in super::IOS_PORTABLE_DEV_RUNTIME_FILES {
+            assert!(
+                dev_ios_project.contains(filename),
+                "Dev Xcode project references staged portable dev file {filename}"
+            );
+        }
+
+        crate::generate_project(&entry, "all", &output, "PortableDev")
+            .expect("regenerate AOT hosts");
+        for (filename, _) in super::IOS_PORTABLE_DEV_RUNTIME_FILES {
+            assert!(
+                !ios.join(filename).exists(),
+                "pure AOT output removes staged iOS portable dev file {filename}"
+            );
+        }
+        for (filename, _) in super::ANDROID_PORTABLE_DEV_RUNTIME_FILES {
+            assert!(
+                !android_portable.join(filename).exists(),
+                "pure AOT output removes staged Android portable dev file {filename}"
+            );
+        }
+        let aot_ios_project =
+            std::fs::read_to_string(output.join("ios/PortableDev.xcodeproj/project.pbxproj"))
+                .expect("regenerated AOT iOS project");
+        for (filename, _) in super::IOS_PORTABLE_DEV_RUNTIME_FILES {
+            assert!(
+                !aot_ios_project.contains(filename),
+                "pure AOT Xcode project must not reference portable dev file {filename}"
+            );
+        }
     }
 
     #[test]

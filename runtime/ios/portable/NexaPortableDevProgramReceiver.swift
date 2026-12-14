@@ -65,27 +65,48 @@ final class NexaPortableDevProgramReceiver {
             return false
 
         case let .delta(delta):
-            guard let session, let activeRevision = sessions.activeRevision else {
-                failureMessage = "A portable baseline is required before a program delta."
-                return false
-            }
-            guard activeRevision < UInt64.max else {
-                failureMessage = "Portable patch revision is exhausted."
-                return false
-            }
-            guard session.activateLive(delta: delta) else {
-                failureMessage = "Portable program delta verification or native preparation failed."
-                return false
-            }
-            guard sessions.stageRevision(activeRevision + 1) else {
-                _ = session.rollbackLiveActivation()
-                failureMessage = "A portable update is already awaiting host confirmation."
-                return false
-            }
-            pendingDeltaBaseRevision = activeRevision
-            failureMessage = nil
-            return true
+            return receiveDelta(delta)
         }
+    }
+
+    /// Network-free development entry: accepts exactly one bounded NXPD
+    /// ProgramDelta frame and applies it transactionally to the mounted
+    /// session. The socket owner can call this directly (tests, embedded
+    /// tooling, or a local file replay) without any connection state.
+    @discardableResult
+    func receiveDeltaFrame(_ frame: Data) -> Bool {
+        guard !hasPendingLiveActivation else {
+            failureMessage = "The previous portable update has not been confirmed by the host."
+            return false
+        }
+        guard case let .delta(delta) = try? NexaPortableDevProgramFrameDecoder.decode(frame) else {
+            failureMessage = "Expected a bounded NXPD program delta frame."
+            return false
+        }
+        return receiveDelta(delta)
+    }
+
+    private func receiveDelta(_ delta: Data) -> Bool {
+        guard let session, let activeRevision = sessions.activeRevision else {
+            failureMessage = "A portable baseline is required before a program delta."
+            return false
+        }
+        guard activeRevision < UInt64.max else {
+            failureMessage = "Portable patch revision is exhausted."
+            return false
+        }
+        guard session.activateLive(delta: delta) else {
+            failureMessage = "Portable program delta verification or native preparation failed."
+            return false
+        }
+        guard sessions.stageRevision(activeRevision + 1) else {
+            _ = session.rollbackLiveActivation()
+            failureMessage = "A portable update is already awaiting host confirmation."
+            return false
+        }
+        pendingDeltaBaseRevision = activeRevision
+        failureMessage = nil
+        return true
     }
 
     /// Call after the newly mounted generation has reached the host's render

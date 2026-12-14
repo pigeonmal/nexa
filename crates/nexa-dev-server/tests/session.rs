@@ -288,6 +288,132 @@ fn typed_program_delta_requires_negotiation_and_preserves_sequence_token() {
 }
 
 #[test]
+fn failed_portable_edits_keep_retained_baseline_and_previous_generation_usable() {
+    let server =
+        DevServer::bind([(TargetPlatform::Android, module("initial", "baseline"))]).expect("bind");
+    let portable = nexa_program::PortableProgram::decode(include_bytes!(
+        "../../../runtime/android/portable/build-fixture/app/src/androidTest/assets/portable-counter.nxb"
+    ))
+    .expect("decode portable test baseline");
+    let encoded = portable.encode().expect("encode portable baseline");
+    server
+        .publish_portable_baseline(
+            TargetPlatform::Android,
+            10,
+            portable.clone(),
+            Default::default(),
+        )
+        .expect("install portable baseline");
+    // A rejected baseline replacement must not clear the retained one.
+    let invalid_declarations = std::collections::BTreeMap::from([(
+        nexa_program::DeclarationId(1),
+        nexa_program::Declaration::Template(nexa_program::TemplateId(u32::MAX)),
+    )]);
+    assert!(
+        server
+            .publish_portable_baseline(
+                TargetPlatform::Android,
+                11,
+                portable.clone(),
+                invalid_declarations,
+            )
+            .is_err()
+    );
+
+    let required_capabilities: std::collections::BTreeSet<_> = portable
+        .capabilities
+        .iter()
+        .map(|capability| capability.id)
+        .collect();
+    let delta = |base_revision, next_revision| nexa_program::ProgramDelta {
+        base_revision,
+        next_revision,
+        functions: Default::default(),
+        templates: Default::default(),
+        declarations: Default::default(),
+        state_schema: Default::default(),
+        resources: Default::default(),
+        required_capabilities: required_capabilities.clone(),
+    };
+    let mut typed = connect_with_formats(
+        &server,
+        server.session_token(),
+        TargetPlatform::Android,
+        vec![nexa_dev_protocol::UpdateFormat::ProgramDeltaV1],
+    );
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::Welcome { revision, .. } if revision == "10"
+    ));
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::PortableBaseline { revision: 10, program } if program == encoded
+    ));
+
+    // A source edit that fails compilation only publishes a diagnostic; the
+    // retained generation and baseline stay active.
+    server
+        .publish_diagnostics(
+            TargetPlatform::Android,
+            vec![Diagnostic {
+                severity: Severity::Error,
+                file: "App.nx".to_owned(),
+                line: 3,
+                column: 1,
+                message: "expected `}`".to_owned(),
+            }],
+        )
+        .expect("publish compiler error");
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::Diagnostics { diagnostics } if diagnostics.len() == 1
+    ));
+
+    // A delta against a stale base is rejected without advancing anything.
+    let error = server
+        .publish_program_delta(TargetPlatform::Android, delta(9, 10))
+        .expect_err("stale base must be rejected");
+    assert!(error.contains("BaseMismatch"), "{error}");
+    typed
+        .send(Message::Text(
+            encode_client(&ClientMessage::RequestFullModule)
+                .expect("encode resync")
+                .into(),
+        ))
+        .expect("request retained baseline");
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::PortableBaseline { revision: 10, program } if program == encoded
+    ));
+
+    // The valid delta advances the retained baseline.
+    server
+        .publish_program_delta(TargetPlatform::Android, delta(10, 11))
+        .expect("apply valid delta");
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::ProgramDelta { delta } if delta.base_revision == 10 && delta.next_revision == 11
+    ));
+    // Replaying the old base after commit is also rejected, and the committed
+    // generation remains available for resync.
+    let error = server
+        .publish_program_delta(TargetPlatform::Android, delta(10, 11))
+        .expect_err("replayed base must be rejected");
+    assert!(error.contains("BaseMismatch"), "{error}");
+    typed
+        .send(Message::Text(
+            encode_client(&ClientMessage::RequestFullModule)
+                .expect("encode resync")
+                .into(),
+        ))
+        .expect("request committed baseline");
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::PortableBaseline { revision: 11, program } if program == encoded
+    ));
+}
+
+#[test]
 fn typed_client_without_portable_baseline_is_rejected_before_negotiation() {
     let server =
         DevServer::bind([(TargetPlatform::Ios, module("dev-1", "Dev IR only"))]).expect("bind");

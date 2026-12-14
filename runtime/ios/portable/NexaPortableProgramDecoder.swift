@@ -188,6 +188,47 @@ enum NexaPortableProgramDecoder {
         )
     }
 
+    /// One tag-7 extraction record as parsed by the production template
+    /// decoder. Exposed for native wire-parity harnesses only.
+    struct ExtractionWireRecord: Equatable {
+        let bindingID: UInt32
+        let rowIndexed: Bool
+        let path: [NexaPortableExtractionStep]
+        let fallback: UInt32?
+    }
+
+    /// Test seam: parses the program's constant and template sections with the
+    /// same readers used at mount and returns every tag-7 record.
+    /// `minimumRuntimeABI` overrides the manifest value so the ABI gate can be
+    /// exercised against the exact same bytes without rewriting them.
+    static func extractionWireRecords(
+        in program: Data,
+        minimumRuntimeABI: UInt32? = nil
+    ) throws -> [ExtractionWireRecord] {
+        let sections = try decodeContainer(program)
+        let manifest = try decodeManifest(sections[1], allSections: sections)
+        let abi = minimumRuntimeABI ?? manifest.minimumRuntimeABI
+        guard abi <= 6, manifest.semanticContractVersion == 1 else {
+            throw NexaPortableProgramDecodeError.unsupportedVersion
+        }
+        let templates = try decodeTemplates(sections[4], minimumRuntimeABI: abi)
+        return templates.flatMap { template in
+            template.nodes.flatMap { node in
+                node.arguments.compactMap { argument -> ExtractionWireRecord? in
+                    guard case let .extraction(binding, rowIndexed, path, fallback) = argument else {
+                        return nil
+                    }
+                    return ExtractionWireRecord(
+                        bindingID: binding,
+                        rowIndexed: rowIndexed,
+                        path: path,
+                        fallback: fallback
+                    )
+                }
+            }
+        }
+    }
+
     private struct Manifest {
         let appIdentity: String
         let minimumRuntimeABI: UInt32

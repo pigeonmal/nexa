@@ -18,7 +18,12 @@ enum NexaPortableDevConnectionFixture {
                 delta: rollbackDelta,
                 baselineRevision: 60
             )
-            return "PASS · hello, NXPF/NXPD mounts, ACKs, rollback"
+            try await verifyInjectedMountFailurePreservesLastKnownGood(
+                baselineProgram: baselineProgram,
+                delta: confirmedDelta,
+                baselineRevision: 40
+            )
+            return "PASS · hello, NXPF/NXPD mounts, ACKs, rollback, mount-failure rollback"
         } catch {
             return "FAIL · \(error.localizedDescription)"
         }
@@ -124,6 +129,61 @@ enum NexaPortableDevConnectionFixture {
               connection.receiver.committedRevision == baselineRevision else {
             throw FixtureFailure("rolled-back NXPD candidate was acknowledged or replaced last-known-good")
         }
+    }
+
+    private static func verifyInjectedMountFailurePreservesLastKnownGood(
+        baselineProgram: Data,
+        delta: Data,
+        baselineRevision: UInt64
+    ) async throws {
+        let socket = FixtureSocket()
+        let connection = makeConnection(socket: socket)
+        connection.start()
+        try await socket.waitForSentCount(1)
+        try expectHello(socket.sentMessages[0])
+
+        socket.receive(.string(try welcome(revision: baselineRevision)))
+        socket.receive(.data(baselineFrame(baselineProgram, revision: baselineRevision)))
+        try await waitUntil {
+            connection.receiver.hasPendingLiveActivation
+                && connection.receiver.presentedSession?.state.mountedProgram != nil
+        }
+        guard await connection.confirmMountedCandidate(),
+              let session = connection.receiver.session,
+              let mounted = session.state.mountedProgram else {
+            throw FixtureFailure("mount-failure scenario baseline did not mount")
+        }
+        let generation = mounted.generation
+        let stateValues = mounted.stateValues
+        let observedBoxes = Dictionary(
+            uniqueKeysWithValues: stateValues.compactMap { value -> (NexaPortableStateIdentity, NexaPortableStateBox)? in
+                guard let box = session.state.mountedProgram?.bindings
+                    .stateBox(forIdentity: value.identity) else { return nil }
+                return (value.identity, box)
+            }
+        )
+
+        session.mountPreparation = { _ in throw FixtureFailure("injected native mount failure") }
+        socket.receive(.data(delta))
+        try await waitUntil {
+            connection.receiver.failureMessage != nil
+        }
+        session.mountPreparation = nil
+
+        guard let retained = connection.receiver.session?.state.mountedProgram,
+              !connection.receiver.hasPendingLiveActivation,
+              connection.receiver.committedRevision == baselineRevision,
+              retained.generation == generation,
+              retained.stateValues == stateValues else {
+            throw FixtureFailure("failed mount did not retain the last known good generation, tree, and state")
+        }
+        for value in stateValues {
+            guard retained.bindings.stateBox(forIdentity: value.identity)
+                === observedBoxes[value.identity] else {
+                throw FixtureFailure("failed mount replaced an unchanged per-identity box")
+            }
+        }
+        connection.stop()
     }
 
     private static func makeConnection(socket: FixtureSocket) -> NexaPortableDevConnection {

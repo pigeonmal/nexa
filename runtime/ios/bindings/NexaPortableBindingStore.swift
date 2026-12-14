@@ -90,19 +90,57 @@ struct NexaPortableBindingUpdate {
     }
 }
 
+/// Observable box for exactly one `StateIdentity`. SwiftUI views observe the
+/// box for the identity they render, so a snapshot replace that leaves this
+/// entry unchanged neither replaces the box nor publishes `objectWillChange`.
+@MainActor
+final class NexaPortableStateBox: ObservableObject {
+    let identity: NexaPortableStateIdentity
+    @Published fileprivate(set) var entry: NexaPortableStateValue
+
+    var value: NexaPortableBindingValue { entry.value }
+
+    init(_ entry: NexaPortableStateValue) {
+        identity = entry.identity
+        self.entry = entry
+    }
+}
+
 @MainActor
 final class NexaPortableBindingStore: ObservableObject {
     private let owner: NexaPortableRuntime
     private var runtime: OpaquePointer { owner.bindingHandle }
     @Published private(set) var generation: UInt64
     @Published private(set) var values: [NexaPortableBindingKey: NexaPortableBindingValue] = [:]
+    /// Bumped only when the set of state identities changes (add/remove).
+    /// Value changes publish through the per-identity box instead.
+    @Published private(set) var stateStructureVersion: UInt64 = 0
+    private var stateBoxes: [NexaPortableStateIdentity: NexaPortableStateBox] = [:]
+    private var schema: [NexaPortableBindingKey: NexaPortableBindingType] = [:]
+
     /// Complete decoded VM state by full five-level `StateIdentity`
     /// (app, declaration owner, mounted instance, collection item key,
     /// state declaration), including per-instance and composite entries
-    /// that node bindings cannot yet consume. One assignment per snapshot
-    /// publishes the whole batch to SwiftUI observers.
-    @Published private(set) var stateValues: [NexaPortableStateIdentity: NexaPortableStateValue] = [:]
-    private var schema: [NexaPortableBindingKey: NexaPortableBindingType] = [:]
+    /// that node bindings cannot yet consume. Derived from the per-identity
+    /// boxes; reading this does not subscribe to value changes.
+    var stateValues: [NexaPortableStateIdentity: NexaPortableStateValue] {
+        var result: [NexaPortableStateIdentity: NexaPortableStateValue] = [:]
+        result.reserveCapacity(stateBoxes.count)
+        for (identity, box) in stateBoxes { result[identity] = box.entry }
+        return result
+    }
+
+    /// Complete state in canonical identity order (the NXVS record order),
+    /// for snapshot comparisons and consumers that need a stable sequence.
+    var sortedStateValues: [NexaPortableStateValue] {
+        stateBoxes.values.map(\.entry).sorted { $0.identity.isOrdered(before: $1.identity) }
+    }
+
+    /// Whether this store is the projection of `runtime`'s current handle.
+    /// Used to reuse one observable store across value-only refreshes.
+    func isOwned(by runtime: NexaPortableRuntime) -> Bool {
+        owner === runtime
+    }
 
     init(runtime: NexaPortableRuntime) {
         owner = runtime
@@ -181,7 +219,7 @@ final class NexaPortableBindingStore: ObservableObject {
         for update in updates {
             candidate[update.key] = update.value
         }
-        values = candidate
+        if candidate != values { values = candidate }
         return status
     }
 
@@ -202,29 +240,78 @@ final class NexaPortableBindingStore: ObservableObject {
     }
 
     /// Publishes values decoded from one consistent VM snapshot in one
-    /// observable update. The Rust VM remains the source of truth.
+    /// observable update. The Rust VM remains the source of truth. An
+    /// unchanged projection does not notify observers.
     func seed(_ updates: [NexaPortableBindingUpdate]) {
         var candidate = values
         for update in updates {
             candidate[update.key] = update.value
         }
-        values = candidate
+        if candidate != values { values = candidate }
     }
 
     func value(forIdentity identity: NexaPortableStateIdentity) -> NexaPortableStateValue? {
-        stateValues[identity]
+        stateBoxes[identity]?.entry
+    }
+
+    /// Observable box for one exact identity, or nil when the current
+    /// snapshot does not contain it.
+    func stateBox(forIdentity identity: NexaPortableStateIdentity) -> NexaPortableStateBox? {
+        stateBoxes[identity]
+    }
+
+    /// Resolves the observable box for one extraction source with the same
+    /// canonical/row-keyed matching rules as `stateEntry`.
+    func stateBox(for source: NexaPortableExtractionSource, rowIndex: Int?) -> NexaPortableStateBox? {
+        if let rowIndex, source.rowIndexed {
+            let wanted = NexaPortableCollectionItemKey.i64(Int64(rowIndex))
+            if let box = stateBoxes.values.first(where: {
+                $0.identity.stateID == source.stateID
+                    && $0.identity.declarationOwner == source.owner
+                    && $0.entry.typeFingerprint == source.fingerprint
+                    && $0.identity.collectionItemKey == wanted
+            }) {
+                return box
+            }
+        }
+        return stateBoxes.values.first {
+            $0.identity.stateID == source.stateID
+                && $0.identity.declarationOwner == source.owner
+                && $0.entry.typeFingerprint == source.fingerprint
+                && $0.identity.isCanonical
+        }
     }
 
     /// Publishes one complete decoded state snapshot keyed by full
-    /// identity. Duplicate identities cannot occur in a validated NXVS
+    /// identity. Only changed entries notify their box observers: unchanged
+    /// identities keep the exact same box object, and the store's own
+    /// published structure version changes only when identities are added
+    /// or removed. Duplicate identities cannot occur in a validated NXVS
     /// snapshot; the first entry wins defensively rather than trapping.
     func replaceStateSnapshot(_ entries: [NexaPortableStateValue]) {
-        var candidate: [NexaPortableStateIdentity: NexaPortableStateValue] = [:]
-        candidate.reserveCapacity(entries.count)
-        for entry in entries where candidate[entry.identity] == nil {
-            candidate[entry.identity] = entry
+        var unique: [NexaPortableStateIdentity: NexaPortableStateValue] = [:]
+        unique.reserveCapacity(entries.count)
+        for entry in entries where unique[entry.identity] == nil {
+            unique[entry.identity] = entry
         }
-        stateValues = candidate
+
+        var next: [NexaPortableStateIdentity: NexaPortableStateBox] = [:]
+        next.reserveCapacity(unique.count)
+        var structureChanged = false
+        for (identity, entry) in unique {
+            if let existing = stateBoxes[identity] {
+                // Same identity keeps the same observed object; only its
+                // value publication is updated when the entry really changed.
+                if existing.entry != entry { existing.entry = entry }
+                next[identity] = existing
+            } else {
+                next[identity] = NexaPortableStateBox(entry)
+                structureChanged = true
+            }
+        }
+        if stateBoxes.count != next.count { structureChanged = true }
+        stateBoxes = next
+        if structureChanged { stateStructureVersion &+= 1 }
     }
 
     /// Resolves the base entry for one extraction source: the row-keyed
@@ -237,26 +324,23 @@ final class NexaPortableBindingStore: ObservableObject {
         fingerprint: Data,
         rowIndex: Int?
     ) -> NexaPortableStateValue? {
-        guard let rowIndex else {
-            return stateValues.values.first {
+        if let rowIndex {
+            let wanted = NexaPortableCollectionItemKey.i64(Int64(rowIndex))
+            if let entry = stateBoxes.values.first(where: {
                 $0.identity.stateID == stateID
                     && $0.identity.declarationOwner == owner
-                    && $0.typeFingerprint == fingerprint
-                    && $0.identity.isCanonical
+                    && $0.entry.typeFingerprint == fingerprint
+                    && $0.identity.collectionItemKey == wanted
+            }) {
+                return entry.entry
             }
         }
-        let wanted = NexaPortableCollectionItemKey.i64(Int64(rowIndex))
-        return stateValues.values.first {
+        return stateBoxes.values.first {
             $0.identity.stateID == stateID
                 && $0.identity.declarationOwner == owner
-                && $0.typeFingerprint == fingerprint
-                && $0.identity.collectionItemKey == wanted
-        } ?? stateValues.values.first {
-            $0.identity.stateID == stateID
-                && $0.identity.declarationOwner == owner
-                && $0.typeFingerprint == fingerprint
+                && $0.entry.typeFingerprint == fingerprint
                 && $0.identity.isCanonical
-        }
+        }?.entry
     }
 
     /// Extracts the scalar for one template extraction source from the
@@ -280,14 +364,15 @@ final class NexaPortableBindingStore: ObservableObject {
     }
 
     /// Replaces the observable projection with one complete, consistent VM
-    /// snapshot. Assigning once publishes the batch atomically to SwiftUI.
+    /// snapshot. Assigning once publishes the batch atomically to SwiftUI;
+    /// an unchanged projection does not publish at all.
     func replaceSnapshot(_ updates: [NexaPortableBindingUpdate]) {
         var candidate: [NexaPortableBindingKey: NexaPortableBindingValue] = [:]
         candidate.reserveCapacity(updates.count)
         for update in updates {
             candidate[update.key] = update.value
         }
-        values = candidate
+        if candidate != values { values = candidate }
     }
 }
 

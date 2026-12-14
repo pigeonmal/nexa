@@ -260,8 +260,17 @@ candidate validation. It sends `NXPF` on typed initial connection and resync,
 and advances the retained baseline only after a delta applies and encodes
 successfully. A later Dev IR publication clears that target's portable
 baseline, so a typed client cannot attach to stale bytecode. The CLI watcher
-now compiles and publishes typed baselines/deltas for clients that negotiate
-this format; the current native hosts still do not advertise or apply it.
+compiles and publishes typed baselines/deltas for clients that negotiate this
+format. Generated iOS and Android Dev hosts now stage the portable dev roots
+(`NexaPortableDevRuntimeRoot`, `NexaPortableDevReceiver`/`DevConnection`)
+alongside the Dev IR root; selection remains opt-in per host. Applying one NXPD
+frame is transactional: a candidate runtime is forked, its NXVS v2 snapshot is
+decoded and the native tree prepared off-screen, and the active handle, tree and
+state swap in one UI transaction. Any failure discards the candidate and keeps
+the previous generation, mounted tree and state; the retained last-known-good
+can be explicitly rolled back to. Native binding stores publish per
+`StateIdentity` boxes, so a snapshot replacing one value updates only the boxes
+whose identity or value changed, and unchanged subtrees keep scroll/focus state.
 
 ## C ABI and JNI v1
 

@@ -3541,6 +3541,182 @@ mod tests {
         assert!(program.validate().is_err());
     }
 
+    /// ABI 6 section-4 extraction fixture: both binding modes, every path
+    /// step kind, and a section-2 fallback constant.
+    fn extraction_abi6_fixture() -> PortableProgram {
+        let mut program = sample();
+        program.manifest.minimum_runtime_abi = 6;
+        program.state_schema.slots[0].dependencies = vec![BindingId(9)];
+        program.state_schema.bindings = vec![BindingDescriptor {
+            id: BindingId(9),
+            type_fingerprint: [3; 32],
+            dependencies: vec![StateId(2)],
+        }];
+        program.types_and_constants.constants = vec![Constant::I64(4), Constant::I32(99)];
+        program.functions.clear();
+        program.templates[0].nodes[0].arguments = vec![
+            TypedNodeValue::Extraction {
+                binding: BindingId(9),
+                mode: BindingMode::Canonical,
+                path: vec![
+                    ExtractionStep::Field(3),
+                    ExtractionStep::Index(7),
+                    ExtractionStep::ListLength,
+                    ExtractionStep::EnumPayload(2),
+                ],
+                fallback: Some(1),
+            },
+            TypedNodeValue::Extraction {
+                binding: BindingId(9),
+                mode: BindingMode::RowIndex,
+                path: vec![
+                    ExtractionStep::EnumPayload(1),
+                    ExtractionStep::ListLength,
+                    ExtractionStep::Index(4),
+                    ExtractionStep::Field(0),
+                ],
+                fallback: Some(0),
+            },
+        ];
+        program.templates[0].nodes[0].bindings = vec![BindingId(9)];
+        program
+    }
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        let digits = hex
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .map(|byte| match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => panic!("invalid fixture hex digit"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(digits.len() % 2, 0, "fixture hex has whole bytes");
+        digits
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[0] << 4) | pair[1])
+            .collect()
+    }
+
+    /// Pinned ABI 6 extraction wire bytes. Regenerate with
+    /// `NEXA_UPDATE_SNAPSHOTS=1 cargo test -p nexa-program extraction_abi6`.
+    const EXTRACTION_ABI6_FIXTURE_HEX: &str = "\
+4e584200010000002000000006000000000000008c0200000000000020000000
+01000000b000000000000000c200000000000000080000000200000078010000
+000000001b000000000000000800000003000000980100000000000069000000
+0000000008000000040000000802000000000000740000000000000008000000
+0500000080020000000000000400000000000000080000000600000088020000
+000000000400000000000000080000000800000064656d6f2e61707006000000
+010000000500000002009edd27e579e189ea31d4d7c12671aebb13af1c5fa1c6
+db510a8162bab31092d703004d628b1398f908b58dba4d12cf889d91921e7e80
+3fdd54003778cc5aa38ed1f50400b6274ae8d67baaf4062c3f3d4d4d9681f6cc
+5843d9706486087c2545da7d71350500df3f619804a92fdb4057192dc43dd748
+ea778adc52bc498ce80524c014b811190600df3f619804a92fdb4057192dc43d
+d748ea778adc52bc498ce80524c014b811190000000000000100000001000000
+0302000000030400000000000000026300000000000000000100000002000000
+0100000007070707070707070707070707070707070707070707070707070707
+0707070701000000000100000009000000010000000900000003030303030303
+0303030303030303030303030303030303030303030303030301000000020000
+00000000000000000100000003000000010000000a0000000000000001000000
+0a00000000000000010002000000070900000000010100000004000000010300
+0000020700000003040200000007090000000101000000000400000004010000
+0003020400000001000000000000000001000000090000000000000000000000
+000000000000000000000000";
+
+    #[test]
+    fn extraction_abi6_wire_fixture_is_byte_exact_and_exported() {
+        use std::path::Path;
+
+        let program = extraction_abi6_fixture();
+        let bytes = program.encode().expect("encode extraction fixture");
+        assert_eq!(
+            bytes,
+            decode_hex(EXTRACTION_ABI6_FIXTURE_HEX),
+            "ABI 6 extraction wire bytes changed; update the pinned hex and .nxb fixture (actual hex: {})",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        let decoded = PortableProgram::decode(&bytes).expect("decode extraction fixture");
+        assert_eq!(decoded.templates, program.templates);
+        assert_eq!(decoded.manifest.minimum_runtime_abi, 6);
+        assert_eq!(decoded.encode().expect("re-encode"), bytes);
+
+        // Committed byte fixture shared with native Swift/Kotlin decoder
+        // parity tests. It lives beside the compiler's portable fixtures.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nexa-compiler/tests/fixtures/portable-extraction-abi6.nxb");
+        if std::env::var_os("NEXA_UPDATE_SNAPSHOTS").is_some() {
+            std::fs::create_dir_all(fixture.parent().expect("fixture parent")).unwrap();
+            std::fs::write(&fixture, &bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(&fixture).expect("committed ABI 6 extraction .nxb fixture"),
+            bytes
+        );
+    }
+
+    #[test]
+    fn extraction_bindings_reject_low_abi_and_oversized_paths() {
+        let mut program = extraction_abi6_fixture();
+        program.manifest.minimum_runtime_abi = 5;
+        assert!(matches!(
+            program.encode(),
+            Err(ProgramError::InvalidPayload(
+                "minimum runtime ABI is too low for aggregate constants or payload-enum extraction"
+            ))
+        ));
+
+        // A native host can receive a program whose manifest was produced by
+        // an older compiler; the decoder applies the same ABI gate.
+        let mut bytes = extraction_abi6_fixture().encode().expect("encode fixture");
+        let identity = b"demo.app";
+        let abi_offset = bytes
+            .windows(identity.len())
+            .position(|window| window == identity)
+            .expect("app identity in manifest")
+            + identity.len();
+        bytes[abi_offset..abi_offset + 4].copy_from_slice(&5u32.to_le_bytes());
+        assert!(matches!(
+            PortableProgram::decode(&bytes),
+            Err(ProgramError::InvalidPayload(
+                "minimum runtime ABI is too low for aggregate constants or payload-enum extraction"
+            ))
+        ));
+
+        let mut program = extraction_abi6_fixture();
+        let TypedNodeValue::Extraction { path, .. } =
+            &mut program.templates[0].nodes[0].arguments[0]
+        else {
+            panic!("fixture argument is an extraction");
+        };
+        *path = vec![ExtractionStep::Field(0); MAX_EXTRACTION_PATH_STEPS + 1];
+        assert!(matches!(
+            program.encode(),
+            Err(ProgramError::InvalidPayload("extraction path length"))
+        ));
+
+        // The decoder enforces the same bound before allocating the path.
+        let mut raw = vec![7u8];
+        raw.extend_from_slice(&9u32.to_le_bytes());
+        raw.push(BindingMode::Canonical as u8);
+        raw.push(0);
+        raw.extend_from_slice(&((MAX_EXTRACTION_PATH_STEPS as u32) + 1).to_le_bytes());
+        for _ in 0..=MAX_EXTRACTION_PATH_STEPS {
+            raw.push(1);
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let mut reader = Reader { b: &raw, p: 0 };
+        assert!(matches!(
+            read_node_value(&mut reader),
+            Err(ProgramError::LimitExceeded("extraction path length"))
+        ));
+    }
+
     #[test]
     fn aggregate_constants_roundtrip_and_require_runtime_abi_6() {
         let mut program = sample();

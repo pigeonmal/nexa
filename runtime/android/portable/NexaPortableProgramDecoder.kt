@@ -314,6 +314,51 @@ private class CheckedReader(buffer: ByteBuffer) {
     }
 }
 
+/**
+ * One tag-7 extraction record as parsed by the production template decoder.
+ * Exposed for native wire-parity tests only.
+ */
+internal data class NexaPortableExtractionWireRecord(
+    val bindingId: UInt,
+    val rowIndexed: Boolean,
+    val path: List<NexaPortableExtractionStep>,
+    val fallback: UInt?,
+)
+
+/**
+ * Test seam: parses the constants and template sections with the same readers
+ * used at mount and returns every tag-7 extraction record.
+ * [minimumRuntimeAbi] overrides the manifest value so the ABI gate can be
+ * exercised against the exact same bytes without rewriting them.
+ */
+internal fun probeExtractionWireRecords(
+    programBytes: ByteArray,
+    minimumRuntimeAbi: UInt? = null,
+): List<NexaPortableExtractionWireRecord> {
+    val container = decodeNxbContainer(programBytes)
+    val manifest = decodeManifest(container.section(1))
+    val abi = minimumRuntimeAbi ?: manifest.minimumRuntimeAbi
+    require(abi <= NEXA_PORTABLE_RUNTIME_ABI) { "portable program requires a newer runtime ABI" }
+    require(manifest.semanticContractVersion == 1u) { "unsupported component contract version" }
+    val constants = decodeConstants(container.section(2), abi)
+    val templates = decodeTemplates(container.section(4), constants, abi)
+    return templates.flatMap { template ->
+        template.nodes.flatMap { node ->
+            node.arguments.mapNotNull { argument ->
+                when (argument) {
+                    is NxbTypedValue.ExtractionRef -> NexaPortableExtractionWireRecord(
+                        argument.bindingId,
+                        argument.rowIndexed,
+                        argument.path,
+                        argument.fallback,
+                    )
+                    else -> null
+                }
+            }
+        }
+    }
+}
+
 private fun decodeNxbContainer(bytes: ByteArray): NxbContainer {
     require(bytes.size in NXB_HEADER_BYTES..NXB_MAX_BYTES) { "invalid .nxb size" }
     val input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)

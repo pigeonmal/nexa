@@ -305,10 +305,10 @@ fn ios_dev_single_root_preserves_native_text_alignment() {
     );
 
     let screen_start = renderer
-        .find("private func renderScreen(")
+        .find("private struct NexaDevScreenContentView: View {")
         .expect("find the DevRuntime screen renderer");
     let screen_end = renderer[screen_start..]
-        .find("\n    }\n}")
+        .find("\n    private struct ")
         .map(|offset| screen_start + offset)
         .expect("find the end of the DevRuntime screen renderer");
     let screen_renderer = &renderer[screen_start..screen_end];
@@ -2084,16 +2084,16 @@ fn development_runtime_uses_mount_focus_and_text_input_component_refs() {
     .expect("generate text input dev hosts");
 
     let swift = read_ios_dev_runtime(&output);
-    assert!(swift.contains("let initialFocus = store.evaluate(fields[\"focused\"], locals: locals, scope: scope) as? Bool ?? false"));
+    assert!(swift.contains("let initialFocus = store.evaluate(fields[\"focused\"], locals: locals, scope: scope) as? Bool ?? nexaDevEffectiveBoolDefault(tag, argument: \"focused\") ?? false"));
     assert!(swift.contains("componentRef: componentRef"));
     assert!(!swift.contains("focusBinding"));
     assert!(swift.contains("store.hotRestart(module: module)"));
     assert!(swift.contains("func hotRestart(module: [String: Any])"));
-    assert!(swift.contains("minLines: fields[\"min_lines\"] as? Int"));
-    assert!(swift.contains("maxLines: fields[\"max_lines\"] as? Int"));
+    assert!(swift.contains("minLines: nexaDevWireInt(fields[\"min_lines\"])"));
+    assert!(swift.contains("maxLines: nexaDevWireInt(fields[\"max_lines\"])"));
 
     let kotlin = read_android_dev_runtime(&output);
-    assert!(kotlin.contains("val initialFocus = store.evaluatePresented(fields.opt(\"focused\"), locals, scope) as? Boolean ?: false"));
+    assert!(kotlin.contains("val initialFocus = store.evaluatePresented(fields.opt(\"focused\"), locals, scope) as? Boolean ?: nexaDevEffectiveBoolDefault(NexaDevNodeTag.TEXT_INPUT, \"focused\") ?: false"));
     assert!(kotlin.contains("componentRef = componentRef"));
     assert!(!kotlin.contains("focusedState"));
     assert!(!kotlin.contains("nativeFocus?.value"));

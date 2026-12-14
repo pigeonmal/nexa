@@ -1577,6 +1577,8 @@ This phase immediately improves the existing framework.
 
 At this point, Nexa can ship the improved development experience independently of OTA.
 
+**Phase 5 checkpoint (2026-12-14):** Advanced, not complete. Transactional NXPD application with mount-failure rollback is wired in both native dev roots, per-identity fine-grained publication preserves unaffected subtrees, generated Dev hosts stage the portable dev roots, and deterministic Rust gates measured **8.08 ms** median OTA cold start (release, target 15 ms) and **66 µs** median warm edit cycle (release, target 100 ms), with byte-identical rollback across repeated rejected deltas. Remaining: generated Dev hosts still select the Dev IR root by default, iOS dev linkage of the runtime framework, Android JNI is OTA-only, and the Android emulator save-to-frame p95 (208.5/206.5/155.6 ms) still misses the 100 ms budget due to separately-tracked frame-presentation overhead.
+
 ## Phase 6 — OTA foundation and content updates
 
 **Estimated duration: 4–6 weeks**

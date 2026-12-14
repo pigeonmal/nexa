@@ -1,6 +1,7 @@
 package dev.nexa.runtime.portable
 
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -642,6 +643,297 @@ class NexaPortableProgramDecoderTest {
         bindings.replaceAll(decoded.initialBindings, decoded.stateEntries)
         assertEquals(NexaPortableValue.IntValue(7), bindings.extractedValue(extraction.source, 0))
         assertEquals(NexaPortableValue.IntValue(8), bindings.extractedValue(extraction.source, 1))
+    }
+
+    @Test
+    fun resolvesExtractionPathAcrossEveryStepKind() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        val entry = NexaVmStateEntry(
+            5u,
+            2u,
+            slotFingerprint,
+            NexaPortableValue.RecordValue(
+                4u,
+                listOf(
+                    NexaPortableValue.ListValue(
+                        listOf(
+                            NexaPortableValue.EnumValue(
+                                9u,
+                                1u,
+                                NexaPortableValue.ListValue(
+                                    listOf(
+                                        NexaPortableValue.IntValue(5),
+                                        NexaPortableValue.IntValue(6),
+                                        NexaPortableValue.IntValue(7),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 1 }, listOf(5u))),
+            stateEntries = listOf(entry),
+            minimumRuntimeAbi = 6u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    false,
+                                    listOf(
+                                        StepFixture.Field(0u),
+                                        StepFixture.Index(0u),
+                                        StepFixture.EnumPayload(1u),
+                                        StepFixture.ListLength,
+                                    ),
+                                    null,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val decoded = decodeNexaPortableProgram(snapshot)
+        val text = decoded.app.screens.single().content as NexaPortableNode.TextNode
+        val extraction = text.value as NexaPortableText.Extraction
+        assertEquals("3", extraction.fallback)
+        assertEquals(NexaPortableValue.IntValue(3), decoded.initialBindings.single().value)
+        val bindings = NexaPortableBindingState()
+        bindings.replaceAll(decoded.initialBindings, decoded.stateEntries)
+        assertEquals(NexaPortableValue.IntValue(3), bindings.extractedValue(extraction.source, null))
+    }
+
+    @Test
+    fun rejectsExtractionPathAboveSixtyFourSteps() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 1 }, listOf(5u))),
+            stateEntries = listOf(
+                NexaVmStateEntry(
+                    5u,
+                    2u,
+                    slotFingerprint,
+                    NexaPortableValue.RecordValue(4u, listOf(NexaPortableValue.IntValue(7))),
+                ),
+            ),
+            minimumRuntimeAbi = 6u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    false,
+                                    List(65) { StepFixture.Field(0u) },
+                                    null,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(snapshot) }
+    }
+
+    @Test
+    fun resolvesRowIndexedExtractionAcrossEveryStepKind() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        fun rowValue(count: Int) = NexaPortableValue.RecordValue(
+            4u,
+            listOf(
+                NexaPortableValue.ListValue(
+                    listOf(
+                        NexaPortableValue.EnumValue(
+                            9u,
+                            1u,
+                            NexaPortableValue.ListValue(List(count) { NexaPortableValue.IntValue(it) }),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val canonical = NexaVmStateEntry(5u, 2u, slotFingerprint, rowValue(1))
+        val rowZero = NexaVmStateEntry(
+            5u,
+            2u,
+            slotFingerprint,
+            rowValue(3),
+            mountedInstance = 7uL,
+            collectionItemKey = NexaCollectionItemKey.I64(0L),
+            app = "Demo",
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            integerConstants = listOf(2),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 3 }, listOf(5u))),
+            stateEntries = listOf(canonical, rowZero),
+            minimumRuntimeAbi = 6u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            8,
+                            listOf(TypedValueFixture.ConstantRef(0u)),
+                            listOf(listOf(101L)),
+                        ),
+                        RenderNodeFixture(
+                            101L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    true,
+                                    listOf(
+                                        StepFixture.Field(0u),
+                                        StepFixture.Index(0u),
+                                        StepFixture.EnumPayload(1u),
+                                        StepFixture.ListLength,
+                                    ),
+                                    null,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val decoded = decodeNexaPortableProgram(snapshot)
+        val list = decoded.app.screens.single().content as NexaPortableNode.VirtualizedCountNode
+        val rowText = list.rowTemplate as NexaPortableNode.TextNode
+        val extraction = rowText.value as NexaPortableText.Extraction
+        assertTrue(extraction.source.rowIndexed)
+        val bindings = NexaPortableBindingState()
+        bindings.replaceAll(decoded.initialBindings, decoded.stateEntries)
+        assertEquals(NexaPortableValue.IntValue(3), bindings.extractedValue(extraction.source, 0))
+    }
+
+    @Test
+    fun bindsExtractionPathAtSixtyFourSteps() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        var nested: NexaPortableValue = NexaPortableValue.IntValue(7)
+        repeat(64) { nested = NexaPortableValue.RecordValue(1u, listOf(nested)) }
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 1 }, listOf(5u))),
+            stateEntries = listOf(NexaVmStateEntry(5u, 2u, slotFingerprint, nested)),
+            minimumRuntimeAbi = 6u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    false,
+                                    List(64) { StepFixture.Field(0u) },
+                                    null,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val decoded = decodeNexaPortableProgram(snapshot)
+        val text = decoded.app.screens.single().content as NexaPortableNode.TextNode
+        val extraction = text.value as NexaPortableText.Extraction
+        assertEquals("7", extraction.fallback)
+        assertEquals(64, extraction.source.path.size)
+    }
+
+    @Test
+    fun committedExtractionFixtureParsesBothModesAndEveryStepKind() {
+        val path = System.getProperty("nexa.extractionFixture") ?: return
+        val fixture = File(path)
+        if (!fixture.isFile) return
+        val bytes = fixture.readBytes()
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { byte -> "%02x".format(byte) }
+        assertEquals("37970782444481fcad1f1fc58e1bf8eb5b2c6c70ea186e4dfd2e19d94abe6971", digest)
+
+        assertEquals(
+            listOf(
+                NexaPortableExtractionWireRecord(
+                    bindingId = 9u,
+                    rowIndexed = false,
+                    path = listOf(
+                        NexaPortableExtractionStep.Field(3u),
+                        NexaPortableExtractionStep.Index(7u),
+                        NexaPortableExtractionStep.ListLength,
+                        NexaPortableExtractionStep.EnumPayload(2u),
+                    ),
+                    fallback = 1u,
+                ),
+                NexaPortableExtractionWireRecord(
+                    bindingId = 9u,
+                    rowIndexed = true,
+                    path = listOf(
+                        NexaPortableExtractionStep.EnumPayload(1u),
+                        NexaPortableExtractionStep.ListLength,
+                        NexaPortableExtractionStep.Index(4u),
+                        NexaPortableExtractionStep.Field(0u),
+                    ),
+                    fallback = 0u,
+                ),
+            ),
+            probeExtractionWireRecords(bytes),
+        )
+
+        // The same bytes must not parse below ABI 6.
+        assertThrows(IllegalArgumentException::class.java) {
+            probeExtractionWireRecords(bytes, minimumRuntimeAbi = 5u)
+        }
+
+        // Tag-7 records parse, then the fixture's two-argument Text node is
+        // rejected by the mount subset before any tree is committed.
+        val failure = assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(
+                NexaPortableRuntimeSnapshot(
+                    generation = 1uL,
+                    stateRevision = 0uL,
+                    programBytes = bytes,
+                    state = NexaVmStateSnapshot(1uL, 0uL, emptyList()),
+                ),
+            )
+        }
+        assertEquals("Text requires one value", failure.message)
     }
 
     @Test
