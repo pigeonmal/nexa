@@ -119,6 +119,7 @@ fn ios_custom_fonts_are_copied_into_the_app_bundle_and_registered() {
         &[],
         false,
         false,
+        false,
     )
     .expect("iOS project with custom fonts should render");
     let plist = templates::ios_info_plist_with_orientation_and_fonts(
@@ -161,6 +162,7 @@ fn ios_dev_runtime_sources_use_optimized_debug_compiler_flags() {
         &[],
         false,
         true,
+        false,
     )
     .expect("iOS DevRuntime project should render");
 
@@ -441,6 +443,75 @@ fn normalized_project_config_renders_cronet_defaults_and_round_trips() {
     assert_eq!(cronet.disk_cache_size_mb, Some(64));
 }
 
+#[test]
+fn project_config_validates_and_round_trips_ota_tuf_repository() {
+    let home = nexa_testkit::TempDir::new("nexa-project-ota-tuf");
+    let path = home.path().join("nexa.config.nx");
+    let root_path = home.path().join("ota/root.json");
+    std::fs::create_dir_all(root_path.parent().unwrap()).unwrap();
+    let fixture_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../nexa-updates/tests/data/consistent-snapshots/metadata/1.root.json");
+    std::fs::copy(&fixture_root, &root_path).unwrap();
+    let config_source = r#"config { ota {
+        trustedKeys { release { publicKey: "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c", validFromSequence: 1 } },
+        repository {
+        trustedRoot: "ota/root.json",
+        metadataUrl: "https://updates.example/metadata/",
+        targetsUrl: "https://updates.example/targets/",
+        targetName: "production/mobile.nxota"
+    } } }"#;
+    std::fs::write(&path, config_source).unwrap();
+    let config =
+        ProjectConfig::parse_file(&path, &[], "OTAConfig").expect("valid host-owned TUF settings");
+    let repository = config
+        .ota_repository
+        .as_ref()
+        .expect("resolved TUF repository");
+    assert_eq!(
+        repository.trusted_root_json,
+        std::fs::read(&fixture_root).unwrap()
+    );
+    assert_eq!(repository.metadata_url, "https://updates.example/metadata/");
+    assert_eq!(repository.targets_url, "https://updates.example/targets/");
+    assert_eq!(repository.target_name, "production/mobile.nxota");
+
+    let normalized = config.render();
+    let parsed = nexa_syntax::parse_config(&normalized).expect("normalized OTA config parses");
+    let repository = parsed.ota.unwrap().repository.unwrap();
+    assert_eq!(repository.trusted_root.as_deref(), Some("ota/root.json"));
+    assert_eq!(
+        repository.metadata_url.as_deref(),
+        Some("https://updates.example/metadata/")
+    );
+    assert_eq!(
+        repository.targets_url.as_deref(),
+        Some("https://updates.example/targets/")
+    );
+    assert_eq!(
+        repository.target_name.as_deref(),
+        Some("production/mobile.nxota")
+    );
+
+    for (invalid, message) in [
+        (
+            config_source.replace(
+                "https://updates.example/metadata/",
+                "http://updates.example/metadata/",
+            ),
+            "HTTPS or file",
+        ),
+        (
+            config_source.replace("production/mobile.nxota", "../mobile.nxota"),
+            "relative TUF target path",
+        ),
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        let error = ProjectConfig::parse_file(&path, &[], "OTAConfig")
+            .expect_err("invalid OTA repository configuration must fail closed");
+        assert!(error.contains(message), "unexpected error: {error}");
+    }
+}
+
 mod template_generation {
     use std::fs;
 
@@ -555,6 +626,65 @@ mod template_generation {
     }
 
     #[test]
+    fn ios_static_nexa_runtime_is_linked_but_not_embedded() {
+        let project = ios_project_file(
+            "Demo",
+            false,
+            false,
+            &["NexaGenerated.swift".to_owned()],
+            &[],
+            &[],
+            &[
+                "NexaRuntime.xcframework".to_owned(),
+                "Frameworks/VideoSDK.xcframework".to_owned(),
+            ],
+            &[],
+        )
+        .expect("OTA project with a static runtime and dynamic plugin framework should render");
+
+        let runtime_build_files = pbx_build_files_for_path(&project, "NexaRuntime.xcframework");
+        let plugin_build_files =
+            pbx_build_files_for_path(&project, "Frameworks/VideoSDK.xcframework");
+        assert_eq!(runtime_build_files.len(), 1, "static runtime is link-only");
+        assert_eq!(
+            plugin_build_files.len(),
+            2,
+            "dynamic plugin is linked and embedded"
+        );
+
+        let frameworks_phase = project
+            .lines()
+            .find(|line| line.contains("isa = PBXFrameworksBuildPhase;"))
+            .expect("generated target should have a frameworks phase");
+        assert!(frameworks_phase.contains(&runtime_build_files[0]));
+        assert!(
+            plugin_build_files
+                .iter()
+                .any(|build_file| frameworks_phase.contains(build_file)),
+            "dynamic plugin framework should be linked"
+        );
+
+        let embed_phase = project
+            .lines()
+            .find(|line| line.contains("name = \"Embed Frameworks\""))
+            .expect("dynamic plugin framework should retain an embed phase");
+        assert!(
+            !runtime_build_files
+                .iter()
+                .any(|build_file| embed_phase.contains(build_file)),
+            "the static Nexa runtime must not appear in Embed Frameworks"
+        );
+        assert_eq!(
+            plugin_build_files
+                .iter()
+                .filter(|build_file| embed_phase.contains(*build_file))
+                .count(),
+            1,
+            "the dynamic plugin framework should still have its embed build file"
+        );
+    }
+
+    #[test]
     fn ios_architecture_is_applied_to_debug_and_release() {
         let mut config = ProjectConfig::from_defaults(&[], "Demo").unwrap();
         config.ios_arch = Some(vec!["arm64".to_owned(), "x86_64".to_owned()]);
@@ -653,6 +783,19 @@ mod template_generation {
             .find(&build_needle)
             .expect("expected a build file for the file reference");
         pbx_object_id_on_line(project, build_end)
+    }
+
+    fn pbx_build_files_for_path(project: &str, path: &str) -> Vec<String> {
+        let needle = format!("path = \"{path}\";");
+        let file_end = project
+            .find(&needle)
+            .unwrap_or_else(|| panic!("expected a file reference with `{needle}`"));
+        let file_id = pbx_object_id_on_line(project, file_end);
+        let build_needle = format!("isa = PBXBuildFile; fileRef = {file_id};");
+        project
+            .match_indices(&build_needle)
+            .map(|(position, _)| pbx_object_id_on_line(project, position))
+            .collect()
     }
 
     #[test]
@@ -1712,6 +1855,53 @@ mod template_generation {
         let error = ProjectConfig::parse_file(&path, &[], "Architecture")
             .expect_err("unsupported iOS architecture should fail");
         assert!(error.contains("unsupported iOS architecture"));
+    }
+
+    #[test]
+    fn project_config_validates_and_round_trips_ota_trusted_keys() {
+        let home = nexa_testkit::TempDir::new("nexa-project-ota-trust");
+        let path = home.path().join("nexa.config.nx");
+        fs::write(
+            &path,
+            r#"config { ota {
+                channel: "staging",
+                trustedKeys {
+                    primary {
+                        publicKey: "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+                        validFromSequence: 3,
+                        revokedAtSequence: 12
+                    }
+                }
+            } }"#,
+        )
+        .expect("write OTA config");
+        let config = ProjectConfig::parse_file(&path, &[], "OTAConfig")
+            .expect("valid OTA trust configuration");
+        assert_eq!(config.ota_channel, "staging");
+        assert_eq!(config.ota_trusted_keys.len(), 1);
+        assert_eq!(config.ota_trusted_keys[0].id, "primary");
+        assert_eq!(config.ota_trusted_keys[0].valid_from_sequence, 3);
+        assert_eq!(config.ota_trusted_keys[0].revoked_at_sequence, Some(12));
+
+        let normalized = config.render();
+        let parsed = nexa_syntax::parse_config(&normalized).expect("normalized OTA config parses");
+        let ota = parsed.ota.expect("normalized OTA config is retained");
+        assert_eq!(ota.channel.as_deref(), Some("staging"));
+        assert_eq!(ota.trusted_keys[0].id, "primary");
+        assert_eq!(ota.trusted_keys[0].valid_from_sequence, 3);
+        assert_eq!(ota.trusted_keys[0].revoked_at_sequence, Some(12));
+
+        fs::write(
+            &path,
+            r#"config { ota { trustedKeys { weak {
+                publicKey: "0000000000000000000000000000000000000000000000000000000000000000",
+                validFromSequence: 1
+            } } } }"#,
+        )
+        .expect("write weak OTA key config");
+        let error = ProjectConfig::parse_file(&path, &[], "OTAConfig")
+            .expect_err("weak Ed25519 points must not become host trust roots");
+        assert!(error.contains("weak Ed25519") || error.contains("valid Ed25519"));
     }
 
     fn create_android_icon_set(root: &std::path::Path, name: &str) {

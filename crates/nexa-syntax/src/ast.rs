@@ -249,6 +249,39 @@ pub struct Config {
     pub plugins: Vec<PluginConfigDecl>,
     pub ios: Option<IosConfig>,
     pub android: Option<AndroidConfig>,
+    pub ota: Option<OtaConfig>,
+    pub span: Span,
+}
+
+/// Host-owned OTA channel and release-signing policy.
+#[derive(Clone, Debug)]
+pub struct OtaConfig {
+    pub channel: Option<String>,
+    pub trusted_keys: Vec<OtaTrustedKeyConfig>,
+    pub repository: Option<OtaRepositoryConfig>,
+    pub span: Span,
+}
+
+/// Host-owned TUF repository settings used to stage signed update bundles.
+#[derive(Clone, Debug)]
+pub struct OtaRepositoryConfig {
+    pub trusted_root: Option<String>,
+    pub metadata_url: Option<String>,
+    pub targets_url: Option<String>,
+    pub target_name: Option<String>,
+    pub span: Span,
+}
+
+/// A public Ed25519 key trusted to sign portable update bundles.
+#[derive(Clone, Debug)]
+pub struct OtaTrustedKeyConfig {
+    pub id: String,
+    /// Hex encoded 32-byte Ed25519 public key. The CLI validates the curve
+    /// point before emitting a native host.
+    pub public_key: String,
+    pub valid_from_sequence: u64,
+    /// Exclusive upper sequence bound; `None` means the key is not revoked.
+    pub revoked_at_sequence: Option<u64>,
     pub span: Span,
 }
 

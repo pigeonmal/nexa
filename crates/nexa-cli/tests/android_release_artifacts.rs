@@ -22,7 +22,19 @@ fn android_release_validates_signing_and_reports_only_verified_aabs() {
     let fake_java = fake_bin.join("java");
     fs::write(
         &fake_java,
-        "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$NEXA_ANDROID_KEYSTORE\" \"$NEXA_ANDROID_KEY_ALIAS\" \"$NEXA_ANDROID_STORE_PASSWORD\" \"$NEXA_ANDROID_KEY_PASSWORD\" > \"$NEXA_FAKE_ANDROID_MARKER\"\nif [ \"${NEXA_FAKE_ANDROID_NO_ARTIFACT:-0}\" = 1 ]; then exit 0; fi\nmkdir -p app/build/outputs/bundle/release\nprintf 'signed bundle' > app/build/outputs/bundle/release/app-release.aab\nexit 0\n",
+        r###"#!/bin/sh
+printf '%s|%s|%s|%s' "$NEXA_ANDROID_KEYSTORE" "$NEXA_ANDROID_KEY_ALIAS" "$NEXA_ANDROID_STORE_PASSWORD" "$NEXA_ANDROID_KEY_PASSWORD" > "$NEXA_FAKE_ANDROID_MARKER"
+if [ "${NEXA_FAKE_ANDROID_NO_ARTIFACT:-0}" = 1 ]; then exit 0; fi
+mkdir -p app/build/outputs/bundle/release
+python3 - app/build/outputs/bundle/release/app-release.aab <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr("base/manifest/AndroidManifest.xml", b"test bundle")
+PY
+exit 0
+"###,
     )
     .expect("write fake Java tool");
     let mut permissions = fs::metadata(&fake_java)

@@ -397,6 +397,7 @@ mod tests {
         let enums = vec![EnumDecl {
             name: "LoadState".to_owned(),
             cases: vec!["idle".to_owned(), "ready".to_owned()],
+            case_payloads: Vec::new(),
         }];
         let mut output = SourceWriter::new();
         render_type_codec(&Type::Numeric(NumericType::Int32), &enums, &mut output);

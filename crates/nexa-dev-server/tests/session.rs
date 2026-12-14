@@ -44,6 +44,15 @@ fn module(revision: &str, label: &str) -> DevModule {
 }
 
 fn connect(server: &DevServer, token: &str, target: TargetPlatform) -> WebSocket<TcpStream> {
+    connect_with_formats(server, token, target, vec![])
+}
+
+fn connect_with_formats(
+    server: &DevServer,
+    token: &str,
+    target: TargetPlatform,
+    update_formats: Vec<nexa_dev_protocol::UpdateFormat>,
+) -> WebSocket<TcpStream> {
     let stream = TcpStream::connect(server.address()).expect("connect to loopback dev server");
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -59,6 +68,7 @@ fn connect(server: &DevServer, token: &str, target: TargetPlatform) -> WebSocket
         session_token: token.to_owned(),
         target,
         capabilities: None,
+        update_formats,
     };
     websocket
         .send(Message::Text(
@@ -73,6 +83,28 @@ fn read_server_message(websocket: &mut WebSocket<TcpStream>) -> ServerMessage {
         Message::Text(text) => decode_server(text.as_str()).expect("decode server frame"),
         Message::Binary(bytes) => decode_program_frame(&bytes).expect("decode program frame"),
         message => panic!("unexpected server frame: {message:?}"),
+    }
+}
+
+fn assert_module_update(websocket: &mut WebSocket<TcpStream>, base_revision: &str, revision: &str) {
+    match read_server_message(websocket) {
+        ServerMessage::Delta { delta } => {
+            assert_eq!(delta.base_revision, base_revision);
+            assert_eq!(delta.revision, revision);
+            assert!(
+                !delta.replacements.is_empty() || !delta.removals.is_empty(),
+                "the semantic change must contain a declaration update"
+            );
+        }
+        ServerMessage::FullModule {
+            revision: actual_revision,
+            module,
+        } => {
+            assert_eq!(actual_revision, revision);
+            assert_eq!(module.module.app_name, "Demo");
+            assert_eq!(module.module.body.len(), 1);
+        }
+        message => panic!("expected a module update frame, got {message:?}"),
     }
 }
 
@@ -157,6 +189,294 @@ fn authenticated_client_receives_full_module_and_compiler_diagnostics_keep_last_
 }
 
 #[test]
+fn typed_program_delta_requires_negotiation_and_preserves_sequence_token() {
+    let server =
+        DevServer::bind([(TargetPlatform::Android, module("initial", "baseline"))]).expect("bind");
+    let portable = nexa_program::PortableProgram::decode(include_bytes!(
+        "../../../runtime/android/portable/build-fixture/app/src/androidTest/assets/portable-counter.nxb"
+    )).expect("decode portable test baseline");
+    server
+        .publish_portable_baseline(
+            TargetPlatform::Android,
+            10,
+            portable.clone(),
+            Default::default(),
+        )
+        .expect("install portable baseline");
+    let required_capabilities: std::collections::BTreeSet<_> = portable
+        .capabilities
+        .iter()
+        .map(|capability| capability.id)
+        .collect();
+    let mut legacy = connect(&server, server.session_token(), TargetPlatform::Android);
+    let _ = read_server_message(&mut legacy);
+    let _ = read_server_message(&mut legacy);
+    let empty_delta = || nexa_program::ProgramDelta {
+        base_revision: 10,
+        next_revision: 11,
+        functions: Default::default(),
+        templates: Default::default(),
+        declarations: Default::default(),
+        state_schema: Default::default(),
+        resources: Default::default(),
+        required_capabilities: required_capabilities.clone(),
+    };
+    let error = server
+        .publish_program_delta(TargetPlatform::Android, empty_delta())
+        .expect_err("legacy client must be protected");
+    assert!(error.contains(nexa_dev_protocol::PROGRAM_DELTA_V1));
+    drop(legacy);
+
+    let mut typed = connect_with_formats(
+        &server,
+        server.session_token(),
+        TargetPlatform::Android,
+        vec![nexa_dev_protocol::UpdateFormat::ProgramDeltaV1],
+    );
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::Welcome {
+            revision,
+            update_format: Some(nexa_dev_protocol::UpdateFormat::ProgramDeltaV1),
+            ..
+        } if revision == "10"
+    ));
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::PortableBaseline { revision: 10, program } if program == portable.encode().expect("encode baseline")
+    ));
+    server
+        .publish_program_delta(TargetPlatform::Android, empty_delta())
+        .expect("typed publish");
+    assert!(
+        matches!(read_server_message(&mut typed), ServerMessage::ProgramDelta { delta } if delta.base_revision == 10 && delta.next_revision == 11)
+    );
+    let wrong_base = nexa_program::ProgramDelta {
+        base_revision: 10,
+        next_revision: 11,
+        functions: Default::default(),
+        templates: Default::default(),
+        declarations: Default::default(),
+        state_schema: Default::default(),
+        resources: Default::default(),
+        required_capabilities: required_capabilities.clone(),
+    };
+    assert!(
+        server
+            .publish_program_delta(TargetPlatform::Android, wrong_base)
+            .unwrap_err()
+            .contains("BaseMismatch")
+    );
+
+    typed
+        .send(Message::Text(
+            encode_client(&ClientMessage::RequestFullModule)
+                .expect("encode resync")
+                .into(),
+        ))
+        .expect("request portable resync");
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::PortableBaseline { revision: 11, program } if program == portable.encode().expect("encode resync baseline")
+    ));
+    assert!(
+        server
+            .publish_module(TargetPlatform::Android, module("legacy-2", "must not mix"))
+            .unwrap_err()
+            .contains("ProgramDeltaV1")
+    );
+}
+
+#[test]
+fn typed_client_without_portable_baseline_is_rejected_before_negotiation() {
+    let server =
+        DevServer::bind([(TargetPlatform::Ios, module("dev-1", "Dev IR only"))]).expect("bind");
+    let mut typed = connect_with_formats(
+        &server,
+        server.session_token(),
+        TargetPlatform::Ios,
+        vec![nexa_dev_protocol::UpdateFormat::ProgramDeltaV1],
+    );
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::RebuildRequired { reason } if reason.contains("No portable baseline")
+    ));
+}
+
+#[test]
+fn server_rejects_mixed_update_formats_for_one_target() {
+    let server =
+        DevServer::bind([(TargetPlatform::Android, module("dev-1", "Dev IR"))]).expect("bind");
+    let portable = nexa_program::PortableProgram::decode(include_bytes!(
+        "../../../runtime/android/portable/build-fixture/app/src/androidTest/assets/portable-counter.nxb"
+    ))
+    .expect("decode portable test baseline");
+    server
+        .publish_portable_baseline(TargetPlatform::Android, 10, portable, Default::default())
+        .expect("install portable baseline");
+
+    let mut typed = connect_with_formats(
+        &server,
+        server.session_token(),
+        TargetPlatform::Android,
+        vec![nexa_dev_protocol::UpdateFormat::ProgramDeltaV1],
+    );
+    let _ = read_server_message(&mut typed);
+    let _ = read_server_message(&mut typed);
+    let mut legacy = connect(&server, server.session_token(), TargetPlatform::Android);
+    assert!(matches!(
+        read_server_message(&mut legacy),
+        ServerMessage::RebuildRequired { reason } if reason.contains("Cannot mix Dev IR and ProgramDeltaV1")
+    ));
+}
+
+#[test]
+fn dev_ir_publication_invalidates_retained_portable_baseline() {
+    let server =
+        DevServer::bind([(TargetPlatform::Android, module("dev-1", "Dev IR"))]).expect("bind");
+    let portable = nexa_program::PortableProgram::decode(include_bytes!(
+        "../../../runtime/android/portable/build-fixture/app/src/androidTest/assets/portable-counter.nxb"
+    ))
+    .expect("decode portable test baseline");
+    let invalid_declarations = std::collections::BTreeMap::from([(
+        nexa_program::DeclarationId(1),
+        nexa_program::Declaration::Template(nexa_program::TemplateId(u32::MAX)),
+    )]);
+    assert!(
+        server
+            .publish_portable_baseline(
+                TargetPlatform::Android,
+                10,
+                portable.clone(),
+                invalid_declarations,
+            )
+            .is_err()
+    );
+    server
+        .publish_portable_baseline(TargetPlatform::Android, 10, portable, Default::default())
+        .expect("install portable baseline");
+    let mut legacy = connect(&server, server.session_token(), TargetPlatform::Android);
+    let _ = read_server_message(&mut legacy);
+    assert!(matches!(
+        read_server_message(&mut legacy),
+        ServerMessage::FullModule { revision, .. } if revision == "dev-1"
+    ));
+    server
+        .publish_module(TargetPlatform::Android, module("dev-2", "new Dev IR"))
+        .expect("publish Dev IR update");
+    assert_module_update(&mut legacy, "dev-1", "dev-2");
+    drop(legacy);
+
+    let mut typed = connect_with_formats(
+        &server,
+        server.session_token(),
+        TargetPlatform::Android,
+        vec![nexa_dev_protocol::UpdateFormat::ProgramDeltaV1],
+    );
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::RebuildRequired { reason } if reason.contains("No portable baseline")
+    ));
+}
+
+#[test]
+fn typed_rebuild_signal_closes_session_and_preserves_latest_dev_ir_for_legacy_reconnect() {
+    let server =
+        DevServer::bind([(TargetPlatform::Android, module("dev-1", "old source"))]).expect("bind");
+    let portable = nexa_program::PortableProgram::decode(include_bytes!(
+        "../../../runtime/android/portable/build-fixture/app/src/androidTest/assets/portable-counter.nxb"
+    ))
+    .expect("decode portable test baseline");
+    let required_capabilities: std::collections::BTreeSet<_> = portable
+        .capabilities
+        .iter()
+        .map(|capability| capability.id)
+        .collect();
+    server
+        .publish_portable_baseline(TargetPlatform::Android, 10, portable, Default::default())
+        .expect("install portable baseline");
+
+    let mut typed = connect_with_formats(
+        &server,
+        server.session_token(),
+        TargetPlatform::Android,
+        vec![nexa_dev_protocol::UpdateFormat::ProgramDeltaV1],
+    );
+    let _ = read_server_message(&mut typed);
+    let _ = read_server_message(&mut typed);
+    assert!(
+        server
+            .has_program_delta_client(TargetPlatform::Android)
+            .expect("query typed host")
+    );
+
+    server
+        .retain_dev_module_for_reconnect(TargetPlatform::Android, module("dev-2", "latest source"))
+        .expect("retain latest Dev IR without broadcasting it");
+    typed
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("set short timeout");
+    assert!(
+        typed.read().is_err(),
+        "Dev IR must not mix into typed stream"
+    );
+    typed
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("restore timeout");
+
+    server
+        .publish_program_delta(
+            TargetPlatform::Android,
+            nexa_program::ProgramDelta {
+                base_revision: 10,
+                next_revision: 11,
+                functions: Default::default(),
+                templates: Default::default(),
+                declarations: Default::default(),
+                state_schema: Default::default(),
+                resources: Default::default(),
+                required_capabilities,
+            },
+        )
+        .expect("typed update remains in NXPD format");
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::ProgramDelta { delta } if delta.base_revision == 10 && delta.next_revision == 11
+    ));
+
+    server
+        .require_program_delta_rebuild(
+            TargetPlatform::Android,
+            "portable subset changed; rebuild required",
+        )
+        .expect("request a fresh host");
+    assert!(matches!(
+        read_server_message(&mut typed),
+        ServerMessage::RebuildRequired { reason }
+            if reason.contains("portable subset changed")
+    ));
+    assert!(
+        !server
+            .has_program_delta_client(TargetPlatform::Android)
+            .expect("query after forced disconnect")
+    );
+    drop(typed);
+
+    let mut legacy = connect(&server, server.session_token(), TargetPlatform::Android);
+    assert!(matches!(
+        read_server_message(&mut legacy),
+        ServerMessage::Welcome { revision, update_format: None, .. } if revision == "dev-2"
+    ));
+    assert!(matches!(
+        read_server_message(&mut legacy),
+        ServerMessage::FullModule { revision, module }
+            if revision == "dev-2" && module.module.body.len() == 1
+    ));
+}
+
+#[test]
 fn initial_frame_fence_precedes_the_module_it_guards() {
     let server = DevServer::bind([(TargetPlatform::Ios, module("ios-1", "first ios"))])
         .expect("bind dev server");
@@ -210,13 +530,7 @@ fn unchanged_revisions_skip_empty_patches_and_keep_runtime_base_revision() {
     server
         .publish_module(TargetPlatform::Android, module("android-3", "updated"))
         .expect("publish next semantic change");
-    assert!(matches!(
-        read_server_message(&mut client),
-        ServerMessage::Delta { delta }
-            if delta.base_revision == "android-1"
-                && delta.revision == "android-3"
-                && !delta.replacements.is_empty()
-    ));
+    assert_module_update(&mut client, "android-1", "android-3");
     assert!(matches!(
         read_server_message(&mut client),
         ServerMessage::Reload { revision } if revision == "android-3"
@@ -273,11 +587,7 @@ fn valid_recompilation_replaces_only_the_matching_platform_module() {
     server
         .publish_module(TargetPlatform::Ios, module("ios-2", "updated"))
         .expect("publish iOS module");
-    assert!(matches!(
-        read_server_message(&mut ios),
-        ServerMessage::Delta { delta: patch }
-            if patch.base_revision == "ios-1" && patch.revision == "ios-2"
-    ));
+    assert_module_update(&mut ios, "ios-1", "ios-2");
     assert!(matches!(
         read_server_message(&mut ios),
         ServerMessage::Reload { revision } if revision == "ios-2"
@@ -340,11 +650,7 @@ fn one_encoded_module_update_reaches_multiple_same_platform_runtimes() {
         .expect("publish iOS module");
 
     for client in [&mut first, &mut second] {
-        assert!(matches!(
-            read_server_message(client),
-            ServerMessage::Delta { delta: patch }
-                if patch.base_revision == "ios-1" && patch.revision == "ios-2"
-        ));
+        assert_module_update(client, "ios-1", "ios-2");
         assert!(matches!(
             read_server_message(client),
             ServerMessage::Reload { revision } if revision == "ios-2"
@@ -456,6 +762,7 @@ fn incompatible_host_protocol_or_dev_ir_version_fails_explicitly_with_rebuild_re
             session_token: server.session_token().to_owned(),
             target: TargetPlatform::Ios,
             capabilities: None,
+            update_formats: vec![],
         };
         websocket
             .send(Message::Text(

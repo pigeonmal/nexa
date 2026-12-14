@@ -1,0 +1,11 @@
+[package]
+name = "nexa-ios-portable-delta-fixture"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+nexa-program = { path = "../../../../../crates/nexa-program" }
+nexa-updates = { path = "../../../../../crates/nexa-updates" }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }

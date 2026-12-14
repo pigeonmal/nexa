@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -37,6 +38,314 @@ mod templates;
 pub mod writers;
 
 static NEXT_DEV_MODULE_REVISION: AtomicU64 = AtomicU64::new(1);
+const IOS_OTA_RUNTIME_MINIMUM_OS_VERSION: &str = "15.0";
+
+/// Builds the mode-specific Rust runtime artifact that OTA-generated native
+/// projects link. Project generation remains deterministic and toolchain-free;
+/// the release command calls this only after validating and writing an OTA
+/// host plan.
+pub(crate) fn build_ota_runtime_artifacts(
+    output: &Path,
+    app_name: &str,
+    platform: &str,
+) -> Result<(), String> {
+    if !matches!(platform, "ios" | "android" | "all") {
+        return Err(format!("unsupported OTA runtime platform `{platform}`"));
+    }
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("cannot locate the Nexa workspace for the OTA runtime build")?
+        .to_path_buf();
+    let cargo_target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace.join(path)
+            }
+        }
+        None => workspace.join("target"),
+    };
+
+    if matches!(platform, "android" | "all") {
+        let ndk = android_ndk_path()?;
+        let host_tag = match std::env::consts::OS {
+            "macos" => "darwin-x86_64",
+            "linux" => "linux-x86_64",
+            other => {
+                return Err(format!(
+                    "Android OTA runtime build is unsupported on `{other}`"
+                ));
+            }
+        };
+        let ndk_bin = ndk
+            .join("toolchains/llvm/prebuilt")
+            .join(host_tag)
+            .join("bin");
+        let cpp_root = output.join("android/app/src/main/cpp");
+        for (target, abi, compiler) in [
+            (
+                "aarch64-linux-android",
+                "arm64-v8a",
+                "aarch64-linux-android21-clang",
+            ),
+            (
+                "x86_64-linux-android",
+                "x86_64",
+                "x86_64-linux-android21-clang",
+            ),
+        ] {
+            let linker = ndk_bin.join(compiler);
+            if !linker.is_file() {
+                return Err(format!(
+                    "Android OTA runtime needs the NDK compiler {}; install NDK 28.2.13676358 or set ANDROID_NDK_HOME",
+                    linker.display()
+                ));
+            }
+            let arch_name = target.replace('-', "_");
+            let envs = vec![
+                (
+                    format!("CARGO_TARGET_{}_LINKER", arch_name.to_ascii_uppercase()),
+                    linker.to_string_lossy().into_owned(),
+                ),
+                (
+                    format!("CC_{arch_name}"),
+                    ndk_bin
+                        .join(compiler.replace("21-clang", "24-clang"))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (
+                    format!("AR_{arch_name}"),
+                    ndk_bin.join("llvm-ar").to_string_lossy().into_owned(),
+                ),
+            ];
+            let cc = PathBuf::from(&envs[1].1);
+            if !cc.is_file() {
+                return Err(format!("Android NDK compiler is missing: {}", cc.display()));
+            }
+            let archive = build_runtime_archive(&workspace, &cargo_target_dir, target, &envs)?;
+            let destination = cpp_root
+                .join("nexa-runtime")
+                .join(abi)
+                .join("libnexa_runtime_ffi.a");
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("{}: {error}", parent.display()))?;
+            }
+            fs::copy(&archive, &destination).map_err(|error| {
+                format!(
+                    "copy Android OTA runtime {} to {}: {error}",
+                    archive.display(),
+                    destination.display()
+                )
+            })?;
+        }
+    }
+
+    if matches!(platform, "ios" | "all") {
+        let app_directory = output.join("ios").join(app_name);
+        let build_directory = app_directory.join(".nexa-runtime-build");
+        // AWS-LC's C build otherwise picks the current SDK's deployment target
+        // (27.2 here), while Rust's iOS target links with its older default
+        // (10.0). The generated runtime framework declares iOS 15 as its
+        // minimum, so compile both slices against that same floor.
+        let ios_environment = ios_runtime_build_environment();
+        let device_archive = build_runtime_archive(
+            &workspace,
+            &cargo_target_dir,
+            "aarch64-apple-ios",
+            &ios_environment,
+        )?;
+        let simulator_archive = build_runtime_archive(
+            &workspace,
+            &cargo_target_dir,
+            "aarch64-apple-ios-sim",
+            &ios_environment,
+        )?;
+        if build_directory.exists() {
+            fs::remove_dir_all(&build_directory)
+                .map_err(|error| format!("{}: {error}", build_directory.display()))?;
+        }
+        let device_framework = build_directory.join("device/NexaRuntimeFFI.framework");
+        let simulator_framework = build_directory.join("simulator/NexaRuntimeFFI.framework");
+        for (framework, archive) in [
+            (&device_framework, &device_archive),
+            (&simulator_framework, &simulator_archive),
+        ] {
+            fs::create_dir_all(framework.join("Headers"))
+                .map_err(|error| format!("{}: {error}", framework.display()))?;
+            fs::create_dir_all(framework.join("Modules"))
+                .map_err(|error| format!("{}: {error}", framework.display()))?;
+            fs::copy(archive, framework.join("NexaRuntimeFFI"))
+                .map_err(|error| format!("{}: {error}", framework.display()))?;
+            fs::copy(
+                workspace.join("crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h"),
+                framework.join("Headers/nexa_runtime_ffi.h"),
+            )
+            .map_err(|error| format!("{}: {error}", framework.display()))?;
+            fs::write(
+                framework.join("Modules/module.modulemap"),
+                "framework module NexaRuntimeFFI {\n  umbrella header \"nexa_runtime_ffi.h\"\n  export *\n}\n",
+            )
+            .map_err(|error| format!("{}: {error}", framework.display()))?;
+            fs::write(
+                framework.join("Info.plist"),
+                &format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>NexaRuntimeFFI</string><key>CFBundleIdentifier</key><string>dev.nexa.runtimeffi</string><key>CFBundleName</key><string>NexaRuntimeFFI</string><key>CFBundlePackageType</key><string>FMWK</string><key>CFBundleVersion</key><string>1</string><key>MinimumOSVersion</key><string>{IOS_OTA_RUNTIME_MINIMUM_OS_VERSION}</string></dict></plist>\n"
+                ),
+            )
+            .map_err(|error| format!("{}: {error}", framework.display()))?;
+        }
+        let xcframework = app_directory.join("NexaRuntime.xcframework");
+        if xcframework.exists() {
+            fs::remove_dir_all(&xcframework)
+                .map_err(|error| format!("{}: {error}", xcframework.display()))?;
+        }
+        let mut command = Command::new("xcodebuild");
+        command
+            .args(["-create-xcframework", "-framework"])
+            .arg(&simulator_framework)
+            .arg("-framework")
+            .arg(&device_framework)
+            .arg("-output")
+            .arg(&xcframework);
+        run_ota_command(command, "create NexaRuntime.xcframework")?;
+        fs::remove_dir_all(&build_directory)
+            .map_err(|error| format!("{}: {error}", build_directory.display()))?;
+    }
+    Ok(())
+}
+
+fn ios_runtime_build_environment() -> [(String, String); 1] {
+    [(
+        "IPHONEOS_DEPLOYMENT_TARGET".to_owned(),
+        IOS_OTA_RUNTIME_MINIMUM_OS_VERSION.to_owned(),
+    )]
+}
+
+fn android_ndk_path() -> Result<PathBuf, String> {
+    for variable in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+        if let Some(path) = std::env::var_os(variable).map(PathBuf::from)
+            && path.join("toolchains/llvm/prebuilt").is_dir()
+        {
+            return Ok(path);
+        }
+    }
+    let sdk = std::env::var_os("ANDROID_HOME")
+        .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
+        .map(PathBuf::from)
+        .ok_or("set ANDROID_HOME or ANDROID_NDK_HOME to build the Android OTA runtime")?;
+    let ndk = sdk.join("ndk/28.2.13676358");
+    if ndk.join("toolchains/llvm/prebuilt").is_dir() {
+        Ok(ndk)
+    } else {
+        Err(format!(
+            "Android OTA runtime requires NDK 28.2.13676358 under {}; install it or set ANDROID_NDK_HOME",
+            ndk.display()
+        ))
+    }
+}
+
+fn build_runtime_archive(
+    workspace: &Path,
+    target_dir: &Path,
+    target: &str,
+    environment: &[(String, String)],
+) -> Result<PathBuf, String> {
+    let target_libdir = Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .map_err(|error| format!("find Rust target `{target}`: {error}"))?;
+    let target_libdir = String::from_utf8_lossy(&target_libdir.stdout)
+        .trim()
+        .to_owned();
+    let standard_installed = fs::read_dir(&target_libdir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry.file_name().to_string_lossy().starts_with("libcore-")
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "rlib")
+        });
+    let rust_src = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|error| format!("find Rust sysroot: {error}"))?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&rust_src.stdout).trim());
+    let rust_std_sources = sysroot.join("lib/rustlib/src/rust/library/std/Cargo.toml");
+    if !standard_installed && !rust_std_sources.is_file() {
+        return Err(format!(
+            "Rust target `{target}` is not installed and rust-src is unavailable; install the target or rust-src explicitly"
+        ));
+    }
+
+    let run_build = |build_std: bool| -> Result<std::process::Output, String> {
+        let mut command = Command::new("cargo");
+        if build_std {
+            command.args(["-Z", "build-std=std,panic_abort"]);
+            command.env("RUSTC_BOOTSTRAP", "1");
+        }
+        command
+            .args([
+                "build",
+                "--locked",
+                "--manifest-path",
+                workspace.join("Cargo.toml").to_string_lossy().as_ref(),
+                "-p",
+                "nexa-runtime-ffi",
+                "--target",
+                target,
+                "--release",
+                "--features",
+                "ota-store",
+            ])
+            .current_dir(workspace)
+            .env("CARGO_TARGET_DIR", target_dir)
+            .envs(environment.iter().map(|(key, value)| (key, value)));
+        command
+            .output()
+            .map_err(|error| format!("run Rust OTA runtime build for `{target}`: {error}"))
+    };
+    let output = run_build(!standard_installed)?;
+    if !output.status.success() {
+        return Err(format!(
+            "Rust OTA runtime build for `{target}` failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let archive = target_dir
+        .join(target)
+        .join("release/libnexa_runtime_ffi.a");
+    if !archive.is_file() {
+        return Err(format!(
+            "Rust OTA runtime build succeeded but did not create {}",
+            archive.display()
+        ));
+    }
+    Ok(archive)
+}
+
+fn run_ota_command(mut command: Command, label: &str) -> Result<(), String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("run {label}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{label} failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
 
 fn report_warnings(warnings: &[CompileWarning], deny_warnings: bool) -> Result<(), String> {
     for warning in warnings {
@@ -202,6 +511,7 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
     let mut locked = false;
     let mut execute_tests = false;
     let mut subset_icon_fonts = false;
+    let mut ota_host = false;
     let mut flavor = None;
     let mut arch = None;
     let mut dev_server_url = None;
@@ -213,6 +523,19 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
             "--locked" => locked = true,
             "--execute-tests" => execute_tests = true,
             "--subset-icon-fonts" => subset_icon_fonts = true,
+            "--host-mode" => {
+                cursor += 1;
+                let mode = args.get(cursor).ok_or("`--host-mode` requires a value")?;
+                match mode.as_str() {
+                    "ota" => ota_host = true,
+                    "aot" => ota_host = false,
+                    _ => {
+                        return Err(format!(
+                            "unsupported host mode `{mode}`; expected `aot` or `ota`"
+                        ));
+                    }
+                }
+            }
             "--dev-server-url" => {
                 cursor += 1;
                 dev_server_url = Some(
@@ -301,6 +624,9 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
             );
         }
     };
+    if ota_host && dev_session.is_some() {
+        return Err("OTA host mode cannot be combined with a DevRuntime session".to_owned());
+    }
     let output = output.unwrap_or_else(|| {
         let stem = input
             .file_stem()
@@ -332,6 +658,11 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
     };
     let project_target = if dev_session.is_some() {
         format!("{project_target}-dev-runtime")
+    } else {
+        project_target
+    };
+    let project_target = if ota_host {
+        format!("{project_target}-ota-host")
     } else {
         project_target
     };
@@ -370,6 +701,19 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
     } else {
         None
     };
+    let mut extra_cache_files = vec![
+        config_path.as_path(),
+        app_images_path.as_path(),
+        app_fonts_path.as_path(),
+        app_icons_path.as_path(),
+        translations_path.as_path(),
+    ];
+    if let Some(repository) = project_config
+        .as_ref()
+        .and_then(|config| config.ota_repository.as_ref())
+    {
+        extra_cache_files.push(repository.trusted_root_path.as_path());
+    }
     let sorted_plugin_roots = plugin_roots
         .iter()
         .map(|(package_id, path)| (package_id.clone(), path.clone()))
@@ -377,13 +721,7 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
     let mut cache_key = cache::key_with_extra_and_roots(
         &input,
         &project_target,
-        &[
-            config_path.as_path(),
-            app_images_path.as_path(),
-            app_fonts_path.as_path(),
-            app_icons_path.as_path(),
-            translations_path.as_path(),
-        ],
+        &extra_cache_files,
         &sorted_plugin_roots,
     )
     .map_err(|error| format!("project cache: {error}"))?;
@@ -397,7 +735,7 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
                 },
                 None => config.clone(),
             };
-            project_cache_is_current(&output, &app_name, target, &cache_key, &config)
+            project_cache_is_current(&output, &app_name, target, &cache_key, &config, ota_host)
         })
     {
         let cached_warnings = cache::restore_warnings(&input, &cache_key)
@@ -435,6 +773,21 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
         )
     }
     .map_err(|error| error.to_string())?;
+    // OTA projects embed the exact same portable program that the update
+    // builder emits. Compile it before touching generated host files so an
+    // unsupported portable construct cannot leave a half-switched project.
+    let ota_baseline = if ota_host {
+        let source =
+            fs::read_to_string(&input).map_err(|error| format!("{}: {error}", input.display()))?;
+        Some(
+            nexa_compiler::compile_portable(&source)
+                .map_err(|error| format!("OTA host baseline is not portable: {error}"))?
+                .encode()
+                .map_err(|error| format!("encode OTA host baseline: {error}"))?,
+        )
+    } else {
+        None
+    };
     if execute_tests {
         let Some(compilation) = compilations.first() else {
             return Err("no compilation target was selected for in-language tests".to_owned());
@@ -509,6 +862,7 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
         config: &project_config,
         font_catalog: &font_catalog,
         subset_icon_fonts: subset_icon_fonts && dev_session.is_none(),
+        ota_baseline: ota_baseline.as_deref(),
     };
 
     for (compile_target, module, packages) in &compiled {
@@ -624,10 +978,59 @@ pub(crate) struct DevProjectCompiler {
     translations: Option<localization::DevTranslations>,
     catalog_sync: Option<dev_catalog::DevCatalogSync>,
     previous_programs: HashMap<nexa_dev_protocol::TargetPlatform, Arc<nexa_dev_ir::DevProgram>>,
+    pub(crate) pending_portable: HashMap<
+        nexa_dev_protocol::TargetPlatform,
+        Result<nexa_compiler::PortableCompilation, String>,
+    >,
+    pub(crate) active_portable: HashMap<nexa_dev_protocol::TargetPlatform, DevPortableProgram>,
     icon_fonts: Option<BTreeMap<String, Vec<u8>>>,
 }
 
+pub(crate) struct DevPortableProgram {
+    pub(crate) compilation: nexa_compiler::PortableCompilation,
+    pub(crate) revision: u64,
+}
+
 impl DevProjectCompiler {
+    /// Install the initial portable baseline before a dev host is launched.
+    /// Unsupported programs remain available to the existing Dev IR host, but
+    /// cannot negotiate `program_delta_v1` until a later supported compile.
+    pub(crate) fn install_initial_portable_baselines(
+        &mut self,
+        server: &nexa_dev_server::DevServer,
+    ) {
+        let pending = std::mem::take(&mut self.pending_portable);
+        for target in pending.keys() {
+            self.active_portable.remove(target);
+        }
+        for (target, portable) in pending {
+            match portable {
+                Ok(compilation) => match server.publish_portable_baseline(
+                    target,
+                    0,
+                    compilation.program.clone(),
+                    compilation.declarations.clone(),
+                ) {
+                    Ok(()) => {
+                        self.active_portable.insert(
+                            target,
+                            DevPortableProgram {
+                                compilation,
+                                revision: 0,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("Nexa {target:?} portable dev baseline unavailable: {error}")
+                    }
+                },
+                Err(error) => eprintln!(
+                    "Nexa {target:?} portable dev baseline unavailable; this host will use Dev IR: {error}"
+                ),
+            }
+        }
+    }
+
     pub(crate) fn invalidate_icon_assets(&mut self) {
         self.sources.invalidate_dev_icon_registry();
         self.icon_fonts = None;
@@ -696,6 +1099,7 @@ pub(crate) fn compile_dev_modules_with_compiler(
     // separately. Do not content-hash source and plugin trees on every edit.
     let generation = NEXT_DEV_MODULE_REVISION.fetch_add(1, Ordering::Relaxed);
     let dev_ir_started = Instant::now();
+    let mut portable_updates = Vec::with_capacity(compilations.len());
     let prepared = targets
         .iter()
         .copied()
@@ -709,6 +1113,9 @@ pub(crate) fn compile_dev_modules_with_compiler(
             for warning in &compilation.warnings {
                 eprintln!("{warning}");
             }
+            let portable = nexa_compiler::lower_portable_with_declarations(&compilation.module)
+                .map_err(|error| error.to_string());
+            portable_updates.push((platform, portable));
             let cache_target = match target {
                 Target::Swift => "dev-ios",
                 Target::Kotlin => "dev-android",
@@ -805,6 +1212,7 @@ pub(crate) fn compile_dev_modules_with_compiler(
             (target, module)
         })
         .collect();
+    compiler.pending_portable.extend(portable_updates);
     Ok(modules)
 }
 
@@ -920,6 +1328,7 @@ struct ProjectGenerationContext<'a> {
     config: &'a ProjectConfig,
     font_catalog: &'a nexa_codegen::FontCatalog,
     subset_icon_fonts: bool,
+    ota_baseline: Option<&'a [u8]>,
 }
 
 /// Generates the iOS host project.
@@ -954,6 +1363,7 @@ fn generate_ios(
         plugins,
         generation.config,
         dev_session,
+        generation.ota_baseline,
         &prepared,
     )?;
     writers::write_plan(root, &plan)?;
@@ -1016,6 +1426,135 @@ const IOS_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaDevRuntime.swift",
         include_str!("../../../runtime/ios/NexaDevRuntime.swift"),
+    ),
+];
+
+/// Production portable host sources are kept separate from DevRuntime files;
+/// OTA projects stage only these typed adapters and the separately linked Rust
+/// static runtime.
+const IOS_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
+    (
+        "NexaPortableNativePrimitives.swift",
+        include_str!("../../../runtime/ios/primitives/NexaPortableNativePrimitives.swift"),
+    ),
+    (
+        "NexaPortableAsync.swift",
+        include_str!("../../../runtime/ios/bindings/NexaPortableAsync.swift"),
+    ),
+    (
+        "NexaPortableRuntime.swift",
+        include_str!("../../../runtime/ios/bindings/NexaPortableRuntime.swift"),
+    ),
+    (
+        "NexaPortableBindingStore.swift",
+        include_str!("../../../runtime/ios/bindings/NexaPortableBindingStore.swift"),
+    ),
+    (
+        "NexaPortableRuntimeBootstrap.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableRuntimeBootstrap.swift"),
+    ),
+    (
+        "NexaPortableProgramDecoder.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableProgramDecoder.swift"),
+    ),
+    (
+        "NexaPortableNode.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableNode.swift"),
+    ),
+    (
+        "NexaPortableNodeHost.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableNodeHost.swift"),
+    ),
+    (
+        "NexaPortableRuntimeSession.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableRuntimeSession.swift"),
+    ),
+    (
+        "NexaPortableFastList.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableFastList.swift"),
+    ),
+    (
+        "NexaUpdateResourceFrame.swift",
+        include_str!("../../../runtime/ios/updates/NexaUpdateResourceFrame.swift"),
+    ),
+    (
+        "NexaOTAResourceInstaller.swift",
+        include_str!("../../../runtime/ios/updates/NexaOTAResourceInstaller.swift"),
+    ),
+    (
+        "NexaUpdateStoreTypes.swift",
+        include_str!("../../../runtime/ios/updates/NexaUpdateStoreTypes.swift"),
+    ),
+    (
+        "NexaUpdateStoreClient.swift",
+        include_str!("../../../runtime/ios/updates/NexaUpdateStoreClient.swift"),
+    ),
+    (
+        "NexaOTAHostBootstrap.swift",
+        include_str!("../../../runtime/ios/updates/NexaOTAHostBootstrap.swift"),
+    ),
+];
+
+const ANDROID_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
+    (
+        "NexaOTAAppRoot.kt",
+        include_str!("../../../runtime/android/portable/NexaOTAAppRoot.kt"),
+    ),
+    (
+        "NexaPortableAppBootstrap.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableAppBootstrap.kt"),
+    ),
+    (
+        "NexaPortableAsyncWire.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableAsyncWire.kt"),
+    ),
+    (
+        "NexaPortableBindingState.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableBindingState.kt"),
+    ),
+    (
+        "NexaPortableBindings.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableBindings.kt"),
+    ),
+    (
+        "NexaPortableFastList.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableFastList.kt"),
+    ),
+    (
+        "NexaPortableNativePrimitives.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableNativePrimitives.kt"),
+    ),
+    (
+        "NexaPortableNode.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableNode.kt"),
+    ),
+    (
+        "NexaPortableNodeHost.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableNodeHost.kt"),
+    ),
+    (
+        "NexaPortableProgramDecoder.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableProgramDecoder.kt"),
+    ),
+    (
+        "NexaPortableResourceFrame.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableResourceFrame.kt"),
+    ),
+    (
+        "NexaPortableInstalledResources.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableInstalledResources.kt"),
+    ),
+    (
+        "NexaPortableRuntimeSession.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableRuntimeSession.kt"),
+    ),
+    (
+        "NexaPortableUpdateStore.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableUpdateStore.kt"),
+    ),
+    (
+        "NexaPortableWireFrame.kt",
+        include_str!("../../../runtime/android/portable/NexaPortableWireFrame.kt"),
     ),
 ];
 
@@ -1461,6 +2000,145 @@ fn dev_runtime_source_with_fonts(
     source
 }
 
+fn ota_swift_app_root_source(module: &Module, config: &ProjectConfig) -> String {
+    let trusted_keys = config
+        .ota_trusted_keys
+        .iter()
+        .map(|key| {
+            let bytes = key
+                .public_key
+                .iter()
+                .map(|byte| format!("0x{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let revoked_at = key
+                .revoked_at_sequence
+                .map(|sequence| sequence.to_string())
+                .unwrap_or_else(|| "nil".to_owned());
+            format!(
+                "                NexaTrustedBundleKey(id: \"{}\", publicKey: Data([{bytes}]), validFromSequence: {}, revokedAtSequence: {revoked_at}),\n",
+                swift_escape(&key.id),
+                key.valid_from_sequence
+            )
+        })
+        .collect::<String>();
+    let repository = config.ota_repository.as_ref();
+    include_str!("../../../runtime/ios/updates/NexaOTAAppRoot.swift")
+        .replace("__NEXA_OTA_APP_ID__", &swift_escape(&module.app_name))
+        .replace("__NEXA_OTA_CHANNEL__", &swift_escape(&config.ota_channel))
+        .replace(
+            "__NEXA_OTA_HOST_ID__",
+            &swift_escape(&config.ios_bundle_identifier),
+        )
+        .replace("// __NEXA_OTA_TRUSTED_KEYS__", &trusted_keys)
+        .replace(
+            "private let nexaOTAHasTufRepository = false",
+            if repository.is_some() {
+                "private let nexaOTAHasTufRepository = true"
+            } else {
+                "private let nexaOTAHasTufRepository = false"
+            },
+        )
+        .replace(
+            "__NEXA_OTA_METADATA_URL__",
+            &repository
+                .map(|repository| swift_escape(&repository.metadata_url))
+                .unwrap_or_default(),
+        )
+        .replace(
+            "__NEXA_OTA_TARGETS_URL__",
+            &repository
+                .map(|repository| swift_escape(&repository.targets_url))
+                .unwrap_or_default(),
+        )
+        .replace(
+            "__NEXA_OTA_TARGET_NAME__",
+            &repository
+                .map(|repository| swift_escape(&repository.target_name))
+                .unwrap_or_default(),
+        )
+}
+
+fn ota_kotlin_app_root_source(module: &Module, config: &ProjectConfig) -> String {
+    let trusted_keys = config
+        .ota_trusted_keys
+        .iter()
+        .map(|key| {
+            let bytes = key
+                .public_key
+                .iter()
+        .map(|byte| i8::from_ne_bytes([*byte]).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let revoked_at = key
+                .revoked_at_sequence
+                .map(|sequence| format!("{sequence}uL"))
+                .unwrap_or_else(|| "null".to_owned());
+            format!(
+                "                NexaPortableTrustedBundleKey(\n                    keyId = \"{}\",\n                    publicKey = byteArrayOf({bytes}),\n                    validFromSequence = {}uL,\n                    revokedAtSequence = {revoked_at},\n                ),\n",
+                kotlin_escape(&key.id),
+                key.valid_from_sequence
+            )
+        })
+        .collect::<String>();
+    let trusted_keys_expression = if trusted_keys.is_empty() {
+        "trustedKeys = emptyList()".to_owned()
+    } else {
+        format!("trustedKeys = listOf(\n{trusted_keys}            )")
+    };
+    let repository = config.ota_repository.as_ref();
+    include_str!("../../../runtime/android/portable/NexaOTAAppRoot.kt")
+        .replace("__NEXA_OTA_APP_ID__", &kotlin_escape(&module.app_name))
+        .replace("__NEXA_OTA_CHANNEL__", &kotlin_escape(&config.ota_channel))
+        .replace(
+            "__NEXA_OTA_HOST_ID__",
+            &kotlin_escape(&config.android_application_id),
+        )
+        .replace("trustedKeys = emptyList()", &trusted_keys_expression)
+        .replace(
+            "private const val NEXA_OTA_HAS_TUF_REPOSITORY = false",
+            if repository.is_some() {
+                "private const val NEXA_OTA_HAS_TUF_REPOSITORY = true"
+            } else {
+                "private const val NEXA_OTA_HAS_TUF_REPOSITORY = false"
+            },
+        )
+        .replace(
+            "__NEXA_OTA_METADATA_URL__",
+            &repository
+                .map(|repository| kotlin_escape(&repository.metadata_url))
+                .unwrap_or_default(),
+        )
+        .replace(
+            "__NEXA_OTA_TARGETS_URL__",
+            &repository
+                .map(|repository| kotlin_escape(&repository.targets_url))
+                .unwrap_or_default(),
+        )
+        .replace(
+            "__NEXA_OTA_TARGET_NAME__",
+            &repository
+                .map(|repository| kotlin_escape(&repository.target_name))
+                .unwrap_or_default(),
+        )
+}
+
+fn android_ota_cmake(existing: &str) -> String {
+    let mut cmake = existing.to_owned();
+    if cmake.trim().is_empty() {
+        cmake.push_str(
+            "cmake_minimum_required(VERSION 3.22.1)\nproject(nexa_ota LANGUAGES CXX)\n\n",
+        );
+    }
+    if !cmake.ends_with('\n') {
+        cmake.push('\n');
+    }
+    cmake.push_str(
+        "\n# Nexa OTA portable runtime (Rust verifier/VM + typed JNI bridge).\nadd_library(nexa_runtime_ffi STATIC IMPORTED)\nset_target_properties(nexa_runtime_ffi PROPERTIES IMPORTED_LOCATION \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/${ANDROID_ABI}/libnexa_runtime_ffi.a\")\nadd_library(nexa_portable_bindings SHARED NexaPortableBindingsJni.cpp NexaPortableUpdateStoreJni.cpp)\ntarget_compile_features(nexa_portable_bindings PRIVATE cxx_std_17)\ntarget_compile_definitions(nexa_portable_bindings PRIVATE NEXA_ENABLE_OTA_STORE=1)\ntarget_include_directories(nexa_portable_bindings PRIVATE \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/include\")\ntarget_compile_options(nexa_portable_bindings PRIVATE -Wall -Wextra -Werror)\nfind_library(nexa_android_log log)\ntarget_link_libraries(nexa_portable_bindings PRIVATE nexa_runtime_ffi ${nexa_android_log} android)\n",
+    );
+    cmake
+}
+
 /// Every generated file name in an iOS source directory, including the dev
 /// runtime when this build uses it. Used to clear units a previous run left.
 fn generated_unit_names(plan: &ProjectPlan, dev_runtime: bool) -> Vec<String> {
@@ -1527,13 +2205,25 @@ fn prepare_ios(
 ) -> Result<PreparedIos, String> {
     let directory = root.join("ios").join(app_name);
     fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-    let (source_units, project_features) = ios_source_units(
+    let (mut source_units, project_features) = ios_source_units(
         module,
         plugins,
         generation.config,
         generation.font_catalog,
         dev_runtime,
     )?;
+    if generation.ota_baseline.is_some() {
+        source_units.extend(IOS_OTA_RUNTIME_FILES.iter().map(|(name, contents)| {
+            nexa_codegen::SourceUnit {
+                name: (*name).to_owned(),
+                contents: (*contents).to_owned(),
+            }
+        }));
+        source_units.push(nexa_codegen::SourceUnit {
+            name: "NexaOTAAppRoot.swift".to_owned(),
+            contents: ota_swift_app_root_source(module, generation.config),
+        });
+    }
     let widget_sources = generated_ios_widget_sources(module, plugins, generation.config)?;
     let mut previous_widget_sources =
         read_generated_marker(&directory.join(".nexa-widget-sources"))?;
@@ -1564,7 +2254,9 @@ fn prepare_ios(
         .then(|| assets::IconFontUsage::analyze(module, generation.font_catalog));
     let font_files =
         assets::copy_ios_project_fonts(source_root, root, app_name, icon_usage.as_ref())?;
-    let has_assets = plugins::copy_plugin_assets(root, app_name, module)?
+    let has_plugin_assets = plugins::copy_plugin_assets(root, app_name, module)?;
+    let has_assets = generation.ota_baseline.is_some()
+        || has_plugin_assets
         || has_project_images
         || ios_icon
             .is_some_and(|path| path.is_dir() || path.extension().is_some_and(|ext| ext != "icon"))
@@ -1573,10 +2265,15 @@ fn prepare_ios(
     let cpp_sources = plugins::copy_ios_plugin_cpp_sources(root, app_name, plugins)?;
     let (staged_artifacts, previous_artifacts) =
         plugins::stage_ios_plugin_artifacts(root, app_name, plugins)?;
-    let xcframeworks = staged_artifacts
+    let mut xcframeworks = staged_artifacts
         .iter()
         .map(|artifact| artifact.name.clone())
         .collect::<Vec<_>>();
+    if generation.ota_baseline.is_some() {
+        xcframeworks.push("NexaRuntime.xcframework".to_owned());
+        xcframeworks.sort();
+        xcframeworks.dedup();
+    }
     let resources = plugins::stage_ios_plugin_resources(
         root,
         source_root,
@@ -1623,6 +2320,7 @@ fn ios_plan(
     plugins: &[plugin_package::PluginPackage],
     config: &ProjectConfig,
     dev_session: Option<&DevSessionConfig>,
+    ota_baseline: Option<&[u8]>,
     prepared: &PreparedIos,
 ) -> Result<ProjectPlan, String> {
     let screen = nexa_codegen::names::screen_name(&module.app_name);
@@ -1634,6 +2332,7 @@ fn ios_plan(
             swift_escape(&dev_session.server_url),
             swift_escape(&dev_session.session_token)
         ),
+        None if ota_baseline.is_some() => "NexaOTAAppRoot()".to_owned(),
         None => format!("{screen}()"),
     };
     let generated_names = generated_unit_names(
@@ -1753,6 +2452,7 @@ fn ios_plan(
                     .iter()
                     .any(|widget| widget.configuration.is_some()),
                 dev_runtime,
+                ota_baseline.is_some(),
             )?,
         )
         .with_file(
@@ -1811,6 +2511,57 @@ fn ios_plan(
             templates::ios_launch_storyboard(),
         );
     }
+    if let Some(baseline) = ota_baseline {
+        plan = plan
+            .with_file(
+                format!("{directory}/Assets.xcassets/Contents.json"),
+                "{\"info\":{\"author\":\"xcode\",\"version\":1}}\n",
+            )
+            .with_file(
+                format!("{directory}/Assets.xcassets/NexaBaseline.dataset/Contents.json"),
+                "{\"data\":[{\"filename\":\"NexaBaseline.nxb\",\"idiom\":\"universal\"}],\"info\":{\"author\":\"xcode\",\"version\":1}}\n",
+            )
+            .with_binary(
+                format!("{directory}/Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb"),
+                baseline.to_vec(),
+            );
+        if let Some(repository) = &config.ota_repository {
+            plan = plan
+                .with_file(
+                    format!("{directory}/Assets.xcassets/NexaTufRoot.dataset/Contents.json"),
+                    "{\"data\":[{\"filename\":\"NexaTufRoot.json\",\"idiom\":\"universal\"}],\"info\":{\"author\":\"xcode\",\"version\":1}}\n",
+                )
+                .with_binary(
+                    format!("{directory}/Assets.xcassets/NexaTufRoot.dataset/NexaTufRoot.json"),
+                    repository.trusted_root_json.clone(),
+                );
+        } else {
+            plan = plan
+                .with_removal(format!(
+                    "{directory}/Assets.xcassets/NexaTufRoot.dataset/Contents.json"
+                ))
+                .with_removal(format!(
+                    "{directory}/Assets.xcassets/NexaTufRoot.dataset/NexaTufRoot.json"
+                ));
+        }
+    } else {
+        plan = plan
+            .with_removal(format!(
+                "{directory}/Assets.xcassets/NexaBaseline.dataset/Contents.json"
+            ))
+            .with_removal(format!(
+                "{directory}/Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb"
+            ))
+            .with_removal(format!(
+                "{directory}/Assets.xcassets/NexaTufRoot.dataset/Contents.json"
+            ))
+            .with_removal(format!(
+                "{directory}/Assets.xcassets/NexaTufRoot.dataset/NexaTufRoot.json"
+            ));
+        if !prepared.has_assets {
+            plan = plan.with_removal(format!("{directory}/Assets.xcassets/Contents.json"));
+        }
+    }
     if dev_runtime {
         for (filename, content) in IOS_DEV_RUNTIME_FILES {
             plan = plan.with_file(
@@ -1829,6 +2580,12 @@ fn ios_plan(
             plan = plan.with_removal(format!("{directory}/{filename}"));
         }
         plan = plan.with_removal(format!("{directory}/NexaDevPluginBridge.swift"));
+    }
+    if ota_baseline.is_none() {
+        for (filename, _) in IOS_OTA_RUNTIME_FILES {
+            plan = plan.with_removal(format!("{directory}/{filename}"));
+        }
+        plan = plan.with_removal(format!("{directory}/NexaOTAAppRoot.swift"));
     }
     match templates::ios_entitlements(config, plugins)? {
         Some(entitlements) => {
@@ -2063,12 +2820,78 @@ fn generate_android(
         generation.font_catalog,
         plugins,
         dev_session,
+        generation.ota_baseline.is_some(),
         project_features,
         &module.background_tasks,
         &local_aars,
         &resources,
         &widget_resources,
     )?;
+    let portable_source_directory = "android/app/src/main/java/dev/nexa/runtime/portable";
+    let ota_cpp_directory = "android/app/src/main/cpp";
+    if let Some(baseline) = generation.ota_baseline {
+        plan = plan.with_binary(
+            "android/app/src/main/assets/nexa-baseline.nxb",
+            baseline.to_vec(),
+        );
+        if let Some(repository) = &generation.config.ota_repository {
+            plan = plan.with_binary(
+                "android/app/src/main/assets/nexa-tuf-root.json",
+                repository.trusted_root_json.clone(),
+            );
+        } else {
+            plan = plan.with_removal("android/app/src/main/assets/nexa-tuf-root.json");
+        }
+        for (filename, contents) in ANDROID_OTA_RUNTIME_FILES {
+            let contents = if *filename == "NexaOTAAppRoot.kt" {
+                ota_kotlin_app_root_source(module, generation.config)
+            } else {
+                (*contents).to_owned()
+            };
+            plan = plan.with_file(format!("{portable_source_directory}/{filename}"), contents);
+        }
+        plan = plan
+            .with_file(
+                format!("{ota_cpp_directory}/NexaPortableBindingsJni.cpp"),
+                include_str!(
+                    "../../../runtime/android/portable/native/NexaPortableBindingsJni.cpp"
+                ),
+            )
+            .with_file(
+                format!("{ota_cpp_directory}/NexaPortableUpdateStoreJni.cpp"),
+                include_str!(
+                    "../../../runtime/android/portable/native/NexaPortableUpdateStoreJni.cpp"
+                ),
+            )
+            .with_file(
+                format!("{ota_cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"),
+                include_str!("../../../crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h"),
+            );
+        let cmake_path = root.join("android/app/src/main/cpp/CMakeLists.txt");
+        let existing_cmake = fs::read_to_string(&cmake_path).unwrap_or_default();
+        plan = plan.with_file(
+            format!("{ota_cpp_directory}/CMakeLists.txt"),
+            android_ota_cmake(&existing_cmake),
+        );
+    } else {
+        plan = plan
+            .with_removal("android/app/src/main/assets/nexa-baseline.nxb")
+            .with_removal("android/app/src/main/assets/nexa-tuf-root.json")
+            .with_removal(format!("{ota_cpp_directory}/nexa-runtime"))
+            .with_removal(format!("{ota_cpp_directory}/NexaPortableBindingsJni.cpp"))
+            .with_removal(format!(
+                "{ota_cpp_directory}/NexaPortableUpdateStoreJni.cpp"
+            ))
+            .with_removal(format!(
+                "{ota_cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"
+            ));
+        for (filename, _) in ANDROID_OTA_RUNTIME_FILES {
+            plan = plan.with_removal(format!("{portable_source_directory}/{filename}"));
+        }
+        if !plugins.iter().any(plugins::plugin_has_cpp_sources) {
+            plan = plan.with_removal(format!("{ota_cpp_directory}/CMakeLists.txt"));
+        }
+    }
     for filename in stale_widget_xml {
         plan = plan.with_removal(format!("android/app/src/main/res/xml/{filename}"));
     }
@@ -2248,6 +3071,7 @@ fn android_plan(
     font_catalog: &nexa_codegen::FontCatalog,
     plugins: &[plugin_package::PluginPackage],
     dev_session: Option<&DevSessionConfig>,
+    ota_runtime: bool,
     project_features: nexa_backend_kotlin::KotlinProjectFeatures,
     background_tasks: &[nexa_ir::BackgroundTask],
     local_aars: &[String],
@@ -2262,6 +3086,7 @@ fn android_plan(
             kotlin_escape(&dev_session.server_url),
             kotlin_escape(&dev_session.session_token)
         ),
+        None if ota_runtime => "dev.nexa.runtime.portable.NexaOTAAppRoot()".to_owned(),
         None => format!("{screen}()"),
     };
     let install_play_services_cronet = project_features.uses_network
@@ -2409,9 +3234,10 @@ fn android_plan(
             templates::android_manifest_with_widgets(
                 package,
                 templates::AndroidManifestOptions {
-                    remote: project_features.uses_network,
+                    remote: project_features.uses_network || ota_runtime,
                     network_connectivity: dev_session.is_some()
-                        || project_features.uses_network_connectivity,
+                        || project_features.uses_network_connectivity
+                        || ota_runtime,
                     large_heap: dev_session.is_some(),
                 },
                 config,
@@ -2446,6 +3272,7 @@ fn android_plan(
                 config,
                 dev_runtime,
                 has_widgets,
+                ota_runtime,
             )?,
         )
         .with_file(
@@ -2999,6 +3826,7 @@ fn project_cache_is_current(
     target: ProjectTarget,
     cache_key: &str,
     config: &ProjectConfig,
+    ota_host: bool,
 ) -> bool {
     let Ok(manifest) = fs::read_to_string(output.join("nexa.project.json")) else {
         return false;
@@ -3042,6 +3870,19 @@ fn project_cache_is_current(
         {
             return false;
         }
+        if ota_host
+            && [
+                output.join(format!(
+                    "ios/{app_name}/Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb"
+                )),
+                output.join(format!("ios/{app_name}/NexaOTAAppRoot.swift")),
+                output.join(format!("ios/{app_name}/NexaPortableRuntime.swift")),
+            ]
+            .iter()
+            .any(|path| !path.is_file())
+        {
+            return false;
+        }
     }
     if needs_android {
         let package = &config.android_application_id;
@@ -3070,6 +3911,21 @@ fn project_cache_is_current(
                 return false;
             }
         }
+        if ota_host
+            && [
+                output.join("android/app/src/main/assets/nexa-baseline.nxb"),
+                output.join(format!(
+                    "android/app/src/main/java/dev/nexa/runtime/portable/NexaOTAAppRoot.kt"
+                )),
+                output.join("android/app/src/main/cpp/CMakeLists.txt"),
+                output.join("android/app/src/main/cpp/NexaPortableBindingsJni.cpp"),
+                output.join("android/app/src/main/cpp/nexa-runtime/include/nexa_runtime_ffi.h"),
+            ]
+            .iter()
+            .any(|path| !path.is_file())
+        {
+            return false;
+        }
     }
     true
 }
@@ -3085,8 +3941,210 @@ mod tests {
     use super::{
         KotlinBackend, ProjectPlan, SHARED_ICONS, SwiftBackend, dev_icon_font_assets,
         dev_runtime_source, dev_runtime_source_with_fonts, generate_splash,
-        kotlin_network_plugin_bridge_source, plugin_package, plugins, writers,
+        ios_runtime_build_environment, kotlin_network_plugin_bridge_source, plugin_package,
+        plugins, writers,
     };
+
+    #[test]
+    fn ios_ota_runtime_build_uses_the_framework_deployment_floor() {
+        assert_eq!(
+            ios_runtime_build_environment(),
+            [("IPHONEOS_DEPLOYMENT_TARGET".to_owned(), "15.0".to_owned(),)]
+        );
+    }
+
+    #[test]
+    fn ota_host_generation_embeds_portable_runtime_and_aot_generation_removes_it() {
+        let project = TestProject::new("nexa-ota-host-project-plan");
+        let entry = project.write_app(r#"app PortableOTA { Text("OTA baseline") }"#);
+        let public_key = (0..=u8::MAX)
+            .find_map(|seed| {
+                let bytes = ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                    .verifying_key()
+                    .to_bytes();
+                (bytes.contains(&0x80) && bytes.contains(&0xff)).then_some(bytes)
+            })
+            .expect("a deterministic Ed25519 test key includes 0x80 and 0xff");
+        let public_key_hex = public_key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let trusted_root_path = project.join("config/ota/root.json");
+        std::fs::create_dir_all(trusted_root_path.parent().unwrap())
+            .expect("create TUF config directory");
+        let fixture_trusted_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nexa-updates/tests/data/consistent-snapshots/metadata/1.root.json");
+        std::fs::copy(&fixture_trusted_root, &trusted_root_path).expect("copy valid test TUF root");
+        let config_source = format!(
+            "config {{ ota {{ channel: \"beta-2\", trustedKeys {{ \"release-2026\" {{ publicKey: \"{public_key_hex}\", validFromSequence: 4 }} }}, repository {{ trustedRoot: \"config/ota/root.json\", metadataUrl: \"https://updates.example/metadata/\", targetsUrl: \"https://updates.example/targets/\", targetName: \"production/mobile.nxota\" }} }} }}"
+        );
+        std::fs::write(project.join("nexa.config.nx"), config_source)
+            .expect("write OTA host trust configuration");
+        let output = project.join("generated");
+        let ota_args = vec![
+            entry.display().to_string(),
+            "--target".to_owned(),
+            "all".to_owned(),
+            "--out".to_owned(),
+            output.display().to_string(),
+            "--name".to_owned(),
+            "PortableOTA".to_owned(),
+            "--host-mode".to_owned(),
+            "ota".to_owned(),
+        ];
+        super::run_with_summary(&ota_args, false).expect("generate OTA native hosts");
+
+        let android = output.join("android");
+        let baseline = std::fs::read(android.join("app/src/main/assets/nexa-baseline.nxb"))
+            .expect("Android embeds the portable baseline");
+        assert!(baseline.starts_with(b"NXB\0"));
+        assert_eq!(
+            std::fs::read(android.join("app/src/main/assets/nexa-tuf-root.json"))
+                .expect("Android packages the host-owned TUF root"),
+            std::fs::read(&fixture_trusted_root).unwrap()
+        );
+        assert!(
+            std::fs::read_to_string(android.join("app/src/main/cpp/CMakeLists.txt"))
+                .expect("Android CMake plan")
+                .contains("nexa_portable_bindings")
+        );
+        assert!(
+            std::fs::read_to_string(android.join("app/build.gradle.kts"))
+                .expect("Android OTA Gradle plan")
+                .contains("ndkVersion = \"28.2.13676358\""),
+            "OTA Gradle host should pin its runtime NDK"
+        );
+        assert!(
+            android
+                .join("app/src/main/java/dev/nexa/runtime/portable/NexaOTAAppRoot.kt")
+                .is_file()
+        );
+        assert!(
+            android
+                .join(
+                    "app/src/main/java/dev/nexa/runtime/portable/NexaPortableInstalledResources.kt"
+                )
+                .is_file(),
+            "Android OTA packages the selected artifact's verified resource resolver"
+        );
+        let android_ota_root = std::fs::read_to_string(
+            android.join("app/src/main/java/dev/nexa/runtime/portable/NexaOTAAppRoot.kt"),
+        )
+        .expect("generated Android OTA root");
+        assert!(android_ota_root.contains("channel = \"beta-2\""));
+        assert!(android_ota_root.contains("keyId = \"release-2026\""));
+        assert!(android_ota_root.contains("validFromSequence = 4uL"));
+        assert!(android_ota_root.contains("byteArrayOf("));
+        assert!(android_ota_root.contains("-128"));
+        assert!(android_ota_root.contains("-1"));
+        assert!(android_ota_root.contains("metadataUrl = \"https://updates.example/metadata/\""));
+        assert!(android_ota_root.contains("targetsUrl = \"https://updates.example/targets/\""));
+        assert!(android_ota_root.contains("targetName = \"production/mobile.nxota\""));
+        assert!(android_ota_root.contains("withContext(Dispatchers.IO)"));
+        assert!(android_ota_root.contains("__NEXA_OTA_HAS_TUF_REPOSITORY__") == false);
+        assert!(
+            std::fs::read_to_string(
+                android.join("app/src/main/java/com/nexa/portableota/MainActivity.kt")
+            )
+            .expect("generated Android activity")
+            .contains("dev.nexa.runtime.portable.NexaOTAAppRoot()")
+        );
+
+        let ios = output.join("ios/PortableOTA");
+        let ios_baseline =
+            std::fs::read(ios.join("Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb"))
+                .expect("iOS embeds the portable baseline");
+        assert!(ios_baseline.starts_with(b"NXB\0"));
+        assert_eq!(
+            std::fs::read(ios.join("Assets.xcassets/NexaTufRoot.dataset/NexaTufRoot.json"))
+                .expect("iOS packages the host-owned TUF root"),
+            std::fs::read(&fixture_trusted_root).unwrap()
+        );
+        assert!(ios.join("NexaPortableRuntime.swift").is_file());
+        assert!(ios.join("NexaOTAAppRoot.swift").is_file());
+        let ios_ota_root = std::fs::read_to_string(ios.join("NexaOTAAppRoot.swift"))
+            .expect("generated iOS OTA root");
+        assert!(ios_ota_root.contains("channel: \"beta-2\""));
+        assert!(ios_ota_root.contains("NexaTrustedBundleKey(id: \"release-2026\""));
+        assert!(ios_ota_root.contains("validFromSequence: 4"));
+        assert!(ios_ota_root.contains("Data(["));
+        assert!(ios_ota_root.contains("0x80"));
+        assert!(ios_ota_root.contains("0xff"));
+        assert!(ios_ota_root.contains("https://updates.example/metadata/"));
+        assert!(ios_ota_root.contains("production/mobile.nxota"));
+        assert!(ios_ota_root.contains("await store.stageTufTarget"));
+        let ios_project =
+            std::fs::read_to_string(output.join("ios/PortableOTA.xcodeproj/project.pbxproj"))
+                .expect("generated iOS project");
+        assert!(ios_project.contains("NexaRuntime.xcframework"));
+        assert!(ios_project.contains("NEXA_ENABLE_OTA_STORE"));
+        assert!(ios_project.contains(
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS = ( \"$(inherited)\", \"NEXA_ENABLE_OTA_STORE\" )"
+        ));
+        assert!(ios_project.contains(
+            "GCC_PREPROCESSOR_DEFINITIONS = ( \"$(inherited)\", \"NEXA_ENABLE_OTA_STORE=1\" )"
+        ));
+
+        let project_manifest = output.join("nexa.project.json");
+        let read_cache_key = || {
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&project_manifest).unwrap()).unwrap();
+            manifest["cacheKey"].as_str().unwrap().to_owned()
+        };
+        let original_cache_key = read_cache_key();
+        let rotated_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nexa-updates/tests/data/rotated-root/1.root.json");
+        std::fs::copy(&rotated_root, &trusted_root_path).expect("replace with valid rotated root");
+        super::run_with_summary(&ota_args, false)
+            .expect("root metadata change invalidates the OTA project cache");
+        assert_ne!(original_cache_key, read_cache_key());
+        assert_eq!(
+            std::fs::read(android.join("app/src/main/assets/nexa-tuf-root.json")).unwrap(),
+            std::fs::read(&rotated_root).unwrap()
+        );
+
+        let aot_args = ota_args[..ota_args.len() - 2].to_vec();
+        super::run_with_summary(&aot_args, false).expect("regenerate pure AOT hosts");
+        assert!(
+            !android
+                .join("app/src/main/assets/nexa-baseline.nxb")
+                .exists()
+        );
+        assert!(!android.join("app/src/main/cpp/CMakeLists.txt").exists());
+        assert!(
+            !android
+                .join("app/src/main/java/dev/nexa/runtime/portable/NexaOTAAppRoot.kt")
+                .exists()
+        );
+        assert!(
+            !android
+                .join(
+                    "app/src/main/java/dev/nexa/runtime/portable/NexaPortableInstalledResources.kt"
+                )
+                .exists(),
+            "pure AOT output removes the portable resource runtime"
+        );
+        assert!(
+            !ios.join("Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb")
+                .exists()
+        );
+        assert!(
+            !android
+                .join("app/src/main/assets/nexa-tuf-root.json")
+                .exists()
+        );
+        assert!(
+            !ios.join("Assets.xcassets/NexaTufRoot.dataset/NexaTufRoot.json")
+                .exists()
+        );
+        assert!(!ios.join("NexaPortableRuntime.swift").exists());
+        assert!(!ios.join("NexaOTAAppRoot.swift").exists());
+        assert!(
+            !std::fs::read_to_string(output.join("ios/PortableOTA.xcodeproj/project.pbxproj"))
+                .expect("regenerated AOT iOS project")
+                .contains("NexaRuntime.xcframework")
+        );
+    }
 
     #[test]
     fn unresolved_custom_text_fonts_report_a_project_configuration_error() {
@@ -3344,9 +4402,13 @@ mod tests {
             &module,
         );
         assert!(test_source.starts_with("package dev.nexa.patchtests"));
-        assert!(test_source.contains("fun nestedSetBuildsCandidateWithoutMutatingBase()"));
-        assert!(test_source.contains("fun duplicateAndAncestorPathsAreRejected()"));
-        assert!(test_source.contains("fun screenScopedClassificationCollectsIndices()"));
+        assert!(
+            test_source.contains("fun typedBodyReplacementBuildsCandidateWithoutMutatingBase()")
+        );
+        assert!(test_source.contains("fun mismatchedStableIdentityAndOrderingAreRejected()"));
+        assert!(
+            test_source.contains("fun typedScreenReplacementInvalidatesOnlyItsNamedScreenScope()")
+        );
         assert!(test_source.contains("fun rootNavigationCommandsResolveToTheActiveNativeStack()"));
         assert!(!test_source.contains("__NEXA_PACKAGE__"));
 
@@ -3648,11 +4710,12 @@ mod tests {
         assert!(kotlin.contains(
             "lineHeight = nexaDevDefaultBodyFontSize.sp * nexaDevDefaultLineHeightMultiplier"
         ));
-        assert!(kotlin.contains("contentAlignment = Alignment.Center"));
-        assert!(kotlin.contains("propagateMinConstraints = true"));
+        assert!(kotlin.contains(
+            "contentAlignment = if (fillMaxSize || LocalNexaInToolbar.current) Alignment.Center else Alignment.TopStart"
+        ));
         assert!(kotlin.contains("evalTabString(tab.opt(\"badge\"))?.takeIf(String::isNotEmpty)"));
         assert!(!kotlin.contains("tab.optString(\"badge\")"));
-        assert!(kotlin.contains("NexaPageIndicatorRow("));
+        assert!(kotlin.contains("NexaPagePagerPrimitive("));
         assert!(!kotlin.contains("nexaDevPageIndicator"));
         assert!(kotlin.contains("autoCorrectEnabled = fields.optBoolean(\"autocorrect\", true)"));
         assert!(!kotlin.contains("autoCorrect = fields.optBoolean"));
@@ -3710,9 +4773,20 @@ mod tests {
         assert!(runtime.contains("__NEXA_ANDROID_FONT_FAMILY_CASES__"));
         assert!(!runtime.contains("getIdentifier("));
         assert!(!runtime.contains("assets.open("));
-        assert!(runtime.contains(
-            "NexaDevNodeTag.TEXT, NexaDevNodeTag.SPACER, NexaDevNodeTag.DIVIDER, NexaDevNodeTag.ICON, NexaDevNodeTag.SYSTEM_ICON, NexaDevNodeTag.FONT_ICON, NexaDevNodeTag.LINEAR_GRADIENT"
-        ));
+        for node_kind in [
+            "TEXT",
+            "SPACER",
+            "DIVIDER",
+            "ICON",
+            "SYSTEM_ICON",
+            "FONT_ICON",
+            "LINEAR_GRADIENT",
+        ] {
+            assert!(
+                runtime.contains(&format!("NexaDevNodeKind.{node_kind}")),
+                "Android DevRuntime is missing {node_kind} dispatch"
+            );
+        }
     }
 
     #[test]

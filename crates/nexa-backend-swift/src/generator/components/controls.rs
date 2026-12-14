@@ -134,11 +134,18 @@ pub(crate) fn render_button_node(
         || "nil".to_owned(),
         crate::generator::colors::expression_for_color,
     );
-    let loading = loading.map_or_else(|| "false".to_owned(), property_bool_expression);
-    let disabled = disabled.map_or_else(|| "false".to_owned(), property_bool_expression);
+    let contract = nexa_ir::ui_semantics::component_contract(NodeKind::Button);
+    let loading_default = contract
+        .effective_bool_default("loading")
+        .expect("Button contract must declare a boolean effective default for loading");
+    let disabled_default = contract
+        .effective_bool_default("disabled")
+        .expect("Button contract must declare a boolean effective default for disabled");
+    let loading = loading.map_or_else(|| loading_default.to_string(), property_bool_expression);
+    let disabled = disabled.map_or_else(|| disabled_default.to_string(), property_bool_expression);
     let accessibility_label = accessibility_label.map_or_else(|| expression(label), expression);
 
-    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Button)
+    let primitive = contract
         .swift_primitive
         .expect("Button primitive must come from its shared component contract");
     out.line_at(depth, format_args!("{primitive}("));
@@ -276,12 +283,19 @@ pub(crate) fn render_native_action_button(button: &Node, depth: usize, out: &mut
     out.push('}');
 
     if disabled.is_some() || loading.is_some() {
+        let contract = nexa_ir::ui_semantics::component_contract(NodeKind::Button);
+        let disabled_default = contract
+            .effective_bool_default("disabled")
+            .expect("Button contract must declare a boolean effective default for disabled");
+        let loading_default = contract
+            .effective_bool_default("loading")
+            .expect("Button contract must declare a boolean effective default for loading");
         let disabled = disabled
             .as_ref()
-            .map_or_else(|| "false".to_owned(), property_bool_expression);
+            .map_or_else(|| disabled_default.to_string(), property_bool_expression);
         let loading = loading
             .as_ref()
-            .map_or_else(|| "false".to_owned(), property_bool_expression);
+            .map_or_else(|| loading_default.to_string(), property_bool_expression);
         out.push_str(&format!(".disabled(({disabled}) || ({loading}))"));
     }
     if let Some(tint) = tint {

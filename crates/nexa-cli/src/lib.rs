@@ -7,6 +7,7 @@ mod dependencies;
 /// Renderers for reference tables that restate a machine-readable source of
 /// truth, gated by the tests in `tests/plugin_reference.rs`.
 pub mod docs;
+mod ota;
 mod plugin;
 mod plugin_cli;
 mod project;
@@ -58,6 +59,31 @@ pub fn generate_project(
         output.display().to_string(),
         "--name".to_owned(),
         name.to_owned(),
+    ];
+    project::run(&arguments)
+}
+
+/// Generate an OTA-enabled native host through Nexa's project pipeline.
+#[doc(hidden)]
+pub fn generate_ota_project(
+    input: &std::path::Path,
+    target: &str,
+    output: &std::path::Path,
+    name: &str,
+) -> Result<(), String> {
+    if !matches!(target, "ios" | "android" | "all") {
+        return Err(format!("unsupported generation target `{target}`"));
+    }
+    let arguments = vec![
+        input.display().to_string(),
+        "--target".to_owned(),
+        target.to_owned(),
+        "--out".to_owned(),
+        output.display().to_string(),
+        "--name".to_owned(),
+        name.to_owned(),
+        "--host-mode".to_owned(),
+        "ota".to_owned(),
     ];
     project::run(&arguments)
 }

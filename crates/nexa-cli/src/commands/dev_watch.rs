@@ -510,7 +510,9 @@ fn reload_or_rebuild_dev_app(
     }
     let publish_started = Instant::now();
     for (target, module) in &modules {
-        context.server.publish_module_with_timing(
+        publish_compiled_target(
+            context.server,
+            compiler,
             *target,
             Arc::clone(module),
             detected_at,
@@ -539,6 +541,204 @@ fn reload_or_rebuild_dev_app(
     Ok(false)
 }
 
+fn publish_compiled_target(
+    server: &nexa_dev_server::DevServer,
+    compiler: &mut crate::project::DevProjectCompiler,
+    target: nexa_dev_protocol::TargetPlatform,
+    module: Arc<nexa_dev_ir::DevProgram>,
+    detected_at: Instant,
+    compile_elapsed: Duration,
+) -> Result<(), String> {
+    let portable = compiler
+        .pending_portable
+        .remove(&target)
+        .unwrap_or_else(|| Err("portable compiler result is unavailable".to_owned()));
+
+    if server.has_program_delta_client(target)? {
+        server.retain_dev_module_for_reconnect(target, Arc::clone(&module))?;
+        return publish_typed_portable_update(
+            server,
+            compiler,
+            target,
+            module,
+            detected_at,
+            compile_elapsed,
+            portable,
+        );
+    }
+
+    match server.publish_module_with_timing(
+        target,
+        Arc::clone(&module),
+        detected_at,
+        compile_elapsed,
+    ) {
+        Ok(()) => publish_legacy_portable_baseline(server, compiler, target, portable),
+        Err(error) if error.contains("ProgramDeltaV1") => {
+            // A typed host may connect between the query and Dev IR publish.
+            // The server rejects the mixed stream atomically; retry on the
+            // typed path while retaining the current Dev IR for later legacy
+            // reconnects.
+            server.retain_dev_module_for_reconnect(target, Arc::clone(&module))?;
+            publish_typed_portable_update(
+                server,
+                compiler,
+                target,
+                module,
+                detected_at,
+                compile_elapsed,
+                portable,
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn publish_legacy_portable_baseline(
+    server: &nexa_dev_server::DevServer,
+    compiler: &mut crate::project::DevProjectCompiler,
+    target: nexa_dev_protocol::TargetPlatform,
+    portable: Result<nexa_compiler::PortableCompilation, String>,
+) -> Result<(), String> {
+    let next = match portable {
+        Ok(next) => next,
+        Err(error) => {
+            compiler.active_portable.remove(&target);
+            eprintln!(
+                "Nexa {target:?} portable update unavailable; this host will continue with Dev IR: {error}"
+            );
+            return Ok(());
+        }
+    };
+
+    let unchanged = compiler.active_portable.get(&target).is_some_and(|active| {
+        active.compilation.program == next.program
+            && active.compilation.declarations == next.declarations
+    });
+    let revision = match compiler.active_portable.get(&target) {
+        Some(active) if unchanged => active.revision,
+        Some(active) => active
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| format!("portable revision overflow for {target:?}"))?,
+        None => 0,
+    };
+    if let Err(error) = server.publish_portable_baseline(
+        target,
+        revision,
+        next.program.clone(),
+        next.declarations.clone(),
+    ) {
+        compiler.active_portable.remove(&target);
+        eprintln!(
+            "Nexa {target:?} portable baseline unavailable; this host will continue with Dev IR: {error}"
+        );
+        return Ok(());
+    }
+    compiler.active_portable.insert(
+        target,
+        crate::project::DevPortableProgram {
+            compilation: next,
+            revision,
+        },
+    );
+    Ok(())
+}
+
+fn publish_typed_portable_update(
+    server: &nexa_dev_server::DevServer,
+    compiler: &mut crate::project::DevProjectCompiler,
+    target: nexa_dev_protocol::TargetPlatform,
+    module: Arc<nexa_dev_ir::DevProgram>,
+    detected_at: Instant,
+    compile_elapsed: Duration,
+    portable: Result<nexa_compiler::PortableCompilation, String>,
+) -> Result<(), String> {
+    let next = match portable {
+        Ok(next) => next,
+        Err(error) => {
+            server.require_program_delta_rebuild(
+                target,
+                format!("portable compiler cannot represent this source change: {error}"),
+            )?;
+            compiler.active_portable.remove(&target);
+            return Ok(());
+        }
+    };
+
+    let Some(active) = compiler.active_portable.get(&target) else {
+        server.require_program_delta_rebuild(
+            target,
+            "no active portable baseline is retained for this typed host",
+        )?;
+        return Ok(());
+    };
+    if active.compilation.program == next.program
+        && active.compilation.declarations == next.declarations
+    {
+        return Ok(());
+    }
+
+    let delta = match nexa_program::ProgramDelta::between(
+        &active.compilation.program,
+        &next.program,
+        active.revision,
+        &active.compilation.declarations,
+        &next.declarations,
+    ) {
+        Ok(delta) => delta,
+        Err(error) => {
+            server.require_program_delta_rebuild(
+                target,
+                format!("portable candidate validation failed: {error}"),
+            )?;
+            compiler.active_portable.remove(&target);
+            return Ok(());
+        }
+    };
+    let Some(delta) = delta else {
+        server.require_program_delta_rebuild(
+            target,
+            "source change requires a new portable baseline; rebuild the dev host",
+        )?;
+        compiler.active_portable.remove(&target);
+        return Ok(());
+    };
+    let next_revision = delta.next_revision;
+    match server.publish_program_delta(target, delta) {
+        Ok(()) => {
+            compiler.active_portable.insert(
+                target,
+                crate::project::DevPortableProgram {
+                    compilation: next,
+                    revision: next_revision,
+                },
+            );
+            Ok(())
+        }
+        Err(error) if error.contains("no connected client negotiated") => {
+            // The typed host can disconnect after the mode query. If it is
+            // gone, the server can safely resume the legacy stream.
+            if !server.has_program_delta_client(target)? {
+                server.publish_module_with_timing(target, module, detected_at, compile_elapsed)?;
+                publish_legacy_portable_baseline(server, compiler, target, Ok(next))
+            } else {
+                server.require_program_delta_rebuild(target, error)?;
+                compiler.active_portable.remove(&target);
+                Ok(())
+            }
+        }
+        Err(error) => {
+            server.require_program_delta_rebuild(
+                target,
+                format!("portable delta could not be activated: {error}"),
+            )?;
+            compiler.active_portable.remove(&target);
+            Ok(())
+        }
+    }
+}
+
 fn rebuild_dev_app(
     context: &DevWatchContext<'_>,
     compiler: &mut crate::project::DevProjectCompiler,
@@ -557,6 +757,17 @@ fn rebuild_dev_app(
         compiler,
     )?;
     let task_sets = background_tasks_by_target(&modules);
+    for (target, module) in &modules {
+        if context.server.has_program_delta_client(*target)? {
+            context
+                .server
+                .retain_dev_module_for_reconnect(*target, Arc::clone(module))?;
+            context.server.require_program_delta_rebuild(
+                *target,
+                "native host inputs changed; rebuild the dev host",
+            )?;
+        }
+    }
     crate::project::run(context.project_args)?;
     build_platforms(
         context.output,
@@ -568,6 +779,7 @@ fn rebuild_dev_app(
     for (target, module) in modules {
         context.server.publish_module(target, module)?;
     }
+    compiler.install_initial_portable_baselines(context.server);
     *plugin_roots = refreshed_plugin_roots;
     Ok(task_sets)
 }
@@ -610,5 +822,120 @@ pub(super) fn parse_dev_diagnostic(entry: &Path, message: &str) -> nexa_dev_prot
         line,
         column,
         message: detail.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod portable_watcher_tests {
+    use super::publish_compiled_target;
+    use crate::project::DevProjectCompiler;
+    use std::time::Duration;
+    use std::{sync::Arc, time::Instant};
+
+    const TARGET: nexa_dev_protocol::TargetPlatform = nexa_dev_protocol::TargetPlatform::Android;
+
+    fn compilation(source: &str) -> nexa_compiler::Compilation {
+        nexa_compiler::compile_with_warnings(source).expect("source compiles to typed IR")
+    }
+
+    fn source_with_count(initial: i32) -> String {
+        format!("app Watcher {{ state count: Int32 = {initial} Column {{ Text(count) }} }}")
+    }
+
+    #[test]
+    fn initial_portable_baseline_uses_the_existing_typed_compilation() {
+        let compiled = compilation(&source_with_count(1));
+        let portable = nexa_compiler::lower_portable_with_declarations(&compiled.module)
+            .expect("typed module lowers to portable program");
+        let dev_program = nexa_dev_ir::lower(&compiled.module, "dev-0");
+        let server = nexa_dev_server::DevServer::bind([(TARGET, dev_program)]).expect("bind");
+        let mut compiler = DevProjectCompiler::default();
+        compiler.pending_portable.insert(TARGET, Ok(portable));
+
+        compiler.install_initial_portable_baselines(&server);
+
+        assert!(
+            server
+                .has_portable_baseline(TARGET)
+                .expect("baseline query")
+        );
+        assert_eq!(compiler.active_portable[&TARGET].revision, 0);
+    }
+
+    #[test]
+    fn legacy_update_refreshes_portable_baseline_without_reparsing() {
+        let first = compilation(&source_with_count(1));
+        let first_portable = nexa_compiler::lower_portable_with_declarations(&first.module)
+            .expect("first typed module lowers");
+        let first_program = first_portable.program.clone();
+        let dev_program = nexa_dev_ir::lower(&first.module, "dev-0");
+        let server = nexa_dev_server::DevServer::bind([(TARGET, dev_program)]).expect("bind");
+        let mut compiler = DevProjectCompiler::default();
+        compiler.pending_portable.insert(TARGET, Ok(first_portable));
+        compiler.install_initial_portable_baselines(&server);
+
+        let next = compilation(&source_with_count(2));
+        let next_portable = nexa_compiler::lower_portable_with_declarations(&next.module)
+            .expect("next typed module lowers");
+        let next_dev = Arc::new(nexa_dev_ir::lower(&next.module, "dev-1"));
+        compiler.pending_portable.insert(TARGET, Ok(next_portable));
+        publish_compiled_target(
+            &server,
+            &mut compiler,
+            TARGET,
+            next_dev,
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect("legacy update publishes");
+
+        assert!(
+            server
+                .has_portable_baseline(TARGET)
+                .expect("baseline query")
+        );
+        let active = &compiler.active_portable[&TARGET];
+        assert_eq!(active.revision, 1);
+        assert_ne!(active.compilation.program, first_program);
+    }
+
+    #[test]
+    fn unsupported_legacy_source_keeps_dev_ir_and_drops_portable_baseline() {
+        let first = compilation(&source_with_count(1));
+        let first_portable = nexa_compiler::lower_portable_with_declarations(&first.module)
+            .expect("first typed module lowers");
+        let dev_program = nexa_dev_ir::lower(&first.module, "dev-0");
+        let server = nexa_dev_server::DevServer::bind([(TARGET, dev_program)]).expect("bind");
+        let mut compiler = DevProjectCompiler::default();
+        compiler.pending_portable.insert(TARGET, Ok(first_portable));
+        compiler.install_initial_portable_baselines(&server);
+
+        let unsupported = compilation(
+            "app Watcher { screen Home { state localCount: Int32 = 0 Text(localCount) } NavigationStack(root: Home) }",
+        );
+        let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
+            .expect_err("screen-local state is outside the portable subset")
+            .to_string();
+        let dev_program = Arc::new(nexa_dev_ir::lower(&unsupported.module, "dev-1"));
+        compiler
+            .pending_portable
+            .insert(TARGET, Err(portable_error));
+
+        publish_compiled_target(
+            &server,
+            &mut compiler,
+            TARGET,
+            dev_program,
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect("unsupported portable source remains a valid legacy update");
+
+        assert!(
+            !server
+                .has_portable_baseline(TARGET)
+                .expect("baseline query")
+        );
+        assert!(!compiler.active_portable.contains_key(&TARGET));
     }
 }

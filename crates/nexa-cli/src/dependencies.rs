@@ -256,7 +256,7 @@ fn package_content_hash(root: &Path) -> Result<String, String> {
 
     fn read_tracked_file(root: &Path, relative: &[u8], hash: &mut u64) -> Result<(), String> {
         let relative = String::from_utf8_lossy(relative);
-        let relative_path = Path::new(relative.as_ref());
+        let relative_path = Path::new(relative.as_ref() as &str);
         if relative_path.is_absolute()
             || relative_path
                 .components()

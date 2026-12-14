@@ -1,0 +1,782 @@
+//! File-backed, verified OTA staging and restart-safe recovery.
+//!
+//! The caller supplies an app-private directory. Every selected non-baseline
+//! artifact is re-read and re-verified before its program bytes are returned.
+
+use crate::{
+    ActivationPolicy, BundleArtifact, HostPolicy, LiveActivationOutcome, LiveActivationTicket,
+    RecoveryError, RecoveryLedger, RecoveryOutcome, RecoveryProgram, RecoverySlot, Sha256Digest,
+    StartupSelection, TrustedBundleKey, UpdateError, VerifiedBundle, verify_bundle,
+};
+use nexa_program::PortableProgram;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const STORE_SCHEMA_VERSION: u16 = 2;
+const MAX_STORE_RECORD_BYTES: u64 = 1024 * 1024;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreRecord {
+    schema_version: u16,
+    ledger: RecoveryLedger,
+    candidate_policy: Option<ActivationPolicy>,
+    pending_health: Option<HealthAttemptToken>,
+    next_health_attempt: u64,
+}
+
+/// Identifies one exact candidate activation attempt. It cannot confirm a
+/// later candidate or a later startup of the same bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthAttemptToken {
+    attempt_id: u64,
+    artifact_digest: Sha256Digest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedLiveActivation {
+    pub outcome: RecoveryOutcome,
+    pub health_attempt: HealthAttemptToken,
+}
+
+struct StoreLock {
+    _file: File,
+}
+
+impl StoreLock {
+    fn acquire(root: &Path) -> Result<Self, UpdateError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("install.lock"))
+            .map_err(storage_error)?;
+        #[cfg(unix)]
+        {
+            // SAFETY: the file descriptor remains owned by `file` for the
+            // lifetime of the lock object and flock retains no Rust pointer.
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if result != 0 {
+                return Err(storage_error(std::io::Error::last_os_error()));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(UpdateError::Storage(
+                "durable install locking is supported only on Unix hosts".into(),
+            ));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+/// Verified program bytes selected for native activation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupProgram {
+    /// Present only when this artifact was selected for application startup.
+    /// `verified_candidate` leaves it empty while a native tree is prepared.
+    pub selection: Option<StartupSelection>,
+    pub health_attempt: Option<HealthAttemptToken>,
+    pub release_sequence: u64,
+    pub artifact_digest: Sha256Digest,
+    pub manifest_digest: Sha256Digest,
+    pub program_bytes: Vec<u8>,
+    pub resources: BTreeMap<String, Vec<u8>>,
+}
+
+/// App-private durable store for baseline, last-known-good, and candidate OTA
+/// artifacts. An OS file lock excludes other store instances and processes;
+/// calls on this instance additionally require `&mut self`.
+pub struct InstallStore {
+    root: PathBuf,
+    _lock: StoreLock,
+    trusted_keys: Vec<TrustedBundleKey>,
+    host: HostPolicy,
+    record: StoreRecord,
+}
+
+impl InstallStore {
+    /// Create a store around the app's embedded, trusted baseline `.nxb`.
+    /// The baseline is validated structurally and against this host before it
+    /// is placed in the private artifact directory.
+    pub fn initialize(
+        root: impl AsRef<Path>,
+        baseline_sequence: u64,
+        baseline_program: &[u8],
+        policy: ActivationPolicy,
+        trusted_keys: Vec<TrustedBundleKey>,
+        host: HostPolicy,
+    ) -> Result<Self, UpdateError> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(root.join("artifacts")).map_err(storage_error)?;
+        let lock = StoreLock::acquire(&root)?;
+        let record_path = root.join("install-state.json");
+        if record_path.exists() {
+            return Err(UpdateError::Invalid(
+                "OTA install store is already initialized",
+            ));
+        }
+        validate_program_for_host(baseline_program, &host)?;
+        if baseline_sequence == 0 {
+            return Err(UpdateError::Invalid(
+                "baseline release sequence must be nonzero",
+            ));
+        }
+
+        let digest = Sha256Digest::of(baseline_program);
+        write_artifact(&root, digest, baseline_program)?;
+        let ledger =
+            RecoveryLedger::with_policy(RecoveryProgram::new(baseline_sequence, digest), policy)
+                .map_err(recovery_error)?;
+        let record = StoreRecord {
+            schema_version: STORE_SCHEMA_VERSION,
+            ledger,
+            candidate_policy: None,
+            pending_health: None,
+            next_health_attempt: 1,
+        };
+        persist_record(&root, &record)?;
+        Ok(Self {
+            root,
+            _lock: lock,
+            trusted_keys,
+            host,
+            record,
+        })
+    }
+
+    /// Reopen a store. An unresolved candidate launch is treated as a failed
+    /// health attempt before any artifact can be selected again.
+    pub fn open(
+        root: impl AsRef<Path>,
+        baseline_sequence: u64,
+        embedded_baseline: &[u8],
+        trusted_keys: Vec<TrustedBundleKey>,
+        host: HostPolicy,
+    ) -> Result<Self, UpdateError> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(root.join("artifacts")).map_err(storage_error)?;
+        let lock = StoreLock::acquire(&root)?;
+        let record = read_record(&root)?;
+        validate_record(&record)?;
+        let baseline = record.ledger.baseline();
+        let baseline_digest = Sha256Digest::of(embedded_baseline);
+        if baseline.release_sequence != baseline_sequence || baseline.digest != baseline_digest {
+            return Err(UpdateError::Incompatible("embedded baseline identity"));
+        }
+        validate_program_for_host(embedded_baseline, &host)?;
+        let stored_baseline = read_artifact(&root, baseline.digest)?;
+        if stored_baseline != embedded_baseline {
+            return Err(UpdateError::DigestMismatch("embedded baseline"));
+        }
+        let mut store = Self {
+            root,
+            _lock: lock,
+            trusted_keys,
+            host,
+            record,
+        };
+        if store.record.pending_health.is_some() {
+            let mut next = store.record.clone();
+            next.ledger.report_active_failure();
+            next.pending_health = None;
+            next.candidate_policy = None;
+            persist_record(&store.root, &next)?;
+            store.record = next;
+        }
+        Ok(store)
+    }
+
+    pub fn ledger(&self) -> &RecoveryLedger {
+        &self.record.ledger
+    }
+
+    /// Verify a complete signed bundle before storing it and adding its digest
+    /// to the candidate recovery position.
+    pub fn stage_bundle(&mut self, bundle_bytes: &[u8]) -> Result<RecoveryOutcome, UpdateError> {
+        let artifact = BundleArtifact::decode(bundle_bytes)?;
+        let verified = verify_bundle(
+            &artifact.signed_manifest,
+            &self.trusted_keys,
+            &self.host,
+            &artifact.program_bytes,
+            &artifact.resources,
+        )?;
+        let digest = Sha256Digest::of(bundle_bytes);
+        let recovery_program = RecoveryProgram::new(verified.release_sequence, digest);
+        let mut next = self.record.clone();
+        let outcome = next
+            .ledger
+            .stage_candidate(recovery_program)
+            .map_err(recovery_error)?;
+        next.candidate_policy = Some(
+            if next.ledger.activation_policy() == ActivationPolicy::Live
+                && artifact.signed_manifest.manifest.activation == ActivationPolicy::Live
+            {
+                ActivationPolicy::Live
+            } else {
+                ActivationPolicy::NextLaunch
+            },
+        );
+        write_artifact(&self.root, digest, bundle_bytes)?;
+        persist_record(&self.root, &next)?;
+        self.record = next;
+        Ok(outcome)
+    }
+
+    /// Persist the startup selection before returning program bytes. Candidate
+    /// bytes are marked pending health so the next process start can roll back
+    /// an interrupted launch.
+    pub fn select_for_startup(&mut self) -> Result<StartupProgram, UpdateError> {
+        for _ in 0..3 {
+            let mut next = self.record.clone();
+            let selection = next.ledger.select_on_startup();
+            let (program, is_baseline, allow_rollback) = match selection {
+                StartupSelection::CandidateNeedsHealth(program) => (program, false, false),
+                StartupSelection::LastKnownGood(program) => (program, false, true),
+                StartupSelection::Baseline(program) => (program, true, true),
+            };
+            match self.read_verified_program(program, is_baseline, allow_rollback) {
+                Ok(mut output) => {
+                    let is_candidate =
+                        matches!(selection, StartupSelection::CandidateNeedsHealth(_));
+                    let health_attempt = if is_candidate {
+                        Some(allocate_health_attempt(&mut next, program.digest)?)
+                    } else {
+                        None
+                    };
+                    next.pending_health = health_attempt;
+                    persist_record(&self.root, &next)?;
+                    output.selection = Some(selection);
+                    output.health_attempt = health_attempt;
+                    self.record = next;
+                    return Ok(output);
+                }
+                Err(error) if !is_baseline => {
+                    next.ledger.report_active_failure();
+                    next.pending_health = None;
+                    next.candidate_policy = None;
+                    persist_record(&self.root, &next)?;
+                    self.record = next;
+                    let _ = error;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(UpdateError::Invalid(
+            "no verifiable recovery artifact remains",
+        ))
+    }
+
+    pub fn confirm_healthy(
+        &mut self,
+        attempt: HealthAttemptToken,
+    ) -> Result<RecoveryOutcome, UpdateError> {
+        if self.record.pending_health != Some(attempt)
+            || self.record.ledger.active_slot() != RecoverySlot::Candidate
+            || self
+                .record
+                .ledger
+                .candidate()
+                .map(|candidate| candidate.digest)
+                != Some(attempt.artifact_digest)
+        {
+            return Err(UpdateError::Invalid("stale OTA health confirmation"));
+        }
+        let mut next = self.record.clone();
+        let outcome = next
+            .ledger
+            .confirm_candidate_healthy()
+            .map_err(recovery_error)?;
+        next.pending_health = None;
+        next.candidate_policy = None;
+        persist_record(&self.root, &next)?;
+        self.record = next;
+        Ok(outcome)
+    }
+
+    pub fn report_active_failure(&mut self) -> Result<RecoveryOutcome, UpdateError> {
+        let mut next = self.record.clone();
+        let outcome = next.ledger.report_active_failure();
+        next.pending_health = None;
+        if next.ledger.candidate().is_none() {
+            next.candidate_policy = None;
+        }
+        persist_record(&self.root, &next)?;
+        self.record = next;
+        Ok(outcome)
+    }
+
+    pub fn rollback(&mut self) -> Result<RecoveryOutcome, UpdateError> {
+        let mut next = self.record.clone();
+        let outcome = next.ledger.rollback().map_err(recovery_error)?;
+        next.pending_health = None;
+        if next.ledger.candidate().is_none() {
+            next.candidate_policy = None;
+        }
+        persist_record(&self.root, &next)?;
+        self.record = next;
+        Ok(outcome)
+    }
+
+    /// Prepare a policy-checked Live transition. The caller must stage and
+    /// verify the candidate native tree before committing the returned ticket.
+    pub fn prepare_live(
+        &mut self,
+        defer_reason: Option<crate::LiveDeferReason>,
+    ) -> Result<LiveActivationOutcome, UpdateError> {
+        if self.record.candidate_policy != Some(ActivationPolicy::Live) {
+            return Err(UpdateError::Invalid(
+                "signed bundle policy does not permit Live activation",
+            ));
+        }
+        let mut next = self.record.clone();
+        let outcome = next
+            .ledger
+            .prepare_live(defer_reason)
+            .map_err(recovery_error)?;
+        // The ticket is intentionally process-local. A crash before native
+        // commit leaves the candidate staged for the next launch.
+        self.record = next;
+        Ok(outcome)
+    }
+
+    /// Record a successful native Live swap as pending health. A subsequent
+    /// process start without confirmation will roll the candidate back.
+    pub fn commit_live(
+        &mut self,
+        ticket: LiveActivationTicket,
+    ) -> Result<CommittedLiveActivation, UpdateError> {
+        let mut next = self.record.clone();
+        let outcome = next.ledger.commit_live(ticket).map_err(recovery_error)?;
+        let candidate = next
+            .ledger
+            .candidate()
+            .ok_or(UpdateError::Invalid("live candidate disappeared"))?;
+        let health_attempt = allocate_health_attempt(&mut next, candidate.digest)?;
+        next.pending_health = Some(health_attempt);
+        persist_record(&self.root, &next)?;
+        self.record = next;
+        Ok(CommittedLiveActivation {
+            outcome,
+            health_attempt,
+        })
+    }
+
+    /// Return a re-verified candidate's portable program for native preparation
+    /// without changing startup selection or activation state.
+    pub fn verified_candidate(&self) -> Result<StartupProgram, UpdateError> {
+        let candidate = self
+            .record
+            .ledger
+            .candidate()
+            .ok_or(UpdateError::Invalid("no OTA candidate is staged"))?;
+        self.read_verified_program(candidate, false, false)
+    }
+
+    fn read_verified_program(
+        &self,
+        recovery: RecoveryProgram,
+        is_baseline: bool,
+        allow_rollback: bool,
+    ) -> Result<StartupProgram, UpdateError> {
+        let bytes = read_artifact(&self.root, recovery.digest)?;
+        if Sha256Digest::of(&bytes) != recovery.digest {
+            return Err(UpdateError::DigestMismatch("stored OTA artifact"));
+        }
+        if is_baseline {
+            validate_program_for_host(&bytes, &self.host)?;
+            return Ok(StartupProgram {
+                selection: Some(StartupSelection::Baseline(recovery)),
+                health_attempt: None,
+                release_sequence: recovery.release_sequence,
+                artifact_digest: recovery.digest,
+                manifest_digest: recovery.digest,
+                program_bytes: bytes,
+                resources: BTreeMap::new(),
+            });
+        }
+
+        let artifact = BundleArtifact::decode(&bytes)?;
+        if artifact.signed_manifest.manifest.release_sequence != recovery.release_sequence {
+            return Err(UpdateError::Incompatible("stored release sequence"));
+        }
+        if !allow_rollback {
+            let expected_policy = if self.record.ledger.activation_policy()
+                == ActivationPolicy::Live
+                && artifact.signed_manifest.manifest.activation == ActivationPolicy::Live
+            {
+                ActivationPolicy::Live
+            } else {
+                ActivationPolicy::NextLaunch
+            };
+            if self.record.candidate_policy != Some(expected_policy) {
+                return Err(UpdateError::Incompatible("stored activation policy"));
+            }
+        }
+        let mut host = self.host.clone();
+        // Retained fallback releases are allowed to be below the current
+        // installation floor; the ledger already enforces monotonic staging.
+        if allow_rollback {
+            host.minimum_release_sequence = recovery.release_sequence.saturating_sub(1);
+        }
+        let verified = verify_bundle(
+            &artifact.signed_manifest,
+            &self.trusted_keys,
+            &host,
+            &artifact.program_bytes,
+            &artifact.resources,
+        )?;
+        Ok(startup_program(recovery, verified, artifact))
+    }
+}
+
+fn startup_program(
+    recovery: RecoveryProgram,
+    verified: VerifiedBundle,
+    artifact: BundleArtifact,
+) -> StartupProgram {
+    StartupProgram {
+        selection: None,
+        health_attempt: None,
+        release_sequence: verified.release_sequence,
+        artifact_digest: recovery.digest,
+        manifest_digest: verified.manifest_digest,
+        program_bytes: artifact.program_bytes,
+        resources: artifact.resources,
+    }
+}
+
+fn validate_program_for_host(
+    bytes: &[u8],
+    host: &HostPolicy,
+) -> Result<PortableProgram, UpdateError> {
+    let program = PortableProgram::decode(bytes).map_err(UpdateError::PortableProgram)?;
+    if program.manifest.app_identity != host.app_id {
+        return Err(UpdateError::Incompatible("portable program identity"));
+    }
+    if program.manifest.minimum_runtime_abi > host.runtime.vm_abi {
+        return Err(UpdateError::Incompatible("minimum runtime ABI"));
+    }
+    if program.manifest.semantic_contract_version != u32::from(host.runtime.render_contract) {
+        return Err(UpdateError::Incompatible("component contract version"));
+    }
+    for capability in &program.capabilities {
+        match host.allowed_capabilities.get(&capability.stable_id) {
+            Some(version) if *version == capability.abi_version => (),
+            _ => return Err(UpdateError::CapabilityDenied(capability.stable_id.clone())),
+        }
+    }
+    Ok(program)
+}
+
+fn allocate_health_attempt(
+    record: &mut StoreRecord,
+    digest: Sha256Digest,
+) -> Result<HealthAttemptToken, UpdateError> {
+    let attempt_id = record.next_health_attempt;
+    if attempt_id == 0 {
+        return Err(UpdateError::Limit("OTA health attempt ID"));
+    }
+    record.next_health_attempt = attempt_id
+        .checked_add(1)
+        .ok_or(UpdateError::Limit("OTA health attempt ID"))?;
+    Ok(HealthAttemptToken {
+        attempt_id,
+        artifact_digest: digest,
+    })
+}
+
+fn validate_record(record: &StoreRecord) -> Result<(), UpdateError> {
+    if record.schema_version != STORE_SCHEMA_VERSION {
+        return Err(UpdateError::Invalid(
+            "unsupported OTA install-state version",
+        ));
+    }
+    record.ledger.validate().map_err(recovery_error)?;
+    if record.ledger.selected_program().is_none() {
+        return Err(UpdateError::Invalid(
+            "OTA recovery ledger has no active position",
+        ));
+    }
+    let active_candidate = record.ledger.active_slot() == RecoverySlot::Candidate;
+    if active_candidate != record.pending_health.is_some() {
+        return Err(UpdateError::Invalid(
+            "OTA active candidate and health marker disagree",
+        ));
+    }
+    if let Some(attempt) = record.pending_health
+        && record.ledger.candidate().map(|candidate| candidate.digest)
+            != Some(attempt.artifact_digest)
+    {
+        return Err(UpdateError::Invalid(
+            "OTA health marker references a different candidate",
+        ));
+    }
+    if record.ledger.candidate().is_some() != record.candidate_policy.is_some() {
+        return Err(UpdateError::Invalid(
+            "OTA candidate and activation policy disagree",
+        ));
+    }
+    if record.next_health_attempt == 0 {
+        return Err(UpdateError::Invalid(
+            "OTA health attempt counter is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn read_record(root: &Path) -> Result<StoreRecord, UpdateError> {
+    let path = root.join("install-state.json");
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(storage_error)?
+        .take(MAX_STORE_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(storage_error)?;
+    decode_record(&bytes)
+}
+
+fn decode_record(bytes: &[u8]) -> Result<StoreRecord, UpdateError> {
+    if bytes.len() as u64 > MAX_STORE_RECORD_BYTES {
+        return Err(UpdateError::Limit("OTA install-state bytes"));
+    }
+    serde_json::from_slice(bytes).map_err(|_| UpdateError::Invalid("OTA install-state encoding"))
+}
+
+fn persist_record(root: &Path, record: &StoreRecord) -> Result<(), UpdateError> {
+    validate_record(record)?;
+    let bytes =
+        serde_json::to_vec(record).map_err(|error| UpdateError::Storage(error.to_string()))?;
+    if bytes.len() as u64 > MAX_STORE_RECORD_BYTES {
+        return Err(UpdateError::Limit("OTA install-state bytes"));
+    }
+    atomic_write(&root.join("install-state.json"), &bytes)
+}
+
+fn write_artifact(root: &Path, digest: Sha256Digest, bytes: &[u8]) -> Result<(), UpdateError> {
+    if bytes.len() > crate::MAX_BUNDLE_ARTIFACT_BYTES {
+        return Err(UpdateError::Limit("OTA install artifact bytes"));
+    }
+    fs::create_dir_all(root.join("artifacts")).map_err(storage_error)?;
+    let path = artifact_path(root, digest);
+    if path.exists() {
+        let existing = read_artifact(root, digest)?;
+        if existing != bytes {
+            return Err(UpdateError::DigestMismatch("content-addressed artifact"));
+        }
+        return Ok(());
+    }
+    atomic_write(&path, bytes)
+}
+
+fn read_artifact(root: &Path, digest: Sha256Digest) -> Result<Vec<u8>, UpdateError> {
+    let path = artifact_path(root, digest);
+    let metadata = fs::metadata(&path).map_err(storage_error)?;
+    if metadata.len() > crate::MAX_BUNDLE_ARTIFACT_BYTES as u64 {
+        return Err(UpdateError::Limit("OTA stored artifact bytes"));
+    }
+    fs::read(path).map_err(storage_error)
+}
+
+fn artifact_path(root: &Path, digest: Sha256Digest) -> PathBuf {
+    root.join("artifacts")
+        .join(format!("{}.bin", encode_hex(&digest.0)))
+}
+
+fn atomic_write(destination: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
+    let parent = destination
+        .parent()
+        .ok_or(UpdateError::Invalid("OTA storage path has no parent"))?;
+    for _ in 0..1024 {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".nexa-install-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(storage_error(error)),
+        };
+        let result = (|| {
+            file.write_all(bytes).map_err(storage_error)?;
+            file.sync_all().map_err(storage_error)?;
+            drop(file);
+            fs::rename(&temp, destination).map_err(storage_error)?;
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(storage_error)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        return result;
+    }
+    Err(UpdateError::Storage(
+        "could not allocate a unique atomic-write file".into(),
+    ))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn storage_error(error: std::io::Error) -> UpdateError {
+    UpdateError::Storage(error.to_string())
+}
+
+fn recovery_error(error: RecoveryError) -> UpdateError {
+    UpdateError::Invalid(match error {
+        RecoveryError::CandidateAlreadyPresent => "OTA candidate already exists",
+        RecoveryError::CandidateSequenceNotIncreasing => {
+            "OTA candidate sequence is not greater than retained releases"
+        }
+        RecoveryError::NoCandidate => "no OTA candidate is staged",
+        RecoveryError::NextLaunchPolicyDoesNotPrepareLive => {
+            "NextLaunch policy does not permit live activation"
+        }
+        RecoveryError::CandidateAlreadyActive => "OTA candidate is already active",
+        RecoveryError::NoPreparedLiveCandidate => "no OTA live candidate is prepared",
+        RecoveryError::StaleLiveTicket => "OTA live activation ticket is stale",
+        RecoveryError::CandidateNotActive => "OTA candidate is not active",
+        RecoveryError::NoRollbackAvailable => "no OTA rollback is available",
+        RecoveryError::LiveTicketExhausted => "OTA live ticket sequence exhausted",
+        RecoveryError::ZeroReleaseSequence => "OTA release sequence must be nonzero",
+        RecoveryError::InvariantViolation => "OTA recovery ledger invariants are violated",
+    })
+}
+
+#[cfg(test)]
+mod malformed_recovery_corpus_tests {
+    use super::*;
+    use crate::{Platform, RuntimeCompatibility};
+
+    fn sample_record() -> StoreRecord {
+        let ledger = RecoveryLedger::with_policy(
+            RecoveryProgram::new(1, Sha256Digest::of(b"embedded baseline")),
+            ActivationPolicy::NextLaunch,
+        )
+        .expect("nonzero baseline is valid");
+        StoreRecord {
+            schema_version: STORE_SCHEMA_VERSION,
+            ledger,
+            candidate_policy: None,
+            pending_health: None,
+            next_health_attempt: 1,
+        }
+    }
+
+    fn exercise(bytes: &[u8]) {
+        if let Ok(record) = decode_record(bytes) {
+            // Some mutations remain syntactically valid JSON but violate the
+            // persisted schema or recovery invariants. They must be rejected
+            // cleanly; any accepted record must retain a valid ledger.
+            if validate_record(&record).is_ok() {
+                assert!(record.ledger.validate().is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_deterministic_recovery_mutation_corpus_never_panics_or_accepts_invalid_state() {
+        let encoded = serde_json::to_vec(&sample_record()).expect("sample record serializes");
+        exercise(&encoded);
+        for length in 0..encoded.len() {
+            exercise(&encoded[..length]);
+        }
+        for index in 0..encoded.len() {
+            for mask in [0x01, 0x80, 0xff] {
+                let mut mutated = encoded.clone();
+                mutated[index] ^= mask;
+                exercise(&mutated);
+            }
+        }
+
+        let mut state = 0x19c4_5e77u32;
+        for round in 0..128usize {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let length = (state as usize) % 512;
+            let mut input = Vec::with_capacity(length);
+            for _ in 0..length {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                input.push((state as u8).wrapping_add(round as u8));
+            }
+            exercise(&input);
+        }
+
+        assert!(matches!(
+            decode_record(&vec![b' '; MAX_STORE_RECORD_BYTES as usize + 1]),
+            Err(UpdateError::Limit("OTA install-state bytes"))
+        ));
+    }
+
+    #[test]
+    fn rejected_persisted_recovery_mutations_leave_store_bytes_unchanged() {
+        let directory = nexa_testkit::TempDir::new("nexa-recovery-mutation");
+        let record_path = directory.path().join("install-state.json");
+        let seed = serde_json::to_vec(&sample_record()).expect("sample record serializes");
+        let mut corpus = vec![
+            Vec::new(),
+            b"{".to_vec(),
+            seed[..seed.len() / 2].to_vec(),
+            vec![0xff, 0xfe, 0x80],
+            vec![b' '; MAX_STORE_RECORD_BYTES as usize + 1],
+        ];
+        for index in [0, seed.len() / 2, seed.len() - 1] {
+            for mask in [0x01, 0x80, 0xff] {
+                let mut mutated = seed.clone();
+                mutated[index] ^= mask;
+                corpus.push(mutated);
+            }
+        }
+        corpus.push(seed);
+
+        let host = HostPolicy {
+            app_id: "mutation-corpus".to_owned(),
+            platform: Platform::Android,
+            channel: "test".to_owned(),
+            runtime: RuntimeCompatibility {
+                host_id: "mutation-corpus".to_owned(),
+                platform: Platform::Android,
+                vm_abi: 1,
+                render_contract: 1,
+                bytecode_major: nexa_program::FORMAT_MAJOR,
+                bytecode_minor: nexa_program::FORMAT_MINOR,
+            },
+            minimum_release_sequence: 0,
+            allowed_capabilities: BTreeMap::new(),
+        };
+
+        for bytes in corpus {
+            fs::write(&record_path, &bytes).expect("write mutation corpus entry");
+            let result = InstallStore::open(directory.path(), 0, &[], Vec::new(), host.clone());
+            assert!(result.is_err(), "invalid fixture context must reject input");
+            assert_eq!(
+                fs::read(&record_path).expect("read persisted record"),
+                bytes,
+                "rejected recovery data must not be rewritten",
+            );
+        }
+    }
+}

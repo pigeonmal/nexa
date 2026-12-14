@@ -6,8 +6,13 @@
 
 mod component_contract;
 pub use component_contract::{
-    ComponentContract, NativeArgument, NativeChildSlot, NativeEventBinding, NativeModifierStage,
-    component_contract,
+    BUILTIN_COMPONENT_OWNERSHIP, BuiltinComponentLowering, BuiltinComponentOwnership,
+    COMPONENT_CONTRACT_VERSION, ComponentAccessibility, ComponentAnimation, ComponentAxisKind,
+    ComponentAxisParameters, ComponentContract, ComponentIdentity, ComponentLayout,
+    ComponentLifecycle, ComponentNativeStrategy, ComponentPlanKind, NativeArgument,
+    NativeChildSlot, NativeDependencyPolicy, NativeEffectiveDefault, NativeEffectiveDefaultEntry,
+    NativeEventBinding, NativeModifierStage, component_contract, fast_list_axis_strategy,
+    fast_list_strategy,
 };
 
 macro_rules! define_kind_catalog {
@@ -110,10 +115,10 @@ define_kind_catalog! {
     }
 }
 
-/// Native rendering family shared by the generated backends and DevRuntime.
-/// The family is a routing hint only: each backend still emits or calls its
-/// concrete native primitive, while the exhaustive mapping keeps both paths
-/// aligned as node kinds are added.
+// Native rendering family shared by the generated backends and DevRuntime.
+// The family is a routing hint only: each backend still emits or calls its
+// concrete native primitive, while the exhaustive mapping keeps both paths
+// aligned as node kinds are added.
 define_kind_catalog! {
     NodeRenderFamily {
         Structural => ("Structural", "structural", "STRUCTURAL"),
@@ -1651,6 +1656,112 @@ fn modifier_stage_kotlin_name(stage: NativeModifierStage) -> &'static str {
     }
 }
 
+fn component_identity_swift(identity: ComponentIdentity) -> &'static str {
+    match identity {
+        ComponentIdentity::Declaration => "declaration",
+        ComponentIdentity::MountedNode => "mountedNode",
+        ComponentIdentity::KeyedItem => "keyedItem",
+        ComponentIdentity::NavigationRoute => "navigationRoute",
+    }
+}
+
+fn component_identity_kotlin(identity: ComponentIdentity) -> &'static str {
+    match identity {
+        ComponentIdentity::Declaration => "DECLARATION",
+        ComponentIdentity::MountedNode => "MOUNTED_NODE",
+        ComponentIdentity::KeyedItem => "KEYED_ITEM",
+        ComponentIdentity::NavigationRoute => "NAVIGATION_ROUTE",
+    }
+}
+
+fn component_layout_swift(layout: ComponentLayout) -> &'static str {
+    match layout {
+        ComponentLayout::Leaf => "leaf",
+        ComponentLayout::Container => "container",
+        ComponentLayout::Overlay => "overlay",
+        ComponentLayout::Virtualized => "virtualized",
+        ComponentLayout::NativeHost => "nativeHost",
+    }
+}
+
+fn component_layout_kotlin(layout: ComponentLayout) -> &'static str {
+    match layout {
+        ComponentLayout::Leaf => "LEAF",
+        ComponentLayout::Container => "CONTAINER",
+        ComponentLayout::Overlay => "OVERLAY",
+        ComponentLayout::Virtualized => "VIRTUALIZED",
+        ComponentLayout::NativeHost => "NATIVE_HOST",
+    }
+}
+
+fn component_accessibility_swift(accessibility: ComponentAccessibility) -> &'static str {
+    match accessibility {
+        ComponentAccessibility::NativeDefault => "nativeDefault",
+        ComponentAccessibility::ExplicitSemantics => "explicitSemantics",
+        ComponentAccessibility::Decorative => "decorative",
+        ComponentAccessibility::Container => "container",
+    }
+}
+
+fn component_accessibility_kotlin(accessibility: ComponentAccessibility) -> &'static str {
+    match accessibility {
+        ComponentAccessibility::NativeDefault => "NATIVE_DEFAULT",
+        ComponentAccessibility::ExplicitSemantics => "EXPLICIT_SEMANTICS",
+        ComponentAccessibility::Decorative => "DECORATIVE",
+        ComponentAccessibility::Container => "CONTAINER",
+    }
+}
+
+fn component_lifecycle_swift(lifecycle: ComponentLifecycle) -> &'static str {
+    match lifecycle {
+        ComponentLifecycle::Mounted => "mounted",
+        ComponentLifecycle::Visibility => "visibility",
+        ComponentLifecycle::EventScoped => "eventScoped",
+        ComponentLifecycle::NativeOwned => "nativeOwned",
+    }
+}
+
+fn component_lifecycle_kotlin(lifecycle: ComponentLifecycle) -> &'static str {
+    match lifecycle {
+        ComponentLifecycle::Mounted => "MOUNTED",
+        ComponentLifecycle::Visibility => "VISIBILITY",
+        ComponentLifecycle::EventScoped => "EVENT_SCOPED",
+        ComponentLifecycle::NativeOwned => "NATIVE_OWNED",
+    }
+}
+
+fn component_animation_swift(animation: ComponentAnimation) -> &'static str {
+    match animation {
+        ComponentAnimation::NativeTransaction => "nativeTransaction",
+        ComponentAnimation::Transition => "transition",
+        ComponentAnimation::ContinuousNative => "continuousNative",
+        ComponentAnimation::None => "none",
+    }
+}
+
+fn component_animation_kotlin(animation: ComponentAnimation) -> &'static str {
+    match animation {
+        ComponentAnimation::NativeTransaction => "NATIVE_TRANSACTION",
+        ComponentAnimation::Transition => "TRANSITION",
+        ComponentAnimation::ContinuousNative => "CONTINUOUS_NATIVE",
+        ComponentAnimation::None => "NONE",
+    }
+}
+
+fn dependency_policy_swift(policy: NativeDependencyPolicy) -> &'static str {
+    match policy {
+        NativeDependencyPolicy::None => "none",
+        NativeDependencyPolicy::TypedArguments => "typedArguments",
+    }
+}
+
+fn dependency_policy_kotlin(policy: NativeDependencyPolicy) -> &'static str {
+    match policy {
+        NativeDependencyPolicy::None => "NONE",
+        NativeDependencyPolicy::TypedArguments => "TYPED_ARGUMENTS",
+    }
+}
+
 fn render_swift_component_contracts() -> String {
     use std::fmt::Write as _;
 
@@ -1662,14 +1773,27 @@ fn render_swift_component_contracts() -> String {
     output
         .push_str("}\n\nenum NexaDevNativeDefault { case required, null, shapeMeasurementNone }\n");
     output.push_str("enum NexaDevModifierStage { case layout, background, border, shadow, effects, accessibility, animation }\n");
+    output.push_str("enum NexaDevIdentityPolicy { case declaration, mountedNode, keyedItem, navigationRoute }\n");
+    output.push_str(
+        "enum NexaDevLayoutPolicy { case leaf, container, overlay, virtualized, nativeHost }\n",
+    );
+    output.push_str("enum NexaDevAccessibilityPolicy { case nativeDefault, explicitSemantics, decorative, container }\n");
+    output.push_str(
+        "enum NexaDevLifecyclePolicy { case mounted, visibility, eventScoped, nativeOwned }\n",
+    );
+    output.push_str("enum NexaDevAnimationPolicy { case nativeTransaction, transition, continuousNative, none }\n");
+    output.push_str("enum NexaDevDependencyPolicy { case none, typedArguments }\n");
     output.push_str("struct NexaDevNativeArgument { let name: String; let type: NexaDevNativeValueType; let defaultValue: NexaDevNativeDefault }\n");
+    output.push_str("enum NexaDevEffectiveDefaultValue { case boolean(Bool) }\n");
+    output.push_str("struct NexaDevEffectiveDefault { let argument: String; let value: NexaDevEffectiveDefaultValue }\n");
     output.push_str(
         "struct NexaDevChildSlot { let name: String; let repeated: Bool; let optional: Bool }\n",
     );
     output.push_str(
         "struct NexaDevEventBinding { let property: String; let parameters: [String] }\n",
     );
-    output.push_str("struct NexaDevComponentContract { let family: NexaDevRenderFamily; let swiftPrimitive: String?; let kotlinPrimitive: String?; let arguments: [NexaDevNativeArgument]; let childSlots: [NexaDevChildSlot]; let bindings: [NexaDevEventBinding]; let modifierOrder: [NexaDevModifierStage] }\n\n");
+    output.push_str("struct NexaDevComponentStrategy { let plan: String; let axis: String; let axisParameters: String; let swiftAot: String; let iosDev: String; let kotlinAot: String; let androidDev: String; let kotlinPageSnap: String?; let swiftPlatformRow: String; let kotlinPlatformRow: String; let swiftPlatformList: String?; let iosDevPlatformList: String?; let kotlinPlatformList: String?; let androidDevPlatformList: String? }\n");
+    output.push_str("struct NexaDevComponentContract { let family: NexaDevRenderFamily; let identity: NexaDevIdentityPolicy; let layout: NexaDevLayoutPolicy; let accessibility: NexaDevAccessibilityPolicy; let lifecycle: NexaDevLifecyclePolicy; let animation: NexaDevAnimationPolicy; let dependencies: NexaDevDependencyPolicy; let swiftPrimitive: String?; let kotlinPrimitive: String?; let arguments: [NexaDevNativeArgument]; let effectiveDefaults: [NexaDevEffectiveDefault]; let childSlots: [NexaDevChildSlot]; let bindings: [NexaDevEventBinding]; let modifierOrder: [NexaDevModifierStage]; let strategies: [NexaDevComponentStrategy] }\n\n");
     output.push_str(
         "let nexaDevComponentContracts: [NexaDevNodeTag: NexaDevComponentContract] = [\n",
     );
@@ -1677,9 +1801,15 @@ fn render_swift_component_contracts() -> String {
         let contract = component_contract(*kind);
         let _ = writeln!(
             output,
-            "    .{}: NexaDevComponentContract(family: .{}, swiftPrimitive: {}, kotlinPrimitive: {}, arguments: [",
+            "    .{}: NexaDevComponentContract(family: .{}, identity: .{}, layout: .{}, accessibility: .{}, lifecycle: .{}, animation: .{}, dependencies: .{}, swiftPrimitive: {}, kotlinPrimitive: {}, arguments: [",
             kind.swift_name(),
             contract.family.swift_name(),
+            component_identity_swift(contract.identity),
+            component_layout_swift(contract.layout),
+            component_accessibility_swift(contract.accessibility),
+            component_lifecycle_swift(contract.lifecycle),
+            component_animation_swift(contract.animation),
+            dependency_policy_swift(contract.dependencies),
             swift_optional_literal(contract.swift_primitive),
             swift_optional_literal(contract.kotlin_primitive)
         );
@@ -1691,6 +1821,17 @@ fn render_swift_component_contracts() -> String {
                 argument.name,
                 value_type,
                 property_default_name(argument.default)
+            );
+        }
+        output.push_str("    ], effectiveDefaults: [");
+        for entry in contract.effective_defaults {
+            let value = match entry.value {
+                NativeEffectiveDefault::Boolean(value) => format!(".boolean({value})"),
+            };
+            let _ = writeln!(
+                output,
+                "        NexaDevEffectiveDefault(argument: \"{}\", value: {}),",
+                entry.argument, value
             );
         }
         output.push_str("    ], childSlots: [");
@@ -1718,6 +1859,42 @@ fn render_swift_component_contracts() -> String {
         output.push_str("], modifierOrder: [");
         for modifier in contract.modifier_order {
             let _ = write!(output, ".{}, ", modifier_stage_name(*modifier));
+        }
+        output.push_str(" ], strategies: [");
+        for strategy in contract.strategies {
+            let page_snap = strategy
+                .kotlin_page_snap
+                .map_or_else(|| "nil".to_owned(), |value| format!("\"{value}\""));
+            let swift_platform_list = strategy
+                .swift_platform_list
+                .map_or_else(|| "nil".to_owned(), |value| format!("\"{value}\""));
+            let ios_dev_platform_list = strategy
+                .ios_dev_platform_list
+                .map_or_else(|| "nil".to_owned(), |value| format!("\"{value}\""));
+            let kotlin_platform_list = strategy
+                .kotlin_platform_list
+                .map_or_else(|| "nil".to_owned(), |value| format!("\"{value}\""));
+            let android_dev_platform_list = strategy
+                .android_dev_platform_list
+                .map_or_else(|| "nil".to_owned(), |value| format!("\"{value}\""));
+            let _ = write!(
+                output,
+                "NexaDevComponentStrategy(plan: \"{:?}\", axis: \"{:?}\", axisParameters: \"{:?}\", swiftAot: \"{}\", iosDev: \"{}\", kotlinAot: \"{}\", androidDev: \"{}\", kotlinPageSnap: {}, swiftPlatformRow: \"{}\", kotlinPlatformRow: \"{}\", swiftPlatformList: {}, iosDevPlatformList: {}, kotlinPlatformList: {}, androidDevPlatformList: {}), ",
+                strategy.plan,
+                strategy.axis,
+                strategy.axis_parameters,
+                strategy.swift_aot,
+                strategy.ios_dev,
+                strategy.kotlin_aot,
+                strategy.android_dev,
+                page_snap,
+                strategy.swift_platform_row,
+                strategy.kotlin_platform_row,
+                swift_platform_list,
+                ios_dev_platform_list,
+                kotlin_platform_list,
+                android_dev_platform_list
+            );
         }
         output.push_str(" ]),\n");
     }
@@ -1751,10 +1928,23 @@ fn render_kotlin_component_contracts() -> String {
         "}\nenum class NexaDevNativeDefault { REQUIRED, NULL, SHAPE_MEASUREMENT_NONE }\n",
     );
     output.push_str("enum class NexaDevModifierStage { LAYOUT, BACKGROUND, BORDER, SHADOW, EFFECTS, ACCESSIBILITY, ANIMATION }\n");
+    output.push_str("enum class NexaDevIdentityPolicy { DECLARATION, MOUNTED_NODE, KEYED_ITEM, NAVIGATION_ROUTE }\n");
+    output.push_str(
+        "enum class NexaDevLayoutPolicy { LEAF, CONTAINER, OVERLAY, VIRTUALIZED, NATIVE_HOST }\n",
+    );
+    output.push_str("enum class NexaDevAccessibilityPolicy { NATIVE_DEFAULT, EXPLICIT_SEMANTICS, DECORATIVE, CONTAINER }\n");
+    output.push_str(
+        "enum class NexaDevLifecyclePolicy { MOUNTED, VISIBILITY, EVENT_SCOPED, NATIVE_OWNED }\n",
+    );
+    output.push_str("enum class NexaDevAnimationPolicy { NATIVE_TRANSACTION, TRANSITION, CONTINUOUS_NATIVE, NONE }\n");
+    output.push_str("enum class NexaDevDependencyPolicy { NONE, TYPED_ARGUMENTS }\n");
     output.push_str("internal data class NexaDevNativeArgument(val name: String, val type: NexaDevNativeValueType, val defaultValue: NexaDevNativeDefault)\n");
+    output.push_str("internal sealed interface NexaDevEffectiveDefaultValue { data class Boolean(val value: kotlin.Boolean) : NexaDevEffectiveDefaultValue }\n");
+    output.push_str("internal data class NexaDevEffectiveDefault(val argument: String, val value: NexaDevEffectiveDefaultValue)\n");
     output.push_str("internal data class NexaDevChildSlot(val name: String, val repeated: Boolean, val optional: Boolean)\n");
     output.push_str("internal data class NexaDevEventBinding(val property: String, val parameters: List<String>)\n");
-    output.push_str("internal data class NexaDevComponentContract(val family: NexaDevRenderFamily, val swiftPrimitive: String?, val kotlinPrimitive: String?, val arguments: List<NexaDevNativeArgument>, val childSlots: List<NexaDevChildSlot>, val bindings: List<NexaDevEventBinding>, val modifierOrder: List<NexaDevModifierStage>)\n");
+    output.push_str("internal data class NexaDevComponentStrategy(val plan: String, val axis: String, val axisParameters: String, val swiftAot: String, val iosDev: String, val kotlinAot: String, val androidDev: String, val kotlinPageSnap: String?, val swiftPlatformRow: String, val kotlinPlatformRow: String, val swiftPlatformList: String?, val iosDevPlatformList: String?, val kotlinPlatformList: String?, val androidDevPlatformList: String?)\n");
+    output.push_str("internal data class NexaDevComponentContract(val family: NexaDevRenderFamily, val identity: NexaDevIdentityPolicy, val layout: NexaDevLayoutPolicy, val accessibility: NexaDevAccessibilityPolicy, val lifecycle: NexaDevLifecyclePolicy, val animation: NexaDevAnimationPolicy, val dependencies: NexaDevDependencyPolicy, val swiftPrimitive: String?, val kotlinPrimitive: String?, val arguments: List<NexaDevNativeArgument>, val effectiveDefaults: List<NexaDevEffectiveDefault>, val childSlots: List<NexaDevChildSlot>, val bindings: List<NexaDevEventBinding>, val modifierOrder: List<NexaDevModifierStage>, val strategies: List<NexaDevComponentStrategy>)\n");
     output.push_str("internal object NexaDevComponentContracts {\n    val all: Map<NexaDevNodeTag, NexaDevComponentContract> = mapOf(\n");
     for kind in NodeKind::ALL {
         let contract = component_contract(*kind);
@@ -1766,9 +1956,15 @@ fn render_kotlin_component_contracts() -> String {
             .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
         let _ = writeln!(
             output,
-            "        NexaDevNodeTag.{} to NexaDevComponentContract(NexaDevRenderFamily.{}, {}, {}, listOf(",
+            "        NexaDevNodeTag.{} to NexaDevComponentContract(NexaDevRenderFamily.{}, NexaDevIdentityPolicy.{}, NexaDevLayoutPolicy.{}, NexaDevAccessibilityPolicy.{}, NexaDevLifecyclePolicy.{}, NexaDevAnimationPolicy.{}, NexaDevDependencyPolicy.{}, {}, {}, listOf(",
             kind.kotlin_name(),
             contract.family.kotlin_name(),
+            component_identity_kotlin(contract.identity),
+            component_layout_kotlin(contract.layout),
+            component_accessibility_kotlin(contract.accessibility),
+            component_lifecycle_kotlin(contract.lifecycle),
+            component_animation_kotlin(contract.animation),
+            dependency_policy_kotlin(contract.dependencies),
             swift_primitive,
             kotlin_primitive
         );
@@ -1783,6 +1979,19 @@ fn render_kotlin_component_contracts() -> String {
             );
         }
         output.push_str("        ), listOf(");
+        for entry in contract.effective_defaults {
+            let value = match entry.value {
+                NativeEffectiveDefault::Boolean(value) => {
+                    format!("NexaDevEffectiveDefaultValue.Boolean({value})")
+                }
+            };
+            let _ = write!(
+                output,
+                "NexaDevEffectiveDefault(\"{}\", {}), ",
+                entry.argument, value
+            );
+        }
+        output.push_str("), listOf(");
         for slot in contract.child_slots {
             let _ = write!(
                 output,
@@ -1810,6 +2019,42 @@ fn render_kotlin_component_contracts() -> String {
                 output,
                 "NexaDevModifierStage.{}, ",
                 modifier_stage_kotlin_name(*modifier)
+            );
+        }
+        output.push_str("), listOf(");
+        for strategy in contract.strategies {
+            let page_snap = strategy
+                .kotlin_page_snap
+                .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+            let kotlin_platform_list = strategy
+                .kotlin_platform_list
+                .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+            let android_dev_platform_list = strategy
+                .android_dev_platform_list
+                .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+            let swift_platform_list = strategy
+                .swift_platform_list
+                .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+            let ios_dev_platform_list = strategy
+                .ios_dev_platform_list
+                .map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+            let _ = write!(
+                output,
+                "NexaDevComponentStrategy(\"{:?}\", \"{:?}\", \"{:?}\", \"{}\", \"{}\", \"{}\", \"{}\", {}, \"{}\", \"{}\", {}, {}, {}, {}), ",
+                strategy.plan,
+                strategy.axis,
+                strategy.axis_parameters,
+                strategy.swift_aot,
+                strategy.ios_dev,
+                strategy.kotlin_aot,
+                strategy.android_dev,
+                page_snap,
+                strategy.swift_platform_row,
+                strategy.kotlin_platform_row,
+                swift_platform_list,
+                ios_dev_platform_list,
+                kotlin_platform_list,
+                android_dev_platform_list
             );
         }
         output.push_str(")),\n");
@@ -2198,74 +2443,6 @@ define_kind_catalog! {
 }
 
 impl crate::Node {
-    /// Returns the canonical serialized node tag.
-    pub const fn kind(&self) -> NodeKind {
-        use crate::Node;
-        match self {
-            Node::ViewInsets { .. } => NodeKind::ViewInsets,
-            Node::SafeAreaInset { .. } => NodeKind::SafeAreaInset,
-            Node::ScrollHeader { .. } => NodeKind::ScrollHeader,
-            Node::StatusBar { .. } => NodeKind::StatusBar,
-            Node::Direction { .. } => NodeKind::Direction,
-            Node::Appearance { .. } => NodeKind::Appearance,
-            Node::OnAppear { .. } => NodeKind::OnAppear,
-            Node::OnDisappear { .. } => NodeKind::OnDisappear,
-            Node::OnFocus { .. } => NodeKind::OnFocus,
-            Node::OnBlur { .. } => NodeKind::OnBlur,
-            Node::OnActive { .. } => NodeKind::OnActive,
-            Node::OnInactive { .. } => NodeKind::OnInactive,
-            Node::OnBackground { .. } => NodeKind::OnBackground,
-            Node::NavigationTitle(_) => NodeKind::NavigationTitle,
-            Node::SharedTransition { .. } => NodeKind::SharedTransition,
-            Node::Layout { .. } => NodeKind::Layout,
-            Node::ScrollView { .. } => NodeKind::ScrollView,
-            Node::Form { .. } => NodeKind::Form,
-            Node::FormSection { .. } => NodeKind::FormSection,
-            Node::Toolbar { .. } => NodeKind::Toolbar,
-            Node::Text { .. } => NodeKind::Text,
-            Node::ContentUnavailable { .. } => NodeKind::ContentUnavailable,
-            Node::Button { .. } => NodeKind::Button,
-            Node::TextInput { .. } => NodeKind::TextInput,
-            Node::Switch { .. } => NodeKind::Switch,
-            Node::Slider { .. } => NodeKind::Slider,
-            Node::ProgressBar { .. } => NodeKind::ProgressBar,
-            Node::ProgressRing { .. } => NodeKind::ProgressRing,
-            Node::SegmentedControl { .. } => NodeKind::SegmentedControl,
-            Node::Picker { .. } => NodeKind::Picker,
-            Node::PickerDate { .. } => NodeKind::PickerDate,
-            Node::Image { .. } => NodeKind::Image,
-            Node::SystemIcon { .. } => NodeKind::SystemIcon,
-            Node::FontIcon { .. } => NodeKind::FontIcon,
-            Node::Icon { .. } => NodeKind::Icon,
-            Node::LinearGradient { .. } => NodeKind::LinearGradient,
-            Node::Pressable { .. } => NodeKind::Pressable,
-            Node::NavigationStack { .. } => NodeKind::NavigationStack,
-            Node::NavigationSplitView { .. } => NodeKind::NavigationSplitView,
-            Node::NavigationLink { .. } => NodeKind::NavigationLink,
-            Node::Link { .. } => NodeKind::Link,
-            Node::Accessibility { .. } => NodeKind::Accessibility,
-            Node::KeyboardAware { .. } => NodeKind::KeyboardAware,
-            Node::BottomSheet { .. } => NodeKind::BottomSheet,
-            Node::Dialog { .. } => NodeKind::Dialog,
-            Node::ConfirmationDialog { .. } => NodeKind::ConfirmationDialog,
-            Node::RefreshControl { .. } => NodeKind::RefreshControl,
-            Node::AppBottomBar { .. } => NodeKind::AppBottomBar,
-            Node::PagePager { .. } => NodeKind::PagePager,
-            Node::ForEach { .. } => NodeKind::ForEach,
-            Node::FastList { .. } => NodeKind::FastList,
-            Node::If { .. } => NodeKind::If,
-            Node::When { .. } => NodeKind::When,
-            Node::SelectionScope { .. } => NodeKind::SelectionScope,
-            Node::Content => NodeKind::Content,
-            Node::Spacer { .. } => NodeKind::Spacer,
-            Node::Divider { .. } => NodeKind::Divider,
-            Node::Shape { .. } => NodeKind::Shape,
-            Node::Canvas { .. } => NodeKind::Canvas,
-            Node::ComponentCall { .. } => NodeKind::ComponentCall,
-            Node::NativeComponentCall { .. } => NodeKind::NativeComponentCall,
-        }
-    }
-
     /// Returns the visual identity kind used to preserve existing stable node IDs.
     pub const fn identity_kind(&self) -> NodeKind {
         match self {
@@ -2661,7 +2838,7 @@ impl crate::Expr {
             Expr::State(..) => ExprKind::State,
             Expr::Local(..) => ExprKind::Local,
             Expr::AnimatedState(..) => ExprKind::AnimatedState,
-            Expr::EnumValue { .. } => ExprKind::EnumValue,
+            Expr::EnumValue { .. } | Expr::EnumPayloadValue { .. } => ExprKind::EnumValue,
             Expr::PluginEnumValue { .. } => ExprKind::PluginEnumValue,
             Expr::PluginEnumConstructor { .. } => ExprKind::PluginEnumConstructor,
             Expr::PluginEnumOptionalConstructor { .. } => ExprKind::PluginEnumOptionalConstructor,
@@ -2778,11 +2955,11 @@ mod tests {
         ActionKind, ArithmeticOperationKind, BUTTON_PROPERTIES, BinaryOperationKind,
         ButtonProperty, ChildGroupKind, CollectionMutationKind, CollectionTransformKind, ExprKind,
         FOREACH_PROPERTIES, ForEachProperty, KindDescriptor, LAYOUT_PROPERTIES, LayoutKind,
-        LayoutProperty, NodeKind, NodeRenderFamily, PropertyDefault, PropertyDescriptor,
-        PropertyValueType, SHAPE_PROPERTIES, ShapeProperty, TEXT_PROPERTIES, TextProperty,
-        component_contract, render_kotlin_component_contracts, render_kotlin_kind_catalogs,
-        render_kotlin_node_tags, render_swift_component_contracts, render_swift_kind_catalogs,
-        render_swift_node_tags,
+        LayoutProperty, NativeEffectiveDefault, NodeKind, NodeRenderFamily, PropertyDefault,
+        PropertyDescriptor, PropertyValueType, SHAPE_PROPERTIES, ShapeProperty, TEXT_PROPERTIES,
+        TextProperty, component_contract, render_kotlin_component_contracts,
+        render_kotlin_kind_catalogs, render_kotlin_node_tags, render_swift_component_contracts,
+        render_swift_kind_catalogs, render_swift_node_tags,
     };
     use std::collections::HashSet;
 
@@ -2844,16 +3021,20 @@ mod tests {
                 kind.wire_name()
             );
             assert!(
-                kotlin.contains(&format!(
-                    "{}(\"{}\")",
-                    kind.kotlin_name(),
-                    kind.wire_name()
-                )),
+                kotlin.contains(&format!("{}(\"{}\")", kind.kotlin_name(), kind.wire_name())),
                 "Kotlin {name} dispatch omitted {}",
                 kind.wire_name()
             );
-            assert!(swift.contains(&format!("case \"{}\": return .{}", kind.wire_name(), kind.swift_name())));
-            assert!(kotlin.contains(&format!("\"{}\" -> {}", kind.wire_name(), kind.kotlin_name())));
+            assert!(swift.contains(&format!(
+                "case \"{}\": return .{}",
+                kind.wire_name(),
+                kind.swift_name()
+            )));
+            assert!(kotlin.contains(&format!(
+                "\"{}\" -> {}",
+                kind.wire_name(),
+                kind.kotlin_name()
+            )));
         }
     }
 
@@ -2919,11 +3100,45 @@ mod tests {
         let kotlin_tags = render_kotlin_node_tags();
         let swift_contracts = render_swift_component_contracts();
         let kotlin_contracts = render_kotlin_component_contracts();
+        assert!(swift_contracts.contains("let strategies: [NexaDevComponentStrategy]"));
+        assert!(kotlin_contracts.contains("val strategies: List<NexaDevComponentStrategy>"));
+
+        for strategy in component_contract(NodeKind::FastList).strategies {
+            for generated in [&swift_contracts, &kotlin_contracts] {
+                assert!(generated.contains(&format!("{:?}", strategy.plan)));
+                assert!(generated.contains(&format!("{:?}", strategy.axis)));
+                assert!(generated.contains(strategy.swift_aot));
+                assert!(generated.contains(strategy.ios_dev));
+                assert!(generated.contains(strategy.kotlin_aot));
+                assert!(generated.contains(strategy.android_dev));
+                if let Some(pager) = strategy.kotlin_page_snap {
+                    assert!(generated.contains(pager));
+                }
+            }
+        }
 
         for kind in NodeKind::ALL {
             let contract = component_contract(*kind);
             assert_eq!(contract.kind, *kind);
             assert!(NodeRenderFamily::ALL.contains(&contract.family));
+            assert!(swift_contracts.contains(&format!(
+                "identity: .{}, layout: .{}, accessibility: .{}, lifecycle: .{}, animation: .{}, dependencies: .{}",
+                super::component_identity_swift(contract.identity),
+                super::component_layout_swift(contract.layout),
+                super::component_accessibility_swift(contract.accessibility),
+                super::component_lifecycle_swift(contract.lifecycle),
+                super::component_animation_swift(contract.animation),
+                super::dependency_policy_swift(contract.dependencies),
+            )));
+            assert!(kotlin_contracts.contains(&format!(
+                "NexaDevIdentityPolicy.{}, NexaDevLayoutPolicy.{}, NexaDevAccessibilityPolicy.{}, NexaDevLifecyclePolicy.{}, NexaDevAnimationPolicy.{}, NexaDevDependencyPolicy.{},",
+                super::component_identity_kotlin(contract.identity),
+                super::component_layout_kotlin(contract.layout),
+                super::component_accessibility_kotlin(contract.accessibility),
+                super::component_lifecycle_kotlin(contract.lifecycle),
+                super::component_animation_kotlin(contract.animation),
+                super::dependency_policy_kotlin(contract.dependencies),
+            )));
             assert!(swift_tags.contains(&format!("case {} =", kind.swift_name())));
             assert!(swift_tags.contains(&format!(
                 "case \"{}\": return .{}",
@@ -2946,10 +3161,10 @@ mod tests {
                 kind.kotlin_name(),
                 contract.family.kotlin_name()
             )));
-            assert!(swift_contracts.contains(&format!(
-                ".{}: NexaDevComponentContract",
-                kind.swift_name()
-            )));
+            assert!(
+                swift_contracts
+                    .contains(&format!(".{}: NexaDevComponentContract", kind.swift_name()))
+            );
             assert!(swift_contracts.contains(&format!(
                 "case .{}: return nexaDevComponentContracts[.{}]!",
                 kind.swift_name(),
@@ -2965,20 +3180,130 @@ mod tests {
                 kind.kotlin_name()
             )));
 
-            let argument_names = contract.arguments.iter().map(|argument| argument.name).collect::<HashSet<_>>();
-            assert_eq!(argument_names.len(), contract.arguments.len(), "duplicate argument in {}", kind.wire_name());
-            let child_names = contract.child_slots.iter().map(|slot| slot.name).collect::<HashSet<_>>();
-            assert_eq!(child_names.len(), contract.child_slots.len(), "duplicate child slot in {}", kind.wire_name());
-            let binding_names = contract.bindings.iter().map(|binding| binding.property).collect::<HashSet<_>>();
-            assert_eq!(binding_names.len(), contract.bindings.len(), "duplicate event binding in {}", kind.wire_name());
+            let argument_names = contract
+                .arguments
+                .iter()
+                .map(|argument| argument.name)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                argument_names.len(),
+                contract.arguments.len(),
+                "duplicate argument in {}",
+                kind.wire_name()
+            );
+            let child_names = contract
+                .child_slots
+                .iter()
+                .map(|slot| slot.name)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                child_names.len(),
+                contract.child_slots.len(),
+                "duplicate child slot in {}",
+                kind.wire_name()
+            );
+            let binding_names = contract
+                .bindings
+                .iter()
+                .map(|binding| binding.property)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                binding_names.len(),
+                contract.bindings.len(),
+                "duplicate event binding in {}",
+                kind.wire_name()
+            );
 
             if let Some(primitive) = contract.swift_primitive {
-                assert!(swift_contracts.contains(primitive), "Swift primitive missing for {}", kind.wire_name());
+                assert!(
+                    swift_contracts.contains(primitive),
+                    "Swift primitive missing for {}",
+                    kind.wire_name()
+                );
             }
             if let Some(primitive) = contract.kotlin_primitive {
-                assert!(kotlin_contracts.contains(primitive), "Kotlin primitive missing for {}", kind.wire_name());
+                assert!(
+                    kotlin_contracts.contains(primitive),
+                    "Kotlin primitive missing for {}",
+                    kind.wire_name()
+                );
+            }
+
+            // Every declared effective default must name an optional
+            // contract argument and appear in both generated Dev tables, so
+            // absent-argument values cannot drift into handwritten literals.
+            let mut effective_names = HashSet::with_capacity(contract.effective_defaults.len());
+            for entry in contract.effective_defaults {
+                assert!(
+                    effective_names.insert(entry.argument),
+                    "duplicate effective default in {}",
+                    kind.wire_name()
+                );
+                let argument = contract
+                    .arguments
+                    .iter()
+                    .find(|argument| argument.name == entry.argument)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "effective default {} is not a contract argument of {}",
+                            entry.argument,
+                            kind.wire_name()
+                        )
+                    });
+                assert_eq!(
+                    argument.default,
+                    PropertyDefault::Null,
+                    "effective default {} of {} must target an optional argument",
+                    entry.argument,
+                    kind.wire_name()
+                );
+                let value = match entry.value {
+                    NativeEffectiveDefault::Boolean(value) => value.to_string(),
+                };
+                assert!(
+                    swift_contracts.contains(&format!(
+                        "NexaDevEffectiveDefault(argument: \"{}\", value: .boolean({value}))",
+                        entry.argument
+                    )),
+                    "Swift effective default missing for {}.{}",
+                    kind.wire_name(),
+                    entry.argument
+                );
+                assert!(
+                    kotlin_contracts.contains(&format!(
+                        "NexaDevEffectiveDefault(\"{}\", NexaDevEffectiveDefaultValue.Boolean({value}))",
+                        entry.argument
+                    )),
+                    "Kotlin effective default missing for {}.{}",
+                    kind.wire_name(),
+                    entry.argument
+                );
             }
         }
+    }
+
+    #[test]
+    fn effective_boolean_defaults_match_the_audited_inventory() {
+        let mut inventory = Vec::new();
+        for kind in NodeKind::ALL {
+            for entry in component_contract(*kind).effective_defaults {
+                let value = match entry.value {
+                    NativeEffectiveDefault::Boolean(value) => value,
+                };
+                inventory.push((kind.wire_name(), entry.argument, value));
+            }
+        }
+        inventory.sort_unstable();
+        assert_eq!(
+            inventory,
+            vec![
+                ("Button", "disabled", false),
+                ("Button", "loading", false),
+                ("NavigationLink", "guard", true),
+                ("TextInput", "focused", false),
+            ],
+            "effective defaults changed; update deliberate additions with backend consumption"
+        );
     }
 
     #[test]

@@ -22,8 +22,16 @@ internal class NexaDevStateSlots {
             private var value by mutableIntStateOf(initial)
             override fun read(): Any = value
             override fun update(next: Any): Boolean {
-                if (next !is Int) return false
-                value = next
+                val nextValue = when (next) {
+                    is Int -> next
+                    is Long -> if (next in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+                        next.toInt()
+                    } else {
+                        return false
+                    }
+                    else -> return false
+                }
+                value = nextValue
                 return true
             }
         }
@@ -32,8 +40,12 @@ internal class NexaDevStateSlots {
             private var value by mutableLongStateOf(initial)
             override fun read(): Any = value
             override fun update(next: Any): Boolean {
-                if (next !is Long) return false
-                value = next
+                val nextValue = when (next) {
+                    is Int -> next.toLong()
+                    is Long -> next
+                    else -> return false
+                }
+                value = nextValue
                 return true
             }
         }
@@ -74,7 +86,9 @@ internal class NexaDevStateSlots {
     operator fun get(key: String): Any? = slots[key]?.read()
 
     operator fun set(key: String, value: Any) {
-        if (slots[key]?.update(value) == true) return
+        val existing = slots[key]
+        val updated = existing?.update(value) == true
+        if (updated) return
         slots[key] = when (value) {
             is Int -> Slot.IntSlot(value)
             is Long -> Slot.LongSlot(value)

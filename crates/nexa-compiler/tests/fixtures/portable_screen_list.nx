@@ -1,0 +1,24 @@
+app PortableScreenList {
+    state rowCount: Int32 = 3
+
+    screen Home {
+        Column {
+            NavigationLink(destination: Details) {
+                Text("Open details")
+            }
+            Button("Add row") {
+                rowCount += 1
+            }
+            FastList(count: rowCount) {
+                index in
+                Text("Row")
+            }
+        }
+    }
+
+    screen Details {
+        Text(rowCount)
+    }
+
+    NavigationStack(root: Home)
+}

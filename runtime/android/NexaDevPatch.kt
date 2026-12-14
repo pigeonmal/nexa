@@ -102,7 +102,7 @@ internal object NexaDevProgramPatch {
             removals.none { it.kind == NexaDevDeclarationKind.Screen } &&
             orderings.none { it.kind == NexaDevDeclarationKind.Screen }
         val changedScreenNames = if (canInstallScreenScopes) {
-            buildSet {
+            buildSet<String> {
                 replacements.filter { it.id.kind == NexaDevDeclarationKind.Screen }
                     .forEach { add(it.id.name) }
             }
@@ -116,7 +116,7 @@ internal object NexaDevProgramPatch {
             functionBodiesOnly || count == 0 -> BoundScreenExpressions(
                 IdentityHashMap<JSONObject, NexaDevNodeTag>(),
                 IdentityHashMap<JSONObject, NexaDevExpressionProgram>(),
-                Collections.newSetFromMap(IdentityHashMap<Any, Boolean>()),
+                Collections.newSetFromMap(IdentityHashMap<JSONObject, Boolean>()),
             )
             else -> bindScreenExpressions(listOf(nativeCandidate))
         }

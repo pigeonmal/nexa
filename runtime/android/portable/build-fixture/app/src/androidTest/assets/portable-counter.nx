@@ -1,0 +1,42 @@
+app PortableCounter {
+    state count: Int32 = 0
+    state rowCount: Int32 = 4
+
+    screen Home {
+        Column {
+            Text(count)
+            Button("Increment") {
+                count += 1
+            }
+            Button("Wait 20ms") {
+                Task.launch(executor: TaskExecutor.Main) {
+                    try { await Time.sleep(milliseconds: 20) } catch { }
+                }
+            }
+            NavigationLink(destination: Details) {
+                Text("Open details")
+            }
+            Button("Add row") {
+                rowCount += 1
+            }
+            FastList(count: rowCount) {
+                index in
+                Text("Portable row")
+            }
+        }
+    }
+
+    screen Details {
+        Column {
+            Text(count)
+            Button("Increment detail") {
+                count += 1
+            }
+            NavigationLink(destination: Home) {
+                Text("Return home")
+            }
+        }
+    }
+
+    NavigationStack(root: Home)
+}

@@ -303,7 +303,7 @@ app FactoredReload {
     let patch = nexa_dev_ir::diff(&before, &after).expect("produce property patch");
     assert!(patch.identities.is_none());
 
-    let mut wire = serde_json::to_value(&before.module).expect("serialize module");
+    let wire = serde_json::to_value(&before.module).expect("serialize module");
     let scope = &wire["body"][0]["SelectionScope"];
     assert!(scope["selector"]["Add"].is_array());
     assert_eq!(

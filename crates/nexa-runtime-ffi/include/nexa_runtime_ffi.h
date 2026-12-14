@@ -1,0 +1,408 @@
+#ifndef NEXA_RUNTIME_FFI_H
+#define NEXA_RUNTIME_FFI_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct NexaRuntime NexaRuntime;
+typedef struct NexaByteSlice {
+    const uint8_t *data;
+    uint32_t length;
+} NexaByteSlice;
+
+#ifdef NEXA_ENABLE_OTA_STORE
+typedef struct NexaUpdateStore NexaUpdateStore;
+
+typedef enum NexaUpdateStatusV1 {
+    NEXA_UPDATE_OK = 0,
+    NEXA_UPDATE_NULL_ARGUMENT = 1,
+    NEXA_UPDATE_INVALID_COUNT = 2,
+    NEXA_UPDATE_INVALID_VALUE = 3,
+    NEXA_UPDATE_INVALID_BUNDLE = 4,
+    NEXA_UPDATE_INCOMPATIBLE = 5,
+    NEXA_UPDATE_UNTRUSTED_KEY = 6,
+    NEXA_UPDATE_SIGNATURE_INVALID = 7,
+    NEXA_UPDATE_CAPABILITY_DENIED = 8,
+    NEXA_UPDATE_STORAGE_FAILURE = 9,
+    NEXA_UPDATE_BUFFER_TOO_SMALL = 10,
+    NEXA_UPDATE_STALE_TOKEN = 11,
+    NEXA_UPDATE_POLICY_DENIED = 12,
+    NEXA_UPDATE_NO_CANDIDATE = 13,
+    NEXA_UPDATE_DEFERRED = 14,
+    NEXA_UPDATE_NO_ROLLBACK_AVAILABLE = 15,
+    NEXA_UPDATE_LOCK_POISONED = 16,
+    NEXA_UPDATE_PANIC = 255
+} NexaUpdateStatusV1;
+
+typedef struct NexaTrustedBundleKeyV1 {
+    NexaByteSlice key_id;
+    uint8_t public_key[32];
+    uint64_t valid_from_sequence;
+    uint64_t revoked_at_sequence;
+    uint8_t has_revoked_at;
+    uint8_t reserved[7];
+} NexaTrustedBundleKeyV1;
+
+typedef struct NexaAllowedCapabilityV1 {
+    NexaByteSlice stable_id;
+    uint32_t abi_version;
+    uint32_t reserved;
+} NexaAllowedCapabilityV1;
+
+typedef struct NexaUpdateStoreConfigV1 {
+    uint32_t struct_size;
+    uint32_t version;
+    NexaByteSlice private_directory;
+    NexaByteSlice embedded_baseline;
+    uint64_t baseline_release_sequence;
+    uint8_t activation_policy;
+    uint8_t platform;
+    uint8_t reserved[6];
+    NexaByteSlice app_id;
+    NexaByteSlice channel;
+    NexaByteSlice host_id;
+    uint32_t vm_abi;
+    uint16_t render_contract;
+    uint16_t bytecode_major;
+    uint16_t bytecode_minor;
+    uint16_t reserved_compat;
+    uint64_t minimum_release_sequence;
+    const NexaTrustedBundleKeyV1 *trusted_keys;
+    uint32_t trusted_key_count;
+    const NexaAllowedCapabilityV1 *allowed_capabilities;
+    uint32_t allowed_capability_count;
+} NexaUpdateStoreConfigV1;
+
+typedef struct NexaUpdateSelectionV1 {
+    uint64_t selection_token;
+    uint64_t release_sequence;
+    uint64_t program_size;
+    uint64_t resource_frame_size;
+    uint8_t slot;
+    uint8_t reserved[7];
+    uint8_t artifact_digest[32];
+    uint8_t manifest_digest[32];
+    uint64_t health_token;
+} NexaUpdateSelectionV1;
+
+/* Resource identities in NXRS v1 correspond to .nxb ResourceId(n) as
+ * "resource-n". The resource frame is always present, including when empty. */
+NexaUpdateStatusV1 nexa_update_store_open_v1(
+    const NexaUpdateStoreConfigV1 *config,
+    NexaUpdateStore **out_store);
+void nexa_update_store_destroy_v1(NexaUpdateStore *store);
+NexaUpdateStatusV1 nexa_update_store_stage_bundle_v1(
+    NexaUpdateStore *store,
+    const uint8_t *bundle,
+    uint32_t bundle_length,
+    uint64_t *out_release_sequence);
+/* Blocking TUF fetch and verification; call off the UI/main thread. Inputs are
+ * copied during the call. URLs must use HTTPS or file; TUF metadata rollback
+ * state is persisted below the store's private directory. */
+NexaUpdateStatusV1 nexa_update_store_stage_tuf_target_v1(
+    NexaUpdateStore *store,
+    NexaByteSlice trusted_root,
+    NexaByteSlice metadata_url,
+    NexaByteSlice targets_url,
+    NexaByteSlice target_name,
+    uint64_t *out_release_sequence);
+NexaUpdateStatusV1 nexa_update_store_select_startup_v1(
+    NexaUpdateStore *store,
+    NexaUpdateSelectionV1 *out_selection);
+/* Both copy calls use a two-buffer size-query protocol. Required lengths are
+ * always written; a short capacity copies neither output. Required-length
+ * outputs and output buffers must be distinct and non-overlapping. */
+NexaUpdateStatusV1 nexa_update_store_copy_selected_v1(
+    NexaUpdateStore *store,
+    uint64_t selection_token,
+    uint8_t *program_output,
+    uint64_t program_capacity,
+    uint64_t *required_program,
+    uint8_t *resource_output,
+    uint64_t resource_capacity,
+    uint64_t *required_resources);
+NexaUpdateStatusV1 nexa_update_store_copy_candidate_v1(
+    NexaUpdateStore *store,
+    uint8_t *program_output,
+    uint64_t program_capacity,
+    uint64_t *required_program,
+    uint8_t *resource_output,
+    uint64_t resource_capacity,
+    uint64_t *required_resources);
+NexaUpdateStatusV1 nexa_update_store_confirm_healthy_v1(
+    NexaUpdateStore *store,
+    uint64_t health_token);
+NexaUpdateStatusV1 nexa_update_store_report_active_failure_v1(NexaUpdateStore *store);
+NexaUpdateStatusV1 nexa_update_store_rollback_v1(NexaUpdateStore *store);
+/* defer_reason: 0 safe, 1 unsafe boundary, 2 noninterruptible operation,
+ * 3 incompatible continuation, 4 incompatible state, 5 native transition,
+ * 6 unsafe persistent migration. DEFERRED returns no ticket. */
+NexaUpdateStatusV1 nexa_update_store_prepare_live_v1(
+    NexaUpdateStore *store,
+    uint8_t defer_reason,
+    uint64_t *out_ticket);
+NexaUpdateStatusV1 nexa_update_store_commit_live_v1(
+    NexaUpdateStore *store,
+    uint64_t ticket,
+    uint64_t *out_health_token);
+#endif
+
+typedef enum NexaFfiStatus {
+    NEXA_FFI_OK = 0,
+    NEXA_FFI_NULL_ARGUMENT = 1,
+    NEXA_FFI_INVALID_COUNT = 2,
+    NEXA_FFI_INVALID_VALUE = 3,
+    NEXA_FFI_STALE_GENERATION = 4,
+    NEXA_FFI_LOCK_POISONED = 5,
+    NEXA_FFI_UNKNOWN_BINDING = 6,
+    NEXA_FFI_TYPE_MISMATCH = 7,
+    NEXA_FFI_DUPLICATE_BINDING = 8,
+    NEXA_FFI_INVALID_PROGRAM = 9,
+    NEXA_FFI_INVALID_FUNCTION = 10,
+    NEXA_FFI_VM_FAILURE = 11,
+    NEXA_FFI_BUFFER_TOO_SMALL = 12,
+    NEXA_FFI_CAPABILITY_DENIED = 13,
+    NEXA_FFI_STALE_STATE = 14,
+    NEXA_FFI_QUEUE_EMPTY = 15,
+    NEXA_FFI_INVALID_TOKEN = 16,
+    NEXA_FFI_TASK_LIMIT = 17,
+    NEXA_FFI_NOT_ASYNC = 18,
+    NEXA_FFI_PANIC = 255
+} NexaFfiStatus;
+
+typedef enum NexaValueTag {
+    NEXA_VALUE_NULL = 0,
+    NEXA_VALUE_BOOL = 1,
+    NEXA_VALUE_I32 = 2,
+    NEXA_VALUE_I64 = 3,
+    NEXA_VALUE_F32 = 4,
+    NEXA_VALUE_F64 = 5,
+    NEXA_VALUE_UTF8 = 6,
+    NEXA_VALUE_BYTES = 7
+} NexaValueTag;
+
+/* Host-trusted async capability permission. Register before loading `.nxb`.
+ * `result_tag == NEXA_VALUE_NULL` declares a void result. effect_flags bit 0
+ * means interruptible and bit 1 means idempotent. */
+typedef struct NexaCapabilityGrantV1 {
+    uint32_t capability_id;
+    NexaByteSlice stable_id;
+    uint32_t abi_version;
+    const uint8_t *argument_tags;
+    uint32_t argument_count;
+    uint8_t result_tag;
+    uint8_t effect_flags;
+    uint8_t reserved[2];
+} NexaCapabilityGrantV1;
+
+typedef union NexaValuePayload {
+    uint8_t boolean_value;
+    int32_t i32_value;
+    int64_t i64_value;
+    float f32_value;
+    double f64_value;
+    NexaByteSlice slice;
+} NexaValuePayload;
+
+typedef struct NexaBindingUpdate {
+    uint64_t node_id;
+    uint32_t binding_id;
+    uint8_t value_tag;
+    uint8_t reserved[3];
+    NexaValuePayload value;
+} NexaBindingUpdate;
+
+typedef struct NexaVmResult {
+    uint8_t value_tag;
+    uint8_t reserved[3];
+    NexaValuePayload value;
+} NexaVmResult;
+
+typedef NexaVmResult NexaValueV1;
+
+typedef struct NexaTaskOwnerV1 {
+    uint64_t declaration_owner;
+    uint64_t mounted_instance;
+    uint64_t cancellation_scope;
+} NexaTaskOwnerV1;
+
+typedef struct NexaTaskTokenV1 {
+    uint64_t runtime_instance;
+    uint64_t generation;
+    uint64_t task_id;
+} NexaTaskTokenV1;
+
+typedef struct NexaEffectTokenV1 {
+    uint64_t runtime_instance;
+    uint64_t generation;
+    uint64_t task_id;
+    uint64_t request_id;
+} NexaEffectTokenV1;
+
+typedef struct NexaRuntimeProgramInfo {
+    uint64_t generation;
+    uint32_t app_identity_length;
+    uint32_t template_count;
+    uint32_t node_count;
+    uint32_t function_count;
+    uint32_t state_slot_count;
+    uint32_t capability_count;
+} NexaRuntimeProgramInfo;
+
+typedef struct NexaRuntimeSnapshotInfo {
+    uint64_t generation;
+    uint64_t state_revision;
+    uint32_t program_length;
+    uint32_t state_length;
+} NexaRuntimeSnapshotInfo;
+
+NexaRuntime *nexa_runtime_create_v1(uint64_t initial_generation);
+void nexa_runtime_destroy_v1(NexaRuntime *runtime);
+
+/* Add a host-trusted capability signature before loading a program. Portable
+ * metadata must exactly match the ID, stable name, and ABI version. */
+NexaFfiStatus nexa_runtime_define_capability_v1(
+    NexaRuntime *runtime,
+    const NexaCapabilityGrantV1 *grant);
+
+/* Decode and verify the complete `.nxb` before replacing the active program.
+ * Invalid input leaves the active generation and VM state untouched. */
+NexaFfiStatus nexa_runtime_load_program_v1(
+    NexaRuntime *runtime,
+    const uint8_t *program,
+    uint32_t program_length,
+    uint64_t program_generation);
+
+/* Load one fully verified portable program while seeding its patch sequence
+ * revision. This preserves NXPD sequencing when an NXPF resync baseline is
+ * newer than revision zero. Invalid input leaves the runtime untouched. */
+NexaFfiStatus nexa_runtime_load_program_at_revision_v1(
+    NexaRuntime *runtime,
+    const uint8_t *program,
+    uint32_t program_length,
+    uint64_t program_generation,
+    uint64_t program_revision);
+
+/* Applies one consecutive NXPD frame atomically after full structural and VM
+ * verification. Generation must match the active program; success advances
+ * generation and patch revision independently. Candidate capabilities must
+ * match host-owned grants registered before program loading. Activation is
+ * rejected while async tasks remain active. */
+NexaFfiStatus nexa_runtime_apply_program_delta_v1(
+    NexaRuntime *runtime,
+    const uint8_t *delta,
+    uint32_t delta_length,
+    uint64_t program_generation);
+
+NexaFfiStatus nexa_runtime_program_revision_v1(
+    NexaRuntime *runtime,
+    uint64_t *out_revision);
+
+NexaFfiStatus nexa_runtime_program_info_v1(
+    NexaRuntime *runtime,
+    NexaRuntimeProgramInfo *out_info);
+
+/* Snapshot size query and copy are generation/state-revision scoped. The
+ * copied program is canonical `.nxb`; the state bytes use `NXVS` v2
+ * (full state identity per record). A short
+ * capacity reports both required lengths and copies neither buffer. The two
+ * output buffers and required-length outputs must not overlap. */
+NexaFfiStatus nexa_runtime_program_snapshot_info_v1(
+    NexaRuntime *runtime,
+    NexaRuntimeSnapshotInfo *out_info);
+NexaFfiStatus nexa_runtime_copy_program_snapshot_v1(
+    NexaRuntime *runtime,
+    uint64_t expected_generation,
+    uint64_t expected_state_revision,
+    uint8_t *program_output,
+    uint32_t program_capacity,
+    uint32_t *required_program_length,
+    uint8_t *state_output,
+    uint32_t state_capacity,
+    uint32_t *required_state_length);
+
+/* Verify a delta against `active` and return a separately owned candidate.
+ * `out_candidate` is set to NULL on failure. Destroy it with
+ * `nexa_runtime_destroy_v1` if native preparation fails. */
+NexaFfiStatus nexa_runtime_fork_program_delta_v1(
+    NexaRuntime *active,
+    const uint8_t *delta,
+    uint32_t delta_length,
+    uint64_t expected_generation,
+    NexaRuntime **out_candidate);
+
+/* Copies UTF-8 app identity. On BUFFER_TOO_SMALL, required_length is set and
+ * no output bytes are copied. */
+NexaFfiStatus nexa_runtime_copy_app_identity_v1(
+    NexaRuntime *runtime,
+    uint8_t *output,
+    uint32_t output_capacity,
+    uint32_t *required_length);
+
+/* Executes a zero-argument verified VM function. String/byte results are
+ * copied into output; state changes commit only if result copying succeeds. */
+NexaFfiStatus nexa_runtime_invoke_v1(
+    NexaRuntime *runtime,
+    uint32_t function_id,
+    NexaVmResult *out_value,
+    uint8_t *output,
+    uint32_t output_capacity,
+    uint32_t *required_length);
+
+/* ABI 3 async entry points. `poll_effect` writes the canonical pointer-free
+ * NXEF v1 wire record. Resume requires a previously delivered full token and
+ * a result matching the trusted host grant. Task owner/token records are
+ * opaque to portable bytecode. Starting an existing synchronous function
+ * returns NEXA_FFI_NOT_ASYNC without allocating a task or changing state;
+ * an unknown function returns NEXA_FFI_INVALID_FUNCTION. */
+NexaFfiStatus nexa_runtime_start_async_v1(
+    NexaRuntime *runtime,
+    uint32_t function_id,
+    const NexaValueV1 *arguments,
+    uint32_t argument_count,
+    const NexaTaskOwnerV1 *owner,
+    NexaTaskTokenV1 *out_task,
+    uint8_t *out_completed);
+NexaFfiStatus nexa_runtime_poll_effect_v1(
+    NexaRuntime *runtime,
+    uint8_t *output,
+    uint32_t output_capacity,
+    uint32_t *required_length);
+NexaFfiStatus nexa_runtime_resume_async_v1(
+    NexaRuntime *runtime,
+    const NexaEffectTokenV1 *effect,
+    const NexaValueV1 *result,
+    uint32_t error_code,
+    uint8_t *out_completed);
+NexaFfiStatus nexa_runtime_cancel_task_v1(
+    NexaRuntime *runtime,
+    const NexaTaskTokenV1 *task);
+
+/* Define the compiled contract for a binding before updates are applied.
+ * `value_tag` must be one of BOOL through BYTES. NULL updates are accepted
+ * only when `nullable` is nonzero. */
+NexaFfiStatus nexa_runtime_define_binding_v1(
+    NexaRuntime *runtime,
+    uint64_t node_id,
+    uint32_t binding_id,
+    uint8_t value_tag,
+    uint8_t nullable);
+
+/* Applies the entire batch atomically. Record and slice pointers are borrowed
+ * only for the duration of this call. String/byte data is validated and copied
+ * before any value is committed. A nonzero update_count requires a readable,
+ * correctly aligned array of that many NexaBindingUpdate records. */
+NexaFfiStatus nexa_runtime_apply_binding_updates_v1(
+    NexaRuntime *runtime,
+    const NexaBindingUpdate *updates,
+    uint32_t update_count,
+    uint64_t program_generation);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

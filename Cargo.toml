@@ -2,6 +2,7 @@
 members = [
     "crates/nexa-backend-kotlin",
     "crates/nexa-backend-swift",
+    "crates/nexa-bytecode",
     "crates/nexa-cli",
     "crates/nexa-codegen",
     "crates/nexa-compiler",
@@ -14,11 +15,23 @@ members = [
     "crates/nexa-lsp",
     "crates/nexa-plugin-idl",
     "crates/nexa-plugin-compiler-api",
+    "crates/nexa-program",
+    "crates/nexa-runtime-ffi",
     "crates/nexa-syntax",
     "crates/nexa-testkit",
+    "crates/nexa-updates",
+    "crates/nexa-vm",
 ]
 default-members = ["crates/nexa-cli"]
 resolver = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
 
 [workspace.package]
 version = "0.3.2"

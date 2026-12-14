@@ -4292,7 +4292,7 @@ fn render_component_page(tag: FeatureTag) -> String {
     for schema in schemas {
         out.push_str(&render_component(schema));
     }
-    out
+    format!("{}\n", out.trim_end())
 }
 
 fn render_shared_page() -> String {
@@ -4331,7 +4331,7 @@ fn render_shared_page() -> String {
             _ => out.push_str("Applied through the shared typed view-modifier path.\n\n"),
         }
     }
-    out
+    format!("{}\n", out.trim_end())
 }
 
 /// Render the generated index and one file per component purpose.

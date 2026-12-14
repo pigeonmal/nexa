@@ -2,6 +2,22 @@ use std::fs;
 use std::path::Path;
 
 #[test]
+fn native_dev_runtimes_do_not_negotiate_unmounted_portable_updates() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for path in [
+        root.join("runtime/ios/NexaDevProtocol.swift"),
+        root.join("runtime/android/NexaDevProtocol.kt"),
+    ] {
+        let source = fs::read_to_string(&path).expect("read native dev protocol");
+        assert!(
+            !source.contains(nexa_dev_protocol::PROGRAM_DELTA_V1),
+            "{} must not advertise portable deltas before its host can materialize and render .nxb programs",
+            path.display(),
+        );
+    }
+}
+
+#[test]
 fn dev_ir_schema_fixture_matches_rust_protocol_and_native_runtimes() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.join("../..");

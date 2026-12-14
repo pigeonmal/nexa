@@ -33,7 +33,13 @@ fi
 if [ -n "$export_path" ] && [ "${NEXA_FAKE_XCODEBUILD_NO_IPA:-0}" != 1 ]; then
     mkdir -p "$export_path"
     app_name=$(basename "$archive" .xcarchive)
-    printf 'ipa' > "$export_path/$app_name.ipa"
+    python3 - "$export_path/$app_name.ipa" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr("Payload/Test.app/Info.plist", b"test app")
+PY
 fi
 exit 0
 "###,

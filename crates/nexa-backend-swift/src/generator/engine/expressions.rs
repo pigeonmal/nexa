@@ -165,9 +165,15 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             ),
             None => state_name(name),
         },
+        // AOT payload-enum rendering is not in the portable subset yet.
         Expr::EnumValue {
             enum_name,
             case_name,
+        }
+        | Expr::EnumPayloadValue {
+            enum_name,
+            case_name,
+            ..
         } => format!(
             "{}.{}",
             nexa_codegen::names::enum_name(enum_name),

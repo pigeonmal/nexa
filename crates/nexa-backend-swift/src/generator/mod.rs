@@ -5166,6 +5166,12 @@ const NEXA_APP_BOTTOM_BAR_PRIMITIVE: &str = r#"struct NexaAppBottomBarPrimitive:
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), minimizeOnScroll {
             content.tabBarMinimizeBehavior(.onScrollDown)
+        } else if #available(iOS 26.0, *) {
+            // Opt out of the automatic iOS 26 tab-bar minimization: with the
+            // default behavior the bar collapses on scroll-down and stays
+            // collapsed while a pushed Form is restored at a scrolled offset,
+            // leaving tab buttons undiscoverable after pop.
+            content.tabBarMinimizeBehavior(.never)
         } else {
             content
         }
@@ -6639,9 +6645,9 @@ mod tests {
         ));
         let form_insets_dispatch = dev_renderer
             .split("case .viewInsets:")
-            .nth(1)
-            .and_then(|source| source.split("case .safeAreaInset:").next())
-            .unwrap_or_default();
+            .filter_map(|source| source.split("case .safeAreaInset:").next())
+            .find(|source| source.contains("formContentPadding: padding"))
+            .expect("DevRuntime viewInsets dispatch forwards Form insets");
         assert!(form_insets_dispatch.contains("taggedChild[NexaDevNodeKind.form] != nil"));
         assert!(form_insets_dispatch.contains("formContentPadding: padding"));
         assert!(form_insets_dispatch.contains("formMargin: margin"));
@@ -9709,6 +9715,7 @@ mod tests {
             enums: vec![nexa_ir::EnumDecl {
                 name: "AppError".to_owned(),
                 cases: vec!["NotFound".to_owned(), "Unauthorized".to_owned()],
+                case_payloads: Vec::new(),
             }],
             structs: Vec::new(),
             functions: vec![

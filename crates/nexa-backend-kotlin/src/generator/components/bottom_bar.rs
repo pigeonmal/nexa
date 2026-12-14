@@ -17,7 +17,12 @@ use crate::generator::{
 
 use crate::generator::engine::imports::ImportSet;
 
-pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
+pub(crate) fn imports(
+    features: &Features,
+    include_all_shared_primitives: bool,
+    imports: &mut ImportSet,
+) {
+    let uses_page_pager = include_all_shared_primitives || features.uses_page_pager;
     // The DevRuntime host keeps this shared primitive ready for hot reload,
     // so its imports must not depend on the initial module using a large title.
     for value in [
@@ -41,7 +46,7 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         "androidx.compose.ui.text.style.TextOverflow",
         "androidx.compose.ui.text.font.FontWeight",
     ] {
-        imports.add(true, value);
+        imports.add(uses_page_pager, value);
     }
     // The full DevRuntime primitive set is emitted even when the initial app
     // has no pager, so its dependencies must be available for a later reload
@@ -75,7 +80,7 @@ pub(crate) fn imports(features: &Features, imports: &mut ImportSet) {
         "androidx.compose.ui.unit.dp",
         "androidx.compose.material3.MaterialTheme",
     ] {
-        imports.add(true, value);
+        imports.add(uses_page_pager, value);
     }
     imports.add(
         features.uses_page_pager,
@@ -1012,7 +1017,7 @@ pub(crate) fn render_page_pager(
     out.line_at(depth + 3, format_args!("else -> Unit"));
     out.line_at(depth + 2, format_args!("}}"));
     out.line_at(depth + 1, format_args!("}}"));
-    out.line_at(depth, format_args!("));"));
+    out.line_at(depth, format_args!(")"));
 }
 
 #[cfg(test)]
@@ -1115,7 +1120,7 @@ mod tests {
         );
 
         let mut generated_imports = crate::generator::engine::imports::ImportSet::default();
-        imports(&features, &mut generated_imports);
+        imports(&features, false, &mut generated_imports);
         assert!(
             generated_imports
                 .render()
@@ -1506,7 +1511,7 @@ mod tests {
 
         let features = Features::analyze(&module);
         let mut generated_imports = crate::generator::engine::imports::ImportSet::default();
-        imports(&features, &mut generated_imports);
+        imports(&features, false, &mut generated_imports);
         let rendered_imports = generated_imports.render();
         assert!(rendered_imports.contains("import androidx.compose.foundation.layout.imePadding"));
         assert!(rendered_imports.contains("import androidx.compose.foundation.background"));
@@ -1530,24 +1535,26 @@ mod tests {
             &mut output,
         );
 
-        assert!(output.contains(
-            "Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center, propagateMinConstraints = true) {"
-        ));
+        assert!(output.contains("NexaPagePagerPrimitive("));
+        assert!(output.contains("pageCount = 1,"));
+        assert!(output.contains("selectedIndex = nexa_currentPage,"));
+        assert!(output.contains("page = { page ->"));
+        assert!(!output.contains("));"));
+        assert!(!output.contains("HorizontalPager("));
+        let primitives = crate::generator::shared_component_primitives();
+        let pager =
+            nexa_codegen::source_sections::reachable(&primitives, "NexaPagePagerPrimitive(");
+        assert!(pager.contains("contentAlignment = androidx.compose.ui.Alignment.Center"));
+        assert!(pager.contains("propagateMinConstraints = true"));
+        assert!(pager.contains("pageStateHolder.SaveableStateProvider(key = index)"));
+        assert!(pager.contains("rememberPagerState("));
+        assert!(pager.contains("HorizontalPager("));
+        assert!(pager.contains("pageNestedScrollConnection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {}"));
+        assert!(pager.contains("overscrollEffect = null"));
         assert!(!output.contains("NexaPageIndicatorRow("));
-        assert!(output.contains("rememberPagerState(initialPage = nexa_currentPage,"));
-        assert!(output.contains(
-            "LaunchedEffect(nexa_currentPagePager.settledPage) { nexa_currentPage = nexa_currentPagePager.settledPage }"
-        ));
-        assert!(output.contains(
-            "LaunchedEffect(nexa_currentPage) { if (nexa_currentPagePager.settledPage != nexa_currentPage) nexa_currentPagePager.animateScrollToPage(nexa_currentPage) }"
-        ));
-        assert!(output.contains(
-            "pageNestedScrollConnection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {}"
-        ));
-        assert!(output.contains("overscrollEffect = null"));
-        assert!(output.contains("currentPagePageStateHolder.SaveableStateProvider(key = page)"));
-        assert!(output.contains("HorizontalPager(state = nexa_currentPagePager, key = { it }"));
-        assert!(!output.contains(".toInt()"));
+        assert!(pager.contains("LaunchedEffect(pagerState.settledPage)"));
+        assert!(pager.contains("LaunchedEffect(selectedIndex, pageCount)"));
+        assert!(pager.contains("SaveableStateProvider(key = index)"));
     }
 
     #[test]
@@ -1568,18 +1575,21 @@ mod tests {
             &mut output,
         );
 
-        assert!(output.contains(
-            "snapshotFlow { (nexa_currentPagePager.currentPage.toFloat() + nexa_currentPagePager.currentPageOffsetFraction).coerceIn(0f, 2f) }.collect { nexa_pageProgress = it }"
-        ));
-        assert!(output.contains(
-            "LaunchedEffect(nexa_currentPagePager.settledPage) { nexa_currentPage = nexa_currentPagePager.settledPage }"
-        ));
-        assert!(output.contains(
-            "NexaPageIndicatorRow(pageCount = 3, currentPage = nexa_currentPagePager.currentPage, pageProgress = { (nexa_currentPagePager.currentPage.toFloat() + nexa_currentPagePager.currentPageOffsetFraction).coerceIn(0f, 2f) })"
-        ));
-        assert!(output.contains("rememberSaveableStateHolder()"));
+        assert!(output.contains("NexaPagePagerPrimitive("));
+        assert!(output.contains("pageCount = 3,"));
+        assert!(output.contains("showIndicator = true,"));
+        assert!(output.contains("onProgress = { nexa_pageProgress = it },"));
+        assert!(output.contains("page = { page ->"));
+        assert!(!output.contains("snapshotFlow"));
+        let primitives = crate::generator::shared_component_primitives();
+        let pager =
+            nexa_codegen::source_sections::reachable(&primitives, "NexaPagePagerPrimitive(");
+        assert!(pager.contains("pagerState.currentPageOffsetFraction"));
+        assert!(pager.contains("onProgress != null"));
+        assert!(pager.contains("androidx.compose.runtime.snapshotFlow"));
+        assert!(!pager.contains("kotlinx.coroutines.flow.snapshotFlow"));
         let mut generated_imports = crate::generator::engine::imports::ImportSet::default();
-        imports(&features, &mut generated_imports);
+        imports(&features, false, &mut generated_imports);
         assert!(
             generated_imports
                 .render()

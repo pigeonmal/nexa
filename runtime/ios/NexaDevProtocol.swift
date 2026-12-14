@@ -18,7 +18,7 @@ final class NexaDevFrameFence {
     private var isEnabled = true
     private var pendingRevision: String?
     private var pendingGeneration = 0
-    private var composedGeneration = -1
+    private var lastComposedGeneration = -1
     private var frameCounter: UInt64 = 0
     private var displayLink: CADisplayLink?
     var onPresented: ((String, UInt64) -> Void)?
@@ -32,16 +32,20 @@ final class NexaDevFrameFence {
         guard isEnabled else { return }
         pendingRevision = revision
         pendingGeneration = generation
-        composedGeneration = -1
+        if lastComposedGeneration == generation {
+            schedulePresentedFrameCheck()
+        }
     }
 
-    /// Called by the render probe after SwiftUI evaluated the tree at `generation`.
+    /// Called by the root view after SwiftUI evaluated `generation`.
     func noteComposed(generation: Int) {
-        guard isEnabled,
-              pendingRevision != nil,
-              generation == pendingGeneration
-        else { return }
-        composedGeneration = generation
+        guard isEnabled else { return }
+        lastComposedGeneration = generation
+        guard pendingRevision != nil, generation == pendingGeneration else { return }
+        schedulePresentedFrameCheck()
+    }
+
+    private func schedulePresentedFrameCheck() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)
@@ -51,7 +55,7 @@ final class NexaDevFrameFence {
     @objc private func tick(_ link: CADisplayLink) {
         guard isEnabled,
               let revision = pendingRevision,
-              composedGeneration == pendingGeneration
+              lastComposedGeneration == pendingGeneration
         else {
             stop()
             return
@@ -59,7 +63,6 @@ final class NexaDevFrameFence {
         let frameId = frameCounter + 1
         frameCounter = frameId
         pendingRevision = nil
-        composedGeneration = -1
         stop()
         onPresented?(revision, frameId)
     }
@@ -73,7 +76,7 @@ final class NexaDevFrameFence {
         stop()
         pendingRevision = nil
         pendingGeneration = 0
-        composedGeneration = -1
+        lastComposedGeneration = -1
     }
 }
 
@@ -201,9 +204,11 @@ final class NexaDevRuntime: ObservableObject {
                     case let .string(text):
                         receive(text)
                     case let .data(data):
-                        let base = currentRevision.flatMap { revision in
-                            guard let typedProgram, let nativeModule = typedNativeModule else { return nil }
-                            return NexaDevProgramBase(
+                        var base: NexaDevProgramBase?
+                        if let revision = currentRevision,
+                           let typedProgram,
+                           let nativeModule = typedNativeModule {
+                            base = NexaDevProgramBase(
                                 revision: revision,
                                 module: typedProgram,
                                 nativeModule: nativeModule

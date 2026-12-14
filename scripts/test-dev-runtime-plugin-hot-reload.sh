@@ -21,7 +21,7 @@ plugin_fixture="$fixtures/dev_runtime_plugin_probe"
 nexa_bin="${NEXA_BIN:-$root/target/debug/nexa}"
 
 if [[ ! -x "$nexa_bin" ]]; then
-  (cd "$root" && cargo build -p nexa-cli)
+  (cd "$root" && python3 "$root/scripts/cargo-safe.py" build -p nexa-cli)
 fi
 nexa_bin="$(cd "$(dirname "$nexa_bin")" && pwd)/$(basename "$nexa_bin")"
 

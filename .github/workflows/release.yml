@@ -63,7 +63,7 @@ jobs:
         run: rustup target add "${{ matrix.target }}"
       - name: Build CLI and LSP
         shell: bash
-        run: cargo build --locked --release --target "${{ matrix.target }}" -p nexa-cli -p nexa-lsp
+        run: python3 scripts/cargo-safe.py build --locked --release --target "${{ matrix.target }}" -p nexa-cli -p nexa-lsp
       - name: Stage CLI and checksum
         shell: bash
         run: |

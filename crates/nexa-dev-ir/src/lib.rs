@@ -51,18 +51,45 @@ pub fn render_dev_ir_format_version(source: &str) -> String {
             &DEV_IR_FORMAT_VERSION.to_string(),
         )
         .replace(FUNCTION_BODIES_TOKEN, FUNCTION_BODIES_KEY)
-        .replace(DECLARATION_SCHEMA_SWIFT_TOKEN, &render_swift_declaration_schema())
-        .replace(DECLARATION_SCHEMA_KOTLIN_TOKEN, &render_kotlin_declaration_schema())
-        .replace(DECLARATION_VALUES_SWIFT_TOKEN, &render_swift_declaration_values())
-        .replace(DECLARATION_VALUES_KOTLIN_TOKEN, &render_kotlin_declaration_values())
-        .replace(MODULE_UPDATE_SCHEMA_SWIFT_TOKEN, &render_swift_module_update_schema())
-        .replace(MODULE_UPDATE_SCHEMA_KOTLIN_TOKEN, &render_kotlin_module_update_schema())
-        .replace(MODULE_UPDATE_VALUES_SWIFT_TOKEN, &render_swift_module_update_values())
-        .replace(MODULE_UPDATE_VALUES_KOTLIN_TOKEN, &render_kotlin_module_update_values())
+        .replace(
+            DECLARATION_SCHEMA_SWIFT_TOKEN,
+            &render_swift_declaration_schema(),
+        )
+        .replace(
+            DECLARATION_SCHEMA_KOTLIN_TOKEN,
+            &render_kotlin_declaration_schema(),
+        )
+        .replace(
+            DECLARATION_VALUES_SWIFT_TOKEN,
+            &render_swift_declaration_values(),
+        )
+        .replace(
+            DECLARATION_VALUES_KOTLIN_TOKEN,
+            &render_kotlin_declaration_values(),
+        )
+        .replace(
+            MODULE_UPDATE_SCHEMA_SWIFT_TOKEN,
+            &render_swift_module_update_schema(),
+        )
+        .replace(
+            MODULE_UPDATE_SCHEMA_KOTLIN_TOKEN,
+            &render_kotlin_module_update_schema(),
+        )
+        .replace(
+            MODULE_UPDATE_VALUES_SWIFT_TOKEN,
+            &render_swift_module_update_values(),
+        )
+        .replace(
+            MODULE_UPDATE_VALUES_KOTLIN_TOKEN,
+            &render_kotlin_module_update_values(),
+        )
         .replace(VALUE_SCHEMA_SWIFT_TOKEN, &render_swift_value_schema())
         .replace(VALUE_SCHEMA_KOTLIN_TOKEN, &render_kotlin_value_schema())
         .replace(IDENTITY_SCHEMA_SWIFT_TOKEN, &render_swift_identity_schema())
-        .replace(IDENTITY_SCHEMA_KOTLIN_TOKEN, &render_kotlin_identity_schema())
+        .replace(
+            IDENTITY_SCHEMA_KOTLIN_TOKEN,
+            &render_kotlin_identity_schema(),
+        )
 }
 
 /// Native immutable representation of values decoded from Dev IR. Keep this
@@ -206,9 +233,15 @@ struct NexaDevStableIdentity {
 fn render_kotlin_identity_schema() -> String {
     use std::fmt::Write as _;
 
-    let mut output = String::from("internal enum class NexaDevIdentityKind(val wireValue: String) {\n");
+    let mut output =
+        String::from("internal enum class NexaDevIdentityKind(val wireValue: String) {\n");
     for kind in IdentityKind::ALL {
-        let _ = writeln!(output, "    {}(\"{}\"),", kind.kotlin_name(), kind.wire_name());
+        let _ = writeln!(
+            output,
+            "    {}(\"{}\"),",
+            kind.kotlin_name(),
+            kind.wire_name()
+        );
     }
     output.push_str(
         r#"}
@@ -415,7 +448,8 @@ impl DevDeclarationKind {
 pub fn render_swift_declaration_schema() -> String {
     use std::fmt::Write as _;
 
-    let mut output = String::from("enum NexaDevDeclarationKind: String, Hashable, CaseIterable {\n");
+    let mut output =
+        String::from("enum NexaDevDeclarationKind: String, Hashable, CaseIterable {\n");
     for kind in DevDeclarationKind::ALL {
         let _ = writeln!(
             output,
@@ -424,7 +458,9 @@ pub fn render_swift_declaration_schema() -> String {
             kind.wire_name(),
         );
     }
-    output.push_str("\n    var collection: (key: String, identity: String)? {\n        switch self {\n");
+    output.push_str(
+        "\n    var collection: (key: String, identity: String)? {\n        switch self {\n",
+    );
     for kind in DevDeclarationKind::ALL {
         let value = kind.collection_identity().map_or_else(
             || "nil".to_owned(),
@@ -454,10 +490,7 @@ pub fn render_kotlin_declaration_schema() -> String {
         let parameters = kind.collection_identity().map_or_else(
             || format!("\"{}\"", kind.wire_name()),
             |(collection, identity)| {
-                format!(
-                    "\"{}\", \"{collection}\", \"{identity}\"",
-                    kind.wire_name()
-                )
+                format!("\"{}\", \"{collection}\", \"{identity}\"", kind.wire_name())
             },
         );
         let _ = writeln!(output, "    {}({parameters}),", kind.kotlin_name());
@@ -480,9 +513,7 @@ pub fn render_swift_declaration_values() -> String {
         };
         let _ = writeln!(output, "    case {}({payload})", kind.swift_name());
     }
-    output.push_str(
-        "\n    var kind: NexaDevDeclarationKind {\n        switch self {\n",
-    );
+    output.push_str("\n    var kind: NexaDevDeclarationKind {\n        switch self {\n");
     for kind in DevDeclarationKind::ALL {
         let _ = writeln!(
             output,
@@ -491,7 +522,8 @@ pub fn render_swift_declaration_values() -> String {
             kind.swift_name(),
         );
     }
-    output.push_str("        }\n    }\n\n    var wireValue: NexaDevValue {\n        switch self {\n");
+    output
+        .push_str("        }\n    }\n\n    var wireValue: NexaDevValue {\n        switch self {\n");
     for kind in DevDeclarationKind::ALL {
         let value = if *kind == DevDeclarationKind::AppBody {
             "NexaDevValue.array(value.map(\\.wireValue))"
@@ -535,7 +567,9 @@ pub fn render_swift_declaration_values() -> String {
 pub fn render_kotlin_declaration_values() -> String {
     use std::fmt::Write as _;
 
-    let mut output = String::from("internal sealed interface NexaDevDeclaration {\n    val kind: NexaDevDeclarationKind\n    val wireValue: NexaDevValue\n\n");
+    let mut output = String::from(
+        "internal sealed interface NexaDevDeclaration {\n    val kind: NexaDevDeclarationKind\n    val wireValue: NexaDevValue\n\n",
+    );
     for kind in DevDeclarationKind::ALL {
         let class_name = kind.kotlin_name();
         let (payload, type_name) = if *kind == DevDeclarationKind::AppBody {
@@ -550,13 +584,13 @@ pub fn render_kotlin_declaration_values() -> String {
         };
         let _ = writeln!(
             output,
-        "    data class {class_name}(val {payload}: {type_name}) : NexaDevDeclaration {{\n        override val kind = NexaDevDeclarationKind.{class_name}\n        override val wireValue: NexaDevValue get() = {wire_value}\n    }}"
+            "    data class {class_name}(val {payload}: {type_name}) : NexaDevDeclaration {{\n        override val kind = NexaDevDeclarationKind.{class_name}\n        override val wireValue: NexaDevValue get() = {wire_value}\n    }}"
         );
     }
     output.push_str("\n    companion object {\n        fun decode(kind: NexaDevDeclarationKind, value: NexaDevValue): NexaDevDeclaration = when (kind) {\n");
     for kind in DevDeclarationKind::ALL {
         let class_name = kind.kotlin_name();
-        let (payload, type_name) = if *kind == DevDeclarationKind::AppBody {
+        let (_payload, type_name) = if *kind == DevDeclarationKind::AppBody {
             ("nodes", "ArrayValue")
         } else {
             ("record", "ObjectValue")
@@ -598,7 +632,8 @@ pub fn render_swift_module_update_schema() -> String {
 pub fn render_kotlin_module_update_schema() -> String {
     use std::fmt::Write as _;
 
-    let mut output = String::from("internal enum class NexaDevModuleUpdateKind(val wireValue: String) {\n");
+    let mut output =
+        String::from("internal enum class NexaDevModuleUpdateKind(val wireValue: String) {\n");
     for kind in DevModuleUpdateKind::ALL {
         let _ = writeln!(
             output,
@@ -633,7 +668,8 @@ pub fn render_swift_module_update_values() -> String {
             kind.swift_name(),
         );
     }
-    output.push_str("        }\n    }\n\n    var wireValue: NexaDevValue {\n        switch self {\n");
+    output
+        .push_str("        }\n    }\n\n    var wireValue: NexaDevValue {\n        switch self {\n");
     for kind in DevModuleUpdateKind::ALL {
         let value = match kind.value_kind() {
             "string" => "NexaDevValue.string(value)".to_owned(),
@@ -683,7 +719,9 @@ pub fn render_swift_module_update_values() -> String {
 pub fn render_kotlin_module_update_values() -> String {
     use std::fmt::Write as _;
 
-    let mut output = String::from("internal sealed interface NexaDevModuleUpdate {\n    val kind: NexaDevModuleUpdateKind\n    val wireValue: NexaDevValue\n\n");
+    let mut output = String::from(
+        "internal sealed interface NexaDevModuleUpdate {\n    val kind: NexaDevModuleUpdateKind\n    val wireValue: NexaDevValue\n\n",
+    );
     for kind in DevModuleUpdateKind::ALL {
         let (payload_name, value_type) = match kind.value_kind() {
             "string" => ("value", "String"),
@@ -707,10 +745,22 @@ pub fn render_kotlin_module_update_values() -> String {
     for kind in DevModuleUpdateKind::ALL {
         let class_name = kind.kotlin_name();
         let expression = match kind.value_kind() {
-            "string" => format!("(value as? NexaDevValue.StringValue)?.value ?: error(\"Invalid {} update\")", kind.wire_name()),
-            "bool" => format!("(value as? NexaDevValue.BooleanValue)?.value ?: error(\"Invalid {} update\")", kind.wire_name()),
-            "record_or_null" => format!("when (value) {{ NexaDevValue.Null -> null; is NexaDevValue.ObjectValue -> value; else -> error(\"Invalid {} update\") }}", kind.wire_name()),
-            "actions_or_null" => format!("when (value) {{ NexaDevValue.Null -> null; is NexaDevValue.ArrayValue -> value; else -> error(\"Invalid {} update\") }}", kind.wire_name()),
+            "string" => format!(
+                "(value as? NexaDevValue.StringValue)?.value ?: error(\"Invalid {} update\")",
+                kind.wire_name()
+            ),
+            "bool" => format!(
+                "(value as? NexaDevValue.BooleanValue)?.value ?: error(\"Invalid {} update\")",
+                kind.wire_name()
+            ),
+            "record_or_null" => format!(
+                "when (value) {{ NexaDevValue.Null -> null; is NexaDevValue.ObjectValue -> value; else -> error(\"Invalid {} update\") }}",
+                kind.wire_name()
+            ),
+            "actions_or_null" => format!(
+                "when (value) {{ NexaDevValue.Null -> null; is NexaDevValue.ArrayValue -> value; else -> error(\"Invalid {} update\") }}",
+                kind.wire_name()
+            ),
             _ => unreachable!("DevModuleUpdateKind must declare its native payload"),
         };
         let _ = writeln!(
@@ -843,7 +893,10 @@ impl DevModuleUpdateKind {
             Self::AppName => "string",
             Self::OnAppearAsync => "bool",
             Self::StatusBar | Self::Direction => "record_or_null",
-            Self::OnAppear | Self::OnDisappear | Self::OnActive | Self::OnInactive
+            Self::OnAppear
+            | Self::OnDisappear
+            | Self::OnActive
+            | Self::OnInactive
             | Self::OnBackground => "actions_or_null",
         }
     }
@@ -948,28 +1001,27 @@ pub fn diff(previous: &DevProgram, next: &DevProgram) -> Option<DevDelta> {
         .change_hint
         .as_ref()
         .map_or(&[][..], |hint| hint.unchanged_screen_indices.as_slice());
-    let function_bodies =
-        match diff_function_bodies(
-            &previous.module.functions,
-            &next.module.functions,
-            unchanged_function_indices,
-        ) {
-            Some(changes) => changes,
-            None => {
-                diff_named_declarations_with_hint(
-                    &previous.module.functions,
-                    &next.module.functions,
-                    DevDeclarationKind::Function,
-                    |value| value.name.clone(),
-                    DevDeclaration::Function,
-                    &mut replacements,
-                    &mut removals,
-                    &mut orderings,
-                    unchanged_function_indices,
-                )?;
-                BTreeMap::new()
-            }
-        };
+    let function_bodies = match diff_function_bodies(
+        &previous.module.functions,
+        &next.module.functions,
+        unchanged_function_indices,
+    ) {
+        Some(changes) => changes,
+        None => {
+            diff_named_declarations_with_hint(
+                &previous.module.functions,
+                &next.module.functions,
+                DevDeclarationKind::Function,
+                |value| value.name.clone(),
+                DevDeclaration::Function,
+                &mut replacements,
+                &mut removals,
+                &mut orderings,
+                unchanged_function_indices,
+            )?;
+            BTreeMap::new()
+        }
+    };
     diff_named_declarations(
         &previous.module.background_tasks,
         &next.module.background_tasks,
@@ -1064,9 +1116,7 @@ pub fn diff(previous: &DevProgram, next: &DevProgram) -> Option<DevDelta> {
         module_updates.push(DevModuleUpdate::OnActive(next.module.on_active.clone()));
     }
     if previous.module.on_inactive != next.module.on_inactive {
-        module_updates.push(DevModuleUpdate::OnInactive(
-            next.module.on_inactive.clone(),
-        ));
+        module_updates.push(DevModuleUpdate::OnInactive(next.module.on_inactive.clone()));
     }
     if previous.module.on_background != next.module.on_background {
         module_updates.push(DevModuleUpdate::OnBackground(
@@ -1074,8 +1124,7 @@ pub fn diff(previous: &DevProgram, next: &DevProgram) -> Option<DevDelta> {
         ));
     }
 
-    let (resource_replacements, resource_removals) =
-        diff_resources(previous, next);
+    let (resource_replacements, resource_removals) = diff_resources(previous, next);
 
     Some(DevDelta {
         protocol_version: next.protocol_version,
@@ -1223,15 +1272,10 @@ where
         }
         next_names.push(name.clone());
         let unchanged_at_index = unchanged_indices.contains(&index)
-            && previous
-                .get(index)
-                .is_some_and(|old| identity(old) == name);
+            && previous.get(index).is_some_and(|old| identity(old) == name);
         if !unchanged_at_index && previous_by_id.get(&name).map_or(true, |old| *old != value) {
             replacements.push(DevDeclarationReplacement {
-                id: DevDeclarationId {
-                    kind,
-                    name,
-                },
+                id: DevDeclarationId { kind, name },
                 declaration: declaration(value.clone()),
             });
         }
@@ -1378,7 +1422,9 @@ trait NamedDeclaration {
 macro_rules! named_declaration {
     ($type:ty, $field:ident) => {
         impl NamedDeclaration for $type {
-            fn declaration_name(&self) -> &str { &self.$field }
+            fn declaration_name(&self) -> &str {
+                &self.$field
+            }
         }
     };
 }
@@ -1468,24 +1514,51 @@ fn remove_declaration(module: &mut Module, id: &DevDeclarationId) -> Result<(), 
     }
 }
 
-fn replace_declaration(module: &mut Module, replacement: &DevDeclarationReplacement) -> Result<(), String> {
+fn replace_declaration(
+    module: &mut Module,
+    replacement: &DevDeclarationReplacement,
+) -> Result<(), String> {
     let id = &replacement.id;
     match &replacement.declaration {
-        DevDeclaration::AppBody(nodes) if id.kind == DevDeclarationKind::AppBody && id.name == "app" => {
+        DevDeclaration::AppBody(nodes)
+            if id.kind == DevDeclarationKind::AppBody && id.name == "app" =>
+        {
             module.body.clone_from(nodes);
             Ok(())
         }
-        DevDeclaration::Plugin(value) if id.kind == DevDeclarationKind::Plugin => upsert_named(&mut module.plugins, &id.name, value.clone()),
-        DevDeclaration::PluginAsset(value) if id.kind == DevDeclarationKind::PluginAsset => upsert_named(&mut module.plugin_assets, &id.name, value.clone()),
-        DevDeclaration::Enum(value) if id.kind == DevDeclarationKind::Enum => upsert_named(&mut module.enums, &id.name, value.clone()),
-        DevDeclaration::Struct(value) if id.kind == DevDeclarationKind::Struct => upsert_named(&mut module.structs, &id.name, value.clone()),
-        DevDeclaration::Function(value) if id.kind == DevDeclarationKind::Function => upsert_named(&mut module.functions, &id.name, value.clone()),
-        DevDeclaration::BackgroundTask(value) if id.kind == DevDeclarationKind::BackgroundTask => upsert_named(&mut module.background_tasks, &id.name, value.clone()),
-        DevDeclaration::State(value) if id.kind == DevDeclarationKind::State => upsert_named(&mut module.states, &id.name, value.clone()),
-        DevDeclaration::Global(value) if id.kind == DevDeclarationKind::Global => upsert_named(&mut module.globals, &id.name, value.clone()),
-        DevDeclaration::Screen(value) if id.kind == DevDeclarationKind::Screen => upsert_named(&mut module.screens, &id.name, value.clone()),
-        DevDeclaration::Widget(value) if id.kind == DevDeclarationKind::Widget => upsert_named(&mut module.widgets, &id.name, value.clone()),
-        DevDeclaration::Component(value) if id.kind == DevDeclarationKind::Component => upsert_named(&mut module.components, &id.name, value.clone()),
+        DevDeclaration::Plugin(value) if id.kind == DevDeclarationKind::Plugin => {
+            upsert_named(&mut module.plugins, &id.name, value.clone())
+        }
+        DevDeclaration::PluginAsset(value) if id.kind == DevDeclarationKind::PluginAsset => {
+            upsert_named(&mut module.plugin_assets, &id.name, value.clone())
+        }
+        DevDeclaration::Enum(value) if id.kind == DevDeclarationKind::Enum => {
+            upsert_named(&mut module.enums, &id.name, value.clone())
+        }
+        DevDeclaration::Struct(value) if id.kind == DevDeclarationKind::Struct => {
+            upsert_named(&mut module.structs, &id.name, value.clone())
+        }
+        DevDeclaration::Function(value) if id.kind == DevDeclarationKind::Function => {
+            upsert_named(&mut module.functions, &id.name, value.clone())
+        }
+        DevDeclaration::BackgroundTask(value) if id.kind == DevDeclarationKind::BackgroundTask => {
+            upsert_named(&mut module.background_tasks, &id.name, value.clone())
+        }
+        DevDeclaration::State(value) if id.kind == DevDeclarationKind::State => {
+            upsert_named(&mut module.states, &id.name, value.clone())
+        }
+        DevDeclaration::Global(value) if id.kind == DevDeclarationKind::Global => {
+            upsert_named(&mut module.globals, &id.name, value.clone())
+        }
+        DevDeclaration::Screen(value) if id.kind == DevDeclarationKind::Screen => {
+            upsert_named(&mut module.screens, &id.name, value.clone())
+        }
+        DevDeclaration::Widget(value) if id.kind == DevDeclarationKind::Widget => {
+            upsert_named(&mut module.widgets, &id.name, value.clone())
+        }
+        DevDeclaration::Component(value) if id.kind == DevDeclarationKind::Component => {
+            upsert_named(&mut module.components, &id.name, value.clone())
+        }
         _ => Err("declaration ID does not match replacement type or identity".to_owned()),
     }
 }
@@ -1497,13 +1570,17 @@ fn apply_ordering(module: &mut Module, ordering: &DevDeclarationOrdering) -> Res
         DevDeclarationKind::Enum => order_named(&mut module.enums, &ordering.names),
         DevDeclarationKind::Struct => order_named(&mut module.structs, &ordering.names),
         DevDeclarationKind::Function => order_named(&mut module.functions, &ordering.names),
-        DevDeclarationKind::BackgroundTask => order_named(&mut module.background_tasks, &ordering.names),
+        DevDeclarationKind::BackgroundTask => {
+            order_named(&mut module.background_tasks, &ordering.names)
+        }
         DevDeclarationKind::State => order_named(&mut module.states, &ordering.names),
         DevDeclarationKind::Global => order_named(&mut module.globals, &ordering.names),
         DevDeclarationKind::Screen => order_named(&mut module.screens, &ordering.names),
         DevDeclarationKind::Widget => order_named(&mut module.widgets, &ordering.names),
         DevDeclarationKind::Component => order_named(&mut module.components, &ordering.names),
-        DevDeclarationKind::AppBody => Err("the app body does not have declaration ordering".to_owned()),
+        DevDeclarationKind::AppBody => {
+            Err("the app body does not have declaration ordering".to_owned())
+        }
     }
 }
 
@@ -1530,20 +1607,29 @@ fn remove_resource(program: &mut DevProgram, id: &DevResourceId) {
             } else {
                 false
             };
-            if remove_locale { program.translations.remove(&id.namespace); }
+            if remove_locale {
+                program.translations.remove(&id.namespace);
+            }
         }
-        DevResourceKind::FontAsset => { program.font_assets.remove(&id.name); }
+        DevResourceKind::FontAsset => {
+            program.font_assets.remove(&id.name);
+        }
     }
 }
 
 fn install_resource(program: &mut DevProgram, replacement: &DevResourceReplacement) {
     match &replacement.value {
         DevResourceValue::Translation(value) => {
-            program.translations.entry(replacement.id.namespace.clone()).or_default()
+            program
+                .translations
+                .entry(replacement.id.namespace.clone())
+                .or_default()
                 .insert(replacement.id.name.clone(), value.clone());
         }
         DevResourceValue::FontAsset(bytes) => {
-            program.font_assets.insert(replacement.id.name.clone(), bytes.clone());
+            program
+                .font_assets
+                .insert(replacement.id.name.clone(), bytes.clone());
         }
     }
 }
@@ -1554,9 +1640,7 @@ fn validate_delta(delta: &DevDelta) -> Result<(), String> {
         if id.name.is_empty() || !removals.insert(id.clone()) {
             return Err("delta contains an invalid or duplicate removal".to_owned());
         }
-        if id.kind == DevDeclarationKind::Function
-            && delta.function_bodies.contains_key(&id.name)
-        {
+        if id.kind == DevDeclarationKind::Function && delta.function_bodies.contains_key(&id.name) {
             return Err("function removal and function body updates conflict".to_owned());
         }
     }
@@ -1566,7 +1650,9 @@ fn validate_delta(delta: &DevDelta) -> Result<(), String> {
             || !replacements.insert(replacement.id.clone())
             || removals.contains(&replacement.id)
         {
-            return Err("delta contains an invalid, duplicate, or conflicting replacement".to_owned());
+            return Err(
+                "delta contains an invalid, duplicate, or conflicting replacement".to_owned(),
+            );
         }
         let expected_kind = match &replacement.declaration {
             DevDeclaration::AppBody(_) => DevDeclarationKind::AppBody,
@@ -1595,7 +1681,11 @@ fn validate_delta(delta: &DevDelta) -> Result<(), String> {
         return Err("delta contains an empty function body identity".to_owned());
     }
     let mut orderings = HashSet::with_capacity(delta.orderings.len());
-    if delta.orderings.iter().any(|ordering| !orderings.insert(ordering.kind)) {
+    if delta
+        .orderings
+        .iter()
+        .any(|ordering| !orderings.insert(ordering.kind))
+    {
         return Err("delta contains duplicate declaration orderings".to_owned());
     }
     let mut module_updates = HashSet::new();
@@ -1615,9 +1705,8 @@ fn validate_delta(delta: &DevDelta) -> Result<(), String> {
             return Err("delta contains duplicate module updates".to_owned());
         }
     }
-    let mut resource_ids = HashSet::with_capacity(
-        delta.resource_replacements.len() + delta.resource_removals.len(),
-    );
+    let mut resource_ids =
+        HashSet::with_capacity(delta.resource_replacements.len() + delta.resource_removals.len());
     for id in &delta.resource_removals {
         if !valid_resource_id(id) || !resource_ids.insert(id.clone()) {
             return Err("delta contains an invalid or duplicate resource removal".to_owned());
@@ -1625,7 +1714,10 @@ fn validate_delta(delta: &DevDelta) -> Result<(), String> {
     }
     for replacement in &delta.resource_replacements {
         if !valid_resource_id(&replacement.id) || !resource_ids.insert(replacement.id.clone()) {
-            return Err("delta contains an invalid, duplicate, or conflicting resource replacement".to_owned());
+            return Err(
+                "delta contains an invalid, duplicate, or conflicting resource replacement"
+                    .to_owned(),
+            );
         }
         let value_kind = match &replacement.value {
             DevResourceValue::Translation(_) => DevResourceKind::Translation,

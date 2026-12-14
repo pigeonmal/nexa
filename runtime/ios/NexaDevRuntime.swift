@@ -11,23 +11,6 @@ private func nexaDevRootOwnsNavigationSafeArea(_ nodes: [Any]) -> Bool {
     }
 }
 
-/// Zero-size probe that tells the render fence when SwiftUI evaluated the tree
-/// for a newly installed render generation. It is inert in release builds.
-private struct NexaDevFrameFenceProbe: View {
-    @ObservedObject var store: NexaDevStateStore
-    let fence: NexaDevFrameFence
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .onChange(of: store.renderGeneration) { generation in
-                fence.noteComposed(generation: generation)
-            }
-    }
-}
-
 private struct NexaDevAppAppearanceTaskID: Equatable {
     let lifecycleEpoch: Int
     let onAppearRevision: Int
@@ -121,8 +104,8 @@ public struct NexaDevRuntimeRoot: View {
                     .padding(8)
             }
         }
-        .overlay {
-            NexaDevFrameFenceProbe(store: runtime.store, fence: runtime.frameFence)
+        .onChange(of: runtime.store.renderGeneration) { generation in
+            runtime.frameFence.noteComposed(generation: generation)
         }
         .task(id: NexaDevAppAppearanceTaskID(
             lifecycleEpoch: runtime.store.appLifecycleEpoch,

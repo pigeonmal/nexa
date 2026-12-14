@@ -42,7 +42,8 @@ pub(crate) struct TextInputProps<'a> {
 }
 
 pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &mut SourceWriter) {
-    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::TextInput)
+    let text_input_contract = nexa_ir::ui_semantics::component_contract(NodeKind::TextInput);
+    let primitive = text_input_contract
         .swift_primitive
         .expect("TextInput primitive must come from its shared component contract");
     let TextInputProps {
@@ -115,8 +116,11 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
         _ => ".sentences",
     };
     let autocorrect = autocorrect.map_or_else(|| "nil".to_owned(), |value| value.to_string());
+    let focused_default = text_input_contract
+        .effective_bool_default("focused")
+        .expect("TextInput contract must declare a boolean effective default for focused");
     let initial_focus = focused.map_or_else(
-        || "false".to_owned(),
+        || focused_default.to_string(),
         crate::generator::engine::expressions::expression,
     );
     let component_ref = component_ref.map_or_else(

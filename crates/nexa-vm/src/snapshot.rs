@@ -1,0 +1,1624 @@
+//! `NXVS` VM state snapshot codec and portable-state reconciliation.
+//!
+//! Wire format (all integers little-endian):
+//!
+//! - Header, 40 bytes, shared by v1 and v2: `magic[4]="NXVS"`,
+//!   `major:u16`, `minor:u16=0`, `header_bytes:u32=40`, `flags:u32=0`,
+//!   `generation:u64`, `state_revision:u64`, `entry_count:u32`,
+//!   `total_bytes:u32`.
+//! - v1 record (decode only): `state_id:u32`, `declaration_owner:u32`,
+//!   `type_fingerprint[32]`, `value_tag:u8`, `reserved[3]=0`,
+//!   `payload_length:u32`, payload. Records are sorted by state ID.
+//! - v2 record (encode, and decode): `state_id:u32`,
+//!   `declaration_owner:u32`, `mounted_instance:u64`, collection item key
+//!   (`tag:u8` 0=none, 1=`i64`+8 bytes, 2=`u64`+8 bytes, 3=`u32` length +
+//!   UTF-8 bytes), app identity (`u32` length + UTF-8 bytes),
+//!   `type_fingerprint[32]`, `value_tag:u8`, `reserved[3]=0`,
+//!   `payload_length:u32`, payload. Records are sorted by the complete
+//!   `StateIdentity`.
+//!
+//! Value tags reuse the runtime-ffi `NexaValueTag` numbering (BOOL=1,
+//! I32=2, I64=3, F64=5, UTF8=6, BYTES=7). NULL and F32 have no VM `Value`
+//! representation and are rejected on decode. Encoding always emits v2;
+//! decoding accepts v1 and v2. A v1 record upgrades to the canonical
+//! identity (caller-supplied app, encoded owner, mounted instance 0, no
+//! collection item key) — that is the only identity v1 can express.
+//!
+//! Composite values (v2 records only): a record/enum/list top-level value
+//! uses the extension outer tag `COMPOSITE=8` (the next free value after
+//! the `NexaValueTag` scalar set) and its payload is a recursive TLV
+//! encoding inside the existing `payload_length` frame, so record framing
+//! and digests are unchanged. Each inner node is `tag:u8` + body:
+//! BOOL=1 (`u8` 0/1), I32=2 (i32 LE), I64=3 (i64 LE), F64=5 (f64 LE bits —
+//! note this differs from `PortableStateValueTag`'s F64=4), UTF8=6
+//! (`u32` length + UTF-8 bytes), BYTES=7 (`u32` length + bytes),
+//! RECORD=8 (`type_id:u32`, `field_count:u32`, then that many nodes in
+//! declaration order), ENUM=9 (`type_id:u32`, `variant:u32`,
+//! `has_payload:u8` 0/1, then the payload node when present), LIST=10
+//! (`count:u32`, then that many nodes). The root inner tag must be
+//! RECORD/ENUM/LIST and it must consume the payload exactly. Bounds mirror
+//! `nexa-program` portable validation: depth ≤64 (root is depth 0),
+//! ≤65,536 elements/fields per collection, counts checked against the
+//! remaining payload before allocation, per-value payload ≤1 MiB, total
+//! ≤16 MiB, ≤65,536 slots. `type_id`/`variant` are carried verbatim; the
+//! codec layer cannot verify them against a program's descriptors — that
+//! is program/VM validation's job once a snapshot is restored into one.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use nexa_bytecode::RegisterType;
+use nexa_program::{
+    CollectionItemKey, DeclarationId, MAX_PORTABLE_SNAPSHOT_SLOTS, MAX_SNAPSHOT_TOTAL_BYTES,
+    MAX_STATE_VALUE_BYTES, PortableStateField, PortableStateSnapshot, PortableStateValue,
+    StateIdentity, StateSchemaEntry, StateSnapshotEntry, TypeFingerprint, TypeKind,
+};
+
+use crate::{Value, VerifiedProgram, VmError, VmState};
+
+pub const SNAPSHOT_HEADER_BYTES: usize = 40;
+pub const SNAPSHOT_V1_MAJOR: u16 = 1;
+pub const SNAPSHOT_V2_MAJOR: u16 = 2;
+
+const TAG_BOOL: u8 = 1;
+const TAG_I32: u8 = 2;
+const TAG_I64: u8 = 3;
+const TAG_F64: u8 = 5;
+const TAG_UTF8: u8 = 6;
+const TAG_BYTES: u8 = 7;
+/// Outer record tag for composite payloads (NXVS v2 only); the payload is
+/// the recursive inner encoding below. Not part of `NexaValueTag`.
+const TAG_COMPOSITE: u8 = 8;
+/// Inner (payload-internal) composite tags; scalar inner tags reuse the
+/// `NexaValueTag` numbering above.
+const INNER_TAG_RECORD: u8 = 8;
+const INNER_TAG_ENUM: u8 = 9;
+const INNER_TAG_LIST: u8 = 10;
+
+/// Maximum nesting depth of a composite state value (root = depth 0),
+/// matching `MAX_VALUE_DEPTH` in `nexa-program` portable validation.
+pub const MAX_SNAPSHOT_VALUE_DEPTH: usize = 64;
+/// Per-collection element/field cap, matching `nexa-program`.
+const MAX_SNAPSHOT_COLLECTION_ITEMS: usize = 65_536;
+
+const MAX_APP_BYTES: u32 = 255;
+const MAX_ITEM_KEY_BYTES: u32 = 1_024;
+
+#[derive(Debug)]
+pub struct DecodedStateSnapshot {
+    pub generation: u64,
+    pub state_revision: u64,
+    pub state: VmState,
+    /// Type fingerprint carried by each decoded entry, keyed by full identity.
+    pub fingerprints: BTreeMap<StateIdentity, TypeFingerprint>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SnapshotCodecError {
+    Invalid(&'static str),
+    Limit(&'static str),
+    DuplicateIdentity,
+    RecordsOutOfOrder,
+    MissingFingerprint(nexa_bytecode::StateId),
+    UnsupportedValueTag(u8),
+    UnsupportedPortableValue,
+    Reconciliation(nexa_program::StateTransferError),
+}
+
+impl fmt::Display for SnapshotCodecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(reason) => write!(formatter, "invalid NXVS snapshot: {reason}"),
+            Self::Limit(reason) => write!(formatter, "NXVS snapshot limit exceeded: {reason}"),
+            Self::DuplicateIdentity => formatter.write_str("duplicate state identity in snapshot"),
+            Self::RecordsOutOfOrder => {
+                formatter.write_str("snapshot records are not in strictly sorted order")
+            }
+            Self::MissingFingerprint(id) => {
+                write!(
+                    formatter,
+                    "no type fingerprint for state declaration {id:?}"
+                )
+            }
+            Self::UnsupportedValueTag(tag) => {
+                write!(formatter, "unsupported NXVS value tag {tag}")
+            }
+            Self::UnsupportedPortableValue => {
+                formatter.write_str("portable value has no VM representation")
+            }
+            Self::Reconciliation(error) => {
+                write!(formatter, "state reconciliation failed: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotCodecError {}
+
+impl From<nexa_program::StateTransferError> for SnapshotCodecError {
+    fn from(error: nexa_program::StateTransferError) -> Self {
+        Self::Reconciliation(error)
+    }
+}
+
+fn encode_inner(value: &Value, depth: usize, out: &mut Vec<u8>) -> Result<(), SnapshotCodecError> {
+    if depth > MAX_SNAPSHOT_VALUE_DEPTH {
+        return Err(SnapshotCodecError::Limit("state value nesting depth"));
+    }
+    match value {
+        Value::Bool(v) => {
+            out.push(TAG_BOOL);
+            out.push(u8::from(*v));
+        }
+        Value::I32(v) => {
+            out.push(TAG_I32);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::I64(v) => {
+            out.push(TAG_I64);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::F64(v) => {
+            out.push(TAG_F64);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::String(v) => {
+            out.push(TAG_UTF8);
+            let len = u32::try_from(v.len())
+                .map_err(|_| SnapshotCodecError::Limit("single state value bytes"))?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        Value::Bytes(v) => {
+            out.push(TAG_BYTES);
+            let len = u32::try_from(v.len())
+                .map_err(|_| SnapshotCodecError::Limit("single state value bytes"))?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        Value::Record { type_id, fields } => {
+            if fields.len() > MAX_SNAPSHOT_COLLECTION_ITEMS {
+                return Err(SnapshotCodecError::Limit("state record field count"));
+            }
+            out.push(INNER_TAG_RECORD);
+            out.extend_from_slice(&type_id.to_le_bytes());
+            out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            for field in fields {
+                encode_inner(field, depth + 1, out)?;
+            }
+        }
+        Value::Enum {
+            type_id,
+            variant,
+            payload,
+        } => {
+            out.push(INNER_TAG_ENUM);
+            out.extend_from_slice(&type_id.to_le_bytes());
+            out.extend_from_slice(&variant.to_le_bytes());
+            match payload {
+                None => out.push(0),
+                Some(payload) => {
+                    out.push(1);
+                    encode_inner(payload, depth + 1, out)?;
+                }
+            }
+        }
+        Value::List(items) => {
+            if items.len() > MAX_SNAPSHOT_COLLECTION_ITEMS {
+                return Err(SnapshotCodecError::Limit("state list item count"));
+            }
+            out.push(INNER_TAG_LIST);
+            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for item in items {
+                encode_inner(item, depth + 1, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn value_payload(value: &Value) -> Result<(u8, Vec<u8>), SnapshotCodecError> {
+    // Scalar payloads keep the exact v1/v2 bytes. Composites use the
+    // payload-internal recursive encoding under `TAG_COMPOSITE` (v2 only).
+    match value {
+        Value::Bool(v) => Ok((TAG_BOOL, vec![u8::from(*v)])),
+        Value::I32(v) => Ok((TAG_I32, v.to_le_bytes().to_vec())),
+        Value::I64(v) => Ok((TAG_I64, v.to_le_bytes().to_vec())),
+        Value::F64(v) => Ok((TAG_F64, v.to_le_bytes().to_vec())),
+        Value::String(v) => Ok((TAG_UTF8, v.as_bytes().to_vec())),
+        Value::Bytes(v) => Ok((TAG_BYTES, v.clone())),
+        Value::Record { .. } | Value::Enum { .. } | Value::List(_) => {
+            let mut payload = Vec::new();
+            encode_inner(value, 0, &mut payload)?;
+            Ok((TAG_COMPOSITE, payload))
+        }
+    }
+}
+
+fn decode_inner(
+    tag: u8,
+    reader: &mut Reader<'_>,
+    depth: usize,
+) -> Result<Value, SnapshotCodecError> {
+    if depth > MAX_SNAPSHOT_VALUE_DEPTH {
+        return Err(SnapshotCodecError::Limit("state value nesting depth"));
+    }
+    match tag {
+        TAG_BOOL => match reader.u8()? {
+            0 => Ok(Value::Bool(false)),
+            1 => Ok(Value::Bool(true)),
+            _ => Err(SnapshotCodecError::Invalid("bool payload")),
+        },
+        TAG_I32 => {
+            let bytes: [u8; 4] = reader.take(4)?.try_into().expect("4 bytes");
+            Ok(Value::I32(i32::from_le_bytes(bytes)))
+        }
+        TAG_I64 => {
+            let bytes: [u8; 8] = reader.take(8)?.try_into().expect("8 bytes");
+            Ok(Value::I64(i64::from_le_bytes(bytes)))
+        }
+        TAG_F64 => {
+            let bytes: [u8; 8] = reader.take(8)?.try_into().expect("8 bytes");
+            Ok(Value::F64(f64::from_le_bytes(bytes)))
+        }
+        TAG_UTF8 => {
+            let len = reader.u32()? as usize;
+            if len > MAX_STATE_VALUE_BYTES {
+                return Err(SnapshotCodecError::Limit("single state value bytes"));
+            }
+            let text = std::str::from_utf8(reader.take(len)?)
+                .map_err(|_| SnapshotCodecError::Invalid("utf8 payload"))?;
+            Ok(Value::String(text.to_owned()))
+        }
+        TAG_BYTES => {
+            let len = reader.u32()? as usize;
+            if len > MAX_STATE_VALUE_BYTES {
+                return Err(SnapshotCodecError::Limit("single state value bytes"));
+            }
+            Ok(Value::Bytes(reader.take(len)?.to_vec()))
+        }
+        INNER_TAG_RECORD => {
+            let type_id = reader.u32()?;
+            let count = reader.u32()? as usize;
+            if count > MAX_SNAPSHOT_COLLECTION_ITEMS {
+                return Err(SnapshotCodecError::Limit("state record field count"));
+            }
+            // Every field carries at least a tag byte; reject impossible
+            // counts before allocating for them.
+            if count > reader.remaining() {
+                return Err(SnapshotCodecError::Invalid(
+                    "record field count exceeds payload",
+                ));
+            }
+            let mut fields = Vec::with_capacity(count);
+            for _ in 0..count {
+                let field_tag = reader.u8()?;
+                fields.push(decode_inner(field_tag, reader, depth + 1)?);
+            }
+            Ok(Value::Record { type_id, fields })
+        }
+        INNER_TAG_ENUM => {
+            let type_id = reader.u32()?;
+            let variant = reader.u32()?;
+            let payload = match reader.u8()? {
+                0 => None,
+                1 => {
+                    let payload_tag = reader.u8()?;
+                    Some(Box::new(decode_inner(payload_tag, reader, depth + 1)?))
+                }
+                _ => return Err(SnapshotCodecError::Invalid("enum payload tag")),
+            };
+            Ok(Value::Enum {
+                type_id,
+                variant,
+                payload,
+            })
+        }
+        INNER_TAG_LIST => {
+            let count = reader.u32()? as usize;
+            if count > MAX_SNAPSHOT_COLLECTION_ITEMS {
+                return Err(SnapshotCodecError::Limit("state list item count"));
+            }
+            if count > reader.remaining() {
+                return Err(SnapshotCodecError::Invalid("list count exceeds payload"));
+            }
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                let item_tag = reader.u8()?;
+                items.push(decode_inner(item_tag, reader, depth + 1)?);
+            }
+            Ok(Value::List(items))
+        }
+        other => Err(SnapshotCodecError::UnsupportedValueTag(other)),
+    }
+}
+
+fn decode_value(
+    tag: u8,
+    payload: &[u8],
+    allow_composite: bool,
+) -> Result<Value, SnapshotCodecError> {
+    match tag {
+        TAG_BOOL => match payload {
+            [0] => Ok(Value::Bool(false)),
+            [1] => Ok(Value::Bool(true)),
+            _ => Err(SnapshotCodecError::Invalid("bool payload")),
+        },
+        TAG_I32 => {
+            let bytes: [u8; 4] = payload
+                .try_into()
+                .map_err(|_| SnapshotCodecError::Invalid("i32 payload length"))?;
+            Ok(Value::I32(i32::from_le_bytes(bytes)))
+        }
+        TAG_I64 => {
+            let bytes: [u8; 8] = payload
+                .try_into()
+                .map_err(|_| SnapshotCodecError::Invalid("i64 payload length"))?;
+            Ok(Value::I64(i64::from_le_bytes(bytes)))
+        }
+        TAG_F64 => {
+            let bytes: [u8; 8] = payload
+                .try_into()
+                .map_err(|_| SnapshotCodecError::Invalid("f64 payload length"))?;
+            Ok(Value::F64(f64::from_le_bytes(bytes)))
+        }
+        TAG_UTF8 => {
+            let text = std::str::from_utf8(payload)
+                .map_err(|_| SnapshotCodecError::Invalid("utf8 payload"))?;
+            Ok(Value::String(text.to_owned()))
+        }
+        TAG_BYTES => Ok(Value::Bytes(payload.to_vec())),
+        TAG_COMPOSITE if allow_composite => {
+            let mut reader = Reader {
+                bytes: payload,
+                offset: 0,
+            };
+            let root_tag = reader.u8()?;
+            // Canonical composite payloads root at a composite node and
+            // consume the payload exactly; scalar roots belong under
+            // their scalar outer tags.
+            if !matches!(root_tag, INNER_TAG_RECORD | INNER_TAG_ENUM | INNER_TAG_LIST) {
+                return Err(SnapshotCodecError::Invalid("composite payload root tag"));
+            }
+            let value = decode_inner(root_tag, &mut reader, 0)?;
+            if !reader.done() {
+                return Err(SnapshotCodecError::Invalid(
+                    "composite payload trailing bytes",
+                ));
+            }
+            Ok(value)
+        }
+        other => Err(SnapshotCodecError::UnsupportedValueTag(other)),
+    }
+}
+
+/// Encode the current VM state as NXVS v2. Every entry must belong to a
+/// declaration of `program` (for its type fingerprint); entries are emitted
+/// sorted by complete `StateIdentity`, so distinct mounted instances and
+/// collection items of one declaration never collide.
+pub fn encode_state_snapshot(
+    state: &VmState,
+    program: &VerifiedProgram,
+    generation: u64,
+    state_revision: u64,
+) -> Result<Vec<u8>, SnapshotCodecError> {
+    if state.len() > MAX_PORTABLE_SNAPSHOT_SLOTS {
+        return Err(SnapshotCodecError::Limit("snapshot slot count"));
+    }
+    let mut out = Vec::with_capacity(SNAPSHOT_HEADER_BYTES);
+    out.extend_from_slice(b"NXVS");
+    out.extend_from_slice(&SNAPSHOT_V2_MAJOR.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(SNAPSHOT_HEADER_BYTES as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&generation.to_le_bytes());
+    out.extend_from_slice(&state_revision.to_le_bytes());
+    out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // patched total length
+
+    for (identity, value) in state.iter() {
+        identity.validate().map_err(|error| match error {
+            nexa_program::StateTransferError::Limit(reason) => SnapshotCodecError::Limit(reason),
+            other => SnapshotCodecError::Reconciliation(other),
+        })?;
+        let Some(fingerprint) = program.state_fingerprint(identity.state_declaration) else {
+            return Err(SnapshotCodecError::MissingFingerprint(
+                identity.state_declaration,
+            ));
+        };
+        let (tag, payload) = value_payload(value)?;
+        if payload.len() > MAX_STATE_VALUE_BYTES {
+            return Err(SnapshotCodecError::Limit("single state value bytes"));
+        }
+        fn checked_len(current: usize, extra: usize) -> Result<(), SnapshotCodecError> {
+            let next = current
+                .checked_add(extra)
+                .ok_or(SnapshotCodecError::Limit("snapshot total bytes"))?;
+            if next > MAX_SNAPSHOT_TOTAL_BYTES {
+                return Err(SnapshotCodecError::Limit("snapshot total bytes"));
+            }
+            Ok(())
+        }
+        checked_len(out.len(), 4 + 4 + 8)?;
+        out.extend_from_slice(&identity.state_declaration.0.to_le_bytes());
+        out.extend_from_slice(&identity.declaration_owner.0.to_le_bytes());
+        out.extend_from_slice(&identity.mounted_instance.to_le_bytes());
+        match &identity.collection_item_key {
+            None => out.push(0),
+            Some(CollectionItemKey::I64(v)) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Some(CollectionItemKey::U64(v)) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Some(CollectionItemKey::String(v)) => {
+                out.push(3);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+        checked_len(out.len(), 4 + identity.app.len())?;
+        out.extend_from_slice(&(identity.app.len() as u32).to_le_bytes());
+        out.extend_from_slice(identity.app.as_bytes());
+        checked_len(out.len(), 32 + 1 + 3 + 4 + payload.len())?;
+        out.extend_from_slice(&fingerprint.0);
+        out.push(tag);
+        out.extend_from_slice(&[0; 3]);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+    }
+    if out.len() > MAX_SNAPSHOT_TOTAL_BYTES {
+        return Err(SnapshotCodecError::Limit("snapshot total bytes"));
+    }
+    let total =
+        u32::try_from(out.len()).map_err(|_| SnapshotCodecError::Limit("snapshot bytes"))?;
+    out[36..SNAPSHOT_HEADER_BYTES].copy_from_slice(&total.to_le_bytes());
+    Ok(out)
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], SnapshotCodecError> {
+        let end = self
+            .offset
+            .checked_add(count)
+            .ok_or(SnapshotCodecError::Invalid("length overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or(SnapshotCodecError::Invalid("truncated snapshot"))?;
+        self.offset = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Result<u8, SnapshotCodecError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, SnapshotCodecError> {
+        let bytes: [u8; 2] = self.take(2)?.try_into().expect("2 bytes");
+        Ok(u16::from_le_bytes(bytes))
+    }
+    fn u32(&mut self) -> Result<u32, SnapshotCodecError> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().expect("4 bytes");
+        Ok(u32::from_le_bytes(bytes))
+    }
+    fn u64(&mut self) -> Result<u64, SnapshotCodecError> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().expect("8 bytes");
+        Ok(u64::from_le_bytes(bytes))
+    }
+    fn i64(&mut self) -> Result<i64, SnapshotCodecError> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().expect("8 bytes");
+        Ok(i64::from_le_bytes(bytes))
+    }
+    fn utf8(&mut self, max: u32) -> Result<String, SnapshotCodecError> {
+        let length = self.u32()?;
+        if length > max {
+            return Err(SnapshotCodecError::Limit("identity string bytes"));
+        }
+        let bytes = self.take(length as usize)?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| SnapshotCodecError::Invalid("identity string utf8"))?;
+        Ok(text.to_owned())
+    }
+    fn done(&self) -> bool {
+        self.offset == self.bytes.len()
+    }
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.offset
+    }
+}
+
+/// Decode an NXVS v1 or v2 snapshot. `app_identity` supplies the app
+/// component for v1 records, upgraded to the canonical identity
+/// (mounted instance 0, no collection item key); v2 records carry their own.
+pub fn decode_state_snapshot(
+    bytes: &[u8],
+    app_identity: &str,
+) -> Result<DecodedStateSnapshot, SnapshotCodecError> {
+    if bytes.len() > MAX_SNAPSHOT_TOTAL_BYTES {
+        return Err(SnapshotCodecError::Limit("snapshot total bytes"));
+    }
+    let mut reader = Reader { bytes, offset: 0 };
+    if reader.take(4)? != b"NXVS" {
+        return Err(SnapshotCodecError::Invalid("magic"));
+    }
+    let major = reader.u16()?;
+    if reader.u16()? != 0 {
+        return Err(SnapshotCodecError::Invalid("minor version"));
+    }
+    if major != SNAPSHOT_V1_MAJOR && major != SNAPSHOT_V2_MAJOR {
+        return Err(SnapshotCodecError::Invalid("major version"));
+    }
+    if reader.u32()? as usize != SNAPSHOT_HEADER_BYTES {
+        return Err(SnapshotCodecError::Invalid("header size"));
+    }
+    if reader.u32()? != 0 {
+        return Err(SnapshotCodecError::Invalid("flags"));
+    }
+    let generation = reader.u64()?;
+    let state_revision = reader.u64()?;
+    let entry_count = reader.u32()? as usize;
+    if entry_count > MAX_PORTABLE_SNAPSHOT_SLOTS {
+        return Err(SnapshotCodecError::Limit("snapshot slot count"));
+    }
+    if reader.u32()? as usize != bytes.len() {
+        return Err(SnapshotCodecError::Invalid("total length"));
+    }
+
+    let mut state = VmState::new();
+    let mut fingerprints = BTreeMap::new();
+    let mut previous_v1: Option<nexa_bytecode::StateId> = None;
+    let mut previous_v2: Option<StateIdentity> = None;
+    for _ in 0..entry_count {
+        let (identity, fingerprint, value) = if major == SNAPSHOT_V1_MAJOR {
+            let state_declaration = nexa_bytecode::StateId(reader.u32()?);
+            let declaration_owner = DeclarationId(reader.u32()?);
+            let fp_bytes: [u8; 32] = reader.take(32)?.try_into().expect("32 bytes");
+            let tag = reader.u8()?;
+            if reader.take(3)? != [0, 0, 0] {
+                return Err(SnapshotCodecError::Invalid("reserved bytes"));
+            }
+            let payload_length = reader.u32()? as usize;
+            if payload_length > MAX_STATE_VALUE_BYTES {
+                return Err(SnapshotCodecError::Limit("single state value bytes"));
+            }
+            let value = decode_value(tag, reader.take(payload_length)?, false)?;
+            if previous_v1.is_some_and(|prev| prev >= state_declaration) {
+                return Err(SnapshotCodecError::RecordsOutOfOrder);
+            }
+            previous_v1 = Some(state_declaration);
+            (
+                StateIdentity {
+                    app: app_identity.to_owned(),
+                    declaration_owner,
+                    mounted_instance: 0,
+                    collection_item_key: None,
+                    state_declaration,
+                },
+                TypeFingerprint(fp_bytes),
+                value,
+            )
+        } else {
+            let state_declaration = nexa_bytecode::StateId(reader.u32()?);
+            let declaration_owner = DeclarationId(reader.u32()?);
+            let mounted_instance = reader.u64()?;
+            let collection_item_key = match reader.u8()? {
+                0 => None,
+                1 => Some(CollectionItemKey::I64(reader.i64()?)),
+                2 => Some(CollectionItemKey::U64(reader.u64()?)),
+                3 => Some(CollectionItemKey::String(reader.utf8(MAX_ITEM_KEY_BYTES)?)),
+                _ => return Err(SnapshotCodecError::Invalid("collection item key tag")),
+            };
+            let app = reader.utf8(MAX_APP_BYTES)?;
+            let fp_bytes: [u8; 32] = reader.take(32)?.try_into().expect("32 bytes");
+            let tag = reader.u8()?;
+            if reader.take(3)? != [0, 0, 0] {
+                return Err(SnapshotCodecError::Invalid("reserved bytes"));
+            }
+            let payload_length = reader.u32()? as usize;
+            if payload_length > MAX_STATE_VALUE_BYTES {
+                return Err(SnapshotCodecError::Limit("single state value bytes"));
+            }
+            let value = decode_value(tag, reader.take(payload_length)?, true)?;
+            let identity = StateIdentity {
+                app,
+                declaration_owner,
+                mounted_instance,
+                collection_item_key,
+                state_declaration,
+            };
+            match &previous_v2 {
+                Some(prev) if prev == &identity => {
+                    return Err(SnapshotCodecError::DuplicateIdentity);
+                }
+                Some(prev) if prev > &identity => {
+                    return Err(SnapshotCodecError::RecordsOutOfOrder);
+                }
+                _ => {}
+            }
+            previous_v2 = Some(identity.clone());
+            (identity, TypeFingerprint(fp_bytes), value)
+        };
+        identity.validate().map_err(SnapshotCodecError::from)?;
+        if fingerprints.insert(identity.clone(), fingerprint).is_some() {
+            return Err(SnapshotCodecError::DuplicateIdentity);
+        }
+        state.set(identity, value);
+    }
+    if !reader.done() {
+        return Err(SnapshotCodecError::Invalid("trailing bytes"));
+    }
+    Ok(DecodedStateSnapshot {
+        generation,
+        state_revision,
+        state,
+        fingerprints,
+    })
+}
+
+fn value_to_portable_inner(
+    value: &Value,
+    depth: usize,
+) -> Result<PortableStateValue, SnapshotCodecError> {
+    // `PortableStateValue` identifies record/enum types by the slot's type
+    // fingerprint plus declaration-order field/variant indexes, not by the
+    // VM's program-local descriptor `type_id`. Conversion out therefore
+    // enumerates record fields (field_id = declaration index) and keeps
+    // the enum variant index; the reverse conversion re-derives `type_id`
+    // type-awarely from the receiving program's descriptors (below), which
+    // also adapts values to a candidate program whose descriptor IDs moved
+    // while its canonical type (fingerprint) stayed the same.
+    if depth > MAX_SNAPSHOT_VALUE_DEPTH {
+        return Err(SnapshotCodecError::Limit("state value nesting depth"));
+    }
+    match value {
+        Value::Bool(v) => Ok(PortableStateValue::Bool(*v)),
+        Value::I32(v) => Ok(PortableStateValue::I32(*v)),
+        Value::I64(v) => Ok(PortableStateValue::I64(*v)),
+        Value::F64(v) => Ok(PortableStateValue::F64(*v)),
+        Value::String(v) => Ok(PortableStateValue::String(v.clone())),
+        Value::Bytes(v) => Ok(PortableStateValue::Bytes(v.clone())),
+        Value::Record { fields, .. } => {
+            let mut portable = Vec::with_capacity(fields.len());
+            for (index, field) in fields.iter().enumerate() {
+                let field_id = u32::try_from(index)
+                    .map_err(|_| SnapshotCodecError::Limit("state record field count"))?;
+                portable.push(PortableStateField {
+                    field_id,
+                    value: value_to_portable_inner(field, depth + 1)?,
+                });
+            }
+            Ok(PortableStateValue::Record(portable))
+        }
+        Value::Enum {
+            variant, payload, ..
+        } => Ok(PortableStateValue::Enum {
+            variant_id: *variant,
+            payload: portable_payload(payload, depth)?,
+        }),
+        Value::List(items) => {
+            let mut portable = Vec::with_capacity(items.len());
+            for item in items {
+                portable.push(value_to_portable_inner(item, depth + 1)?);
+            }
+            Ok(PortableStateValue::List(portable))
+        }
+    }
+}
+
+fn portable_payload(
+    payload: &Option<Box<Value>>,
+    depth: usize,
+) -> Result<Option<Box<PortableStateValue>>, SnapshotCodecError> {
+    match payload {
+        None => Ok(None),
+        Some(payload) => Ok(Some(Box::new(value_to_portable_inner(payload, depth + 1)?))),
+    }
+}
+
+fn value_to_portable(value: &Value) -> Result<PortableStateValue, SnapshotCodecError> {
+    value_to_portable_inner(value, 0)
+}
+
+fn check_scalar_expected(
+    expected: Option<&RegisterType>,
+    scalar: RegisterType,
+) -> Result<(), SnapshotCodecError> {
+    match expected {
+        None => Ok(()),
+        Some(RegisterType::Optional(_)) => Err(SnapshotCodecError::UnsupportedPortableValue),
+        Some(actual) if *actual == scalar => Ok(()),
+        Some(_) => Err(SnapshotCodecError::Invalid("portable value type mismatch")),
+    }
+}
+
+fn value_from_portable_typed(
+    value: &PortableStateValue,
+    expected: Option<&RegisterType>,
+    types: &std::collections::BTreeMap<u32, TypeKind>,
+    depth: usize,
+) -> Result<Value, SnapshotCodecError> {
+    if depth > MAX_SNAPSHOT_VALUE_DEPTH {
+        return Err(SnapshotCodecError::Limit("state value nesting depth"));
+    }
+    match value {
+        // The VM has no Null/Optional value representation.
+        PortableStateValue::Null => Err(SnapshotCodecError::UnsupportedPortableValue),
+        PortableStateValue::Bool(v) => {
+            check_scalar_expected(expected, RegisterType::Bool)?;
+            Ok(Value::Bool(*v))
+        }
+        PortableStateValue::I32(v) => {
+            check_scalar_expected(expected, RegisterType::I32)?;
+            Ok(Value::I32(*v))
+        }
+        PortableStateValue::I64(v) => {
+            check_scalar_expected(expected, RegisterType::I64)?;
+            Ok(Value::I64(*v))
+        }
+        PortableStateValue::F64(v) => {
+            check_scalar_expected(expected, RegisterType::F64)?;
+            Ok(Value::F64(*v))
+        }
+        PortableStateValue::String(v) => {
+            check_scalar_expected(expected, RegisterType::String)?;
+            Ok(Value::String(v.clone()))
+        }
+        PortableStateValue::Bytes(v) => {
+            check_scalar_expected(expected, RegisterType::Bytes)?;
+            Ok(Value::Bytes(v.clone()))
+        }
+        PortableStateValue::List(items) => {
+            let element_expected = match expected {
+                None => None,
+                Some(RegisterType::List(element)) => Some(element.as_ref()),
+                Some(RegisterType::Optional(_)) => {
+                    return Err(SnapshotCodecError::UnsupportedPortableValue);
+                }
+                Some(_) => {
+                    return Err(SnapshotCodecError::Invalid("portable value type mismatch"));
+                }
+            };
+            let mut converted = Vec::with_capacity(items.len());
+            for item in items {
+                converted.push(value_from_portable_typed(
+                    item,
+                    element_expected,
+                    types,
+                    depth + 1,
+                )?);
+            }
+            Ok(Value::List(converted))
+        }
+        PortableStateValue::Record(fields) => {
+            // Without a nominal expected type there is no descriptor
+            // `type_id` to assign, so the value is genuinely
+            // unrepresentable as a VM value.
+            let Some(RegisterType::ValueType(type_id)) = expected else {
+                return match expected {
+                    Some(RegisterType::Optional(_)) => {
+                        Err(SnapshotCodecError::UnsupportedPortableValue)
+                    }
+                    Some(_) => Err(SnapshotCodecError::Invalid("portable value type mismatch")),
+                    None => Err(SnapshotCodecError::UnsupportedPortableValue),
+                };
+            };
+            let Some(TypeKind::Record(declared)) = types.get(type_id) else {
+                return Err(SnapshotCodecError::UnsupportedPortableValue);
+            };
+            if fields.len() != declared.len() {
+                return Err(SnapshotCodecError::Invalid("record field count mismatch"));
+            }
+            let mut converted = Vec::with_capacity(fields.len());
+            for (field, declared_field) in fields.iter().zip(declared.iter()) {
+                let field_expected =
+                    crate::descriptor_register_type(declared_field.type_id, types, 0)
+                        .ok_or(SnapshotCodecError::UnsupportedPortableValue)?;
+                converted.push(value_from_portable_typed(
+                    &field.value,
+                    Some(&field_expected),
+                    types,
+                    depth + 1,
+                )?);
+            }
+            Ok(Value::Record {
+                type_id: *type_id,
+                fields: converted,
+            })
+        }
+        PortableStateValue::Enum {
+            variant_id,
+            payload,
+        } => {
+            let Some(RegisterType::ValueType(type_id)) = expected else {
+                return match expected {
+                    Some(RegisterType::Optional(_)) => {
+                        Err(SnapshotCodecError::UnsupportedPortableValue)
+                    }
+                    Some(_) => Err(SnapshotCodecError::Invalid("portable value type mismatch")),
+                    None => Err(SnapshotCodecError::UnsupportedPortableValue),
+                };
+            };
+            let Some(TypeKind::Enum(variants)) = types.get(type_id) else {
+                return Err(SnapshotCodecError::UnsupportedPortableValue);
+            };
+            let variant = variants
+                .get(*variant_id as usize)
+                .ok_or(SnapshotCodecError::Invalid("enum variant out of range"))?;
+            let converted_payload = match (&variant.payload_type, payload) {
+                (None, None) => None,
+                (Some(payload_type), Some(payload)) => {
+                    let payload_expected = crate::descriptor_register_type(*payload_type, types, 0)
+                        .ok_or(SnapshotCodecError::UnsupportedPortableValue)?;
+                    Some(Box::new(value_from_portable_typed(
+                        payload,
+                        Some(&payload_expected),
+                        types,
+                        depth + 1,
+                    )?))
+                }
+                _ => return Err(SnapshotCodecError::Invalid("enum payload mismatch")),
+            };
+            Ok(Value::Enum {
+                type_id: *type_id,
+                variant: *variant_id,
+                payload: converted_payload,
+            })
+        }
+    }
+}
+
+impl VerifiedProgram {
+    /// Project VM state onto the portable snapshot contract using this
+    /// program's fingerprints. Entries whose declaration is not declared by
+    /// this program are omitted: they cannot transfer into it.
+    pub fn portable_snapshot(
+        &self,
+        state: &VmState,
+    ) -> Result<PortableStateSnapshot, SnapshotCodecError> {
+        let mut entries = Vec::new();
+        for (identity, value) in state.iter() {
+            let Some(fingerprint) = self.state_fingerprint(identity.state_declaration) else {
+                continue;
+            };
+            entries.push(StateSnapshotEntry {
+                identity: identity.clone(),
+                type_fingerprint: fingerprint,
+                value: value_to_portable(value)?,
+            });
+        }
+        Ok(PortableStateSnapshot::new(entries)?)
+    }
+
+    /// Restore VM state from a portable snapshot. Scalars convert
+    /// directly; record/enum values are reconstructed type-awarely from
+    /// this program's descriptors for the slot's declared type (the
+    /// portable form carries declaration-order field/variant indexes,
+    /// not program-local descriptor IDs). Composite entries whose slot
+    /// type is unknown to this program, and `Null`/optional values (the
+    /// VM has no representation for them), fail closed with
+    /// `UnsupportedPortableValue`.
+    pub fn state_from_portable(
+        &self,
+        snapshot: &PortableStateSnapshot,
+    ) -> Result<VmState, SnapshotCodecError> {
+        let mut state = VmState::new();
+        for entry in snapshot.entries() {
+            let expected = self.state_types.get(&entry.identity.state_declaration);
+            let value = value_from_portable_typed(&entry.value, expected, &self.types, 0)?;
+            state.set(entry.identity, value);
+        }
+        Ok(state)
+    }
+
+    /// Reconcile `active` (owned by `previous`) into this program by exact
+    /// full-identity and type-fingerprint match, via
+    /// `PortableStateSnapshot::prepare_reconciliation`. New or
+    /// type-changed canonical slots take this program's declared
+    /// initializers; entries only in `active` are dropped.
+    pub fn reconcile_state(
+        &self,
+        previous: &VerifiedProgram,
+        active: &VmState,
+    ) -> Result<VmState, SnapshotCodecError> {
+        let active_snapshot = previous.portable_snapshot(active)?;
+        let mut schema = Vec::new();
+        for (identity, fingerprint) in self.state_schema_identities() {
+            let initializer = match self.initializers().get(identity) {
+                Some(value) => Some(value_to_portable(value)?),
+                None => None,
+            };
+            schema.push(StateSchemaEntry {
+                identity: identity.clone(),
+                type_fingerprint: fingerprint,
+                initializer,
+            });
+        }
+        let prepared = active_snapshot.prepare_reconciliation(&schema)?;
+        self.state_from_portable(prepared.candidate())
+    }
+
+    fn initializers(&self) -> &VmState {
+        &self.state_initializers
+    }
+}
+
+impl From<SnapshotCodecError> for VmError {
+    fn from(error: SnapshotCodecError) -> Self {
+        VmError::InvalidProgram(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexa_bytecode::{FunctionBody, Instruction, StateId};
+    use nexa_program::{
+        Constant, EnumVariant, Manifest, PortableProgram, PortableStateField, StateSchema,
+        StateSlot, TypeDescriptor, TypeField, TypesAndConstants,
+    };
+
+    fn identity(mounted_instance: u64, item: Option<CollectionItemKey>) -> StateIdentity {
+        StateIdentity {
+            app: "snapshot.test".into(),
+            declaration_owner: DeclarationId(1),
+            mounted_instance,
+            collection_item_key: item,
+            state_declaration: StateId(5),
+        }
+    }
+
+    fn state_program(fingerprint: u8) -> PortableProgram {
+        PortableProgram {
+            manifest: Manifest {
+                app_identity: "snapshot.test".into(),
+                minimum_runtime_abi: 1,
+                semantic_contract_version: 1,
+                section_digests: vec![],
+            },
+            types_and_constants: TypesAndConstants {
+                types: vec![],
+                constants: vec![Constant::I32(7)],
+            },
+            state_schema: StateSchema {
+                slots: vec![StateSlot {
+                    id: StateId(5),
+                    declaration_owner: 1,
+                    type_fingerprint: [fingerprint; 32],
+                    initializer_constant: Some(0),
+                    dependencies: vec![],
+                }],
+                bindings: vec![],
+            },
+            templates: vec![],
+            functions: vec![FunctionBody {
+                id: nexa_bytecode::FunctionId(1),
+                registers: vec![],
+                instructions: vec![Instruction::Return { value: None }],
+            }],
+            capabilities: vec![],
+            resources: vec![],
+            source_map: None,
+            extensions: vec![],
+        }
+    }
+
+    fn verified(fingerprint: u8) -> VerifiedProgram {
+        VerifiedProgram::verify(state_program(fingerprint), crate::VmLimits::default())
+            .expect("valid test program")
+    }
+
+    #[test]
+    fn v2_round_trip_keeps_instances_of_one_declaration_distinct() {
+        let vm = verified(3);
+        let mut state = VmState::new();
+        // Insert out of order; several entries share StateId 5 and owner 1.
+        state.set(
+            identity(7, Some(CollectionItemKey::String("row-a".into()))),
+            Value::I32(3),
+        );
+        state.set(identity(0, None), Value::I32(1));
+        state.set(
+            identity(7, Some(CollectionItemKey::U64(9))),
+            Value::Bool(true),
+        );
+        state.set(identity(7, None), Value::I32(2));
+        state.set(identity(7, Some(CollectionItemKey::I64(-1))), Value::I32(4));
+
+        let encoded = encode_state_snapshot(&state, &vm, 11, 23).expect("encode v2");
+        assert_eq!(&encoded[..4], b"NXVS");
+        assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), 2);
+
+        let decoded = decode_state_snapshot(&encoded, "snapshot.test").expect("decode v2");
+        assert_eq!(decoded.generation, 11);
+        assert_eq!(decoded.state_revision, 23);
+        assert_eq!(decoded.state.len(), 5);
+        assert_eq!(decoded.state.get(&identity(0, None)), Some(&Value::I32(1)));
+        assert_eq!(decoded.state.get(&identity(7, None)), Some(&Value::I32(2)));
+        assert_eq!(
+            decoded.state.get(&identity(
+                7,
+                Some(CollectionItemKey::String("row-a".into()))
+            )),
+            Some(&Value::I32(3))
+        );
+        assert_eq!(
+            decoded
+                .state
+                .get(&identity(7, Some(CollectionItemKey::I64(-1)))),
+            Some(&Value::I32(4))
+        );
+        assert_eq!(
+            decoded
+                .state
+                .get(&identity(7, Some(CollectionItemKey::U64(9)))),
+            Some(&Value::Bool(true))
+        );
+        // Snapshot -> restore -> snapshot is byte-identical.
+        let reencoded = encode_state_snapshot(&decoded.state, &vm, 11, 23).expect("re-encode v2");
+        assert_eq!(reencoded, encoded);
+    }
+
+    #[test]
+    fn v1_decode_upgrades_to_canonical_identity() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"NXVS");
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&9u64.to_le_bytes());
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&92u32.to_le_bytes());
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&[3u8; 32]);
+        bytes.push(TAG_I32);
+        bytes.extend_from_slice(&[0; 3]);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&42i32.to_le_bytes());
+        assert_eq!(bytes.len(), 92);
+
+        let decoded = decode_state_snapshot(&bytes, "snapshot.test").expect("decode v1");
+        assert_eq!(decoded.generation, 9);
+        assert_eq!(decoded.state_revision, 4);
+        let canonical = identity(0, None);
+        assert_eq!(decoded.state.get(&canonical), Some(&Value::I32(42)));
+        assert_eq!(
+            decoded.fingerprints.get(&canonical),
+            Some(&TypeFingerprint([3; 32]))
+        );
+
+        // Duplicate state IDs in v1 are rejected rather than merged.
+        let mut duplicate = Vec::new();
+        duplicate.extend_from_slice(&bytes[..40]);
+        duplicate[32..36].copy_from_slice(&2u32.to_le_bytes());
+        duplicate.extend_from_slice(&bytes[40..]);
+        duplicate.extend_from_slice(&bytes[40..]);
+        let duplicate_len = duplicate.len() as u32;
+        duplicate[36..40].copy_from_slice(&duplicate_len.to_le_bytes());
+        assert!(matches!(
+            decode_state_snapshot(&duplicate, "snapshot.test"),
+            Err(SnapshotCodecError::RecordsOutOfOrder)
+        ));
+    }
+
+    #[test]
+    fn delta_reconciliation_transfers_only_exact_identity_and_fingerprint() {
+        let previous = verified(3);
+        let mut active = VmState::new();
+        active.set(identity(0, None), Value::I32(99));
+        active.set(identity(7, None), Value::I32(55));
+
+        // Same fingerprint: the canonical slot transfers; the non-canonical
+        // mounted instance is not in the candidate schema and is removed.
+        let same = verified(3);
+        let reconciled = same
+            .reconcile_state(&previous, &active)
+            .expect("reconcile same fingerprint");
+        assert_eq!(reconciled.get(&identity(0, None)), Some(&Value::I32(99)));
+        assert_eq!(reconciled.get(&identity(7, None)), None);
+
+        // Changed fingerprint: the slot resets to its declared initializer.
+        let changed = verified(4);
+        let reset = changed
+            .reconcile_state(&previous, &active)
+            .expect("reconcile changed fingerprint");
+        assert_eq!(reset.get(&identity(0, None)), Some(&Value::I32(7)));
+    }
+
+    fn nested_list(lists: usize, leaf: Value) -> Value {
+        let mut value = leaf;
+        for _ in 0..lists {
+            value = Value::List(vec![value]);
+        }
+        value
+    }
+
+    /// Hand-build a one-entry NXVS snapshot with a raw payload/tag so
+    /// decode-side validation can be exercised with payloads the encoder
+    /// would never emit.
+    fn snapshot_with_payload(major: u16, tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"NXVS");
+        bytes.extend_from_slice(&major.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // total, patched below
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        if major == SNAPSHOT_V2_MAJOR {
+            bytes.extend_from_slice(&0u64.to_le_bytes()); // mounted instance
+            bytes.push(0); // no collection item key
+            bytes.extend_from_slice(&13u32.to_le_bytes());
+            bytes.extend_from_slice(b"snapshot.test");
+        }
+        bytes.extend_from_slice(&[3u8; 32]);
+        bytes.push(tag);
+        bytes.extend_from_slice(&[0; 3]);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        let total = bytes.len() as u32;
+        bytes[36..40].copy_from_slice(&total.to_le_bytes());
+        bytes
+    }
+
+    fn inner_nested_list(lists: usize) -> Vec<u8> {
+        let mut payload = vec![TAG_I32, 7, 0, 0, 0];
+        for _ in 0..lists {
+            let mut wrapped = vec![INNER_TAG_LIST];
+            wrapped.extend_from_slice(&1u32.to_le_bytes());
+            wrapped.extend_from_slice(&payload);
+            payload = wrapped;
+        }
+        payload
+    }
+
+    #[test]
+    fn v2_composite_values_round_trip_byte_identically() {
+        let vm = verified(3);
+        let record = Value::Record {
+            type_id: 4,
+            fields: vec![
+                Value::I32(7),
+                Value::String("ready".into()),
+                Value::List(vec![Value::Bool(true), Value::F64(1.25)]),
+            ],
+        };
+        let enum_with_payload = Value::Enum {
+            type_id: 5,
+            variant: 2,
+            payload: Some(Box::new(Value::List(vec![Value::I64(-8)]))),
+        };
+        let enum_without_payload = Value::Enum {
+            type_id: 5,
+            variant: 0,
+            payload: None,
+        };
+        let record_in_list = Value::List(vec![
+            Value::Record {
+                type_id: 4,
+                fields: vec![Value::Bytes(vec![1, 2, 3])],
+            },
+            Value::Record {
+                type_id: 6,
+                fields: vec![],
+            },
+        ]);
+        let list_of_enums = Value::List(vec![
+            enum_without_payload.clone(),
+            enum_with_payload.clone(),
+        ]);
+        let at_cap = nested_list(MAX_SNAPSHOT_VALUE_DEPTH, Value::I32(1));
+
+        let mut state = VmState::new();
+        state.set(identity(0, None), record.clone());
+        state.set(identity(7, None), enum_with_payload.clone());
+        state.set(
+            identity(7, Some(CollectionItemKey::I64(-1))),
+            enum_without_payload.clone(),
+        );
+        state.set(
+            identity(7, Some(CollectionItemKey::U64(9))),
+            record_in_list.clone(),
+        );
+        state.set(
+            identity(7, Some(CollectionItemKey::String("row".into()))),
+            list_of_enums.clone(),
+        );
+        state.set(identity(9, None), at_cap.clone());
+        state.set(identity(10, None), Value::List(vec![]));
+
+        let encoded = encode_state_snapshot(&state, &vm, 3, 4).expect("encode composites");
+        let decoded = decode_state_snapshot(&encoded, "snapshot.test").expect("decode composites");
+        assert_eq!(decoded.state.get(&identity(0, None)), Some(&record));
+        assert_eq!(
+            decoded.state.get(&identity(7, None)),
+            Some(&enum_with_payload)
+        );
+        assert_eq!(
+            decoded
+                .state
+                .get(&identity(7, Some(CollectionItemKey::I64(-1)))),
+            Some(&enum_without_payload)
+        );
+        assert_eq!(
+            decoded
+                .state
+                .get(&identity(7, Some(CollectionItemKey::U64(9)))),
+            Some(&record_in_list)
+        );
+        assert_eq!(
+            decoded
+                .state
+                .get(&identity(7, Some(CollectionItemKey::String("row".into())))),
+            Some(&list_of_enums)
+        );
+        assert_eq!(decoded.state.get(&identity(9, None)), Some(&at_cap));
+        assert_eq!(
+            decoded.state.get(&identity(10, None)),
+            Some(&Value::List(vec![]))
+        );
+        // Snapshot -> restore -> snapshot is byte-identical for composites.
+        let reencoded = encode_state_snapshot(&decoded.state, &vm, 3, 4).expect("re-encode");
+        assert_eq!(reencoded, encoded);
+        // Top-level composite records carry the extension outer tag.
+        assert!(encoded.windows(1).any(|w| w[0] == TAG_COMPOSITE));
+    }
+
+    #[test]
+    fn composite_depth_and_count_caps_fail_closed_on_encode_and_decode() {
+        let vm = verified(3);
+        // One list past the cap: the leaf sits at depth 65.
+        let mut over_cap = VmState::new();
+        over_cap.set(
+            identity(0, None),
+            nested_list(MAX_SNAPSHOT_VALUE_DEPTH + 1, Value::I32(1)),
+        );
+        assert!(matches!(
+            encode_state_snapshot(&over_cap, &vm, 0, 0),
+            Err(SnapshotCodecError::Limit("state value nesting depth"))
+        ));
+
+        // Over-deep hand-built payloads are rejected on decode, while the
+        // at-cap payload decodes.
+        let at_cap_bytes = snapshot_with_payload(
+            SNAPSHOT_V2_MAJOR,
+            TAG_COMPOSITE,
+            &inner_nested_list(MAX_SNAPSHOT_VALUE_DEPTH),
+        );
+        let decoded = decode_state_snapshot(&at_cap_bytes, "snapshot.test").expect("decode at cap");
+        assert_eq!(
+            decoded.state.get(&identity(0, None)),
+            Some(&nested_list(MAX_SNAPSHOT_VALUE_DEPTH, Value::I32(7)))
+        );
+        let over_cap_bytes = snapshot_with_payload(
+            SNAPSHOT_V2_MAJOR,
+            TAG_COMPOSITE,
+            &inner_nested_list(MAX_SNAPSHOT_VALUE_DEPTH + 1),
+        );
+        assert!(matches!(
+            decode_state_snapshot(&over_cap_bytes, "snapshot.test"),
+            Err(SnapshotCodecError::Limit("state value nesting depth"))
+        ));
+
+        // A list claiming more elements than the collection cap is a limit
+        // error; a claim exceeding the remaining payload is invalid — both
+        // are rejected before allocation.
+        let mut huge_count = vec![INNER_TAG_LIST];
+        huge_count.extend_from_slice(
+            &(u32::try_from(MAX_SNAPSHOT_COLLECTION_ITEMS + 1).unwrap()).to_le_bytes(),
+        );
+        assert!(matches!(
+            decode_state_snapshot(
+                &snapshot_with_payload(SNAPSHOT_V2_MAJOR, TAG_COMPOSITE, &huge_count),
+                "snapshot.test"
+            ),
+            Err(SnapshotCodecError::Limit("state list item count"))
+        ));
+        let mut short_count = vec![INNER_TAG_LIST];
+        short_count.extend_from_slice(&5u32.to_le_bytes());
+        assert!(matches!(
+            decode_state_snapshot(
+                &snapshot_with_payload(SNAPSHOT_V2_MAJOR, TAG_COMPOSITE, &short_count),
+                "snapshot.test"
+            ),
+            Err(SnapshotCodecError::Invalid("list count exceeds payload"))
+        ));
+    }
+
+    #[test]
+    fn composite_decode_rejects_malformed_payloads() {
+        // Unknown inner tag.
+        let mut unknown = vec![INNER_TAG_LIST];
+        unknown.extend_from_slice(&1u32.to_le_bytes());
+        unknown.push(0xff);
+        assert!(matches!(
+            decode_state_snapshot(
+                &snapshot_with_payload(SNAPSHOT_V2_MAJOR, TAG_COMPOSITE, &unknown),
+                "snapshot.test"
+            ),
+            Err(SnapshotCodecError::UnsupportedValueTag(0xff))
+        ));
+        // Trailing bytes after the root composite node.
+        let mut trailing = inner_nested_list(1);
+        trailing.push(0);
+        assert!(matches!(
+            decode_state_snapshot(
+                &snapshot_with_payload(SNAPSHOT_V2_MAJOR, TAG_COMPOSITE, &trailing),
+                "snapshot.test"
+            ),
+            Err(SnapshotCodecError::Invalid(
+                "composite payload trailing bytes"
+            ))
+        ));
+        // Scalar root under the composite tag is non-canonical.
+        assert!(matches!(
+            decode_state_snapshot(
+                &snapshot_with_payload(SNAPSHOT_V2_MAJOR, TAG_COMPOSITE, &[TAG_I32, 1, 0, 0, 0]),
+                "snapshot.test"
+            ),
+            Err(SnapshotCodecError::Invalid("composite payload root tag"))
+        ));
+        // The composite tag is a v2 extension; v1 records reject it.
+        assert!(matches!(
+            decode_state_snapshot(
+                &snapshot_with_payload(SNAPSHOT_V1_MAJOR, TAG_COMPOSITE, &inner_nested_list(1)),
+                "snapshot.test"
+            ),
+            Err(SnapshotCodecError::UnsupportedValueTag(TAG_COMPOSITE))
+        ));
+        // Invalid enum payload-presence byte.
+        let mut bad_enum = vec![INNER_TAG_ENUM];
+        bad_enum.extend_from_slice(&5u32.to_le_bytes());
+        bad_enum.extend_from_slice(&0u32.to_le_bytes());
+        bad_enum.push(2);
+        assert!(matches!(
+            decode_state_snapshot(
+                &snapshot_with_payload(SNAPSHOT_V2_MAJOR, TAG_COMPOSITE, &bad_enum),
+                "snapshot.test"
+            ),
+            Err(SnapshotCodecError::Invalid("enum payload tag"))
+        ));
+    }
+
+    fn composite_program(fingerprint: u8) -> PortableProgram {
+        PortableProgram {
+            manifest: Manifest {
+                app_identity: "snapshot.test".into(),
+                minimum_runtime_abi: 1,
+                semantic_contract_version: 1,
+                section_digests: vec![],
+            },
+            types_and_constants: TypesAndConstants {
+                types: vec![
+                    TypeDescriptor {
+                        id: 1,
+                        kind: TypeKind::I32,
+                    },
+                    TypeDescriptor {
+                        id: 2,
+                        kind: TypeKind::String,
+                    },
+                    TypeDescriptor {
+                        id: 3,
+                        kind: TypeKind::List(1),
+                    },
+                    TypeDescriptor {
+                        id: 4,
+                        kind: TypeKind::Record(vec![
+                            TypeField {
+                                name: "count".into(),
+                                type_id: 1,
+                            },
+                            TypeField {
+                                name: "items".into(),
+                                type_id: 3,
+                            },
+                        ]),
+                    },
+                    TypeDescriptor {
+                        id: 5,
+                        kind: TypeKind::Enum(vec![
+                            EnumVariant {
+                                name: "ready".into(),
+                                payload_type: Some(3),
+                            },
+                            EnumVariant {
+                                name: "empty".into(),
+                                payload_type: None,
+                            },
+                        ]),
+                    },
+                ],
+                constants: vec![Constant::I32(7)],
+            },
+            state_schema: StateSchema {
+                slots: vec![StateSlot {
+                    id: StateId(5),
+                    declaration_owner: 1,
+                    type_fingerprint: [fingerprint; 32],
+                    initializer_constant: None,
+                    dependencies: vec![],
+                }],
+                bindings: vec![],
+            },
+            templates: vec![],
+            functions: vec![FunctionBody {
+                id: nexa_bytecode::FunctionId(1),
+                registers: vec![RegisterType::ValueType(4)],
+                instructions: vec![
+                    Instruction::LoadState {
+                        dst: nexa_bytecode::Register(0),
+                        state: StateId(5),
+                    },
+                    Instruction::Return {
+                        value: Some(nexa_bytecode::Register(0)),
+                    },
+                ],
+            }],
+            capabilities: vec![],
+            resources: vec![],
+            source_map: None,
+            extensions: vec![],
+        }
+    }
+
+    fn composite_verified(fingerprint: u8) -> VerifiedProgram {
+        VerifiedProgram::verify(composite_program(fingerprint), crate::VmLimits::default())
+            .expect("valid composite test program")
+    }
+
+    fn composite_record_and_enum() -> (Value, Value) {
+        (
+            Value::Record {
+                type_id: 4,
+                fields: vec![
+                    Value::I32(7),
+                    Value::List(vec![Value::I32(1), Value::I32(2)]),
+                ],
+            },
+            Value::Enum {
+                type_id: 5,
+                variant: 0,
+                payload: Some(Box::new(Value::List(vec![Value::I32(3)]))),
+            },
+        )
+    }
+
+    #[test]
+    fn portable_conversion_round_trips_composites_type_awarely() {
+        let (record, enum_value) = composite_record_and_enum();
+        let vm = composite_verified(3);
+        let mut state = VmState::new();
+        state.set(identity(0, None), record.clone());
+        // A second mounted instance of the same (record-typed) declaration.
+        let record_instance = Value::Record {
+            type_id: 4,
+            fields: vec![Value::I32(8), Value::List(vec![])],
+        };
+        state.set(identity(7, None), record_instance.clone());
+
+        let portable = vm.portable_snapshot(&state).expect("to portable");
+        let canonical = portable.get(&identity(0, None)).expect("canonical entry").1;
+        assert_eq!(
+            canonical,
+            &PortableStateValue::Record(vec![
+                PortableStateField {
+                    field_id: 0,
+                    value: PortableStateValue::I32(7),
+                },
+                PortableStateField {
+                    field_id: 1,
+                    value: PortableStateValue::List(vec![
+                        PortableStateValue::I32(1),
+                        PortableStateValue::I32(2),
+                    ]),
+                },
+            ])
+        );
+        let restored = vm.state_from_portable(&portable).expect("from portable");
+        assert_eq!(restored.get(&identity(0, None)), Some(&record));
+        assert_eq!(restored.get(&identity(7, None)), Some(&record_instance));
+
+        // Enum-typed slots (with and without payloads) round-trip through
+        // the portable form under a program that types the slot as the
+        // enum descriptor.
+        let mut enum_program = composite_program(3);
+        enum_program.functions[0].registers = vec![RegisterType::ValueType(5)];
+        let enum_vm = VerifiedProgram::verify(enum_program, crate::VmLimits::default())
+            .expect("enum program");
+        let mut enum_state = VmState::new();
+        enum_state.set(identity(0, None), enum_value.clone());
+        enum_state.set(
+            identity(7, None),
+            Value::Enum {
+                type_id: 5,
+                variant: 1,
+                payload: None,
+            },
+        );
+        let enum_portable = enum_vm
+            .portable_snapshot(&enum_state)
+            .expect("enum to portable");
+        let enum_restored = enum_vm
+            .state_from_portable(&enum_portable)
+            .expect("enum from portable");
+        assert_eq!(enum_restored.get(&identity(0, None)), Some(&enum_value));
+        assert_eq!(
+            enum_restored.get(&identity(7, None)),
+            Some(&Value::Enum {
+                type_id: 5,
+                variant: 1,
+                payload: None,
+            })
+        );
+
+        // Reconciliation transfers the composite on fingerprint match and
+        // drops the slot (no initializer is representable for it) when the
+        // fingerprint changes.
+        let same = composite_verified(3);
+        let reconciled = same
+            .reconcile_state(&vm, &state)
+            .expect("reconcile composites");
+        assert_eq!(reconciled.get(&identity(0, None)), Some(&record));
+        let changed = composite_verified(4);
+        let reset = changed
+            .reconcile_state(&vm, &state)
+            .expect("reconcile changed fingerprint");
+        assert_eq!(reset.get(&identity(0, None)), None);
+    }
+
+    #[test]
+    fn portable_conversion_fails_closed_for_unrepresentable_values() {
+        let vm = composite_verified(3);
+        // Null has no VM representation.
+        let null_snapshot = PortableStateSnapshot::new(vec![StateSnapshotEntry {
+            identity: identity(0, None),
+            type_fingerprint: TypeFingerprint([3; 32]),
+            value: PortableStateValue::Null,
+        }])
+        .expect("valid portable snapshot");
+        assert!(matches!(
+            vm.state_from_portable(&null_snapshot),
+            Err(SnapshotCodecError::UnsupportedPortableValue)
+        ));
+        // A record for a declaration this program does not type fails
+        // closed rather than inventing a descriptor ID.
+        let mut unknown_identity = identity(0, None);
+        unknown_identity.state_declaration = StateId(99);
+        let unknown_snapshot = PortableStateSnapshot::new(vec![StateSnapshotEntry {
+            identity: unknown_identity,
+            type_fingerprint: TypeFingerprint([3; 32]),
+            value: PortableStateValue::Record(vec![]),
+        }])
+        .expect("valid portable snapshot");
+        assert!(matches!(
+            vm.state_from_portable(&unknown_snapshot),
+            Err(SnapshotCodecError::UnsupportedPortableValue)
+        ));
+        // Encoded composites over the depth cap fail the portable
+        // projection as well.
+        let mut deep_state = VmState::new();
+        deep_state.set(
+            identity(0, None),
+            nested_list(MAX_SNAPSHOT_VALUE_DEPTH + 1, Value::I32(1)),
+        );
+        assert!(matches!(
+            vm.portable_snapshot(&deep_state),
+            Err(SnapshotCodecError::UnsupportedPortableValue)
+                | Err(SnapshotCodecError::Limit("state value nesting depth"))
+                | Err(SnapshotCodecError::Reconciliation(_))
+        ));
+    }
+}

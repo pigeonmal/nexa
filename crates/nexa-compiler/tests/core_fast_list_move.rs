@@ -269,10 +269,11 @@ app ReorderExample {
                 );
             }
             Target::Kotlin => {
-                assert!(native.contains("userScrollEnabled = !nexaSwipeRowGestureActive.value"));
-                assert!(native.contains(
-                    "LocalNexaFastListSwipePagerLock provides nexaSwipeRowGestureActive"
-                ));
+                assert!(native.contains("userScrollEnabled = !swipeRowGestureActive.value"));
+                assert!(
+                    native
+                        .contains("LocalNexaFastListSwipePagerLock provides swipeRowGestureActive")
+                );
                 assert!(native.contains("resetKey = ") && native.contains(".size"));
                 assert!(native.contains("androidx.compose.runtime.remember(resetKey, edge)"));
                 assert!(native.contains("NexaFastListSwipeGroup {"));

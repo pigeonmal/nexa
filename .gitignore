@@ -1,6 +1,13 @@
 /target/
+**/target/
 /build/
 **/build/
+**/.gradle/
+**/.kotlin/
+local.properties
+DerivedData/
+**/xcuserdata/
+*.xcuserstate
 .nexa/
 __pycache__/
 *.py[cod]

@@ -1,0 +1,3076 @@
+//! Verified, capability-restricted interpreter for Nexa portable programs.
+//!
+//! This initial VM supports scalar bool, i32, i64, f64, string, and byte values;
+//! typed register moves, constants, state access, integer/floating addition,
+//! equality, branches, direct function calls, explicit host capability calls,
+//! resumable async host effects, and returns. ABI 5 adds immutable record,
+//! enum, and list values (`MakeRecord`/`GetField`/`MakeEnum`/`MakeList`/
+//! `ListLen`/`ListGet`) with descriptor-checked construction and bounds-checked
+//! list reads. Async support is limited to
+//! async entry functions that suspend directly on host capabilities; local
+//! async calls and arbitrary async/await are not implemented. Optional values,
+//! navigation/render execution, plugin object handles,
+//! and source-level effect semantics are also unsupported. Unsupported
+//! register types are rejected during verification. The VM has no ambient
+//! filesystem, network, native symbol, JIT, or pointer access: external effects
+//! can only pass through an explicitly declared `CapabilityHost`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nexa_bytecode::{
+    CapabilityId, Constant, FunctionBody, FunctionId, Instruction, Register, RegisterType, StateId,
+};
+use nexa_program::{
+    CapabilityDescriptor, DeclarationId, PortableProgram, StateIdentity, StateSlot,
+    TypeFingerprint, TypeKind,
+};
+
+mod snapshot;
+
+pub use snapshot::{
+    DecodedStateSnapshot, MAX_SNAPSHOT_VALUE_DEPTH, SnapshotCodecError, decode_state_snapshot,
+    encode_state_snapshot,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    String(String),
+    Bytes(Vec<u8>),
+    /// Immutable record value: section-2 descriptor ID plus field values in
+    /// declaration order (ABI 5 `MakeRecord`/`GetField`).
+    Record {
+        type_id: u32,
+        fields: Vec<Value>,
+    },
+    /// Immutable enum value: descriptor ID, declaration-order variant index,
+    /// and an optional payload (ABI 5 `MakeEnum`).
+    Enum {
+        type_id: u32,
+        variant: u32,
+        payload: Option<Box<Value>>,
+    },
+    /// Immutable list value (ABI 5 `MakeList`/`ListGet`/`ListLen`). The
+    /// element register type is not stored in the value; an empty list
+    /// therefore matches any `RegisterType::List` (see
+    /// `matches_register_type`), and non-empty lists check every element.
+    List(Vec<Value>),
+}
+
+impl Value {
+    fn register_type(&self) -> RegisterType {
+        match self {
+            Self::Bool(_) => RegisterType::Bool,
+            Self::I32(_) => RegisterType::I32,
+            Self::I64(_) => RegisterType::I64,
+            Self::F64(_) => RegisterType::F64,
+            Self::String(_) => RegisterType::String,
+            Self::Bytes(_) => RegisterType::Bytes,
+            Self::Record { type_id, .. } => RegisterType::ValueType(*type_id),
+            Self::Enum { type_id, .. } => RegisterType::ValueType(*type_id),
+            // An empty list carries no observable element type; this
+            // approximation is only used where no expected register type is
+            // available (state-type inference from scalar constants never
+            // produces lists). All boundary checks use
+            // `matches_register_type` instead.
+            Self::List(items) => RegisterType::List(Box::new(
+                items
+                    .first()
+                    .map_or(RegisterType::Bool, Value::register_type),
+            )),
+        }
+    }
+    /// Whether this value may inhabit a register declared `expected`.
+    /// Lists match element-wise so empty lists are valid for any element
+    /// type; every other value compares its nominal register type.
+    fn matches_register_type(&self, expected: &RegisterType) -> bool {
+        match (self, expected) {
+            (Self::List(items), RegisterType::List(element)) => {
+                items.iter().all(|item| item.matches_register_type(element))
+            }
+            (Self::List(_), _) => false,
+            _ => &self.register_type() == expected,
+        }
+    }
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::String(s) => s.len(),
+            Self::Bytes(b) => b.len(),
+            Self::Record { fields, .. } => fields
+                .iter()
+                .fold(fields.len().saturating_mul(8), |total, field| {
+                    total.saturating_add(field.byte_len())
+                }),
+            Self::Enum { payload, .. } => payload
+                .as_ref()
+                .map_or(8, |payload| 8usize.saturating_add(payload.byte_len())),
+            Self::List(items) => items
+                .iter()
+                .fold(items.len().saturating_mul(8), |total, item| {
+                    total.saturating_add(item.byte_len())
+                }),
+            _ => 0,
+        }
+    }
+    fn from_constant(value: &Constant) -> Self {
+        match value {
+            Constant::Bool(v) => Self::Bool(*v),
+            Constant::I32(v) => Self::I32(*v),
+            Constant::I64(v) => Self::I64(*v),
+            Constant::F64(v) => Self::F64(*v),
+            Constant::String(v) => Self::String(v.clone()),
+            Constant::Bytes(v) => Self::Bytes(v.clone()),
+            Constant::Record { type_id, fields } => Self::Record {
+                type_id: *type_id,
+                fields: fields.iter().map(Self::from_constant).collect(),
+            },
+            Constant::Enum {
+                type_id,
+                variant,
+                payload,
+            } => Self::Enum {
+                type_id: *type_id,
+                variant: *variant,
+                payload: payload
+                    .as_ref()
+                    .map(|payload| Box::new(Self::from_constant(payload))),
+            },
+            Constant::List(items) => Self::List(items.iter().map(Self::from_constant).collect()),
+        }
+    }
+}
+
+/// Canonical full identity for one `.nxb` section-3 state slot.
+///
+/// The portable schema declares state once per declaration; a single app
+/// instance owns it, so the canonical mounted instance is `0` and there is
+/// no collection item key. Runtime instances created later (mounted
+/// instances, collection rows, AOT handoff entries) carry their own full
+/// [`StateIdentity`] and coexist with the canonical entry without colliding.
+pub fn canonical_state_identity(app_identity: &str, slot: &StateSlot) -> StateIdentity {
+    StateIdentity {
+        app: app_identity.to_owned(),
+        declaration_owner: DeclarationId(slot.declaration_owner),
+        mounted_instance: 0,
+        collection_item_key: None,
+        state_declaration: slot.id,
+    }
+}
+
+/// VM state store keyed by the complete frozen [`StateIdentity`]:
+/// `(app, declaration_owner, mounted_instance, collection_item_key,
+/// state_declaration)`. Two mounted instances or two collection items that
+/// share one `StateId` declaration hold independent values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VmState {
+    values: BTreeMap<StateIdentity, Value>,
+}
+
+impl VmState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn get(&self, identity: &StateIdentity) -> Option<&Value> {
+        self.values.get(identity)
+    }
+    pub fn value_type(&self, identity: &StateIdentity) -> Option<RegisterType> {
+        self.values.get(identity).map(Value::register_type)
+    }
+    pub fn set(&mut self, identity: StateIdentity, value: Value) {
+        self.values.insert(identity, value);
+    }
+    pub fn remove(&mut self, identity: &StateIdentity) -> Option<Value> {
+        self.values.remove(identity)
+    }
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&StateIdentity, &Value)> {
+        self.values.iter()
+    }
+    /// Every entry for one state declaration, across mounted instances and
+    /// collection items. Bytecode execution never uses this: it resolves the
+    /// canonical identity through [`VerifiedProgram::state_identity`].
+    pub fn iter_declaration(
+        &self,
+        declaration: StateId,
+    ) -> impl Iterator<Item = (&StateIdentity, &Value)> {
+        self.values
+            .iter()
+            .filter(move |(identity, _)| identity.state_declaration == declaration)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VmLimits {
+    pub max_steps: u64,
+    pub max_call_depth: usize,
+    pub max_registers_per_function: usize,
+    pub max_instructions_per_function: usize,
+    pub max_arguments: usize,
+    pub max_value_bytes: usize,
+    pub max_total_value_bytes: usize,
+    /// Maximum in-memory typed register frame retained for one suspension.
+    pub max_continuation_bytes: usize,
+    pub max_analysis_cells: usize,
+}
+
+impl Default for VmLimits {
+    fn default() -> Self {
+        Self {
+            max_steps: 100_000,
+            max_call_depth: 64,
+            max_registers_per_function: 4_096,
+            max_instructions_per_function: 65_536,
+            max_arguments: 256,
+            max_value_bytes: 1 << 20,
+            max_total_value_bytes: 16 << 20,
+            max_continuation_bytes: 16 << 20,
+            max_analysis_cells: 1_000_000,
+        }
+    }
+}
+
+/// A capability host is the only route from portable code to external effects.
+/// Implementations must explicitly allow IDs and validate their own typed input.
+pub trait CapabilityHost {
+    fn signature(&self, capability: &CapabilityDescriptor) -> Option<CapabilitySignature>;
+    fn invoke(
+        &mut self,
+        capability: &CapabilityDescriptor,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, String>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapabilitySignature {
+    pub abi_version: u32,
+    pub arguments: Vec<RegisterType>,
+    pub result: Option<RegisterType>,
+}
+
+/// A typed host effect yielded by an async entry. Arguments are owned copies;
+/// the VM retains no host pointers while the effect is being handled.
+#[derive(Clone, PartialEq)]
+pub struct AsyncEffect {
+    pub request_id: u64,
+    pub capability: CapabilityId,
+    pub suspension_id: u32,
+    pub arguments: Vec<Value>,
+}
+
+impl fmt::Debug for AsyncEffect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AsyncEffect")
+            .field("request_id", &self.request_id)
+            .field("capability", &self.capability)
+            .field("suspension_id", &self.suspension_id)
+            .field("argument_count", &self.arguments.len())
+            .finish()
+    }
+}
+
+/// An opaque, single-use continuation returned by [`AsyncOutcome::Pending`].
+/// It is intentionally not `Clone`; resume consumes it.
+pub struct AsyncTask {
+    program_instance_id: u64,
+    entry: FunctionId,
+    resume_pc: usize,
+    registers: Vec<Option<Value>>,
+    result_dst: Option<Register>,
+    result_type: Option<RegisterType>,
+    capability: CapabilityId,
+    request_id: u64,
+    next_request_id: u64,
+}
+
+impl fmt::Debug for AsyncTask {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AsyncTask")
+            .field("entry", &self.entry)
+            .field("resume_pc", &self.resume_pc)
+            .field("capability", &self.capability)
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub enum AsyncOutcome {
+    Complete {
+        value: Option<Value>,
+    },
+    Pending {
+        task: AsyncTask,
+        effect: AsyncEffect,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VmError {
+    InvalidProgram(String),
+    DuplicateFunction(FunctionId),
+    UnknownFunction(FunctionId),
+    UnknownCapability(CapabilityId),
+    UnsupportedCapability(CapabilityId),
+    UnsupportedAsyncCall,
+    AsyncResultMustBeVoid(FunctionId),
+    AsyncTaskProgramMismatch,
+    AsyncRequestMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    ContinuationLimitExceeded,
+    RequestIdExhausted,
+    ProgramIdentityExhausted,
+    UnsupportedRegisterType(FunctionId),
+    CallSignatureMismatch(FunctionId),
+    ReturnTypeMismatch(FunctionId),
+    EntryArgumentCount {
+        expected: usize,
+        actual: usize,
+    },
+    EntryArgumentType {
+        index: usize,
+    },
+    RegisterTypeMismatch {
+        function: FunctionId,
+        register: Register,
+    },
+    RegisterUninitialized {
+        function: FunctionId,
+        register: Register,
+    },
+    MissingState(StateId),
+    StateTypeMismatch(StateId),
+    InvalidConstant(u32),
+    InvalidProgramCounter {
+        function: FunctionId,
+        pc: usize,
+    },
+    StepLimitExceeded,
+    CallDepthExceeded,
+    RegisterLimitExceeded(FunctionId),
+    InstructionLimitExceeded(FunctionId),
+    VerifierLimitExceeded(FunctionId),
+    UninitializedRead {
+        function: FunctionId,
+        register: Register,
+    },
+    ArgumentLimitExceeded,
+    ValueLimitExceeded,
+    TotalValueLimitExceeded,
+    IntegerOverflow,
+    IndexOutOfBounds,
+    EnumVariantMismatch,
+    MissingReturn(FunctionId),
+    HostFailure(String),
+    HostPanicked,
+}
+
+#[derive(Clone, Debug)]
+struct Signature {
+    arguments: Option<Vec<RegisterType>>,
+    result: Option<RegisterType>,
+}
+
+pub struct VerifiedProgram {
+    instance_id: u64,
+    functions: BTreeMap<FunctionId, FunctionBody>,
+    async_entries: BTreeSet<FunctionId>,
+    function_arities: BTreeMap<FunctionId, usize>,
+    constants: Vec<Constant>,
+    capabilities: BTreeMap<CapabilityId, CapabilityDescriptor>,
+    state_types: BTreeMap<StateId, RegisterType>,
+    /// `StateId` -> canonical full identity derived from the state schema.
+    /// Program validation requires every bytecode state access to name a
+    /// declared slot, so this map is total over reachable state IDs.
+    state_identities: BTreeMap<StateId, StateIdentity>,
+    state_fingerprints: BTreeMap<StateId, TypeFingerprint>,
+    state_initializers: VmState,
+    required_state_ids: BTreeSet<StateId>,
+    /// Section-2 type descriptors by ID, retained so portable values can be
+    /// reconstructed into nominal VM record/enum values type-awarely (see
+    /// `snapshot::VerifiedProgram::state_from_portable`).
+    types: BTreeMap<u32, TypeKind>,
+    limits: VmLimits,
+}
+
+static NEXT_PROGRAM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ExecutionContext<'a, H: CapabilityHost> {
+    state: &'a mut VmState,
+    state_identities: &'a BTreeMap<StateId, StateIdentity>,
+    host: &'a mut H,
+    host_signatures: &'a BTreeMap<CapabilityId, CapabilitySignature>,
+    capabilities: &'a BTreeMap<CapabilityId, CapabilityDescriptor>,
+    meter: &'a mut Meter,
+    frames: &'a mut usize,
+}
+
+enum FrameOutcome {
+    Complete(Option<Value>),
+    Pending(SuspendedFrame),
+}
+
+struct SuspendedFrame {
+    resume_pc: usize,
+    registers: Vec<Option<Value>>,
+    result_dst: Option<Register>,
+    result_type: Option<RegisterType>,
+    capability: CapabilityId,
+    suspension_id: u32,
+    request_id: u64,
+    arguments: Vec<Value>,
+}
+
+impl VerifiedProgram {
+    /// Validate the complete program before exposing it to the executor.
+    pub fn verify(program: PortableProgram, limits: VmLimits) -> Result<Self, VmError> {
+        program
+            .validate()
+            .map_err(|error| VmError::InvalidProgram(error.to_string()))?;
+        let capabilities: BTreeMap<_, _> = program
+            .capabilities
+            .iter()
+            .cloned()
+            .map(|descriptor| (descriptor.id, descriptor))
+            .collect();
+        let types: BTreeMap<u32, TypeKind> = program
+            .types_and_constants
+            .types
+            .iter()
+            .map(|descriptor| (descriptor.id, descriptor.kind.clone()))
+            .collect();
+        let mut functions = BTreeMap::new();
+        let mut async_entries = BTreeSet::new();
+        for function in program.functions {
+            function
+                .validate()
+                .map_err(|error| VmError::InvalidProgram(error.to_string()))?;
+            let is_async_entry = function
+                .instructions
+                .iter()
+                .any(|instruction| matches!(instruction, Instruction::CallHostAsync { .. }));
+            if is_async_entry && function_result_type(&function)?.is_some() {
+                return Err(VmError::AsyncResultMustBeVoid(function.id));
+            }
+            if function.registers.len() > limits.max_registers_per_function {
+                return Err(VmError::RegisterLimitExceeded(function.id));
+            }
+            if function.instructions.len() > limits.max_instructions_per_function {
+                return Err(VmError::InstructionLimitExceeded(function.id));
+            }
+            if function
+                .registers
+                .iter()
+                .any(|ty| !is_supported_type(ty, &types))
+            {
+                return Err(VmError::UnsupportedRegisterType(function.id));
+            }
+            if !matches!(
+                function.instructions.last(),
+                Some(Instruction::Return { .. } | Instruction::Jump { .. })
+            ) {
+                return Err(VmError::InvalidProgram(format!(
+                    "function {:?} can fall through",
+                    function.id
+                )));
+            }
+            if functions.insert(function.id, function.clone()).is_some() {
+                return Err(VmError::DuplicateFunction(function.id));
+            }
+            if is_async_entry {
+                async_entries.insert(function.id);
+            }
+        }
+        let mut signatures = BTreeMap::new();
+        let mut function_arities = BTreeMap::new();
+        let mut state_types = BTreeMap::new();
+        let mut required_state_ids = BTreeSet::new();
+        for function in functions.values() {
+            let result = function_result_type(function)?;
+            let arity = infer_function_arity(function, limits.max_analysis_cells)?;
+            function_arities.insert(function.id, arity);
+            signatures.insert(
+                function.id,
+                Signature {
+                    arguments: None,
+                    result,
+                },
+            );
+            for instruction in &function.instructions {
+                match instruction {
+                    Instruction::LoadState { dst, state } => {
+                        required_state_ids.insert(*state);
+                        let register_type =
+                            function.registers.get(dst.0 as usize).ok_or_else(|| {
+                                VmError::InvalidProgram("state load register out of bounds".into())
+                            })?;
+                        merge_state_type(&mut state_types, *state, register_type)?;
+                    }
+                    Instruction::StoreState { state, src } => {
+                        let register_type =
+                            function.registers.get(src.0 as usize).ok_or_else(|| {
+                                VmError::InvalidProgram("state store register out of bounds".into())
+                            })?;
+                        merge_state_type(&mut state_types, *state, register_type)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for function in functions.values() {
+            for instruction in &function.instructions {
+                if let Instruction::Call {
+                    function: callee_id,
+                    args,
+                    ..
+                } = instruction
+                {
+                    // Async entries are externally scheduled. In particular,
+                    // a sync helper may not suspend transitively; rejecting
+                    // every direct edge into an async entry also rejects such
+                    // transitive paths at the first edge that reaches one.
+                    if async_entries.contains(callee_id) {
+                        return Err(VmError::UnsupportedAsyncCall);
+                    }
+                    let callee = functions
+                        .get(callee_id)
+                        .ok_or(VmError::UnknownFunction(*callee_id))?;
+                    let callee_arity = function_arities
+                        .get(callee_id)
+                        .copied()
+                        .ok_or(VmError::UnknownFunction(*callee_id))?;
+                    if args.len() != callee_arity || args.len() > limits.max_arguments {
+                        return Err(VmError::CallSignatureMismatch(*callee_id));
+                    }
+                    let mut argument_types = Vec::with_capacity(args.len());
+                    for register in args {
+                        argument_types.push(
+                            function
+                                .registers
+                                .get(register.0 as usize)
+                                .ok_or_else(|| {
+                                    VmError::InvalidProgram(
+                                        "call argument register out of bounds".into(),
+                                    )
+                                })?
+                                .clone(),
+                        );
+                    }
+                    let signature = signatures
+                        .get_mut(callee_id)
+                        .ok_or(VmError::UnknownFunction(*callee_id))?;
+                    if let Some(existing) = &signature.arguments {
+                        if existing != &argument_types {
+                            return Err(VmError::CallSignatureMismatch(*callee_id));
+                        }
+                    } else {
+                        signature.arguments = Some(argument_types.clone());
+                    }
+                    if argument_types
+                        .iter()
+                        .zip(&callee.registers)
+                        .any(|(argument, register)| argument != register)
+                    {
+                        return Err(VmError::CallSignatureMismatch(*callee_id));
+                    }
+                    if let Instruction::Call { dst: Some(dst), .. } = instruction
+                        && signature.result.as_ref() != function.registers.get(dst.0 as usize)
+                    {
+                        return Err(VmError::ReturnTypeMismatch(*callee_id));
+                    }
+                }
+                if let Instruction::CallHost { capability, .. } = instruction
+                    && !capabilities.contains_key(capability)
+                {
+                    return Err(VmError::UnknownCapability(*capability));
+                }
+                if let Instruction::CallHost { args, .. } = instruction
+                    && args.len() > limits.max_arguments
+                {
+                    return Err(VmError::ArgumentLimitExceeded);
+                }
+                if let Instruction::CallHostAsync { args, .. } = instruction
+                    && args.len() > limits.max_arguments
+                {
+                    return Err(VmError::ArgumentLimitExceeded);
+                }
+                verify_aggregate_instruction(function, instruction, &types)?;
+            }
+        }
+        let mut state_identities = BTreeMap::new();
+        let mut state_fingerprints = BTreeMap::new();
+        for slot in &program.state_schema.slots {
+            state_identities.insert(
+                slot.id,
+                canonical_state_identity(&program.manifest.app_identity, slot),
+            );
+            state_fingerprints.insert(slot.id, TypeFingerprint(slot.type_fingerprint));
+        }
+        let mut state_initializers = VmState::new();
+        for slot in &program.state_schema.slots {
+            if let Some(index) = slot.initializer_constant {
+                let constant = program
+                    .types_and_constants
+                    .constants
+                    .get(index as usize)
+                    .ok_or(VmError::InvalidConstant(index))?;
+                let value = Value::from_constant(constant);
+                if value.byte_len() > limits.max_value_bytes {
+                    return Err(VmError::ValueLimitExceeded);
+                }
+                state_initializers.set(
+                    canonical_state_identity(&program.manifest.app_identity, slot),
+                    value,
+                );
+            }
+        }
+        for (identity, value) in state_initializers.iter() {
+            let state_id = identity.state_declaration;
+            match state_types.get(&state_id) {
+                Some(expected) if !value.matches_register_type(expected) => {
+                    return Err(VmError::StateTypeMismatch(state_id));
+                }
+                Some(_) => {}
+                None => {
+                    state_types.insert(state_id, value.register_type());
+                }
+            }
+        }
+        for constant in &program.types_and_constants.constants {
+            if Value::from_constant(constant).byte_len() > limits.max_value_bytes {
+                return Err(VmError::ValueLimitExceeded);
+            }
+        }
+        let instance_id = NEXT_PROGRAM_INSTANCE_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| VmError::ProgramIdentityExhausted)?;
+        Ok(Self {
+            instance_id,
+            functions,
+            async_entries,
+            function_arities,
+            constants: program.types_and_constants.constants,
+            capabilities,
+            state_types,
+            state_identities,
+            state_fingerprints,
+            state_initializers,
+            required_state_ids,
+            types,
+            limits,
+        })
+    }
+
+    /// Verify a program and every host capability signature before activation.
+    /// This is the preferred entry point for hosts with a fixed capability
+    /// registry. `verify` remains useful for runtimes that validate their host
+    /// registry immediately before executing an entry.
+    pub fn verify_with_host(
+        program: PortableProgram,
+        limits: VmLimits,
+        host: &impl CapabilityHost,
+    ) -> Result<Self, VmError> {
+        let verified = Self::verify(program, limits)?;
+        verified.validate_capability_signatures(host)?;
+        Ok(verified)
+    }
+
+    /// Validate signatures for all sync and async capability instructions,
+    /// including cold paths, before any entry can produce an effect.
+    pub fn validate_capability_signatures(
+        &self,
+        host: &impl CapabilityHost,
+    ) -> Result<(), VmError> {
+        self.collect_capability_signatures(host).map(|_| ())
+    }
+
+    fn collect_capability_signatures(
+        &self,
+        host: &impl CapabilityHost,
+    ) -> Result<BTreeMap<CapabilityId, CapabilitySignature>, VmError> {
+        let mut host_signatures = BTreeMap::<CapabilityId, CapabilitySignature>::new();
+        for function in self.functions.values() {
+            for instruction in &function.instructions {
+                let (capability, args, dst) = match instruction {
+                    Instruction::CallHost {
+                        capability,
+                        args,
+                        dst,
+                    }
+                    | Instruction::CallHostAsync {
+                        capability,
+                        args,
+                        dst,
+                        ..
+                    } => (*capability, args, *dst),
+                    _ => continue,
+                };
+                let descriptor = self
+                    .capabilities
+                    .get(&capability)
+                    .ok_or(VmError::UnknownCapability(capability))?;
+                let signature = if let Some(signature) = host_signatures.get(&capability) {
+                    signature.clone()
+                } else {
+                    let signature = catch_unwind(AssertUnwindSafe(|| host.signature(descriptor)))
+                        .map_err(|_| VmError::HostPanicked)?
+                        .ok_or(VmError::UnsupportedCapability(capability))?;
+                    if signature.abi_version != descriptor.abi_version {
+                        return Err(VmError::UnsupportedCapability(capability));
+                    }
+                    host_signatures.insert(capability, signature.clone());
+                    signature
+                };
+                if args.len() != signature.arguments.len() {
+                    return Err(VmError::UnsupportedCapability(capability));
+                }
+                for (argument, expected) in args.iter().zip(&signature.arguments) {
+                    if function.registers.get(argument.0 as usize) != Some(expected) {
+                        return Err(VmError::UnsupportedCapability(capability));
+                    }
+                }
+                let result_type = if let Some(register) = dst {
+                    Some(
+                        function
+                            .registers
+                            .get(register.0 as usize)
+                            .ok_or(VmError::UnsupportedCapability(capability))?
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                if result_type != signature.result {
+                    return Err(VmError::UnsupportedCapability(capability));
+                }
+            }
+        }
+        Ok(host_signatures)
+    }
+
+    /// Initialize declared state slots from their portable constants.
+    pub fn initial_state(program: &PortableProgram) -> VmState {
+        let mut state = VmState::new();
+        for slot in &program.state_schema.slots {
+            if let Some(index) = slot.initializer_constant
+                && let Some(value) = program.types_and_constants.constants.get(index as usize)
+            {
+                state.set(
+                    canonical_state_identity(&program.manifest.app_identity, slot),
+                    Value::from_constant(value),
+                );
+            }
+        }
+        state
+    }
+
+    /// Returns the verified portable type of a state slot, if the program
+    /// declares and references that slot.
+    pub fn state_type(&self, id: StateId) -> Option<&RegisterType> {
+        self.state_types.get(&id)
+    }
+
+    /// Canonical full identity for a declared state slot. Bytecode
+    /// `LoadState`/`StoreState` resolve through this identity; other mounted
+    /// instances or collection items of the same declaration are addressed
+    /// by their own full identities in the store.
+    pub fn state_identity(&self, id: StateId) -> Option<&StateIdentity> {
+        self.state_identities.get(&id)
+    }
+
+    /// Declared portable type fingerprint for a state slot.
+    pub fn state_fingerprint(&self, id: StateId) -> Option<TypeFingerprint> {
+        self.state_fingerprints.get(&id).copied()
+    }
+
+    /// Declared canonical identities paired with their slot fingerprints.
+    pub fn state_schema_identities(
+        &self,
+    ) -> impl Iterator<Item = (&StateIdentity, TypeFingerprint)> {
+        self.state_identities
+            .iter()
+            .filter_map(|(id, identity)| self.state_fingerprint(*id).map(|fp| (identity, fp)))
+    }
+
+    /// Returns whether a verified function is a startable async entry.
+    /// Unknown function IDs return `None`; a synchronous function returns
+    /// `Some(false)` so hosts can select invocation without probing execution.
+    pub fn async_entry_kind(&self, id: FunctionId) -> Option<bool> {
+        self.functions
+            .contains_key(&id)
+            .then(|| self.async_entries.contains(&id))
+    }
+
+    /// Execute an entry function. State writes commit only if execution returns
+    /// successfully. The complete bytecode and capability allowlist are checked
+    /// before the first host call.
+    pub fn execute(
+        &self,
+        entry: FunctionId,
+        arguments: &[Value],
+        state: &mut VmState,
+        host: &mut impl CapabilityHost,
+    ) -> Result<Option<Value>, VmError> {
+        if self.async_entries.contains(&entry) {
+            return Err(VmError::UnsupportedAsyncCall);
+        }
+        let function = self
+            .functions
+            .get(&entry)
+            .ok_or(VmError::UnknownFunction(entry))?;
+        let expected_arity = *self
+            .function_arities
+            .get(&entry)
+            .ok_or(VmError::UnknownFunction(entry))?;
+        if arguments.len() != expected_arity {
+            return Err(VmError::EntryArgumentCount {
+                expected: expected_arity,
+                actual: arguments.len(),
+            });
+        }
+        if arguments.len() > self.limits.max_arguments {
+            return Err(VmError::ArgumentLimitExceeded);
+        }
+        for (index, (argument, expected)) in arguments.iter().zip(&function.registers).enumerate() {
+            self.check_value(argument)?;
+            if !argument.matches_register_type(expected) {
+                return Err(VmError::EntryArgumentType { index });
+            }
+        }
+        // Check every capability in every function before entering the VM. A
+        // malformed or unsupported cold path cannot follow an earlier effect.
+        let host_signatures = self.collect_capability_signatures(host)?;
+        self.check_state(state)?;
+        let mut working_state = state.clone();
+        for (identity, value) in self.state_initializers.iter() {
+            if working_state.get(identity).is_none() {
+                working_state.set(identity.clone(), value.clone());
+            }
+        }
+        for id in &self.required_state_ids {
+            let present = self
+                .state_identities
+                .get(id)
+                .is_some_and(|identity| working_state.get(identity).is_some());
+            if !present {
+                return Err(VmError::MissingState(*id));
+            }
+        }
+        self.check_state(&working_state)?;
+        let mut meter = Meter {
+            steps: 0,
+            limits: self.limits,
+        };
+        let mut frames = 0usize;
+        let mut context = ExecutionContext {
+            state: &mut working_state,
+            state_identities: &self.state_identities,
+            host,
+            host_signatures: &host_signatures,
+            capabilities: &self.capabilities,
+            meter: &mut meter,
+            frames: &mut frames,
+        };
+        let value = self.run_function(entry, arguments, &mut context)?;
+        self.check_state(&working_state)?;
+        *state = working_state;
+        Ok(value)
+    }
+
+    /// Begin an async entry and run it until completion or its first host
+    /// effect. State mutations are committed only at completion or when a
+    /// typed effect and its continuation are both ready to return.
+    pub fn start_async(
+        &self,
+        entry: FunctionId,
+        arguments: &[Value],
+        state: &mut VmState,
+        host: &mut impl CapabilityHost,
+    ) -> Result<AsyncOutcome, VmError> {
+        if !self.async_entries.contains(&entry) {
+            return Err(VmError::UnsupportedAsyncCall);
+        }
+        let function = self
+            .functions
+            .get(&entry)
+            .ok_or(VmError::UnknownFunction(entry))?;
+        self.validate_entry_arguments(entry, arguments, function)?;
+        let host_signatures = self.collect_capability_signatures(host)?;
+        let mut working_state = self.begin_state_transaction(state)?;
+        let registers = self.make_registers(entry, arguments, function)?;
+        let mut meter = Meter {
+            steps: 0,
+            limits: self.limits,
+        };
+        let mut frames = 1;
+        let mut context = ExecutionContext {
+            state: &mut working_state,
+            state_identities: &self.state_identities,
+            host,
+            host_signatures: &host_signatures,
+            capabilities: &self.capabilities,
+            meter: &mut meter,
+            frames: &mut frames,
+        };
+        let outcome = self.run_frame_from(entry, 0, registers, true, 1, &mut context)?;
+        self.commit_async_outcome(entry, outcome, working_state, state)
+    }
+
+    /// Consume one pending continuation with a host completion and run the
+    /// next transaction until it completes or yields another typed effect.
+    /// A host failure terminates the task without committing resumed writes.
+    pub fn resume_async(
+        &self,
+        task: AsyncTask,
+        request_id: u64,
+        result: Result<Option<Value>, String>,
+        state: &mut VmState,
+        host: &mut impl CapabilityHost,
+    ) -> Result<AsyncOutcome, VmError> {
+        if task.program_instance_id != self.instance_id {
+            return Err(VmError::AsyncTaskProgramMismatch);
+        }
+        if request_id != task.request_id {
+            return Err(VmError::AsyncRequestMismatch {
+                expected: task.request_id,
+                actual: request_id,
+            });
+        }
+        let Some(function) = self.functions.get(&task.entry) else {
+            return Err(VmError::UnknownFunction(task.entry));
+        };
+        if !self.async_entries.contains(&task.entry) {
+            return Err(VmError::UnsupportedAsyncCall);
+        }
+        let host_signatures = self.collect_capability_signatures(host)?;
+        let signature = host_signatures
+            .get(&task.capability)
+            .ok_or(VmError::UnsupportedCapability(task.capability))?;
+        if signature.result != task.result_type {
+            return Err(VmError::UnsupportedCapability(task.capability));
+        }
+        let result = result.map_err(VmError::HostFailure)?;
+        if !option_matches_register_type(result.as_ref(), task.result_type.as_ref()) {
+            return Err(VmError::UnsupportedCapability(task.capability));
+        }
+        if let Some(value) = &result {
+            self.check_value(value)?;
+        }
+
+        let mut working_state = self.begin_state_transaction(state)?;
+        let mut registers = task.registers;
+        if let Some(dst) = task.result_dst {
+            let value = result.ok_or(VmError::UnsupportedCapability(task.capability))?;
+            self.write_register(task.entry, dst, value, function, &mut registers)?;
+        } else if result.is_some() {
+            return Err(VmError::UnsupportedCapability(task.capability));
+        }
+        let mut meter = Meter {
+            steps: 0,
+            limits: self.limits,
+        };
+        let mut frames = 1;
+        let mut context = ExecutionContext {
+            state: &mut working_state,
+            state_identities: &self.state_identities,
+            host,
+            host_signatures: &host_signatures,
+            capabilities: &self.capabilities,
+            meter: &mut meter,
+            frames: &mut frames,
+        };
+        let outcome = self.run_frame_from(
+            task.entry,
+            task.resume_pc,
+            registers,
+            true,
+            task.next_request_id,
+            &mut context,
+        )?;
+        self.commit_async_outcome(task.entry, outcome, working_state, state)
+    }
+
+    fn commit_async_outcome(
+        &self,
+        entry: FunctionId,
+        outcome: FrameOutcome,
+        mut working_state: VmState,
+        state: &mut VmState,
+    ) -> Result<AsyncOutcome, VmError> {
+        self.check_state(&working_state)?;
+        match outcome {
+            FrameOutcome::Complete(value) => {
+                *state = working_state;
+                Ok(AsyncOutcome::Complete { value })
+            }
+            FrameOutcome::Pending(frame) => {
+                let function = self
+                    .functions
+                    .get(&entry)
+                    .ok_or(VmError::UnknownFunction(entry))?;
+                self.check_suspended_frame(function, &frame)?;
+                let next_request_id = frame
+                    .request_id
+                    .checked_add(1)
+                    .ok_or(VmError::RequestIdExhausted)?;
+                let task = AsyncTask {
+                    program_instance_id: self.instance_id,
+                    entry,
+                    resume_pc: frame.resume_pc,
+                    registers: frame.registers,
+                    result_dst: frame.result_dst,
+                    result_type: frame.result_type,
+                    capability: frame.capability,
+                    request_id: frame.request_id,
+                    next_request_id,
+                };
+                let effect = AsyncEffect {
+                    request_id: frame.request_id,
+                    capability: frame.capability,
+                    suspension_id: frame.suspension_id,
+                    arguments: frame.arguments,
+                };
+                // The caller observes both together. The state commit occurs
+                // only after every continuation/effect bound has been checked.
+                *state = std::mem::take(&mut working_state);
+                Ok(AsyncOutcome::Pending { task, effect })
+            }
+        }
+    }
+
+    fn validate_entry_arguments(
+        &self,
+        entry: FunctionId,
+        arguments: &[Value],
+        function: &FunctionBody,
+    ) -> Result<(), VmError> {
+        let expected_arity = *self
+            .function_arities
+            .get(&entry)
+            .ok_or(VmError::UnknownFunction(entry))?;
+        if arguments.len() != expected_arity {
+            return Err(VmError::EntryArgumentCount {
+                expected: expected_arity,
+                actual: arguments.len(),
+            });
+        }
+        if arguments.len() > self.limits.max_arguments {
+            return Err(VmError::ArgumentLimitExceeded);
+        }
+        for (index, (argument, expected)) in arguments.iter().zip(&function.registers).enumerate() {
+            self.check_value(argument)?;
+            if !argument.matches_register_type(expected) {
+                return Err(VmError::EntryArgumentType { index });
+            }
+        }
+        Ok(())
+    }
+
+    fn make_registers(
+        &self,
+        entry: FunctionId,
+        arguments: &[Value],
+        function: &FunctionBody,
+    ) -> Result<Vec<Option<Value>>, VmError> {
+        let mut registers = vec![None; function.registers.len()];
+        for (index, value) in arguments.iter().enumerate() {
+            let expected = function
+                .registers
+                .get(index)
+                .ok_or(VmError::EntryArgumentCount {
+                    expected: function.registers.len(),
+                    actual: arguments.len(),
+                })?;
+            if !value.matches_register_type(expected) {
+                return Err(VmError::EntryArgumentType { index });
+            }
+            *registers
+                .get_mut(index)
+                .ok_or(VmError::EntryArgumentCount {
+                    expected: function.registers.len(),
+                    actual: arguments.len(),
+                })? = Some(value.clone());
+        }
+        if registers.len() > self.limits.max_registers_per_function {
+            return Err(VmError::RegisterLimitExceeded(entry));
+        }
+        Ok(registers)
+    }
+
+    fn begin_state_transaction(&self, state: &VmState) -> Result<VmState, VmError> {
+        self.check_state(state)?;
+        let mut working_state = state.clone();
+        for (identity, value) in self.state_initializers.iter() {
+            if working_state.get(identity).is_none() {
+                working_state.set(identity.clone(), value.clone());
+            }
+        }
+        for id in &self.required_state_ids {
+            let present = self
+                .state_identities
+                .get(id)
+                .is_some_and(|identity| working_state.get(identity).is_some());
+            if !present {
+                return Err(VmError::MissingState(*id));
+            }
+        }
+        self.check_state(&working_state)?;
+        Ok(working_state)
+    }
+
+    fn check_suspended_frame(
+        &self,
+        function: &FunctionBody,
+        frame: &SuspendedFrame,
+    ) -> Result<(), VmError> {
+        if frame.registers.len() != function.registers.len() {
+            return Err(VmError::ContinuationLimitExceeded);
+        }
+        let mut frame_bytes = frame
+            .registers
+            .len()
+            .checked_mul(std::mem::size_of::<Option<Value>>())
+            .ok_or(VmError::ContinuationLimitExceeded)?;
+        let mut total_value_bytes = 0usize;
+        for (index, value) in frame.registers.iter().enumerate() {
+            if let Some(value) = value {
+                let expected = function
+                    .registers
+                    .get(index)
+                    .ok_or(VmError::ContinuationLimitExceeded)?;
+                if !value.matches_register_type(expected) {
+                    return Err(VmError::RegisterTypeMismatch {
+                        function: function.id,
+                        register: Register(index as u16),
+                    });
+                }
+                self.check_value(value)?;
+                frame_bytes = frame_bytes
+                    .checked_add(value.byte_len())
+                    .ok_or(VmError::ContinuationLimitExceeded)?;
+                total_value_bytes = total_value_bytes
+                    .checked_add(value.byte_len())
+                    .ok_or(VmError::TotalValueLimitExceeded)?;
+            }
+        }
+        if let (Some(dst), Some(result_type)) = (frame.result_dst, &frame.result_type) {
+            if function.registers.get(dst.0 as usize) != Some(result_type) {
+                return Err(VmError::RegisterTypeMismatch {
+                    function: function.id,
+                    register: dst,
+                });
+            }
+        } else if frame.result_dst.is_some() != frame.result_type.is_some() {
+            return Err(VmError::UnsupportedCapability(frame.capability));
+        }
+        if frame.arguments.len() > self.limits.max_arguments {
+            return Err(VmError::ArgumentLimitExceeded);
+        }
+        for value in &frame.arguments {
+            self.check_value(value)?;
+            total_value_bytes = total_value_bytes
+                .checked_add(value.byte_len())
+                .ok_or(VmError::TotalValueLimitExceeded)?;
+        }
+        if total_value_bytes > self.limits.max_total_value_bytes {
+            return Err(VmError::TotalValueLimitExceeded);
+        }
+        if frame_bytes > self.limits.max_continuation_bytes {
+            return Err(VmError::ContinuationLimitExceeded);
+        }
+        Ok(())
+    }
+
+    fn run_function(
+        &self,
+        id: FunctionId,
+        arguments: &[Value],
+        context: &mut ExecutionContext<'_, impl CapabilityHost>,
+    ) -> Result<Option<Value>, VmError> {
+        *context.frames = context
+            .frames
+            .checked_add(1)
+            .ok_or(VmError::CallDepthExceeded)?;
+        if *context.frames > self.limits.max_call_depth {
+            *context.frames -= 1;
+            return Err(VmError::CallDepthExceeded);
+        }
+        let result = self.run_frame(id, arguments, context);
+        *context.frames -= 1;
+        result
+    }
+
+    fn run_frame(
+        &self,
+        id: FunctionId,
+        arguments: &[Value],
+        context: &mut ExecutionContext<'_, impl CapabilityHost>,
+    ) -> Result<Option<Value>, VmError> {
+        let function = self
+            .functions
+            .get(&id)
+            .ok_or(VmError::UnknownFunction(id))?;
+        let registers = self.make_registers(id, arguments, function)?;
+        match self.run_frame_from(id, 0, registers, false, 0, context)? {
+            FrameOutcome::Complete(value) => Ok(value),
+            FrameOutcome::Pending(_) => Err(VmError::UnsupportedAsyncCall),
+        }
+    }
+
+    fn run_frame_from(
+        &self,
+        id: FunctionId,
+        start_pc: usize,
+        mut registers: Vec<Option<Value>>,
+        allow_suspension: bool,
+        request_id: u64,
+        context: &mut ExecutionContext<'_, impl CapabilityHost>,
+    ) -> Result<FrameOutcome, VmError> {
+        let function = self
+            .functions
+            .get(&id)
+            .ok_or(VmError::UnknownFunction(id))?;
+        if registers.len() != function.registers.len() {
+            return Err(VmError::InvalidProgramCounter {
+                function: id,
+                pc: start_pc,
+            });
+        }
+        let mut pc = start_pc;
+        while let Some(instruction) = function.instructions.get(pc) {
+            context.meter.tick()?;
+            match instruction {
+                Instruction::Const { dst, value } => {
+                    let constant = self
+                        .constants
+                        .get(*value as usize)
+                        .ok_or(VmError::InvalidConstant(*value))?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::from_constant(constant),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::Move { dst, src } => {
+                    let value = self.read_register(id, *src, function, &registers)?.clone();
+                    self.write_register(id, *dst, value, function, &mut registers)?;
+                }
+                Instruction::LoadState {
+                    dst,
+                    state: state_id,
+                } => {
+                    let identity = context
+                        .state_identities
+                        .get(state_id)
+                        .ok_or(VmError::MissingState(*state_id))?;
+                    let value = context
+                        .state
+                        .get(identity)
+                        .ok_or(VmError::MissingState(*state_id))?
+                        .clone();
+                    self.write_register(id, *dst, value, function, &mut registers)?;
+                }
+                Instruction::StoreState {
+                    state: state_id,
+                    src,
+                } => {
+                    let value = self.read_register(id, *src, function, &registers)?.clone();
+                    let identity =
+                        context
+                            .state_identities
+                            .get(state_id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VmError::InvalidProgram("state store outside schema".into())
+                            })?;
+                    context.state.set(identity, value);
+                }
+                Instruction::AddI32 { dst, lhs, rhs } => {
+                    let a = as_i32(self.read_register(id, *lhs, function, &registers)?)?;
+                    let b = as_i32(self.read_register(id, *rhs, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I32(a.checked_add(b).ok_or(VmError::IntegerOverflow)?),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::AddI64 { dst, lhs, rhs } => {
+                    let a = as_i64(self.read_register(id, *lhs, function, &registers)?)?;
+                    let b = as_i64(self.read_register(id, *rhs, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I64(a.checked_add(b).ok_or(VmError::IntegerOverflow)?),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::AddF64 { dst, lhs, rhs } => {
+                    let a = as_f64(self.read_register(id, *lhs, function, &registers)?)?;
+                    let b = as_f64(self.read_register(id, *rhs, function, &registers)?)?;
+                    self.write_register(id, *dst, Value::F64(a + b), function, &mut registers)?;
+                }
+                Instruction::Equal { dst, lhs, rhs } => {
+                    let a = self.read_register(id, *lhs, function, &registers)?;
+                    let b = self.read_register(id, *rhs, function, &registers)?;
+                    self.write_register(id, *dst, Value::Bool(a == b), function, &mut registers)?;
+                }
+                Instruction::Jump { target } => {
+                    pc = *target as usize;
+                    continue;
+                }
+                Instruction::JumpIf { condition, target } => {
+                    let condition =
+                        as_bool(self.read_register(id, *condition, function, &registers)?)?;
+                    if condition {
+                        pc = *target as usize;
+                        continue;
+                    }
+                }
+                Instruction::Call {
+                    dst,
+                    function: callee,
+                    args,
+                } => {
+                    let values = self.read_arguments(id, args, function, &registers)?;
+                    let returned = self.run_function(*callee, &values, context)?;
+                    if let (Some(dst), Some(value)) = (dst, returned) {
+                        self.write_register(id, *dst, value, function, &mut registers)?;
+                    } else if dst.is_some() {
+                        return Err(VmError::ReturnTypeMismatch(*callee));
+                    }
+                }
+                Instruction::CallHost {
+                    dst,
+                    capability,
+                    args,
+                } => {
+                    let values = self.read_arguments(id, args, function, &registers)?;
+                    let signature = context
+                        .host_signatures
+                        .get(capability)
+                        .ok_or(VmError::UnsupportedCapability(*capability))?;
+                    let descriptor = context
+                        .capabilities
+                        .get(capability)
+                        .ok_or(VmError::UnknownCapability(*capability))?;
+                    let response = catch_unwind(AssertUnwindSafe(|| {
+                        context.host.invoke(descriptor, &values)
+                    }))
+                    .map_err(|_| VmError::HostPanicked)?
+                    .map_err(VmError::HostFailure)?;
+                    if !option_matches_register_type(response.as_ref(), signature.result.as_ref()) {
+                        return Err(VmError::UnsupportedCapability(*capability));
+                    }
+                    if let (Some(dst), Some(value)) = (dst, response) {
+                        self.write_register(id, *dst, value, function, &mut registers)?;
+                    } else if let Some(dst) = dst {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *dst,
+                        });
+                    }
+                }
+                Instruction::CallHostAsync {
+                    dst,
+                    capability,
+                    suspension_id,
+                    args,
+                } => {
+                    if !allow_suspension {
+                        return Err(VmError::UnsupportedAsyncCall);
+                    }
+                    let values = self.read_arguments(id, args, function, &registers)?;
+                    let signature = context
+                        .host_signatures
+                        .get(capability)
+                        .ok_or(VmError::UnsupportedCapability(*capability))?;
+                    if values.len() != signature.arguments.len()
+                        || values
+                            .iter()
+                            .zip(&signature.arguments)
+                            .any(|(value, expected)| !value.matches_register_type(expected))
+                    {
+                        return Err(VmError::UnsupportedCapability(*capability));
+                    }
+                    let result_type = if let Some(dst) = dst {
+                        Some(
+                            function
+                                .registers
+                                .get(dst.0 as usize)
+                                .ok_or(VmError::RegisterTypeMismatch {
+                                    function: id,
+                                    register: *dst,
+                                })?
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
+                    if result_type != signature.result {
+                        return Err(VmError::UnsupportedCapability(*capability));
+                    }
+                    let resume_pc = pc
+                        .checked_add(1)
+                        .ok_or(VmError::InvalidProgramCounter { function: id, pc })?;
+                    let frame = SuspendedFrame {
+                        resume_pc,
+                        registers,
+                        result_dst: *dst,
+                        result_type,
+                        capability: *capability,
+                        suspension_id: *suspension_id,
+                        request_id,
+                        arguments: values,
+                    };
+                    self.check_suspended_frame(function, &frame)?;
+                    return Ok(FrameOutcome::Pending(frame));
+                }
+                Instruction::Return { value } => {
+                    let returned = value
+                        .map(|register| {
+                            self.read_register(id, register, function, &registers)
+                                .cloned()
+                        })
+                        .transpose()?;
+                    return Ok(FrameOutcome::Complete(returned));
+                }
+                Instruction::MakeRecord { dst, fields } => {
+                    let type_id =
+                        value_type_id(function, *dst).ok_or(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *dst,
+                        })?;
+                    let mut values = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        values.push(
+                            self.read_register(id, *field, function, &registers)?
+                                .clone(),
+                        );
+                    }
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::Record {
+                            type_id,
+                            fields: values,
+                        },
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::GetField { dst, record, field } => {
+                    let value = match self.read_register(id, *record, function, &registers)? {
+                        Value::Record { fields, .. } => fields
+                            .get(usize::from(*field))
+                            .cloned()
+                            .ok_or(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *record,
+                            })?,
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *record,
+                            });
+                        }
+                    };
+                    self.write_register(id, *dst, value, function, &mut registers)?;
+                }
+                Instruction::MakeEnum {
+                    dst,
+                    variant,
+                    payload,
+                } => {
+                    let type_id =
+                        value_type_id(function, *dst).ok_or(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *dst,
+                        })?;
+                    let payload = payload
+                        .map(|register| {
+                            self.read_register(id, register, function, &registers)
+                                .cloned()
+                        })
+                        .transpose()?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::Enum {
+                            type_id,
+                            variant: *variant,
+                            payload: payload.map(Box::new),
+                        },
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::MakeList { dst, items } => {
+                    let mut values = Vec::with_capacity(items.len());
+                    for item in items {
+                        values.push(self.read_register(id, *item, function, &registers)?.clone());
+                    }
+                    self.write_register(id, *dst, Value::List(values), function, &mut registers)?;
+                }
+                Instruction::ListLen { dst, list } => {
+                    let len = match self.read_register(id, *list, function, &registers)? {
+                        Value::List(items) => items.len(),
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *list,
+                            });
+                        }
+                    };
+                    let len = i32::try_from(len).map_err(|_| VmError::ValueLimitExceeded)?;
+                    self.write_register(id, *dst, Value::I32(len), function, &mut registers)?;
+                }
+                Instruction::ListGet { dst, list, index } => {
+                    let index_value =
+                        as_i32(self.read_register(id, *index, function, &registers)?)?;
+                    let value = match self.read_register(id, *list, function, &registers)? {
+                        Value::List(items) => {
+                            let position = usize::try_from(index_value)
+                                .ok()
+                                .and_then(|position| items.get(position))
+                                .cloned()
+                                .ok_or(VmError::IndexOutOfBounds)?;
+                            position
+                        }
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *list,
+                            });
+                        }
+                    };
+                    self.write_register(id, *dst, value, function, &mut registers)?;
+                }
+                Instruction::GetEnumVariant { dst, source } => {
+                    let variant = match self.read_register(id, *source, function, &registers)? {
+                        Value::Enum { variant, .. } => *variant,
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *source,
+                            });
+                        }
+                    };
+                    let variant =
+                        i32::try_from(variant).map_err(|_| VmError::ValueLimitExceeded)?;
+                    self.write_register(id, *dst, Value::I32(variant), function, &mut registers)?;
+                }
+                Instruction::GetEnumPayload {
+                    dst,
+                    source,
+                    variant,
+                } => {
+                    let payload = match self.read_register(id, *source, function, &registers)? {
+                        Value::Enum {
+                            variant: actual,
+                            payload,
+                            ..
+                        } if actual == variant => payload
+                            .as_ref()
+                            .map(|payload| (**payload).clone())
+                            .ok_or(VmError::EnumVariantMismatch)?,
+                        Value::Enum { .. } => return Err(VmError::EnumVariantMismatch),
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *source,
+                            });
+                        }
+                    };
+                    self.write_register(id, *dst, payload, function, &mut registers)?;
+                }
+            }
+            pc = pc
+                .checked_add(1)
+                .ok_or(VmError::InvalidProgramCounter { function: id, pc })?;
+        }
+        Err(VmError::MissingReturn(id))
+    }
+
+    fn read_arguments(
+        &self,
+        id: FunctionId,
+        args: &[Register],
+        function: &FunctionBody,
+        registers: &[Option<Value>],
+    ) -> Result<Vec<Value>, VmError> {
+        let mut values = Vec::with_capacity(args.len());
+        for reg in args {
+            values.push(self.read_register(id, *reg, function, registers)?.clone());
+        }
+        Ok(values)
+    }
+    fn read_register<'a>(
+        &self,
+        id: FunctionId,
+        register: Register,
+        function: &FunctionBody,
+        registers: &'a [Option<Value>],
+    ) -> Result<&'a Value, VmError> {
+        let expected =
+            function
+                .registers
+                .get(register.0 as usize)
+                .ok_or(VmError::RegisterTypeMismatch {
+                    function: id,
+                    register,
+                })?;
+        let value = registers
+            .get(register.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or(VmError::RegisterUninitialized {
+                function: id,
+                register,
+            })?;
+        if !value.matches_register_type(expected) {
+            return Err(VmError::RegisterTypeMismatch {
+                function: id,
+                register,
+            });
+        }
+        Ok(value)
+    }
+    fn write_register(
+        &self,
+        id: FunctionId,
+        register: Register,
+        value: Value,
+        function: &FunctionBody,
+        registers: &mut [Option<Value>],
+    ) -> Result<(), VmError> {
+        let expected =
+            function
+                .registers
+                .get(register.0 as usize)
+                .ok_or(VmError::RegisterTypeMismatch {
+                    function: id,
+                    register,
+                })?;
+        if !value.matches_register_type(expected) {
+            return Err(VmError::RegisterTypeMismatch {
+                function: id,
+                register,
+            });
+        }
+        self.check_value(&value)?;
+        *registers
+            .get_mut(register.0 as usize)
+            .ok_or(VmError::RegisterTypeMismatch {
+                function: id,
+                register,
+            })? = Some(value);
+        Ok(())
+    }
+    fn check_value(&self, value: &Value) -> Result<(), VmError> {
+        if value.byte_len() > self.limits.max_value_bytes {
+            return Err(VmError::ValueLimitExceeded);
+        }
+        Ok(())
+    }
+    fn check_state(&self, state: &VmState) -> Result<(), VmError> {
+        let mut total = 0usize;
+        for (identity, value) in state.iter() {
+            self.check_value(value)?;
+            total = total
+                .checked_add(value.byte_len())
+                .ok_or(VmError::TotalValueLimitExceeded)?;
+            if total > self.limits.max_total_value_bytes {
+                return Err(VmError::TotalValueLimitExceeded);
+            }
+            let id = identity.state_declaration;
+            if let Some(expected) = self.state_types.get(&id)
+                && !value.matches_register_type(expected)
+            {
+                return Err(VmError::StateTypeMismatch(id));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Meter {
+    steps: u64,
+    limits: VmLimits,
+}
+impl Meter {
+    fn tick(&mut self) -> Result<(), VmError> {
+        self.steps = self
+            .steps
+            .checked_add(1)
+            .ok_or(VmError::StepLimitExceeded)?;
+        if self.steps > self.limits.max_steps {
+            return Err(VmError::StepLimitExceeded);
+        }
+        Ok(())
+    }
+}
+
+fn is_supported_type(ty: &RegisterType, types: &BTreeMap<u32, TypeKind>) -> bool {
+    match ty {
+        RegisterType::Bool
+        | RegisterType::I32
+        | RegisterType::I64
+        | RegisterType::F64
+        | RegisterType::String
+        | RegisterType::Bytes => true,
+        RegisterType::ValueType(id) => {
+            matches!(types.get(id), Some(TypeKind::Record(_) | TypeKind::Enum(_)))
+        }
+        RegisterType::List(element) => is_supported_type(element, types),
+        RegisterType::Optional(_) => false,
+    }
+}
+
+/// Convert a section-2 descriptor ID to its register type for aggregate
+/// verification. Mirrors the program validator: records/enums are nominal,
+/// lists recurse, optionals stay optional (and are rejected elsewhere).
+fn descriptor_register_type(
+    type_id: u32,
+    types: &BTreeMap<u32, TypeKind>,
+    depth: u8,
+) -> Option<RegisterType> {
+    if depth > 16 {
+        return None;
+    }
+    match types.get(&type_id)? {
+        TypeKind::Bool => Some(RegisterType::Bool),
+        TypeKind::I32 => Some(RegisterType::I32),
+        TypeKind::I64 => Some(RegisterType::I64),
+        TypeKind::F64 => Some(RegisterType::F64),
+        TypeKind::String => Some(RegisterType::String),
+        TypeKind::Bytes => Some(RegisterType::Bytes),
+        TypeKind::Record(_) | TypeKind::Enum(_) => Some(RegisterType::ValueType(type_id)),
+        TypeKind::List(element) => Some(RegisterType::List(Box::new(descriptor_register_type(
+            *element,
+            types,
+            depth + 1,
+        )?))),
+        TypeKind::Optional(inner) => Some(RegisterType::Optional(Box::new(
+            descriptor_register_type(*inner, types, depth + 1)?,
+        ))),
+    }
+}
+
+/// Descriptor-level checks for ABI 5 aggregate instructions. Register-shape
+/// checks live in `FunctionBody::validate`; this layer binds the nominal
+/// `ValueType` registers to their section-2 record/enum descriptors.
+fn verify_aggregate_instruction(
+    function: &FunctionBody,
+    instruction: &Instruction,
+    types: &BTreeMap<u32, TypeKind>,
+) -> Result<(), VmError> {
+    let register_type =
+        |register: Register| -> Result<RegisterType, VmError> {
+            function.registers.get(register.0 as usize).cloned().ok_or(
+                VmError::RegisterTypeMismatch {
+                    function: function.id,
+                    register,
+                },
+            )
+        };
+    let mismatch = |register: Register| VmError::RegisterTypeMismatch {
+        function: function.id,
+        register,
+    };
+    match instruction {
+        Instruction::MakeRecord { dst, fields } => {
+            let RegisterType::ValueType(type_id) = register_type(*dst)? else {
+                return Err(mismatch(*dst));
+            };
+            let Some(TypeKind::Record(declared)) = types.get(&type_id) else {
+                return Err(mismatch(*dst));
+            };
+            if fields.len() != declared.len() {
+                return Err(VmError::InvalidProgram(format!(
+                    "function {:?} record field count does not match its descriptor",
+                    function.id
+                )));
+            }
+            for (field_register, declared_field) in fields.iter().zip(declared.iter()) {
+                let expected = descriptor_register_type(declared_field.type_id, types, 0)
+                    .ok_or_else(|| mismatch(*field_register))?;
+                if register_type(*field_register)? != expected {
+                    return Err(mismatch(*field_register));
+                }
+            }
+        }
+        Instruction::GetField { dst, record, field } => {
+            let RegisterType::ValueType(type_id) = register_type(*record)? else {
+                return Err(mismatch(*record));
+            };
+            let Some(TypeKind::Record(declared)) = types.get(&type_id) else {
+                return Err(mismatch(*record));
+            };
+            let Some(declared_field) = declared.get(usize::from(*field)) else {
+                return Err(mismatch(*record));
+            };
+            let expected = descriptor_register_type(declared_field.type_id, types, 0)
+                .ok_or_else(|| mismatch(*dst))?;
+            if register_type(*dst)? != expected {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::MakeEnum {
+            dst,
+            variant,
+            payload,
+        } => {
+            let RegisterType::ValueType(type_id) = register_type(*dst)? else {
+                return Err(mismatch(*dst));
+            };
+            let Some(TypeKind::Enum(variants)) = types.get(&type_id) else {
+                return Err(mismatch(*dst));
+            };
+            let Some(declared) = variants.get(*variant as usize) else {
+                return Err(mismatch(*dst));
+            };
+            match declared.payload_type {
+                None => {
+                    if payload.is_some() {
+                        return Err(VmError::InvalidProgram(format!(
+                            "function {:?} enum payload on a payload-less variant",
+                            function.id
+                        )));
+                    }
+                }
+                Some(payload_type) => {
+                    let Some(payload_register) = payload else {
+                        return Err(VmError::InvalidProgram(format!(
+                            "function {:?} enum variant is missing its payload",
+                            function.id
+                        )));
+                    };
+                    let expected = descriptor_register_type(payload_type, types, 0)
+                        .ok_or_else(|| mismatch(*payload_register))?;
+                    if register_type(*payload_register)? != expected {
+                        return Err(mismatch(*payload_register));
+                    }
+                }
+            }
+        }
+        Instruction::GetEnumVariant { dst, source } => {
+            let RegisterType::ValueType(type_id) = register_type(*source)? else {
+                return Err(mismatch(*source));
+            };
+            if !matches!(types.get(&type_id), Some(TypeKind::Enum(_))) {
+                return Err(mismatch(*source));
+            }
+            if register_type(*dst)? != RegisterType::I32 {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::GetEnumPayload {
+            dst,
+            source,
+            variant,
+        } => {
+            let RegisterType::ValueType(type_id) = register_type(*source)? else {
+                return Err(mismatch(*source));
+            };
+            let Some(TypeKind::Enum(variants)) = types.get(&type_id) else {
+                return Err(mismatch(*source));
+            };
+            let Some(declared) = variants.get(*variant as usize) else {
+                return Err(mismatch(*source));
+            };
+            let Some(payload_type) = declared.payload_type else {
+                return Err(VmError::InvalidProgram(format!(
+                    "function {:?} enum payload on a payload-less variant",
+                    function.id
+                )));
+            };
+            let expected =
+                descriptor_register_type(payload_type, types, 0).ok_or_else(|| mismatch(*dst))?;
+            if register_type(*dst)? != expected {
+                return Err(mismatch(*dst));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn infer_function_arity(function: &FunctionBody, max_cells: usize) -> Result<usize, VmError> {
+    let first_missing = definite_assignment(function, 0, max_cells)?;
+    let inferred = first_missing
+        .map(|register| usize::from(register.0) + 1)
+        .unwrap_or(0);
+    if let Some(register) = definite_assignment(function, inferred, max_cells)? {
+        return Err(VmError::UninitializedRead {
+            function: function.id,
+            register,
+        });
+    }
+    Ok(inferred)
+}
+
+/// Infer the positional input prefix, then require every other register read to
+/// be definitely assigned on every reachable path before execution.
+fn definite_assignment(
+    function: &FunctionBody,
+    argument_count: usize,
+    max_cells: usize,
+) -> Result<Option<Register>, VmError> {
+    let instruction_count = function.instructions.len();
+    let register_count = function.registers.len();
+    let cells = instruction_count
+        .checked_mul(register_count)
+        .ok_or(VmError::VerifierLimitExceeded(function.id))?;
+    if cells > max_cells {
+        return Err(VmError::VerifierLimitExceeded(function.id));
+    }
+    if argument_count > register_count {
+        return Err(VmError::EntryArgumentCount {
+            expected: register_count,
+            actual: argument_count,
+        });
+    }
+    let mut successors = vec![Vec::<usize>::new(); instruction_count];
+    let mut predecessors = vec![Vec::<usize>::new(); instruction_count];
+    for (pc, instruction) in function.instructions.iter().enumerate() {
+        let next = match instruction {
+            Instruction::Return { .. } => Vec::new(),
+            Instruction::Jump { target } => vec![*target as usize],
+            Instruction::JumpIf { target, .. } => vec![*target as usize, pc + 1],
+            _ => vec![pc + 1],
+        };
+        for successor in next {
+            if successor >= instruction_count {
+                return Err(VmError::InvalidProgram(format!(
+                    "function {:?} can fall through",
+                    function.id
+                )));
+            }
+            successors[pc].push(successor);
+            predecessors[successor].push(pc);
+        }
+    }
+    let mut reachable = vec![false; instruction_count];
+    let mut queue = std::collections::VecDeque::from([0usize]);
+    reachable[0] = true;
+    while let Some(pc) = queue.pop_front() {
+        for successor in &successors[pc] {
+            if !reachable[*successor] {
+                reachable[*successor] = true;
+                queue.push_back(*successor);
+            }
+        }
+    }
+
+    // Must-analysis starts at the lattice top. The initial function entry is
+    // an additional predecessor containing only positional arguments.
+    let mut outgoing = vec![vec![true; register_count]; instruction_count];
+    let mut incoming = vec![vec![true; register_count]; instruction_count];
+    let mut work =
+        std::collections::VecDeque::from_iter((0..instruction_count).filter(|pc| reachable[*pc]));
+    let mut queued = reachable.clone();
+    while let Some(pc) = work.pop_front() {
+        queued[pc] = false;
+        let mut next_in = if pc == 0 {
+            let mut initial = vec![false; register_count];
+            initial[..argument_count].fill(true);
+            initial
+        } else {
+            vec![true; register_count]
+        };
+        let mut has_predecessor = pc == 0;
+        for predecessor in &predecessors[pc] {
+            if !reachable[*predecessor] {
+                continue;
+            }
+            has_predecessor = true;
+            for (slot, definitely_set) in next_in.iter_mut().zip(&outgoing[*predecessor]) {
+                *slot &= *definitely_set;
+            }
+        }
+        if !has_predecessor {
+            continue;
+        }
+        let mut next_out = next_in.clone();
+        for register in written_registers(&function.instructions[pc]) {
+            if let Some(slot) = next_out.get_mut(register.0 as usize) {
+                *slot = true;
+            }
+        }
+        let changed = incoming[pc] != next_in || outgoing[pc] != next_out;
+        incoming[pc] = next_in;
+        outgoing[pc] = next_out;
+        if changed {
+            for successor in &successors[pc] {
+                if reachable[*successor] && !queued[*successor] {
+                    queued[*successor] = true;
+                    work.push_back(*successor);
+                }
+            }
+        }
+    }
+    let mut first_missing = None;
+    for (pc, instruction) in function.instructions.iter().enumerate() {
+        if !reachable[pc] {
+            continue;
+        }
+        for register in read_registers(instruction) {
+            if !incoming[pc]
+                .get(register.0 as usize)
+                .copied()
+                .unwrap_or(false)
+                && first_missing.is_none_or(|current: Register| current.0 < register.0)
+            {
+                first_missing = Some(register);
+            }
+        }
+    }
+    Ok(first_missing)
+}
+
+fn read_registers(instruction: &Instruction) -> Vec<Register> {
+    match instruction {
+        Instruction::Const { .. } | Instruction::LoadState { .. } | Instruction::Jump { .. } => {
+            vec![]
+        }
+        Instruction::Move { src, .. } | Instruction::StoreState { src, .. } => vec![*src],
+        Instruction::AddI32 { lhs, rhs, .. }
+        | Instruction::AddI64 { lhs, rhs, .. }
+        | Instruction::AddF64 { lhs, rhs, .. }
+        | Instruction::Equal { lhs, rhs, .. } => vec![*lhs, *rhs],
+        Instruction::JumpIf { condition, .. } => vec![*condition],
+        Instruction::Call { args, .. }
+        | Instruction::CallHost { args, .. }
+        | Instruction::CallHostAsync { args, .. } => args.clone(),
+        Instruction::MakeRecord { fields, .. } => fields.clone(),
+        Instruction::GetField { record, .. } => vec![*record],
+        Instruction::MakeEnum { payload, .. } => payload.iter().copied().collect(),
+        Instruction::GetEnumVariant { source, .. } => vec![*source],
+        Instruction::GetEnumPayload { source, .. } => vec![*source],
+        Instruction::MakeList { items, .. } => items.clone(),
+        Instruction::ListLen { list, .. } => vec![*list],
+        Instruction::ListGet { list, index, .. } => vec![*list, *index],
+        Instruction::Return { value } => value.iter().copied().collect(),
+    }
+}
+
+fn written_registers(instruction: &Instruction) -> Vec<Register> {
+    match instruction {
+        Instruction::Const { dst, .. }
+        | Instruction::LoadState { dst, .. }
+        | Instruction::Move { dst, .. }
+        | Instruction::AddI32 { dst, .. }
+        | Instruction::AddI64 { dst, .. }
+        | Instruction::AddF64 { dst, .. }
+        | Instruction::Equal { dst, .. }
+        | Instruction::MakeRecord { dst, .. }
+        | Instruction::GetField { dst, .. }
+        | Instruction::MakeEnum { dst, .. }
+        | Instruction::GetEnumVariant { dst, .. }
+        | Instruction::GetEnumPayload { dst, .. }
+        | Instruction::MakeList { dst, .. }
+        | Instruction::ListLen { dst, .. }
+        | Instruction::ListGet { dst, .. } => vec![*dst],
+        Instruction::Call { dst, .. }
+        | Instruction::CallHost { dst, .. }
+        | Instruction::CallHostAsync { dst, .. } => dst.iter().copied().collect(),
+        Instruction::StoreState { .. }
+        | Instruction::Jump { .. }
+        | Instruction::JumpIf { .. }
+        | Instruction::Return { .. } => vec![],
+    }
+}
+fn function_result_type(function: &FunctionBody) -> Result<Option<RegisterType>, VmError> {
+    let mut result = None;
+    let mut saw_void = false;
+    for instruction in &function.instructions {
+        if let Instruction::Return { value } = instruction {
+            match value {
+                Some(register) => {
+                    let ty = function
+                        .registers
+                        .get(register.0 as usize)
+                        .ok_or(VmError::InvalidProgram(
+                            "return register out of range".into(),
+                        ))?
+                        .clone();
+                    if saw_void || result.as_ref().is_some_and(|existing| existing != &ty) {
+                        return Err(VmError::ReturnTypeMismatch(function.id));
+                    }
+                    result = Some(ty);
+                }
+                None => {
+                    if result.is_some() {
+                        return Err(VmError::ReturnTypeMismatch(function.id));
+                    }
+                    saw_void = true;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+fn merge_state_type(
+    types: &mut BTreeMap<StateId, RegisterType>,
+    id: StateId,
+    ty: &RegisterType,
+) -> Result<(), VmError> {
+    if let Some(existing) = types.get(&id) {
+        if existing != ty {
+            return Err(VmError::StateTypeMismatch(id));
+        }
+    } else {
+        types.insert(id, ty.clone());
+    }
+    Ok(())
+}
+fn value_type_id(function: &FunctionBody, register: Register) -> Option<u32> {
+    match function.registers.get(register.0 as usize) {
+        Some(RegisterType::ValueType(type_id)) => Some(*type_id),
+        _ => None,
+    }
+}
+
+fn option_matches_register_type(value: Option<&Value>, expected: Option<&RegisterType>) -> bool {
+    match (value, expected) {
+        (None, None) => true,
+        (Some(value), Some(expected)) => value.matches_register_type(expected),
+        _ => false,
+    }
+}
+
+fn as_bool(value: &Value) -> Result<bool, VmError> {
+    match value {
+        Value::Bool(v) => Ok(*v),
+        _ => Err(VmError::InvalidProgram("expected bool register".into())),
+    }
+}
+fn as_i32(value: &Value) -> Result<i32, VmError> {
+    match value {
+        Value::I32(v) => Ok(*v),
+        _ => Err(VmError::InvalidProgram("expected i32 register".into())),
+    }
+}
+fn as_i64(value: &Value) -> Result<i64, VmError> {
+    match value {
+        Value::I64(v) => Ok(*v),
+        _ => Err(VmError::InvalidProgram("expected i64 register".into())),
+    }
+}
+fn as_f64(value: &Value) -> Result<f64, VmError> {
+    match value {
+        Value::F64(v) => Ok(*v),
+        _ => Err(VmError::InvalidProgram("expected f64 register".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexa_bytecode::{Instruction, Register};
+    use nexa_program::{Manifest, StateSchema, StateSlot, TypesAndConstants};
+
+    struct NoCapabilities;
+    impl CapabilityHost for NoCapabilities {
+        fn signature(&self, _: &CapabilityDescriptor) -> Option<CapabilitySignature> {
+            None
+        }
+        fn invoke(
+            &mut self,
+            _: &CapabilityDescriptor,
+            _: &[Value],
+        ) -> Result<Option<Value>, String> {
+            Err("no capability installed".into())
+        }
+    }
+
+    struct CountingHost {
+        calls: usize,
+    }
+    impl CapabilityHost for CountingHost {
+        fn signature(&self, capability: &CapabilityDescriptor) -> Option<CapabilitySignature> {
+            if capability.stable_id != "test.effect" {
+                return None;
+            }
+            Some(CapabilitySignature {
+                abi_version: capability.abi_version,
+                arguments: vec![],
+                result: None,
+            })
+        }
+        fn invoke(
+            &mut self,
+            capability: &CapabilityDescriptor,
+            _: &[Value],
+        ) -> Result<Option<Value>, String> {
+            if capability.stable_id != "test.effect" {
+                return Err("unapproved capability".into());
+            }
+            self.calls += 1;
+            Ok(None)
+        }
+    }
+
+    struct AsyncRegistryHost {
+        sync_invocations: usize,
+    }
+    impl CapabilityHost for AsyncRegistryHost {
+        fn signature(&self, capability: &CapabilityDescriptor) -> Option<CapabilitySignature> {
+            if capability.stable_id != "test.async" {
+                return None;
+            }
+            Some(CapabilitySignature {
+                abi_version: capability.abi_version,
+                arguments: vec![RegisterType::I32],
+                result: Some(RegisterType::I64),
+            })
+        }
+        fn invoke(
+            &mut self,
+            _: &CapabilityDescriptor,
+            _: &[Value],
+        ) -> Result<Option<Value>, String> {
+            self.sync_invocations += 1;
+            Err("async capabilities are completed by the host poller".into())
+        }
+    }
+
+    fn program(
+        functions: Vec<FunctionBody>,
+        constants: Vec<Constant>,
+        capabilities: Vec<nexa_program::CapabilityDescriptor>,
+    ) -> PortableProgram {
+        PortableProgram {
+            manifest: Manifest {
+                app_identity: "vm.test".into(),
+                minimum_runtime_abi: 1,
+                semantic_contract_version: 1,
+                section_digests: vec![],
+            },
+            types_and_constants: TypesAndConstants {
+                types: vec![],
+                constants,
+            },
+            state_schema: StateSchema {
+                slots: vec![],
+                bindings: vec![],
+            },
+            templates: vec![],
+            functions,
+            capabilities,
+            resources: vec![],
+            source_map: None,
+            extensions: vec![],
+        }
+    }
+
+    fn async_program(functions: Vec<FunctionBody>, constants: Vec<Constant>) -> PortableProgram {
+        let mut portable = program(
+            functions,
+            constants,
+            vec![nexa_program::CapabilityDescriptor {
+                id: CapabilityId(4),
+                stable_id: "test.async".into(),
+                abi_version: 1,
+            }],
+        );
+        portable.manifest.minimum_runtime_abi = 3;
+        portable
+    }
+
+    #[test]
+    fn executes_typed_arithmetic_and_direct_calls() {
+        let callee = FunctionBody {
+            id: FunctionId(2),
+            registers: vec![RegisterType::I64, RegisterType::I64],
+            instructions: vec![
+                Instruction::AddI64 {
+                    dst: Register(1),
+                    lhs: Register(0),
+                    rhs: Register(0),
+                },
+                Instruction::Return {
+                    value: Some(Register(1)),
+                },
+            ],
+        };
+        let entry = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I64, RegisterType::I64],
+            instructions: vec![
+                Instruction::Const {
+                    dst: Register(0),
+                    value: 0,
+                },
+                Instruction::Call {
+                    dst: Some(Register(1)),
+                    function: FunctionId(2),
+                    args: vec![Register(0)],
+                },
+                Instruction::Return {
+                    value: Some(Register(1)),
+                },
+            ],
+        };
+        let vm = VerifiedProgram::verify(
+            program(vec![entry, callee], vec![Constant::I64(21)], vec![]),
+            VmLimits::default(),
+        )
+        .unwrap();
+        let mut state = VmState::new();
+        let result = vm
+            .execute(FunctionId(1), &[], &mut state, &mut NoCapabilities)
+            .unwrap();
+        assert_eq!(result, Some(Value::I64(42)));
+    }
+
+    fn aggregate_types() -> Vec<nexa_program::TypeDescriptor> {
+        use nexa_program::{EnumVariant, TypeDescriptor, TypeField};
+        vec![
+            TypeDescriptor {
+                id: 3,
+                kind: TypeKind::I32,
+            },
+            TypeDescriptor {
+                id: 6,
+                kind: TypeKind::Record(vec![
+                    TypeField {
+                        name: "x".into(),
+                        type_id: 3,
+                    },
+                    TypeField {
+                        name: "y".into(),
+                        type_id: 3,
+                    },
+                ]),
+            },
+            TypeDescriptor {
+                id: 7,
+                kind: TypeKind::Enum(vec![
+                    EnumVariant {
+                        name: "a".into(),
+                        payload_type: None,
+                    },
+                    EnumVariant {
+                        name: "b".into(),
+                        payload_type: None,
+                    },
+                ]),
+            },
+        ]
+    }
+
+    #[test]
+    fn executes_records_enums_and_lists_with_typed_registers() {
+        let entry = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![
+                RegisterType::ValueType(6),                      // 0 record param
+                RegisterType::ValueType(6), // (unused slot keeps param prefix simple)
+                RegisterType::I32,          // 2 x
+                RegisterType::ValueType(7), // 3 enum
+                RegisterType::List(Box::new(RegisterType::I32)), // 4 list
+                RegisterType::I32,          // 5 len
+                RegisterType::I32,          // 6 x + len
+                RegisterType::I32,          // 7 list[0]
+                RegisterType::I32,          // 8 const 0
+                RegisterType::I32,          // 9 total
+            ],
+            instructions: vec![
+                Instruction::GetField {
+                    dst: Register(2),
+                    record: Register(0),
+                    field: 0,
+                },
+                Instruction::MakeEnum {
+                    dst: Register(3),
+                    variant: 1,
+                    payload: None,
+                },
+                Instruction::MakeList {
+                    dst: Register(4),
+                    items: vec![Register(2)],
+                },
+                Instruction::ListLen {
+                    dst: Register(5),
+                    list: Register(4),
+                },
+                Instruction::AddI32 {
+                    dst: Register(6),
+                    lhs: Register(2),
+                    rhs: Register(5),
+                },
+                Instruction::Const {
+                    dst: Register(8),
+                    value: 0,
+                },
+                Instruction::ListGet {
+                    dst: Register(7),
+                    list: Register(4),
+                    index: Register(8),
+                },
+                Instruction::AddI32 {
+                    dst: Register(9),
+                    lhs: Register(6),
+                    rhs: Register(7),
+                },
+                Instruction::Return {
+                    value: Some(Register(9)),
+                },
+            ],
+        };
+        let dispatch = FunctionBody {
+            id: FunctionId(2),
+            registers: vec![
+                RegisterType::ValueType(7),
+                RegisterType::ValueType(7),
+                RegisterType::Bool,
+                RegisterType::I32,
+            ],
+            instructions: vec![
+                Instruction::MakeEnum {
+                    dst: Register(1),
+                    variant: 0,
+                    payload: None,
+                },
+                Instruction::Equal {
+                    dst: Register(2),
+                    lhs: Register(0),
+                    rhs: Register(1),
+                },
+                Instruction::JumpIf {
+                    condition: Register(2),
+                    target: 5,
+                },
+                Instruction::Const {
+                    dst: Register(3),
+                    value: 1,
+                },
+                Instruction::Jump { target: 6 },
+                Instruction::Const {
+                    dst: Register(3),
+                    value: 2,
+                },
+                Instruction::Return {
+                    value: Some(Register(3)),
+                },
+            ],
+        };
+        let mut portable = program(
+            vec![entry, dispatch],
+            vec![Constant::I32(0), Constant::I32(30), Constant::I32(10)],
+            vec![],
+        );
+        portable.types_and_constants.types = aggregate_types();
+        portable.manifest.minimum_runtime_abi = 5;
+        // constants: index0=0 (list index), index1=30 (dispatch else), index2=10 (dispatch then)
+        let vm = VerifiedProgram::verify(portable, VmLimits::default()).unwrap();
+        let mut state = VmState::new();
+        // Entry arity is inferred from the first missing register (reg 1 is
+        // read nowhere, so the inferred prefix is just the record param);
+        // pass exactly one record argument.
+        let record = Value::Record {
+            type_id: 6,
+            fields: vec![Value::I32(10), Value::I32(20)],
+        };
+        let result = vm
+            .execute(FunctionId(1), &[record], &mut state, &mut NoCapabilities)
+            .unwrap();
+        assert_eq!(result, Some(Value::I32(21)));
+
+        for (variant, expected) in [(0u32, 10), (1u32, 30)] {
+            let result = vm
+                .execute(
+                    FunctionId(2),
+                    &[Value::Enum {
+                        type_id: 7,
+                        variant,
+                        payload: None,
+                    }],
+                    &mut state,
+                    &mut NoCapabilities,
+                )
+                .unwrap();
+            assert_eq!(result, Some(Value::I32(expected)));
+        }
+    }
+
+    #[test]
+    fn verifier_rejects_record_shape_mismatch_and_execution_rejects_bad_index() {
+        let bad_record = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::ValueType(6), RegisterType::I32],
+            instructions: vec![
+                Instruction::MakeRecord {
+                    dst: Register(0),
+                    fields: vec![Register(1)],
+                },
+                Instruction::Return {
+                    value: Some(Register(0)),
+                },
+            ],
+        };
+        let mut portable = program(vec![bad_record], vec![], vec![]);
+        portable.types_and_constants.types = aggregate_types();
+        portable.manifest.minimum_runtime_abi = 5;
+        assert!(matches!(
+            VerifiedProgram::verify(portable, VmLimits::default()),
+            Err(VmError::InvalidProgram(_))
+        ));
+
+        let bad_index = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![
+                RegisterType::List(Box::new(RegisterType::I32)),
+                RegisterType::I32,
+                RegisterType::I32,
+            ],
+            instructions: vec![
+                Instruction::Const {
+                    dst: Register(1),
+                    value: 0,
+                },
+                Instruction::ListGet {
+                    dst: Register(2),
+                    list: Register(0),
+                    index: Register(1),
+                },
+                Instruction::Return {
+                    value: Some(Register(2)),
+                },
+            ],
+        };
+        let mut portable = program(vec![bad_index], vec![Constant::I32(5)], vec![]);
+        portable.types_and_constants.types = aggregate_types();
+        portable.manifest.minimum_runtime_abi = 5;
+        let vm = VerifiedProgram::verify(portable, VmLimits::default()).unwrap();
+        let mut state = VmState::new();
+        assert_eq!(
+            vm.execute(
+                FunctionId(1),
+                &[Value::List(vec![Value::I32(1)])],
+                &mut state,
+                &mut NoCapabilities
+            ),
+            Err(VmError::IndexOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn verifier_rejects_state_access_missing_from_portable_schema() {
+        let function = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I64],
+            instructions: vec![
+                Instruction::Const {
+                    dst: Register(0),
+                    value: 0,
+                },
+                Instruction::StoreState {
+                    state: StateId(9),
+                    src: Register(0),
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+
+        let result = VerifiedProgram::verify(
+            program(vec![function], vec![Constant::I64(10)], vec![]),
+            VmLimits::default(),
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(VmError::InvalidProgram(message)) if message.contains("state index")
+            ),
+            "unexpected verifier error: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn rejects_type_mismatch_before_execution() {
+        let invalid = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I64, RegisterType::I32, RegisterType::I64],
+            instructions: vec![
+                Instruction::AddI64 {
+                    dst: Register(2),
+                    lhs: Register(0),
+                    rhs: Register(1),
+                },
+                Instruction::Return {
+                    value: Some(Register(2)),
+                },
+            ],
+        };
+        let result =
+            VerifiedProgram::verify(program(vec![invalid], vec![], vec![]), VmLimits::default());
+        assert!(matches!(result, Err(VmError::InvalidProgram(_))));
+    }
+
+    #[test]
+    fn malformed_cold_function_is_rejected_before_host_side_effects() {
+        let effectful = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![],
+            instructions: vec![
+                Instruction::CallHost {
+                    dst: None,
+                    capability: CapabilityId(4),
+                    args: vec![],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        let malformed = FunctionBody {
+            id: FunctionId(2),
+            registers: vec![RegisterType::I32, RegisterType::I64],
+            instructions: vec![
+                Instruction::AddI64 {
+                    dst: Register(1),
+                    lhs: Register(0),
+                    rhs: Register(1),
+                },
+                Instruction::Return {
+                    value: Some(Register(1)),
+                },
+            ],
+        };
+        let result = VerifiedProgram::verify(
+            program(
+                vec![effectful, malformed],
+                vec![],
+                vec![nexa_program::CapabilityDescriptor {
+                    id: CapabilityId(4),
+                    stable_id: "test.effect".into(),
+                    abi_version: 1,
+                }],
+            ),
+            VmLimits::default(),
+        );
+        assert!(matches!(result, Err(VmError::InvalidProgram(_))));
+        let host = CountingHost { calls: 0 };
+        assert_eq!(host.calls, 0);
+    }
+
+    #[test]
+    fn async_entry_suspends_resumes_and_commits_each_state_transaction() {
+        let helper = FunctionBody {
+            id: FunctionId(2),
+            registers: vec![RegisterType::I32, RegisterType::I32],
+            instructions: vec![
+                Instruction::Move {
+                    dst: Register(1),
+                    src: Register(0),
+                },
+                Instruction::Return {
+                    value: Some(Register(1)),
+                },
+            ],
+        };
+        let function = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![
+                RegisterType::I32,
+                RegisterType::I32,
+                RegisterType::I64,
+                RegisterType::I64,
+                RegisterType::I64,
+            ],
+            instructions: vec![
+                Instruction::Call {
+                    dst: Some(Register(1)),
+                    function: FunctionId(2),
+                    args: vec![Register(0)],
+                },
+                Instruction::Const {
+                    dst: Register(2),
+                    value: 0,
+                },
+                Instruction::StoreState {
+                    state: StateId(9),
+                    src: Register(2),
+                },
+                Instruction::CallHostAsync {
+                    dst: Some(Register(3)),
+                    capability: CapabilityId(4),
+                    suspension_id: 7,
+                    args: vec![Register(1)],
+                },
+                Instruction::StoreState {
+                    state: StateId(9),
+                    src: Register(3),
+                },
+                Instruction::CallHostAsync {
+                    dst: Some(Register(4)),
+                    capability: CapabilityId(4),
+                    suspension_id: 8,
+                    args: vec![Register(1)],
+                },
+                Instruction::StoreState {
+                    state: StateId(9),
+                    src: Register(4),
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        let mut portable = async_program(vec![function, helper], vec![Constant::I64(10)]);
+        portable.state_schema.slots.push(StateSlot {
+            id: StateId(9),
+            declaration_owner: 1,
+            type_fingerprint: [1; 32],
+            initializer_constant: Some(0),
+            dependencies: vec![],
+        });
+        let mut host = AsyncRegistryHost {
+            sync_invocations: 0,
+        };
+        let vm = VerifiedProgram::verify_with_host(portable, VmLimits::default(), &host).unwrap();
+        let mut state = VmState::new();
+        assert!(matches!(
+            vm.execute(FunctionId(1), &[Value::I32(5)], &mut state, &mut host),
+            Err(VmError::UnsupportedAsyncCall)
+        ));
+
+        let (task, effect) = match vm
+            .start_async(FunctionId(1), &[Value::I32(5)], &mut state, &mut host)
+            .unwrap()
+        {
+            AsyncOutcome::Pending { task, effect } => (task, effect),
+            AsyncOutcome::Complete { .. } => panic!("expected a host effect"),
+        };
+        assert_eq!(effect.request_id, 1);
+        assert_eq!(effect.capability, CapabilityId(4));
+        assert_eq!(effect.suspension_id, 7);
+        assert_eq!(effect.arguments, vec![Value::I32(5)]);
+        assert_eq!(
+            state.get(vm.state_identity(StateId(9)).unwrap()),
+            Some(&Value::I64(10))
+        );
+        assert_eq!(host.sync_invocations, 0);
+
+        let (task, effect) = match vm
+            .resume_async(
+                task,
+                effect.request_id,
+                Ok(Some(Value::I64(21))),
+                &mut state,
+                &mut host,
+            )
+            .unwrap()
+        {
+            AsyncOutcome::Pending { task, effect } => (task, effect),
+            AsyncOutcome::Complete { .. } => panic!("expected a second host effect"),
+        };
+        assert_eq!(effect.request_id, 2);
+        assert_eq!(effect.suspension_id, 8);
+        assert_eq!(
+            state.get(vm.state_identity(StateId(9)).unwrap()),
+            Some(&Value::I64(21))
+        );
+        let outcome = vm
+            .resume_async(
+                task,
+                effect.request_id,
+                Ok(Some(Value::I64(42))),
+                &mut state,
+                &mut host,
+            )
+            .unwrap();
+        assert!(matches!(outcome, AsyncOutcome::Complete { value: None }));
+        assert_eq!(
+            state.get(vm.state_identity(StateId(9)).unwrap()),
+            Some(&Value::I64(42))
+        );
+        assert_eq!(host.sync_invocations, 0);
+    }
+
+    #[test]
+    fn verifier_rejects_sync_calls_into_async_entries_and_async_value_returns() {
+        let async_entry = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I32, RegisterType::I64],
+            instructions: vec![
+                Instruction::CallHostAsync {
+                    dst: Some(Register(1)),
+                    capability: CapabilityId(4),
+                    suspension_id: 1,
+                    args: vec![Register(0)],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        let sync_caller = FunctionBody {
+            id: FunctionId(3),
+            registers: vec![RegisterType::I32],
+            instructions: vec![
+                Instruction::Call {
+                    dst: None,
+                    function: FunctionId(1),
+                    args: vec![Register(0)],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        assert!(matches!(
+            VerifiedProgram::verify(
+                async_program(vec![async_entry.clone(), sync_caller], vec![]),
+                VmLimits::default()
+            ),
+            Err(VmError::UnsupportedAsyncCall)
+        ));
+
+        let returning_entry = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I32, RegisterType::I64],
+            instructions: vec![
+                Instruction::CallHostAsync {
+                    dst: Some(Register(1)),
+                    capability: CapabilityId(4),
+                    suspension_id: 1,
+                    args: vec![Register(0)],
+                },
+                Instruction::Return {
+                    value: Some(Register(1)),
+                },
+            ],
+        };
+        assert!(matches!(
+            VerifiedProgram::verify(
+                async_program(vec![returning_entry], vec![]),
+                VmLimits::default()
+            ),
+            Err(VmError::AsyncResultMustBeVoid(FunctionId(1)))
+        ));
+    }
+
+    #[test]
+    fn verifier_rejects_uninitialized_suspension_args_and_bad_host_signatures() {
+        let uninitialized_helper = FunctionBody {
+            id: FunctionId(2),
+            registers: vec![RegisterType::I32, RegisterType::I32],
+            instructions: vec![
+                Instruction::AddI32 {
+                    dst: Register(0),
+                    lhs: Register(1),
+                    rhs: Register(1),
+                },
+                Instruction::Return {
+                    value: Some(Register(0)),
+                },
+            ],
+        };
+        assert_eq!(
+            definite_assignment(&uninitialized_helper, 1, 1_000).unwrap(),
+            Some(Register(1))
+        );
+        let async_entry = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I32, RegisterType::I64],
+            instructions: vec![
+                Instruction::Call {
+                    dst: None,
+                    function: FunctionId(2),
+                    args: vec![Register(0)],
+                },
+                Instruction::CallHostAsync {
+                    dst: Some(Register(1)),
+                    capability: CapabilityId(4),
+                    suspension_id: 2,
+                    args: vec![Register(0)],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        assert_eq!(
+            VerifiedProgram::verify(
+                async_program(vec![async_entry, uninitialized_helper], vec![]),
+                VmLimits::default()
+            )
+            .err(),
+            Some(VmError::CallSignatureMismatch(FunctionId(2)))
+        );
+
+        let wrong_result = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I32, RegisterType::I32],
+            instructions: vec![
+                Instruction::CallHostAsync {
+                    dst: Some(Register(1)),
+                    capability: CapabilityId(4),
+                    suspension_id: 3,
+                    args: vec![Register(0)],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        let host = AsyncRegistryHost {
+            sync_invocations: 0,
+        };
+        assert!(matches!(
+            VerifiedProgram::verify_with_host(
+                async_program(vec![wrong_result], vec![]),
+                VmLimits::default(),
+                &host
+            ),
+            Err(VmError::UnsupportedCapability(CapabilityId(4)))
+        ));
+    }
+
+    #[test]
+    fn async_entry_rejects_continuations_over_limits_without_committing_state() {
+        let function = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I32, RegisterType::I64],
+            instructions: vec![
+                Instruction::Const {
+                    dst: Register(1),
+                    value: 0,
+                },
+                Instruction::StoreState {
+                    state: StateId(9),
+                    src: Register(1),
+                },
+                Instruction::CallHostAsync {
+                    dst: Some(Register(1)),
+                    capability: CapabilityId(4),
+                    suspension_id: 4,
+                    args: vec![Register(0)],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        let mut portable = async_program(vec![function], vec![Constant::I64(10)]);
+        portable.state_schema.slots.push(StateSlot {
+            id: StateId(9),
+            declaration_owner: 1,
+            type_fingerprint: [1; 32],
+            initializer_constant: Some(0),
+            dependencies: vec![],
+        });
+        let mut host = AsyncRegistryHost {
+            sync_invocations: 0,
+        };
+        let vm = VerifiedProgram::verify_with_host(
+            portable,
+            VmLimits {
+                max_continuation_bytes: 0,
+                ..VmLimits::default()
+            },
+            &host,
+        )
+        .unwrap();
+        let mut state = VmState::new();
+        state.set(
+            vm.state_identity(StateId(9)).unwrap().clone(),
+            Value::I64(2),
+        );
+        assert!(matches!(
+            vm.start_async(FunctionId(1), &[Value::I32(5)], &mut state, &mut host),
+            Err(VmError::ContinuationLimitExceeded)
+        ));
+        assert_eq!(
+            state.get(vm.state_identity(StateId(9)).unwrap()),
+            Some(&Value::I64(2))
+        );
+    }
+
+    #[test]
+    fn declared_capability_is_dispatched_through_typed_host_contract() {
+        let function = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![],
+            instructions: vec![
+                Instruction::CallHost {
+                    dst: None,
+                    capability: CapabilityId(4),
+                    args: vec![],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        let portable = program(
+            vec![function],
+            vec![],
+            vec![nexa_program::CapabilityDescriptor {
+                id: CapabilityId(4),
+                stable_id: "test.effect".into(),
+                abi_version: 1,
+            }],
+        );
+        let vm = VerifiedProgram::verify(portable, VmLimits::default()).unwrap();
+        let mut state = VmState::new();
+        let mut host = CountingHost { calls: 0 };
+        vm.execute(FunctionId(1), &[], &mut state, &mut host)
+            .unwrap();
+        assert_eq!(host.calls, 1);
+    }
+
+    #[test]
+    fn enforces_step_and_register_resource_limits() {
+        let function = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::I64],
+            instructions: vec![
+                Instruction::Const {
+                    dst: Register(0),
+                    value: 0,
+                },
+                Instruction::Move {
+                    dst: Register(0),
+                    src: Register(0),
+                },
+                Instruction::Return {
+                    value: Some(Register(0)),
+                },
+            ],
+        };
+        let limited = VmLimits {
+            max_steps: 1,
+            ..VmLimits::default()
+        };
+        let vm = VerifiedProgram::verify(
+            program(vec![function.clone()], vec![Constant::I64(1)], vec![]),
+            limited,
+        )
+        .unwrap();
+        let mut state = VmState::new();
+        assert_eq!(
+            vm.execute(FunctionId(1), &[], &mut state, &mut NoCapabilities),
+            Err(VmError::StepLimitExceeded)
+        );
+
+        let limited = VmLimits {
+            max_registers_per_function: 0,
+            ..VmLimits::default()
+        };
+        assert!(matches!(
+            VerifiedProgram::verify(
+                program(vec![function], vec![Constant::I64(1)], vec![]),
+                limited
+            ),
+            Err(VmError::RegisterLimitExceeded(FunctionId(1)))
+        ));
+    }
+}

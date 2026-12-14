@@ -172,6 +172,16 @@ pub struct CoreApiDefinition {
     pub effect: ApiEffect,
     pub summary: &'static str,
     pub arguments: &'static [CoreApiArgument],
+    /// Host capability identity used by portable ABI 3 lowering. The numeric
+    /// bytecode-local ID is `stable_u32(stable_id)`; host effect flags remain
+    /// trusted registry metadata and are never emitted in bytecode.
+    pub portable_capability: Option<CoreCapability>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoreCapability {
+    pub stable_id: &'static str,
+    pub abi_version: u32,
 }
 
 const NO_VALUES: &[&str] = &[];
@@ -219,12 +229,30 @@ macro_rules! arg {
 }
 macro_rules! api {
     ($name:literal, $result:ident, $async:literal, $throws:literal, $effect:ident, $summary:literal, [$($arg:expr),* $(,)?]) => {
-        CoreApiDefinition { qualified_name: $name, receiver: None, result: ApiType::$result, asynchronous: $async, throwing: $throws, effect: ApiEffect::$effect, summary: $summary, arguments: &[$($arg),*] }
+        CoreApiDefinition { qualified_name: $name, receiver: None, result: ApiType::$result, asynchronous: $async, throwing: $throws, effect: ApiEffect::$effect, summary: $summary, arguments: &[$($arg),*], portable_capability: None }
     };
 }
 macro_rules! method {
     ($receiver:ident, $name:literal, $result:ident, $async:literal, $throws:literal, $effect:ident, $summary:literal, [$($arg:expr),* $(,)?]) => {
-        CoreApiDefinition { qualified_name: $name, receiver: Some(ApiType::$receiver), result: ApiType::$result, asynchronous: $async, throwing: $throws, effect: ApiEffect::$effect, summary: $summary, arguments: &[$($arg),*] }
+        CoreApiDefinition { qualified_name: $name, receiver: Some(ApiType::$receiver), result: ApiType::$result, asynchronous: $async, throwing: $throws, effect: ApiEffect::$effect, summary: $summary, arguments: &[$($arg),*], portable_capability: None }
+    };
+}
+macro_rules! capability_api {
+    ($name:literal, $result:ident, $async:literal, $throws:literal, $effect:ident, $summary:literal, $stable_id:literal, $abi_version:literal, [$($arg:expr),* $(,)?]) => {
+        CoreApiDefinition {
+            qualified_name: $name,
+            receiver: None,
+            result: ApiType::$result,
+            asynchronous: $async,
+            throwing: $throws,
+            effect: ApiEffect::$effect,
+            summary: $summary,
+            arguments: &[$($arg),*],
+            portable_capability: Some(CoreCapability {
+                stable_id: $stable_id,
+                abi_version: $abi_version,
+            }),
+        }
     };
 }
 
@@ -689,13 +717,15 @@ pub const CORE_APIS: &[CoreApiDefinition] = &[
         "Returns seconds elapsed from a monotonic reading.",
         [arg!("since", Int64)]
     ),
-    api!(
+    capability_api!(
         "Time.sleep",
         Void,
         true,
         false,
         TaskScheduling,
         "Suspends the current task for the requested duration.",
+        "nexa.core.time.sleep",
+        1,
         [arg!("milliseconds", Int64)]
     ),
     api!(

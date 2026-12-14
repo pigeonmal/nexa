@@ -392,6 +392,27 @@ const CONFIG_OPTIONS: &[ConfigOptionDoc] = &[
         default: |config| cell(&config.android_cronet_disk_cache_size_mb.to_string()),
     },
     ConfigOptionDoc {
+        section: "ota",
+        key: "channel",
+        ty: "`String`",
+        summary: "Lowercase OTA release channel shared by the host and signed bundles.",
+        default: |config| quote(&config.ota_channel),
+    },
+    ConfigOptionDoc {
+        section: "ota.trustedKeys.<keyID>",
+        key: "`publicKey`, `validFromSequence`, `revokedAtSequence`",
+        ty: "Ed25519 public key and `UInt64` sequence bounds",
+        summary: "Host-owned public verifier key. The key must be 32 bytes encoded as 64 hex characters; revocation is exclusive at the configured sequence.",
+        default: |_| unset(),
+    },
+    ConfigOptionDoc {
+        section: "ota.repository",
+        key: "`trustedRoot`, `metadataUrl`, `targetsUrl`, `targetName`",
+        ty: "host-owned TUF repository settings",
+        summary: "Opt-in signed update fetch. Requires host-owned `trustedKeys`; Nexa embeds the TUF root JSON in the signed app, accepts HTTPS or file URLs, verifies the target metadata and digest, then stages the candidate for the next launch.",
+        default: |_| unset(),
+    },
+    ConfigOptionDoc {
         section: "permissions",
         key: "<permission>",
         ty: "`String`",

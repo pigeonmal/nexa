@@ -4357,7 +4357,7 @@ internal fun NexaPagePagerPrimitive(
     }
     androidx.compose.runtime.LaunchedEffect(pagerState, pageCount, onProgress != null) {
         if (onProgress != null) {
-            kotlinx.coroutines.flow.snapshotFlow {
+            androidx.compose.runtime.snapshotFlow {
                 (pagerState.currentPage.toFloat() + pagerState.currentPageOffsetFraction)
                     .coerceIn(0f, (pageCount - 1).coerceAtLeast(0).toFloat())
             }.collect { progress.value?.invoke(it) }
@@ -9341,6 +9341,7 @@ mod tests {
             enums: vec![nexa_ir::EnumDecl {
                 name: "AppError".to_owned(),
                 cases: vec!["NotFound".to_owned(), "Unauthorized".to_owned()],
+                case_payloads: Vec::new(),
             }],
             structs: Vec::new(),
             functions: vec![
@@ -9440,6 +9441,7 @@ mod tests {
             enums: vec![nexa_ir::EnumDecl {
                 name: "AppError".to_owned(),
                 cases: vec!["NotFound".to_owned()],
+                case_payloads: Vec::new(),
             }],
             structs: Vec::new(),
             functions: Vec::new(),

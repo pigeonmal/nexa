@@ -1,5 +1,10 @@
 //! Versioned messages exchanged by Nexa's development server and native
 //! development runtimes. This protocol is not linked into release app hosts.
+//!
+//! Legacy clients omit `update_formats` and continue to receive Dev IR frames.
+//! Clients advertising `program_delta_v1` can receive the standalone NXPD v1
+//! `ProgramDelta` binary frame. The server rejects typed publication while a
+//! legacy client is connected to that platform.
 
 use nexa_dev_ir::DevDelta;
 use serde::{Deserialize, Serialize};
@@ -11,6 +16,7 @@ pub const PROTOCOL_VERSION: u16 = 17;
 
 /// Template token for native DevRuntime protocol schemas.
 pub const PROTOCOL_VERSION_TOKEN: &str = "__NEXA_PROTOCOL_VERSION__";
+pub const PROGRAM_DELTA_V1: &str = "program_delta_v1";
 
 /// Injects the canonical protocol version into a native runtime template.
 fn render_protocol_version(source: &str) -> String {
@@ -52,6 +58,13 @@ pub enum TargetPlatform {
     Android,
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateFormat {
+    DevIr,
+    ProgramDeltaV1,
+}
+
 /// Native host capabilities fingerprint exchanged during handshake and rebuild detection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeHostCapabilities {
@@ -78,6 +91,8 @@ pub enum ClientMessage {
         target: TargetPlatform,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<NativeHostCapabilities>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        update_formats: Vec<UpdateFormat>,
     },
     Acknowledge {
         revision: String,
@@ -109,6 +124,8 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dev_ir_format_version: Option<u16>,
         revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_format: Option<UpdateFormat>,
     },
     #[serde(skip)]
     FullModule {
@@ -118,6 +135,16 @@ pub enum ServerMessage {
     #[serde(skip)]
     Delta {
         delta: Box<DevDelta>,
+    },
+    #[serde(skip)]
+    ProgramDelta {
+        delta: Box<nexa_program::ProgramDelta>,
+    },
+    /// Full portable baseline for clients that explicitly negotiated
+    /// `program_delta_v1`. `program` is the canonical encoded `.nxb` payload.
+    PortableBaseline {
+        revision: u64,
+        program: Vec<u8>,
     },
     Diagnostics {
         diagnostics: Vec<Diagnostic>,

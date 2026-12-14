@@ -78,6 +78,7 @@ impl Parser {
         let mut has_dependencies = false;
         let mut ios = None;
         let mut android = None;
+        let mut ota = None;
         while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
             if self.word_is("app") {
                 if app.is_some() {
@@ -123,9 +124,14 @@ impl Parser {
                     return self.error_here("a config can declare only one `android` block");
                 }
                 android = Some(self.config_android_decl()?);
+            } else if self.word_is("ota") {
+                if ota.is_some() {
+                    return self.error_here("a config can declare only one `ota` block");
+                }
+                ota = Some(self.config_ota_decl()?);
             } else {
                 return self.error_here(
-                    "expected an `app`, `flavors`, `dependencies`, `assets`, `permissions`, `plugins`, `ios`, or `android` block in config",
+                    "expected an `app`, `flavors`, `dependencies`, `assets`, `permissions`, `plugins`, `ios`, `android`, or `ota` block in config",
                 );
             }
         }
@@ -143,8 +149,243 @@ impl Parser {
             plugins,
             ios,
             android,
+            ota,
             span,
         })
+    }
+
+    fn config_ota_decl(&mut self) -> Result<OtaConfig, CompileError> {
+        let (_, span) = self.ident()?;
+        self.expect(Kind::LBrace, "expected `{` after `ota`")?;
+        let mut channel = None;
+        let mut trusted_keys = None;
+        let mut repository = None;
+        while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
+            let (field, field_span) = self.ident()?;
+            match field.as_str() {
+                "channel" => {
+                    if channel.is_some() {
+                        return Err(CompileError::new(
+                            field_span,
+                            "OTA channel is declared more than once",
+                        ));
+                    }
+                    self.expect(Kind::Colon, "expected `:` after OTA channel")?;
+                    let value = self.config_string("OTA channel")?;
+                    if value.is_empty()
+                        || value.len() > 128
+                        || !value.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'-' | b'_' | b'.')
+                        })
+                    {
+                        return Err(CompileError::new(
+                            field_span,
+                            "OTA channel must be 1–128 lowercase ASCII letters, digits, `.`, `_`, or `-`",
+                        ));
+                    }
+                    channel = Some(value);
+                }
+                "trustedKeys" => {
+                    if trusted_keys.is_some() {
+                        return Err(CompileError::new(
+                            field_span,
+                            "OTA trustedKeys is declared more than once",
+                        ));
+                    }
+                    trusted_keys = Some(self.config_ota_trusted_keys_decl()?);
+                }
+                "repository" => {
+                    if repository.is_some() {
+                        return Err(CompileError::new(
+                            field_span,
+                            "OTA repository is declared more than once",
+                        ));
+                    }
+                    repository = Some(self.config_ota_repository_decl(field_span)?);
+                }
+                _ => {
+                    return Err(CompileError::new(
+                        field_span,
+                        format!("unknown OTA config field `{field}`"),
+                    ));
+                }
+            }
+            self.config_field_separator("OTA config")?;
+        }
+        self.expect(Kind::RBrace, "expected `}` to close config ota")?;
+        Ok(OtaConfig {
+            channel,
+            trusted_keys: trusted_keys.unwrap_or_default(),
+            repository,
+            span,
+        })
+    }
+
+    fn config_ota_repository_decl(
+        &mut self,
+        span: Span,
+    ) -> Result<OtaRepositoryConfig, CompileError> {
+        self.expect(Kind::LBrace, "expected `{` after OTA repository")?;
+        let mut trusted_root = None;
+        let mut metadata_url = None;
+        let mut targets_url = None;
+        let mut target_name = None;
+        while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
+            let (field, field_span) = self.ident()?;
+            let destination = match field.as_str() {
+                "trustedRoot" => &mut trusted_root,
+                "metadataUrl" => &mut metadata_url,
+                "targetsUrl" => &mut targets_url,
+                "targetName" => &mut target_name,
+                _ => {
+                    return Err(CompileError::new(
+                        field_span,
+                        format!("unknown OTA repository field `{field}`"),
+                    ));
+                }
+            };
+            if destination.is_some() {
+                return Err(CompileError::new(
+                    field_span,
+                    format!("OTA repository field `{field}` is declared more than once"),
+                ));
+            }
+            self.expect(Kind::Colon, "expected `:` after OTA repository field")?;
+            *destination = Some(self.config_string("OTA repository field")?);
+            self.config_field_separator("OTA repository")?;
+        }
+        self.expect(Kind::RBrace, "expected `}` to close OTA repository")?;
+        if trusted_root.is_none()
+            || metadata_url.is_none()
+            || targets_url.is_none()
+            || target_name.is_none()
+        {
+            return Err(CompileError::new(
+                span,
+                "OTA repository requires `trustedRoot`, `metadataUrl`, `targetsUrl`, and `targetName`",
+            ));
+        }
+        Ok(OtaRepositoryConfig {
+            trusted_root,
+            metadata_url,
+            targets_url,
+            target_name,
+            span,
+        })
+    }
+
+    fn config_ota_trusted_keys_decl(&mut self) -> Result<Vec<OtaTrustedKeyConfig>, CompileError> {
+        self.expect(Kind::LBrace, "expected `{` after `trustedKeys`")?;
+        let mut keys = Vec::new();
+        while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
+            let (id, span) = self.config_name("OTA trusted key")?;
+            if id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            {
+                return Err(CompileError::new(
+                    span,
+                    "OTA trusted key IDs must be 1–128 ASCII letters, digits, `.`, `_`, or `-`",
+                ));
+            }
+            if keys.iter().any(|key: &OtaTrustedKeyConfig| key.id == id) {
+                return Err(CompileError::new(
+                    span,
+                    format!("OTA trusted key `{id}` is declared more than once"),
+                ));
+            }
+            if keys.len() >= 256 {
+                return Err(CompileError::new(
+                    span,
+                    "at most 256 OTA trusted keys may be configured",
+                ));
+            }
+            self.expect(Kind::LBrace, "expected `{` after OTA trusted key ID")?;
+            let mut public_key = None;
+            let mut valid_from_sequence = None;
+            let mut revoked_at_sequence = None;
+            while !self.check(&Kind::RBrace) && !self.check(&Kind::Eof) {
+                let (field, field_span) = self.ident()?;
+                self.expect(Kind::Colon, "expected `:` after OTA trusted key field")?;
+                match field.as_str() {
+                    "publicKey" => {
+                        if public_key.is_some() {
+                            return Err(CompileError::new(
+                                field_span,
+                                "OTA publicKey is declared more than once",
+                            ));
+                        }
+                        let value = self.config_string("OTA publicKey")?;
+                        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        {
+                            return Err(CompileError::new(
+                                field_span,
+                                "OTA publicKey must be exactly 64 hexadecimal characters (a 32-byte Ed25519 public key)",
+                            ));
+                        }
+                        public_key = Some(value);
+                    }
+                    "validFromSequence" => {
+                        if valid_from_sequence.is_some() {
+                            return Err(CompileError::new(
+                                field_span,
+                                "OTA validFromSequence is declared more than once",
+                            ));
+                        }
+                        valid_from_sequence = Some(self.config_u64("OTA validFromSequence")?);
+                    }
+                    "revokedAtSequence" => {
+                        if revoked_at_sequence.is_some() {
+                            return Err(CompileError::new(
+                                field_span,
+                                "OTA revokedAtSequence is declared more than once",
+                            ));
+                        }
+                        revoked_at_sequence = Some(self.config_u64("OTA revokedAtSequence")?);
+                    }
+                    _ => {
+                        return Err(CompileError::new(
+                            field_span,
+                            format!("unknown OTA trusted key field `{field}`"),
+                        ));
+                    }
+                }
+                self.config_field_separator("OTA trusted key")?;
+            }
+            self.expect(Kind::RBrace, "expected `}` to close OTA trusted key")?;
+            let valid_from_sequence = valid_from_sequence.ok_or_else(|| {
+                CompileError::new(span, "OTA trusted key requires `validFromSequence`")
+            })?;
+            if valid_from_sequence == 0 {
+                return Err(CompileError::new(
+                    span,
+                    "OTA trusted key `validFromSequence` must be nonzero",
+                ));
+            }
+            if revoked_at_sequence.is_some_and(|sequence| sequence <= valid_from_sequence) {
+                return Err(CompileError::new(
+                    span,
+                    "OTA trusted key `revokedAtSequence` must be greater than `validFromSequence`",
+                ));
+            }
+            keys.push(OtaTrustedKeyConfig {
+                id,
+                public_key: public_key.ok_or_else(|| {
+                    CompileError::new(span, "OTA trusted key requires `publicKey`")
+                })?,
+                valid_from_sequence,
+                revoked_at_sequence,
+                span,
+            });
+            self.take(&Kind::Comma);
+            self.optional_semicolon();
+        }
+        self.expect(Kind::RBrace, "expected `}` to close OTA trustedKeys")?;
+        Ok(keys)
     }
 
     fn config_assets_decl(&mut self) -> Result<AssetsConfig, CompileError> {
@@ -637,6 +878,19 @@ impl Parser {
     }
 
     fn config_u32(&mut self, context: &str) -> Result<u32, CompileError> {
+        let token = self.advance().clone();
+        match token.kind {
+            Kind::Number(value) if !value.contains('.') => value.parse().map_err(|_| {
+                CompileError::new(token.span, format!("{context} must be a positive integer"))
+            }),
+            _ => Err(CompileError::new(
+                token.span,
+                format!("{context} must be a positive integer"),
+            )),
+        }
+    }
+
+    fn config_u64(&mut self, context: &str) -> Result<u64, CompileError> {
         let token = self.advance().clone();
         match token.kind {
             Kind::Number(value) if !value.contains('.') => value.parse().map_err(|_| {
@@ -4730,6 +4984,84 @@ mod tests {
             },
             target: catalog::ViewModifierTarget::AnyView,
         }];
+
+    #[test]
+    fn parser_reads_host_owned_ota_channel_and_trusted_keys() {
+        let config = crate::parse_config(
+            r#"config {
+                ota {
+                    channel: "beta-2",
+                    trustedKeys {
+                        "release-2026" {
+                            publicKey: "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+                            validFromSequence: 4,
+                            revokedAtSequence: 12
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("OTA host configuration parses");
+        let ota = config.ota.expect("OTA config");
+        assert_eq!(ota.channel.as_deref(), Some("beta-2"));
+        assert_eq!(ota.trusted_keys.len(), 1);
+        assert_eq!(ota.trusted_keys[0].id, "release-2026");
+        assert_eq!(ota.trusted_keys[0].valid_from_sequence, 4);
+        assert_eq!(ota.trusted_keys[0].revoked_at_sequence, Some(12));
+        assert_eq!(
+            ota.trusted_keys[0].public_key,
+            "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+        );
+    }
+
+    #[test]
+    fn parser_reads_host_owned_ota_tuf_repository() {
+        let config = crate::parse_config(
+            r#"config { ota { repository {
+                trustedRoot: "config/ota/root.json",
+                metadataUrl: "https://updates.example/metadata/",
+                targetsUrl: "https://updates.example/targets/",
+                targetName: "production/mobile.nxota"
+            } } }"#,
+        )
+        .expect("OTA repository config parses");
+        let repository = config
+            .ota
+            .expect("OTA config")
+            .repository
+            .expect("TUF repository");
+        assert_eq!(
+            repository.trusted_root.as_deref(),
+            Some("config/ota/root.json")
+        );
+        assert_eq!(
+            repository.metadata_url.as_deref(),
+            Some("https://updates.example/metadata/")
+        );
+        assert_eq!(
+            repository.targets_url.as_deref(),
+            Some("https://updates.example/targets/")
+        );
+        assert_eq!(
+            repository.target_name.as_deref(),
+            Some("production/mobile.nxota")
+        );
+    }
+
+    #[test]
+    fn parser_rejects_malformed_ota_trust_configuration() {
+        for source in [
+            r#"config { ota { channel: "Beta" } }"#,
+            r#"config { ota { trustedKeys { release { validFromSequence: 1 } } } }"#,
+            r#"config { ota { trustedKeys { release { publicKey: "00" validFromSequence: 1 } } } }"#,
+            r#"config { ota { trustedKeys { release { publicKey: "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c" validFromSequence: 0 } } } }"#,
+            r#"config { ota { trustedKeys { release { publicKey: "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c" validFromSequence: 4 revokedAtSequence: 4 } } } }"#,
+            r#"config { ota { repository { trustedRoot: "root.json" } } }"#,
+            r#"config { ota { repository { metadataUrl: "https://example.test/", metadataUrl: "https://example.test/" } } }"#,
+        ] {
+            assert!(crate::parse_config(source).is_err(), "accepted {source}");
+        }
+    }
 
     #[test]
     fn parser_accepts_custom_font_family_paths_and_weights_in_config() {

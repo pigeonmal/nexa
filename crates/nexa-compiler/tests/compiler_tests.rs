@@ -2118,7 +2118,8 @@ fn zero_thickness_divider_needs_no_native_layout_node() {
 
     let swift_dev = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
     let kotlin_dev = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(swift_dev.contains("guard thickness > 0 else { return AnyView(EmptyView()) }"));
+    assert!(swift_dev.contains("if thickness > 0 {"));
+    assert!(!swift_dev.contains("AnyView"));
     assert!(kotlin_dev.contains("if (thickness > 0.dp) {\n                NexaDividerPrimitive("));
 }
 
@@ -2190,10 +2191,8 @@ fn fixed_spacers_stay_fixed_in_ios_aot_and_devruntime() {
     assert!(kotlin.contains(".fillMaxWidth().height(4.dp)"));
 
     let ios_dev_renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    assert!(
-        ios_dev_renderer
-            .contains("return AnyView(Color.clear.frame(width: width, height: height))")
-    );
+    assert!(ios_dev_renderer.contains("Color.clear.frame(width: width, height: height)"));
+    assert!(!ios_dev_renderer.contains("AnyView"));
     assert!(ios_dev_renderer.contains("let widthDimension = nexaDevDimension(fields[\"width\"], store: store, locals: locals, scope: scope)"));
     let android_dev_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
     assert!(

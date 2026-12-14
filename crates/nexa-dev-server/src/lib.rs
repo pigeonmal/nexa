@@ -15,8 +15,8 @@ use std::{
 
 use nexa_dev_ir::DevProgram;
 use nexa_dev_protocol::{
-    ClientMessage, Diagnostic, EditorRequest, PROTOCOL_VERSION, ServerMessage, TargetPlatform,
-    decode_client, encode_program_frame, encode_server,
+    ClientMessage, Diagnostic, EditorRequest, PROGRAM_DELTA_V1, PROTOCOL_VERSION, ServerMessage,
+    TargetPlatform, UpdateFormat, decode_client, encode_program_frame, encode_server,
 };
 use tungstenite::{Message, WebSocket, accept};
 
@@ -29,6 +29,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 struct Client {
     target: TargetPlatform,
+    program_delta_v1: bool,
     sender: SyncSender<Arc<ClientUpdate>>,
 }
 
@@ -37,6 +38,7 @@ struct ClientUpdate {
     frame: Message,
     revision: Option<String>,
     is_delta: bool,
+    close_after_send: bool,
 }
 
 /// The latest typed program and the last measured snapshot size. Clients
@@ -44,6 +46,14 @@ struct ClientUpdate {
 struct PublishedModule {
     module: Arc<DevProgram>,
     full_frame_len: Option<usize>,
+}
+
+struct PortableBaseline {
+    revision: u64,
+    program: nexa_program::PortableProgram,
+    encoded: Vec<u8>,
+    declarations:
+        std::collections::BTreeMap<nexa_program::DeclarationId, nexa_program::Declaration>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +87,7 @@ struct SharedState {
     performance_overlay_enabled: bool,
     runtime_trace_enabled: bool,
     frame_fence_enabled: bool,
+    portable_baselines: HashMap<TargetPlatform, PortableBaseline>,
 }
 
 /// Owns a local development server and its ephemeral authorization token.
@@ -214,6 +225,221 @@ impl DevServer {
         self.publish_module_inner(target, module.into(), None)
     }
 
+    /// Publish a typed sequence-token delta to clients that negotiated
+    /// `program_delta_v1`. Rejects the update while any legacy client is
+    /// connected to this target, so no client silently misses a revision.
+    pub fn publish_program_delta(
+        &self,
+        target: TargetPlatform,
+        delta: nexa_program::ProgramDelta,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+        if !state.modules.contains_key(&target) {
+            return Err(format!("no dev session was started for {target:?}"));
+        }
+        if state
+            .clients
+            .values()
+            .any(|client| client.target == target && !client.program_delta_v1)
+        {
+            return Err(format!(
+                "cannot publish typed ProgramDelta to {target:?}: a connected client did not negotiate {PROGRAM_DELTA_V1}"
+            ));
+        }
+        if !state
+            .clients
+            .values()
+            .any(|client| client.target == target && client.program_delta_v1)
+        {
+            return Err(format!(
+                "cannot publish typed ProgramDelta to {target:?}: no connected client negotiated {PROGRAM_DELTA_V1}"
+            ));
+        }
+        let baseline = state.portable_baselines.get(&target).ok_or_else(|| {
+            format!(
+                "cannot publish typed ProgramDelta to {target:?}: no portable baseline is installed"
+            )
+        })?;
+        delta
+            .check_base(baseline.revision)
+            .map_err(|error| format!("cannot publish typed ProgramDelta: {error:?}"))?;
+        let candidate = delta
+            .apply_to(&baseline.program, baseline.revision, &baseline.declarations)
+            .map_err(|error| {
+                format!("cannot apply typed ProgramDelta to retained baseline: {error:?}")
+            })?;
+        let encoded = candidate
+            .program
+            .encode()
+            .map_err(|error| format!("cannot encode typed ProgramDelta candidate: {error}"))?;
+        nexa_dev_protocol::encode_program_frame(&ServerMessage::PortableBaseline {
+            revision: candidate.revision,
+            program: encoded.clone(),
+        })?;
+        delta
+            .encode()
+            .map_err(|error| format!("cannot encode typed ProgramDelta: {error}"))?;
+        let next = delta.next_revision;
+        broadcast(
+            &mut state,
+            Some(target),
+            ServerMessage::ProgramDelta {
+                delta: Box::new(delta),
+            },
+        )?;
+        state.portable_baselines.insert(
+            target,
+            PortableBaseline {
+                revision: next,
+                program: candidate.program,
+                encoded,
+                declarations: candidate.declarations,
+            },
+        );
+        Ok(())
+    }
+
+    /// Install or replace the last known good portable baseline for a target.
+    /// Sequence numbers are independent of Dev IR revisions. Connected typed
+    /// clients must reconnect to receive a changed full baseline.
+    pub fn publish_portable_baseline(
+        &self,
+        target: TargetPlatform,
+        revision: u64,
+        program: nexa_program::PortableProgram,
+        declarations: std::collections::BTreeMap<
+            nexa_program::DeclarationId,
+            nexa_program::Declaration,
+        >,
+    ) -> Result<(), String> {
+        program
+            .validate_declarations(&declarations)
+            .map_err(|error| format!("invalid portable baseline declarations: {error}"))?;
+        let encoded = program
+            .encode()
+            .map_err(|error| format!("cannot encode portable baseline: {error}"))?;
+        nexa_dev_protocol::encode_program_frame(&ServerMessage::PortableBaseline {
+            revision,
+            program: encoded.clone(),
+        })?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+        if !state.modules.contains_key(&target) {
+            return Err(format!("no dev session was started for {target:?}"));
+        }
+        if state
+            .clients
+            .values()
+            .any(|client| client.target == target && client.program_delta_v1)
+        {
+            return Err(format!(
+                "cannot replace portable baseline for {target:?} while typed clients are connected"
+            ));
+        }
+        state.portable_baselines.insert(
+            target,
+            PortableBaseline {
+                revision,
+                program,
+                encoded,
+                declarations,
+            },
+        );
+        Ok(())
+    }
+
+    /// Return whether a target currently has an opted-in typed portable host.
+    pub fn has_program_delta_client(&self, target: TargetPlatform) -> Result<bool, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+        Ok(state
+            .clients
+            .values()
+            .any(|client| client.target == target && client.program_delta_v1))
+    }
+
+    /// Return whether a valid portable baseline is retained for a target.
+    pub fn has_portable_baseline(&self, target: TargetPlatform) -> Result<bool, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+        Ok(state.portable_baselines.contains_key(&target))
+    }
+
+    /// Retain the newest Dev IR snapshot for a future legacy connection
+    /// without mixing a Dev IR frame into a typed client's update stream.
+    pub fn retain_dev_module_for_reconnect(
+        &self,
+        target: TargetPlatform,
+        module: impl Into<Arc<DevProgram>>,
+    ) -> Result<(), String> {
+        let module = module.into();
+        if module.protocol_version != nexa_dev_ir::DEV_IR_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported Dev IR format {}; this server supports {}",
+                module.protocol_version,
+                nexa_dev_ir::DEV_IR_FORMAT_VERSION
+            ));
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+        if !state.modules.contains_key(&target) {
+            return Err(format!("no dev session was started for {target:?}"));
+        }
+        state.modules.insert(
+            target,
+            PublishedModule {
+                module,
+                full_frame_len: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Notify and disconnect typed clients when a source change cannot be
+    /// represented by the portable delta contract. The retained Dev IR module
+    /// is managed separately so a later legacy host receives current source.
+    pub fn require_program_delta_rebuild(
+        &self,
+        target: TargetPlatform,
+        reason: impl Into<String>,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+        state.portable_baselines.remove(&target);
+        let update = encode_update(&ServerMessage::RebuildRequired {
+            reason: reason.into(),
+        })?;
+        let typed_ids = state
+            .clients
+            .iter()
+            .filter_map(|(id, client)| {
+                (client.target == target && client.program_delta_v1).then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        for id in typed_ids {
+            if let Some(client) = state.clients.remove(&id) {
+                // Removing the sender closes the channel after its queued
+                // RebuildRequired frame is delivered. A full queue still
+                // closes the connection, preventing mixed program state.
+                let _ = client.sender.try_send(Arc::clone(&update));
+            }
+        }
+        Ok(())
+    }
+
     /// Publish an update with the file-event and compilation timestamps used
     /// to correlate native acknowledgement and first-presented-frame metrics.
     pub fn publish_module_with_timing(
@@ -253,6 +479,19 @@ impl DevServer {
         if !state.modules.contains_key(&target) {
             return Err(format!("no dev session was started for {target:?}"));
         }
+        if state
+            .clients
+            .values()
+            .any(|client| client.target == target && client.program_delta_v1)
+        {
+            return Err(format!(
+                "cannot publish Dev IR to {target:?} while ProgramDeltaV1 clients are connected"
+            ));
+        }
+        // A Dev IR publication advances a separate revision stream. Drop any
+        // portable baseline so a later typed client cannot attach to stale
+        // bytecode after the source watcher has published newer IR.
+        state.portable_baselines.remove(&target);
         let has_client = state.clients.values().any(|client| client.target == target);
         if !has_client {
             state.modules.insert(
@@ -427,6 +666,7 @@ fn encode_snapshot(module: &DevProgram) -> Result<Arc<ClientUpdate>, String> {
         frame: Message::Binary(frame.into()),
         revision: Some(module.revision.clone()),
         is_delta: false,
+        close_after_send: false,
     }))
 }
 
@@ -434,6 +674,7 @@ fn encode_update(message: &ServerMessage) -> Result<Arc<ClientUpdate>, String> {
     let (revision, is_delta) = match message {
         ServerMessage::FullModule { revision, .. } => (Some(revision.clone()), false),
         ServerMessage::Delta { delta } => (Some(delta.revision.clone()), true),
+        ServerMessage::ProgramDelta { delta } => (Some(delta.next_revision.to_string()), true),
         _ => (None, false),
     };
     let frame = encode_frame(message)?;
@@ -441,6 +682,7 @@ fn encode_update(message: &ServerMessage) -> Result<Arc<ClientUpdate>, String> {
         frame,
         revision,
         is_delta,
+        close_after_send: matches!(message, ServerMessage::RebuildRequired { .. }),
     }))
 }
 
@@ -499,7 +741,7 @@ fn serve_client(
     };
 
     let handshake_deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let target = loop {
+    let (target, program_delta_v1) = loop {
         match websocket.read() {
             Ok(Message::Text(text)) => match decode_client(text.as_str()) {
                 Ok(ClientMessage::Hello {
@@ -507,6 +749,7 @@ fn serve_client(
                     dev_ir_format_version,
                     session_token: supplied_token,
                     target,
+                    update_formats,
                     ..
                 }) => {
                     let token_ok = token_matches(&session_token, &supplied_token);
@@ -519,7 +762,23 @@ fn serve_client(
                     let format_ok =
                         dev_ir_format_version == Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION);
                     if protocol_ok && format_ok {
-                        break target;
+                        let requested_program_delta =
+                            update_formats.contains(&UpdateFormat::ProgramDeltaV1);
+                        let baseline_available = state
+                            .lock()
+                            .ok()
+                            .is_some_and(|shared| shared.portable_baselines.contains_key(&target));
+                        if requested_program_delta && !baseline_available {
+                            let reason = format!(
+                                "No portable baseline is installed for {target:?}; rebuild the dev host."
+                            );
+                            let _ =
+                                send(&mut websocket, &ServerMessage::RebuildRequired { reason });
+                            let _ = websocket.flush();
+                            let _ = websocket.close(None);
+                            return;
+                        }
+                        break (target, requested_program_delta);
                     }
                     let reason = format!(
                         "Incompatible {target:?} dev runtime host (client protocol v{protocol_version}, Dev IR v{}; server requires protocol v{PROTOCOL_VERSION}, Dev IR v{}). Rebuild the dev host.",
@@ -577,46 +836,91 @@ fn serve_client(
     // A client that cannot consume this bounded queue reconnects and gets the
     // latest snapshot. Publishing never waits for a slow or suspended host.
     let (updates_tx, updates_rx) = mpsc::sync_channel::<Arc<ClientUpdate>>(8);
-    let (
-        module,
-        diagnostics,
-        performance_overlay_enabled,
-        runtime_trace_enabled,
-        frame_fence_enabled,
-    ) = {
+    let setup = {
         let Ok(mut shared) = state.lock() else {
             let _ = websocket.close(None);
             return;
         };
-        let Some(module) = shared
+        let rejection = if program_delta_v1 && !shared.portable_baselines.contains_key(&target) {
+            Some(format!(
+                "No portable baseline is installed for {target:?}; rebuild the dev host."
+            ))
+        } else if shared
+            .clients
+            .values()
+            .any(|client| client.target == target && client.program_delta_v1 != program_delta_v1)
+        {
+            Some(format!(
+                "Cannot mix Dev IR and ProgramDeltaV1 clients for {target:?}; stop the existing host before switching update formats."
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            Err(reason)
+        } else if let Some(module) = shared
             .modules
             .get(&target)
             .map(|published| published.module.clone())
-        else {
+        {
+            shared.clients.insert(
+                client_id,
+                Client {
+                    target,
+                    program_delta_v1,
+                    sender: updates_tx,
+                },
+            );
+            Ok(Some((
+                module,
+                if program_delta_v1 {
+                    shared
+                        .portable_baselines
+                        .get(&target)
+                        .map(|baseline| (baseline.revision, baseline.encoded.clone()))
+                } else {
+                    None
+                },
+                shared.diagnostics.get(&target).cloned().unwrap_or_default(),
+                shared.performance_overlay_enabled,
+                shared.runtime_trace_enabled,
+                shared.frame_fence_enabled,
+            )))
+        } else {
+            Ok(None)
+        }
+    };
+    let setup = match setup {
+        Ok(Some(setup)) => setup,
+        Ok(None) => {
             let _ = websocket.close(None);
             return;
-        };
-        shared.clients.insert(
-            client_id,
-            Client {
-                target,
-                sender: updates_tx,
-            },
-        );
-        (
-            module,
-            shared.diagnostics.get(&target).cloned().unwrap_or_default(),
-            shared.performance_overlay_enabled,
-            shared.runtime_trace_enabled,
-            shared.frame_fence_enabled,
-        )
+        }
+        Err(reason) => {
+            let _ = send(&mut websocket, &ServerMessage::RebuildRequired { reason });
+            let _ = websocket.flush();
+            let _ = websocket.close(None);
+            return;
+        }
     };
+    let (
+        module,
+        portable_baseline,
+        diagnostics,
+        performance_overlay_enabled,
+        runtime_trace_enabled,
+        frame_fence_enabled,
+    ) = setup;
 
-    let revision = module.revision.clone();
+    let revision = portable_baseline.as_ref().map_or_else(
+        || module.revision.clone(),
+        |(revision, _)| revision.to_string(),
+    );
     let welcome = ServerMessage::Welcome {
         protocol_version: PROTOCOL_VERSION,
         dev_ir_format_version: Some(nexa_dev_ir::DEV_IR_FORMAT_VERSION),
         revision: revision.clone(),
+        update_format: program_delta_v1.then_some(UpdateFormat::ProgramDeltaV1),
     };
     if send(&mut websocket, &welcome).is_err() {
         unregister(&state, client_id);
@@ -631,13 +935,27 @@ fn serve_client(
         unregister(&state, client_id);
         return;
     }
-    let Ok(initial) = encode_snapshot(&module) else {
-        unregister(&state, client_id);
-        return;
-    };
-    remember_snapshot_size(&state, target, &revision, initial.frame.len());
     let initial_sent_at = Instant::now();
-    if websocket.send(initial.frame.clone()).is_err() {
+    let initial_send = if let Some((portable_revision, program)) = portable_baseline {
+        send(
+            &mut websocket,
+            &ServerMessage::PortableBaseline {
+                revision: portable_revision,
+                program,
+            },
+        )
+        .map_err(|error| error.to_string())
+    } else {
+        let Ok(initial) = encode_snapshot(&module) else {
+            unregister(&state, client_id);
+            return;
+        };
+        remember_snapshot_size(&state, target, &revision, initial.frame.len());
+        websocket
+            .send(initial.frame.clone())
+            .map_err(|error| error.to_string())
+    };
+    if initial_send.is_err() {
         unregister(&state, client_id);
         return;
     }
@@ -702,6 +1020,9 @@ fn serve_client(
                         "Nexa {} dev runtime received module {revision}.",
                         target_name(target)
                     );
+                }
+                if update.close_after_send {
+                    break;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -782,6 +1103,26 @@ fn serve_client(
                     }
                 }
                 Ok(ClientMessage::RequestFullModule) => {
+                    if program_delta_v1 {
+                        let baseline = state.lock().ok().and_then(|shared| {
+                            shared
+                                .portable_baselines
+                                .get(&target)
+                                .map(|baseline| (baseline.revision, baseline.encoded.clone()))
+                        });
+                        let Some((revision, program)) = baseline else {
+                            break;
+                        };
+                        if send(
+                            &mut websocket,
+                            &ServerMessage::PortableBaseline { revision, program },
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let module = state.lock().ok().and_then(|shared| {
                         shared
                             .modules

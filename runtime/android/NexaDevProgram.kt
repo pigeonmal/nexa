@@ -1136,7 +1136,8 @@ internal fun compileNexaDevExpression(raw: Any?, slots: Map<String, Int> = empty
         NexaDevExprDispatchKind.IS_REGULAR_HEIGHT, NexaDevExprDispatchKind.IS_COMPACT_HEIGHT,
         NexaDevExprDispatchKind.SCREEN_WIDTH, NexaDevExprDispatchKind.SCREEN_HEIGHT,
         NexaDevExprDispatchKind.SYSTEM_INSET, NexaDevExprDispatchKind.NAVIGATION_CAN_GO_BACK,
-        NexaDevExprDispatchKind.NAVIGATION_PUSH_FOR_RESULT -> null
+        NexaDevExprDispatchKind.NAVIGATION_PUSH_FOR_RESULT,
+        NexaDevExprDispatchKind.CLOSURE -> null
     }
 }
 

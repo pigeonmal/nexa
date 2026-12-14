@@ -1,0 +1,23 @@
+[package]
+name = "nexa-updates"
+version = "0.3.2"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+sha2 = "=0.11.3"
+tough = { version = "=0.24.1", default-features = false, features = ["http"] }
+url = "=2.5.8"
+nexa-program = { path = "../nexa-program" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jiff = "=0.2.46"
+libc = "=0.2.189"
+
+[dev-dependencies]
+nexa-testkit = { path = "../nexa-testkit" }
+tokio = { version = "1", features = ["macros", "rt"] }
+tempfile = "3"
+

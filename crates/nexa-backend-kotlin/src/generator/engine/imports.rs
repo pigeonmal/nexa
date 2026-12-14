@@ -123,6 +123,7 @@ pub(crate) fn render(context: ImportContext<'_>) -> String {
     // initial app does not declare a picker.
     imports.add(uses_date_picker, "androidx.compose.runtime.getValue");
     imports.add(uses_date_picker, "androidx.compose.runtime.setValue");
+    imports.add(uses_date_picker, "androidx.compose.ui.layout.onSizeChanged");
     let uses_bottom_sheet =
         context.include_all_shared_primitives || context.features.uses_bottom_sheet;
     let uses_keyboard_aware =
@@ -307,7 +308,11 @@ pub(crate) fn render(context: ImportContext<'_>) -> String {
     crate::generator::components::accessibility::imports(context.features, &mut imports);
     crate::generator::components::adaptive_layout::imports(&context, &mut imports);
     crate::generator::components::assets::imports(context.features, &mut imports);
-    crate::generator::components::bottom_bar::imports(context.features, &mut imports);
+    crate::generator::components::bottom_bar::imports(
+        context.features,
+        context.include_all_shared_primitives,
+        &mut imports,
+    );
     crate::generator::components::content_unavailable::imports(context.features, &mut imports);
     crate::generator::components::conditional::imports(context.features, &mut imports);
     crate::generator::components::controls::imports(context.features, &mut imports);

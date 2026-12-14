@@ -153,8 +153,12 @@ pub(crate) fn render_link(
         return;
     }
     let route = route_value(scope.module, destination, arguments);
+    let guard_default =
+        nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationLink)
+            .effective_bool_default("guard")
+            .expect("NavigationLink contract must declare a boolean effective default for guard");
     let enabled = guard.map_or_else(
-        || "true".to_owned(),
+        || guard_default.to_string(),
         crate::generator::engine::expressions::property_bool_expression,
     );
     let on_click = match presentation {
@@ -217,8 +221,12 @@ pub(crate) fn render_toolbar_link(
         return;
     }
     let route = route_value(scope.module, destination, arguments);
+    let guard_default =
+        nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationLink)
+            .effective_bool_default("guard")
+            .expect("NavigationLink contract must declare a boolean effective default for guard");
     let enabled = guard.map_or_else(
-        || "true".to_owned(),
+        || guard_default.to_string(),
         crate::generator::engine::expressions::property_bool_expression,
     );
     out.line_at(

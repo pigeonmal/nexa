@@ -81,7 +81,9 @@ pub(crate) fn render_node_with_linear_parent(
                     .expect("ViewInsets primitive must come from its shared component contract");
                 out.line_at(
                     depth,
-                    format_args!("{primitive}({padding}, {margin}, scrollContent = {scroll_content}) {{"),
+                    format_args!(
+                        "{primitive}({padding}, {margin}, scrollContent = {scroll_content}) {{"
+                    ),
                 );
                 render_node(child, module, features, depth + 1, out);
                 out.line_at(depth, format_args!("}}"));
@@ -264,7 +266,9 @@ pub(crate) fn render_node_with_linear_parent(
             };
             let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::ContentUnavailable)
                 .kotlin_primitive
-                .expect("ContentUnavailable primitive must come from its shared component contract");
+                .expect(
+                    "ContentUnavailable primitive must come from its shared component contract",
+                );
             out.line_at(
                 depth,
                 format_args!(

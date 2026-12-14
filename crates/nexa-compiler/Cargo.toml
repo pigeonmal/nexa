@@ -11,6 +11,8 @@ nexa-syntax = { path = "../nexa-syntax" }
 nexa-plugin-idl = { path = "../nexa-plugin-idl" }
 nexa-plugin-compiler-api = { path = "../nexa-plugin-compiler-api" }
 nexa-icon-font = { path = "../nexa-icon-font" }
+nexa-bytecode = { path = "../nexa-bytecode" }
+nexa-program = { path = "../nexa-program" }
 serde_json = "1"
 regex = "1"
 
@@ -20,3 +22,5 @@ nexa-testkit = { path = "../nexa-testkit" }
 nexa-backend-swift = { path = "../nexa-backend-swift" }
 nexa-backend-kotlin = { path = "../nexa-backend-kotlin" }
 nexa-dev-ir = { path = "../nexa-dev-ir" }
+nexa-vm = { path = "../nexa-vm" }
+nexa-runtime-ffi = { path = "../nexa-runtime-ffi" }

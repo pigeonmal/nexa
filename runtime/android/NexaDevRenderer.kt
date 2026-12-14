@@ -375,6 +375,12 @@ private fun nexaDevBoolProperty(
     return null
 }
 
+/** Boolean effective default for a contract argument, sourced from the generated ComponentContract table. */
+private fun nexaDevEffectiveBoolDefault(tag: NexaDevNodeTag, argument: String): Boolean? =
+    NexaDevComponentContracts.forKind(tag).effectiveDefaults
+        .firstOrNull { it.argument == argument }
+        ?.let { (it.value as? NexaDevEffectiveDefaultValue.Boolean)?.value }
+
 
 internal object NexaDevFontRegistry {
     private val families = java.util.concurrent.ConcurrentHashMap<String, androidx.compose.ui.text.font.FontFamily>()
@@ -1698,6 +1704,8 @@ private fun NexaDevNodeContent(
         else -> when (componentContract.family) {
             NexaDevRenderFamily.TEXT ->
                 NexaDevRenderTextNode(wireName, fields, module, store, locals, scope, modifier)
+            NexaDevRenderFamily.GEOMETRY ->
+                NexaDevRenderTextNode(wireName, fields, module, store, locals, scope, modifier)
             NexaDevRenderFamily.CONTROL ->
                 NexaDevRenderControlNode(wireName, fields, module, store, locals, scope, modifier, buttonPresentation)
             NexaDevRenderFamily.LIST ->
@@ -1707,7 +1715,6 @@ private fun NexaDevNodeContent(
             NexaDevRenderFamily.LIFECYCLE -> Unit // Identity aliases and lifecycle metadata are consumed by their owners.
             NexaDevRenderFamily.STRUCTURAL,
             NexaDevRenderFamily.LAYOUT,
-            NexaDevRenderFamily.GEOMETRY,
             NexaDevRenderFamily.COLLECTION,
             NexaDevRenderFamily.PLUGIN -> error("Node $wireName was not handled by its native host scope")
         }
@@ -2125,8 +2132,8 @@ private fun NexaDevRenderControlNode(
 ) {
     when (kind) {
         NexaDevNodeKind.BUTTON -> {
-            val loading = nexaDevBoolProperty(fields.opt(NexaDevButtonProperty.LOADING), store, locals, scope) ?: false
-            val disabled = nexaDevBoolProperty(fields.opt(NexaDevButtonProperty.DISABLED), store, locals, scope) ?: false
+            val loading = nexaDevBoolProperty(fields.opt(NexaDevButtonProperty.LOADING), store, locals, scope) ?: nexaDevEffectiveBoolDefault(NexaDevNodeTag.BUTTON, NexaDevButtonProperty.LOADING) ?: false
+            val disabled = nexaDevBoolProperty(fields.opt(NexaDevButtonProperty.DISABLED), store, locals, scope) ?: nexaDevEffectiveBoolDefault(NexaDevNodeTag.BUTTON, NexaDevButtonProperty.DISABLED) ?: false
             val label = store.stringify(store.evaluatePresented(fields.opt(NexaDevButtonProperty.LABEL), locals, scope))
             val accessibilityLabel = fields.opt(NexaDevButtonProperty.ACCESSIBILITY_LABEL)
                 ?.takeUnless { it == JSONObject.NULL }
@@ -3500,7 +3507,7 @@ private fun NexaDevRenderNavigationNode(
             }
             val children = fields.optJSONArray("children") ?: JSONArray()
             val guard = fields.opt("guard")
-            val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: true
+            val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: nexaDevEffectiveBoolDefault(NexaDevNodeTag.NAVIGATION_LINK, "guard") ?: true
             val staticallyDisabled = (guard as? JSONObject)?.opt("Static") == false
             if (destination == null || staticallyDisabled) {
                 RenderChildren(children, module, store, locals, scope)
@@ -3812,12 +3819,14 @@ private fun NexaDevRenderPressableNode(
                     enabled = !disabled,
                     interactionSource = null,
                     indication = null,
+                    role = SemanticsRole.Button,
                     onClick = onTap,
                 )
             } else {
                 pressableModifier.combinedClickable(
                     enabled = !disabled,
                     interactionSource = null,
+                    role = SemanticsRole.Button,
                     onClick = onTap,
                     onLongClick = if (hasLongPress) {
                         {
@@ -3933,7 +3942,7 @@ private fun NexaDevRenderTextInputNode(
         val sourcePlaceholder = fields.optString("placeholder")
         val placeholder = sourcePlaceholder.takeIf(String::isNotEmpty)
             ?.let { store.localizedText(it, it) }
-        val initialFocus = store.evaluatePresented(fields.opt("focused"), locals, scope) as? Boolean ?: false
+        val initialFocus = store.evaluatePresented(fields.opt("focused"), locals, scope) as? Boolean ?: nexaDevEffectiveBoolDefault(NexaDevNodeTag.TEXT_INPUT, "focused") ?: false
         val componentRef = fields.opt("component_ref")
             ?.takeIf { it != JSONObject.NULL }
             ?.let { store.evaluatePresented(it, locals, scope) as? NexaTextInputRef }
@@ -5109,7 +5118,7 @@ internal fun RenderTabToolbarItems(
             }
             val linkChildren = fields.optJSONArray("children") ?: JSONArray()
             val guard = fields.opt("guard")
-            val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: true
+            val enabled = nexaDevBoolProperty(guard, store, locals, scope) ?: nexaDevEffectiveBoolDefault(NexaDevNodeTag.NAVIGATION_LINK, "guard") ?: true
             val staticallyDisabled = (guard as? JSONObject)?.opt("Static") == false
             if (destination == null || staticallyDisabled) {
                 RenderChildren(linkChildren, module, store, locals, scope)

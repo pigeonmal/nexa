@@ -132,6 +132,9 @@ sidecars, rendering behavior, and migration from the removed config tables.
 | `android` | `arch` | `String` or `Array<String>` | `—` | Requested Android ABIs. |
 | `android.cronet` | `provider` | `String` | `"play-services"` | `"play-services"` or `"embedded"` network provider. |
 | `android.cronet` | `diskCacheSizeMb` | `Int32` | `64` | Cronet disk cache size in MiB. |
+| `ota` | `channel` | `String` | `"production"` | Lowercase OTA release channel shared by the host and signed bundles. |
+| `ota.trustedKeys.<keyID>` | `publicKey`, `validFromSequence`, `revokedAtSequence` | Ed25519 public key and `UInt64` sequence bounds | `—` | Host-owned public verifier key. The key must be 32 bytes encoded as 64 hex characters; revocation is exclusive at the configured sequence. |
+| `ota.repository` | `trustedRoot`, `metadataUrl`, `targetsUrl`, `targetName` | host-owned TUF repository settings | `—` | Opt-in signed update fetch. Requires host-owned `trustedKeys`; Nexa embeds the TUF root JSON in the signed app, accepts HTTPS or file URLs, verifies the target metadata and digest, then stages the candidate for the next launch. |
 | `permissions` | `<permission>` | `String` | `—` | Declares a permission; the message supplies its iOS usage description, and Nexa adds the matching Android manifest permissions. |
 | `dependencies.<alias>` | `id`, `path` | strings | `—` | Local plugin package identity and path. |
 | `dependencies.<alias>` | `id`, `git`, `rev`, `package` | strings | `—` | Pinned Git plugin source and optional package subdirectory. `rev` is required with `git`. |

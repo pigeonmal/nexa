@@ -165,7 +165,8 @@ fn multi_step_patch_sequence_matches_each_full_module_revision() {
         apply_delta(&mut current_dev, &delta)
             .unwrap_or_else(|e| panic!("apply delta failed at step {}: {}", i + 1, e));
 
-        let accumulated_json = serde_json::to_value(&current_dev.module).expect("serialize installed module");
+        let accumulated_json =
+            serde_json::to_value(&current_dev.module).expect("serialize installed module");
         let expected_json = serde_json::to_value(&next_dev.module).expect("serialize next_dev");
         assert_eq!(
             accumulated_json,

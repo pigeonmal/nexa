@@ -209,10 +209,10 @@ enum NexaDevProgramFrame {
                     screenDeclarations: screenDeclarations,
                     expressionPrograms: expressionPrograms,
                     functionDeclarations: functionDeclarations,
-                    functionPrograms: functionPrograms,
                     resourceReplacements: resourceReplacements,
                     resourceRemovals: resourceRemovals,
                     functionBodies: functionBodies,
+                    functionPrograms: functionPrograms,
                     identities: identities,
                     startedAt: startedAt
                 ))

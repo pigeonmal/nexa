@@ -306,10 +306,13 @@ func devStatusBarColor(_ value: Any?, isDark: Bool) -> Color? {
     } else {
         return nil
     }
-    guard let red = payload["red"] as? Double,
-          let green = payload["green"] as? Double,
-          let blue = payload["blue"] as? Double,
-          let alpha = payload["alpha"] as? Double
+    func component(_ key: String) -> Double? {
+        (payload[key] as? NSNumber)?.doubleValue ?? (payload[key] as? Double)
+    }
+    guard let red = component("red"),
+          let green = component("green"),
+          let blue = component("blue"),
+          let alpha = component("alpha")
     else { return nil }
     return Color(.sRGB, red: red / 255, green: green / 255, blue: blue / 255, opacity: alpha / 255)
 }

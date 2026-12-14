@@ -49,6 +49,7 @@ CLI, framework crates, LSP, and VS Code extension share a version. Use `python3 
 
 Use the [verification table in AGENTS.md](../../../AGENTS.md#verification) to choose the scope of Cargo checks and tests. Add a native or performance check when the change affects what it measures.
 
-- For a change to native appearance, interaction, or accessibility, exercise the affected behavior in AOT and DevRuntime on the relevant targets. Compare both platforms for shared behavior using the [UI parity workflow](../nexa-ui-parity/SKILL.md).
+- For a change to native appearance, interaction, or accessibility, exercise the affected behavior in AOT and DevRuntime on the relevant targets. Use `argent-targets` for device setup and `argent-create-e2e` for repeatable flows; use Argent screen inspection and screenshot tools for visual checks when devices are available. Otherwise, compile both targets and note which device checks could not be run. Compare shared behavior using the [UI parity workflow](../nexa-ui-parity/SKILL.md).
 - For changes to hot reload behavior, use the relevant regression test. Use [`hot-reload-aot-parity.sh`](../../../tests/hot-reload-aot-parity.sh) when the changed behavior needs a comparison with AOT output.
 - For reload latency work, use [`hot-reload-latency.sh`](../../../tests/hot-reload-latency.sh) and report watcher, compile/publish, and native apply timings separately.
+- For performance investigations, use `argent-profiler` and compare measurements on the same path before and after the change.

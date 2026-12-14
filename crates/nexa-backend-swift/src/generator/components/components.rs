@@ -124,10 +124,7 @@ pub(crate) fn render_node(
             let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::Appearance)
                 .swift_primitive
                 .expect("Appearance primitive must come from its shared component contract");
-            out.line_at(
-                depth,
-                format_args!("{primitive}(mode: {mode}) {{"),
-            );
+            out.line_at(depth, format_args!("{primitive}(mode: {mode}) {{"));
             render_children(children, module, features, depth + 1, out);
             out.line_at(depth, format_args!("}}"));
         }
@@ -1358,11 +1355,13 @@ fn render_text_with_catalog(
         .swift_primitive
         .expect("Text primitive must come from its shared component contract");
     let primitive = if style.number_flow.is_some() {
-        "NexaNumberFlowPrimitive("
+        "NexaNumberFlowPrimitive(".to_owned()
     } else if style.reveal.is_some() {
-        "NexaTextRevealPrimitive("
+        "NexaTextRevealPrimitive(".to_owned()
     } else {
-        text_primitive
+        // The shared contract stores a type name, while code generation emits
+        // a Swift call expression.
+        format!("{text_primitive}(")
     };
     out.line_at(depth, format_args!("{primitive}"));
     if let Some(number_flow) = &style.number_flow {

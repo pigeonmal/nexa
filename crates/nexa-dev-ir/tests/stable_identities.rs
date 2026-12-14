@@ -11,7 +11,10 @@ fn has_app_body_replacement(delta: &nexa_dev_ir::DevDelta) -> bool {
     delta.replacements.iter().any(|replacement| {
         replacement.id.kind == nexa_dev_ir::DevDeclarationKind::AppBody
             && replacement.id.name == "app"
-            && matches!(&replacement.declaration, nexa_dev_ir::DevDeclaration::AppBody(_))
+            && matches!(
+                &replacement.declaration,
+                nexa_dev_ir::DevDeclaration::AppBody(_)
+            )
     })
 }
 
@@ -501,9 +504,11 @@ fn translation_edits_are_sent_as_patch_data_without_module_changes() {
             && resource.id.namespace == "fr"
             && resource.id.name == "Save"
     }));
-    assert!(patch.resource_removals.iter().any(|id| {
-        id.kind == nexa_dev_ir::DevResourceKind::Translation && id.name == "Remove"
-    }));
+    assert!(
+        patch.resource_removals.iter().any(|id| {
+            id.kind == nexa_dev_ir::DevResourceKind::Translation && id.name == "Remove"
+        })
+    );
     let mut installed = before.clone();
     nexa_dev_ir::apply_delta(&mut installed, &patch).expect("apply translation delta");
     assert_eq!(installed.translations, after.translations);
@@ -531,9 +536,11 @@ fn diff_hot_reloads_custom_component_renames_and_removals() {
         replacement.id.kind == nexa_dev_ir::DevDeclarationKind::Component
             && replacement.id.name == "ProductCard"
     }));
-    assert!(rename_patch.removals.iter().any(|id| {
-        id.kind == nexa_dev_ir::DevDeclarationKind::Component && id.name == "Card"
-    }));
+    assert!(
+        rename_patch.removals.iter().any(|id| {
+            id.kind == nexa_dev_ir::DevDeclarationKind::Component && id.name == "Card"
+        })
+    );
     assert!(has_app_body_replacement(&rename_patch));
 
     let mut removed_module = module(

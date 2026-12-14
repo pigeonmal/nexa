@@ -1,0 +1,477 @@
+import Combine
+import SwiftUI
+import NexaRuntimeFFI
+
+private let nexaPortableMaximumDeltaBytes = 32 * 1024 * 1024
+
+enum NexaPortableSessionFailure {
+    case runtime(NexaFfiStatus)
+    case invalidProgram
+    case noPendingLiveActivation
+}
+
+struct NexaPortableMountedProgram {
+    let app: NexaPortableAppProgram
+    let generation: UInt64
+    let stateRevision: UInt64
+    let bindings: NexaPortableBindingStore
+    let stateBindings: [UInt32: [NexaPortableBindingKey]]
+}
+
+struct NexaPortableRuntimeSessionState {
+    let mountedProgram: NexaPortableMountedProgram?
+    let failure: NexaPortableSessionFailure?
+}
+
+private struct NexaPortablePendingLiveActivation {
+    let lastKnownGoodRuntime: NexaPortableRuntime
+    let lastKnownGoodState: NexaPortableRuntimeSessionState
+}
+
+enum NexaPortableAsyncDispatchResult {
+    case empty
+    case resumed(taskCompleted: Bool)
+    case cancelled
+    case failed(NexaFfiStatus)
+}
+
+/// Connects a verified Rust runtime snapshot to the typed native renderer.
+/// Runtime calls and observable publication stay on MainActor, so a rendered
+/// tree and its binding projection are committed in one session-state update.
+@MainActor
+final class NexaPortableRuntimeSession: ObservableObject {
+    private var runtime: NexaPortableRuntime
+    private var pendingLiveActivation: NexaPortablePendingLiveActivation?
+    private var asyncTasks: Set<NexaPortableAsyncTaskToken> = []
+    private var hostSleepTasks: [NexaPortableAsyncTaskToken: Task<Void, Error>] = [:]
+    private var asyncEffectPump: Task<Void, Never>?
+    @Published private(set) var state: NexaPortableRuntimeSessionState
+
+    var hasPendingLiveActivation: Bool { pendingLiveActivation != nil }
+
+    init(runtime: NexaPortableRuntime) {
+        self.runtime = runtime
+        pendingLiveActivation = nil
+        state = NexaPortableRuntimeSessionState(mountedProgram: nil, failure: nil)
+        refresh()
+    }
+
+    /// Runs one verified VM action and refreshes the render tree and binding
+    /// values from one consistent program/state snapshot. A failed invocation
+    /// or decode leaves the last successfully published tree intact.
+    func dispatch(
+        functionID: UInt32,
+        mountedInstance: UInt64 = 0,
+        cancellationScope: UInt64 = 0
+    ) {
+        guard state.mountedProgram != nil else { return }
+        let owner = NexaPortableTaskOwner(
+            declarationOwner: mountedInstance == 0 ? UInt64(functionID) : mountedInstance,
+            mountedInstance: mountedInstance,
+            cancellationScope: cancellationScope
+        )
+        let (asyncStatus, start) = startAsync(
+            functionID: functionID,
+            arguments: [],
+            owner: owner
+        )
+        if asyncStatus == NEXA_FFI_OK {
+            guard let start else {
+                publishFailure(.runtime(NEXA_FFI_INVALID_TOKEN))
+                return
+            }
+            if start.task != nil { startAsyncEffectPumpIfNeeded() }
+            return
+        }
+        guard asyncStatus == NEXA_FFI_NOT_ASYNC else {
+            publishFailure(.runtime(asyncStatus))
+            return
+        }
+
+        let (status, _) = runtime.invoke(functionID: functionID)
+        guard status == NEXA_FFI_OK else {
+            publishFailure(.runtime(status))
+            return
+        }
+        _ = refresh()
+    }
+
+    /// Starts a typed asynchronous action on the same MainActor runtime used
+    /// by render/session mutation. Successful starts commit VM state, so the
+    /// observable render snapshot is refreshed before returning to the host.
+    func startAsync(
+        functionID: UInt32,
+        arguments: [NexaPortableAsyncValue],
+        owner: NexaPortableTaskOwner
+    ) -> (NexaFfiStatus, NexaPortableAsyncStart?) {
+        let (status, start) = runtime.startAsync(
+            functionID: functionID,
+            arguments: arguments,
+            owner: owner
+        )
+        guard status == NEXA_FFI_OK, let start else {
+            if status != NEXA_FFI_OK, status != NEXA_FFI_NOT_ASYNC {
+                publishFailure(.runtime(status))
+            }
+            return (status, start)
+        }
+        if let task = start.task { asyncTasks.insert(task) }
+        _ = refresh()
+        return (status, start)
+    }
+
+    private func startAsyncEffectPumpIfNeeded() {
+        guard asyncEffectPump == nil else { return }
+        asyncEffectPump = Task { [weak self] in
+            guard let self else { return }
+            await self.drainAsyncEffects()
+        }
+    }
+
+    private func drainAsyncEffects() async {
+        defer { asyncEffectPump = nil }
+        while !Task.isCancelled {
+            switch await serviceNextAsyncEffect() {
+            case .resumed, .cancelled:
+                continue
+            case .empty:
+                if !asyncTasks.isEmpty {
+                    // A suspended task without a queued host effect cannot
+                    // make progress; retire it instead of leaving the runtime
+                    // permanently busy and blocking future activation.
+                    _ = cancelAllAsyncTasks()
+                    publishFailure(.runtime(NEXA_FFI_INVALID_TOKEN))
+                }
+                return
+            case let .failed(status):
+                _ = cancelAllAsyncTasks()
+                publishFailure(.runtime(status))
+                return
+            }
+        }
+    }
+
+    /// Polls the native effect queue without leaving MainActor ownership of
+    /// the runtime handle. Effect execution itself belongs to the host.
+    func pollAsyncEffect() -> NexaPortableAsyncPollResult {
+        let result = runtime.pollAsyncEffect()
+        if case let .invalidRecord(cancelledTask?) = result {
+            asyncTasks.remove(cancelledTask)
+        }
+        return result
+    }
+
+    /// Services one queued built-in effect. The trusted Time.sleep operation
+    /// runs in a detached task, while poll/resume and VM state publication stay
+    /// serialized on MainActor. The session's central pump calls this after an
+    /// async entry starts and continues until the queue is empty.
+    func serviceNextAsyncEffect(
+        sleep: @escaping @Sendable (Int64) async throws -> Void = { milliseconds in
+            try await Task.sleep(nanoseconds: UInt64(milliseconds) * 1_000_000)
+        }
+    ) async -> NexaPortableAsyncDispatchResult {
+        switch pollAsyncEffect() {
+        case .empty:
+            return .empty
+        case let .failure(status):
+            return .failed(status)
+        case .invalidRecord:
+            return .failed(NEXA_FFI_INVALID_VALUE)
+        case let .effect(effect):
+            let grant = NexaPortableCapabilityGrant.timeSleep
+            guard effect.capabilityID == grant.capabilityID,
+                  effect.interruptible == grant.interruptible,
+                  effect.idempotent == grant.idempotent,
+                  effect.arguments.count == 1,
+                  case let .i64(milliseconds) = effect.arguments[0],
+                  milliseconds >= 0,
+                  UInt64(milliseconds) <= UInt64.max / 1_000_000 else {
+                let (status, _) = resumeAsync(effect: effect, completion: .failure(1))
+                return .failed(status == NEXA_FFI_VM_FAILURE ? status : NEXA_FFI_INVALID_VALUE)
+            }
+
+            let waitTask = Task.detached {
+                try await sleep(milliseconds)
+            }
+            let task = taskToken(for: effect.token)
+            hostSleepTasks[task] = waitTask
+            defer { hostSleepTasks.removeValue(forKey: task) }
+            do {
+                try await withTaskCancellationHandler {
+                    try await waitTask.value
+                } onCancel: {
+                    waitTask.cancel()
+                }
+            } catch {
+                // cancelAsync/cancelAllAsyncTasks may already have canceled
+                // both this sleeper and the VM task. Do not resume its now
+                // invalid effect token in that case.
+                if !asyncTasks.contains(task) { return .cancelled }
+                if Task.isCancelled || waitTask.isCancelled {
+                    let status = cancelAsync(task: task)
+                    return status == NEXA_FFI_OK ? .cancelled : .failed(status)
+                }
+                let (status, _) = resumeAsync(effect: effect, completion: .failure(1))
+                return .failed(status)
+            }
+
+            guard asyncTasks.contains(task) else { return .cancelled }
+            guard !Task.isCancelled else {
+                let status = cancelAsync(task: task)
+                return status == NEXA_FFI_OK ? .cancelled : .failed(status)
+            }
+            let (status, completed) = resumeAsync(effect: effect, completion: .void)
+            guard status == NEXA_FFI_OK, let completed else { return .failed(status) }
+            return .resumed(taskCompleted: completed)
+        }
+    }
+
+    /// Resumes one polled effect. State publication remains serialized with
+    /// normal rendering and binding updates on MainActor.
+    func resumeAsync(
+        effect: NexaPortableAsyncEffect,
+        completion: NexaPortableAsyncCompletion
+    ) -> (NexaFfiStatus, Bool?) {
+        let (status, completed) = runtime.resumeAsync(effect: effect, completion: completion)
+        if status == NEXA_FFI_OK {
+            if completed == true { asyncTasks.remove(taskToken(for: effect.token)) }
+            _ = refresh()
+        } else if status == NEXA_FFI_VM_FAILURE {
+            // The FFI consumes a delivered request when its VM continuation
+            // terminates with a host or execution failure.
+            asyncTasks.remove(taskToken(for: effect.token))
+            publishFailure(.runtime(status))
+        } else {
+            publishFailure(.runtime(status))
+        }
+        return (status, completed)
+    }
+
+    @discardableResult
+    func cancelAsync(task: NexaPortableAsyncTaskToken) -> NexaFfiStatus {
+        let status = runtime.cancelAsync(task: task)
+        if status == NEXA_FFI_OK {
+            asyncTasks.remove(task)
+            hostSleepTasks.removeValue(forKey: task)?.cancel()
+        } else {
+            publishFailure(.runtime(status))
+        }
+        return status
+    }
+
+    /// Cancels each continuation owned by this session before a host-driven
+    /// lifecycle transition. Failed cancellations stay tracked for a retry;
+    /// delivered host effects cannot be undone.
+    @discardableResult
+    func cancelAllAsyncTasks() -> Bool {
+        var allCancelled = true
+        var remaining = Set<NexaPortableAsyncTaskToken>()
+        for task in Array(asyncTasks) {
+            if cancelAsync(task: task) != NEXA_FFI_OK {
+                allCancelled = false
+                remaining.insert(task)
+            }
+        }
+        asyncTasks.formUnion(remaining)
+        return allCancelled
+    }
+
+    /// Re-decodes a consistent snapshot from the active runtime. This is also
+    /// the entry point a host can use after another accepted update path.
+    @discardableResult
+    func refresh() -> Bool {
+        switch runtime.decodedProgramSnapshot() {
+        case let .decoded(decoded):
+            let bindings = runtime.makeBindingStore()
+            bindings.replaceSnapshot(decoded.initialBindings)
+            state = NexaPortableRuntimeSessionState(
+                mountedProgram: NexaPortableMountedProgram(
+                    app: decoded.app,
+                    generation: decoded.generation,
+                    stateRevision: decoded.stateRevision,
+                    bindings: bindings,
+                    stateBindings: decoded.stateBindings
+                ),
+                failure: nil
+            )
+            return true
+        case let .runtimeFailure(status):
+            publishFailure(.runtime(status))
+            return false
+        case .invalidProgram:
+            publishFailure(.invalidProgram)
+            return false
+        }
+    }
+
+    /// Safely prepares and activates a live ProgramDelta candidate. Rust
+    /// verifies the delta and transfers compatible VM state into an isolated
+    /// runtime first. The native decoder and binding projection are then
+    /// prepared from that candidate. The active runtime and mounted snapshot
+    /// change only after every preparation step succeeds.
+    @discardableResult
+    func activateLive(delta: Data) -> Bool {
+        guard pendingLiveActivation == nil else { return false }
+        guard state.mountedProgram != nil else {
+            publishFailure(.invalidProgram)
+            return false
+        }
+        guard !delta.isEmpty, delta.count <= nexaPortableMaximumDeltaBytes else {
+            publishFailure(.runtime(NEXA_FFI_INVALID_COUNT))
+            return false
+        }
+        let (status, candidate) = runtime.fork(delta: delta)
+        guard status == NEXA_FFI_OK, let candidate else {
+            publishFailure(status == NEXA_FFI_OK ? .invalidProgram : .runtime(status))
+            return false
+        }
+
+        let decoded: NexaPortableDecodedProgram
+        switch candidate.decodedProgramSnapshot() {
+        case let .decoded(value):
+            decoded = value
+        case let .runtimeFailure(candidateStatus):
+            publishFailure(.runtime(candidateStatus))
+            return false
+        case .invalidProgram:
+            publishFailure(.invalidProgram)
+            return false
+        }
+
+        let (expectedGeneration, generationOverflow) = runtime.generation.addingReportingOverflow(1)
+        guard !generationOverflow,
+              decoded.generation == expectedGeneration,
+              decoded.stateRevision == 0 else {
+            publishFailure(.invalidProgram)
+            return false
+        }
+
+        let candidateBindings = candidate.makeBindingStore()
+        candidateBindings.replaceSnapshot(decoded.initialBindings)
+        let candidateMount = NexaPortableMountedProgram(
+            app: decoded.app,
+            generation: decoded.generation,
+            stateRevision: decoded.stateRevision,
+            bindings: candidateBindings,
+            stateBindings: decoded.stateBindings
+        )
+
+        // Retain the previous runtime and model as the last-known-good until
+        // the caller confirms candidate health or explicitly rolls it back.
+        let previousRuntime = runtime
+        pendingLiveActivation = NexaPortablePendingLiveActivation(
+            lastKnownGoodRuntime: previousRuntime,
+            lastKnownGoodState: state
+        )
+        runtime = candidate
+        state = NexaPortableRuntimeSessionState(
+            mountedProgram: candidateMount,
+            failure: nil
+        )
+        return true
+    }
+
+    /// Releases the in-memory last-known-good runtime after the host has
+    /// explicitly confirmed the active live candidate is healthy.
+    @discardableResult
+    func confirmLiveActivationHealthy() -> Bool {
+        guard pendingLiveActivation != nil else {
+            publishFailure(.noPendingLiveActivation)
+            return false
+        }
+        guard case nil = state.failure else { return false }
+        pendingLiveActivation = nil
+        return true
+    }
+
+    /// Restores the retained last-known-good runtime after fully decoding its
+    /// current snapshot. If restoration fails, the candidate stays active and
+    /// the pending rollback remains available for another attempt.
+    @discardableResult
+    func rollbackLiveActivation() -> Bool {
+        guard let pending = pendingLiveActivation else {
+            publishFailure(.noPendingLiveActivation)
+            return false
+        }
+
+        let lastKnownGood = pending.lastKnownGoodRuntime
+        let decoded: NexaPortableDecodedProgram
+        switch lastKnownGood.decodedProgramSnapshot() {
+        case let .decoded(value):
+            decoded = value
+        case let .runtimeFailure(status):
+            publishFailure(.runtime(status))
+            return false
+        case .invalidProgram:
+            publishFailure(.invalidProgram)
+            return false
+        }
+
+        guard let previousMount = pending.lastKnownGoodState.mountedProgram,
+              decoded.generation == previousMount.generation,
+              decoded.stateRevision == previousMount.stateRevision else {
+            publishFailure(.invalidProgram)
+            return false
+        }
+
+        let restoredBindings = lastKnownGood.makeBindingStore()
+        restoredBindings.replaceSnapshot(decoded.initialBindings)
+        let restoredMount = NexaPortableMountedProgram(
+            app: decoded.app,
+            generation: decoded.generation,
+            stateRevision: decoded.stateRevision,
+            bindings: restoredBindings,
+            stateBindings: decoded.stateBindings
+        )
+        let candidateRuntime = runtime
+        runtime = lastKnownGood
+        pendingLiveActivation = nil
+        state = NexaPortableRuntimeSessionState(
+            mountedProgram: restoredMount,
+            failure: nil
+        )
+        withExtendedLifetime(candidateRuntime) {}
+        return true
+    }
+
+    private func publishFailure(_ failure: NexaPortableSessionFailure) {
+        state = NexaPortableRuntimeSessionState(
+            mountedProgram: state.mountedProgram,
+            failure: failure
+        )
+    }
+
+    private func taskToken(for effect: NexaPortableAsyncEffectToken) -> NexaPortableAsyncTaskToken {
+        NexaPortableAsyncTaskToken(
+            runtimeInstance: effect.runtimeInstance,
+            generation: effect.generation,
+            taskID: effect.taskID
+        )
+    }
+}
+
+/// Mounts a runtime-backed portable program using the same typed renderer as
+/// the in-memory fixture host.
+struct NexaPortableRuntimeHost: View {
+    @ObservedObject var session: NexaPortableRuntimeSession
+    var onMounted: (() -> Void)? = nil
+
+    var body: some View {
+        if let mounted = session.state.mountedProgram {
+            NexaPortableAppHost(
+                program: mounted.app,
+                bindings: mounted.bindings,
+                dispatch: { functionID, mountedInstance, cancellationScope in
+                    session.dispatch(
+                        functionID: functionID,
+                        mountedInstance: mountedInstance,
+                        cancellationScope: cancellationScope
+                    )
+                }
+            )
+            .onAppear { onMounted?() }
+        } else {
+            NexaPortableNativePrimitives.text("Portable app unavailable.")
+        }
+    }
+}

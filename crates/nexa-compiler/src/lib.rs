@@ -1,5 +1,6 @@
 mod compile;
 mod optimize;
+mod portable;
 pub use optimize::OptimizationReport;
 mod project;
 mod semantic;
@@ -12,6 +13,12 @@ pub use compile::{
     compile_with_warnings_for_target,
 };
 pub use nexa_diagnostics::{CompileError, CompileWarning, Span, WarningCode};
+pub use portable::{
+    PortableCompilation, PortableCompileError, PortableImageResource, PortableUnsupportedConstruct,
+    compile_portable, compile_portable_with_declarations, lower_portable,
+    lower_portable_with_declarations, lower_portable_with_declarations_and_resources,
+    portable_image_resource_id,
+};
 
 /// Indexed declarations the incremental DevRuntime compiler proved unchanged
 /// from its previous successful compilation.

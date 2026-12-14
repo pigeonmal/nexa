@@ -14,8 +14,10 @@ use super::bridge_plan::{
 
 pub(super) fn swift(plugins: &[(String, PluginIdl)]) -> Result<String, String> {
     let mut out = String::from(
-        "import Foundation\nimport SwiftUI\n\ninternal struct NexaDevPluginFailure: Error, @unchecked Sendable {\n    let namespace: String\n    let errorType: String\n    let variant: String\n    let payload: [String: Any]\n    var sourceFile: String? = nil\n    var sourceLine: Int? = nil\n    var sourceColumn: Int? = nil\n}\n\n@MainActor\ninternal enum NexaDevPluginBridge {\n    static func construct(namespace: String, name: String, arguments: [Any]) -> (Bool, Any) {\n        switch (namespace, name) {\n",
+        "import Foundation\nimport SwiftUI\n\ninternal struct NexaDevPluginFailure: Error, @unchecked Sendable {\n    let namespace: String\n    let errorType: String\n    let variant: String\n    let payload: [String: Any]\n    var sourceFile: String? = nil\n    var sourceLine: Int? = nil\n    var sourceColumn: Int? = nil\n}\n\n",
     );
+    render_swift_component_view_enum(&mut out, plugins)?;
+    out.push_str("@MainActor\ninternal enum NexaDevPluginBridge {\n    static func construct(namespace: String, name: String, arguments: [Any]) -> (Bool, Any) {\n        switch (namespace, name) {\n");
     for (namespace, contract) in plugins {
         let plan = BridgePlan::validate_swift_contract(contract)?;
         for interface in plan
@@ -672,7 +674,8 @@ fn render_swift_components(
     out: &mut String,
     plugins: &[(String, PluginIdl)],
 ) -> Result<(), String> {
-    out.push_str("    static func renderComponent(namespace: String, name: String, arguments: [String: Any], events: [String: ([Any]) -> Void], componentRef: Any?, content: AnyView) -> AnyView? {\n        switch (namespace, name) {\n");
+    out.push_str("    static func renderComponent<Content: View>(namespace: String, name: String, arguments: [String: Any], events: [String: ([Any]) -> Void], componentRef: Any?, content: Content) -> NexaDevPluginRenderedComponent<Content> {\n        switch (namespace, name) {\n");
+    let mut case_index = 0usize;
     for (namespace, contract) in plugins {
         let plan = BridgePlan::validate_swift_contract(contract)?;
         for interface in plan
@@ -709,7 +712,7 @@ fn render_swift_components(
                         &property.ty,
                         &format!("nexaRaw_{}", property.name),
                         &format!("nexaDecoded_{}", property.name),
-                        "return nil",
+                        "return .unsupported",
                         namespace,
                         "                ",
                     )?;
@@ -724,7 +727,7 @@ fn render_swift_components(
                         &property.ty,
                         &raw,
                         &format!("nexaArg_{}", property.name),
-                        "return nil",
+                        "return .unsupported",
                         namespace,
                         "            ",
                     )?;
@@ -779,13 +782,62 @@ fn render_swift_components(
                 call_arguments.push("content: { content }".to_owned());
             }
             out.push_str(&format!(
-                "            return AnyView({}({}))\n",
+                "            return .component{case_index}({}({}))\n",
                 interface.name,
                 call_arguments.join(", ")
             ));
+            case_index += 1;
         }
     }
-    out.push_str("        default: return nil\n        }\n    }\n\n");
+    out.push_str("        default: return .unsupported\n        }\n    }\n\n");
+    Ok(())
+}
+
+fn render_swift_component_view_enum(
+    out: &mut String,
+    plugins: &[(String, PluginIdl)],
+) -> Result<(), String> {
+    let mut components = Vec::new();
+    for (namespace, contract) in plugins {
+        let plan = BridgePlan::validate_swift_contract(contract)?;
+        for interface in plan
+            .interfaces
+            .iter()
+            .filter(|interface| interface.kind == InterfaceKind::NativeComponent)
+        {
+            if !interface
+                .properties
+                .iter()
+                .all(|property| supported_runtime_value_type(&plan, &property.ty))
+                || !interface.events.iter().all(|event| {
+                    event.return_type.is_none()
+                        && event
+                            .parameters
+                            .iter()
+                            .all(|parameter| supported_runtime_value_type(&plan, &parameter.ty))
+                })
+            {
+                continue;
+            }
+            components.push((namespace, interface.clone()));
+        }
+    }
+    out.push_str("internal enum NexaDevPluginRenderedComponent<Content: View>: View {\n    case unsupported\n");
+    for (index, (_, interface)) in components.iter().enumerate() {
+        let view_type = if interface.has_content_slot {
+            format!("{}<Content>", interface.name)
+        } else {
+            interface.name.clone()
+        };
+        out.push_str(&format!("    case component{index}({view_type})\n"));
+    }
+    out.push_str("\n    @ViewBuilder var body: some View {\n        switch self {\n        case .unsupported: EmptyView()\n");
+    for (index, _) in components.iter().enumerate() {
+        out.push_str(&format!(
+            "        case .component{index}(let component): component\n"
+        ));
+    }
+    out.push_str("        }\n    }\n}\n\n");
     Ok(())
 }
 
@@ -3717,6 +3769,37 @@ mod tests {
 
     use super::{kotlin, swift};
     use nexa_plugin_idl::PluginIdl;
+
+    #[test]
+    fn swift_dev_bridge_keeps_plugin_component_views_concrete() {
+        let plugin = nexa_plugin_idl::parse(
+            r#"
+            native component Badge {
+                prop title: String
+            }
+            native component Container {
+                content
+                prop title: String
+            }
+            "#,
+        )
+        .expect("parse component plugin");
+        let generated = swift(&[("Widgets".to_owned(), plugin)]).expect("render Swift bridge");
+        assert!(
+            generated.contains("internal enum NexaDevPluginRenderedComponent<Content: View>: View")
+        );
+        assert!(generated.contains("case component0(Badge)"));
+        assert!(generated.contains("case component1(Container<Content>)"));
+        assert!(generated.contains("static func renderComponent<Content: View>"));
+        assert!(generated.contains("return .component0(Badge(title: nexaArg_title))"));
+        assert!(
+            generated.contains(
+                "return .component1(Container(title: nexaArg_title, content: { content }))"
+            )
+        );
+        assert!(!generated.contains("return AnyView(Badge("));
+        assert!(!generated.contains("content: AnyView) -> AnyView?"));
+    }
 
     fn fast_math() -> Vec<(String, PluginIdl)> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

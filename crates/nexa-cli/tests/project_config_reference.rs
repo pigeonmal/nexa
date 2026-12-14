@@ -65,6 +65,8 @@ fn published_defaults_state_the_resolved_values() {
         "| `android` | `targetSdk` | `Int32` | `36` |",
         "| `android.cronet` | `diskCacheSizeMb` | `Int32` | `64` |",
         "| `android.cronet` | `provider` | `String` | `\"play-services\"` |",
+        "| `ota` | `channel` | `String` | `\"production\"` |",
+        "| `ota.repository` | `trustedRoot`, `metadataUrl`, `targetsUrl`, `targetName` |",
     ] {
         assert!(
             rendered.contains(expected),

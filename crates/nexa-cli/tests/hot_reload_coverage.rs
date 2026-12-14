@@ -155,6 +155,9 @@ fn ios_screen_scoped_hot_reload_renders_the_latest_screen_body() {
         .expect("read iOS DevRuntime renderer");
     let state = fs::read_to_string(root.join("../../runtime/ios/NexaDevState.swift"))
         .expect("read iOS DevRuntime state store");
+    let program_frame =
+        fs::read_to_string(root.join("../../runtime/ios/NexaDevProgramFrame.swift"))
+            .expect("read iOS DevRuntime program frame compiler");
 
     let node_list = swift
         .split_once("struct NexaDevNodeList: View {")
@@ -174,7 +177,9 @@ fn ios_screen_scoped_hot_reload_renders_the_latest_screen_body() {
     assert!(state.contains("invalidateScreenScopes(named: name)"));
     assert!(state.contains("screenDeclarationsByName[name]"));
     assert!(!state.contains("screens.first(where: { $0[\"name\"] as? String == name })"));
-    assert!(swift.contains("compileSourceLocatedExpressions(Array(screenDeclarations.values))"));
+    assert!(
+        program_frame.contains("compileSourceLocatedExpressions(Array(screenDeclarations.values))")
+    );
 }
 
 #[test]
@@ -499,7 +504,7 @@ fn dev_runtime_installs_declarations_without_temporary_pair_collections() {
         .expect("read Android DevRuntime state store");
 
     let swift_full_install = swift_state
-        .split_once("func install(module: [String: Any], identities: [[String: Any]]? = nil) {")
+        .split_once("func install(")
         .expect("find iOS module installation")
         .1
         .split_once("func pushNavigation(")
@@ -519,7 +524,7 @@ fn dev_runtime_installs_declarations_without_temporary_pair_collections() {
     );
 
     let kotlin_full_install = kotlin_state
-        .split_once("fun install(next: JSONObject, identities: JSONArray? = null) {")
+        .split_once("fun install(")
         .expect("find Android module installation")
         .1
         .split_once("fun hotRestart() {")
@@ -703,14 +708,6 @@ fn android_dev_node_dispatch_is_split_into_art_jittable_composable_families() {
     }
 }
 
-fn is_semantically_probed_plugin_variant(enum_name: &str, variant_name: &str) -> bool {
-    matches!(
-        (enum_name, variant_name),
-        ("Node", "NativeComponentCall")
-            | ("Action", "NativePropertyAssign" | "NativeEventSubscribe")
-    )
-}
-
 fn fixture() -> (PathBuf, Value) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture_path = root.join("tests/fixtures/hot_reload_coverage.json");
@@ -751,8 +748,8 @@ fn omitted_progress_survives_dev_ir_and_uses_native_indeterminate_primitives() {
         .expect("read Android DevRuntime renderer");
     let swift_progress = section(
         &swift_runtime,
-        "case \"ProgressBar\":",
-        "case \"ProgressRing\":",
+        "private func renderProgressBar(",
+        "private func renderProgressRing(",
     );
     let kotlin_progress = section(
         &kotlin_runtime,
@@ -1884,7 +1881,7 @@ fn ios_dev_runtime_keeps_bottom_sheets_out_of_layout_spacing() {
         .expect("read iOS DevRuntime renderer");
     let layout = section(
         &renderer,
-        "case \"Layout\":",
+        "private func renderNodeContent(",
         "case \"ContentUnavailable\":",
     );
 
@@ -2310,7 +2307,8 @@ fn android_aot_and_dev_runtime_share_refresh_control_layout() {
     let dev_renderer = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android DevRuntime renderer");
 
-    assert!(refresh_generator.contains("NexaRefreshControlPrimitive("));
+    assert!(refresh_generator.contains("component_contract(NodeKind::RefreshControl)"));
+    assert!(refresh_generator.contains("format!(\"{primitive}(\\n\")"));
     assert!(primitives.contains("internal fun NexaRefreshControlPrimitive("));
     assert!(dev_renderer.contains("NexaRefreshControlPrimitive("));
     assert!(dev_renderer.contains("scrollContent = !nexaDevContainsScrollable(children)"));
@@ -3061,12 +3059,19 @@ fn aot_and_dev_renderers_call_the_same_native_component_primitives() {
             "Android DevRuntime omitted {primitive}"
         );
     }
-    assert!(kotlin.contains("NexaPageIndicatorRow("));
-    assert!(kotlin_runtime.contains("NexaPageIndicatorRow("));
-    assert!(kotlin.contains("pageProgress = { ("));
-    assert!(kotlin.contains("currentPageOffsetFraction"));
-    assert!(kotlin_runtime.contains("pageProgress = {"));
-    assert!(kotlin_runtime.contains("currentPageOffsetFraction"));
+    assert!(kotlin.contains("NexaPagePagerPrimitive("));
+    assert!(kotlin_runtime.contains("NexaPagePagerPrimitive("));
+    let kotlin_primitives =
+        fs::read_to_string(root.join("../../crates/nexa-backend-kotlin/src/generator/mod.rs"))
+            .expect("read Android shared pager primitive");
+    let pager_primitive = section(
+        &kotlin_primitives,
+        "// nexa-codegen: NexaPagePagerPrimitive",
+        "const NEXA_APP_BOTTOM_BAR_PRIMITIVE",
+    );
+    assert!(pager_primitive.contains("NexaPageIndicatorRow("));
+    assert!(pager_primitive.contains("pageProgress = {"));
+    assert!(pager_primitive.contains("currentPageOffsetFraction"));
     for output in [&kotlin, &kotlin_runtime] {
         assert!(
             output.contains("NexaNavigationSplitViewPrimitive("),
@@ -3620,6 +3625,8 @@ fn dev_runtime_roots_preserve_aot_layout_background_and_binding_updates() {
     let (root, _) = fixture();
     let swift_root = fs::read_to_string(root.join("../../runtime/ios/NexaDevRuntime.swift"))
         .expect("read iOS dev root");
+    let swift_renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
+        .expect("read iOS dev renderer");
     let swift_state = fs::read_to_string(root.join("../../runtime/ios/NexaDevState.swift"))
         .expect("read iOS dev state store");
     let kotlin_root = fs::read_to_string(root.join("../../runtime/android/NexaDevRuntime.kt"))
@@ -3627,14 +3634,11 @@ fn dev_runtime_roots_preserve_aot_layout_background_and_binding_updates() {
 
     assert!(swift_root.contains("if let module = runtime.module {"));
     assert!(swift_root.contains(".overlay(alignment: .topTrailing)"));
-    let root_layout_end = swift_root
-        .find("struct NexaDevSafeAreaInsetPrimitive")
-        .expect("find dev root layout boundary");
-    assert!(!swift_root[..root_layout_end].contains("alignment: .topLeading"));
-    assert!(swift_root.contains(
-        ".frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)"
-    ));
-    assert!(swift_root.contains(".environment(\\.nexaSafeAreaRootFillsWidth, true)"));
+    assert!(swift_root.contains("NexaEdgeToEdgeRoot(edgeToEdge: !rootOwnsNavigationSafeArea)"));
+    assert!(
+        swift_root.contains(".background(Color(uiColor: .systemBackground).ignoresSafeArea())")
+    );
+    assert!(swift_renderer.contains("NexaSafeAreaInsetPrimitive("));
     assert!(swift_state.contains("func setValue(_ name: String, value: Any, scope: String)"));
     assert!(swift_state.contains("current.isEqual(next)"));
     assert!(swift_state.contains("invalidateReaders(of: storageKey, sourceScope: scope)"));
@@ -3654,9 +3658,7 @@ fn hot_reload_dispatch_types_are_generated_for_both_native_hosts() {
     let kotlin = nexa_dev_protocol::render_runtime_schema(include_str!(
         "../../../runtime/android/NexaDevSchema.kt"
     ));
-    let assert_catalog = |swift_enum: &str,
-                          kotlin_enum: &str,
-                          kinds: Vec<(&str, &str, &str)>| {
+    let assert_catalog = |swift_enum: &str, kotlin_enum: &str, kinds: Vec<(&str, &str, &str)>| {
         assert!(swift.contains(&format!("enum {swift_enum}: String {{")));
         assert!(kotlin.contains(&format!(
             "enum class {kotlin_enum}(val wireName: String) {{"
@@ -3709,7 +3711,11 @@ fn system_icons_and_gradient_directions_have_both_native_renderers() {
         "private fun nexaDevIconSpec(",
         "internal data class NexaDevContentSlot",
     );
-    let swift_font_icons = section(&swift, "case \"FontIcon\":", "case \"LinearGradient\":");
+    let swift_font_icons = section(
+        &swift,
+        "private func renderFontIcon(",
+        "private func renderLinearGradient(",
+    );
     let kotlin_font_icons = section(&kotlin, "\"FontIcon\" -> {", "\"LinearGradient\" -> {");
     assert!(
         swift_icons.contains("system[\"shared\"]"),
@@ -3729,7 +3735,11 @@ fn system_icons_and_gradient_directions_have_both_native_renderers() {
     );
     assert!(kotlin_font_icons.contains("NexaFontIconPrimitive("));
 
-    let swift_gradients = section(&swift, "case \"LinearGradient\":", "case \"Image\":");
+    let swift_gradients = section(
+        &swift,
+        "private func renderLinearGradient(_ fields: [String: Any]) -> some View {",
+        "private func renderSwitch(_ fields: [String: Any]) -> some View {",
+    );
     let kotlin_gradients = section(&kotlin, "\"LinearGradient\" -> {", "\"Button\" ->");
     for entry in fixture["ir_variants"]["GradientDirection"]
         .as_array()
@@ -3754,7 +3764,16 @@ fn semantic_text_font_roles_match_native_metrics_in_both_dev_runtimes() {
         .expect("read iOS dev renderer");
     let kotlin = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android dev renderer");
-    let swift_text = section(&swift, "case \"Text\":", "case \"Spacer\":");
+    let swift_text = section(
+        &swift,
+        "private static func nexaDevFastListTypedTextStyle(",
+        "/// Concrete FastList row boundary",
+    );
+    let swift_fastlist_text = section(
+        &swift,
+        "private func renderText(",
+        "private func renderButton(",
+    );
     let kotlin_text = section(&kotlin, "\"Text\" -> {", "\"Spacer\" ->");
 
     for (role, swift_style, kotlin_size, kotlin_weight) in [
@@ -3782,7 +3801,7 @@ fn semantic_text_font_roles_match_native_metrics_in_both_dev_runtimes() {
         );
     }
     assert!(swift_text.contains("style[\"font_size\"]"));
-    assert!(swift_text.contains("NexaTextPrimitive("));
+    assert!(swift_fastlist_text.contains("NexaTextPrimitive("));
     assert!(kotlin_text.contains("NexaTextPrimitive("));
     assert!(kotlin_text.contains("fontSize * nexaDevDefaultLineHeightMultiplier"));
 }
@@ -3792,7 +3811,10 @@ fn ios_dev_scaled_text_preserves_intrinsic_width_before_transform() {
     let (root, _) = fixture();
     let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
-    let text = section(&swift, "case \"Text\":", "case \"Spacer\":");
+    let node_renderer = swift
+        .find("private func renderNode(")
+        .expect("find iOS DevRuntime node renderer");
+    let text = section(&swift[node_renderer..], "case .text:", "case .spacer:");
     let intrinsic_width = text
         .find("fixedSize(horizontal: true, vertical: false)")
         .expect("scaled iOS DevRuntime Text keeps its ideal width");
@@ -3808,9 +3830,14 @@ fn ios_dev_spacer_has_no_implicit_minimum_gap() {
     let (root, _) = fixture();
     let swift = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS dev renderer");
-    let spacer = section(&swift, "case \"Spacer\":", "case \"Divider\":");
+    let spacer = section(
+        &swift,
+        "let widthDimension = nexaDevDimension(fields[\"width\"], store: store, locals: locals, scope: scope)",
+        "case .divider:",
+    );
     assert!(spacer.contains("Spacer(minLength: 0).layoutPriority(-1)"));
-    assert!(spacer.contains("return AnyView(Color.clear.frame(width: width, height: height))"));
+    assert!(spacer.contains("Color.clear.frame(width: width, height: height)"));
+    assert!(!spacer.contains("AnyView"));
 }
 
 #[test]
@@ -4702,13 +4729,15 @@ fn appearance_wrapper_is_rendered_by_both_dev_runtimes() {
     let kotlin_navigation =
         fs::read_to_string(root.join("../../runtime/android/NexaDevNavigation.kt"))
             .expect("read Android navigation renderer");
+    let swift_primitives =
+        fs::read_to_string(root.join("../../crates/nexa-backend-swift/src/generator/mod.rs"))
+            .expect("read Swift shared appearance primitive");
     let (kotlin_dev_host, _) =
         KotlinBackend.generate_for_dev_with_project_features(&empty_module(Vec::new()));
     assert!(swift.contains("case .appearance:"));
-    assert!(swift.contains("let resolvedColorScheme: ColorScheme"));
-    assert!(swift.contains("case \"dark\": resolvedColorScheme = .dark"));
-    assert!(swift.contains("case \"light\": resolvedColorScheme = .light"));
-    assert!(swift.contains("content.environment(\\.colorScheme, resolvedColorScheme)"));
+    assert!(swift.contains("NexaAppearancePrimitive(mode: mode)"));
+    assert!(swift_primitives.contains("private var resolvedColorScheme: ColorScheme"));
+    assert!(swift_primitives.contains(".environment(\\.colorScheme, resolvedColorScheme)"));
     assert!(kotlin.contains("NexaDevNodeTag.APPEARANCE -> {"));
     assert!(kotlin.contains("NexaAppearancePrimitive(mode = mode)"));
     assert!(kotlin_navigation.contains("NexaAppearancePrimitive(mode = appearanceMode)"));
@@ -4779,23 +4808,29 @@ fn android_dev_page_pager_commits_only_settled_swipe_pages() {
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android DevRuntime renderer");
-    let pager = section(&renderer, "\"PagePager\" -> {", "\"Toolbar\" -> {");
+    let pager = section(
+        &renderer,
+        "NexaDevNodeKind.PAGE_PAGER -> {",
+        "NexaDevNodeKind.TOOLBAR -> {",
+    );
+    let primitives =
+        fs::read_to_string(root.join("../../crates/nexa-backend-kotlin/src/generator/mod.rs"))
+            .expect("read shared Android pager primitive");
+    let pager_primitive = section(
+        &primitives,
+        "// nexa-codegen: NexaPagePagerPrimitive",
+        "const NEXA_APP_BOTTOM_BAR_PRIMITIVE",
+    );
 
-    assert!(pager.contains("LaunchedEffect(pageState.settledPage)"));
-    assert!(pager.contains("lastSyncedPage.intValue = pageState.settledPage"));
-    assert!(pager.contains("store.setState(state, pageState.settledPage, scope)"));
-    assert!(pager.contains("if (progressState != null)"));
-    assert!(pager.contains("snapshotFlow {"));
-    assert!(pager.contains("store.setState(progressState, progress, scope)"));
-    assert!(!pager.contains("store.state(progressState, scope)"));
-    assert!(
-        pager.contains("selected != lastSyncedPage.intValue && selected != pageState.currentPage")
-    );
-    assert!(pager.contains("currentPage = pageState.currentPage"));
-    assert!(
-        pager.contains("overscrollEffect = null"),
-        "the Android DevRuntime pager should not stretch page content at its edges"
-    );
+    assert!(pager.contains("NexaPagePagerPrimitive("));
+    assert!(pager.contains("showIndicator = showIndicator"));
+    assert!(pager.contains("onSelect = { page -> store.setState(state, page, scope) }"));
+    assert!(!pager.contains("currentPageOffsetFraction"));
+    assert!(pager_primitive.contains("LaunchedEffect(pagerState.settledPage)"));
+    assert!(pager_primitive.contains("selection.value(pagerState.settledPage)"));
+    assert!(pager_primitive.contains("pageNestedScrollConnection = object :"));
+    assert!(pager_primitive.contains("overscrollEffect = null"));
+    assert!(pager_primitive.contains("currentPageOffsetFraction"));
 }
 
 #[test]
@@ -4805,8 +4840,8 @@ fn android_dev_page_components_keep_state_when_the_pager_recomposes_them() {
         .expect("read Android DevRuntime renderer");
     let component = section(
         &renderer,
-        "NexaDevNodeKind.COMPONENT_CALL -> {",
-        "NexaDevNodeKind.NATIVE_COMPONENT_CALL -> {",
+        "NexaDevNodeTag.COMPONENT_CALL -> {",
+        "NexaDevNodeTag.SCROLL_VIEW -> {",
     );
 
     assert!(component.contains("store.stableNodeIdentity(node)"));
@@ -5228,9 +5263,10 @@ fn hot_reload_typed_delta_application_is_transactional_and_scope_aware() {
     assert!(android_patch.contains("internal object NexaDevProgramPatch"));
     assert!(android_patch.contains("val baseModule: JSONObject,"));
     assert!(android_patch.contains("val candidate: JSONObject,"));
-    assert!(android_patch.contains("private fun applyReplacements("));
-    assert!(android_patch.contains("private fun applyOrderings("));
-    assert!(android_patch.contains("private fun applyModuleUpdates("));
+    assert!(android_patch.contains("private fun mutateDeclaration("));
+    assert!(android_patch.contains("private fun applyOrdering("));
+    assert!(android_patch.contains("private fun applyFunctionBodies("));
+    assert!(android_patch.contains("private fun applyNativeDelta("));
     assert!(!android_patch.contains("\"path\""));
     assert!(
         !android_patch.contains("base.put(") && !android_patch.contains("base.remove("),
@@ -5279,10 +5315,7 @@ fn hot_reload_typed_delta_application_is_transactional_and_scope_aware() {
         "Android must prepare, commit, and only then acknowledge a delta"
     );
     assert!(patch_handler.contains("onMainAndWait {"));
-    assert!(
-        patch_handler[rejected_patch..advanced_revision]
-            .contains("requestSnapshot(output)")
-    );
+    assert!(patch_handler[rejected_patch..advanced_revision].contains("requestSnapshot(output)"));
 
     let ios_patch_handler = ios_protocol
         .split_once("case let .delta(update):")
@@ -5383,6 +5416,14 @@ fn android_fast_list_rows_use_one_native_primitive_in_aot_and_devruntime() {
             .expect("read shared Compose reorder helper");
     let swipe_helper = fs::read_to_string(root.join("../../runtime/android/NexaFastListSwipe.kt"))
         .expect("read shared Compose swipe helper");
+    let kotlin_primitives =
+        fs::read_to_string(root.join("../../crates/nexa-backend-kotlin/src/generator/mod.rs"))
+            .expect("read shared Android pager primitive");
+    let page_pager_primitive = section(
+        &kotlin_primitives,
+        "// nexa-codegen: NexaPagePagerPrimitive",
+        "const NEXA_APP_BOTTOM_BAR_PRIMITIVE",
+    );
 
     assert!(aot.contains("NexaFastListRowPrimitive("));
     assert!(aot.contains("minHeight = androidx.compose.ui.unit.Dp(52.toFloat())"));
@@ -5438,8 +5479,11 @@ fn android_fast_list_rows_use_one_native_primitive_in_aot_and_devruntime() {
     assert!(renderer.contains("if (swipeActions != null)"));
     assert!(renderer.contains("edge = swipeEdge"));
     assert!(renderer.contains("allowsFullSwipe = swipeAllowsFullSwipe"));
-    assert!(renderer.contains("userScrollEnabled = !swipeRowGestureActive.value"));
-    assert!(renderer.contains("LocalNexaFastListSwipePagerLock provides swipeRowGestureActive"));
+    assert!(page_pager_primitive.contains("userScrollEnabled = !swipeRowGestureActive.value"));
+    assert!(
+        page_pager_primitive
+            .contains("LocalNexaFastListSwipePagerLock provides swipeRowGestureActive")
+    );
     assert!(
         renderer
             .contains("val rowModifier = (if (reorderableItem) Modifier else itemParentModifier)")
@@ -6260,7 +6304,8 @@ fn development_button_defaults_match_on_both_platforms() {
     let kotlin = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android renderer");
 
-    assert!(swift.contains("return AnyView(NexaButtonPrimitive("));
+    assert!(swift.contains("NexaButtonPrimitive("));
+    assert!(!swift.contains("AnyView"));
     assert!(!swift.contains("fullWidthButton"));
     assert!(!swift.contains("fullWidth:"));
     assert!(swift.contains("shape: shape,"));
@@ -6565,7 +6610,7 @@ fn navigation_destinations_use_the_same_native_screen_shell_in_aot_and_devruntim
     assert!(swift.contains(".accessibilityAddTraits(.isLink)"));
     assert!(swift_runtime.contains("staticallyDisabled"));
     let swift_install = swift_state
-        .split_once("func install(module: [String: Any], identities: [[String: Any]]? = nil) {")
+        .split_once("func install(")
         .expect("find iOS DevRuntime module installation")
         .1
         .split_once("func hotRestart(module: [String: Any]) {")
@@ -6652,7 +6697,7 @@ fn ios_hot_module_replacement_preserves_tasks_and_hot_restart_remounts() {
     let state = include_str!("../../../runtime/ios/NexaDevState.swift");
     let runtime = include_str!("../../../runtime/ios/NexaDevRuntime.swift");
     let install = state
-        .split_once("func install(module: [String: Any], identities: [[String: Any]]? = nil) {")
+        .split_once("func install(")
         .expect("module install")
         .1
         .split_once("func navigationPath(for stackIdentity: String)")
@@ -6809,7 +6854,7 @@ fn ios_sync_function_statements_compile_to_fixed_slot_instructions() {
     assert!(functions.contains("actionBody?.canEvaluateSynchronously("));
     assert!(functions.contains("actionBody.executeSynchronously("));
     assert!(functions.contains("NexaDevFunctionActionBody.compile($0, slots: slots)"));
-    assert!(functions.contains("if bodyActions == nil {"));
+    assert!(functions.contains("if bodyActions == nil && typedActions == nil {"));
     for instruction in [
         "case bind(",
         "case returned(",

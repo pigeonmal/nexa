@@ -128,15 +128,16 @@ internal fun NexaDevRuntimeRoot(serverURL: String, sessionToken: String) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val revision = store.moduleRevision
+    val frameCompositionRequest = store.frameFence.compositionRequest
     // A draw that uses this composition's revision is the frame fence. The
     // main-loop callback runs after the draw traversal and emits only when an
-    // installation is pending. A function-only delta can be drawn after its
-    // caller scopes recompose without republishing the whole module state.
+    // installation is pending. The request token also invalidates this root
+    // composition for scoped patches that do not republish moduleRevision.
     Surface(Modifier.fillMaxSize().drawWithContent {
         drawContent()
-        if (revision != 0) {
+        if (revision != 0 && store.frameFence.needsPresentationCheck(frameCompositionRequest)) {
             runtimeView.post {
-                val presented = store.frameFence.presented(revision)
+                val presented = store.frameFence.presented(revision, frameCompositionRequest)
                 if (presented && accessibilityManager?.isEnabled == true && runtimeView.isAttachedToWindow) {
                     val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
                         contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE

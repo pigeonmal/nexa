@@ -699,10 +699,7 @@ pub(crate) fn render_form(
             form_arguments.push_str(&format!(", modifier = {margin}"));
         }
     }
-    out.line_at(
-        depth,
-        format_args!("{primitive}({form_arguments}) {{"),
-    );
+    out.line_at(depth, format_args!("{primitive}({form_arguments}) {{"));
     for (index, child) in children.iter().enumerate() {
         if let Node::FormSection {
             title,

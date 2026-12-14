@@ -92,7 +92,7 @@ fn dry_run_prints_platform_build_steps_without_generating_native_projects() {
 }
 
 #[test]
-fn build_alias_warns_and_points_to_release() {
+fn build_help_documents_the_explicit_aot_and_ota_modes() {
     let output = Command::new(env!("CARGO_BIN_EXE_nexa"))
         .args(["build", "--help"])
         .output()
@@ -100,9 +100,19 @@ fn build_alias_warns_and_points_to_release() {
 
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8_lossy(&output.stdout);
-    let warning = String::from_utf8_lossy(&output.stderr);
-    assert!(warning.contains("`nexa build` is deprecated"), "{warning}");
-    assert!(help.contains("`nexa build` is deprecated"), "{help}");
+    assert!(
+        help.contains("nexa build --release --mode <aot|ota>"),
+        "{help}"
+    );
+    assert!(help.contains("`aot` creates a pure native app"), "{help}");
+    assert!(
+        help.contains("OTA-enabled native host with an embedded portable baseline"),
+        "{help}"
+    );
+    assert!(
+        help.contains("creates signed portable update bundles"),
+        "{help}"
+    );
     assert!(help.contains("`nexa release`"), "{help}");
     assert!(!help.contains("--ipa"), "{help}");
     assert!(!help.contains("--aab"), "{help}");
@@ -367,6 +377,78 @@ fn read_android_dev_runtime(output: &Path) -> String {
         .join("\n")
 }
 
+fn verify_pure_aot_output(path: &Path) -> std::process::Output {
+    let verifier =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/verify-release-artifacts.py");
+    Command::new("python3")
+        .arg(verifier)
+        .arg(path)
+        .output()
+        .expect("run pure AOT artifact verifier")
+}
+
+#[test]
+fn aot_cli_dependency_graph_excludes_execution_and_update_runtimes() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cli_graph = Command::new("cargo")
+        .args([
+            "tree",
+            "--manifest-path",
+            workspace
+                .join("Cargo.toml")
+                .to_str()
+                .expect("workspace path UTF-8"),
+            "-p",
+            "nexa-cli",
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .expect("inspect AOT CLI dependency graph");
+    assert!(
+        cli_graph.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_graph.stderr)
+    );
+    let cli_graph = String::from_utf8_lossy(&cli_graph.stdout);
+    for excluded in ["nexa-vm", "nexa-runtime-ffi"] {
+        assert!(
+            !cli_graph
+                .lines()
+                .any(|line| line.starts_with(&format!("{excluded} "))),
+            "pure AOT CLI dependency graph unexpectedly includes {excluded}:\n{cli_graph}"
+        );
+    }
+
+    let ffi_features = Command::new("cargo")
+        .args([
+            "tree",
+            "--manifest-path",
+            workspace
+                .join("Cargo.toml")
+                .to_str()
+                .expect("workspace path UTF-8"),
+            "-p",
+            "nexa-runtime-ffi",
+            "-e",
+            "features",
+        ])
+        .output()
+        .expect("inspect runtime FFI default features");
+    assert!(
+        ffi_features.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ffi_features.stderr)
+    );
+    let ffi_features = String::from_utf8_lossy(&ffi_features.stdout);
+    assert!(
+        !ffi_features.contains("feature \"ota-store\""),
+        "runtime FFI defaults unexpectedly enable OTA storage:\n{ffi_features}"
+    );
+}
+
 #[test]
 fn development_runtime_is_debug_only_and_removed_by_aot_regeneration() {
     let root = temporary_project();
@@ -374,6 +456,162 @@ fn development_runtime_is_debug_only_and_removed_by_aot_regeneration() {
     let output = root.join("build");
 
     nexa_cli::generate_project(&entry, "all", &output, "RuntimeSmoke").expect("generate AOT hosts");
+    for platform in [output.join("ios"), output.join("android")] {
+        let audit = verify_pure_aot_output(&platform);
+        assert!(
+            audit.status.success(),
+            "pure AOT output audit failed for {}: {}{}",
+            platform.display(),
+            String::from_utf8_lossy(&audit.stdout),
+            String::from_utf8_lossy(&audit.stderr),
+        );
+    }
+    let android_dev_source =
+        output.join("android/app/src/main/java/dev/nexa/runtimesmoke/NexaDevRuntime.kt");
+    fs::write(&android_dev_source, "").expect("write empty DevRuntime source probe");
+    assert!(
+        !verify_pure_aot_output(&output.join("android"))
+            .status
+            .success(),
+        "an empty DevRuntime source file must fail the AOT gate by its package path"
+    );
+    fs::remove_file(android_dev_source).expect("remove empty DevRuntime source probe");
+
+    let android_portable_package =
+        output.join("android/app/src/main/java/dev/nexa/runtime/portable/FutureEngine.kt");
+    fs::create_dir_all(
+        android_portable_package
+            .parent()
+            .expect("portable package parent"),
+    )
+    .expect("create portable runtime package probe");
+    fs::write(&android_portable_package, "").expect("write empty portable runtime probe");
+    let rejected = verify_pure_aot_output(&output.join("android"));
+    assert!(
+        !rejected.status.success(),
+        "unknown or empty sources under the portable runtime package must fail the AOT gate"
+    );
+    fs::remove_dir_all(
+        android_portable_package
+            .parent()
+            .expect("portable package parent"),
+    )
+    .expect("remove portable runtime package probe");
+
+    let packaged_portable_runtime = output.join("ios/RuntimeSmoke/PortableRuntimePackageProbe.ipa");
+    let archived_runtime = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as archive:\n archive.writestr('Payload/RuntimeSmoke.app/Frameworks/FutureEngine', b'dev/nexa/runtime/portable/FutureEngine')",
+        )
+        .arg(&packaged_portable_runtime)
+        .output()
+        .expect("create packaged portable runtime probe");
+    assert!(archived_runtime.status.success(), "{archived_runtime:?}");
+    assert!(
+        !verify_pure_aot_output(&packaged_portable_runtime)
+            .status
+            .success(),
+        "portable runtime package markers in a release archive must fail the AOT gate"
+    );
+
+    let android_runtime_library =
+        output.join("android/app/src/main/jniLibs/arm64-v8a/libnexa_runtime_ffi.so");
+    fs::create_dir_all(
+        android_runtime_library
+            .parent()
+            .expect("runtime library parent"),
+    )
+    .expect("create runtime library directory");
+    fs::write(&android_runtime_library, "").expect("write empty VM library probe");
+    assert!(
+        !verify_pure_aot_output(&output.join("android"))
+            .status
+            .success(),
+        "an empty Rust runtime library must fail the AOT gate by its package path"
+    );
+    fs::remove_file(android_runtime_library).expect("remove empty VM library probe");
+
+    let portable_probe = output.join("ios/RuntimeSmoke/NexaPortableRuntime.swift");
+    fs::write(&portable_probe, "nexa_runtime_load_program_v1")
+        .expect("write portable runtime probe");
+    let rejected = verify_pure_aot_output(&output.join("ios"));
+    assert!(
+        !rejected.status.success(),
+        "portable FFI must fail the AOT gate"
+    );
+    fs::remove_file(portable_probe).expect("remove portable runtime probe");
+    let type_erasure_probe = output.join("ios/RuntimeSmoke/AnyViewProbe.swift");
+    fs::write(&type_erasure_probe, "let erased = AnyView(EmptyView())")
+        .expect("write Swift type erasure probe");
+    let rejected = verify_pure_aot_output(&output.join("ios"));
+    assert!(
+        !rejected.status.success(),
+        "SwiftUI type erasure must fail the AOT gate"
+    );
+    fs::remove_file(type_erasure_probe).expect("remove Swift type erasure probe");
+
+    let package_probe = output.join("ios/RuntimeSmoke/PortableRuntimeProbe.ipa");
+    let archived_probe = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as archive:\n archive.writestr('Payload/RuntimeSmoke.app/Resources/App.nxb', b'NXB\\0')",
+        )
+        .arg(&package_probe)
+        .output()
+        .expect("create zipped AOT artifact probe");
+    assert!(archived_probe.status.success(), "{archived_probe:?}");
+    let rejected = verify_pure_aot_output(&package_probe);
+    assert!(
+        !rejected.status.success(),
+        "a portable program inside a zipped release package must fail the AOT gate"
+    );
+
+    let empty_bundle_probe = output.join("ios/RuntimeSmoke/EmptyPortableBundle.ipa");
+    let archived_empty_bundle = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as archive:\n archive.writestr('Payload/RuntimeSmoke.app/Resources/Empty.nxota', b'')\n archive.writestr('Payload/RuntimeSmoke.app/Resources/Empty.nxb', b'')",
+        )
+        .arg(&empty_bundle_probe)
+        .output()
+        .expect("create empty update bundle probe");
+    assert!(
+        archived_empty_bundle.status.success(),
+        "{archived_empty_bundle:?}"
+    );
+    assert!(
+        !verify_pure_aot_output(&empty_bundle_probe).status.success(),
+        "an empty OTA asset must fail the AOT gate based on its package path"
+    );
+
+    let allowed_text_probe = output.join("ios/RuntimeSmoke/AllowedAppText.aab");
+    let archived_text = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as archive:\n archive.writestr('base/assets/labels.txt', 'AnyView')",
+        )
+        .arg(&allowed_text_probe)
+        .output()
+        .expect("create allowed app text probe");
+    assert!(archived_text.status.success(), "{archived_text:?}");
+    assert!(
+        verify_pure_aot_output(&allowed_text_probe).status.success(),
+        "ordinary app text must not be mistaken for bundled SwiftUI type erasure"
+    );
+
+    let allowed_swift_text = root.join("allowed-swift-text");
+    fs::create_dir_all(&allowed_swift_text).expect("create allowed Swift source directory");
+    fs::write(
+        allowed_swift_text.join("App.swift"),
+        "let title = \"AnyView\"",
+    )
+    .expect("write app text containing AnyView");
+    assert!(
+        verify_pure_aot_output(&allowed_swift_text).status.success(),
+        "the AnyView word in an app string literal must not be treated as SwiftUI type erasure"
+    );
+
     let ios_app = output.join("ios/RuntimeSmoke/RuntimeSmokeApp.swift");
     let ios_plugin_bridge = output.join("ios/RuntimeSmoke/NexaDevPluginBridge.swift");
     let android_root =

@@ -1,9 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
+use ed25519_dalek::VerifyingKey;
 use nexa_ir::Permission;
 use nexa_plugin_idl::{ConfigOption, Literal, PluginIdl, TypeRef};
 use nexa_syntax::ast::{ConfigValue, PluginDecl, PluginDependencyConfig};
@@ -64,6 +66,9 @@ pub(super) struct ProjectConfig {
     pub(super) android_arch: Option<Vec<String>>,
     pub(super) android_cronet_provider: AndroidCronetProvider,
     pub(super) android_cronet_disk_cache_size_mb: u32,
+    pub(super) ota_channel: String,
+    pub(super) ota_trusted_keys: Vec<OtaTrustedBundleKey>,
+    pub(super) ota_repository: Option<OtaTufRepository>,
     pub(super) android_target_sdk: u32,
     pub(super) ios_bundle_identifier: String,
     pub(super) ios_app_group_identifier: Option<String>,
@@ -76,6 +81,24 @@ pub(super) struct ProjectConfig {
     pub(super) icon_source: Option<PathBuf>,
     pub(super) splash_source: Option<PathBuf>,
     pub(super) font_families: Vec<nexa_syntax::ast::FontFamilyConfig>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct OtaTrustedBundleKey {
+    pub(super) id: String,
+    pub(super) public_key: [u8; 32],
+    pub(super) valid_from_sequence: u64,
+    pub(super) revoked_at_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct OtaTufRepository {
+    pub(super) trusted_root_path: PathBuf,
+    pub(super) trusted_root_config_path: String,
+    pub(super) trusted_root_json: Vec<u8>,
+    pub(super) metadata_url: String,
+    pub(super) targets_url: String,
+    pub(super) target_name: String,
 }
 
 impl ProjectConfig {
@@ -138,6 +161,8 @@ impl ProjectConfig {
             .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
         let config = nexa_syntax::parse_config(&source)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        let (ota_channel, ota_trusted_keys) = resolve_ota_trust(path, config.ota.as_ref())?;
+        let ota_repository = resolve_ota_repository(path, config.ota.as_ref())?;
         let mut permissions = Vec::with_capacity(config.permissions.len());
         let mut permission_spans = HashMap::with_capacity(config.permissions.len());
         for declaration in config.permissions {
@@ -354,6 +379,9 @@ impl ProjectConfig {
             android_arch,
             android_cronet_provider,
             android_cronet_disk_cache_size_mb,
+            ota_channel,
+            ota_trusted_keys,
+            ota_repository,
             android_target_sdk,
             ios_bundle_identifier,
             ios_app_group_identifier,
@@ -391,6 +419,9 @@ impl ProjectConfig {
             android_arch: None,
             android_cronet_provider: AndroidCronetProvider::PlayServices,
             android_cronet_disk_cache_size_mb: 64,
+            ota_channel: "production".to_owned(),
+            ota_trusted_keys: Vec::new(),
+            ota_repository: None,
             android_target_sdk: 36,
             ios_bundle_identifier: format!("com.nexa.{}", fallback_name.to_ascii_lowercase()),
             ios_app_group_identifier: None,
@@ -589,9 +620,293 @@ impl ProjectConfig {
             }
             output.push_str("    }\n");
         }
+        if self.ota_channel != "production"
+            || !self.ota_trusted_keys.is_empty()
+            || self.ota_repository.is_some()
+        {
+            output.push_str("    ota {\n");
+            output.push_str(&format!(
+                "        channel: {},\n",
+                nexa_config_string(&self.ota_channel)
+            ));
+            if !self.ota_trusted_keys.is_empty() {
+                output.push_str("        trustedKeys {\n");
+                for key in &self.ota_trusted_keys {
+                    let public_key = key
+                        .public_key
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    output.push_str(&format!(
+                        "            {} {{ publicKey: {}, validFromSequence: {}",
+                        nexa_config_string(&key.id),
+                        nexa_config_string(&public_key),
+                        key.valid_from_sequence
+                    ));
+                    if let Some(sequence) = key.revoked_at_sequence {
+                        output.push_str(&format!(", revokedAtSequence: {sequence}"));
+                    }
+                    output.push_str(" }\n");
+                }
+                output.push_str(if self.ota_repository.is_some() {
+                    "        },\n"
+                } else {
+                    "        }\n"
+                });
+            }
+            if let Some(repository) = &self.ota_repository {
+                output.push_str("        repository {\n");
+                output.push_str(&format!(
+                    "            trustedRoot: {},\n            metadataUrl: {},\n            targetsUrl: {},\n            targetName: {},\n",
+                    nexa_config_string(&repository.trusted_root_config_path),
+                    nexa_config_string(&repository.metadata_url),
+                    nexa_config_string(&repository.targets_url),
+                    nexa_config_string(&repository.target_name),
+                ));
+                output.push_str("        }\n");
+            }
+            output.push_str("    }\n");
+        }
         output.push_str("}\n");
         output
     }
+}
+
+fn resolve_ota_trust(
+    path: &Path,
+    config: Option<&nexa_syntax::ast::OtaConfig>,
+) -> Result<(String, Vec<OtaTrustedBundleKey>), String> {
+    let channel = config
+        .and_then(|config| config.channel.clone())
+        .unwrap_or_else(|| "production".to_owned());
+    if channel.is_empty()
+        || channel.len() > 128
+        || !channel.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+        })
+    {
+        return Err(format!(
+            "{}: OTA channel must be 1–128 lowercase ASCII letters, digits, `.`, `_`, or `-`",
+            path.display()
+        ));
+    }
+    let Some(config) = config else {
+        return Ok((channel, Vec::new()));
+    };
+    if config.trusted_keys.len() > 256 {
+        return Err(format!(
+            "{}:{}:{}: at most 256 OTA trusted keys may be configured",
+            path.display(),
+            config.span.line,
+            config.span.column
+        ));
+    }
+    let mut trusted_keys = Vec::with_capacity(config.trusted_keys.len());
+    for key in &config.trusted_keys {
+        let error = |message: &str| {
+            format!(
+                "{}:{}:{}: OTA trusted key `{}` {message}",
+                path.display(),
+                key.span.line,
+                key.span.column,
+                key.id
+            )
+        };
+        if key.id.is_empty()
+            || key.id.len() > 128
+            || !key
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(error(
+                "ID must be 1–128 ASCII letters, digits, `.`, `_`, or `-`",
+            ));
+        }
+        if key.valid_from_sequence == 0 {
+            return Err(error("validFromSequence must be nonzero"));
+        }
+        if key
+            .revoked_at_sequence
+            .is_some_and(|sequence| sequence <= key.valid_from_sequence)
+        {
+            return Err(error(
+                "revokedAtSequence must be greater than validFromSequence",
+            ));
+        }
+        if key.public_key.len() != 64
+            || !key.public_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(error("publicKey must be exactly 64 hexadecimal characters"));
+        }
+        let mut public_key = [0; 32];
+        for (index, pair) in key.public_key.as_bytes().chunks_exact(2).enumerate() {
+            let pair =
+                std::str::from_utf8(pair).map_err(|_| error("publicKey is not valid UTF-8"))?;
+            public_key[index] = u8::from_str_radix(pair, 16)
+                .map_err(|_| error("publicKey contains invalid hexadecimal data"))?;
+        }
+        let verifier = VerifyingKey::from_bytes(&public_key)
+            .map_err(|_| error("publicKey is not a valid Ed25519 public key"))?;
+        if verifier.is_weak() {
+            return Err(error("publicKey is a weak Ed25519 point"));
+        }
+        trusted_keys.push(OtaTrustedBundleKey {
+            id: key.id.clone(),
+            public_key,
+            valid_from_sequence: key.valid_from_sequence,
+            revoked_at_sequence: key.revoked_at_sequence,
+        });
+    }
+    Ok((channel, trusted_keys))
+}
+
+fn resolve_ota_repository(
+    config_path: &Path,
+    config: Option<&nexa_syntax::ast::OtaConfig>,
+) -> Result<Option<OtaTufRepository>, String> {
+    const MAX_ROOT_BYTES: usize = 1024 * 1024;
+    const MAX_URL_BYTES: usize = 4096;
+    const MAX_TARGET_NAME_BYTES: usize = 1024;
+
+    let Some(ota_config) = config else {
+        return Ok(None);
+    };
+    let Some(repository) = ota_config.repository.as_ref() else {
+        return Ok(None);
+    };
+    if ota_config.trusted_keys.is_empty() {
+        return Err(format!(
+            "{}:{}:{}: OTA repository requires at least one host-owned `trustedKeys` entry for signed bundle verification",
+            config_path.display(),
+            repository.span.line,
+            repository.span.column
+        ));
+    }
+    let field = |name: &str, value: &Option<String>| {
+        value.clone().ok_or_else(|| {
+            format!(
+                "{}:{}:{}: OTA repository requires `{name}`",
+                config_path.display(),
+                repository.span.line,
+                repository.span.column
+            )
+        })
+    };
+    let root_config_path = field("trustedRoot", &repository.trusted_root)?;
+    if root_config_path.is_empty() || root_config_path.len() > MAX_URL_BYTES {
+        return Err(format!(
+            "{}:{}:{}: OTA trustedRoot path must be 1–{MAX_URL_BYTES} UTF-8 bytes",
+            config_path.display(),
+            repository.span.line,
+            repository.span.column
+        ));
+    }
+    let root_path = resolve_config_path(config_path, Some(root_config_path.clone()))?
+        .ok_or_else(|| format!("{}: OTA trustedRoot path is empty", config_path.display()))?;
+    let metadata =
+        fs::metadata(&root_path).map_err(|error| format!("{}: {error}", root_path.display()))?;
+    if !metadata.is_file() || metadata.len() > MAX_ROOT_BYTES as u64 {
+        return Err(format!(
+            "{}: OTA trustedRoot must be a regular JSON file no larger than {MAX_ROOT_BYTES} bytes",
+            root_path.display()
+        ));
+    }
+    let mut trusted_root_json = Vec::new();
+    fs::File::open(&root_path)
+        .and_then(|file| {
+            file.take((MAX_ROOT_BYTES + 1) as u64)
+                .read_to_end(&mut trusted_root_json)
+        })
+        .map_err(|error| format!("{}: {error}", root_path.display()))?;
+    if trusted_root_json.len() > MAX_ROOT_BYTES {
+        return Err(format!(
+            "{}: OTA trustedRoot must be a regular JSON file no larger than {MAX_ROOT_BYTES} bytes",
+            root_path.display()
+        ));
+    }
+    let root_value: serde_json::Value =
+        serde_json::from_slice(&trusted_root_json).map_err(|error| {
+            format!(
+                "{}: invalid TUF trusted root JSON: {error}",
+                root_path.display()
+            )
+        })?;
+    if root_value
+        .get("signed")
+        .and_then(|signed| signed.get("_type"))
+        .and_then(serde_json::Value::as_str)
+        != Some("root")
+    {
+        return Err(format!(
+            "{}: OTA trustedRoot must contain TUF root metadata",
+            root_path.display()
+        ));
+    }
+
+    let validate_url = |name: &str, value: &Option<String>| -> Result<String, String> {
+        let value = field(name, value)?;
+        if value.is_empty()
+            || value.len() > MAX_URL_BYTES
+            || value.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(format!(
+                "{}:{}:{}: OTA `{name}` must be 1–{MAX_URL_BYTES} UTF-8 bytes without control characters",
+                config_path.display(),
+                repository.span.line,
+                repository.span.column
+            ));
+        }
+        let parsed = url::Url::parse(&value).map_err(|_| {
+            format!(
+                "{}:{}:{}: OTA `{name}` must be a valid HTTPS or file URL",
+                config_path.display(),
+                repository.span.line,
+                repository.span.column
+            )
+        })?;
+        if !matches!(parsed.scheme(), "https" | "file")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(format!(
+                "{}:{}:{}: OTA `{name}` must use HTTPS or file without credentials or a fragment",
+                config_path.display(),
+                repository.span.line,
+                repository.span.column
+            ));
+        }
+        Ok(parsed.to_string())
+    };
+    let metadata_url = validate_url("metadataUrl", &repository.metadata_url)?;
+    let targets_url = validate_url("targetsUrl", &repository.targets_url)?;
+    let target_name = field("targetName", &repository.target_name)?;
+    if target_name.is_empty()
+        || target_name.len() > MAX_TARGET_NAME_BYTES
+        || target_name.starts_with('/')
+        || target_name.contains('\\')
+        || target_name.bytes().any(|byte| byte.is_ascii_control())
+        || target_name
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(format!(
+            "{}:{}:{}: OTA targetName must be a relative TUF target path of 1–{MAX_TARGET_NAME_BYTES} UTF-8 bytes without empty or dot segments",
+            config_path.display(),
+            repository.span.line,
+            repository.span.column
+        ));
+    }
+
+    Ok(Some(OtaTufRepository {
+        trusted_root_path: root_path,
+        trusted_root_config_path: root_config_path,
+        trusted_root_json,
+        metadata_url,
+        targets_url,
+        target_name,
+    }))
 }
 
 pub(super) fn validate_ios_arch(arch: &str) -> Result<(), String> {

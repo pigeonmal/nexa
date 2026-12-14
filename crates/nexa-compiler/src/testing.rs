@@ -1748,6 +1748,15 @@ fn eval_expr(
             enum_name,
             case_name,
         } => Ok(Value::Enum(enum_name.clone(), case_name.clone())),
+        Expr::EnumPayloadValue {
+            enum_name,
+            case_name,
+            payload,
+        } => Ok(Value::EnumPayload(
+            enum_name.clone(),
+            case_name.clone(),
+            vec![eval_expr(payload, environment, functions, depth + 1)?],
+        )),
         Expr::PluginEnumValue {
             namespace,
             enum_name,

@@ -1,0 +1,25 @@
+[package]
+name = "nexa-runtime-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+default = []
+ota-store = ["dep:ed25519-dalek", "dep:nexa-updates", "dep:tokio", "dep:url"]
+
+[dependencies]
+nexa-bytecode = { path = "../nexa-bytecode" }
+nexa-program = { path = "../nexa-program" }
+nexa-vm = { path = "../nexa-vm" }
+nexa-updates = { path = "../nexa-updates", optional = true }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
+url = { version = "=2.5.8", optional = true }
+
+[dev-dependencies]
+nexa-testkit = { path = "../nexa-testkit" }

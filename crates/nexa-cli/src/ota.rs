@@ -1,0 +1,1796 @@
+//! Local OTA bundle tooling and content-addressed channel storage.
+
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use nexa_compiler::PortableImageResource;
+use nexa_ir::{ImageSource, Module, Node};
+use nexa_program::PortableProgram;
+use nexa_updates::{
+    ActivationPolicy, ArtifactDigest, BundleArtifact, BundleManifest, CapabilityRequirement,
+    HostPolicy, Platform, ResourceDigest, RuntimeCompatibility, SectionDigest, Sha256Digest,
+    TrustedBundleKey, UpdateError, VerifiedBundle, publish_tuf_bundle, sign_bundle_manifest,
+    verify_bundle, verify_tuf_bundle_target,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const HELP: &str = "Usage:
+  nexa ota build (--source <App.nx> | --program <file.nxb>) [--resource n=<file> ...] --signing-key <raw-32-byte-seed> --key-id <id> --release-sequence <n> --platform <ios|android> --channel <name> --host-id <id> --out <file.nxota> [--vm-abi <n>] [--activation next-launch|live]
+  nexa ota verify (--bundle <file.nxota> | TUF options) --public-key <raw-32-byte-key> [host compatibility options]
+    TUF options: --trusted-root <root.json> --metadata-url <https-or-file-url> --targets-url <https-or-file-url> --datastore <dir> --target <name>
+  nexa ota publish --bundle <file.nxota> --public-key <raw-32-byte-key> --channel-dir <dir> [--baseline <file.nxota>] [host compatibility options]
+  nexa ota publish --bundle <file.nxota> --public-key <raw-32-byte-key> --tuf-repo <new-dir> --trusted-root <root.json> --targets-key <pem> --snapshot-key <pem> --timestamp-key <pem> --expires-at <RFC3339>
+  nexa ota publish --confirm-candidate --channel-dir <dir>
+  nexa ota rollback --channel-dir <dir>
+
+ota build compiles the supported portable subset from --source, including referenced static images from assets/images, or accepts an already compiled .nxb with --program. For --program, repeated --resource n=<file> inputs must exactly match the .nxb resource descriptors and their declared byte lengths and SHA-256 digests. Native OTA host compilation is not available. TUF verification requires all five TUF options; repository URLs must use https: (or file: for local fixtures and development), and plain http: is rejected. Local TUF publish verifies the bundle with --public-key, signs metadata with separate PEM role keys authorized by the supplied trusted root, requires an RFC3339 --expires-at and a new repository directory, and writes no remote state. Local channel publish writes an atomic channel index and content-addressed bundles; no remote transport is configured. The first channel publish requires a signed baseline. Confirm a candidate only after an external health check.";
+
+#[derive(Debug)]
+enum OtaError {
+    Usage(&'static str),
+    UnknownCommand(String),
+    UnknownOption(String),
+    Missing(String),
+    Invalid(&'static str),
+    InvalidOption(&'static str, String),
+    Io(PathBuf, String),
+    Update(UpdateError),
+    Compiler(String),
+    Channel(&'static str),
+}
+
+impl fmt::Display for OtaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(text) | Self::Invalid(text) | Self::Channel(text) => f.write_str(text),
+            Self::UnknownCommand(command) => write!(f, "unknown ota command {command}\n\n{HELP}"),
+            Self::UnknownOption(option) => write!(f, "unknown OTA option {option}"),
+            Self::Missing(option) => write!(f, "{option} is required"),
+            Self::InvalidOption(option, value) => write!(f, "invalid value {value} for {option}"),
+            Self::Io(path, message) => write!(f, "{}: {message}", path.display()),
+            Self::Update(error) => write!(f, "{error}"),
+            Self::Compiler(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl From<UpdateError> for OtaError {
+    fn from(value: UpdateError) -> Self {
+        Self::Update(value)
+    }
+}
+
+pub(super) fn run(args: &[String]) -> Result<(), String> {
+    match execute(args) {
+        Ok(message) => {
+            if !message.is_empty() {
+                println!("{message}");
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn execute(args: &[String]) -> Result<String, OtaError> {
+    match args.first().map(String::as_str) {
+        None | Some("--help" | "-h" | "help") => Ok(HELP.to_owned()),
+        Some("build") => build(&args[1..]),
+        Some("verify") => verify(&args[1..]),
+        Some("publish") => publish(&args[1..]),
+        Some("rollback") => rollback(&args[1..]),
+        Some(other) => Err(OtaError::UnknownCommand(other.to_owned())),
+    }
+}
+
+#[derive(Default)]
+struct Options {
+    values: BTreeMap<String, Vec<String>>,
+    flags: BTreeSet<String>,
+}
+
+impl Options {
+    fn parse(args: &[String], values: &[&str], flags: &[&str]) -> Result<Self, OtaError> {
+        let mut result = Self::default();
+        let mut index = 0;
+        while index < args.len() {
+            let option = args[index].as_str();
+            if flags.contains(&option) {
+                if !result.flags.insert(option.to_owned()) {
+                    return Err(OtaError::InvalidOption("flag", option.to_owned()));
+                }
+                index += 1;
+            } else if values.contains(&option) {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| OtaError::Missing(option.to_owned()))?
+                    .clone();
+                result
+                    .values
+                    .entry(option.to_owned())
+                    .or_default()
+                    .push(value);
+                index += 1;
+            } else {
+                return Err(OtaError::UnknownOption(option.to_owned()));
+            }
+        }
+        Ok(result)
+    }
+
+    fn one(&self, option: &'static str) -> Result<Option<&str>, OtaError> {
+        match self.values.get(option) {
+            None => Ok(None),
+            Some(values) if values.len() == 1 => Ok(values.first().map(String::as_str)),
+            Some(_) => Err(OtaError::InvalidOption(
+                option,
+                "specified more than once".into(),
+            )),
+        }
+    }
+
+    fn required(&self, option: &'static str) -> Result<&str, OtaError> {
+        self.one(option)?
+            .ok_or_else(|| OtaError::Missing(option.to_owned()))
+    }
+
+    fn path(&self, option: &'static str) -> Result<Option<PathBuf>, OtaError> {
+        Ok(self.one(option)?.map(PathBuf::from))
+    }
+
+    fn required_path(&self, option: &'static str) -> Result<PathBuf, OtaError> {
+        Ok(PathBuf::from(self.required(option)?))
+    }
+
+    fn flag(&self, option: &str) -> bool {
+        self.flags.contains(option)
+    }
+
+    fn repeated(&self, option: &str) -> impl Iterator<Item = &str> {
+        self.values
+            .get(option)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+}
+
+fn build(args: &[String]) -> Result<String, OtaError> {
+    let args = Options::parse(
+        args,
+        &[
+            "--program",
+            "--source",
+            "--signing-key",
+            "--key-id",
+            "--release-sequence",
+            "--platform",
+            "--channel",
+            "--host-id",
+            "--out",
+            "--vm-abi",
+            "--activation",
+            "--resource",
+        ],
+        &[],
+    )?;
+    let program_path = args.path("--program")?;
+    let source_path = args.path("--source")?;
+    let mut source_resources = None;
+    let program_bytes = match (program_path, source_path) {
+        (Some(_), Some(_)) => {
+            return Err(OtaError::Invalid(
+                "choose exactly one of --source and --program",
+            ));
+        }
+        (None, None) => return Err(OtaError::Missing("--source or --program".into())),
+        (Some(path), None) => read_limited(&path, nexa_program::MAX_PROGRAM_BYTES)?,
+        (None, Some(path)) => {
+            let source = read_limited(&path, 16 * 1024 * 1024)?;
+            let source = std::str::from_utf8(&source)
+                .map_err(|_| OtaError::Invalid("source file must be valid UTF-8"))?;
+            let module = nexa_compiler::compile(source)
+                .map_err(|error| OtaError::Compiler(error.to_string()))?;
+            let (image_catalog, payloads) = read_source_image_resources(&path, &module)?;
+            let program = nexa_compiler::lower_portable_with_declarations_and_resources(
+                &module,
+                &image_catalog,
+            )
+            .map_err(|error| OtaError::Compiler(error.to_string()))?
+            .program;
+            source_resources = Some(payloads);
+            program
+                .encode()
+                .map_err(|error| OtaError::Compiler(error.to_string()))?
+        }
+    };
+    let key_path = args.required_path("--signing-key")?;
+    let output = args.required_path("--out")?;
+    let key_id = args.required("--key-id")?.to_owned();
+    let sequence = parse_num::<u64>("--release-sequence", args.required("--release-sequence")?)?;
+    let platform = parse_platform(args.required("--platform")?)?;
+    let channel = args.required("--channel")?.to_owned();
+    let host_id = args.required("--host-id")?.to_owned();
+    let activation = match args.one("--activation")?.unwrap_or("next-launch") {
+        "next-launch" => ActivationPolicy::NextLaunch,
+        "live" => ActivationPolicy::Live,
+        value => return Err(OtaError::InvalidOption("--activation", value.to_owned())),
+    };
+
+    let program = PortableProgram::decode(&program_bytes)
+        .map_err(|error| OtaError::Update(UpdateError::PortableProgram(error)))?;
+    let resources = read_program_resources(&args, &program, source_resources.as_ref())?;
+    let render_contract =
+        u16::try_from(program.manifest.semantic_contract_version).map_err(|_| {
+            OtaError::Invalid("component contract version exceeds the OTA manifest range")
+        })?;
+    let vm_abi = match args.one("--vm-abi")? {
+        Some(value) => parse_num("--vm-abi", value)?,
+        None => program.manifest.minimum_runtime_abi,
+    };
+    let mut capabilities = program
+        .capabilities
+        .iter()
+        .map(|value| CapabilityRequirement {
+            id: value.stable_id.clone(),
+            abi_version: value.abi_version,
+        })
+        .collect::<Vec<_>>();
+    capabilities.sort_by(|left, right| left.id.cmp(&right.id));
+    let sections = program
+        .manifest
+        .section_digests
+        .iter()
+        .map(|value| SectionDigest {
+            kind: value.kind,
+            sha256: Sha256Digest(value.sha256),
+        })
+        .collect();
+    let manifest = BundleManifest {
+        schema_version: BundleManifest::SCHEMA_VERSION,
+        app_id: program.manifest.app_identity,
+        platform,
+        channel,
+        runtime: RuntimeCompatibility {
+            host_id,
+            platform,
+            vm_abi,
+            render_contract,
+            bytecode_major: nexa_updates::NXB_MAJOR,
+            bytecode_minor: nexa_updates::NXB_MINOR,
+        },
+        release_sequence: sequence,
+        activation,
+        program: ArtifactDigest {
+            size: program_bytes.len() as u64,
+            sha256: Sha256Digest::of(&program_bytes),
+        },
+        sections,
+        resources: resources
+            .iter()
+            .map(|(id, bytes)| ResourceDigest {
+                id: id.clone(),
+                size: bytes.len() as u64,
+                sha256: Sha256Digest::of(bytes),
+            })
+            .collect(),
+        required_capabilities: capabilities,
+    };
+    let seed = read_key(&key_path)?;
+    let signing_key = SigningKey::from_bytes(&seed);
+    let public_key = signing_key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let signed = sign_bundle_manifest(key_id.clone(), manifest, &signing_key)?;
+    let artifact = BundleArtifact {
+        signed_manifest: signed,
+        program_bytes,
+        resources,
+    }
+    .encode()?;
+    write_atomic(&output, &artifact, false)?;
+    Ok(format!(
+        "built signed OTA bundle for release {sequence} at {}\ntrusted key: {key_id}={public_key}",
+        output.display()
+    ))
+}
+
+fn read_program_resources(
+    options: &Options,
+    program: &PortableProgram,
+    source_resources: Option<&BTreeMap<u32, Vec<u8>>>,
+) -> Result<BTreeMap<String, Vec<u8>>, OtaError> {
+    if program.resources.len() > nexa_updates::MAX_RESOURCE_COUNT {
+        return Err(OtaError::Update(UpdateError::Limit("resource count")));
+    }
+    let mut descriptors = BTreeMap::new();
+    let mut declared_total = 0u64;
+    for descriptor in &program.resources {
+        if descriptors.insert(descriptor.id.0, descriptor).is_some() {
+            return Err(OtaError::Invalid(
+                "portable program contains duplicate resource descriptors",
+            ));
+        }
+        declared_total = declared_total
+            .checked_add(descriptor.byte_length)
+            .ok_or(OtaError::Update(UpdateError::Limit("resource byte total")))?;
+    }
+    if declared_total > nexa_updates::MAX_BUNDLE_RESOURCE_BYTES {
+        return Err(OtaError::Update(UpdateError::Limit("resource byte total")));
+    }
+
+    let mut inputs = BTreeMap::<u32, PathBuf>::new();
+    for value in options.repeated("--resource") {
+        let Some((raw_id, raw_path)) = value.split_once('=') else {
+            return Err(OtaError::InvalidOption(
+                "--resource",
+                "expected n=<file>".to_owned(),
+            ));
+        };
+        let id = parse_num::<u32>("--resource", raw_id)?;
+        if raw_id != id.to_string() || raw_path.is_empty() {
+            return Err(OtaError::InvalidOption(
+                "--resource",
+                "expected canonical ResourceId n=<file>".to_owned(),
+            ));
+        }
+        if inputs.insert(id, PathBuf::from(raw_path)).is_some() {
+            return Err(OtaError::InvalidOption(
+                "--resource",
+                format!("resource {id} specified more than once"),
+            ));
+        }
+    }
+    if source_resources.is_some() && !inputs.is_empty() {
+        return Err(OtaError::Invalid(
+            "--resource cannot override assets resolved from --source",
+        ));
+    }
+    let supplied_count = source_resources.map_or(inputs.len(), BTreeMap::len);
+    let supplied_has_unknown = source_resources.map_or_else(
+        || inputs.keys().any(|id| !descriptors.contains_key(id)),
+        |resources| resources.keys().any(|id| !descriptors.contains_key(id)),
+    );
+    if supplied_count != descriptors.len() || supplied_has_unknown {
+        return Err(OtaError::Invalid(
+            "--resource inputs must exactly match the .nxb resource descriptor set",
+        ));
+    }
+
+    let mut resources = BTreeMap::new();
+    let mut actual_total = 0u64;
+    for (id, descriptor) in descriptors {
+        if descriptor.byte_length > nexa_updates::MAX_BUNDLE_RESOURCE_BYTES {
+            return Err(OtaError::Update(UpdateError::Limit("resource byte total")));
+        }
+        let bytes = if let Some(resources) = source_resources {
+            resources
+                .get(&id)
+                .cloned()
+                .ok_or(OtaError::Invalid("source image resource is missing"))?
+        } else {
+            let max = usize::try_from(descriptor.byte_length)
+                .unwrap_or(usize::MAX)
+                .min(nexa_updates::MAX_BUNDLE_RESOURCE_BYTES as usize);
+            read_limited(&inputs[&id], max)?
+        };
+        if bytes.len() as u64 != descriptor.byte_length {
+            return Err(OtaError::Invalid(
+                "resource byte length differs from .nxb descriptor",
+            ));
+        }
+        if Sha256Digest::of(&bytes).0 != descriptor.sha256 {
+            return Err(OtaError::Invalid(
+                "resource SHA-256 differs from .nxb descriptor",
+            ));
+        }
+        actual_total = actual_total
+            .checked_add(bytes.len() as u64)
+            .ok_or(OtaError::Update(UpdateError::Limit("resource byte total")))?;
+        if actual_total > nexa_updates::MAX_BUNDLE_RESOURCE_BYTES {
+            return Err(OtaError::Update(UpdateError::Limit("resource byte total")));
+        }
+        resources.insert(format!("resource-{id}"), bytes);
+    }
+    Ok(resources)
+}
+
+fn read_source_image_resources(
+    source_path: &Path,
+    module: &Module,
+) -> Result<
+    (
+        BTreeMap<String, PortableImageResource>,
+        BTreeMap<u32, Vec<u8>>,
+    ),
+    OtaError,
+> {
+    let mut names = BTreeSet::new();
+    for nodes in std::iter::once(module.body.as_slice())
+        .chain(module.screens.iter().map(|screen| screen.body.as_slice()))
+    {
+        nexa_ir::walk::walk_ir(
+            nodes,
+            &mut |node| {
+                if let Node::Image {
+                    source: ImageSource::Asset(name),
+                    ..
+                } = node
+                {
+                    names.insert(name.clone());
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    let project_root = source_path.parent().unwrap_or_else(|| Path::new("."));
+    let image_directory = project_root.join("assets/images");
+    let mut catalog = BTreeMap::new();
+    let mut payloads = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    for name in names {
+        let path = find_project_image(&image_directory, &name)?;
+        let bytes = read_limited(&path, nexa_updates::MAX_BUNDLE_RESOURCE_BYTES as usize)?;
+        let byte_length = u64::try_from(bytes.len())
+            .map_err(|_| OtaError::Update(UpdateError::Limit("resource byte total")))?;
+        total_bytes = total_bytes
+            .checked_add(byte_length)
+            .ok_or(OtaError::Update(UpdateError::Limit("resource byte total")))?;
+        if total_bytes > nexa_updates::MAX_BUNDLE_RESOURCE_BYTES {
+            return Err(OtaError::Update(UpdateError::Limit("resource byte total")));
+        }
+        let resource_id = nexa_compiler::portable_image_resource_id(&module.app_name, &name).0;
+        catalog.insert(
+            name,
+            PortableImageResource {
+                byte_length,
+                sha256: Sha256Digest::of(&bytes).0,
+            },
+        );
+        if payloads.insert(resource_id, bytes).is_some() {
+            return Err(OtaError::Compiler(
+                "stable ResourceId collision while packaging images".to_owned(),
+            ));
+        }
+    }
+    Ok((catalog, payloads))
+}
+
+fn find_project_image(directory: &Path, asset_name: &str) -> Result<PathBuf, OtaError> {
+    let Some((stem, extension)) = asset_name.rsplit_once('.') else {
+        return Err(OtaError::Invalid(
+            "portable image asset requires a file extension",
+        ));
+    };
+    let directory_metadata =
+        fs::symlink_metadata(directory).map_err(|error| io_error(directory, error))?;
+    if !directory_metadata.file_type().is_dir() {
+        return Err(OtaError::Compiler(format!(
+            "portable image directory must be a real directory: {}",
+            directory.display()
+        )));
+    }
+    let entries = fs::read_dir(directory).map_err(|error| io_error(directory, error))?;
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error(directory, error))?;
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let candidate_stem = path.file_stem().and_then(|value| value.to_str());
+        let candidate_extension = path.extension().and_then(|value| value.to_str());
+        if candidate_stem == Some(stem)
+            && candidate_extension.is_some_and(|value| value.eq_ignore_ascii_case(extension))
+        {
+            let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+            if !metadata.file_type().is_file() {
+                return Err(OtaError::Compiler(format!(
+                    "portable image asset must be a regular file: {}",
+                    path.display()
+                )));
+            }
+            matches.push(path);
+        }
+    }
+    match matches.as_slice() {
+        [path] => Ok(path.clone()),
+        [] => Err(OtaError::Compiler(format!(
+            "portable image asset `{asset_name}` was not found in {}",
+            directory.display()
+        ))),
+        _ => Err(OtaError::Compiler(format!(
+            "portable image asset `{asset_name}` has ambiguous files in {}",
+            directory.display()
+        ))),
+    }
+}
+
+fn verify(args: &[String]) -> Result<String, OtaError> {
+    let args = Options::parse(args, &verify_options(), &[])?;
+    let tuf_options = [
+        "--trusted-root",
+        "--metadata-url",
+        "--targets-url",
+        "--datastore",
+        "--target",
+    ];
+    let mut tuf_present = false;
+    for option in tuf_options {
+        tuf_present |= args.one(option)?.is_some();
+    }
+    let bundle_present = args.one("--bundle")?.is_some();
+    if tuf_present && bundle_present {
+        return Err(OtaError::Invalid(
+            "--bundle cannot be combined with TUF verification options",
+        ));
+    }
+    let raw = if tuf_present {
+        if tuf_options
+            .iter()
+            .any(|option| args.one(option).is_ok_and(|value| value.is_none()))
+        {
+            return Err(OtaError::Invalid(
+                "TUF verification requires --trusted-root, --metadata-url, --targets-url, --datastore, and --target",
+            ));
+        }
+        let root_path = args.required_path("--trusted-root")?;
+        let root = read_limited(&root_path, 1024 * 1024)?;
+        let metadata_url = parse_repository_url("--metadata-url", args.one("--metadata-url")?)?;
+        let targets_url = parse_repository_url("--targets-url", args.one("--targets-url")?)?;
+        let datastore = args.required_path("--datastore")?;
+        fs::create_dir_all(&datastore).map_err(|error| io_error(&datastore, error))?;
+        let target_name = args
+            .one("--target")?
+            .ok_or(OtaError::Missing("--target".to_owned()))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| OtaError::Invalid("cannot initialize TUF verification runtime"))?;
+        runtime.block_on(verify_tuf_bundle_target(
+            &root,
+            metadata_url,
+            targets_url,
+            datastore,
+            target_name,
+        ))?
+    } else {
+        let artifact = load_artifact(&args.required_path("--bundle")?)?;
+        artifact.encode()?
+    };
+    let artifact = BundleArtifact::decode(&raw)?;
+    let key = read_key(&args.required_path("--public-key")?)?;
+    let verified = verify_artifact(&artifact, &key, &args, 0)?;
+    Ok(format_verified(&verified))
+}
+
+fn parse_repository_url(option: &'static str, value: Option<&str>) -> Result<url::Url, OtaError> {
+    let value = value.ok_or_else(|| OtaError::Missing(option.to_owned()))?;
+    let parsed =
+        url::Url::parse(value).map_err(|_| OtaError::InvalidOption(option, value.to_owned()))?;
+    if !matches!(parsed.scheme(), "https" | "file") {
+        return Err(OtaError::InvalidOption(
+            option,
+            format!("{value} (use https: or file:; plain http: is forbidden)"),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn verify_options() -> Vec<&'static str> {
+    vec![
+        "--bundle",
+        "--trusted-root",
+        "--metadata-url",
+        "--targets-url",
+        "--datastore",
+        "--target",
+        "--public-key",
+        "--host-id",
+        "--platform",
+        "--app-id",
+        "--channel",
+        "--vm-abi",
+        "--render-contract",
+        "--minimum-release-sequence",
+        "--allow-capability",
+    ]
+}
+
+fn verify_artifact(
+    artifact: &BundleArtifact,
+    public_key_bytes: &[u8; 32],
+    args: &Options,
+    minimum_release_sequence: u64,
+) -> Result<VerifiedBundle, OtaError> {
+    let manifest = &artifact.signed_manifest.manifest;
+    let mut runtime = manifest.runtime.clone();
+    if let Some(value) = args.one("--host-id")? {
+        runtime.host_id = value.to_owned();
+    }
+    if let Some(value) = args.one("--vm-abi")? {
+        runtime.vm_abi = parse_num("--vm-abi", value)?;
+    }
+    if let Some(value) = args.one("--render-contract")? {
+        runtime.render_contract = parse_num("--render-contract", value)?;
+    }
+    let platform = args
+        .one("--platform")?
+        .map(parse_platform)
+        .transpose()?
+        .unwrap_or(manifest.platform);
+    let app_id = args.one("--app-id")?.unwrap_or(&manifest.app_id).to_owned();
+    let channel = args
+        .one("--channel")?
+        .unwrap_or(&manifest.channel)
+        .to_owned();
+    let min_sequence = args
+        .one("--minimum-release-sequence")?
+        .map(|value| parse_num("--minimum-release-sequence", value))
+        .transpose()?
+        .unwrap_or(minimum_release_sequence.max(manifest.release_sequence.saturating_sub(1)));
+    let mut capabilities = BTreeMap::new();
+    for value in args.repeated("--allow-capability") {
+        let (id, version) = value
+            .rsplit_once('=')
+            .ok_or_else(|| OtaError::InvalidOption("--allow-capability", value.to_owned()))?;
+        if capabilities
+            .insert(id.to_owned(), parse_num("--allow-capability", version)?)
+            .is_some()
+        {
+            return Err(OtaError::InvalidOption(
+                "--allow-capability",
+                format!("duplicate {id}"),
+            ));
+        }
+    }
+    let host = HostPolicy {
+        app_id,
+        platform,
+        channel,
+        runtime,
+        minimum_release_sequence: min_sequence,
+        allowed_capabilities: capabilities,
+    };
+    let verifying_key = VerifyingKey::from_bytes(public_key_bytes)
+        .map_err(|_| OtaError::Invalid("invalid Ed25519 public key"))?;
+    let trusted = [TrustedBundleKey {
+        id: artifact.signed_manifest.key_id.clone(),
+        key: verifying_key,
+        valid_from_sequence: 0,
+        revoked_at_sequence: None,
+    }];
+    verify_bundle(
+        &artifact.signed_manifest,
+        &trusted,
+        &host,
+        &artifact.program_bytes,
+        &artifact.resources,
+    )
+    .map_err(Into::into)
+}
+
+fn format_verified(value: &VerifiedBundle) -> String {
+    format!(
+        "verified release {} program {}",
+        value.release_sequence,
+        hex_digest(value.program_digest)
+    )
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelIndex {
+    schema_version: u16,
+    channel: String,
+    baseline: ArtifactRef,
+    last_known_good: Option<ArtifactRef>,
+    candidate: Option<ArtifactRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[derive(Eq, PartialEq)]
+struct ArtifactRef {
+    digest: String,
+    release_sequence: u64,
+}
+
+fn publish(args: &[String]) -> Result<String, OtaError> {
+    let mut values = verify_options();
+    values.extend([
+        "--channel-dir",
+        "--baseline",
+        "--tuf-repo",
+        "--targets-key",
+        "--snapshot-key",
+        "--timestamp-key",
+        "--expires-at",
+    ]);
+    let args = Options::parse(args, &values, &["--confirm-candidate"])?;
+    if args.one("--tuf-repo")?.is_some() {
+        return publish_tuf(&args);
+    }
+    let tuf_options = [
+        "--trusted-root",
+        "--metadata-url",
+        "--targets-url",
+        "--datastore",
+        "--target",
+        "--targets-key",
+        "--snapshot-key",
+        "--timestamp-key",
+        "--expires-at",
+    ];
+    let mut has_tuf_options = false;
+    for option in tuf_options {
+        has_tuf_options |= args.one(option)?.is_some();
+    }
+    if has_tuf_options {
+        return Err(OtaError::Invalid(
+            "TUF options require --tuf-repo for local repository publishing",
+        ));
+    }
+    let directory = PathBuf::from(args.required("--channel-dir")?);
+    let _lock = ChannelLock::acquire(&directory)?;
+    let index_path = directory.join("channel.json");
+    if args.flag("--confirm-candidate") {
+        if args.values.keys().any(|option| option != "--channel-dir")
+            || args.flags.iter().any(|flag| flag != "--confirm-candidate")
+        {
+            return Err(OtaError::Usage(
+                "--confirm-candidate accepts only --channel-dir",
+            ));
+        }
+        let mut index =
+            load_index(&index_path)?.ok_or(OtaError::Channel("channel not initialized"))?;
+        let candidate = index
+            .candidate
+            .take()
+            .ok_or(OtaError::Channel("no candidate to confirm"))?;
+        index.last_known_good = Some(candidate);
+        let sequence = index
+            .last_known_good
+            .as_ref()
+            .map_or(0, |value| value.release_sequence);
+        save_index(&directory, &index)?;
+        return Ok(format!(
+            "confirmed release {sequence} as last-known-good after operator health confirmation"
+        ));
+    }
+
+    let bundle_path = args.required_path("--bundle")?;
+    let public = read_key(&args.required_path("--public-key")?)?;
+    let bundle_bytes = read_limited(&bundle_path, nexa_updates::MAX_BUNDLE_ARTIFACT_BYTES)?;
+    let artifact = BundleArtifact::decode(&bundle_bytes)?;
+    let current = load_index(&index_path)?;
+    let floor = current.as_ref().map_or(0, |index| {
+        index
+            .last_known_good
+            .as_ref()
+            .map_or(index.baseline.release_sequence, |known_good| {
+                known_good
+                    .release_sequence
+                    .max(index.baseline.release_sequence)
+            })
+    });
+    let verified = verify_artifact(&artifact, &public, &args, floor)?;
+    let candidate = store_bundle(&directory, &bundle_bytes, verified.release_sequence)?;
+
+    let index = match current {
+        Some(mut index) => {
+            validate_index(&directory, &index)?;
+            if index.channel != artifact.signed_manifest.manifest.channel {
+                return Err(OtaError::Channel(
+                    "bundle release channel differs from local channel",
+                ));
+            }
+            if index.candidate.is_some() {
+                return Err(OtaError::Channel(
+                    "a candidate is already staged; confirm or roll it back first",
+                ));
+            }
+            if args.path("--baseline")?.is_some() {
+                return Err(OtaError::Channel(
+                    "baseline cannot change after initialization",
+                ));
+            }
+            validate_artifact_pair(&load_ref(&directory, &index.baseline)?, &artifact)?;
+            if let Some(known_good) = &index.last_known_good {
+                validate_artifact_pair(&load_ref(&directory, known_good)?, &artifact)?;
+            }
+            index.candidate = Some(candidate);
+            index
+        }
+        None => {
+            let baseline_path = args
+                .path("--baseline")?
+                .ok_or_else(|| OtaError::Missing("--baseline on first publish".into()))?;
+            let baseline_bytes =
+                read_limited(&baseline_path, nexa_updates::MAX_BUNDLE_ARTIFACT_BYTES)?;
+            let baseline = BundleArtifact::decode(&baseline_bytes)?;
+            let baseline_verified = verify_artifact(&baseline, &public, &args, 0)?;
+            validate_artifact_pair(&baseline, &artifact)?;
+            if baseline_verified.release_sequence >= verified.release_sequence {
+                return Err(OtaError::Channel(
+                    "candidate release sequence must exceed baseline",
+                ));
+            }
+            let baseline_ref = store_bundle(
+                &directory,
+                &baseline_bytes,
+                baseline_verified.release_sequence,
+            )?;
+            ChannelIndex {
+                schema_version: 1,
+                channel: artifact.signed_manifest.manifest.channel.clone(),
+                baseline: baseline_ref,
+                last_known_good: None,
+                candidate: Some(candidate),
+            }
+        }
+    };
+    validate_index(&directory, &index)?;
+    save_index(&directory, &index)?;
+    Ok(format!(
+        "staged release {} as local channel candidate",
+        verified.release_sequence
+    ))
+}
+
+fn publish_tuf(args: &Options) -> Result<String, OtaError> {
+    let forbidden = [
+        "--channel-dir",
+        "--baseline",
+        "--confirm-candidate",
+        "--metadata-url",
+        "--targets-url",
+        "--datastore",
+        "--target",
+    ];
+    if forbidden
+        .iter()
+        .any(|option| args.one(option).is_ok_and(|value| value.is_some()) || args.flag(option))
+    {
+        return Err(OtaError::Invalid(
+            "TUF publish options cannot be combined with channel or verify options",
+        ));
+    }
+    let bundle = args.required_path("--bundle")?;
+    let public = read_key(&args.required_path("--public-key")?)?;
+    let root = args.required_path("--trusted-root")?;
+    let repo = PathBuf::from(args.required("--tuf-repo")?);
+    let targets = args.required_path("--targets-key")?;
+    let snapshot = args.required_path("--snapshot-key")?;
+    let timestamp = args.required_path("--timestamp-key")?;
+    let expires = args.required("--expires-at")?;
+    let bytes = read_limited(&bundle, nexa_updates::MAX_BUNDLE_ARTIFACT_BYTES)?;
+    let artifact = BundleArtifact::decode(&bytes)?;
+    verify_artifact(&artifact, &public, args, 0)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| OtaError::Invalid("cannot initialize TUF publishing runtime"))?;
+    runtime.block_on(publish_tuf_bundle(
+        &bundle, root, &repo, targets, snapshot, timestamp, expires,
+    ))?;
+    Ok(format!("published TUF repository at {}", repo.display()))
+}
+
+fn rollback(args: &[String]) -> Result<String, OtaError> {
+    let args = Options::parse(args, &["--channel-dir"], &[])?;
+    let directory = PathBuf::from(args.required("--channel-dir")?);
+    let _lock = ChannelLock::acquire(&directory)?;
+    let index_path = directory.join("channel.json");
+    let mut index = load_index(&index_path)?.ok_or(OtaError::Channel("channel not initialized"))?;
+    validate_index(&directory, &index)?;
+    if let Some(candidate) = index.candidate.take() {
+        let fallback = index
+            .last_known_good
+            .as_ref()
+            .unwrap_or(&index.baseline)
+            .release_sequence;
+        save_index(&directory, &index)?;
+        return Ok(format!(
+            "rolled back candidate release {}; channel selects release {fallback}",
+            candidate.release_sequence
+        ));
+    }
+    if let Some(known_good) = index.last_known_good.take() {
+        let baseline = index.baseline.release_sequence;
+        save_index(&directory, &index)?;
+        return Ok(format!(
+            "rolled back last-known-good release {}; channel selects baseline release {baseline}",
+            known_good.release_sequence
+        ));
+    }
+    Err(OtaError::Channel("baseline is the only retained position"))
+}
+
+fn validate_artifact_pair(
+    baseline: &BundleArtifact,
+    candidate: &BundleArtifact,
+) -> Result<(), OtaError> {
+    let left = &baseline.signed_manifest.manifest;
+    let right = &candidate.signed_manifest.manifest;
+    if left.app_id != right.app_id
+        || left.platform != right.platform
+        || left.channel != right.channel
+        || left.runtime != right.runtime
+    {
+        return Err(OtaError::Channel(
+            "baseline and candidate host compatibility must match",
+        ));
+    }
+    Ok(())
+}
+
+fn store_bundle(directory: &Path, bytes: &[u8], sequence: u64) -> Result<ArtifactRef, OtaError> {
+    let digest = hex_digest(Sha256Digest::of(bytes));
+    let path = directory.join("bundles").join(format!("{digest}.nxota"));
+    if path.exists() {
+        if read_limited(&path, nexa_updates::MAX_BUNDLE_ARTIFACT_BYTES)? != bytes {
+            return Err(OtaError::Channel("content-addressed bundle collision"));
+        }
+    } else {
+        write_atomic(&path, bytes, false)?;
+    }
+    Ok(ArtifactRef {
+        digest,
+        release_sequence: sequence,
+    })
+}
+
+fn load_ref(directory: &Path, reference: &ArtifactRef) -> Result<BundleArtifact, OtaError> {
+    if reference.digest.len() != 64
+        || !reference
+            .digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(OtaError::Channel("invalid content reference"));
+    }
+    let path = directory
+        .join("bundles")
+        .join(format!("{}.nxota", reference.digest));
+    let bytes = read_limited(&path, nexa_updates::MAX_BUNDLE_ARTIFACT_BYTES)?;
+    if hex_digest(Sha256Digest::of(&bytes)) != reference.digest {
+        return Err(OtaError::Channel(
+            "content-addressed bundle digest mismatch",
+        ));
+    }
+    let artifact = BundleArtifact::decode(&bytes)?;
+    if artifact.signed_manifest.manifest.release_sequence != reference.release_sequence {
+        return Err(OtaError::Channel(
+            "bundle sequence differs from channel index",
+        ));
+    }
+    Ok(artifact)
+}
+
+fn validate_index(directory: &Path, index: &ChannelIndex) -> Result<(), OtaError> {
+    if index.schema_version != 1 {
+        return Err(OtaError::Channel("unsupported channel index version"));
+    }
+    let baseline = load_ref(directory, &index.baseline)?;
+    if baseline.signed_manifest.manifest.channel != index.channel {
+        return Err(OtaError::Channel("baseline channel differs from index"));
+    }
+    let mut previous = index.baseline.release_sequence;
+    for reference in [&index.last_known_good, &index.candidate]
+        .into_iter()
+        .flatten()
+    {
+        if reference.release_sequence <= previous {
+            return Err(OtaError::Channel(
+                "retained release sequences are not increasing",
+            ));
+        }
+        let artifact = load_ref(directory, reference)?;
+        validate_artifact_pair(&baseline, &artifact)?;
+        previous = reference.release_sequence;
+    }
+    Ok(())
+}
+
+fn load_index(path: &Path) -> Result<Option<ChannelIndex>, OtaError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = read_limited(path, 1024 * 1024)?;
+    let index: ChannelIndex = serde_json::from_slice(&bytes)
+        .map_err(|_| OtaError::Channel("channel index is malformed"))?;
+    if index.schema_version != 1 {
+        return Err(OtaError::Channel("unsupported channel index version"));
+    }
+    Ok(Some(index))
+}
+
+fn save_index(directory: &Path, index: &ChannelIndex) -> Result<(), OtaError> {
+    validate_index(directory, index)?;
+    let bytes = serde_json::to_vec_pretty(index)
+        .map_err(|_| OtaError::Channel("cannot encode channel index"))?;
+    write_atomic(&directory.join("channel.json"), &bytes, true)
+}
+
+struct ChannelLock(PathBuf);
+
+impl ChannelLock {
+    fn acquire(directory: &Path) -> Result<Self, OtaError> {
+        fs::create_dir_all(directory).map_err(|e| io_error(directory, e))?;
+        let path = directory.join(".nexa-ota.lock");
+        OpenOptions::new().write(true).create_new(true).open(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                OtaError::Channel("another channel write is active; remove a stale .nexa-ota.lock only after confirming no writer is running")
+            } else { io_error(&path, error) }
+        })?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ChannelLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<(), OtaError> {
+    let parent = output_parent(path);
+    fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+    if !replace && path.exists() {
+        return Err(OtaError::Channel("output already exists"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(OtaError::Invalid("invalid output name"))?;
+    for _ in 0..32 {
+        let temporary = parent.join(format!(
+            ".{name}.tmp.{}.{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(&temporary, error)),
+        };
+        let result = (|| {
+            file.write_all(bytes).map_err(|e| io_error(&temporary, e))?;
+            file.sync_all().map_err(|e| io_error(&temporary, e))?;
+            drop(file);
+            if !replace && path.exists() {
+                return Err(OtaError::Channel("output already exists"));
+            }
+            fs::rename(&temporary, path).map_err(|e| io_error(path, e))?;
+            if let Ok(directory) = File::open(parent) {
+                directory.sync_all().map_err(|e| io_error(parent, e))?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        return result;
+    }
+    Err(OtaError::Channel("cannot allocate atomic temporary file"))
+}
+
+fn output_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn load_artifact(path: &Path) -> Result<BundleArtifact, OtaError> {
+    BundleArtifact::decode(&read_limited(
+        path,
+        nexa_updates::MAX_BUNDLE_ARTIFACT_BYTES,
+    )?)
+    .map_err(Into::into)
+}
+
+fn read_key(path: &Path) -> Result<[u8; 32], OtaError> {
+    read_limited(path, 32)?
+        .try_into()
+        .map_err(|_| OtaError::Invalid("key file must contain 32 raw bytes"))
+}
+
+fn read_limited(path: &Path, max: usize) -> Result<Vec<u8>, OtaError> {
+    let metadata = fs::metadata(path).map_err(|e| io_error(path, e))?;
+    if metadata.len() > max as u64 {
+        return Err(OtaError::Invalid("input exceeds size limit"));
+    }
+    let file = File::open(path).map_err(|e| io_error(path, e))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_error(path, e))?;
+    if bytes.len() > max {
+        return Err(OtaError::Invalid("input exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
+fn io_error(path: &Path, error: std::io::Error) -> OtaError {
+    OtaError::Io(path.to_owned(), error.to_string())
+}
+
+fn parse_platform(value: &str) -> Result<Platform, OtaError> {
+    match value {
+        "ios" => Ok(Platform::Ios),
+        "android" => Ok(Platform::Android),
+        _ => Err(OtaError::InvalidOption("--platform", value.to_owned())),
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(option: &'static str, value: &str) -> Result<T, OtaError> {
+    value
+        .parse()
+        .map_err(|_| OtaError::InvalidOption(option, value.to_owned()))
+}
+
+fn hex_digest(digest: Sha256Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(64);
+    for byte in digest.0 {
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 15) as usize] as char);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexa_program::{Manifest, ResourceDescriptor, ResourceId, StateSchema, TypesAndConstants};
+    use nexa_testkit::TempDir;
+
+    fn portable(directory: &Path) -> PathBuf {
+        portable_with_resources(directory, vec![])
+    }
+
+    fn portable_with_resources(directory: &Path, resources: Vec<ResourceDescriptor>) -> PathBuf {
+        let program = PortableProgram {
+            manifest: Manifest {
+                app_identity: "dev.nexa.sample".into(),
+                minimum_runtime_abi: 1,
+                semantic_contract_version: 1,
+                section_digests: vec![],
+            },
+            types_and_constants: TypesAndConstants {
+                types: vec![],
+                constants: vec![],
+            },
+            state_schema: StateSchema {
+                slots: vec![],
+                bindings: vec![],
+            },
+            templates: vec![],
+            functions: vec![],
+            capabilities: vec![],
+            resources,
+            source_map: None,
+            extensions: vec![],
+        };
+        let path = directory.join("app.nxb");
+        fs::write(&path, program.encode().expect("encode .nxb")).expect("write .nxb");
+        path
+    }
+
+    fn resource_descriptor(id: u32, bytes: &[u8]) -> ResourceDescriptor {
+        ResourceDescriptor {
+            id: ResourceId(id),
+            media_type: "application/octet-stream".into(),
+            byte_length: bytes.len() as u64,
+            sha256: Sha256Digest::of(bytes).0,
+        }
+    }
+
+    fn keys(directory: &Path, seed: u8) -> (PathBuf, PathBuf) {
+        let signing = SigningKey::from_bytes(&[seed; 32]);
+        let secret = directory.join("secret.key");
+        let public = directory.join("public.key");
+        fs::write(secret.as_path(), [seed; 32]).expect("write secret");
+        fs::write(public.as_path(), signing.verifying_key().to_bytes()).expect("write public");
+        (secret, public)
+    }
+
+    fn build_args(program: &Path, secret: &Path, output: &Path, sequence: u64) -> Vec<String> {
+        let raw = [
+            "build".to_owned(),
+            "--program".into(),
+            program.display().to_string(),
+            "--signing-key".into(),
+            secret.display().to_string(),
+            "--key-id".into(),
+            "test-key".into(),
+            "--release-sequence".into(),
+            sequence.to_string(),
+            "--platform".into(),
+            "ios".into(),
+            "--channel".into(),
+            "staging".into(),
+            "--host-id".into(),
+            "test-host".into(),
+            "--out".into(),
+            output.display().to_string(),
+        ];
+        raw.into_iter().collect()
+    }
+
+    fn publish_args(bundle: &Path, public: &Path, channel: &Path) -> Vec<String> {
+        [
+            "publish".to_owned(),
+            "--bundle".into(),
+            bundle.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+            "--channel-dir".into(),
+            channel.display().to_string(),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn build_verify_publish_health_confirmation_and_rollback_are_local() {
+        let temp = TempDir::new("nexa-ota-cli-local");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 44);
+        let baseline = temp.path().join("baseline.nxota");
+        let built = execute(&build_args(&program, &secret, &baseline, 1)).unwrap();
+        let public_hex = fs::read(&public)
+            .expect("read public key")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(built.contains(&format!("trusted key: test-key={public_hex}")));
+        let verify = [
+            "verify".to_owned(),
+            "--bundle".into(),
+            baseline.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ];
+        assert!(execute(&verify).unwrap().contains("verified release 1"));
+        let candidate = temp.path().join("candidate.nxota");
+        execute(&build_args(&program, &secret, &candidate, 2)).unwrap();
+        let channel = temp.path().join("channel");
+        let mut publish = publish_args(&candidate, &public, &channel);
+        publish.extend(["--baseline".to_owned(), baseline.display().to_string()]);
+        assert!(execute(&publish).unwrap().contains("staged release 2"));
+        let index = load_index(&channel.join("channel.json")).unwrap().unwrap();
+        assert_eq!(index.baseline.release_sequence, 1);
+        assert_eq!(
+            index.candidate.as_ref().map(|item| item.release_sequence),
+            Some(2)
+        );
+        let confirm = [
+            "publish".to_owned(),
+            "--confirm-candidate".into(),
+            "--channel-dir".into(),
+            channel.display().to_string(),
+        ];
+        assert!(execute(&confirm).unwrap().contains("confirmed release 2"));
+        assert!(
+            execute(&[
+                "rollback".into(),
+                "--channel-dir".into(),
+                channel.display().to_string()
+            ])
+            .unwrap()
+            .contains("baseline release 1")
+        );
+        let index = load_index(&channel.join("channel.json")).unwrap().unwrap();
+        assert_eq!(index.last_known_good, None);
+        assert_eq!(index.candidate, None);
+    }
+
+    #[test]
+    fn build_bundles_exact_descriptor_resources_with_verified_digests() {
+        let temp = TempDir::new("nexa-ota-resources");
+        let first = b"first resource";
+        let second = b"second resource";
+        let program = portable_with_resources(
+            temp.path(),
+            vec![
+                resource_descriptor(9, second),
+                resource_descriptor(4, first),
+            ],
+        );
+        let first_path = temp.path().join("first=payload.bin");
+        let second_path = temp.path().join("second.bin");
+        fs::write(&first_path, first).expect("write first payload");
+        fs::write(&second_path, second).expect("write second payload");
+        let (secret, public) = keys(temp.path(), 71);
+        let bundle_path = temp.path().join("resources.nxota");
+        let mut args = build_args(&program, &secret, &bundle_path, 3);
+        args.extend([
+            "--resource".into(),
+            format!("9={}", second_path.display()),
+            "--resource".into(),
+            format!("4={}", first_path.display()),
+        ]);
+        execute(&args).expect("build signed resource bundle");
+
+        let artifact = load_artifact(&bundle_path).expect("decode bundle");
+        assert_eq!(artifact.resources.len(), 2);
+        assert_eq!(artifact.resources["resource-4"], first);
+        assert_eq!(artifact.resources["resource-9"], second);
+        assert_eq!(
+            artifact
+                .signed_manifest
+                .manifest
+                .resources
+                .iter()
+                .map(|resource| (resource.id.as_str(), resource.size, resource.sha256))
+                .collect::<Vec<_>>(),
+            vec![
+                ("resource-4", first.len() as u64, Sha256Digest::of(first)),
+                ("resource-9", second.len() as u64, Sha256Digest::of(second)),
+            ]
+        );
+
+        let verify = [
+            "verify".to_owned(),
+            "--bundle".into(),
+            bundle_path.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ];
+        assert!(execute(&verify).unwrap().contains("verified release 3"));
+    }
+
+    #[test]
+    fn build_rejects_resource_set_size_and_digest_mismatches_before_output() {
+        let temp = TempDir::new("nexa-ota-resource-rejections");
+        let expected = b"expected resource";
+        let program = portable_with_resources(temp.path(), vec![resource_descriptor(12, expected)]);
+        let (secret, _) = keys(temp.path(), 83);
+        let provided = temp.path().join("provided.bin");
+        let build = |input: Option<&str>, file_bytes: &[u8], name: &str| {
+            fs::write(&provided, file_bytes).expect("write resource input");
+            let output = temp.path().join(name);
+            let mut args = build_args(&program, &secret, &output, 4);
+            if let Some(input) = input {
+                args.extend(["--resource".into(), input.to_owned()]);
+            }
+            let result = execute(&args);
+            assert!(
+                !output.exists(),
+                "invalid resources must fail before signing output"
+            );
+            result
+        };
+
+        assert!(matches!(
+            build(None, expected, "missing.nxota"),
+            Err(OtaError::Invalid(
+                "--resource inputs must exactly match the .nxb resource descriptor set"
+            ))
+        ));
+        let extra = format!("13={}", provided.display());
+        assert!(matches!(
+            build(Some(&extra), expected, "extra.nxota"),
+            Err(OtaError::Invalid(
+                "--resource inputs must exactly match the .nxb resource descriptor set"
+            ))
+        ));
+        let duplicate = format!("12={}", provided.display());
+        let duplicate_result = {
+            fs::write(&provided, expected).expect("write matching payload");
+            let output = temp.path().join("duplicate.nxota");
+            let mut args = build_args(&program, &secret, &output, 5);
+            args.extend([
+                "--resource".into(),
+                duplicate.clone(),
+                "--resource".into(),
+                duplicate,
+            ]);
+            let result = execute(&args);
+            assert!(!output.exists());
+            result
+        };
+        assert!(matches!(
+            duplicate_result,
+            Err(OtaError::InvalidOption("--resource", _))
+        ));
+        let correct_id = format!("12={}", provided.display());
+        assert!(matches!(
+            build(Some(&correct_id), b"wrong length", "size.nxota"),
+            Err(OtaError::Invalid(
+                "resource byte length differs from .nxb descriptor"
+            ))
+        ));
+
+        let wrong_digest_program = portable_with_resources(
+            temp.path(),
+            vec![ResourceDescriptor {
+                id: ResourceId(12),
+                media_type: "application/octet-stream".into(),
+                byte_length: expected.len() as u64,
+                sha256: Sha256Digest::of(b"different bytes").0,
+            }],
+        );
+        fs::write(&provided, expected).expect("write size-correct payload");
+        let output = temp.path().join("digest.nxota");
+        let mut args = build_args(&wrong_digest_program, &secret, &output, 6);
+        args.extend(["--resource".into(), correct_id]);
+        assert!(matches!(
+            execute(&args),
+            Err(OtaError::Invalid(
+                "resource SHA-256 differs from .nxb descriptor"
+            ))
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn candidate_confirmation_rejects_ignored_compatibility_options() {
+        let temp = TempDir::new("nexa-ota-confirm-options");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 52);
+        let baseline = temp.path().join("baseline.nxota");
+        let candidate = temp.path().join("candidate.nxota");
+        execute(&build_args(&program, &secret, &baseline, 1)).unwrap();
+        execute(&build_args(&program, &secret, &candidate, 2)).unwrap();
+        let channel = temp.path().join("channel");
+        let mut publish = publish_args(&candidate, &public, &channel);
+        publish.extend(["--baseline".into(), baseline.display().to_string()]);
+        execute(&publish).unwrap();
+
+        let error = execute(&[
+            "publish".into(),
+            "--confirm-candidate".into(),
+            "--channel-dir".into(),
+            channel.display().to_string(),
+            "--channel".into(),
+            "other-channel".into(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            OtaError::Usage("--confirm-candidate accepts only --channel-dir")
+        ));
+        let index = load_index(&channel.join("channel.json")).unwrap().unwrap();
+        assert_eq!(
+            index.candidate.as_ref().map(|value| value.release_sequence),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn verify_accepts_complete_tuf_options_and_rejects_partial_or_mixed_sets() {
+        let temp = TempDir::new("nexa-ota-cli-tuf-verify");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nexa-updates/tests/data/consistent-snapshots");
+        let root = fixture.join("metadata/1.root.json");
+        let pubkey = temp.path().join("public.key");
+        fs::write(
+            &pubkey,
+            SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+        )
+        .expect("write public key");
+        let metadata_url = url::Url::from_directory_path(fixture.join("metadata")).unwrap();
+        let targets_url = url::Url::from_directory_path(fixture.join("targets")).unwrap();
+        let tuf_verify = [
+            "verify".to_owned(),
+            "--trusted-root".into(),
+            root.display().to_string(),
+            "--metadata-url".into(),
+            metadata_url.to_string(),
+            "--targets-url".into(),
+            targets_url.to_string(),
+            "--datastore".into(),
+            temp.path().join("tuf-state").display().to_string(),
+            "--target".into(),
+            "data1.txt".into(),
+            "--public-key".into(),
+            pubkey.display().to_string(),
+        ];
+        let error = execute(&tuf_verify).unwrap_err().to_string();
+        assert!(error.contains("bundle artifact magic"), "{error}");
+        let http_error =
+            parse_repository_url("--metadata-url", Some("http://example.test/metadata"))
+                .unwrap_err()
+                .to_string();
+        assert!(http_error.contains("plain http: is forbidden"));
+        assert!(
+            parse_repository_url("--metadata-url", Some("https://example.test/metadata")).is_ok()
+        );
+
+        let partial = [
+            "verify".to_owned(),
+            "--trusted-root".into(),
+            root.display().to_string(),
+        ];
+        assert!(
+            execute(&partial)
+                .unwrap_err()
+                .to_string()
+                .contains("TUF verification requires")
+        );
+
+        let mixed = [
+            "verify".to_owned(),
+            "--bundle".into(),
+            "unused".into(),
+            "--trusted-root".into(),
+            root.display().to_string(),
+        ];
+        assert!(
+            execute(&mixed)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined")
+        );
+    }
+
+    #[test]
+    fn first_publish_requires_baseline_and_candidate_rolls_back_first() {
+        let temp = TempDir::new("nexa-ota-cli-rollback");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 45);
+        let baseline = temp.path().join("baseline.nxota");
+        execute(&build_args(&program, &secret, &baseline, 1)).unwrap();
+        let candidate = temp.path().join("candidate.nxota");
+        execute(&build_args(&program, &secret, &candidate, 2)).unwrap();
+        let channel = temp.path().join("channel");
+        assert!(matches!(
+            execute(&publish_args(&candidate, &public, &channel)),
+            Err(OtaError::Missing(_))
+        ));
+        let mut publish = publish_args(&candidate, &public, &channel);
+        publish.extend(["--baseline".into(), baseline.display().to_string()]);
+        execute(&publish).unwrap();
+        assert!(
+            execute(&[
+                "rollback".into(),
+                "--channel-dir".into(),
+                channel.display().to_string()
+            ])
+            .unwrap()
+            .contains("rolled back candidate release 2")
+        );
+        let index = load_index(&channel.join("channel.json")).unwrap().unwrap();
+        assert_eq!(index.candidate, None);
+        assert_eq!(index.baseline.release_sequence, 1);
+    }
+
+    #[test]
+    fn channel_publish_rejects_tuf_repository_options_without_tuf_repo() {
+        let temp = TempDir::new("nexa-ota-cli-tuf-options");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 50);
+        let candidate = temp.path().join("candidate.nxota");
+        execute(&build_args(&program, &secret, &candidate, 2)).unwrap();
+        let channel = temp.path().join("channel");
+        let mut args = publish_args(&candidate, &public, &channel);
+        args.extend(["--baseline".into(), candidate.display().to_string()]);
+        args.extend(["--targets-key".into(), "ignored.pem".into()]);
+        assert!(matches!(
+            execute(&args),
+            Err(OtaError::Invalid(
+                "TUF options require --tuf-repo for local repository publishing"
+            ))
+        ));
+        assert!(!channel.exists());
+    }
+
+    #[test]
+    fn tuf_publish_writes_verifiable_repository_and_rejects_bad_keys_atomically() {
+        let temp = TempDir::new("nexa-ota-tuf-publish");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 49);
+        let bundle = temp.path().join("release.nxota");
+        execute(&build_args(&program, &secret, &bundle, 1)).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tuf-publish");
+        let root = fixtures.join("root.json");
+        let role_key = fixtures.join("role-key.pem");
+        let repo = temp.path().join("repository");
+        let args = [
+            "publish".into(),
+            "--bundle".into(),
+            bundle.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+            "--tuf-repo".into(),
+            repo.display().to_string(),
+            "--trusted-root".into(),
+            root.display().to_string(),
+            "--targets-key".into(),
+            role_key.display().to_string(),
+            "--snapshot-key".into(),
+            role_key.display().to_string(),
+            "--timestamp-key".into(),
+            role_key.display().to_string(),
+            "--expires-at".into(),
+            "2999-01-01T00:00:00Z".into(),
+        ];
+        assert!(execute(&args).unwrap().contains("published TUF repository"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let metadata = url::Url::from_directory_path(repo.join("metadata")).unwrap();
+        let targets = url::Url::from_directory_path(repo.join("targets")).unwrap();
+        let datastore = temp.path().join("tuf-state");
+        fs::create_dir(&datastore).unwrap();
+        let verified = runtime
+            .block_on(verify_tuf_bundle_target(
+                &fs::read(&root).unwrap(),
+                metadata,
+                targets,
+                datastore,
+                "release.nxota",
+            ))
+            .unwrap();
+        assert_eq!(verified, fs::read(&bundle).unwrap());
+
+        let failed_repo = temp.path().join("failed-repository");
+        let mut bad = args.to_vec();
+        let slot = bad
+            .iter()
+            .position(|value| value == &role_key.display().to_string())
+            .unwrap();
+        bad[slot] = temp.path().join("missing-key.pem").display().to_string();
+        let repo_arg_slot = bad.iter().position(|value| value == "--tuf-repo").unwrap() + 1;
+        bad[repo_arg_slot] = failed_repo.display().to_string();
+        assert!(execute(&bad).is_err());
+        assert!(!failed_repo.exists());
+
+        let invalid_key = temp.path().join("invalid-key.pem");
+        fs::write(&invalid_key, b"not a PEM key").unwrap();
+        let invalid_repo = temp.path().join("invalid-key-repository");
+        let mut invalid = args.to_vec();
+        let repo_arg_slot = invalid
+            .iter()
+            .position(|value| value == "--tuf-repo")
+            .unwrap()
+            + 1;
+        invalid[repo_arg_slot] = invalid_repo.display().to_string();
+        for option in ["--targets-key", "--snapshot-key", "--timestamp-key"] {
+            let key_slot = invalid.iter().position(|value| value == option).unwrap() + 1;
+            invalid[key_slot] = invalid_key.display().to_string();
+        }
+        assert!(execute(&invalid).is_err());
+        assert!(!invalid_repo.exists());
+    }
+
+    #[test]
+    fn source_build_compiles_supported_subset_and_rejects_unsupported_source_without_artifact() {
+        let temp = TempDir::new("nexa-ota-cli-source");
+        let (secret, public) = keys(temp.path(), 47);
+        let source = temp.path().join("App.nx");
+        fs::write(
+            &source,
+            "app Counter { state count: Int32 = 0\n Text(count)\n}",
+        )
+        .unwrap();
+        let output = temp.path().join("source.nxota");
+        let mut args = build_args(&source, &secret, &output, 3);
+        let source_slot = args.iter().position(|value| value == "--program").unwrap();
+        args[source_slot] = "--source".into();
+        assert!(execute(&args).unwrap().contains("built signed OTA bundle"));
+        let artifact = load_artifact(&output).unwrap();
+        let verify = [
+            "verify".to_owned(),
+            "--bundle".into(),
+            output.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ];
+        assert!(execute(&verify).unwrap().contains("verified release 3"));
+        assert!(artifact.program_bytes.starts_with(b"NXB"));
+
+        fs::write(
+            &source,
+            "app Unsupported { state items: Array<String> = []\n Text(items)\n}",
+        )
+        .unwrap();
+        let rejected = temp.path().join("unsupported.nxota");
+        let mut args = build_args(&source, &secret, &rejected, 4);
+        let source_slot = args.iter().position(|value| value == "--program").unwrap();
+        args[source_slot] = "--source".into();
+        let error = execute(&args);
+        assert!(
+            matches!(error, Err(OtaError::Compiler(_))),
+            "unexpected OTA result: {error:?}"
+        );
+        assert!(!rejected.exists());
+    }
+
+    #[test]
+    fn source_build_packages_referenced_images_into_the_signed_resource_set() {
+        let temp = TempDir::new("nexa-ota-source-image");
+        let image_directory = temp.path().join("assets/images");
+        fs::create_dir_all(&image_directory).expect("create app image directory");
+        let image = b"portable-image-payload";
+        fs::write(image_directory.join("hero.png"), image).expect("write app image");
+        let source = temp.path().join("App.nx");
+        fs::write(
+            &source,
+            "app ImageOTA { Image(asset: \"hero.png\", description: \"Hero\", fit: Fill) }",
+        )
+        .expect("write image app");
+        let (secret, public) = keys(temp.path(), 52);
+        let output = temp.path().join("image.nxota");
+        let mut args = build_args(&source, &secret, &output, 5);
+        let source_slot = args.iter().position(|value| value == "--program").unwrap();
+        args[source_slot] = "--source".into();
+        execute(&args).expect("build signed image OTA bundle");
+
+        let artifact = load_artifact(&output).expect("decode image bundle");
+        let program = PortableProgram::decode(&artifact.program_bytes).expect("decode image .nxb");
+        assert_eq!(program.manifest.minimum_runtime_abi, 4);
+        assert_eq!(program.resources.len(), 1);
+        let resource_id = nexa_compiler::portable_image_resource_id("ImageOTA", "hero.png").0;
+        assert_eq!(
+            artifact.resources[&format!("resource-{resource_id}")],
+            image
+        );
+        assert_eq!(
+            program.resources[0].sha256,
+            Sha256Digest::of(image).0,
+            "portable descriptor and signed payload digest must agree"
+        );
+        let verify = [
+            "verify".to_owned(),
+            "--bundle".into(),
+            output.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ];
+        assert!(execute(&verify).unwrap().contains("verified release 5"));
+
+        fs::remove_file(image_directory.join("hero.png")).expect("remove referenced image");
+        let missing = temp.path().join("missing-image.nxota");
+        let mut missing_args = build_args(&source, &secret, &missing, 6);
+        let source_slot = missing_args
+            .iter()
+            .position(|value| value == "--program")
+            .unwrap();
+        missing_args[source_slot] = "--source".into();
+        assert!(execute(&missing_args).is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn bad_program_and_bad_key_are_rejected_without_output() {
+        let temp = TempDir::new("nexa-ota-cli-invalid");
+        let (secret, _) = keys(temp.path(), 46);
+        let bad = temp.path().join("bad.nxb");
+        fs::write(&bad, b"not a program").unwrap();
+        let output = temp.path().join("bad.nxota");
+        assert!(execute(&build_args(&bad, &secret, &output, 1)).is_err());
+        assert!(!output.exists());
+        let program = portable(temp.path());
+        fs::write(&secret, [0u8; 31]).unwrap();
+        assert!(execute(&build_args(&program, &secret, &output, 1)).is_err());
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn relative_output_uses_current_directory_as_parent() {
+        assert_eq!(output_parent(Path::new("out.nxota")), Path::new("."));
+        assert_eq!(
+            output_parent(Path::new("build/out.nxota")),
+            Path::new("build")
+        );
+    }
+}

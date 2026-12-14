@@ -191,6 +191,89 @@ fn dev_screen_cache_reuses_screens_when_only_unreferenced_implementations_change
 }
 
 #[test]
+fn dev_folded_screen_cache_matches_clean_ir_across_screen_and_animation_edits() {
+    let project = TestProject::new("nexa-dev-folded-screen-cache");
+    let entry = project.write(
+        "App.nx",
+        "import \"screens/Home.nx\"\nimport \"screens/Details.nx\"\napp ScreenCache { state count: Float64 = 0.0  NavigationStack(root: Home) }\n",
+    );
+    let home = project.write(
+        "screens/Home.nx",
+        "screen Home { Column { Text(\"Home 1\") Text(count) Button(\"Increment\") { count = count + 1.0 } } }\n",
+    );
+    let details = project.write(
+        "screens/Details.nx",
+        "screen Details { Column { Text(\"Details\") Text(count) } }\n",
+    );
+    let targets = [Target::Swift];
+    let mut warm = IncrementalProjectCompiler::default();
+    warm.use_native_source_watcher(entry.parent().expect("project root"))
+        .expect("watch source root");
+
+    let assert_clean_match = |warm_module: &nexa_ir::Module| {
+        let cold = nexa_compiler::compile_file_for_target(&entry, Target::Swift)
+            .expect("compile clean AOT IR");
+        assert_eq!(
+            serde_json::to_value(warm_module).expect("serialize warm IR"),
+            serde_json::to_value(cold).expect("serialize clean IR"),
+        );
+    };
+
+    let initial = warm
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("initial DevRuntime compile");
+    assert_clean_match(&initial[0].module);
+
+    project.write(
+        "screens/Home.nx",
+        "screen Home { Column { Text(\"Home 2\") Text(count) Button(\"Increment\") { count = count + 1.0 } } }\n",
+    );
+    warm.mark_source_changed(&home);
+    let after_screen_edit = warm
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("incremental compile after screen edit");
+    assert_eq!(warm.last_compile_stats().reused_screens, 1);
+    assert_clean_match(&after_screen_edit[0].module);
+
+    project.write(
+        "screens/Details.nx",
+        "screen Details { Column { Text(\"Details\") Text(count) Button(\"Animated increment\") { withAnimation(EaseIn) { count = count + 1.0 } } } }\n",
+    );
+    warm.mark_source_changed(&details);
+    let with_animation = warm
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("compile animation edit");
+    assert_eq!(warm.last_compile_stats().reused_screens, 1);
+    assert_clean_match(&with_animation[0].module);
+
+    project.write(
+        "screens/Home.nx",
+        "screen Home { Column { Text(\"Home 3\") Text(count) Button(\"Increment\") { count = count + 1.0 } } }\n",
+    );
+    warm.mark_source_changed(&home);
+    let after_animation_screen_edit = warm
+        .compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
+            &entry,
+            &targets,
+            &HashMap::new(),
+        )
+        .expect("compile screen edit with animation enabled");
+    assert_clean_match(&after_animation_screen_edit[0].module);
+}
+
+#[test]
 fn dev_screen_cache_invalidates_when_a_component_parameter_type_changes() {
     let project = TestProject::new("nexa-dev-screen-component-signature-cache");
     let source = |parameter_type: &str| {

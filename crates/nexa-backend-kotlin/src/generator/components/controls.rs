@@ -465,8 +465,15 @@ pub(crate) fn render_button_node(
         || "null".to_owned(),
         crate::generator::colors::expression_for_color,
     );
-    let loading = loading.map_or_else(|| "false".to_owned(), property_bool_expression);
-    let disabled = disabled.map_or_else(|| "false".to_owned(), property_bool_expression);
+    let contract = nexa_ir::ui_semantics::component_contract(NodeKind::Button);
+    let loading_default = contract
+        .effective_bool_default("loading")
+        .expect("Button contract must declare a boolean effective default for loading");
+    let disabled_default = contract
+        .effective_bool_default("disabled")
+        .expect("Button contract must declare a boolean effective default for disabled");
+    let loading = loading.map_or_else(|| loading_default.to_string(), property_bool_expression);
+    let disabled = disabled.map_or_else(|| disabled_default.to_string(), property_bool_expression);
     let accessibility_label = accessibility_label.map_or_else(|| expression(label), expression);
     let icon_only_circle = icon != "null"
         && shape != "null"

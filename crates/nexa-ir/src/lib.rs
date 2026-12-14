@@ -133,6 +133,12 @@ pub enum Permission {
 pub struct EnumDecl {
     pub name: String,
     pub cases: Vec<String>,
+    /// Optional typed payload per case, parallel to `cases`. An empty vec
+    /// (the serde default for payload-less declarations) means every case
+    /// is payload-less. A single payload value per case is the only shape
+    /// modeled; multi-value payloads can be encoded as a record payload.
+    #[serde(default)]
+    pub case_payloads: Vec<Option<Type>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -561,6 +567,13 @@ pub enum Expr {
     EnumValue {
         enum_name: String,
         case_name: String,
+    },
+    /// A payload-bearing user enum case: a single typed payload value.
+    /// The case's `EnumDecl.case_payloads` entry declares the payload type.
+    EnumPayloadValue {
+        enum_name: String,
+        case_name: String,
+        payload: Box<Expr>,
     },
     /// A case declared by a native plugin enum contract.
     PluginEnumValue {
@@ -1782,6 +1795,10 @@ pub struct WhenCase {
 pub struct SelectionCase {
     pub value: Expr,
     pub result: Expr,
+    /// Optional pattern-variable name bound to the matched enum variant's
+    /// payload inside `result` (payload-bearing enum dispatch).
+    #[serde(default)]
+    pub binding: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

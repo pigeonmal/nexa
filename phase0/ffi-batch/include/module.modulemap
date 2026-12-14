@@ -1,0 +1,4 @@
+module NexaRuntimeFFI {
+    header "nexa_runtime_ffi.h"
+    export *
+}

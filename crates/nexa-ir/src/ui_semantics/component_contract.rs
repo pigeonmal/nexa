@@ -1,6 +1,12 @@
 //! Shared typed contracts for AOT and DevRuntime component dispatch.
 
 use super::{NodeKind, NodeRenderFamily, PropertyDefault, PropertyValueType};
+use crate::{LayoutKind, ListAxis, ListPlan};
+
+/// Version of the shared component contract layout. Version 2 adds explicit
+/// FastList plan/axis dispatch strategies while preserving the original scalar
+/// primitive fields for single-strategy consumers.
+pub const COMPONENT_CONTRACT_VERSION: u16 = 2;
 
 /// A typed native argument owned by a shared component contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,6 +14,20 @@ pub struct NativeArgument {
     pub name: &'static str,
     pub value_type: PropertyValueType,
     pub default: PropertyDefault,
+}
+
+/// Effective value used by an adapter when an optional typed argument is
+/// absent. This is separate from `PropertyDefault`, which describes the IR
+/// field's required/null encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeEffectiveDefault {
+    Boolean(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeEffectiveDefaultEntry {
+    pub argument: &'static str,
+    pub value: NativeEffectiveDefault,
 }
 
 /// Ordered modifier stages applied after the component's native primitive.
@@ -20,6 +40,55 @@ pub enum NativeModifierStage {
     Effects,
     Accessibility,
     Animation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentIdentity {
+    Declaration,
+    MountedNode,
+    KeyedItem,
+    NavigationRoute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentLayout {
+    Leaf,
+    Container,
+    Overlay,
+    Virtualized,
+    NativeHost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentAccessibility {
+    NativeDefault,
+    ExplicitSemantics,
+    Decorative,
+    Container,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentLifecycle {
+    Mounted,
+    Visibility,
+    EventScoped,
+    NativeOwned,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentAnimation {
+    NativeTransaction,
+    Transition,
+    ContinuousNative,
+    None,
+}
+
+/// Binding dependencies are instance-specific. This rule tells the compiler
+/// whether to derive those edges from the component's typed arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeDependencyPolicy {
+    None,
+    TypedArguments,
 }
 
 /// One declared child slot. Repeated slots preserve source order.
@@ -37,24 +106,486 @@ pub struct NativeEventBinding {
     pub parameters: &'static [&'static str],
 }
 
-/// Component semantics consumed by both native backends and DevRuntime code
-/// generation. `None` primitive names designate structural/declaration
-/// nodes that are lowered by their enclosing native host.
+/// Component semantics consumed by native backends and DevRuntime code
+/// generation. A missing primitive name means the contract has no single named native
+/// primitive for that route: structural nodes may be lowered by an enclosing
+/// host, while generated code may emit a family-specific native view inline.
+/// Multi-strategy components such as FastList list exact dispatch entries in
+/// `strategies`; scalar primitive fields remain for compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComponentContract {
     pub kind: NodeKind,
     pub family: NodeRenderFamily,
+    pub identity: ComponentIdentity,
+    pub layout: ComponentLayout,
+    pub accessibility: ComponentAccessibility,
+    pub lifecycle: ComponentLifecycle,
+    pub animation: ComponentAnimation,
+    pub dependencies: NativeDependencyPolicy,
     pub swift_primitive: Option<&'static str>,
     pub kotlin_primitive: Option<&'static str>,
+    /// Native implementation dispatch for components whose lowering selects
+    /// among multiple strategies. Empty for single-strategy components.
+    pub strategies: &'static [ComponentNativeStrategy],
     pub arguments: &'static [NativeArgument],
+    pub effective_defaults: &'static [NativeEffectiveDefaultEntry],
     pub child_slots: &'static [NativeChildSlot],
     pub bindings: &'static [NativeEventBinding],
     pub modifier_order: &'static [NativeModifierStage],
 }
 
+impl ComponentContract {
+    /// Effective value for an optional argument when the source omits it.
+    /// Returns `None` when the contract declares no effective default, or the
+    /// declared default is not boolean. AOT backends and DevRuntime tables
+    /// must source absent-argument values from here, not handwritten literals.
+    pub fn effective_bool_default(&self, argument: &str) -> Option<bool> {
+        self.effective_defaults
+            .iter()
+            .find(|entry| entry.argument == argument)
+            .and_then(|entry| match entry.value {
+                NativeEffectiveDefault::Boolean(value) => Some(value),
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ComponentPlanKind {
+    Count,
+    Items,
+    Sections,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ComponentAxisKind {
+    Vertical,
+    Horizontal,
+    Grid,
+    AutoGrid,
+    Masonry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentAxisParameters {
+    Linear,
+    FixedColumns,
+    MinimumCellWidth,
+    FixedColumnsVariableHeight,
+}
+
+/// Exact public native entry points for a plan/axis combination. Kotlin page
+/// snapping is a separate pager route; Swift keeps page snapping as an option
+/// on its axis-selected primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComponentNativeStrategy {
+    pub plan: ComponentPlanKind,
+    pub axis: ComponentAxisKind,
+    pub axis_parameters: ComponentAxisParameters,
+    pub swift_aot: &'static str,
+    pub ios_dev: &'static str,
+    pub kotlin_aot: &'static str,
+    pub android_dev: &'static str,
+    pub kotlin_page_snap: Option<&'static str>,
+    /// Optional per-row host used when the validated plan enables swipe or
+    /// reorder behavior. This is a separate row modifier stage, not a second
+    /// outer list strategy.
+    pub swift_platform_row: &'static str,
+    pub kotlin_platform_row: &'static str,
+    /// Outer container selected when the validated vertical plan uses swipe
+    /// actions or reorder. None means this route is rejected by semantics.
+    pub swift_platform_list: Option<&'static str>,
+    pub ios_dev_platform_list: Option<&'static str>,
+    pub kotlin_platform_list: Option<&'static str>,
+    pub android_dev_platform_list: Option<&'static str>,
+}
+
+const EMPTY_STRATEGIES: &[ComponentNativeStrategy] = &[];
+
+macro_rules! fast_list_strategy {
+    ($plan:ident, $axis:ident, $swift:literal, $ios:literal, $kotlin:literal, $android:literal, $pager:expr) => {
+        ComponentNativeStrategy {
+            plan: ComponentPlanKind::$plan,
+            axis: ComponentAxisKind::$axis,
+            axis_parameters: component_axis_parameters(ComponentAxisKind::$axis),
+            swift_aot: $swift,
+            ios_dev: $ios,
+            kotlin_aot: $kotlin,
+            android_dev: $android,
+            kotlin_page_snap: $pager,
+            swift_platform_row: "NexaNativeListRowPrimitive",
+            kotlin_platform_row: "NexaNativeListRowPrimitive",
+            swift_platform_list: component_platform_list(ComponentAxisKind::$axis, "List"),
+            ios_dev_platform_list: component_platform_list(ComponentAxisKind::$axis, "List"),
+            kotlin_platform_list: component_platform_list(ComponentAxisKind::$axis, "LazyColumn"),
+            android_dev_platform_list: component_platform_list(
+                ComponentAxisKind::$axis,
+                "LazyColumn",
+            ),
+        }
+    };
+}
+
+const FAST_LIST_STRATEGIES: &[ComponentNativeStrategy] = &[
+    fast_list_strategy!(
+        Count,
+        Vertical,
+        "NexaFastListPrimitive",
+        "NexaFastListPrimitive",
+        "LazyColumn",
+        "LazyColumn",
+        Some("VerticalPager")
+    ),
+    fast_list_strategy!(
+        Count,
+        Horizontal,
+        "NexaFastHorizontalListPrimitive",
+        "NexaFastHorizontalListPrimitive",
+        "LazyRow",
+        "LazyRow",
+        None
+    ),
+    fast_list_strategy!(
+        Count,
+        Grid,
+        "NexaFastGridListPrimitive",
+        "NexaFastGridListPrimitive",
+        "LazyVerticalGrid",
+        "LazyVerticalGrid",
+        None
+    ),
+    fast_list_strategy!(
+        Count,
+        AutoGrid,
+        "NexaFastGridListPrimitive",
+        "NexaFastGridListPrimitive",
+        "LazyVerticalGrid",
+        "LazyVerticalGrid",
+        None
+    ),
+    fast_list_strategy!(
+        Count,
+        Masonry,
+        "NexaFastGridListPrimitive",
+        "NexaFastGridListPrimitive",
+        "LazyVerticalStaggeredGrid",
+        "LazyVerticalStaggeredGrid",
+        None
+    ),
+    fast_list_strategy!(
+        Items,
+        Vertical,
+        "NexaFastListPrimitive",
+        "NexaFastListPrimitive",
+        "LazyColumn",
+        "LazyColumn",
+        Some("VerticalPager")
+    ),
+    fast_list_strategy!(
+        Items,
+        Horizontal,
+        "NexaFastHorizontalListPrimitive",
+        "NexaFastHorizontalListPrimitive",
+        "LazyRow",
+        "LazyRow",
+        None
+    ),
+    fast_list_strategy!(
+        Items,
+        Grid,
+        "NexaFastGridListPrimitive",
+        "NexaFastGridListPrimitive",
+        "LazyVerticalGrid",
+        "LazyVerticalGrid",
+        None
+    ),
+    fast_list_strategy!(
+        Items,
+        AutoGrid,
+        "NexaFastGridListPrimitive",
+        "NexaFastGridListPrimitive",
+        "LazyVerticalGrid",
+        "LazyVerticalGrid",
+        None
+    ),
+    fast_list_strategy!(
+        Items,
+        Masonry,
+        "NexaFastGridListPrimitive",
+        "NexaFastGridListPrimitive",
+        "LazyVerticalStaggeredGrid",
+        "LazyVerticalStaggeredGrid",
+        None
+    ),
+    fast_list_strategy!(
+        Sections,
+        Vertical,
+        "NexaFastSectionedListPrimitive",
+        "NexaFastSectionedListPrimitive",
+        "LazyColumn",
+        "LazyColumn",
+        None
+    ),
+];
+
+const fn component_axis_parameters(axis: ComponentAxisKind) -> ComponentAxisParameters {
+    match axis {
+        ComponentAxisKind::Vertical | ComponentAxisKind::Horizontal => {
+            ComponentAxisParameters::Linear
+        }
+        ComponentAxisKind::Grid => ComponentAxisParameters::FixedColumns,
+        ComponentAxisKind::AutoGrid => ComponentAxisParameters::MinimumCellWidth,
+        ComponentAxisKind::Masonry => ComponentAxisParameters::FixedColumnsVariableHeight,
+    }
+}
+
+const fn component_platform_list(
+    axis: ComponentAxisKind,
+    primitive: &'static str,
+) -> Option<&'static str> {
+    match axis {
+        ComponentAxisKind::Vertical => Some(primitive),
+        ComponentAxisKind::Horizontal
+        | ComponentAxisKind::Grid
+        | ComponentAxisKind::AutoGrid
+        | ComponentAxisKind::Masonry => None,
+    }
+}
+
+/// Resolve the shared native strategy for a validated FastList plan. Sections
+/// have a forced vertical axis in IR. `page_snap` selects a pager only on
+/// Kotlin for flat vertical/horizontal plans, matching current generators.
+pub fn fast_list_strategy(
+    plan: &ListPlan,
+    page_snap: bool,
+) -> Option<&'static ComponentNativeStrategy> {
+    let (plan_kind, axis) = match plan {
+        ListPlan::Count { common, .. } => (ComponentPlanKind::Count, common.axis),
+        ListPlan::Items { common, .. } => (ComponentPlanKind::Items, common.axis),
+        ListPlan::Sections { .. } => (ComponentPlanKind::Sections, ListAxis::Vertical),
+    };
+    let axis_kind = match axis {
+        ListAxis::Vertical => ComponentAxisKind::Vertical,
+        ListAxis::Horizontal => ComponentAxisKind::Horizontal,
+        ListAxis::Grid { .. } => ComponentAxisKind::Grid,
+        ListAxis::AutoGrid { .. } => ComponentAxisKind::AutoGrid,
+        ListAxis::Masonry { .. } => ComponentAxisKind::Masonry,
+    };
+    FAST_LIST_STRATEGIES.iter().find(|strategy| {
+        strategy.plan == plan_kind
+            && strategy.axis == axis_kind
+            && (!page_snap || strategy.kotlin_page_snap.is_some())
+    })
+}
+
+/// Axis-only strategy for the flat AOT renderer branches, whose Count and
+/// Items plans intentionally share the same native entry point.
+pub fn fast_list_axis_strategy(axis: ListAxis) -> Option<&'static ComponentNativeStrategy> {
+    let axis_kind = match axis {
+        ListAxis::Vertical => ComponentAxisKind::Vertical,
+        ListAxis::Horizontal => ComponentAxisKind::Horizontal,
+        ListAxis::Grid { .. } => ComponentAxisKind::Grid,
+        ListAxis::AutoGrid { .. } => ComponentAxisKind::AutoGrid,
+        ListAxis::Masonry { .. } => ComponentAxisKind::Masonry,
+    };
+    FAST_LIST_STRATEGIES
+        .iter()
+        .find(|strategy| strategy.plan == ComponentPlanKind::Count && strategy.axis == axis_kind)
+}
+
+/// How a public `.nx` built-in is represented in typed IR.
+///
+/// Some surface components lower to an ordinary node, while others are
+/// variants or nested records owned by a different node. Keeping that mapping
+/// explicit lets the catalog drift gate prove that every public built-in has
+/// exactly one semantic owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinComponentLowering {
+    IrNode,
+    LayoutVariant(LayoutKind),
+    FormSection,
+    CanvasDraw,
+    CanvasPathCommand,
+    TextReveal,
+    NumberFlow,
+    KeyboardToolbarSlot,
+    IconResolution,
+}
+
+/// Ownership metadata for one public component in `nexa-syntax`'s catalog.
+///
+/// `owners` lists the IR contracts which can own the lowered representation.
+/// Multiple owners are reserved for source components whose typed input can
+/// resolve to multiple native node variants, such as `Icon`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinComponentOwnership {
+    pub name: &'static str,
+    pub owners: &'static [NodeKind],
+    pub lowering: BuiltinComponentLowering,
+}
+
+macro_rules! builtin_component {
+    ($name:literal => $kind:ident) => {
+        BuiltinComponentOwnership {
+            name: $name,
+            owners: &[NodeKind::$kind],
+            lowering: BuiltinComponentLowering::IrNode,
+        }
+    };
+}
+
+/// Exhaustive mapping from public built-in syntax names to their typed IR
+/// contract owner(s). The focused `nexa-ir` ownership test compares this table
+/// with `nexa_syntax::catalog::{COMPONENTS, COMPONENT_SCHEMAS}` so new catalog
+/// entries cannot be shipped without an explicit lowering owner.
+pub const BUILTIN_COMPONENT_OWNERSHIP: &[BuiltinComponentOwnership] = &[
+    builtin_component!("Appearance" => Appearance),
+    BuiltinComponentOwnership {
+        name: "Column",
+        owners: &[NodeKind::Layout],
+        lowering: BuiltinComponentLowering::LayoutVariant(LayoutKind::Column),
+    },
+    builtin_component!("ScrollView" => ScrollView),
+    BuiltinComponentOwnership {
+        name: "Row",
+        owners: &[NodeKind::Layout],
+        lowering: BuiltinComponentLowering::LayoutVariant(LayoutKind::Row),
+    },
+    BuiltinComponentOwnership {
+        name: "Stack",
+        owners: &[NodeKind::Layout],
+        lowering: BuiltinComponentLowering::LayoutVariant(LayoutKind::Stack),
+    },
+    builtin_component!("Form" => Form),
+    BuiltinComponentOwnership {
+        name: "Section",
+        owners: &[NodeKind::FormSection],
+        lowering: BuiltinComponentLowering::FormSection,
+    },
+    builtin_component!("Spacer" => Spacer),
+    builtin_component!("Divider" => Divider),
+    builtin_component!("Shape" => Shape),
+    builtin_component!("Canvas" => Canvas),
+    BuiltinComponentOwnership {
+        name: "Circle",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasDraw,
+    },
+    BuiltinComponentOwnership {
+        name: "Rectangle",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasDraw,
+    },
+    BuiltinComponentOwnership {
+        name: "Line",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasDraw,
+    },
+    BuiltinComponentOwnership {
+        name: "Path",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasDraw,
+    },
+    BuiltinComponentOwnership {
+        name: "MoveTo",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasPathCommand,
+    },
+    BuiltinComponentOwnership {
+        name: "LineTo",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasPathCommand,
+    },
+    BuiltinComponentOwnership {
+        name: "QuadraticTo",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasPathCommand,
+    },
+    BuiltinComponentOwnership {
+        name: "CubicTo",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasPathCommand,
+    },
+    BuiltinComponentOwnership {
+        name: "ClosePath",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasPathCommand,
+    },
+    BuiltinComponentOwnership {
+        name: "CanvasImage",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasDraw,
+    },
+    BuiltinComponentOwnership {
+        name: "CanvasText",
+        owners: &[NodeKind::Canvas],
+        lowering: BuiltinComponentLowering::CanvasDraw,
+    },
+    builtin_component!("Text" => Text),
+    BuiltinComponentOwnership {
+        name: "TextReveal",
+        owners: &[NodeKind::Text],
+        lowering: BuiltinComponentLowering::TextReveal,
+    },
+    BuiltinComponentOwnership {
+        name: "NumberFlow",
+        owners: &[NodeKind::Text],
+        lowering: BuiltinComponentLowering::NumberFlow,
+    },
+    builtin_component!("ContentUnavailable" => ContentUnavailable),
+    builtin_component!("Button" => Button),
+    builtin_component!("TextInput" => TextInput),
+    builtin_component!("Switch" => Switch),
+    builtin_component!("Slider" => Slider),
+    builtin_component!("ProgressBar" => ProgressBar),
+    builtin_component!("ProgressRing" => ProgressRing),
+    builtin_component!("SegmentedControl" => SegmentedControl),
+    builtin_component!("Picker" => Picker),
+    builtin_component!("PickerDate" => PickerDate),
+    builtin_component!("Image" => Image),
+    BuiltinComponentOwnership {
+        name: "Icon",
+        owners: &[NodeKind::Icon, NodeKind::SystemIcon, NodeKind::FontIcon],
+        lowering: BuiltinComponentLowering::IconResolution,
+    },
+    builtin_component!("LinearGradient" => LinearGradient),
+    builtin_component!("Pressable" => Pressable),
+    builtin_component!("NavigationStack" => NavigationStack),
+    builtin_component!("NavigationSplitView" => NavigationSplitView),
+    builtin_component!("NavigationLink" => NavigationLink),
+    builtin_component!("Link" => Link),
+    builtin_component!("KeyboardAware" => KeyboardAware),
+    BuiltinComponentOwnership {
+        name: "KeyboardToolbar",
+        owners: &[NodeKind::KeyboardAware],
+        lowering: BuiltinComponentLowering::KeyboardToolbarSlot,
+    },
+    builtin_component!("BottomSheet" => BottomSheet),
+    builtin_component!("Dialog" => Dialog),
+    builtin_component!("ConfirmationDialog" => ConfirmationDialog),
+    builtin_component!("RefreshControl" => RefreshControl),
+    builtin_component!("AppBottomBar" => AppBottomBar),
+    builtin_component!("PagePager" => PagePager),
+    builtin_component!("NavigationTitle" => NavigationTitle),
+    builtin_component!("Toolbar" => Toolbar),
+    builtin_component!("FastList" => FastList),
+    builtin_component!("ForEach" => ForEach),
+    builtin_component!("StatusBar" => StatusBar),
+    builtin_component!("Direction" => Direction),
+    builtin_component!("onAppear" => OnAppear),
+    builtin_component!("onDisappear" => OnDisappear),
+    builtin_component!("onFocus" => OnFocus),
+    builtin_component!("onBlur" => OnBlur),
+    builtin_component!("onActive" => OnActive),
+    builtin_component!("onInactive" => OnInactive),
+    builtin_component!("onBackground" => OnBackground),
+    builtin_component!("Content" => Content),
+];
+
 const EMPTY_ARGUMENTS: &[NativeArgument] = &[];
+const EMPTY_EFFECTIVE_DEFAULTS: &[NativeEffectiveDefaultEntry] = &[];
 const EMPTY_CHILD_SLOTS: &[NativeChildSlot] = &[];
 const EMPTY_BINDINGS: &[NativeEventBinding] = &[];
+const EMPTY_MODIFIER_ORDER: &[NativeModifierStage] = &[];
 const VIEW_MODIFIER_ORDER: &[NativeModifierStage] = &[
     NativeModifierStage::Layout,
     NativeModifierStage::Background,
@@ -780,6 +1311,26 @@ const BUTTON_ARGUMENTS: &[NativeArgument] = &[
         default: PropertyDefault::Required,
     },
 ];
+const BUTTON_EFFECTIVE_DEFAULTS: &[NativeEffectiveDefaultEntry] = &[
+    NativeEffectiveDefaultEntry {
+        argument: "loading",
+        value: NativeEffectiveDefault::Boolean(false),
+    },
+    NativeEffectiveDefaultEntry {
+        argument: "disabled",
+        value: NativeEffectiveDefault::Boolean(false),
+    },
+];
+const NAVIGATION_LINK_EFFECTIVE_DEFAULTS: &[NativeEffectiveDefaultEntry] =
+    &[NativeEffectiveDefaultEntry {
+        argument: "guard",
+        value: NativeEffectiveDefault::Boolean(true),
+    }];
+const TEXT_INPUT_EFFECTIVE_DEFAULTS: &[NativeEffectiveDefaultEntry] =
+    &[NativeEffectiveDefaultEntry {
+        argument: "focused",
+        value: NativeEffectiveDefault::Boolean(false),
+    }];
 const SHAPE_ARGUMENTS: &[NativeArgument] = &[
     NativeArgument {
         name: "shape",
@@ -1114,7 +1665,7 @@ pub const fn component_contract(kind: NodeKind) -> ComponentContract {
             EMPTY_ARGUMENTS,
             EMPTY_CHILD_SLOTS,
             EMPTY_BINDINGS,
-            &[],
+            EMPTY_MODIFIER_ORDER,
         ),
         NodeKind::Text => (
             NodeRenderFamily::Text,
@@ -1416,7 +1967,7 @@ pub const fn component_contract(kind: NodeKind) -> ComponentContract {
             LIFECYCLE_ARGUMENTS,
             EMPTY_CHILD_SLOTS,
             EMPTY_BINDINGS,
-            &[],
+            EMPTY_MODIFIER_ORDER,
         ),
         NodeKind::OnAppear => (
             NodeRenderFamily::Lifecycle,
@@ -1425,7 +1976,7 @@ pub const fn component_contract(kind: NodeKind) -> ComponentContract {
             ON_APPEAR_ARGUMENTS,
             EMPTY_CHILD_SLOTS,
             EMPTY_BINDINGS,
-            &[],
+            EMPTY_MODIFIER_ORDER,
         ),
         NodeKind::NavigationTitle => (
             NodeRenderFamily::Lifecycle,
@@ -1434,7 +1985,7 @@ pub const fn component_contract(kind: NodeKind) -> ComponentContract {
             NAVIGATION_TITLE_ARGUMENTS,
             NAVIGATION_TITLE_CHILD_SLOTS,
             EMPTY_BINDINGS,
-            &[],
+            EMPTY_MODIFIER_ORDER,
         ),
         NodeKind::StatusBar => (
             NodeRenderFamily::Lifecycle,
@@ -1443,7 +1994,7 @@ pub const fn component_contract(kind: NodeKind) -> ComponentContract {
             STATUS_BAR_ARGUMENTS,
             EMPTY_CHILD_SLOTS,
             EMPTY_BINDINGS,
-            &[],
+            EMPTY_MODIFIER_ORDER,
         ),
         NodeKind::Direction => (
             NodeRenderFamily::Lifecycle,
@@ -1452,7 +2003,7 @@ pub const fn component_contract(kind: NodeKind) -> ComponentContract {
             DIRECTION_ARGUMENTS,
             EMPTY_CHILD_SLOTS,
             EMPTY_BINDINGS,
-            &[],
+            EMPTY_MODIFIER_ORDER,
         ),
         NodeKind::Spacer => (
             NodeRenderFamily::Geometry,
@@ -1620,11 +2171,132 @@ pub const fn component_contract(kind: NodeKind) -> ComponentContract {
     ComponentContract {
         kind,
         family,
+        identity: component_identity(kind),
+        layout: component_layout(kind, family),
+        accessibility: component_accessibility(kind, family),
+        lifecycle: component_lifecycle(kind, family),
+        animation: component_animation(kind, family, modifier_order),
+        dependencies: if arguments.is_empty() {
+            NativeDependencyPolicy::None
+        } else {
+            NativeDependencyPolicy::TypedArguments
+        },
         swift_primitive,
         kotlin_primitive,
+        strategies: if matches!(kind, NodeKind::FastList) {
+            FAST_LIST_STRATEGIES
+        } else {
+            EMPTY_STRATEGIES
+        },
         arguments,
+        effective_defaults: component_effective_defaults(kind),
         child_slots,
         bindings,
         modifier_order,
+    }
+}
+
+const fn component_effective_defaults(kind: NodeKind) -> &'static [NativeEffectiveDefaultEntry] {
+    match kind {
+        NodeKind::Button => BUTTON_EFFECTIVE_DEFAULTS,
+        NodeKind::NavigationLink => NAVIGATION_LINK_EFFECTIVE_DEFAULTS,
+        NodeKind::TextInput => TEXT_INPUT_EFFECTIVE_DEFAULTS,
+        _ => EMPTY_EFFECTIVE_DEFAULTS,
+    }
+}
+
+const fn component_identity(kind: NodeKind) -> ComponentIdentity {
+    match kind {
+        NodeKind::ComponentCall => ComponentIdentity::Declaration,
+        NodeKind::ForEach | NodeKind::FastList => ComponentIdentity::KeyedItem,
+        NodeKind::NavigationStack | NodeKind::NavigationSplitView | NodeKind::NavigationLink => {
+            ComponentIdentity::NavigationRoute
+        }
+        _ => ComponentIdentity::MountedNode,
+    }
+}
+
+const fn component_layout(kind: NodeKind, family: NodeRenderFamily) -> ComponentLayout {
+    match kind {
+        NodeKind::FastList => ComponentLayout::Virtualized,
+        NodeKind::BottomSheet | NodeKind::Dialog | NodeKind::ConfirmationDialog => {
+            ComponentLayout::Overlay
+        }
+        NodeKind::NativeComponentCall => ComponentLayout::NativeHost,
+        NodeKind::Layout
+        | NodeKind::Column
+        | NodeKind::Row
+        | NodeKind::Stack
+        | NodeKind::ScrollView
+        | NodeKind::Form
+        | NodeKind::FormSection
+        | NodeKind::NavigationStack
+        | NodeKind::NavigationSplitView
+        | NodeKind::AppBottomBar
+        | NodeKind::PagePager => ComponentLayout::Container,
+        _ => match family {
+            NodeRenderFamily::Layout | NodeRenderFamily::Collection => ComponentLayout::Container,
+            NodeRenderFamily::Navigation => ComponentLayout::NativeHost,
+            _ => ComponentLayout::Leaf,
+        },
+    }
+}
+
+const fn component_accessibility(
+    kind: NodeKind,
+    family: NodeRenderFamily,
+) -> ComponentAccessibility {
+    let layout = component_layout(kind, family);
+    match kind {
+        NodeKind::Accessibility => ComponentAccessibility::ExplicitSemantics,
+        NodeKind::Spacer
+        | NodeKind::Divider
+        | NodeKind::Shape
+        | NodeKind::LinearGradient
+        | NodeKind::Canvas
+        | NodeKind::SharedTransition => ComponentAccessibility::Decorative,
+        _ if matches!(
+            layout,
+            ComponentLayout::Container | ComponentLayout::Virtualized
+        ) =>
+        {
+            ComponentAccessibility::Container
+        }
+        _ => ComponentAccessibility::NativeDefault,
+    }
+}
+
+const fn component_lifecycle(kind: NodeKind, family: NodeRenderFamily) -> ComponentLifecycle {
+    match kind {
+        NodeKind::OnAppear
+        | NodeKind::OnDisappear
+        | NodeKind::OnFocus
+        | NodeKind::OnBlur
+        | NodeKind::OnActive
+        | NodeKind::OnInactive
+        | NodeKind::OnBackground => ComponentLifecycle::EventScoped,
+        NodeKind::NativeComponentCall => ComponentLifecycle::NativeOwned,
+        NodeKind::If | NodeKind::When | NodeKind::NavigationLink => ComponentLifecycle::Visibility,
+        _ if matches!(family, NodeRenderFamily::Lifecycle) => ComponentLifecycle::EventScoped,
+        _ => ComponentLifecycle::Mounted,
+    }
+}
+
+const fn component_animation(
+    kind: NodeKind,
+    family: NodeRenderFamily,
+    modifier_order: &[NativeModifierStage],
+) -> ComponentAnimation {
+    match kind {
+        NodeKind::If | NodeKind::When | NodeKind::SharedTransition | NodeKind::NavigationLink => {
+            ComponentAnimation::Transition
+        }
+        NodeKind::Slider | NodeKind::ProgressBar | NodeKind::ProgressRing => {
+            ComponentAnimation::ContinuousNative
+        }
+        _ if !modifier_order.is_empty() && matches!(family, NodeRenderFamily::Control) => {
+            ComponentAnimation::NativeTransaction
+        }
+        _ => ComponentAnimation::None,
     }
 }

@@ -12,9 +12,10 @@ pub(crate) fn render(
     out: &mut SourceWriter,
 ) {
     let state = nexa_codegen::names::state_name(detail_visible);
-    let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationSplitView)
-        .swift_primitive
-        .expect("NavigationSplitView primitive must come from its shared component contract");
+    let primitive =
+        nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationSplitView)
+            .swift_primitive
+            .expect("NavigationSplitView primitive must come from its shared component contract");
     out.line_at(depth, format_args!("{primitive}("));
     out.line_at(depth + 1, format_args!("detailVisible: ${state},"));
     out.line_at(depth + 1, format_args!("sidebar: {{"));

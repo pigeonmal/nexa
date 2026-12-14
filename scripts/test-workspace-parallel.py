@@ -214,10 +214,10 @@ def main() -> int:
             else min(2, max(1, cpu_count // default_jobs))
         )
 
-    cargo = os.environ.get("CARGO", "cargo")
     cargo_flags = ["--locked"] if args.locked else []
     build_command = [
-        cargo,
+        sys.executable,
+        str(ROOT / "scripts" / "cargo-safe.py"),
         "test",
         "--workspace",
         "--no-run",
@@ -266,7 +266,14 @@ def main() -> int:
     priority = {name: index for index, name in enumerate(LONG_SUITES)}
     tests.sort(key=lambda event: priority.get(event["target"]["name"], len(priority)))
     tests_started = perf_counter()
-    docs_command = [cargo, "test", "--workspace", "--doc", *cargo_flags]
+    docs_command = [
+        sys.executable,
+        str(ROOT / "scripts" / "cargo-safe.py"),
+        "test",
+        "--workspace",
+        "--doc",
+        *cargo_flags,
+    ]
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = [
             pool.submit(
@@ -279,15 +286,6 @@ def main() -> int:
             )
             for event in tests
         ]
-        docs_future = pool.submit(
-            subprocess.run,
-            docs_command,
-            cwd=ROOT,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
         for future in as_completed(futures):
             name, exit_code, counts, output, duration = future.result()
             if exit_code or counts is None:
@@ -310,7 +308,17 @@ def main() -> int:
     for name, output in failures:
         print(f"\nFAILED {name}\n{output}", file=sys.stderr)
 
-    docs = docs_future.result()
+    # Doctests invoke Cargo and may trigger target cleanup. Run them after all
+    # binaries have exited so cleanup cannot remove files under active tests.
+    docs = subprocess.run(
+        docs_command,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
     print(docs.stdout, end="", flush=True)
     print(f"Test execution including doctests: {perf_counter() - tests_started:.2f} s")
     return 1 if failures or failed or docs.returncode else 0

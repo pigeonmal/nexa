@@ -40,8 +40,12 @@ pub(crate) fn render_link(
         render_children(children, scope.module, scope.features, depth, out);
         return;
     }
+    let guard_default =
+        nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationLink)
+            .effective_bool_default("guard")
+            .expect("NavigationLink contract must declare a boolean effective default for guard");
     let enabled = guard.map_or_else(
-        || "true".to_owned(),
+        || guard_default.to_string(),
         crate::generator::engine::expressions::property_bool_expression,
     );
     let source_key = (presentation == nexa_ir::NavigationPresentation::Card
@@ -60,9 +64,12 @@ pub(crate) fn render_link(
     );
     match presentation {
         nexa_ir::NavigationPresentation::Card => {
-            let primitive = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationLink)
-                .swift_primitive
-                .expect("NavigationLink primitive must come from its shared component contract");
+            let primitive =
+                nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::NavigationLink)
+                    .swift_primitive
+                    .expect(
+                        "NavigationLink primitive must come from its shared component contract",
+                    );
             let link_depth = if let Some(key) = source_key {
                 out.line_at(
                     depth,
@@ -169,10 +176,7 @@ pub(crate) fn render_navigation_stack(
             .expect("Appearance primitive must come from its shared component contract");
         out.line_at(
             depth,
-            format_args!(
-                "{primitive}(mode: {}) {{",
-                expression(appearance_mode)
-            ),
+            format_args!("{primitive}(mode: {}) {{", expression(appearance_mode)),
         );
     }
     let depth = depth + usize::from(app_appearance_mode.is_some());

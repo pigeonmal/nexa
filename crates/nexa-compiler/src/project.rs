@@ -1,8 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    ops::Range,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -142,23 +143,82 @@ pub struct ProjectCompileStats {
 }
 
 struct CachedProgram {
-    source: String,
+    source: Arc<str>,
     program: nexa_syntax::ast::Program,
     mtime: Option<std::time::SystemTime>,
     file_size: u64,
 }
 
+/// A source-backed declaration slice. Cloning a snippet is constant time, and
+/// equality is constant time for ASTs retained from the same parsed file.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceSnippet {
+    source: Arc<str>,
+    range: Range<usize>,
+}
+
+impl SourceSnippet {
+    fn new(source: Arc<str>, range: Range<usize>) -> Option<Self> {
+        source.get(range.clone())?;
+        Some(Self { source, range })
+    }
+
+    pub(crate) fn owned(source: String) -> Self {
+        let source: Arc<str> = Arc::from(source);
+        let range = 0..source.len();
+        Self { source, range }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.source[self.range.clone()]
+    }
+}
+
+impl PartialEq for SourceSnippet {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.source, &other.source) && self.range == other.range)
+            || self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SourceSnippet {}
+
+#[cfg(test)]
+mod source_snippet_tests {
+    use super::SourceSnippet;
+    use std::sync::Arc;
+
+    #[test]
+    fn clones_share_source_and_distinct_snapshots_compare_by_text() {
+        let source: Arc<str> = Arc::from("component Card() { Text(\"Card\") }");
+        let original =
+            SourceSnippet::new(Arc::clone(&source), 0..source.len()).expect("valid source range");
+        let clone = original.clone();
+        let same_text = SourceSnippet::new(Arc::from(original.as_str()), 0..source.len())
+            .expect("valid copied source range");
+        let changed = SourceSnippet::owned("component Card() { Text(\"Changed\") }".to_owned());
+
+        assert!(Arc::ptr_eq(&original.source, &clone.source));
+        assert_eq!(original, clone);
+        assert_eq!(original, same_text);
+        assert_ne!(original, changed);
+    }
+}
+
 fn function_source_snippets(
     functions: &[nexa_syntax::ast::FunctionDecl],
     parsed_sources: &HashMap<PathBuf, CachedProgram>,
-) -> HashMap<String, String> {
+) -> HashMap<String, SourceSnippet> {
     functions
         .iter()
         .filter_map(|function| {
             let source_file = function.source_file.as_deref()?;
             let source = parsed_sources.get(Path::new(source_file))?;
-            let snippet = source.source.get(function.span.start..function.span.end)?;
-            Some((function.name.clone(), snippet.to_owned()))
+            let snippet = SourceSnippet::new(
+                Arc::clone(&source.source),
+                function.span.start..function.span.end,
+            )?;
+            Some((function.name.clone(), snippet))
         })
         .collect()
 }
@@ -166,14 +226,17 @@ fn function_source_snippets(
 fn screen_source_snippets(
     screens: &[nexa_syntax::ast::ScreenDecl],
     parsed_sources: &HashMap<PathBuf, CachedProgram>,
-) -> HashMap<String, String> {
+) -> HashMap<String, SourceSnippet> {
     screens
         .iter()
         .filter_map(|screen| {
             let source_file = screen.source_file.as_deref()?;
             let source = parsed_sources.get(Path::new(source_file))?;
-            let snippet = source.source.get(screen.span.start..screen.span.end)?;
-            Some((screen.name.clone(), snippet.to_owned()))
+            let snippet = SourceSnippet::new(
+                Arc::clone(&source.source),
+                screen.span.start..screen.span.end,
+            )?;
+            Some((screen.name.clone(), snippet))
         })
         .collect()
 }
@@ -181,16 +244,17 @@ fn screen_source_snippets(
 fn component_source_snippets(
     components: &[nexa_syntax::ast::ComponentDecl],
     parsed_sources: &HashMap<PathBuf, CachedProgram>,
-) -> HashMap<String, String> {
+) -> HashMap<String, SourceSnippet> {
     components
         .iter()
         .filter_map(|component| {
             let source_file = component.source_file.as_deref()?;
             let source = parsed_sources.get(Path::new(source_file))?;
-            let snippet = source
-                .source
-                .get(component.span.start..component.span.end)?;
-            Some((component.name.clone(), snippet.to_owned()))
+            let snippet = SourceSnippet::new(
+                Arc::clone(&source.source),
+                component.span.start..component.span.end,
+            )?;
+            Some((component.name.clone(), snippet))
         })
         .collect()
 }
@@ -698,7 +762,7 @@ impl IncrementalProjectCompiler {
                     if touches_plugin {
                         Some(AnalyzerSourceFile {
                             path: path.display().to_string(),
-                            contents: source.source.clone(),
+                            contents: source.source.to_string(),
                         })
                     } else {
                         None
@@ -805,7 +869,7 @@ impl IncrementalProjectCompiler {
         file_size: u64,
     ) -> Result<nexa_syntax::ast::Program, CompileError> {
         if let Some(cached) = self.parsed_sources.get_mut(path)
-            && cached.source == source
+            && cached.source.as_ref() == source.as_str()
         {
             cached.mtime = mtime;
             cached.file_size = file_size;
@@ -821,7 +885,7 @@ impl IncrementalProjectCompiler {
         self.parsed_sources.insert(
             path.to_owned(),
             CachedProgram {
-                source,
+                source: Arc::from(source),
                 program: program.clone(),
                 mtime,
                 file_size,

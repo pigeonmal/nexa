@@ -242,7 +242,8 @@ app CleanCachedEquivalence {{
             let next = nexa_dev_ir::lower(&warm.module, &revision);
             let snapshot = nexa_dev_ir::lower(&aot.module, &revision);
             let expected = normalize_module_ir(&snapshot.module);
-            let (current, retained_program) = if let Some((previous, mut current)) = retained.take() {
+            let (current, retained_program) = if let Some((previous, mut current)) = retained.take()
+            {
                 let delta =
                     nexa_dev_ir::diff(&previous, &next).expect("new revision produces a delta");
                 assert_eq!(

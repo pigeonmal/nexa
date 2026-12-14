@@ -21,10 +21,15 @@ nexa-dev-server = { path = "../nexa-dev-server" }
 nexa-ir = { path = "../nexa-ir" }
 nexa-icon-font = { path = "../nexa-icon-font" }
 nexa-plugin-idl = { path = "../nexa-plugin-idl" }
+nexa-program = { path = "../nexa-program" }
+nexa-updates = { path = "../nexa-updates" }
 nexa-syntax = { path = "../nexa-syntax" }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "fs"] }
+url = "=2.5.8"
 roxmltree = "0.21.1"
 ttf-parser = "0.25.1"
 

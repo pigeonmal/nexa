@@ -1,0 +1,735 @@
+package dev.nexa.runtime.portable
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+
+private const val MAX_VM_RESULT_BYTES = 64 * 1024 * 1024
+private const val MAX_LIVE_DELTA_BYTES = 32 * 1024 * 1024
+private const val MAX_ASYNC_CANCELLATION_DRAIN_EFFECTS = 256
+private const val MAX_ASYNC_CANCELLATION_EMPTY_POLLS = 1_024
+internal sealed interface NexaPortableSessionOpenResult {
+    data class Ready(val session: NexaPortableRuntimeSession) : NexaPortableSessionOpenResult
+    data class Failed(val failure: NexaPortableProgramResult) : NexaPortableSessionOpenResult
+}
+
+/**
+ * Owns an already-loaded Rust runtime and the native tree projected from its
+ * consistent program/state snapshot. Open only after the FFI has accepted the
+ * program. Opening consumes the [NexaPortableRuntimeHandle]: it transfers to
+ * this session on [Ready] and is destroyed on [Failed].
+ *
+ * Invocation and snapshot decoding run off the UI thread. The VM is serialized
+ * through one mutex, and the Compose tree plus binding projection publish in
+ * one snapshot transaction on the main dispatcher.
+ */
+internal class NexaPortableRuntimeSession private constructor(
+    ownedRuntimeHandle: Long,
+    decoded: NexaPortableDecodedProgram,
+) {
+    private val operationMutex = Mutex()
+    private val asyncExecutionMutex = Mutex()
+    private var runtimeHandle by mutableLongStateOf(ownedRuntimeHandle)
+    private var pendingPreviousRuntimeHandle by mutableLongStateOf(0L)
+    private var bindings by mutableStateOf(NexaPortableBindingState().apply {
+        replaceAll(decoded.initialBindings)
+    })
+
+    var program by mutableStateOf(decoded.app)
+        private set
+
+    var stateBindings by mutableStateOf(decoded.stateBindings)
+        private set
+
+    private var generationValue by mutableLongStateOf(decoded.generation.toLong())
+    val generation: ULong get() = generationValue.toULong()
+
+    /** Last structured VM, FFI, or decoder failure; cleared after recovery. */
+    var lastFailure by mutableStateOf<NexaPortableProgramResult?>(null)
+        private set
+
+    val bindingState: NexaPortableBindingState get() = bindings
+
+    /**
+     * Reads and decodes one consistent native snapshot on a worker dispatcher.
+     * On success ownership of [runtimeHandle] moves into the returned session.
+     */
+    companion object {
+        suspend fun open(ownedRuntime: NexaPortableRuntimeHandle): NexaPortableSessionOpenResult {
+            val runtimeHandle = ownedRuntime.takeHandle()
+            if (runtimeHandle == null) {
+                return NexaPortableSessionOpenResult.Failed(NexaPortableProgramResult.InvalidBuffer)
+            }
+            var transferred = false
+            return try {
+                val decoded = withContext(Dispatchers.Default) {
+                    NexaPortableBindings.decodedProgramSnapshot(runtimeHandle)
+                }
+                when (decoded) {
+                    is NexaPortableProgramResult.Decoded -> {
+                        val session = withContext(Dispatchers.Main.immediate) {
+                            NexaPortableRuntimeSession(runtimeHandle, decoded.value)
+                        }
+                        // Set this only after Main.immediate has returned. If
+                        // cancellation wins while crossing dispatchers, the
+                        // finally block still destroys the consumed handle.
+                        transferred = true
+                        NexaPortableSessionOpenResult.Ready(session)
+                    }
+                    else -> NexaPortableSessionOpenResult.Failed(decoded)
+                }
+            } finally {
+                if (!transferred) {
+                    withContext(NonCancellable) {
+                        withContext(Dispatchers.Default) {
+                            NexaPortableBindings.destroyRuntime(runtimeHandle)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs a zero-argument VM action, then projects its committed VM state into
+     * Compose. A failed refresh leaves the existing native tree and bindings
+     * mounted and is exposed through [lastFailure].
+     */
+    suspend fun dispatch(
+        functionId: UInt,
+        mountedInstance: ULong = 0uL,
+        cancellationScope: ULong = 0uL,
+    ): NexaPortableProgramResult {
+        val asyncResult = runAsync(
+            functionId = functionId,
+            arguments = emptyList(),
+            owner = NexaPortableTaskOwner.forDispatch(functionId, mountedInstance, cancellationScope),
+        )
+        val mapped = NexaPortableAsyncActionMapping.toProgramResult(asyncResult)
+        return mapped ?: dispatchSynchronous(functionId)
+    }
+
+    private suspend fun dispatchSynchronous(functionId: UInt): NexaPortableProgramResult = operationMutex.withLock {
+        val handle = runtimeHandle
+        if (handle == 0L) {
+            return@withLock publishFailure(NexaPortableProgramResult.InvalidBuffer)
+        }
+
+        val (invocation, refreshed) = withContext(Dispatchers.Default) {
+            val invoked = invokeWithBoundedResult(handle, functionId)
+            val snapshot = if (invoked is NexaPortableProgramResult.Invocation) {
+                NexaPortableBindings.decodedProgramSnapshot(handle)
+            } else {
+                null
+            }
+            invoked to snapshot
+        }
+        if (invocation !is NexaPortableProgramResult.Invocation) {
+            return@withLock publishFailure(invocation)
+        }
+        when (refreshed) {
+            is NexaPortableProgramResult.Decoded -> {
+                withContext(Dispatchers.Main.immediate) {
+                    Snapshot.withMutableSnapshot {
+                        program = refreshed.value.app
+                        stateBindings = refreshed.value.stateBindings
+                        bindings.replaceAllInSnapshot(refreshed.value.initialBindings)
+                        lastFailure = null
+                    }
+                }
+                invocation
+            }
+            else -> publishFailure(refreshed ?: NexaPortableProgramResult.InvalidProgram)
+        }
+    }
+
+    /**
+     * Starts a verified async entry and services its queued host effects.
+     * Runtime access is serialized with the session lock; the effect itself
+     * runs on IO and never blocks Compose's main dispatcher. The current
+     * built-in executor handles only the trusted Time.sleep capability.
+     */
+    suspend fun runAsync(
+        functionId: UInt,
+        arguments: List<NexaPortableValue>,
+        owner: NexaTaskOwnerV1,
+        sleep: suspend (Long) -> Unit = { delay(it) },
+    ): NexaPortableAsyncResult = asyncExecutionMutex.withLock {
+        runAsyncSerialized(functionId, arguments, owner, sleep)
+    }
+
+    private suspend fun runAsyncSerialized(
+        functionId: UInt,
+        arguments: List<NexaPortableValue>,
+        owner: NexaTaskOwnerV1,
+        sleep: suspend (Long) -> Unit,
+    ): NexaPortableAsyncResult {
+        var task: NexaTaskTokenV1? = null
+        var deliveredEffect: NexaPortableAsyncEffect? = null
+        try {
+            val started = operationMutex.withLock {
+                val handle = runtimeHandle
+                if (handle == 0L) return@withLock NexaPortableAsyncResult.InvalidBuffer
+                withContext(Dispatchers.Default) {
+                    NexaPortableBindings.startAsync(handle, functionId, arguments, owner)
+                }
+            }
+            if (started !is NexaPortableAsyncResult.Started) return started
+            task = started.task
+            if (started.completed) {
+                refreshAfterAsync()
+                task = null
+                return started
+            }
+
+            while (true) {
+                val polled = operationMutex.withLock {
+                    val handle = runtimeHandle
+                    if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                    else withContext(Dispatchers.Default) {
+                        NexaPortableBindings.pollAsyncEffect(handle)
+                    }
+                }
+                when (polled) {
+                    NexaPortableAsyncResult.QueueEmpty -> delay(1)
+                    is NexaPortableAsyncResult.Effect -> {
+                        val effect = polled.value
+                        deliveredEffect = effect
+                        val errorCode = try {
+                            withContext(Dispatchers.IO) {
+                                NexaPortableAsyncEffectExecutor.execute(effect, sleep)
+                            } ?: 0u
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            NexaPortableAsyncEffectExecutor.HOST_ERROR_UNSUPPORTED
+                        }
+                        val resumed = operationMutex.withLock {
+                            val handle = runtimeHandle
+                            if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                            else withContext(Dispatchers.Default) {
+                                NexaPortableBindings.resumeAsync(
+                                    runtimeHandle = handle,
+                                    effect = effect.token,
+                                    errorCode = errorCode,
+                                )
+                            }
+                        }
+                        deliveredEffect = null
+                        if (resumed !is NexaPortableAsyncResult.Resumed) return resumed
+                        val refreshed = refreshAfterAsync()
+                        if (refreshed !is NexaPortableProgramResult.Decoded) {
+                            return when (refreshed) {
+                                is NexaPortableProgramResult.NativeFailure ->
+                                    NexaPortableAsyncResult.NativeFailure(refreshed.status)
+                                NexaPortableProgramResult.InvalidBuffer ->
+                                    NexaPortableAsyncResult.InvalidBuffer
+                                else -> NexaPortableAsyncResult.InvalidBuffer
+                            }
+                        }
+                        if (resumed.completed) {
+                            task = null
+                            return resumed
+                        }
+                    }
+                    else -> return polled
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            val activeTask = task
+            if (activeTask != null) {
+                val terminated = withContext(NonCancellable) {
+                    val cancellation = operationMutex.withLock {
+                        val handle = runtimeHandle
+                        if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                        else withContext(Dispatchers.Default) {
+                            NexaPortableBindings.cancelAsyncTask(handle, activeTask)
+                        }
+                    }
+                    cancellation is NexaPortableAsyncResult.Cancelled ||
+                        terminateAsyncTaskAfterRejectedCancellation(deliveredEffect)
+                }
+                if (!terminated) {
+                    throw IllegalStateException(
+                        "Async cancellation was rejected and the VM continuation could not be terminated",
+                        cancelled,
+                    )
+                }
+            }
+            throw cancelled
+        }
+    }
+
+    /**
+     * A rejected cancellation can mean the host already delivered a request.
+     * Resume it as a failure, then fail any subsequent effects until the VM
+     * reports a terminal task. The source compiler currently permits one
+     * suspension, while the bounded loop also protects this boundary if the
+     * verified bytecode format grows additional async forms.
+     */
+    private suspend fun terminateAsyncTaskAfterRejectedCancellation(
+        deliveredEffect: NexaPortableAsyncEffect?,
+    ): Boolean {
+        var terminal = false
+        var effectCount = 0
+        var emptyPollCount = 0
+
+        suspend fun resumeAsFailure(effect: NexaPortableAsyncEffect): Boolean {
+            val result = operationMutex.withLock {
+                val handle = runtimeHandle
+                if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                else withContext(Dispatchers.Default) {
+                    NexaPortableBindings.resumeAsync(
+                        runtimeHandle = handle,
+                        effect = effect.token,
+                        errorCode = NexaPortableAsyncEffectExecutor.HOST_ERROR_UNSUPPORTED,
+                    )
+                }
+            }
+            return when (result) {
+                is NexaPortableAsyncResult.Resumed -> result.completed
+                is NexaPortableAsyncResult.NativeFailure ->
+                    result.status == NEXA_PORTABLE_FFI_VM_FAILURE_STATUS
+                else -> false
+            }
+        }
+
+        if (deliveredEffect != null) {
+            terminal = resumeAsFailure(deliveredEffect)
+            effectCount++
+        }
+        while (!terminal && effectCount < MAX_ASYNC_CANCELLATION_DRAIN_EFFECTS) {
+            val polled = operationMutex.withLock {
+                val handle = runtimeHandle
+                if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                else withContext(Dispatchers.Default) {
+                    NexaPortableBindings.pollAsyncEffect(handle)
+                }
+            }
+            when (polled) {
+                NexaPortableAsyncResult.QueueEmpty -> {
+                    emptyPollCount++
+                    if (emptyPollCount >= MAX_ASYNC_CANCELLATION_EMPTY_POLLS) return false
+                    delay(1)
+                }
+                is NexaPortableAsyncResult.Effect -> {
+                    emptyPollCount = 0
+                    effectCount++
+                    terminal = resumeAsFailure(polled.value)
+                }
+                is NexaPortableAsyncResult.NativeFailure -> {
+                    return polled.status == NEXA_PORTABLE_FFI_VM_FAILURE_STATUS
+                }
+                else -> return false
+            }
+        }
+        return terminal
+    }
+
+    /**
+     * Builds an independent Live candidate session without changing this
+     * session's rendered tree or runtime handle. The caller owns the returned
+     * session and must either mount/confirm it or close it on rollback.
+     */
+    suspend fun forkLiveCandidate(encodedDelta: ByteArray): NexaPortableSessionOpenResult =
+        operationMutex.withLock {
+            val activeHandle = runtimeHandle
+            val activeGeneration = generation
+            if (pendingPreviousRuntimeHandle != 0L) {
+                return@withLock NexaPortableSessionOpenResult.Failed(
+                    NexaPortableProgramResult.ActivationPending,
+                )
+            }
+            if (activeHandle == 0L || encodedDelta.size !in 1..MAX_LIVE_DELTA_BYTES) {
+                return@withLock NexaPortableSessionOpenResult.Failed(
+                    NexaPortableProgramResult.InvalidBuffer,
+                )
+            }
+
+            val ownedDelta = encodedDelta.copyOf()
+            var preparedCandidate: NexaPortableCandidate? = null
+            val preparation = try {
+                withContext(NonCancellable + Dispatchers.Default) {
+                    val directDelta = ByteBuffer.allocateDirect(ownedDelta.size)
+                    directDelta.put(ownedDelta)
+                    directDelta.flip()
+                    prepareLiveCandidate(
+                        NexaPortableBindings.forkProgramDelta(activeHandle, directDelta, activeGeneration),
+                        activeGeneration,
+                    ).also { result ->
+                        if (result is LiveCandidatePreparation.Ready) {
+                            preparedCandidate = result.candidate
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                preparedCandidate?.close()
+                throw cancelled
+            }
+
+            when (preparation) {
+                is LiveCandidatePreparation.Failed ->
+                    NexaPortableSessionOpenResult.Failed(preparation.failure)
+                is LiveCandidatePreparation.Ready -> {
+                    val candidate = preparation.candidate
+                    var candidateHandle = 0L
+                    var transferred = false
+                    try {
+                        candidateHandle = candidate.takeRuntimeHandle()
+                        val candidateSession = withContext(NonCancellable + Dispatchers.Main.immediate) {
+                            NexaPortableRuntimeSession(candidateHandle, preparation.decoded)
+                        }
+                        transferred = true
+                        NexaPortableSessionOpenResult.Ready(candidateSession)
+                    } catch (_: Exception) {
+                        NexaPortableSessionOpenResult.Failed(NexaPortableProgramResult.InvalidProgram)
+                    } finally {
+                        if (!transferred && candidateHandle != 0L) {
+                            withContext(NonCancellable + Dispatchers.Default) {
+                                NexaPortableBindings.destroyRuntime(candidateHandle)
+                            }
+                        }
+                        candidate.close()
+                    }
+                }
+            }
+        }
+
+    /**
+     * Prepares and safely activates one verified ProgramDelta against this
+     * session's current generation. All candidate decoding and binding
+     * projection work completes before the Main-thread snapshot transaction.
+     * A failed preparation or commit leaves the active runtime and model in
+     * place. This method performs Live activation only; durable staging and
+     * activation policy belong to the updates manager.
+     */
+    suspend fun activateLive(encodedDelta: ByteArray): NexaPortableProgramResult = operationMutex.withLock {
+        val activeHandle = runtimeHandle
+        val activeGeneration = generation
+        if (pendingPreviousRuntimeHandle != 0L) {
+            return@withLock publishFailure(NexaPortableProgramResult.ActivationPending)
+        }
+        if (activeHandle == 0L || encodedDelta.size !in 1..MAX_LIVE_DELTA_BYTES) {
+            return@withLock publishFailure(NexaPortableProgramResult.InvalidBuffer)
+        }
+
+        val ownedDelta = encodedDelta.copyOf()
+        var preparedCandidate: NexaPortableCandidate? = null
+        val preparation = try {
+            withContext(NonCancellable + Dispatchers.Default) {
+                val directDelta = ByteBuffer.allocateDirect(ownedDelta.size)
+                directDelta.put(ownedDelta)
+                directDelta.flip()
+                prepareLiveCandidate(
+                    NexaPortableBindings.forkProgramDelta(activeHandle, directDelta, activeGeneration),
+                    activeGeneration,
+                ).also { result ->
+                    if (result is LiveCandidatePreparation.Ready) {
+                        preparedCandidate = result.candidate
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            preparedCandidate?.close()
+            throw cancelled
+        }
+        when (preparation) {
+            is LiveCandidatePreparation.Failed -> publishFailure(preparation.failure)
+            is LiveCandidatePreparation.Ready -> {
+                val candidate = preparation.candidate
+                val oldHandle = activeHandle
+                var newHandle = 0L
+                var committed = false
+                var commitFailed = false
+                try {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        val candidateBindings = NexaPortableBindingState().apply {
+                            replaceAll(preparation.decoded.initialBindings)
+                        }
+                        newHandle = candidate.takeRuntimeHandle()
+                        Snapshot.withMutableSnapshot {
+                            runtimeHandle = newHandle
+                            pendingPreviousRuntimeHandle = oldHandle
+                            generationValue = preparation.decoded.generation.toLong()
+                            program = preparation.decoded.app
+                            bindings = candidateBindings
+                            stateBindings = preparation.decoded.stateBindings
+                            lastFailure = null
+                        }
+                        committed = true
+                    }
+                } catch (_: Exception) {
+                    commitFailed = !committed
+                } finally {
+                    if (!committed) {
+                        if (newHandle != 0L) {
+                            withContext(NonCancellable + Dispatchers.Default) {
+                                NexaPortableBindings.destroyRuntime(newHandle)
+                            }
+                        }
+                        candidate.close()
+                    }
+                }
+                if (commitFailed || !committed) {
+                    return@withLock publishFailure(NexaPortableProgramResult.InvalidProgram)
+                }
+                candidate.close()
+                NexaPortableProgramResult.LiveActivated(preparation.decoded.generation)
+            }
+        }
+    }
+
+    /**
+     * Confirms that the currently mounted Live candidate passed host health
+     * checks, then releases its retained last-known-good runtime.
+     */
+    suspend fun confirmLiveActivationHealthy(): NexaPortableProgramResult = operationMutex.withLock {
+        val previousHandle = pendingPreviousRuntimeHandle
+        if (previousHandle == 0L) {
+            return@withLock publishFailure(NexaPortableProgramResult.NoPendingLiveActivation)
+        }
+        var confirmed = false
+        try {
+            withContext(NonCancellable) {
+                withContext(Dispatchers.Main.immediate) {
+                    Snapshot.withMutableSnapshot {
+                        pendingPreviousRuntimeHandle = 0L
+                        lastFailure = null
+                    }
+                    confirmed = true
+                }
+                withContext(Dispatchers.Default) {
+                    NexaPortableBindings.destroyRuntime(previousHandle)
+                }
+            }
+        } catch (_: Exception) {
+            if (!confirmed) {
+                return@withLock publishFailure(NexaPortableProgramResult.InvalidProgram)
+            }
+        }
+        NexaPortableProgramResult.LiveActivationConfirmed(generation)
+    }
+
+    /**
+     * Restores the retained last-known-good runtime after a failed health
+     * check. Its render tree and binding projection are fully decoded before
+     * the Main-thread activation transaction; failure preserves the candidate.
+     */
+    suspend fun rollbackLiveActivation(): NexaPortableProgramResult = operationMutex.withLock {
+        val previousHandle = pendingPreviousRuntimeHandle
+        val candidateHandle = runtimeHandle
+        if (previousHandle == 0L || candidateHandle == 0L) {
+            return@withLock publishFailure(NexaPortableProgramResult.NoPendingLiveActivation)
+        }
+
+        val decoded = withContext(Dispatchers.Default) {
+            NexaPortableBindings.decodedProgramSnapshot(previousHandle)
+        }
+        if (decoded !is NexaPortableProgramResult.Decoded) {
+            return@withLock publishFailure(decoded)
+        }
+
+        val rollbackProgram = decoded.value
+        var rolledBack = false
+        try {
+            withContext(NonCancellable) {
+                withContext(Dispatchers.Main.immediate) {
+                    val rollbackBindings = NexaPortableBindingState().apply {
+                        replaceAll(rollbackProgram.initialBindings)
+                    }
+                    Snapshot.withMutableSnapshot {
+                        runtimeHandle = previousHandle
+                        pendingPreviousRuntimeHandle = 0L
+                        generationValue = rollbackProgram.generation.toLong()
+                        program = rollbackProgram.app
+                        bindings = rollbackBindings
+                        stateBindings = rollbackProgram.stateBindings
+                        lastFailure = null
+                    }
+                    rolledBack = true
+                }
+                withContext(Dispatchers.Default) {
+                    NexaPortableBindings.destroyRuntime(candidateHandle)
+                }
+            }
+        } catch (_: Exception) {
+            if (!rolledBack) {
+                return@withLock publishFailure(NexaPortableProgramResult.InvalidProgram)
+            }
+        }
+        NexaPortableProgramResult.LiveActivationRolledBack(rollbackProgram.generation)
+    }
+
+    /**
+     * Releases the Rust handle after pending VM work has finished. The caller
+     * should invoke this from its app/session owner, not from composition.
+     */
+    suspend fun close() {
+        operationMutex.withLock {
+            val handle = runtimeHandle
+            val previousHandle = pendingPreviousRuntimeHandle
+            withContext(NonCancellable) {
+                withContext(Dispatchers.Main.immediate) {
+                    Snapshot.withMutableSnapshot {
+                        runtimeHandle = 0L
+                        pendingPreviousRuntimeHandle = 0L
+                    }
+                }
+                withContext(Dispatchers.Default) {
+                    if (handle != 0L) NexaPortableBindings.destroyRuntime(handle)
+                    if (previousHandle != 0L && previousHandle != handle) {
+                        NexaPortableBindings.destroyRuntime(previousHandle)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun publishFailure(
+        failure: NexaPortableProgramResult,
+    ): NexaPortableProgramResult = withContext(Dispatchers.Main.immediate) {
+        lastFailure = failure
+        failure
+    }
+
+    private suspend fun refreshAfterAsync(): NexaPortableProgramResult {
+        val handle = runtimeHandle
+        if (handle == 0L) return publishFailure(NexaPortableProgramResult.InvalidBuffer)
+        val refreshed = withContext(Dispatchers.Default) {
+            NexaPortableBindings.decodedProgramSnapshot(handle)
+        }
+        if (refreshed is NexaPortableProgramResult.Decoded) {
+            withContext(Dispatchers.Main.immediate) {
+                Snapshot.withMutableSnapshot {
+                    program = refreshed.value.app
+                    stateBindings = refreshed.value.stateBindings
+                    bindings.replaceAllInSnapshot(refreshed.value.initialBindings)
+                    lastFailure = null
+                }
+            }
+            return refreshed
+        }
+        return publishFailure(refreshed)
+    }
+
+    private fun invokeWithBoundedResult(
+        handle: Long,
+        functionId: UInt,
+    ): NexaPortableProgramResult {
+        val first = NexaPortableBindings.invoke(
+            handle,
+            functionId,
+            ByteBuffer.allocateDirect(0),
+        )
+        if (first !is NexaPortableProgramResult.BufferTooSmall) return first
+        val requiredBytes = first.requiredBytes.toLong()
+        if (requiredBytes > MAX_VM_RESULT_BYTES) return NexaPortableProgramResult.InvalidBuffer
+        return NexaPortableBindings.invoke(
+            handle,
+            functionId,
+            ByteBuffer.allocateDirect(requiredBytes.toInt()),
+        )
+    }
+
+    private fun prepareLiveCandidate(
+        fork: NexaPortableForkResult,
+        expectedGeneration: ULong,
+    ): LiveCandidatePreparation = when (fork) {
+        is NexaPortableForkResult.NativeFailure -> LiveCandidatePreparation.Failed(
+            NexaPortableProgramResult.NativeFailure(fork.status),
+        )
+        NexaPortableForkResult.InvalidBuffer -> LiveCandidatePreparation.Failed(
+            NexaPortableProgramResult.InvalidBuffer,
+        )
+        is NexaPortableForkResult.Prepared -> {
+            val candidate = fork.candidate
+            try {
+                val decoded = decodeNexaPortableProgram(candidate.snapshot)
+                val expectedNextGeneration = expectedGeneration + 1uL
+                if (decoded.generation != expectedNextGeneration ||
+                    decoded.generation != candidate.snapshot.generation ||
+                    decoded.stateRevision != candidate.snapshot.stateRevision
+                ) {
+                    candidate.close()
+                    LiveCandidatePreparation.Failed(NexaPortableProgramResult.InvalidProgram)
+                } else {
+                    LiveCandidatePreparation.Ready(candidate, decoded)
+                }
+            } catch (_: Exception) {
+                candidate.close()
+                LiveCandidatePreparation.Failed(NexaPortableProgramResult.InvalidProgram)
+            }
+        }
+    }
+
+    private sealed interface LiveCandidatePreparation {
+        data class Ready(
+            val candidate: NexaPortableCandidate,
+            val decoded: NexaPortableDecodedProgram,
+        ) : LiveCandidatePreparation
+
+        data class Failed(val failure: NexaPortableProgramResult) : LiveCandidatePreparation
+    }
+}
+
+/** Mounts the decoded runtime session through the same native portable host. */
+@Composable
+internal fun NexaPortableRuntimeHost(
+    session: NexaPortableRuntimeSession,
+    resources: NexaPortableInstalledResources = NexaPortableInstalledResources.Empty,
+    onFailure: (NexaPortableProgramResult) -> Unit = {},
+    onMounted: (() -> Unit)? = null,
+) {
+    val scope = rememberCoroutineScope()
+    val latestSession by rememberUpdatedState(session)
+    val latestOnFailure by rememberUpdatedState(onFailure)
+    val latestOnMounted by rememberUpdatedState(onMounted)
+    LaunchedEffect(session) {
+        withFrameNanos { }
+        latestOnMounted?.invoke()
+    }
+    val dispatch: (UInt, ULong, ULong) -> Unit = { functionId, mountedInstance, cancellationScope ->
+        scope.launch {
+            val result = latestSession.dispatch(functionId, mountedInstance, cancellationScope)
+            if (result !is NexaPortableProgramResult.Invocation) {
+                latestOnFailure(result)
+            }
+        }
+    }
+    // Keep the selected artifact's verified set in scope for every ImageNode;
+    // the composition-local Empty value is only for non-OTA/test callers.
+    CompositionLocalProvider(LocalNexaPortableResources provides resources) {
+        NexaPortableAppHost(
+            program = session.program,
+            bindings = session.bindingState,
+            dispatch = dispatch,
+        )
+    }
+}
+
+/** Keeps task ownership aligned with the mounted native screen and callback. */
+internal object NexaPortableTaskOwner {
+    fun forDispatch(functionId: UInt, mountedInstance: ULong, cancellationScope: ULong) =
+        NexaTaskOwnerV1(
+            declarationOwner = mountedInstance.takeUnless { it == 0uL } ?: functionId.toULong(),
+            mountedInstance = mountedInstance,
+            cancellationScope = cancellationScope,
+        )
+}

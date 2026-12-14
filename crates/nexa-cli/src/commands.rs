@@ -34,6 +34,7 @@ pub(super) fn run(args: Vec<String>) -> Result<(), String> {
         Some("create") => create(&args[1..]),
         Some("check") => check_project(&args[1..]),
         Some("audit") => crate::audit::run(&args[1..]),
+        Some("ota") => crate::ota::run(&args[1..]),
         Some("fmt") => format_sources(&args[1..]),
         Some("build") => build_command(&args[1..]),
         Some("dev") => native_command("dev", &args[1..]),
@@ -547,6 +548,8 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
     let mut dry_run = false;
     let mut locked = false;
     let mut unit_only = false;
+    let mut host_mode = "aot";
+    let mut host_mode_selected = false;
     let mut cursor = 0;
     while cursor < args.len() {
         match args[cursor].as_str() {
@@ -607,6 +610,26 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
                         .clone(),
                 );
             }
+            "--host-mode" if command == "release" => {
+                if host_mode_selected {
+                    return Err("`--host-mode` may only be specified once".to_owned());
+                }
+                host_mode_selected = true;
+                cursor += 1;
+                host_mode = match args.get(cursor).map(String::as_str) {
+                    Some("aot") => "aot",
+                    Some("ota") => "ota",
+                    Some(value) => {
+                        return Err(format!(
+                            "unknown release host mode `{value}`; expected aot or ota"
+                        ));
+                    }
+                    None => return Err("`--host-mode` requires aot or ota".to_owned()),
+                };
+            }
+            "--host-mode" => {
+                return Err("`--host-mode` is internal to release builds".to_owned());
+            }
             "--help" | "-h" => {
                 print_command_help(command);
                 return Ok(());
@@ -627,7 +650,7 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
     }
     let entry = find_entry(&root)?;
     if unit_only && dry_run {
-        print_build_plan(command, &platform, once, compile_only, unit_only);
+        print_build_plan(command, &platform, once, compile_only, unit_only, host_mode);
         return Ok(());
     }
     if unit_only {
@@ -692,7 +715,7 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
         return Err("choose only one of `--once` and `--compile-only`".to_owned());
     }
     if dry_run {
-        print_build_plan(command, &platform, once, compile_only, unit_only);
+        print_build_plan(command, &platform, once, compile_only, unit_only, host_mode);
         return Ok(());
     }
     preflight_native_toolchains(&platform, command, compile_only)?;
@@ -705,6 +728,9 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
         "--name".to_owned(),
         project_name.clone(),
     ];
+    if command == "release" {
+        project_args.extend(["--host-mode".to_owned(), host_mode.to_owned()]);
+    }
     if let Some(flavor) = flavor {
         project_args.push("--flavor".to_owned());
         project_args.push(flavor);
@@ -752,6 +778,7 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
         )?;
         let mut background_tasks = background_tasks_by_target(&modules);
         let server = nexa_dev_server::DevServer::bind(modules)?;
+        dev_compiler.install_initial_portable_baselines(&server);
         if std::env::var("NEXA_DEV_FRAME_FENCE").as_deref() == Ok("1") {
             server.set_frame_fence(true);
         }
@@ -803,7 +830,18 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
         )
     } else {
         super::project::run(&project_args)?;
-        build_platforms(&output, &project_name, &platform, BuildMode::Release, None)
+        let mode = if host_mode == "ota" {
+            super::project::build_ota_runtime_artifacts(&output, &project_name, &platform)?;
+            BuildMode::Ota
+        } else {
+            // Check the generated source tree before native compilation as
+            // well as the packaged artifact afterward. IPA/AAB files usually
+            // contain no Swift source, so a post-package AnyView scan alone
+            // cannot prove the generated SwiftUI path stays specialized.
+            verify_pure_aot_release_artifact(&output)?;
+            BuildMode::Release
+        };
+        build_platforms(&output, &project_name, &platform, mode, None)
     }
 }
 
@@ -813,13 +851,15 @@ fn print_build_plan(
     once: bool,
     compile_only: bool,
     unit_only: bool,
+    host_mode: &str,
 ) {
     println!(
         "Dry-run build plan only; dependency, lockfile, native build, toolchain, and signing checks are skipped."
     );
-    for (index, step) in build_plan_steps(command, platform, once, compile_only, unit_only)
-        .iter()
-        .enumerate()
+    for (index, step) in
+        build_plan_steps(command, platform, once, compile_only, unit_only, host_mode)
+            .iter()
+            .enumerate()
     {
         println!("  {}. {step}", index + 1);
     }
@@ -831,6 +871,7 @@ fn build_plan_steps(
     once: bool,
     compile_only: bool,
     unit_only: bool,
+    host_mode: &str,
 ) -> Vec<String> {
     if unit_only {
         return vec!["Compile and run `.nx` unit tests without native hosts.".to_owned()];
@@ -850,12 +891,22 @@ fn build_plan_steps(
             "Compile the app and its `.nx` test blocks, then generate native test hosts."
                 .to_owned(),
         ],
-        "release" => vec!["Compile the app and generate native Release projects.".to_owned()],
+        "release" if host_mode == "ota" => vec![
+            "Compile the portable baseline and generate OTA-enabled native host projects."
+                .to_owned(),
+        ],
+        "release" => vec!["Compile the app and generate native AOT Release projects.".to_owned()],
         _ => vec!["Validate the project and generate native projects.".to_owned()],
     };
 
     for &target in selected_platforms(platform) {
         let build = match (command, target) {
+            ("release", "ios") if host_mode == "ota" => {
+                "Archive the OTA-mode iOS app and export an IPA with Xcode."
+            }
+            ("release", "android") if host_mode == "ota" => {
+                "Build the signed OTA-mode Android AAB with Gradle."
+            }
             ("release", "ios") => "Archive the iOS app and export an IPA with Xcode.",
             ("release", "android") => "Build the signed Android AAB with Gradle.",
             ("test", "ios") => "Build the iOS test host with Xcode.",
@@ -890,7 +941,6 @@ fn selected_platforms(platform: &str) -> &'static [&'static str] {
 }
 
 fn build_command(args: &[String]) -> Result<(), String> {
-    eprintln!("`nexa build` is deprecated; use `nexa release`.");
     if args
         .iter()
         .any(|argument| matches!(argument.as_str(), "--help" | "-h"))
@@ -898,30 +948,81 @@ fn build_command(args: &[String]) -> Result<(), String> {
         print_command_help("build");
         return Ok(());
     }
-    let release_args = release_build_arguments(args)?;
-    native_command("release", &release_args)
+    if !args.iter().any(|argument| argument == "--mode") {
+        eprintln!("`nexa build` without `--mode aot` is a legacy alias; use `nexa release`.");
+    }
+    let request = release_build_arguments(args)?;
+    let native_args = release_native_arguments(request);
+    native_command("release", &native_args)
 }
 
-fn release_build_arguments(args: &[String]) -> Result<Vec<String>, String> {
+fn release_native_arguments(request: ReleaseBuildRequest) -> Vec<String> {
+    let mut native_args = request.arguments;
+    native_args.extend([
+        "--host-mode".to_owned(),
+        match request.mode {
+            ReleaseMode::Aot => "aot".to_owned(),
+            ReleaseMode::Ota => "ota".to_owned(),
+        },
+    ]);
+    native_args
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseMode {
+    Aot,
+    Ota,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ReleaseBuildRequest {
+    mode: ReleaseMode,
+    arguments: Vec<String>,
+}
+
+fn release_build_arguments(args: &[String]) -> Result<ReleaseBuildRequest, String> {
     let mut release_selected = false;
+    let mut selected_mode = None;
     let mut artifact: Option<&'static str> = None;
     let mut native_args = Vec::with_capacity(args.len());
-    for argument in args {
-        match argument.as_str() {
+    let mut cursor = 0;
+    while cursor < args.len() {
+        match args[cursor].as_str() {
             "--release" => {
                 if release_selected {
                     return Err("`--release` may only be specified once".to_owned());
                 }
                 release_selected = true;
             }
+            "--mode" => {
+                if selected_mode.is_some() {
+                    return Err("`--mode` may only be specified once".to_owned());
+                }
+                cursor += 1;
+                let mode = args.get(cursor).ok_or("`--mode` requires a value")?;
+                selected_mode = Some(match mode.as_str() {
+                    "aot" => ReleaseMode::Aot,
+                    "ota" => ReleaseMode::Ota,
+                    _ => {
+                        return Err(format!(
+                            "unsupported build mode `{mode}`; expected `aot` or `ota`"
+                        ));
+                    }
+                });
+            }
             "--ipa" | "--aab" => {
-                let requested = if argument == "--ipa" { "ipa" } else { "aab" };
+                let requested = if args[cursor] == "--ipa" {
+                    "ipa"
+                } else {
+                    "aab"
+                };
                 if artifact.replace(requested).is_some() {
                     return Err("choose only one release artifact (`--ipa` or `--aab`)".to_owned());
                 }
             }
-            _ => native_args.push(argument.clone()),
+            _ => native_args.push(args[cursor].clone()),
         }
+        cursor += 1;
     }
     if !release_selected {
         return Err("`nexa build` requires `--release`; use `nexa release` instead".to_owned());
@@ -942,7 +1043,10 @@ fn release_build_arguments(args: &[String]) -> Result<Vec<String>, String> {
             None => native_args.insert(0, platform_flag.to_owned()),
         }
     }
-    Ok(native_args)
+    Ok(ReleaseBuildRequest {
+        mode: selected_mode.unwrap_or(ReleaseMode::Aot),
+        arguments: native_args,
+    })
 }
 
 fn explicit_build_platform(args: &[String]) -> Option<&str> {
@@ -2229,6 +2333,13 @@ enum BuildMode {
     DevCompile,
     Test,
     Release,
+    Ota,
+}
+
+impl BuildMode {
+    fn is_release(self) -> bool {
+        matches!(self, Self::Release | Self::Ota)
+    }
 }
 
 fn build_platforms(
@@ -2251,10 +2362,10 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
     let archive = root
         .join("artifacts/ios")
         .join(format!("{app_name}.xcarchive"));
-    if matches!(mode, BuildMode::Release) {
+    if mode.is_release() {
         remove_generated_path(&archive)?;
     }
-    let manual_profile = if matches!(mode, BuildMode::Release) {
+    let manual_profile = if mode.is_release() {
         match env::var("NEXA_IOS_PROVISIONING_PROFILE") {
             Ok(profile) if !profile.trim().is_empty() => Some(profile),
             Ok(_) => {
@@ -2307,7 +2418,7 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
                 .arg("-derivedDataPath")
                 .arg(root.join("ios-derived"));
         }
-        BuildMode::Release => {
+        BuildMode::Release | BuildMode::Ota => {
             command.args([
                 "-configuration",
                 "Release",
@@ -2335,7 +2446,7 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
     if matches!(mode, BuildMode::Dev) {
         launch_ios_simulator(root, app_name)?;
     }
-    if matches!(mode, BuildMode::Release) {
+    if mode.is_release() {
         let archived_app = archive
             .join("Products/Applications")
             .join(format!("{app_name}.app"));
@@ -2415,8 +2526,21 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
                 ipa.display()
             ));
         }
+        if matches!(mode, BuildMode::Release) {
+            verify_pure_aot_release_artifact(&ipa)?;
+        } else {
+            // Validate both the signed archive product and the exported IPA.
+            // This catches packaging omissions introduced by either Xcode step.
+            verify_ota_release_artifact(&archived_app)?;
+            verify_ota_release_artifact(&ipa)?;
+        }
+        let artifact_label = if matches!(mode, BuildMode::Ota) {
+            "Created signed OTA-mode iOS archive"
+        } else {
+            "Created iOS archive"
+        };
         println!(
-            "Created iOS archive at {} and IPA at {}",
+            "{artifact_label} at {} and IPA at {}",
             archive.display(),
             ipa.display(),
         );
@@ -2451,10 +2575,10 @@ fn build_android(root: &Path, mode: BuildMode, dev_port: Option<u16>) -> Result<
     let task = match mode {
         BuildMode::Dev | BuildMode::DevCompile => ":app:assembleDebug",
         BuildMode::Test => ":app:assembleDebug",
-        BuildMode::Release => ":app:bundleRelease",
+        BuildMode::Release | BuildMode::Ota => ":app:bundleRelease",
     };
     let aab = root.join("android/app/build/outputs/bundle/release/app-release.aab");
-    if matches!(mode, BuildMode::Release) {
+    if mode.is_release() {
         remove_generated_path(&aab)?;
     }
     #[cfg(windows)]
@@ -2475,7 +2599,7 @@ fn build_android(root: &Path, mode: BuildMode, dev_port: Option<u16>) -> Result<
         "--update-locks",
         "androidx.compose.material3:material3,androidx.compose.material3:material3-adaptive-navigation-suite,androidx.compose.material3:material3-ripple",
     ]);
-    if matches!(mode, BuildMode::Release) {
+    if mode.is_release() {
         let signing = validate_android_release_signing()?;
         command
             .env("NEXA_ANDROID_KEYSTORE", signing.keystore)
@@ -2488,7 +2612,7 @@ fn build_android(root: &Path, mode: BuildMode, dev_port: Option<u16>) -> Result<
         BuildMode::Dev => launch_android_emulator(root, dev_port)?,
         BuildMode::DevCompile => {}
         BuildMode::Test => println!("Android Kotlin and native project compile passed."),
-        BuildMode::Release => {
+        BuildMode::Release | BuildMode::Ota => {
             let size = fs::metadata(&aab)
                 .map_err(|error| {
                     format!(
@@ -2504,10 +2628,63 @@ fn build_android(root: &Path, mode: BuildMode, dev_port: Option<u16>) -> Result<
                 ));
             }
             verify_android_aab_signature(&aab)?;
-            println!("Created signed Android AAB at {}", aab.display());
+            if matches!(mode, BuildMode::Release) {
+                verify_pure_aot_release_artifact(&aab)?;
+                println!("Created signed Android AAB at {}", aab.display());
+            } else {
+                verify_ota_release_artifact(&aab)?;
+                println!(
+                    "Created signed OTA-enabled Android AAB at {}",
+                    aab.display()
+                );
+            }
         }
     }
     Ok(())
+}
+
+fn verify_pure_aot_release_artifact(artifact: &Path) -> Result<(), String> {
+    // Embed the gate so installed CLI builds do not depend on the source tree
+    // retaining `scripts/verify-release-artifacts.py` at runtime.
+    let verifier = include_str!("../../../scripts/verify-release-artifacts.py");
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(verifier)
+        .arg(artifact)
+        .output()
+        .map_err(|error| format!("cannot run the pure AOT artifact gate: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "pure AOT artifact gate rejected {}: {}{}",
+        artifact.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+fn verify_ota_release_artifact(artifact: &Path) -> Result<(), String> {
+    // Embed the gate so installed CLI builds do not depend on the source tree
+    // retaining `scripts/verify-release-artifacts.py` at runtime.
+    let verifier = include_str!("../../../scripts/verify-release-artifacts.py");
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(verifier)
+        .arg("--mode")
+        .arg("ota")
+        .arg(artifact)
+        .output()
+        .map_err(|error| format!("cannot run the OTA artifact gate: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "OTA artifact gate rejected {}: {}{}",
+        artifact.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }
 
 fn remove_generated_path(path: &Path) -> Result<(), String> {
@@ -3513,7 +3690,7 @@ fn ensure_success(status: ExitStatus, label: &str) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "Nexa — native iOS and Android apps from one .nx project\n\nUsage:\n  nexa create <ProjectName>\n  nexa check [--ios | --android] [--json] [--audit] [--locked]\n  nexa audit <source.nx> [--target <ios|android|all>] [--release-sizes] [--optimization-report] [--out <path>]\n  nexa fmt [<file-or-directory> ...] [--check]\n  nexa dev [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test --unit-only [--ios | --android] [--dry-run] [--locked]\n  nexa release [--ios | --android | --all] [--dry-run] [--locked]\n  nexa update\n  nexa upgrade [VERSION]\n  nexa doctor\n  nexa plugin new | check | generate | doc\n\nRun `nexa <command> --help` for command options."
+        "Nexa — native iOS and Android apps from one .nx project\n\nUsage:\n  nexa create <ProjectName>\n  nexa check [--ios | --android] [--json] [--audit] [--locked]\n  nexa audit <source.nx> [--target <ios|android|all>] [--release-sizes] [--optimization-report] [--out <path>]\n  nexa ota {{build,verify,publish,rollback}}\n  nexa fmt [<file-or-directory> ...] [--check]\n  nexa dev [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test [--ios | --android | --all] [--dry-run] [--locked]\n  nexa test --unit-only [--ios | --android] [--dry-run] [--locked]\n  nexa release [--ios | --android | --all] [--dry-run] [--locked]\n  nexa update\n  nexa upgrade [VERSION]\n  nexa doctor\n  nexa plugin new | check | generate | doc\n\nRun `nexa <command> --help` for command options."
     );
 }
 
@@ -3524,8 +3701,13 @@ fn print_command_help(command: &str) {
             println!("Usage: nexa check [--ios | --android] [--deny-warnings] [--audit] [--locked]")
         }
         "audit" => crate::audit::print_help(),
+        "ota" => println!(
+            "Usage: nexa ota {{build,verify,publish,rollback}} [--help]\nRun `nexa ota --help` for signing, verification, and local channel options."
+        ),
         "fmt" => println!("Usage: nexa fmt [<file-or-directory> ...] [--check]"),
-        "build" => println!("`nexa build` is deprecated; use `nexa release`."),
+        "build" => println!(
+            "Usage: nexa build --release --mode <aot|ota> [--ios | --android | --all] [--arch <architecture>] [--flavor <name>] [--out <directory>] [--dry-run] [--locked]\n`aot` creates a pure native app. `ota` creates an OTA-enabled native host with an embedded portable baseline. `nexa ota build` creates signed portable update bundles.\n`nexa build --release` remains a legacy alias for `nexa release`."
+        ),
         "dev" => {
             println!(
                 "Usage: nexa dev [--ios | --android | --all] [--arch <architecture>] [--once | --compile-only] [--flavor <name>] [--out <directory>] [--dry-run] [--locked]\n`--dry-run` prints the planned steps without running them.\nWhile running: `r` hot reloads, `Shift+R` hot restarts, `b` rebuilds and relaunches, `d` cycles connected devices, `p` toggles live frame, CPU, memory, and allocation metrics, `t` toggles redacted runtime trace events, `l` clears logs, and `q` stops the session."
@@ -3560,12 +3742,13 @@ fn set_flavor(current: &mut Option<String>, requested: &str) -> Result<(), Strin
 mod tests {
     use super::{
         DashboardLine, DevConsoleCommand, DevDashboard, DeviceLogDeduplicator, DeviceLogLine,
-        android_log_line_matches_pid, android_platform_name_matches_api,
-        android_sdk_has_compile_platform, android_sdk_path, changed_paths, clip_terminal_text,
-        coalesce_source_changes, doctor_minimum_version, doctor_repair_hint,
-        has_available_simulator, is_relevant_dev_path, parse_android_devices,
-        parse_android_process_id, parse_dev_diagnostic, parse_ios_simulator_devices, parse_version,
-        preflight_native_toolchains_with, release_build_arguments, requires_native_rebuild, run,
+        ReleaseBuildRequest, ReleaseMode, android_log_line_matches_pid,
+        android_platform_name_matches_api, android_sdk_has_compile_platform, android_sdk_path,
+        build_plan_steps, changed_paths, clip_terminal_text, coalesce_source_changes,
+        doctor_minimum_version, doctor_repair_hint, has_available_simulator, is_relevant_dev_path,
+        parse_android_devices, parse_android_process_id, parse_dev_diagnostic,
+        parse_ios_simulator_devices, parse_version, preflight_native_toolchains_with,
+        release_build_arguments, release_native_arguments, requires_native_rebuild, run,
         run_in_language_tests, sanitize_terminal_text, select_native_platform, source_fingerprint,
         write_dashboard_row,
     };
@@ -4043,12 +4226,33 @@ mod tests {
         assert_eq!(
             release_build_arguments(&[
                 "--release".to_owned(),
+                "--mode".to_owned(),
+                "aot".to_owned(),
+                "--ios".to_owned(),
+                "--dry-run".to_owned(),
+            ])
+            .expect("route the explicit AOT build mode through native release generation"),
+            ReleaseBuildRequest {
+                mode: ReleaseMode::Aot,
+                arguments: vec!["--ios".to_owned(), "--dry-run".to_owned()],
+            }
+        );
+        assert_eq!(
+            release_build_arguments(&[
+                "--release".to_owned(),
                 "--ipa".to_owned(),
                 "--out".to_owned(),
                 "ios-release".to_owned(),
             ])
             .expect("infer iOS from --ipa"),
-            ["--ios", "--out", "ios-release"]
+            ReleaseBuildRequest {
+                mode: ReleaseMode::Aot,
+                arguments: vec![
+                    "--ios".to_owned(),
+                    "--out".to_owned(),
+                    "ios-release".to_owned()
+                ],
+            }
         );
         assert_eq!(
             release_build_arguments(&[
@@ -4058,8 +4262,41 @@ mod tests {
                 "--locked".to_owned(),
             ])
             .expect("forward Android AAB release"),
-            ["--android", "--locked"]
+            ReleaseBuildRequest {
+                mode: ReleaseMode::Aot,
+                arguments: vec!["--android".to_owned(), "--locked".to_owned()],
+            }
         );
+    }
+
+    #[test]
+    fn build_alias_keeps_ota_as_a_distinct_native_host_mode() {
+        let request = release_build_arguments(&[
+            "--release".to_owned(),
+            "--mode".to_owned(),
+            "ota".to_owned(),
+            "--android".to_owned(),
+            "--dry-run".to_owned(),
+        ])
+        .expect("parse the OTA host mode without routing it through the AOT build");
+        assert_eq!(request.mode, ReleaseMode::Ota);
+        assert_eq!(request.arguments, ["--android", "--dry-run"]);
+        assert_eq!(
+            release_native_arguments(request),
+            ["--android", "--dry-run", "--host-mode", "ota"]
+        );
+    }
+
+    #[test]
+    fn ota_release_plan_is_distinct_from_pure_aot() {
+        let ota = build_plan_steps("release", "android", false, false, false, "ota");
+        assert!(ota.iter().any(|step| step.contains("portable baseline")));
+        assert!(ota.iter().any(|step| step.contains("OTA-mode Android AAB")));
+
+        let aot = build_plan_steps("release", "android", false, false, false, "aot");
+        assert!(aot.iter().any(|step| step.contains("AOT Release")));
+        assert!(aot.iter().any(|step| step.contains("signed Android AAB")));
+        assert!(!aot.iter().any(|step| step.contains("OTA")));
     }
 
     #[test]
@@ -4080,6 +4317,26 @@ mod tests {
                 "--aab".to_owned(),
             ])
             .is_err()
+        );
+        assert!(
+            release_build_arguments(&[
+                "--release".to_owned(),
+                "--mode".to_owned(),
+                "aot".to_owned(),
+                "--mode".to_owned(),
+                "ota".to_owned(),
+            ])
+            .unwrap_err()
+            .contains("--mode` may only be specified once")
+        );
+        assert!(
+            release_build_arguments(&[
+                "--release".to_owned(),
+                "--mode".to_owned(),
+                "dev".to_owned(),
+            ])
+            .unwrap_err()
+            .contains("expected `aot` or `ota`")
         );
     }
 

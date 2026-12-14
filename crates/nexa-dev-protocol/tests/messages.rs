@@ -12,6 +12,7 @@ fn client_hello_round_trips_with_the_session_token() {
         session_token: "ephemeral-session-secret".to_owned(),
         target: TargetPlatform::Ios,
         capabilities: None,
+        update_formats: vec![],
     };
 
     let frame = encode_client(&message).expect("client message should serialize");
@@ -35,12 +36,80 @@ fn client_hello_with_host_capabilities_round_trips() {
             assets_hash: "hash123".to_owned(),
             rebuild_required: false,
         }),
+        update_formats: vec![nexa_dev_protocol::UpdateFormat::ProgramDeltaV1],
     };
 
     let frame = encode_client(&message).expect("client message should serialize");
     let decoded = decode_client(&frame).expect("client message should deserialize");
 
     assert_eq!(decoded, message);
+}
+
+#[test]
+fn legacy_hello_without_update_formats_remains_decodable() {
+    let legacy = format!(
+        r#"{{"type":"hello","payload":{{"protocol_version":{PROTOCOL_VERSION},"dev_ir_format_version":{},"session_token":"token","target":"ios"}}}}"#,
+        nexa_dev_ir::DEV_IR_FORMAT_VERSION
+    );
+    let decoded = decode_client(&legacy).expect("legacy hello decodes");
+    assert!(
+        matches!(decoded, ClientMessage::Hello { update_formats, .. } if update_formats.is_empty())
+    );
+}
+
+#[test]
+fn program_delta_wire_frame_round_trips_and_rejects_malformed_payload() {
+    let delta = nexa_program::ProgramDelta {
+        base_revision: 4,
+        next_revision: 5,
+        functions: Default::default(),
+        templates: Default::default(),
+        declarations: Default::default(),
+        state_schema: Default::default(),
+        resources: Default::default(),
+        required_capabilities: Default::default(),
+    };
+    let message = ServerMessage::ProgramDelta {
+        delta: Box::new(delta.clone()),
+    };
+    let frame = encode_program_frame(&message)
+        .expect("encode")
+        .expect("binary frame");
+    assert!(frame.starts_with(b"NXPD"));
+    assert!(
+        matches!(decode_program_frame(&frame).expect("decode"), ServerMessage::ProgramDelta { delta: got } if *got == delta)
+    );
+    let mut malformed = frame;
+    malformed[4] = 99;
+    assert!(decode_program_frame(&malformed).is_err());
+}
+
+#[test]
+fn portable_baseline_frame_round_trips_and_checks_length() {
+    let message = ServerMessage::PortableBaseline {
+        revision: 42,
+        program: vec![1, 2, 3, 4],
+    };
+    let frame = encode_program_frame(&message)
+        .expect("encode portable baseline")
+        .expect("binary baseline frame");
+    assert!(frame.starts_with(b"NXPF"));
+    assert!(matches!(
+        decode_program_frame(&frame).expect("decode portable baseline"),
+        ServerMessage::PortableBaseline { revision: 42, program } if program == [1, 2, 3, 4]
+    ));
+    let mut malformed = frame;
+    malformed[12] = 5;
+    assert!(
+        decode_program_frame(&malformed)
+            .expect_err("length mismatch rejected")
+            .contains("length does not match")
+    );
+
+    let mut overflowing_length = b"NXPF".to_vec();
+    overflowing_length.extend_from_slice(&0u64.to_le_bytes());
+    overflowing_length.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_program_frame(&overflowing_length).is_err());
 }
 
 #[test]
@@ -145,12 +214,18 @@ fn server_delta_round_trips_function_bodies_and_typed_declarations() {
     let next = nexa_dev_ir::lower(&next_module, "r2");
     let patch = nexa_dev_ir::diff(&previous, &next).expect("changed module should produce a patch");
     assert!(patch.function_bodies.contains_key("heading"));
-    assert!(patch.replacements.iter().all(|change| {
-        change.id.kind != nexa_dev_ir::DevDeclarationKind::Function
-    }));
-    assert!(patch.replacements.iter().any(|change| {
-        change.id.kind == nexa_dev_ir::DevDeclarationKind::AppBody
-    }));
+    assert!(
+        patch
+            .replacements
+            .iter()
+            .all(|change| { change.id.kind != nexa_dev_ir::DevDeclarationKind::Function })
+    );
+    assert!(
+        patch
+            .replacements
+            .iter()
+            .any(|change| { change.id.kind == nexa_dev_ir::DevDeclarationKind::AppBody })
+    );
     let message = ServerMessage::Delta {
         delta: Box::new(patch),
     };
@@ -222,7 +297,10 @@ fn binary_delta_round_trips_typed_replacements_and_optional_module_values() {
         panic!("expected delta");
     };
     assert_eq!(*decoded, patch);
-    assert!(matches!(decoded.module_updates.as_slice(), [nexa_dev_ir::DevModuleUpdate::StatusBar(None)]));
+    assert!(matches!(
+        decoded.module_updates.as_slice(),
+        [nexa_dev_ir::DevModuleUpdate::StatusBar(None)]
+    ));
     assert!(matches!(
         &decoded.replacements[0].declaration,
         nexa_dev_ir::DevDeclaration::AppBody(_)

@@ -99,10 +99,10 @@ fn canvas_lowers_to_native_draw_commands_on_both_targets() {
 
     let ios_runtime = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
     let ios_canvas = ios_runtime
-        .split_once("case .canvas:")
+        .split_once("private func canvasCase(fields:")
         .expect("iOS DevRuntime Canvas renderer")
         .1
-        .split_once("case .content:")
+        .split_once("private func renderShape(")
         .expect("end of iOS DevRuntime Canvas renderer")
         .0;
     assert!(

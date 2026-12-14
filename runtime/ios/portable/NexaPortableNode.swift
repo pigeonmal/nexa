@@ -1,0 +1,92 @@
+import Foundation
+
+indirect enum NexaPortableText: Equatable {
+    case constant(String)
+    case binding(NexaPortableBindingKey, fallback: String)
+}
+
+enum NexaPortableCount: Equatable {
+    case constant(Int)
+    case binding(NexaPortableBindingKey, fallback: Int)
+
+    func resolvedCount(currentValue: NexaPortableBindingValue?) -> Int {
+        switch self {
+        case let .constant(value): return value
+        case let .binding(_, fallback):
+            guard case let .i32(value) = currentValue,
+                  (0...100_000).contains(value) else {
+                return fallback
+            }
+            return Int(value)
+        }
+    }
+}
+
+/// Minimal recursive runtime render schema. Production bytecode refers to
+/// contract IDs and register indexes rather than storing Swift closures.
+indirect enum NexaPortableNode: Identifiable {
+    case text(id: UInt64, value: NexaPortableText)
+    case image(
+        id: UInt64,
+        resourceKey: String,
+        byteLength: UInt64,
+        sha256: Data,
+        fill: Bool,
+        accessibilityDescription: String
+    )
+    case column(id: UInt64, spacing: CGFloat, children: [NexaPortableNode])
+    case row(id: UInt64, spacing: CGFloat, children: [NexaPortableNode])
+    case button(id: UInt64, title: NexaPortableText, functionID: UInt32)
+    case stack(id: UInt64, children: [NexaPortableNode])
+    case branch(id: UInt64, isVisible: Bool, child: NexaPortableNode)
+    case navigate(id: UInt64, title: NexaPortableText, destination: UInt64)
+    case virtualizedCount(id: UInt64, count: NexaPortableCount, rowTemplate: NexaPortableNode)
+
+    var id: UInt64 {
+        switch self {
+        case let .text(id, _), let .column(id, _, _), let .row(id, _, _),
+             let .image(id, _, _, _, _, _),
+             let .button(id, _, _), let .stack(id, _), let .branch(id, _, _),
+             let .navigate(id, _, _), let .virtualizedCount(id, _, _): id
+        }
+    }
+}
+
+/// Immutable lookup installed for the exact artifact selected by the OTA
+/// store. An absent key is a missing image, never a request to search another
+/// slot or a global asset directory.
+struct NexaPortableResolvedResource: Sendable {
+    let url: URL
+    let byteLength: UInt64
+    let sha256: Data
+}
+
+struct NexaPortableResourceResolver: Sendable {
+    let artifactDigest: Data
+    private let files: [String: NexaPortableResolvedResource]
+
+    init(artifactDigest: Data, files: [String: NexaPortableResolvedResource]) {
+        self.artifactDigest = artifactDigest
+        self.files = files
+    }
+
+    func url(for resourceKey: String, byteLength: UInt64, sha256: Data) -> URL? {
+        guard let resource = files[resourceKey],
+              resource.byteLength == byteLength,
+              resource.sha256 == sha256 else { return nil }
+        return resource.url
+    }
+}
+
+struct NexaPortableScreen: Identifiable {
+    let id: UInt64
+    let title: String
+    let content: NexaPortableNode
+    let onAppear: UInt32?
+    let onDisappear: UInt32?
+}
+
+struct NexaPortableAppProgram {
+    let initialScreen: UInt64
+    let screens: [NexaPortableScreen]
+}

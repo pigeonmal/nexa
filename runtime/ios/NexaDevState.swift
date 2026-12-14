@@ -115,6 +115,11 @@ private struct NexaDevNodeIdentityRecord {
     let path: [String]
 }
 
+private struct NexaDevNodeIdentityObjectEntry {
+    let object: AnyObject
+    let id: String
+}
+
 @MainActor
 final class NexaDevStateStore: ObservableObject {
     var onRuntimeFailure: ((Error, String) -> Void)?
@@ -184,17 +189,17 @@ final class NexaDevStateStore: ObservableObject {
     private var functionCallers: [String: Set<String>] = [:]
     private var activeNodeIdentity: String?
     private var stableIdentities: [NexaDevStableIdentity] = []
-    private var nodeIdentityByObject: [ObjectIdentifier: String] = [:]
-    private var nodeTagsByObject: [ObjectIdentifier: NexaDevNodeTag] = [:]
+    private var nodeIdentityByObject: [ObjectIdentifier: NexaDevNodeIdentityObjectEntry] = [:]
     private var identityRecordsByGroup: [[String]: [NexaDevNodeIdentityRecord]] = [:]
     private var indexedNodesByGroup: [[String]: [ObjectIdentifier]] = [:]
     private var stateCommandRevisions: [String: Int] = [:]
 
     func stableNodeIdentity(for rawNode: Any, scope: String, fallback: String) -> String {
-        guard let stableID = nodeIdentityByObject[ObjectIdentifier(rawNode as AnyObject)] else {
+        let object = rawNode as AnyObject
+        guard let entry = nodeIdentityByObject[ObjectIdentifier(object)], entry.object === object else {
             return fallback
         }
-        var result = "\(scope)/node/\(stableID)"
+        var result = "\(scope)/node/\(entry.id)"
         let segments = fallback.split(separator: "/")
         if segments.count > 1 {
             for index in 0..<(segments.count - 1) where segments[index] == "items" {
@@ -207,11 +212,7 @@ final class NexaDevStateStore: ObservableObject {
     }
 
     func nodeTag(for rawNode: Any, wireName: String) -> NexaDevNodeTag? {
-        let object = ObjectIdentifier(rawNode as AnyObject)
-        if let tag = nodeTagsByObject[object] { return tag }
-        guard let tag = NexaDevNodeTag.decode(wireName) else { return nil }
-        nodeTagsByObject[object] = tag
-        return tag
+        NexaDevNodeTag.decode(wireName)
     }
 
     private static func value(at path: [String], in root: Any) -> Any? {
@@ -235,7 +236,6 @@ final class NexaDevStateStore: ObservableObject {
         identityRecordsByGroup.removeAll(keepingCapacity: true)
         indexedNodesByGroup.removeAll(keepingCapacity: true)
         nodeIdentityByObject.removeAll(keepingCapacity: true)
-        nodeTagsByObject.removeAll(keepingCapacity: true)
         for identity in identities where identity.kind == .node {
             guard let path = identity.path,
                   path.count >= 2 else { continue }
@@ -252,38 +252,23 @@ final class NexaDevStateStore: ObservableObject {
         _ groups: Set<[String]>,
         in module: [String: Any]
     ) -> Bool {
-        var replacements: [[String]: [ObjectIdentifier: String]] = [:]
-        var replacementTags: [[String]: [ObjectIdentifier: NexaDevNodeTag]] = [:]
+        var replacements: [[String]: [ObjectIdentifier: NexaDevNodeIdentityObjectEntry]] = [:]
         for group in groups {
             guard let records = identityRecordsByGroup[group] else { continue }
-            var entries = [ObjectIdentifier: String](minimumCapacity: records.count)
-            var tags = [ObjectIdentifier: NexaDevNodeTag](minimumCapacity: records.count)
+            var entries: [ObjectIdentifier: NexaDevNodeIdentityObjectEntry] = [:]
             for record in records {
                 guard let node = Self.value(at: record.path, in: module) as? NSDictionary
                 else { return false }
-                let object = ObjectIdentifier(node)
-                entries[object] = record.id
-                if let wireName = node.allKeys.first as? String,
-                   let tag = NexaDevNodeTag.decode(wireName) {
-                    tags[object] = tag
-                }
+                let object = node as AnyObject
+                entries[ObjectIdentifier(object)] = NexaDevNodeIdentityObjectEntry(object: object, id: record.id)
             }
             guard entries.count == records.count else { return false }
             replacements[group] = entries
-            replacementTags[group] = tags
         }
         for (group, entries) in replacements {
-            for object in indexedNodesByGroup[group] ?? [] {
-                nodeIdentityByObject.removeValue(forKey: object)
-                nodeTagsByObject.removeValue(forKey: object)
-            }
+            for object in indexedNodesByGroup[group] ?? [] { nodeIdentityByObject.removeValue(forKey: object) }
             indexedNodesByGroup[group] = Array(entries.keys)
-            for (object, identity) in entries {
-                nodeIdentityByObject[object] = identity
-            }
-            for (object, tag) in replacementTags[group] ?? [:] {
-                nodeTagsByObject[object] = tag
-            }
+            for (object, entry) in entries { nodeIdentityByObject[object] = entry }
         }
         return true
     }
@@ -545,9 +530,9 @@ final class NexaDevStateStore: ObservableObject {
         let arguments = localizedArguments(sourceExpression, locals: locals, scope: scope)
         let count = arguments.first { $0.name == "count" }.map { Int(number($0.value)) }
         let template: String
-        if case let .string(value)? = translated {
+        if case let .string(value) = translated {
             template = value
-        } else if case let .object(forms)? = translated {
+        } else if case let .object(forms) = translated {
             let language = Locale(identifier: override ?? Locale.current.identifier)
                 .language.languageCode?.identifier ?? "en"
             let category = Self.pluralCategory(count ?? 0, language: language)
@@ -934,7 +919,8 @@ final class NexaDevStateStore: ObservableObject {
             return .functionsOnly
         }
         if let screenNames {
-            guard installPatchedScreens(screenDeclarations, screenNames: screenNames) else { return .fullInstallRequired }
+            guard installPatchedScreens(screenDeclarations: screenDeclarations, screenNames: screenNames)
+            else { return .fullInstallRequired }
             invalidateExpressionPrograms(forScreenNames: screenNames)
             expressionPrograms.merge(preparedExpressionPrograms) { _, prepared in prepared }
             currentModule = module

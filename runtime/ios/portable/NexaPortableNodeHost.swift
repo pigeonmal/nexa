@@ -1,0 +1,183 @@
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+private struct NexaPortableResourceResolverEnvironmentKey: EnvironmentKey {
+    static let defaultValue: NexaPortableResourceResolver? = nil
+}
+
+extension EnvironmentValues {
+    var nexaPortableResourceResolver: NexaPortableResourceResolver? {
+        get { self[NexaPortableResourceResolverEnvironmentKey.self] }
+        set { self[NexaPortableResourceResolverEnvironmentKey.self] = newValue }
+    }
+}
+
+struct NexaPortableNodeHost: View {
+    let node: NexaPortableNode
+    @ObservedObject var bindings: NexaPortableBindingStore
+    let dispatch: (UInt32, UInt64) -> Void
+    @Environment(\.nexaPortableResourceResolver) private var resourceResolver
+
+    @ViewBuilder
+    var body: some View {
+        switch node {
+        case let .text(_, source):
+            NexaPortableNativePrimitives.text(text(for: source))
+        case let .image(_, resourceKey, byteLength, sha256, fill, accessibilityDescription):
+            NexaPortableImageHost(
+                resourceURL: resourceResolver?.url(
+                    for: resourceKey,
+                    byteLength: byteLength,
+                    sha256: sha256
+                ),
+                fill: fill,
+                accessibilityDescription: accessibilityDescription
+            )
+        case let .column(_, spacing, children):
+            NexaPortableNativePrimitives.column(spacing: spacing) {
+                ForEach(children) { child in
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+                }
+            }
+        case let .row(_, spacing, children):
+            NexaPortableNativePrimitives.row(spacing: spacing) {
+                ForEach(children) { child in
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+                }
+            }
+        case let .button(_, title, functionID):
+            NexaPortableNativePrimitives.button(text(for: title)) {
+                dispatch(functionID, node.id)
+            }
+        case let .stack(_, children):
+            NexaPortableNativePrimitives.stack {
+                ForEach(children) { child in
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+                }
+            }
+        case let .branch(_, isVisible, child):
+            if isVisible {
+                NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+            }
+        case let .navigate(_, title, destination):
+            NavigationLink(value: destination) {
+                NexaPortableNativePrimitives.text(text(for: title))
+            }
+        case let .virtualizedCount(_, count, rowTemplate):
+            NexaPortableFastList(
+                count: currentCount(for: count),
+                rowTemplate: rowTemplate,
+                bindings: bindings,
+                dispatch: dispatch
+            )
+        }
+    }
+
+    private func text(for source: NexaPortableText) -> String {
+        switch source {
+        case let .constant(value): return value
+        case let .binding(key, fallback):
+            guard let value = bindings.value(for: key) else { return fallback }
+            switch value {
+            case .null, .bytes: return fallback
+            case let .bool(value): return value ? "true" : "false"
+            case let .i32(value): return String(value)
+            case let .i64(value): return String(value)
+            case let .f32(value): return value.isFinite ? String(value) : fallback
+            case let .f64(value): return value.isFinite ? String(value) : fallback
+            case let .utf8(value): return value
+            }
+        }
+    }
+
+    private func currentCount(for source: NexaPortableCount) -> Int {
+        switch source {
+        case .constant:
+            return source.resolvedCount(currentValue: nil)
+        case let .binding(key, _):
+            return source.resolvedCount(currentValue: bindings.value(for: key))
+        }
+    }
+}
+
+private struct NexaPortableImageHost: View {
+    let resourceURL: URL?
+    let fill: Bool
+    let accessibilityDescription: String
+
+    #if canImport(UIKit)
+    private var decodedImage: UIImage? {
+        guard let resourceURL,
+              resourceURL.isFileURL,
+              FileManager.default.isReadableFile(atPath: resourceURL.path) else {
+            return nil
+        }
+        return UIImage(contentsOfFile: resourceURL.path)
+    }
+    #endif
+
+    @ViewBuilder
+    var body: some View {
+        #if canImport(UIKit)
+        if let decodedImage {
+            Image(uiImage: decodedImage)
+                .resizable()
+                .aspectRatio(contentMode: fill ? .fill : .fit)
+                .accessibilityLabel(accessibilityDescription)
+                .accessibilityHidden(accessibilityDescription.isEmpty)
+        } else {
+            Rectangle()
+                .fill(Color.secondary.opacity(0.12))
+                .accessibilityLabel(accessibilityDescription)
+                .accessibilityHidden(accessibilityDescription.isEmpty)
+        }
+        #else
+        Rectangle()
+            .fill(Color.secondary.opacity(0.12))
+            .accessibilityLabel(accessibilityDescription)
+            .accessibilityHidden(accessibilityDescription.isEmpty)
+        #endif
+    }
+}
+
+/// Mounts a complete typed app program in a native NavigationStack. Screen
+/// identifiers are route identity; hook IDs dispatch through the VM host.
+struct NexaPortableAppHost: View {
+    let program: NexaPortableAppProgram
+    let bindings: NexaPortableBindingStore
+    let dispatch: (UInt32, UInt64, UInt64) -> Void
+    @State private var path: [UInt64] = []
+
+    private var screensByID: [UInt64: NexaPortableScreen] {
+        Dictionary(uniqueKeysWithValues: program.screens.map { ($0.id, $0) })
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            Group {
+                if let screen = screensByID[program.initialScreen] {
+                    screenView(screen)
+                }
+            }
+            .navigationDestination(for: UInt64.self) { screenID in
+                if let screen = screensByID[screenID] { screenView(screen) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func screenView(_ screen: NexaPortableScreen) -> some View {
+        NexaPortableNodeHost(
+            node: screen.content,
+            bindings: bindings,
+            dispatch: { functionID, cancellationScope in
+                dispatch(functionID, screen.id, cancellationScope)
+            }
+        )
+            .navigationTitle(screen.title)
+            .onAppear { if let action = screen.onAppear { dispatch(action, screen.id, screen.id) } }
+            .onDisappear { if let action = screen.onDisappear { dispatch(action, screen.id, screen.id) } }
+    }
+}

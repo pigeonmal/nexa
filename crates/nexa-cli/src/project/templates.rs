@@ -755,6 +755,7 @@ pub(super) fn ios_project_file_with_localization_config(
         &[],
         false,
         false,
+        false,
     )
 }
 
@@ -775,6 +776,7 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
     widget_sources: &[super::NativeWidgetSource],
     has_configurable_widget: bool,
     dev_runtime: bool,
+    ota_runtime: bool,
 ) -> Result<String, String> {
     let packages = merge_swift_packages(plugins)?;
     let frameworks = merge_ios_frameworks(plugins);
@@ -924,9 +926,20 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
     for path in xcframeworks {
         xcframework_reference_ids.push(alloc.id(&format!("file:xcframework:{path}"))?);
         xcframework_link_ids.push(alloc.id(&format!("link:xcframework:{path}"))?);
-        xcframework_embed_ids.push(alloc.id(&format!("embed:xcframework:{path}"))?);
+        // NexaRuntime is produced as a static XCFramework. Static frameworks
+        // belong in the link phase, but embedding them creates an invalid
+        // copy phase (there is no runtime framework binary to ship).
+        xcframework_embed_ids.push(if path == "NexaRuntime.xcframework" {
+            None
+        } else {
+            Some(alloc.id(&format!("embed:xcframework:{path}"))?)
+        });
     }
-    let embed_phase_id = if xcframeworks.is_empty() {
+    let embedded_xcframework_ids = xcframework_embed_ids
+        .iter()
+        .filter_map(Clone::clone)
+        .collect::<Vec<_>>();
+    let embed_phase_id = if embedded_xcframework_ids.is_empty() {
         None
     } else {
         Some(alloc.id("phase:embed")?)
@@ -1139,6 +1152,20 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
         let mut flags = vec!["$(inherited)".to_owned()];
         flags.extend(linker_flags.iter().cloned());
         target_common.set("OTHER_LDFLAGS", SettingValue::quoted_list(flags));
+    }
+    if ota_runtime {
+        target_common.set(
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS",
+            SettingValue::quoted_list(["$(inherited)", "NEXA_ENABLE_OTA_STORE"]),
+        );
+        target_common.set(
+            "GCC_PREPROCESSOR_DEFINITIONS",
+            SettingValue::quoted_list(["$(inherited)", "NEXA_ENABLE_OTA_STORE=1"]),
+        );
+        target_common.set(
+            "OTHER_SWIFT_FLAGS",
+            SettingValue::quoted_list(["$(inherited)", "-Xcc", "-DNEXA_ENABLE_OTA_STORE=1"]),
+        );
     }
 
     let mut target_release = BuildSettings::new();
@@ -1652,12 +1679,14 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
             file_reference_object("wrapper.xcframework", &pbx_quote(path), "\"<group>\"", None),
         )?;
         pbx.insert(link_id.clone(), build_file_object(file_id))?;
-        pbx.insert(embed_id.clone(), embed_build_file_object(file_id))?;
+        if let Some(embed_id) = embed_id {
+            pbx.insert(embed_id.clone(), embed_build_file_object(file_id))?;
+        }
     }
     if let Some(embed_id) = &embed_phase_id {
         pbx.insert(
             embed_id.clone(),
-            embed_frameworks_phase_object(&xcframework_embed_ids),
+            embed_frameworks_phase_object(&embedded_xcframework_ids),
         )?;
     }
     if let (Some(phase_id), Some(product_id), Some(build_id)) = (
@@ -2283,6 +2312,7 @@ pub(super) fn android_app_gradle_with_dev_runtime(
         config,
         dev_runtime,
         false,
+        false,
     )
 }
 
@@ -2319,6 +2349,7 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
     config: &ProjectConfig,
     dev_runtime: bool,
     has_widgets: bool,
+    ota_runtime: bool,
 ) -> Result<String, String> {
     validate_android_feature_minimums(features, dev_runtime, config)?;
     let maven_dependencies = merge_maven_dependencies(plugins)?;
@@ -2343,7 +2374,9 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
             config.android_target_sdk
         ));
     }
-    let cpp_native_build = if plugins.iter().any(super::plugins::plugin_has_cpp_sources) {
+    let cpp_native_build = if ota_runtime
+        || plugins.iter().any(super::plugins::plugin_has_cpp_sources)
+    {
         "\n    androidResources { noCompress += listOf(\"tflite\", \"lite\") }\n    externalNativeBuild { cmake { path = file(\"src/main/cpp/CMakeLists.txt\"); version = \"3.22.1\" } }"
     } else {
         ""
@@ -2362,6 +2395,9 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
     let mut dependencies = format!(
         "    implementation(platform(\"androidx.compose:compose-bom:2026.09.00\"))\n    implementation(\"androidx.activity:activity-compose:1.13.0\")\n    implementation(\"androidx.compose.ui:ui\")\n    implementation(\"androidx.compose.foundation:foundation\")\n    implementation(\"androidx.compose.material3:material3:{material3_version}\")\n",
     );
+    if dev_runtime || ota_runtime {
+        dependencies.push_str("    implementation(\"androidx.compose.runtime:runtime\")\n    implementation(\"androidx.lifecycle:lifecycle-runtime-compose:2.11.0\")\n    implementation(\"androidx.navigation:navigation-compose:2.9.8\")\n    implementation(\"org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0\")\n");
+    }
     if dev_runtime {
         dependencies.push_str("    implementation(\"androidx.compose.runtime:runtime\")\n");
     }
@@ -2453,11 +2489,25 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
         dependencies.push_str(&format!("    implementation(files(\"libs/{aar}\"))\n"));
     }
     let dependencies = deduplicate_android_dependency_declarations(&dependencies);
-    let abi_filters = config
+    let configured_abis = config
         .android_arch
         .as_deref()
         .map(crate::config::android_abis_for_arches)
         .transpose()?;
+    let abi_filters = if ota_runtime {
+        let abis = configured_abis.unwrap_or_else(|| vec!["arm64-v8a", "x86_64"]);
+        if abis
+            .iter()
+            .any(|abi| !matches!(*abi, "arm64-v8a" | "x86_64"))
+        {
+            return Err(
+                "OTA runtime currently supports Android arm64-v8a and x86_64 ABIs; update android.arch in nexa.config.nx".to_owned(),
+            );
+        }
+        Some(abis)
+    } else {
+        configured_abis
+    };
     let android_compile_sdk = crate::config::ANDROID_COMPILE_SDK;
     let test_options = if dev_runtime {
         "\n    testOptions { unitTests.isReturnDefaultValues = true }"
@@ -2475,7 +2525,12 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
         })
         .unwrap_or_default();
     Ok(format!(
-        "plugins {{\n    id(\"com.android.application\")\n    id(\"org.jetbrains.kotlin.plugin.compose\")\n}}\n\nandroid {{\n    namespace = \"{package}\"\n    compileSdk = {android_compile_sdk}\n    defaultConfig {{ applicationId = \"{}\"; minSdk = {minimum_sdk}; targetSdk = {}; versionCode = {}; versionName = \"{}\"{ndk_config}{manifest_placeholders} }}\n    buildFeatures {{ compose = true }}{cpp_native_build}{test_options}\n    signingConfigs {{\n        create(\"nexaRelease\") {{\n            val keystorePath = System.getenv(\"NEXA_ANDROID_KEYSTORE\")\n            if (!keystorePath.isNullOrBlank()) {{\n                storeFile = file(keystorePath)\n                storePassword = System.getenv(\"NEXA_ANDROID_STORE_PASSWORD\")\n                keyAlias = System.getenv(\"NEXA_ANDROID_KEY_ALIAS\")\n                keyPassword = System.getenv(\"NEXA_ANDROID_KEY_PASSWORD\")\n            }}\n        }}\n    }}\n    compileOptions {{ sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }}\n    buildTypes {{\n        release {{\n            signingConfig = signingConfigs.getByName(\"nexaRelease\")\n            isMinifyEnabled = true\n            isShrinkResources = true\n            proguardFiles(\n                getDefaultProguardFile(\"proguard-android-optimize.txt\"),\n                \"proguard-rules.pro\"\n            )\n        }}\n    }}\n}}\n\nkotlin {{\n    compilerOptions {{\n        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n    }}\n}}\n\ndependencyLocking {{\n    lockAllConfigurations()\n}}\n\ndependencies {{\n{dependencies}}}\n",
+        "plugins {{\n    id(\"com.android.application\")\n    id(\"org.jetbrains.kotlin.plugin.compose\")\n}}\n\nandroid {{\n    namespace = \"{package}\"\n    compileSdk = {android_compile_sdk}\n    {}defaultConfig {{ applicationId = \"{}\"; minSdk = {minimum_sdk}; targetSdk = {}; versionCode = {}; versionName = \"{}\"{ndk_config}{manifest_placeholders} }}\n    buildFeatures {{ compose = true }}{cpp_native_build}{test_options}\n    signingConfigs {{\n        create(\"nexaRelease\") {{\n            val keystorePath = System.getenv(\"NEXA_ANDROID_KEYSTORE\")\n            if (!keystorePath.isNullOrBlank()) {{\n                storeFile = file(keystorePath)\n                storePassword = System.getenv(\"NEXA_ANDROID_STORE_PASSWORD\")\n                keyAlias = System.getenv(\"NEXA_ANDROID_KEY_ALIAS\")\n                keyPassword = System.getenv(\"NEXA_ANDROID_KEY_PASSWORD\")\n            }}\n        }}\n    }}\n    compileOptions {{ sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }}\n    buildTypes {{\n        release {{\n            signingConfig = signingConfigs.getByName(\"nexaRelease\")\n            isMinifyEnabled = true\n            isShrinkResources = true\n            proguardFiles(\n                getDefaultProguardFile(\"proguard-android-optimize.txt\"),\n                \"proguard-rules.pro\"\n            )\n        }}\n    }}\n}}\n\nkotlin {{\n    compilerOptions {{\n        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n    }}\n}}\n\ndependencyLocking {{\n    lockAllConfigurations()\n}}\n\ndependencies {{\n{dependencies}}}\n",
+        if ota_runtime {
+            "    ndkVersion = \"28.2.13676358\"\n"
+        } else {
+            ""
+        },
         config.android_application_id,
         config.android_target_sdk,
         config.build_number,

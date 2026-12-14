@@ -428,6 +428,8 @@ pub(crate) fn render_virtualized_list(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let strategy = nexa_ir::ui_semantics::fast_list_strategy(plan, false)
+        .expect("FastList plan strategy must come from its shared component contract");
     // Uniqueness seed for this list's generated state holders. Ids only need to
     // be distinct within the file being written, which is the writer's scope.
     let list_id = out.next_id();
@@ -458,6 +460,7 @@ pub(crate) fn render_virtualized_list(
                     refresh: common.refresh.as_ref(),
                     component_ref: common.component_ref.as_ref(),
                 },
+                strategy.kotlin_aot,
                 &RenderScope { module, features },
                 depth,
                 out,
@@ -531,7 +534,17 @@ pub(crate) fn render_virtualized_list(
     };
     match pieces.axis {
         ListAxis::Grid { .. } | ListAxis::AutoGrid { .. } | ListAxis::Masonry { .. } => {
-            return render_grid_list(pieces.axis, &pieces, module, features, depth, list_id, out);
+            return render_grid_list(
+                pieces.axis,
+                nexa_ir::ui_semantics::fast_list_axis_strategy(pieces.axis)
+                    .expect("FastList axis strategy must come from its shared component contract"),
+                &pieces,
+                module,
+                features,
+                depth,
+                list_id,
+                out,
+            );
         }
         ListAxis::Vertical | ListAxis::Horizontal => {}
     }
@@ -578,7 +591,17 @@ pub(crate) fn render_virtualized_list(
     }
     if pieces.page_snap {
         if let Some(list_state) = list_state.as_deref() {
-            render_page_snap_list(&pieces, module, features, list_state, depth, out);
+            render_page_snap_list(
+                &pieces,
+                nexa_ir::ui_semantics::fast_list_axis_strategy(pieces.axis)
+                    .and_then(|strategy| strategy.kotlin_page_snap)
+                    .expect("validated page-snap axis must have a pager strategy"),
+                module,
+                features,
+                list_state,
+                depth,
+                out,
+            );
         }
         return;
     }
@@ -599,6 +622,8 @@ pub(crate) fn render_virtualized_list(
         "nexaSafeAreaScrollViewportModifier(\"{}\")",
         safe_area_axis(pieces.axis),
     );
+    let strategy = nexa_ir::ui_semantics::fast_list_axis_strategy(pieces.axis)
+        .expect("FastList axis strategy must come from its shared component contract");
     let container = if pieces.axis == ListAxis::Horizontal {
         let scroll_state = list_state.as_deref().unwrap_or_default();
         let mut arguments = vec![format!(
@@ -619,7 +644,7 @@ pub(crate) fn render_virtualized_list(
                 pieces.refresh.is_some(),
             )
         ));
-        format!("LazyRow({})", arguments.join(", "))
+        format!("{}({})", strategy.kotlin_aot, arguments.join(", "))
     } else {
         let modifier = if pieces.uses_platform_list {
             "NexaNativeListContainerModifier()"
@@ -648,7 +673,7 @@ pub(crate) fn render_virtualized_list(
         if pieces.reverse_layout {
             arguments.push("reverseLayout = true".to_owned());
         }
-        format!("LazyColumn({})", arguments.join(", "))
+        format!("{}({})", strategy.kotlin_aot, arguments.join(", "))
     };
     out.push_str(&format!("{container} {{\n"));
     indent(out, list_depth + 1);
@@ -827,6 +852,7 @@ pub(crate) fn render_virtualized_list(
 
 fn render_page_snap_list(
     pieces: &FlatPieces<'_>,
+    pager: &str,
     module: &Module,
     features: &Features,
     list_state: &str,
@@ -852,7 +878,8 @@ fn render_page_snap_list(
     };
 
     indent(out, list_depth);
-    out.push_str("VerticalPager(\n");
+    out.push_str(pager);
+    out.push_str("(\n");
     out.line_at(list_depth + 1, format_args!("state = {list_state},"));
     out.line_at(
         list_depth + 1,
@@ -933,6 +960,7 @@ fn render_page_snap_list(
 
 fn render_sectioned_list(
     pieces: SectionedPieces<'_>,
+    list_primitive: &str,
     scope: &RenderScope<'_>,
     depth: usize,
     out: &mut SourceWriter,
@@ -992,7 +1020,7 @@ fn render_sectioned_list(
     let refresh_depth = render_refresh_open(refresh, depth, out);
     let list_depth = render_swipe_group_open(swipe_actions.is_some(), refresh_depth, out);
     indent(out, list_depth);
-    out.push_str(&format!("LazyColumn(state = {list_state}, "));
+    out.push_str(&format!("{list_primitive}(state = {list_state}, "));
     out.push_str(&format!(
         "modifier = nexaSafeAreaScrollViewportModifier(\"Vertical\").then({}), contentPadding = LocalNexaScrollContentPadding.current, ",
         sectioned_list_modifier(uses_platform_list),
@@ -1161,6 +1189,7 @@ fn render_sectioned_list(
 
 fn render_grid_list(
     axis: ListAxis,
+    strategy: &nexa_ir::ui_semantics::ComponentNativeStrategy,
     pieces: &FlatPieces<'_>,
     module: &Module,
     features: &Features,
@@ -1216,11 +1245,7 @@ fn render_grid_list(
     let preview_position =
         preview_state.map(|state| format!("{state}.dataIndexForPosition(itemPosition)"));
     let key_position = preview_position.as_deref().unwrap_or("itemPosition");
-    let list_name = if is_masonry {
-        "LazyVerticalStaggeredGrid"
-    } else {
-        "LazyVerticalGrid"
-    };
+    let list_name = strategy.kotlin_aot;
     let spacing_arguments = if has_nonzero_spacing(pieces.spacing) {
         if is_masonry {
             format!(
@@ -2134,14 +2159,21 @@ fn render_swipe_row_content(
             ..
         }) = actions.children.first()
     {
+        let contract = nexa_ir::ui_semantics::component_contract(nexa_ir::NodeKind::Button);
+        let disabled_default = contract
+            .effective_bool_default("disabled")
+            .expect("Button contract must declare a boolean effective default for disabled");
+        let loading_default = contract
+            .effective_bool_default("loading")
+            .expect("Button contract must declare a boolean effective default for loading");
         let disabled = disabled
             .as_ref()
             .map(property_bool_expression)
-            .unwrap_or_else(|| "false".to_owned());
+            .unwrap_or_else(|| disabled_default.to_string());
         let loading = loading
             .as_ref()
             .map(property_bool_expression)
-            .unwrap_or_else(|| "false".to_owned());
+            .unwrap_or_else(|| loading_default.to_string());
         out.line_at(depth + 1, format_args!("onFullSwipe = {{"));
         out.line_at(
             depth + 2,
@@ -2686,6 +2718,7 @@ mod tests {
 
         render_grid_list(
             pieces.axis,
+            nexa_ir::ui_semantics::fast_list_axis_strategy(pieces.axis).unwrap(),
             &pieces,
             &module,
             &crate::generator::features::Features::default(),

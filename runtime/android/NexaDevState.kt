@@ -65,7 +65,15 @@ internal class NexaDevFrameFence {
     private val lock = Any()
     private var pendingRevision: String? = null
     private var pendingGeneration = 0
+    @Volatile private var pendingCompositionRequest = -1
     private var frameCounter = 0L
+
+    /**
+     * Read by the root composition. Advancing this token schedules a Compose
+     * pass even when a scoped patch intentionally leaves moduleRevision alone.
+     */
+    var compositionRequest by mutableIntStateOf(0)
+        private set
 
     @Volatile var onPresented: ((String, Long) -> Unit)? = null
 
@@ -74,17 +82,25 @@ internal class NexaDevFrameFence {
             if (!enabled) return
             pendingRevision = revision
             pendingGeneration = generation
+            compositionRequest++
+            pendingCompositionRequest = compositionRequest
         }
     }
 
-    fun presented(generation: Int): Boolean {
+    /** Avoid posting a main-loop callback on ordinary draws with no pending frame. */
+    fun needsPresentationCheck(compositionRequest: Int): Boolean =
+        enabled && pendingCompositionRequest == compositionRequest
+
+    fun presented(generation: Int, compositionRequest: Int): Boolean {
         val revision: String
         val frameId: Long
         synchronized(lock) {
             if (!enabled) return false
             val expected = pendingRevision ?: return false
             if (pendingGeneration != generation) return false
+            if (pendingCompositionRequest != compositionRequest) return false
             pendingRevision = null
+            pendingCompositionRequest = -1
             revision = expected
             frameId = ++frameCounter
         }
@@ -96,6 +112,7 @@ internal class NexaDevFrameFence {
         synchronized(lock) {
             pendingRevision = null
             pendingGeneration = 0
+            pendingCompositionRequest = -1
         }
     }
 }
@@ -976,7 +993,7 @@ internal class NexaDevStateStore(internal val context: Context) {
 
     private fun commitFullInstall(
         prep: PreparedFullInstall,
-        translations: JSONObject?,
+        translations: Map<String, Map<String, NexaDevValue>>?,
         identities: List<NexaDevStableIdentity>,
         nodeIndex: IdentityHashMap<JSONObject, String>? = null,
         boundNodeKinds: IdentityHashMap<JSONObject, NexaDevNodeTag>? = null,

@@ -1,0 +1,9 @@
+[package]
+name = "nexa-program"
+version = "0.3.2"
+edition = "2024"
+license = "MPL-2.0"
+
+[dependencies]
+nexa-bytecode = { path = "../nexa-bytecode" }
+sha2 = "=0.11.3"

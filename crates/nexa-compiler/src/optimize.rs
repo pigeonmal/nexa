@@ -6,6 +6,7 @@ use std::{
 
 use nexa_ir::walk::{
     IrFolder, IrVisitor, fold_expr_children, fold_node_children, walk_action_children,
+    walk_expr_children, walk_node_children,
 };
 use nexa_ir::{
     Action, ArithmeticOp, BinaryOp, CollectionUtilityKind, Expr, Function, LayoutKind, Module,
@@ -29,6 +30,18 @@ pub struct OptimizationReport {
 pub(crate) struct FunctionOptimizationFacts {
     pub(crate) called_functions: HashSet<String>,
     pub(crate) struct_names: HashSet<String>,
+}
+
+/// References contained by a folded screen. Dev compilation reuses these for
+/// unchanged screens so module reachability passes do not repeatedly walk
+/// every unchanged screen tree.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScreenOptimizationFacts {
+    pub(crate) called_functions: HashSet<String>,
+    pub(crate) state_references: HashSet<String>,
+    pub(crate) state_initializer_references: HashMap<String, HashSet<String>>,
+    pub(crate) struct_names: HashSet<String>,
+    pub(crate) plugin_names: HashSet<String>,
 }
 
 pub(crate) fn function_optimization_facts(
@@ -142,27 +155,40 @@ pub(crate) fn fold_constant_expression(expression: Expr) -> Expr {
 
 pub(crate) fn optimize(module: &mut Module) {
     let recorder = OptimizationRecorder::default();
-    optimize_with_recorder(module, &recorder, None);
+    optimize_with_recorder(module, &recorder, None, None, None, None);
 }
 
-/// Skips folding function bodies that came from the semantic cache while
-/// retaining module-wide pruning and animation analysis.
+/// Optimizes a portable compilation while keeping its explicit async entry
+/// functions and the synchronous helpers they call reachable.
+pub(crate) fn optimize_with_function_roots(module: &mut Module, roots: &HashSet<String>) {
+    let recorder = OptimizationRecorder::default();
+    optimize_with_recorder(module, &recorder, None, None, None, Some(roots));
+}
+
+/// Reuses function and unchanged-screen analysis while retaining module-wide
+/// pruning. Screen bodies are reused only when no animation action can alter
+/// the rendered IR after folding.
 pub(crate) fn optimize_with_cached_function_names(
     module: &mut Module,
     unchanged_functions: &HashSet<String>,
     cached_function_facts: &HashMap<String, FunctionOptimizationFacts>,
-) {
+    cached_screen_facts: &HashMap<String, ScreenOptimizationFacts>,
+    cached_folded_screen_names: &HashSet<String>,
+) -> (HashMap<String, ScreenOptimizationFacts>, bool) {
     let recorder = OptimizationRecorder::default();
     optimize_with_recorder(
         module,
         &recorder,
         Some((unchanged_functions, cached_function_facts)),
-    );
+        Some(cached_screen_facts),
+        Some(cached_folded_screen_names),
+        None,
+    )
 }
 
 pub(crate) fn optimize_with_report(module: &mut Module) -> OptimizationReport {
     let recorder = OptimizationRecorder::new(true);
-    optimize_with_recorder(module, &recorder, None);
+    optimize_with_recorder(module, &recorder, None, None, None, None);
     recorder.finish().unwrap_or_default()
 }
 
@@ -173,7 +199,11 @@ fn optimize_with_recorder(
         &HashSet<String>,
         &HashMap<String, FunctionOptimizationFacts>,
     )>,
-) {
+    cached_screen_facts: Option<&HashMap<String, ScreenOptimizationFacts>>,
+    cached_folded_screen_names: Option<&HashSet<String>>,
+    portable_function_roots: Option<&HashSet<String>>,
+) -> (HashMap<String, ScreenOptimizationFacts>, bool) {
+    let has_animations = has_with_animation_action(module);
     let mut folder = IrOptimizer { recorder };
     let profile = cached_functions.is_some();
     let before = recorder
@@ -237,7 +267,11 @@ fn optimize_with_recorder(
         for state in &mut screen.states {
             folder.fold_state_initial(state);
         }
-        screen.body = folder.fold_nodes(std::mem::take(&mut screen.body));
+        let body_is_cached = !has_animations
+            && cached_folded_screen_names.is_some_and(|names| names.contains(&screen.name));
+        if !body_is_cached {
+            screen.body = folder.fold_nodes(std::mem::take(&mut screen.body));
+        }
         if let Some(actions) = &mut screen.on_appear {
             *actions = folder.fold_actions(std::mem::take(actions));
         }
@@ -284,6 +318,21 @@ fn optimize_with_recorder(
         }
     }
     log_profile_elapsed("app/screens/components", tree_started);
+    // Collect screen facts after expression folding but before declaration
+    // pruning. Initializer references are retained in the facts because the
+    // existing passes analyze them before removing unused states.
+    let screen_facts = module
+        .screens
+        .iter()
+        .map(|screen| {
+            let facts = cached_screen_facts
+                .filter(|_| !has_animations)
+                .and_then(|cached| cached.get(&screen.name))
+                .cloned()
+                .unwrap_or_else(|| screen_optimization_facts(screen, module));
+            (screen.name.clone(), facts)
+        })
+        .collect::<HashMap<_, _>>();
     let analysis_started = profile.then(Instant::now);
     let stage_started = profile.then(Instant::now);
     let (unchanged_functions, cached_function_facts) = cached_functions
@@ -296,25 +345,101 @@ fn optimize_with_recorder(
     // difference in the canonical IR; cached facts are complete enough to
     // prune any module the compiler just assembled.
     {
-        prune_unused_functions(module, unchanged_functions, cached_function_facts);
+        prune_unused_functions(
+            module,
+            unchanged_functions,
+            cached_function_facts,
+            Some(&screen_facts),
+            portable_function_roots,
+        );
         log_profile_elapsed("prune functions", stage_started);
         let stage_started = profile.then(Instant::now);
-        prune_unused_states(module);
+        prune_unused_states(module, Some(&screen_facts));
         log_profile_elapsed("prune states", stage_started);
         let stage_started = profile.then(Instant::now);
-        prune_unused_structs(module, unchanged_functions, cached_function_facts);
+        prune_unused_structs(
+            module,
+            unchanged_functions,
+            cached_function_facts,
+            Some(&screen_facts),
+        );
         log_profile_elapsed("prune structs", stage_started);
         let stage_started = profile.then(Instant::now);
-        prune_unused_plugins(module);
+        prune_unused_plugins(module, Some(&screen_facts));
         log_profile_elapsed("prune plugins", stage_started);
     }
     let stage_started = profile.then(Instant::now);
-    mark_animated_presentation_reads(module);
+    mark_animated_presentation_reads(module, has_animations);
     log_profile_elapsed("mark animations", stage_started);
     log_profile_elapsed("reachability/animation", analysis_started);
     if let Some(before) = before {
         before.record_removed(module, recorder);
     }
+    (screen_facts, !has_animations)
+}
+
+fn screen_optimization_facts(screen: &nexa_ir::Screen, module: &Module) -> ScreenOptimizationFacts {
+    let declared_functions = module
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect::<HashSet<_>>();
+    let declared_plugins = module
+        .plugins
+        .iter()
+        .map(|plugin| plugin.namespace.as_str())
+        .collect::<HashSet<_>>();
+    let mut facts = ScreenOptimizationFacts::default();
+
+    for state in &screen.states {
+        collect_expression_function_references(
+            &state.initial,
+            &declared_functions,
+            &mut facts.called_functions,
+        );
+        collect_expression_struct_names(&state.initial, &mut facts.struct_names);
+        let mut references = HashSet::new();
+        collect_expression_state_references(&state.initial, &mut references);
+        facts
+            .state_initializer_references
+            .insert(state.name.clone(), references);
+    }
+    collect_node_function_references(
+        &screen.body,
+        &declared_functions,
+        &mut facts.called_functions,
+    );
+    collect_node_state_references(&screen.body, &mut facts.state_references);
+    collect_node_struct_names(&screen.body, &mut facts.struct_names);
+    collect_screen_plugin_names(screen, &declared_plugins, &mut facts.plugin_names);
+    if let Some(config) = &screen.navigation_title {
+        nexa_ir::walk::visit_navigation_title_config(
+            config,
+            &mut FunctionRefCollector {
+                declared: &declared_functions,
+                used: &mut facts.called_functions,
+            },
+        );
+        collect_navigation_title_state_references(config, &mut facts.state_references);
+    }
+    for actions in [
+        screen.on_appear.as_deref(),
+        screen.on_disappear.as_deref(),
+        screen.on_focus.as_deref(),
+        screen.on_blur.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_action_function_references(
+            actions,
+            &declared_functions,
+            &mut facts.called_functions,
+        );
+        collect_action_state_references(actions, &mut facts.state_references);
+    }
+    collect_screen_struct_names(screen, &mut facts.struct_names);
+    facts
 }
 
 fn log_profile_elapsed(stage: &str, started: Option<Instant>) {
@@ -395,7 +520,11 @@ impl OptimizationInventory {
     }
 }
 
-fn mark_animated_presentation_reads(module: &mut Module) {
+fn mark_animated_presentation_reads(module: &mut Module, has_animations: bool) {
+    if !has_animations {
+        return;
+    }
+
     let mut app_targets = HashSet::new();
     collect_animated_targets(&module.body, &mut app_targets);
     collect_actions_targets(
@@ -486,6 +615,82 @@ fn mark_animated_presentation_reads(module: &mut Module) {
         targets.retain(|name| reads.contains(name));
         filter_node_animation_targets(&mut component.body, &targets);
     }
+}
+
+/// Avoid the module-wide animation dependency passes for the common case where
+/// no `withAnimation` action can produce animated state reads. This single
+/// short-circuit scan replaces multiple full walks when the module has no
+/// animation targets.
+fn has_with_animation_action(module: &Module) -> bool {
+    struct Finder(bool);
+
+    impl IrVisitor for Finder {
+        fn visit_node(&mut self, node: &Node) {
+            if !self.0 {
+                walk_node_children(node, self);
+            }
+        }
+
+        fn visit_expr(&mut self, expression: &Expr) {
+            if !self.0 {
+                walk_expr_children(expression, self);
+            }
+        }
+
+        fn visit_action(&mut self, action: &Action) {
+            if self.0 {
+                return;
+            }
+            if matches!(action, Action::WithAnimation { .. }) {
+                self.0 = true;
+            } else {
+                walk_action_children(action, self);
+            }
+        }
+    }
+
+    let mut finder = Finder(false);
+    finder.visit_nodes(&module.body);
+    if finder.0 {
+        return true;
+    }
+    for actions in [
+        module.on_appear.as_deref(),
+        module.on_disappear.as_deref(),
+        module.on_active.as_deref(),
+        module.on_inactive.as_deref(),
+        module.on_background.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        finder.visit_actions(actions);
+        if finder.0 {
+            return true;
+        }
+    }
+    for screen in &module.screens {
+        finder.visit_nodes(&screen.body);
+        if finder.0 {
+            return true;
+        }
+        for actions in [screen.on_appear.as_deref(), screen.on_disappear.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            finder.visit_actions(actions);
+            if finder.0 {
+                return true;
+            }
+        }
+    }
+    for component in &module.components {
+        finder.visit_nodes(&component.body);
+        if finder.0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_animated_targets(nodes: &[Node], targets: &mut HashSet<String>) {
@@ -795,6 +1000,7 @@ fn is_pure_expression(expression: &Expr) -> bool {
             nexa_ir::InterpolatedPart::Literal(_) => true,
             nexa_ir::InterpolatedPart::Value(value) => is_pure_expression(value),
         }),
+        Expr::EnumPayloadValue { payload, .. } => is_pure_expression(payload),
         Expr::String(_)
         | Expr::AdaptiveColor { .. }
         | Expr::Bool(_)
@@ -857,6 +1063,8 @@ fn prune_unused_functions(
     module: &mut Module,
     unchanged_functions: Option<&HashSet<String>>,
     cached_function_facts: Option<&HashMap<String, FunctionOptimizationFacts>>,
+    cached_screen_facts: Option<&HashMap<String, ScreenOptimizationFacts>>,
+    portable_function_roots: Option<&HashSet<String>>,
 ) {
     let declared = module
         .functions
@@ -895,10 +1103,22 @@ fn prune_unused_functions(
     {
         collect_action_function_references(actions, &declared, &mut used);
     }
+    if let Some(roots) = portable_function_roots {
+        used.extend(
+            roots
+                .iter()
+                .filter(|root| declared.contains(root.as_str()))
+                .cloned(),
+        );
+    }
     for task in &module.background_tasks {
         collect_action_function_references(&task.actions, &declared, &mut used);
     }
     for screen in &module.screens {
+        if let Some(facts) = cached_screen_facts.and_then(|facts| facts.get(&screen.name)) {
+            used.extend(facts.called_functions.iter().cloned());
+            continue;
+        }
         for state in &screen.states {
             collect_expression_function_references(&state.initial, &declared, &mut used);
         }
@@ -1053,7 +1273,10 @@ fn collect_action_function_references(
     FunctionRefCollector { declared, used }.visit_actions(actions);
 }
 
-fn prune_unused_states(module: &mut Module) {
+fn prune_unused_states(
+    module: &mut Module,
+    cached_screen_facts: Option<&HashMap<String, ScreenOptimizationFacts>>,
+) {
     let mut used = HashSet::new();
     collect_node_state_references(&module.body, &mut used);
     for widget in &module.widgets {
@@ -1081,6 +1304,10 @@ fn prune_unused_states(module: &mut Module) {
         collect_action_state_references(actions, &mut used);
     }
     for screen in &module.screens {
+        if let Some(facts) = cached_screen_facts.and_then(|facts| facts.get(&screen.name)) {
+            used.extend(facts.state_references.iter().cloned());
+            continue;
+        }
         collect_node_state_references(&screen.body, &mut used);
         if let Some(actions) = &screen.on_appear {
             collect_action_state_references(actions, &mut used);
@@ -1103,7 +1330,14 @@ fn prune_unused_states(module: &mut Module) {
         for screen in &module.screens {
             for state in &screen.states {
                 if used.contains(&state.name) {
-                    collect_expression_state_references(&state.initial, &mut used);
+                    if let Some(references) = cached_screen_facts
+                        .and_then(|facts| facts.get(&screen.name))
+                        .and_then(|facts| facts.state_initializer_references.get(&state.name))
+                    {
+                        used.extend(references.iter().cloned());
+                    } else {
+                        collect_expression_state_references(&state.initial, &mut used);
+                    }
                 }
             }
         }
@@ -1140,6 +1374,7 @@ fn prune_unused_structs(
     module: &mut Module,
     unchanged_functions: Option<&HashSet<String>>,
     cached_function_facts: Option<&HashMap<String, FunctionOptimizationFacts>>,
+    cached_screen_facts: Option<&HashMap<String, ScreenOptimizationFacts>>,
 ) {
     let declarations = module
         .structs
@@ -1225,7 +1460,11 @@ fn prune_unused_structs(
         collect_node_struct_names(&widget.body, &mut used);
     }
     for screen in &module.screens {
-        collect_screen_struct_names(screen, &mut used);
+        if let Some(facts) = cached_screen_facts.and_then(|facts| facts.get(&screen.name)) {
+            used.extend(facts.struct_names.iter().cloned());
+        } else {
+            collect_screen_struct_names(screen, &mut used);
+        }
     }
     if let Some(actions) = &module.on_appear {
         collect_action_struct_names(actions, &mut used);
@@ -1308,13 +1547,73 @@ fn collect_function_struct_names(function: &Function, used: &mut HashSet<String>
     }
 }
 
-fn prune_unused_plugins(module: &mut Module) {
+fn collect_screen_plugin_names(
+    screen: &nexa_ir::Screen,
+    declared: &HashSet<&str>,
+    used: &mut HashSet<String>,
+) {
+    let mut collector = PluginUsageCollector { declared, used };
+    for state in &screen.states {
+        collector.visit_expr(&state.initial);
+    }
+    collector.visit_nodes(&screen.body);
+    for actions in [screen.on_appear.as_deref(), screen.on_disappear.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        collector.visit_actions(actions);
+    }
+}
+
+struct PluginUsageCollector<'a> {
+    declared: &'a HashSet<&'a str>,
+    used: &'a mut HashSet<String>,
+}
+
+impl IrVisitor for PluginUsageCollector<'_> {
+    fn visit_node(&mut self, node: &Node) {
+        if let Node::NativeComponentCall { namespace, .. } = node
+            && self.declared.contains(namespace.as_str())
+        {
+            self.used.insert(namespace.clone());
+        }
+        walk_node_children(node, self);
+    }
+
+    fn visit_expr(&mut self, expression: &Expr) {
+        let namespace = match expression {
+            Expr::NativeCall { namespace, .. }
+            | Expr::PluginEnumConstructor { namespace, .. }
+            | Expr::PluginEnumOptionalConstructor { namespace, .. } => Some(namespace.as_str()),
+            Expr::Call {
+                return_type: nexa_ir::Type::Plugin { namespace, .. },
+                ..
+            } => Some(namespace.as_str()),
+            _ => None,
+        };
+        if let Some(namespace) = namespace
+            && self.declared.contains(namespace)
+        {
+            self.used.insert(namespace.to_owned());
+        }
+        walk_expr_children(expression, self);
+    }
+}
+
+fn prune_unused_plugins(
+    module: &mut Module,
+    cached_screen_facts: Option<&HashMap<String, ScreenOptimizationFacts>>,
+) {
     let declared = module
         .plugins
         .iter()
         .map(|plugin| plugin.namespace.as_str())
         .collect::<HashSet<_>>();
-    let mut used = HashSet::new();
+    let mut used = cached_screen_facts
+        .into_iter()
+        .flat_map(|facts| facts.values())
+        .flat_map(|facts| facts.plugin_names.iter().cloned())
+        .collect::<HashSet<_>>();
     let mut used_by_component = HashSet::new();
     let mut collect_node = |node: &nexa_ir::Node| {
         if let nexa_ir::Node::NativeComponentCall { namespace, .. } = node
@@ -1376,6 +1675,9 @@ fn prune_unused_plugins(module: &mut Module) {
         nexa_ir::walk::walk_actions(actions, &mut collect);
     }
     for screen in &module.screens {
+        if cached_screen_facts.is_some_and(|facts| facts.contains_key(&screen.name)) {
+            continue;
+        }
         for state in &screen.states {
             nexa_ir::walk::walk_expression(&state.initial, &mut collect);
         }
@@ -1541,6 +1843,7 @@ fn collect_expression_type_struct_names(expression: &Expr, used: &mut HashSet<St
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::EnumValue { .. }
+        | Expr::EnumPayloadValue { .. }
         | Expr::PluginEnumValue { .. }
         | Expr::Add(_, _, _)
         | Expr::Concat(_, _)
@@ -2389,7 +2692,11 @@ fn selection_json(
         .iter()
         .cloned()
         .zip(results.into_iter().take(case_values.len()))
-        .map(|(value, result)| SelectionCase { value, result })
+        .map(|(value, result)| SelectionCase {
+            value,
+            result,
+            binding: None,
+        })
         .collect();
     serde_json::to_value(Expr::Selection {
         value: Box::new(selector.clone()),
@@ -2449,7 +2756,9 @@ fn expression_type_for_factoring(expression: &Expr) -> Option<Type> {
         | Expr::AnimatedState(_, ty)
         | Expr::This(ty)
         | Expr::Null(ty) => ty.clone(),
-        Expr::EnumValue { enum_name, .. } => Type::Enum(enum_name.clone()),
+        Expr::EnumValue { enum_name, .. } | Expr::EnumPayloadValue { enum_name, .. } => {
+            Type::Enum(enum_name.clone())
+        }
         Expr::PluginEnumConstructor { return_type, .. }
         | Expr::PluginEnumOptionalConstructor { return_type, .. }
         | Expr::Call { return_type, .. }
@@ -2486,6 +2795,7 @@ fn is_safe_selector_operand(expression: &Expr, pure_functions: &HashSet<String>)
         | Expr::Number { .. }
         | Expr::EnumValue { .. } => true,
         Expr::Located { expression, .. } => is_safe_selector_operand(expression, pure_functions),
+        Expr::EnumPayloadValue { payload, .. } => is_safe_selector_operand(payload, pure_functions),
         Expr::Member { base, .. } => is_safe_selector_operand(base, pure_functions),
         Expr::Arithmetic { left, right, .. }
         | Expr::Add(left, right, _)
@@ -3146,6 +3456,34 @@ impl ConstantNumber {
 mod tests {
     use super::*;
     use nexa_ir::Alignment;
+
+    #[test]
+    fn animation_action_probe_only_short_circuits_without_with_animation() {
+        let plain = crate::compile(
+            r#"
+app Plain {
+    Text("No animation")
+}
+"#,
+        )
+        .expect("plain module compiles");
+        assert!(!has_with_animation_action(&plain));
+
+        let animated = crate::compile(
+            r#"
+app Animated {
+    state zoom: Float64 = 1.0
+    Button("Pulse") {
+        withAnimation(Tween(duration: 0.07, easing: Linear)) {
+            zoom = 0.5
+        }
+    }
+}
+"#,
+        )
+        .expect("animated module compiles");
+        assert!(has_with_animation_action(&animated));
+    }
 
     /// Every layout in a body, depth first, as `(kind, spacing)`.
     ///

@@ -34,6 +34,7 @@ Dependency flow: syntax → compiler → IR → both backends → CLI; plugin ID
 - Use one canonical spelling and form for each language feature. App, screen, and component declarations own state, lifecycle hooks, and rendered nodes. Hooks use lower camel case (`onAppear`, `onDisappear`, `onFocus`, `onBlur`, `onActive`, `onInactive`, `onBackground`). Update parser, formatter, editor tooling, tests, examples, and docs together; reject old syntax with a diagnostic pointing to the canonical form.
 - Keep component APIs small and typed, with native defaults. Route shared parameters through IR, both AOT backends, and both DevRuntimes; cover defaults and custom values on both platforms.
 - For a cross-platform UI mismatch, establish which behavior is intended and identify the first divergent layer before editing. Preserve the platform that matches the request, change the faulty path, and verify the same inputs and defaults across AOT and DevRuntime.
+- For UI changes that affect appearance or interaction, use the relevant Argent skills when devices are available; exercise both platforms and compare the same screen state. Otherwise, compile both targets and note which device checks could not be run.
 - Keep scaffolding deterministic and idempotent. Preserve explicit error handling and zero-cost native plugin ownership/buffer contracts.
 
 ## Skill routing
@@ -50,19 +51,21 @@ Use the focused guide when the task fits; shared rules and verification remain h
 | Runtime / memory performance | [`nexa-performance`](.agents/skills/nexa-performance/SKILL.md) | Backends, `.agents/learnings.md`, architecture docs |
 | Cross-platform UI parity | [`nexa-ui-parity`](.agents/skills/nexa-ui-parity/SKILL.md) | parity examples, fixtures, backends, `runtime/` |
 
+Use the relevant Argent skills for device setup (`argent-targets`), UI checks and screenshots, repeatable e2e flows (`argent-create-e2e`), design variants (`argent-lens`), or performance profiling (`argent-profiler`).
+
 ## Verification
 
-Choose the smallest check that covers the task.
+Choose the smallest check that covers the change. Route Cargo commands through `python3 scripts/cargo-safe.py`.
 
-| Situation | What to run |
+| Change | Check |
 |---|---|
-| Prose, agent instructions, or Git operations only | Review the diff and relevant links or Git status. If code-owned reference data or generated output changed, run its gate below. |
-| Focused code change | Run the smallest test that exercises the affected behavior, for example `cargo test -p <crate> --test <suite> <filter>`. Use `cargo check -p <crate> --all-targets` when you only need compile feedback. |
-| Shared change with effects beyond the focused tests | Run `python3 scripts/test-workspace-parallel.py --tier fast` after the changes are in place. It builds the workspace and defers selected expensive native and cross-target cases. Run any deferred case directly if the change affects it. |
-| Workspace-wide changes to dependencies, builds, or the test runner, or a request for full verification | Run `python3 scripts/test-workspace-parallel.py --tier full` or `cargo test --workspace` once on the final changes. |
-| Release verification | Run `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets`, one full suite, and the applicable [release gates](docs/release-checklist.md). |
+| Docs or Git only | Review the diff. |
+| Focused code | `python3 scripts/cargo-safe.py check -p <crate>`; run a focused `test` when behavior needs coverage. |
+| Shared Rust change | `python3 scripts/test-workspace-parallel.py --tier fast` |
+| Full verification | `python3 scripts/test-workspace-parallel.py --tier full` |
+| Release | Workspace `check`, `clippy`, full tests, and the [release gates](docs/release-checklist.md). |
 
-For lint changes, run Clippy on the affected crate or workspace. The full suite includes integration tests and doctests and covers the fast tier. CI retains full integration and doctest coverage. Reuse an existing Cargo target directory (for example `CARGO_TARGET_DIR=/tmp/nexa-verification-target`) and keep its build artifacts. Use `--locked` when `Cargo.lock` must stay fixed.
+Use one persistent `target/` directory per checkout; do not make per-run targets or overlapping builds. Dev and test profiles disable debug symbols and incremental compilation. The Cargo wrapper checks target size before and after builds, cleans above 10 GiB, and blocks if cleanup fails or usage remains above 20 GiB. Run `python3 scripts/cargo-safe.py status` to see current usage.
 
 ### Generated documentation
 
@@ -70,15 +73,15 @@ Generate and gate references that repeat code-owned data. Keep renderers and aut
 
 | Published data | Source | Gate |
 |---|---|---|
-| `docs/components/*.md`, VS Code grammar | `nexa_syntax::catalog` | `cargo test -p nexa-syntax` |
-| `docs/system-icons.md` catalog | `nexa_ir::system_icons::SHARED_ICONS` | `cargo test -p nexa-ir --test system_icon_docs` |
-| Root README plugin index | `plugins/*/plugin.config.nx` | `cargo test -p nexa-cli --test plugin_reference` |
-| Getting-started config and CLI tables | `ProjectConfig`, CLI tables | `cargo test -p nexa-cli --test project_config_reference` (CLI matrix uses same gate) |
-| Language scalar types | Swift/Kotlin type mappings | `cargo test -p nexa-cli --test language_reference` |
+| `docs/components/*.md`, VS Code grammar | `nexa_syntax::catalog` | `python3 scripts/cargo-safe.py test -p nexa-syntax` |
+| `docs/system-icons.md` catalog | `nexa_ir::system_icons::SHARED_ICONS` | `python3 scripts/cargo-safe.py test -p nexa-ir --test system_icon_docs` |
+| Root README plugin index | `plugins/*/plugin.config.nx` | `python3 scripts/cargo-safe.py test -p nexa-cli --test plugin_reference` |
+| Getting-started config and CLI tables | `ProjectConfig`, CLI tables | `python3 scripts/cargo-safe.py test -p nexa-cli --test project_config_reference` (CLI matrix uses same gate) |
+| Language scalar types | Swift/Kotlin type mappings | `python3 scripts/cargo-safe.py test -p nexa-cli --test language_reference` |
 
 ### Temporary directories in tests
 
-Never derive temporary names from a clock: timestamp collisions plus `create_dir_all` can make concurrent tests share and delete each other's files. Use `nexa_testkit::TempDir::new("name")` for an existing scratch directory or `VacantDir::new("name")` when the consumer needs a nonexistent path; both clean up on drop. This is dev-dependency-only. Production code must use an equivalent local guard (see `crates/nexa-cli/src/audit/native.rs`). After changing temp-directory creation, run `cargo test -p nexa-testkit -- --ignored` (36,000-claim collision gate).
+Never derive temporary names from a clock: timestamp collisions plus `create_dir_all` can make concurrent tests share and delete each other's files. Use `nexa_testkit::TempDir::new("name")` for an existing scratch directory or `VacantDir::new("name")` when the consumer needs a nonexistent path; both clean up on drop. This is dev-dependency-only. Production code must use an equivalent local guard (see `crates/nexa-cli/src/audit/native.rs`). After changing temp-directory creation, run `python3 scripts/cargo-safe.py test -p nexa-testkit -- --ignored` (36,000-claim collision gate).
 
 ## Agent documentation
 

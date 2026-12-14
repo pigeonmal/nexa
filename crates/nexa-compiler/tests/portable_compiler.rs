@@ -1,0 +1,1022 @@
+use nexa_bytecode::RegisterType;
+use nexa_compiler::{
+    PortableCompileError, PortableImageResource, compile_portable,
+    compile_portable_with_declarations, lower_portable_with_declarations,
+    lower_portable_with_declarations_and_resources,
+};
+use nexa_ir::{Action, Expr, Function, FunctionParameter, ListPlan, NumericType, Type};
+use nexa_program::{
+    BuiltinNodeKind, CapabilityDescriptor, Declaration, PortableProgram, TypedNodeValue,
+};
+use nexa_vm::{AsyncOutcome, CapabilitySignature, Value, VerifiedProgram, VmLimits, VmState};
+use std::collections::BTreeMap;
+
+struct NoCapabilities;
+impl nexa_vm::CapabilityHost for NoCapabilities {
+    fn signature(&self, _: &CapabilityDescriptor) -> Option<nexa_vm::CapabilitySignature> {
+        None
+    }
+
+    fn invoke(&mut self, _: &CapabilityDescriptor, _: &[Value]) -> Result<Option<Value>, String> {
+        Err("this test host has no capabilities".to_owned())
+    }
+}
+
+struct TimeSleepHost;
+impl nexa_vm::CapabilityHost for TimeSleepHost {
+    fn signature(&self, capability: &CapabilityDescriptor) -> Option<CapabilitySignature> {
+        (capability.stable_id == "nexa.core.time.sleep" && capability.abi_version == 1).then(|| {
+            CapabilitySignature {
+                abi_version: 1,
+                arguments: vec![RegisterType::I64],
+                result: None,
+            }
+        })
+    }
+
+    fn invoke(&mut self, _: &CapabilityDescriptor, _: &[Value]) -> Result<Option<Value>, String> {
+        Err("Time.sleep is completed by the host effect poller".to_owned())
+    }
+}
+
+#[test]
+fn compiles_encodes_and_verifies_portable_scalar_render_subset() {
+    let source = r#"
+app PortableDemo {
+    state count: Int32 = 7
+
+    Column(gap: 8) {
+        Column(gap: 4) {
+            Text(count)
+            Text("computed function values use the VM entry boundary")
+        }
+    }
+}
+"#;
+    let program = compile_portable(source).expect("portable subset compiles");
+    assert_eq!(program.manifest.minimum_runtime_abi, 1);
+    assert!(
+        program.templates[0]
+            .nodes
+            .iter()
+            .any(|node| node.kind == BuiltinNodeKind::Text)
+    );
+    assert!(
+        program.templates[0]
+            .nodes
+            .iter()
+            .any(|node| node.kind == BuiltinNodeKind::Column)
+    );
+    assert!(!program.templates[0].roots.is_empty());
+
+    let encoded = program.encode().expect("program encodes");
+    let decoded = PortableProgram::decode(&encoded).expect("program verifies and decodes");
+    assert_eq!(
+        decoded.encode().expect("decoded program re-encodes"),
+        encoded
+    );
+
+    assert!(decoded.functions.is_empty());
+    let state_id = decoded
+        .state_schema
+        .slots
+        .first()
+        .expect("one state slot")
+        .id;
+    let state = VerifiedProgram::initial_state(&decoded);
+    let vm =
+        VerifiedProgram::verify(decoded, VmLimits::default()).expect("VM accepts portable output");
+    assert_eq!(
+        state.get(
+            vm.state_identity(state_id)
+                .expect("canonical state identity")
+        ),
+        Some(&Value::I32(7))
+    );
+}
+
+#[test]
+fn portable_compile_returns_stable_function_template_and_state_declarations() {
+    let source = r#"
+fn boundedDelay(milliseconds: Int64) -> Int64 {
+    return milliseconds
+}
+
+async fn pause(milliseconds: Int64) -> Void {
+    try { await Time.sleep(milliseconds: boundedDelay(milliseconds)) } catch { }
+}
+
+app PortableDeclarationRegistry {
+    state rowCount: Int32 = 3
+
+    screen Home {
+        Text(rowCount)
+    }
+
+    NavigationStack(root: Home)
+}
+"#;
+    let first = compile_portable_with_declarations(source)
+        .expect("portable compile returns program and declaration registry");
+    let second = compile_portable_with_declarations(source)
+        .expect("repeat portable compile returns stable declaration registry");
+
+    for function in &first.program.functions {
+        assert!(first.declarations.values().any(
+            |declaration| matches!(declaration, Declaration::Function(id) if *id == function.id)
+        ));
+    }
+    for template in &first.program.templates {
+        assert!(first.declarations.values().any(
+            |declaration| matches!(declaration, Declaration::Template(id) if *id == template.id)
+        ));
+    }
+    for slot in &first.program.state_schema.slots {
+        assert!(
+            first
+                .declarations
+                .values()
+                .any(|declaration| matches!(declaration, Declaration::State(id) if *id == slot.id))
+        );
+    }
+    assert_eq!(first, second, "declaration identity must be deterministic");
+    assert_eq!(
+        first.program,
+        compile_portable(source).expect("legacy program-only API remains compatible")
+    );
+}
+
+#[test]
+fn typed_module_portable_lowering_returns_declarations_without_reparsing() {
+    let source = r#"
+app TypedModulePortable {
+    state count: Int32 = 7
+    Column { Text(count) }
+}
+"#;
+    let module = nexa_compiler::compile(source).expect("source lowers to typed Module");
+    let result = lower_portable_with_declarations(&module)
+        .expect("typed Module lowers without reparsing source");
+    assert_eq!(
+        result.program,
+        compile_portable(source).expect("source API retains existing behavior")
+    );
+    assert!(
+        result
+            .declarations
+            .values()
+            .any(|declaration| matches!(declaration, Declaration::Template(_)))
+    );
+    assert!(
+        result
+            .declarations
+            .values()
+            .any(|declaration| matches!(declaration, Declaration::State(_)))
+    );
+}
+
+#[test]
+fn packaged_image_lowering_requires_a_resource_catalog_and_sets_runtime_abi_four() {
+    let source = r#"
+app PortableImage {
+    Image(asset: "hero.png", description: "Product image", fit: Fill)
+}
+"#;
+    let module = nexa_compiler::compile(source).expect("source lowers to typed Module");
+    let unsupported = lower_portable_with_declarations(&module)
+        .expect_err("image lowering must not accept an unverified asset name");
+    assert!(unsupported.to_string().contains("resource catalog"));
+
+    let bytes = b"verified image payload";
+    let catalog = BTreeMap::from([(
+        "hero.png".to_owned(),
+        PortableImageResource {
+            byte_length: bytes.len() as u64,
+            sha256: [0x5a; 32],
+        },
+    )]);
+    let compilation = lower_portable_with_declarations_and_resources(&module, &catalog)
+        .expect("packaged Image lowers with a declared resource");
+    let program = compilation.program;
+    assert_eq!(program.manifest.minimum_runtime_abi, 4);
+    assert_eq!(program.resources.len(), 1);
+    assert_eq!(program.resources[0].media_type, "image/png");
+    assert_eq!(program.resources[0].byte_length, bytes.len() as u64);
+    let image = program.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::Image)
+        .expect("Image node is emitted");
+    assert_eq!(image.arguments.len(), 3);
+    assert!(matches!(
+        image.arguments.as_slice(),
+        [
+            TypedNodeValue::Constant(_),
+            TypedNodeValue::Bool(true),
+            TypedNodeValue::Constant(_)
+        ]
+    ));
+    let encoded = program.encode().expect("ABI 4 program encodes");
+    let decoded = PortableProgram::decode(&encoded).expect("ABI 4 program verifies and decodes");
+    assert_eq!(decoded.encode().unwrap(), encoded);
+
+    let mut wrong_abi = program.clone();
+    wrong_abi.manifest.minimum_runtime_abi = 3;
+    assert!(wrong_abi.validate().is_err());
+
+    let mut missing_resource = program;
+    missing_resource.resources.clear();
+    assert!(missing_resource.validate().is_err());
+}
+
+#[test]
+fn compiles_single_time_sleep_async_entry_as_abi3_and_verifies_round_trip() {
+    let source = r#"
+fn boundedDelay(milliseconds: Int64) -> Int64 {
+    return milliseconds
+}
+
+async fn pause(milliseconds: Int64) -> Void {
+    try {
+        await Time.sleep(milliseconds: boundedDelay(milliseconds))
+    } catch { }
+}
+
+app PortableAsync {
+    Text("Async portable entry")
+}
+"#;
+    let ordinary = nexa_compiler::compile(source).expect("ordinary source compiles");
+    assert!(
+        ordinary.functions.is_empty(),
+        "ordinary compile prunes the unused entry"
+    );
+    let program = compile_portable(source).expect("single awaited Time.sleep is supported");
+    assert_eq!(program.manifest.minimum_runtime_abi, 3);
+    assert_eq!(program.capabilities.len(), 1);
+    let capability = &program.capabilities[0];
+    assert_eq!(capability.id, nexa_bytecode::CapabilityId(0x64b8_3e32));
+    assert_eq!(capability.stable_id, "nexa.core.time.sleep");
+    assert_eq!(capability.abi_version, 1);
+
+    assert_eq!(
+        program.functions.len(),
+        2,
+        "portable roots keep sync helpers"
+    );
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            function.instructions.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    nexa_bytecode::Instruction::CallHostAsync { .. }
+                )
+            })
+        })
+        .expect("async entry is present");
+    assert_eq!(
+        function.registers,
+        vec![RegisterType::I64, RegisterType::I64]
+    );
+    let [
+        nexa_bytecode::Instruction::Call {
+            dst: Some(nexa_bytecode::Register(1)),
+            function: helper_id,
+            args: helper_args,
+        },
+        nexa_bytecode::Instruction::CallHostAsync {
+            dst: None,
+            capability: call_capability,
+            suspension_id,
+            args,
+        },
+        nexa_bytecode::Instruction::Return { value: None },
+    ] = function.instructions.as_slice()
+    else {
+        panic!(
+            "expected one sync helper, ABI 3 host suspension, and void return: {:?}",
+            function.instructions
+        );
+    };
+    assert_eq!(*helper_args, vec![nexa_bytecode::Register(0)]);
+    assert!(
+        program
+            .functions
+            .iter()
+            .any(|candidate| candidate.id == *helper_id)
+    );
+    assert_eq!(*call_capability, capability.id);
+    assert_eq!(*args, vec![nexa_bytecode::Register(1)]);
+    assert_eq!(*suspension_id, 0x22a8_a3b6);
+
+    let second_compile =
+        compile_portable(source).expect("repeat portable compilation is deterministic");
+    assert_eq!(second_compile.encode().unwrap(), program.encode().unwrap());
+    assert_eq!(&second_compile.functions, &program.functions);
+
+    let encoded = program.encode().expect("ABI3 program encodes as .nxb v1.0");
+    let decoded = PortableProgram::decode(&encoded).expect("ABI3 program decodes");
+    let function_id = decoded
+        .functions
+        .iter()
+        .find(|function| {
+            function.instructions.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    nexa_bytecode::Instruction::CallHostAsync { .. }
+                )
+            })
+        })
+        .expect("decoded async entry exists")
+        .id;
+    let vm = VerifiedProgram::verify_with_host(decoded, VmLimits::default(), &TimeSleepHost)
+        .expect("host signature matches before activation");
+    let mut state = VmState::new();
+    let outcome = vm
+        .start_async(
+            function_id,
+            &[Value::I64(25)],
+            &mut state,
+            &mut TimeSleepHost,
+        )
+        .expect("verified async entry starts");
+    let AsyncOutcome::Pending { effect, .. } = outcome else {
+        panic!("Time.sleep should suspend and yield a host effect");
+    };
+    assert_eq!(effect.capability, capability.id);
+    assert_eq!(*suspension_id, effect.suspension_id);
+    assert_eq!(effect.arguments, vec![Value::I64(25)]);
+}
+
+#[test]
+fn compiles_native_button_task_launch_as_an_async_action_entry() {
+    let source = r#"
+app PortableAsyncButton {
+    state count: Int32 = 0
+
+    Column {
+        Button("Increment") { count = count + 1 }
+        Button("Wait") {
+            Task.launch(executor: TaskExecutor.Main) {
+                try { await Time.sleep(milliseconds: 5) } catch { }
+            }
+        }
+    }
+}
+"#;
+    let program = compile_portable(source).expect("portable button async action compiles");
+    assert_eq!(program.manifest.minimum_runtime_abi, 3);
+    assert_eq!(program.capabilities.len(), 1);
+    assert_eq!(program.capabilities[0].stable_id, "nexa.core.time.sleep");
+
+    let buttons = program.templates[0]
+        .nodes
+        .iter()
+        .filter(|node| node.kind == BuiltinNodeKind::Button)
+        .collect::<Vec<_>>();
+    assert_eq!(buttons.len(), 2);
+    let async_action_id = *buttons[1]
+        .functions
+        .first()
+        .expect("button has one callback function");
+    let async_action = program
+        .functions
+        .iter()
+        .find(|function| function.id == async_action_id)
+        .expect("button callback is emitted into the program");
+    assert!(async_action.instructions.iter().any(|instruction| {
+        matches!(
+            instruction,
+            nexa_bytecode::Instruction::CallHostAsync { .. }
+        )
+    }));
+
+    let sync_action_id = *buttons[0]
+        .functions
+        .first()
+        .expect("sync button has one callback function");
+    let sync_action = program
+        .functions
+        .iter()
+        .find(|function| function.id == sync_action_id)
+        .expect("sync button callback is emitted into the program");
+    assert!(!sync_action.instructions.iter().any(|instruction| {
+        matches!(
+            instruction,
+            nexa_bytecode::Instruction::CallHostAsync { .. }
+        )
+    }));
+
+    let decoded = PortableProgram::decode(&program.encode().expect("program encodes"))
+        .expect("ABI3 button action round-trips through .nxb");
+    let decoded_button = decoded.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.id == buttons[1].id)
+        .expect("decoded async Button is present");
+    let decoded_async_action_id = *decoded_button
+        .functions
+        .first()
+        .expect("decoded Button retains its callback reference");
+    assert_eq!(decoded_async_action_id, async_action_id);
+    let decoded_async_action = decoded
+        .functions
+        .iter()
+        .find(|function| function.id == decoded_async_action_id)
+        .expect("decoded callback function exists");
+    assert!(decoded_async_action.instructions.iter().any(|instruction| {
+        matches!(
+            instruction,
+            nexa_bytecode::Instruction::CallHostAsync { .. }
+        )
+    }));
+    let vm = VerifiedProgram::verify_with_host(decoded, VmLimits::default(), &TimeSleepHost)
+        .expect("async button action verifies against the host grant");
+    let mut state = VmState::new();
+    let outcome = vm
+        .start_async(decoded_async_action_id, &[], &mut state, &mut TimeSleepHost)
+        .expect("button callback starts as a task");
+    assert!(matches!(outcome, AsyncOutcome::Pending { .. }));
+}
+
+#[test]
+fn rejects_unsupported_native_button_task_launch_forms() {
+    let source = r#"
+app UnsupportedBackgroundButtonTask {
+    Button("Wait") {
+        Task.launch(executor: TaskExecutor.Background) {
+            try { await Time.sleep(milliseconds: 5) } catch { }
+        }
+    }
+}
+"#;
+    let error = compile_portable(source).expect_err("background task launch is not portable");
+    match error {
+        PortableCompileError::Unsupported(item) => {
+            assert_eq!(item.construct, "Button task launch");
+            assert!(item.reason.contains("TaskExecutor.Main"));
+        }
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_async_forms_outside_the_single_empty_catch_sleep_subset() {
+    let cases = [
+        (
+            r#"
+async fn pause(milliseconds: Int64) -> Void {
+    if milliseconds > 0 {
+        try { await Time.sleep(milliseconds: milliseconds) } catch { }
+    }
+}
+app UnsupportedAsyncControlFlow { Text("unsupported") }
+"#,
+            "async control flow",
+        ),
+        (
+            r#"
+async fn pause(milliseconds: Int64) -> Void {
+    try { await Time.sleep(milliseconds: milliseconds) } catch { let ignored = 1 }
+}
+app UnsupportedAsyncCatch { Text("unsupported") }
+"#,
+            "async error handling",
+        ),
+        (
+            r#"
+async fn pause() -> Void {
+    Task.launch(executor: TaskExecutor.Main) { }
+}
+app UnsupportedTaskLaunch { Text("unsupported") }
+"#,
+            "task launch",
+        ),
+        (
+            r#"
+async fn pause(handle: TaskHandle) -> Void {
+    Task.cancel(handle: handle)
+}
+app UnsupportedTaskCancel { Text("unsupported") }
+"#,
+            "task cancellation",
+        ),
+        (
+            r#"
+async fn pause(values: Array<Int32>) -> Void {
+    try { await Time.sleep(milliseconds: 1) } catch { }
+}
+app UnsupportedAsyncParameter { Text("unsupported") }
+"#,
+            "parameter type",
+        ),
+        (
+            r#"
+async fn pause() -> String {
+    try { await Time.sleep(milliseconds: 1) } catch { }
+    return "done"
+}
+app UnsupportedAsyncResult { Text("unsupported") }
+"#,
+            "async return type",
+        ),
+    ];
+
+    for (source, expected_construct) in cases {
+        let error = compile_portable(source).expect_err("unsupported async form fails closed");
+        match error {
+            PortableCompileError::Unsupported(item) => {
+                assert_eq!(item.construct, expected_construct, "{source}");
+            }
+            PortableCompileError::Source(error) if expected_construct == "task cancellation" => {
+                assert!(error.to_string().contains("task cancellation"));
+            }
+            other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+        }
+    }
+
+    let lifecycle = r#"
+app SupportedAsyncLifecycle {
+    onAppear async {
+        try { await Time.sleep(milliseconds: 1) } catch { }
+    }
+    Text("supported")
+}
+"#;
+    let program =
+        compile_portable(lifecycle).expect("async onAppear lowers to an ABI 3 entry function");
+    assert_eq!(program.manifest.minimum_runtime_abi, 3);
+    assert!(program.functions.iter().any(|function| {
+        function.instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                nexa_bytecode::Instruction::CallHostAsync { .. }
+            )
+        })
+    }));
+
+    let active = r#"
+app UnsupportedActiveLifecycle {
+    onActive { }
+    Text("unsupported")
+}
+"#;
+    let error = compile_portable(active).expect_err("onActive remains unsupported");
+    match error {
+        PortableCompileError::Unsupported(item) => {
+            assert_eq!(item.construct, "application lifecycle hooks");
+        }
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+}
+
+#[test]
+fn reports_unsupported_render_construct_instead_of_dropping_it() {
+    let source = r#"
+app UnsupportedPortable {
+    Column {
+        Button("Save", style: Bordered) { }
+    }
+}
+
+"#;
+    let error = compile_portable(source).expect_err("custom Button styles aren't represented yet");
+    match error {
+        PortableCompileError::Unsupported(item) => {
+            assert!(item.path.contains("module.body"));
+            assert!(item.reason.contains("default Button appearance"));
+        }
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+}
+
+#[test]
+fn encodes_stack_with_zero_spacing_to_match_both_aot_backends() {
+    let source = r#"
+app StackSpacing {
+    Stack {
+        Text("Overlay")
+        Text("Foreground")
+    }
+}
+"#;
+    let program = compile_portable(source).expect("Stack compiles");
+    let stack = program.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::Stack)
+        .unwrap_or_else(|| panic!("expected Stack node, got {:?}", program.templates[0].nodes));
+    let TypedNodeValue::Constant(index) = &stack.arguments[0] else {
+        panic!("Stack spacing is encoded as a constant");
+    };
+    assert_eq!(
+        program.types_and_constants.constants[*index as usize],
+        nexa_bytecode::Constant::F64(0.0)
+    );
+}
+
+#[test]
+fn rejects_function_calls_in_render_values_until_typed_native_invocation_exists() {
+    let source = r#"
+fn title(value: String) -> String {
+    return value
+}
+
+app UnsupportedComputedText {
+    Text(title("hello"))
+}
+"#;
+    let error = compile_portable(source).expect_err("render functions need typed native arguments");
+    match error {
+        PortableCompileError::Unsupported(item) => {
+            assert_eq!(item.construct, "render function binding");
+            assert!(item.reason.contains("typed arguments"));
+        }
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+}
+
+#[test]
+fn compiles_default_button_actions_to_verified_zero_argument_vm_functions() {
+    let source = r#"
+app PortableCounter {
+    state count: Int32 = 0
+
+    Column {
+        Text(count)
+        Button("Increment") {
+            count += 1
+        }
+    }
+}
+"#;
+    let program = compile_portable(source).expect("default Button compiles");
+    let button = program.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::Button)
+        .expect("button node");
+    assert_eq!(button.arguments.len(), 1);
+    assert_eq!(button.functions.len(), 1);
+    assert_eq!(program.functions.len(), 1);
+    assert_eq!(program.functions[0].id, button.functions[0]);
+
+    let encoded = program.encode().expect("program encodes");
+    let decoded = PortableProgram::decode(&encoded).expect("program decodes");
+    let state_id = decoded.state_schema.slots[0].id;
+    let mut state = VerifiedProgram::initial_state(&decoded);
+    let vm =
+        VerifiedProgram::verify(decoded, VmLimits::default()).expect("VM verifies button action");
+    assert_eq!(
+        state.get(
+            vm.state_identity(state_id)
+                .expect("canonical state identity")
+        ),
+        Some(&Value::I32(0))
+    );
+    assert_eq!(
+        vm.execute(button.functions[0], &[], &mut state, &mut NoCapabilities)
+            .expect("button action executes"),
+        None
+    );
+    assert_eq!(
+        state.get(
+            vm.state_identity(state_id)
+                .expect("canonical state identity")
+        ),
+        Some(&Value::I32(1))
+    );
+}
+
+#[test]
+fn compiles_branches_and_bounded_while_with_break_through_vm() {
+    let source = r#"
+app ControlFlowDemo {
+    Text("Control flow")
+}
+
+"#;
+    let mut module = nexa_compiler::compile(source).expect("typed IR compiles");
+    let parameter = || FunctionParameter {
+        name: "flag".to_owned(),
+        ty: Type::Bool,
+    };
+    let number = |value: &str| Expr::Number {
+        raw: value.to_owned(),
+        ty: NumericType::Int32,
+    };
+    module.functions = vec![
+        Function {
+            name: "choose".to_owned(),
+            receiver: None,
+            class_initializers: vec![],
+            is_async: false,
+            is_throwing: false,
+            failure_type: None,
+            parameters: vec![parameter()],
+            locals: vec![],
+            return_type: Type::Numeric(NumericType::Int32),
+            body: Expr::Bool(false),
+            body_actions: Some(vec![Action::If {
+                condition: Expr::Local("flag".to_owned(), Type::Bool),
+                then_branch: vec![Action::Return {
+                    value: number("11"),
+                }],
+                else_branch: Some(vec![Action::Return {
+                    value: number("19"),
+                }]),
+            }]),
+        },
+        Function {
+            name: "loopOnce".to_owned(),
+            receiver: None,
+            class_initializers: vec![],
+            is_async: false,
+            is_throwing: false,
+            failure_type: None,
+            parameters: vec![parameter()],
+            locals: vec![],
+            return_type: Type::Bool,
+            body: Expr::Bool(false),
+            body_actions: Some(vec![
+                Action::While {
+                    condition: Expr::Local("flag".to_owned(), Type::Bool),
+                    body: vec![Action::Break],
+                },
+                Action::Return {
+                    value: Expr::Local("flag".to_owned(), Type::Bool),
+                },
+            ]),
+        },
+    ];
+    let program = nexa_compiler::lower_portable(&module).expect("supported control flow lowers");
+    let encoded = program.encode().expect("program encodes");
+    let decoded = PortableProgram::decode(&encoded).expect("program verifies and decodes");
+    let function_id = |name: &str| {
+        let value = format!("ControlFlowDemo::function::{name}").bytes().fold(
+            0xcbf29ce484222325u64,
+            |mut hash, byte| {
+                hash ^= u64::from(byte);
+                hash.wrapping_mul(0x100000001b3)
+            },
+        );
+        nexa_bytecode::FunctionId(value as u32)
+    };
+    assert_eq!(decoded.functions.len(), 2);
+    let vm =
+        VerifiedProgram::verify(decoded, VmLimits::default()).expect("VM accepts control flow");
+    let mut state = VmState::new();
+    for (argument, expected) in [(true, 11), (false, 19)] {
+        let result = vm
+            .execute(
+                function_id("choose"),
+                &[Value::Bool(argument)],
+                &mut state,
+                &mut NoCapabilities,
+            )
+            .expect("branch executes");
+        assert_eq!(result, Some(Value::I32(expected)));
+    }
+    for argument in [true, false] {
+        let result = vm
+            .execute(
+                function_id("loopOnce"),
+                &[Value::Bool(argument)],
+                &mut state,
+                &mut NoCapabilities,
+            )
+            .expect("loop exits through break or false condition");
+        assert_eq!(result, Some(Value::Bool(argument)));
+    }
+}
+#[test]
+fn compiles_runtime_abi2_screens_navigation_and_count_list() {
+    let program = compile_portable(include_str!("fixtures/portable_screen_list.nx"))
+        .expect("portable screen and list fixture compiles");
+    assert_eq!(program.manifest.minimum_runtime_abi, 2);
+    assert_eq!(program.templates.len(), 2);
+    assert_eq!(program.templates[0].id.0, 0, "NavigationStack root first");
+    assert_eq!(program.templates[1].id.0, 1, "template IDs follow ScreenId");
+
+    let home = &program.templates[0];
+    let link = home
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::NavigationLink)
+        .expect("NavigationLink lowered");
+    assert_eq!(link.arguments, vec![TypedNodeValue::I64(1)]);
+    assert_eq!(link.child_slots.len(), 1);
+    assert_eq!(link.child_slots[0].len(), 1);
+    assert!(
+        home.nodes.iter().any(|node| {
+            node.id == link.child_slots[0][0] && node.kind == BuiltinNodeKind::Text
+        })
+    );
+
+    let list = home
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::FastList)
+        .expect("FastList lowered");
+    assert_eq!(list.arguments.len(), 1);
+    let TypedNodeValue::Binding(count_binding) = &list.arguments[0] else {
+        panic!("FastList count should remain a direct app-state binding");
+    };
+    assert_eq!(list.bindings, vec![*count_binding]);
+    assert_eq!(list.child_slots.len(), 1);
+    assert_eq!(list.child_slots[0].len(), 1);
+    assert!(
+        home.nodes.iter().any(|node| {
+            node.id == list.child_slots[0][0] && node.kind == BuiltinNodeKind::Text
+        })
+    );
+
+    let button = home
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::Button)
+        .expect("state-mutating Button lowered");
+    assert_eq!(button.functions.len(), 1);
+
+    let encoded = program.encode().expect("ABI2 program encodes as .nxb 1.0");
+    let decoded = PortableProgram::decode(&encoded).expect("ABI2 program decodes");
+    assert_eq!(decoded.manifest.minimum_runtime_abi, 2);
+    assert_eq!(decoded.templates[0].id.0, 0);
+    let slot = &decoded.state_schema.slots[0];
+    let binding = &decoded.state_schema.bindings[0];
+    assert_eq!(slot.dependencies, vec![binding.id]);
+    assert_eq!(binding.dependencies, vec![slot.id]);
+    let state_id = decoded.state_schema.slots[0].id;
+    let mut state = VerifiedProgram::initial_state(&decoded);
+    let vm =
+        VerifiedProgram::verify(decoded, VmLimits::default()).expect("VM verifies ABI2 program");
+    assert_eq!(
+        state.get(
+            vm.state_identity(state_id)
+                .expect("canonical state identity")
+        ),
+        Some(&Value::I32(3))
+    );
+    vm.execute(button.functions[0], &[], &mut state, &mut NoCapabilities)
+        .expect("Button action updates shared app state");
+    assert_eq!(
+        state.get(
+            vm.state_identity(state_id)
+                .expect("canonical state identity")
+        ),
+        Some(&Value::I32(4))
+    );
+}
+
+#[test]
+fn compiles_constant_count_list_and_marks_runtime_abi2() {
+    let program = compile_portable(
+        r#"
+app ConstantCountList {
+    FastList(count: 12) {
+        index in
+        Text("row")
+    }
+}
+"#,
+    )
+    .expect("constant count list compiles");
+    assert_eq!(program.manifest.minimum_runtime_abi, 2);
+    let list = program.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::FastList)
+        .expect("FastList node");
+    let [TypedNodeValue::Constant(constant)] = list.arguments.as_slice() else {
+        panic!("constant FastList count uses a typed constant");
+    };
+    assert_eq!(
+        program.types_and_constants.constants[*constant as usize],
+        nexa_bytecode::Constant::I32(12)
+    );
+}
+
+#[test]
+fn rejects_unsupported_screen_and_list_forms_with_structured_diagnostics() {
+    for (source, construct) in [
+        (
+            r#"
+app ScreenParameters {
+    screen Home(id: Int32) { Text("home") }
+    NavigationStack(root: Home(1))
+}
+"#,
+            "screen parameters",
+        ),
+        (
+            r#"
+app ScreenState {
+    screen Home {
+        state localCount: Int32 = 0
+        Text(localCount)
+    }
+    NavigationStack(root: Home)
+}
+"#,
+            "screen-local state",
+        ),
+        (
+            r#"
+app ScreenLifecycle {
+    screen Home {
+        onFocus { }
+        Text("home")
+    }
+    NavigationStack(root: Home)
+}
+"#,
+            "screen lifecycle hooks",
+        ),
+        (
+            r#"
+app OversizedCount {
+    FastList(count: 100001) {
+        index in
+        Text("row")
+    }
+}
+"#,
+            "FastList count",
+        ),
+        (
+            r#"
+app HorizontalCount {
+    FastList(count: 1, axis: Horizontal) {
+        index in
+        Text("row")
+    }
+}
+"#,
+            "FastList options",
+        ),
+    ] {
+        let error = compile_portable(source).expect_err("unsupported form is rejected");
+        match error {
+            PortableCompileError::Unsupported(item) => assert_eq!(item.construct, construct),
+            other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+        }
+    }
+
+    let mut module = nexa_compiler::compile(
+        r#"
+app CollectionList {
+    FastList(count: 1) {
+        index in
+        Text("row")
+    }
+}
+"#,
+    )
+    .expect("valid baseline IR compiles");
+    let common = match &module.body[0] {
+        nexa_ir::Node::FastList { plan } => match plan.as_ref() {
+            ListPlan::Count { common, .. } => common.clone(),
+            _ => panic!("count list baseline expected"),
+        },
+        _ => panic!("FastList baseline expected"),
+    };
+    module.body[0] = nexa_ir::Node::FastList {
+        plan: Box::new(ListPlan::Items {
+            collection: Expr::String("items".to_owned()),
+            element_type: Type::String,
+            item: "item".to_owned(),
+            common,
+        }),
+    };
+    let error =
+        nexa_compiler::lower_portable(&module).expect_err("collection-backed rows are unsupported");
+    match error {
+        PortableCompileError::Unsupported(item) => assert_eq!(item.construct, "FastList plan"),
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+
+    let mut module = nexa_compiler::compile(include_str!("fixtures/portable_screen_list.nx"))
+        .expect("ABI2 fixture compiles before injecting an async action");
+    let nexa_ir::Node::Layout { children, .. } = &mut module.screens[0].body[0] else {
+        panic!("fixture screen root should be a layout");
+    };
+    let nexa_ir::Node::Button { actions, .. } = &mut children[1] else {
+        panic!("fixture should have a Button action");
+    };
+    *actions = vec![nexa_ir::Action::TaskLaunch {
+        handle: None,
+        executor: nexa_ir::TaskExecutor::Main,
+        actions: Vec::new(),
+    }];
+    let error = nexa_compiler::lower_portable(&module)
+        .expect_err("empty async action bodies are not supported");
+    match error {
+        PortableCompileError::Unsupported(item) => {
+            assert_eq!(item.construct, "async function body");
+            assert!(item.reason.contains("Time.sleep"));
+        }
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+}

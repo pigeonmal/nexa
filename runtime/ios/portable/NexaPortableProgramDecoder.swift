@@ -1,0 +1,980 @@
+import CryptoKit
+import Foundation
+
+private let nexaPortableProgramLimit = 64 * 1024 * 1024
+private let nexaPortablePoolLimit = 1_000_000
+private let nexaPortableRenderLimit = 65_536
+private let nexaPortableRenderDepthLimit = 256
+
+enum NexaPortableProgramDecodeError: Error, Equatable {
+    case invalidHeader
+    case unsupportedVersion
+    case invalidSection
+    case missingSection(UInt16)
+    case invalidManifest
+    case digestMismatch(UInt16)
+    case invalidPayload
+    case unsupportedProgramShape(String)
+    case unsupportedNodeKind(UInt16)
+    case invalidRenderGraph
+    case invalidBinding(UInt32)
+    case invalidState(UInt32)
+}
+
+struct NexaPortableDecodedProgram {
+    let app: NexaPortableAppProgram
+    /// Tokens for the consistent program and VM-state snapshot used to decode.
+    let generation: UInt64
+    let stateRevision: UInt64
+    /// State identity to the mounted node/binding keys that observe it.
+    let stateBindings: [UInt32: [NexaPortableBindingKey]]
+    /// Initial VM values projected onto mounted node/binding identities.
+    let initialBindings: [NexaPortableBindingUpdate]
+}
+
+enum NexaPortableProgramDecoder {
+    static func decode(
+        _ snapshot: NexaPortableRuntimeSnapshot
+    ) throws -> NexaPortableDecodedProgram {
+        let sections = try decodeContainer(snapshot.program)
+        let manifest = try decodeManifest(sections[1], allSections: sections)
+        guard manifest.minimumRuntimeABI <= 4, manifest.semanticContractVersion == 1 else {
+            throw NexaPortableProgramDecodeError.unsupportedVersion
+        }
+        let constants = try decodeConstants(sections[2])
+        let resourceKeys = try decodeResourceKeys(sections[7])
+        let schema = try decodeStateSchema(sections[3], constants: constants)
+        let templates = try decodeTemplates(sections[4])
+        guard !templates.isEmpty else {
+            throw NexaPortableProgramDecodeError.unsupportedProgramShape("program must contain a root screen template")
+        }
+        let templateIDs = Set(templates.map(\.id))
+        guard templateIDs.count == templates.count else {
+            throw NexaPortableProgramDecodeError.invalidRenderGraph
+        }
+        guard templates.count == 1 || manifest.minimumRuntimeABI >= 2 else {
+            throw NexaPortableProgramDecodeError.unsupportedVersion
+        }
+        guard snapshot.generation == snapshot.state.generation,
+              snapshot.stateRevision == snapshot.state.stateRevision else {
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+
+        let stateValues = Dictionary(uniqueKeysWithValues: snapshot.state.values.map { ($0.stateID, $0) })
+        let slotsByState = Dictionary(uniqueKeysWithValues: schema.slots.map { ($0.id, $0) })
+        let bindingsByID = Dictionary(uniqueKeysWithValues: schema.bindings.map { ($0.id, $0) })
+        let directBindings = try resolveBindings(
+            schema: schema,
+            slotsByState: slotsByState,
+            stateValues: stateValues,
+            constants: constants
+        )
+        var screens: [NexaPortableScreen] = []
+        screens.reserveCapacity(templates.count)
+        var allNodeIDs = Set<UInt64>()
+        var stateBindings: [UInt32: [NexaPortableBindingKey]] = [:]
+        var initialBindings: [NexaPortableBindingUpdate] = []
+        for template in templates {
+            guard template.nodes.allSatisfy({ allNodeIDs.insert($0.id).inserted }) else {
+                throw NexaPortableProgramDecodeError.invalidRenderGraph
+            }
+            let nodeMap = Dictionary(uniqueKeysWithValues: template.nodes.map { ($0.id, $0) })
+            let built = try buildTree(
+                template: template,
+                nodeMap: nodeMap,
+                bindingsByID: bindingsByID,
+                directBindings: directBindings,
+                constants: constants,
+                resourceKeys: resourceKeys,
+                templateIDs: templateIDs,
+                minimumRuntimeABI: manifest.minimumRuntimeABI
+            )
+            let content: NexaPortableNode
+            if built.roots.count == 1, let root = built.roots.first {
+                content = root
+            } else {
+                let syntheticID = syntheticNodeID(template.id)
+                guard allNodeIDs.insert(syntheticID).inserted else {
+                    throw NexaPortableProgramDecodeError.invalidRenderGraph
+                }
+                content = .column(id: syntheticID, spacing: 0, children: built.roots)
+            }
+            screens.append(NexaPortableScreen(
+                id: UInt64(template.id),
+                title: manifest.appIdentity,
+                content: content,
+                onAppear: nil,
+                onDisappear: nil
+            ))
+            for (stateID, keys) in built.stateBindings {
+                stateBindings[stateID, default: []].append(contentsOf: keys)
+            }
+            initialBindings.append(contentsOf: built.initialBindings)
+        }
+        let app = NexaPortableAppProgram(
+            initialScreen: UInt64(templates[0].id),
+            screens: screens
+        )
+        return NexaPortableDecodedProgram(
+            app: app,
+            generation: snapshot.generation,
+            stateRevision: snapshot.stateRevision,
+            stateBindings: stateBindings.mapValues { keys in
+                keys.sorted {
+                    $0.nodeID == $1.nodeID
+                        ? $0.bindingID < $1.bindingID
+                        : $0.nodeID < $1.nodeID
+                }
+            },
+            initialBindings: initialBindings.sorted {
+                $0.key.nodeID == $1.key.nodeID
+                    ? $0.key.bindingID < $1.key.bindingID
+                    : $0.key.nodeID < $1.key.nodeID
+            }
+        )
+    }
+
+    private struct Manifest {
+        let appIdentity: String
+        let minimumRuntimeABI: UInt32
+        let semanticContractVersion: UInt32
+    }
+
+    private struct ResourceDescriptor {
+        let mediaType: String
+        let byteLength: UInt64
+        let sha256: Data
+    }
+
+    private enum Constant {
+        case bool(Bool)
+        case i32(Int32)
+        case i64(Int64)
+        case f64(Double)
+        case string(String)
+        case bytes(Data)
+    }
+
+    private struct StateSlot {
+        let id: UInt32
+        let owner: UInt32
+        let fingerprint: Data
+        let initializer: UInt32?
+        let dependencies: [UInt32]
+    }
+
+    private struct BindingDescriptor {
+        let id: UInt32
+        let fingerprint: Data
+        let dependencies: [UInt32]
+    }
+
+    private struct StateSchema {
+        let slots: [StateSlot]
+        let bindings: [BindingDescriptor]
+    }
+
+    private enum NodeValue {
+        case constant(UInt32)
+        case binding(UInt32)
+        case function(UInt32)
+        case type(UInt32)
+        case bool(Bool)
+        case i64(Int64)
+    }
+
+    private struct RenderNode {
+        let id: UInt64
+        let kind: UInt16
+        let arguments: [NodeValue]
+        let childSlots: [[UInt64]]
+        let bindings: [UInt32]
+        let functions: [UInt32]
+
+        var children: [UInt64] { childSlots.flatMap { $0 } }
+    }
+
+    private struct Template {
+        let id: UInt32
+        let roots: [UInt64]
+        let nodes: [RenderNode]
+    }
+
+    private struct DirectBinding {
+        let stateID: UInt32
+        let value: NexaPortableBindingValue
+    }
+
+    private struct BuiltTree {
+        let roots: [NexaPortableNode]
+        let initialBindings: [NexaPortableBindingUpdate]
+        let stateBindings: [UInt32: [NexaPortableBindingKey]]
+    }
+
+    private static func decodeContainer(_ data: Data) throws -> [UInt16: Data] {
+        guard data.count >= 32, data.count <= nexaPortableProgramLimit else {
+            throw NexaPortableProgramDecodeError.invalidHeader
+        }
+        var reader = Reader(data)
+        guard try reader.readBytes(count: 4) == Array("NXB\0".utf8) else {
+            throw NexaPortableProgramDecodeError.invalidHeader
+        }
+        guard try reader.readUInt16() == 1, try reader.readUInt16() == 0 else {
+            throw NexaPortableProgramDecodeError.unsupportedVersion
+        }
+        guard try reader.readUInt32() == 32 else { throw NexaPortableProgramDecodeError.invalidHeader }
+        let sectionCount = try reader.readCount(maximum: 64)
+        guard (6...64).contains(sectionCount), try reader.readUInt32() == 0 else {
+            throw NexaPortableProgramDecodeError.invalidHeader
+        }
+        guard try reader.readUInt64() == UInt64(data.count), try reader.readUInt32() == 32 else {
+            throw NexaPortableProgramDecodeError.invalidHeader
+        }
+        let tableSize = sectionCount.multipliedReportingOverflow(by: 24)
+        guard !tableSize.overflow else { throw NexaPortableProgramDecodeError.invalidHeader }
+        let tableEnd = 32.addingReportingOverflow(tableSize.partialValue)
+        guard !tableEnd.overflow, tableEnd.partialValue <= data.count else {
+            throw NexaPortableProgramDecodeError.invalidHeader
+        }
+
+        struct Entry {
+            let kind: UInt16
+            let flags: UInt16
+            let offset: Int
+            let length: Int
+        }
+        var entries: [Entry] = []
+        entries.reserveCapacity(sectionCount)
+        var previousKind: UInt16 = 0
+        var previousEnd = try aligned(tableEnd.partialValue, to: 8)
+        for _ in 0..<sectionCount {
+            let kind = try reader.readUInt16()
+            let flags = try reader.readUInt16()
+            let offset = try reader.readIntegerOffset()
+            let length = try reader.readIntegerOffset()
+            let alignment = try reader.readUInt32()
+            let end = offset.addingReportingOverflow(length)
+            guard kind > previousKind,
+                  flags & ~UInt16(1) == 0,
+                  alignment >= 8,
+                  alignment.nonzeroBitCount == 1,
+                  offset % Int(alignment) == 0,
+                  offset >= previousEnd,
+                  !end.overflow,
+                  end.partialValue <= data.count else {
+                throw NexaPortableProgramDecodeError.invalidSection
+            }
+            if kind <= 6, flags != 0 { throw NexaPortableProgramDecodeError.invalidSection }
+            if kind >= 7, flags != 1 { throw NexaPortableProgramDecodeError.invalidSection }
+            if !(1...8).contains(kind), flags == 0 {
+                throw NexaPortableProgramDecodeError.invalidSection
+            }
+            previousKind = kind
+            previousEnd = end.partialValue
+            entries.append(Entry(kind: kind, flags: flags, offset: offset, length: length))
+        }
+        guard previousEnd == data.count else { throw NexaPortableProgramDecodeError.invalidSection }
+
+        var sections: [UInt16: Data] = [:]
+        for entry in entries {
+            sections[entry.kind] = data.subdata(in: entry.offset..<(entry.offset + entry.length))
+        }
+        for kind in UInt16(1)...UInt16(6) where sections[kind] == nil {
+            throw NexaPortableProgramDecodeError.missingSection(kind)
+        }
+        return sections
+    }
+
+    private static func aligned(_ value: Int, to alignment: Int) throws -> Int {
+        let mask = alignment - 1
+        let result = value.addingReportingOverflow(mask)
+        guard !result.overflow else { throw NexaPortableProgramDecodeError.invalidSection }
+        return result.partialValue & ~mask
+    }
+
+    private static func decodeManifest(
+        _ data: Data?,
+        allSections: [UInt16: Data]
+    ) throws -> Manifest {
+        guard let data else { throw NexaPortableProgramDecodeError.missingSection(1) }
+        var reader = Reader(data)
+        let appIdentity = try reader.readString(maximum: 4096)
+        guard !appIdentity.isEmpty else { throw NexaPortableProgramDecodeError.invalidManifest }
+        let minimumRuntimeABI = try reader.readUInt32()
+        let semanticContractVersion = try reader.readUInt32()
+        let digestCount = try reader.readCount(maximum: 64)
+        var digests: [UInt16: Data] = [:]
+        var previousKind: UInt16 = 0
+        for _ in 0..<digestCount {
+            let kind = try reader.readUInt16()
+            let digest = Data(try reader.readBytes(count: 32))
+            guard kind > previousKind, kind != 1 else {
+                throw NexaPortableProgramDecodeError.invalidManifest
+            }
+            previousKind = kind
+            digests[kind] = digest
+        }
+        try reader.finish()
+        guard digests.count == allSections.count - 1 else {
+            throw NexaPortableProgramDecodeError.invalidManifest
+        }
+        for (kind, section) in allSections where kind != 1 {
+            guard let digest = digests[kind] else { throw NexaPortableProgramDecodeError.invalidManifest }
+            guard Data(SHA256.hash(data: section)) == digest else {
+                throw NexaPortableProgramDecodeError.digestMismatch(kind)
+            }
+        }
+        return Manifest(
+            appIdentity: appIdentity,
+            minimumRuntimeABI: minimumRuntimeABI,
+            semanticContractVersion: semanticContractVersion
+        )
+    }
+
+    private static func decodeConstants(_ data: Data?) throws -> [Constant] {
+        guard let data else { throw NexaPortableProgramDecodeError.missingSection(2) }
+        var reader = Reader(data)
+        let typeCount = try reader.readCount(maximum: nexaPortablePoolLimit)
+        var typeIDs = Set<UInt32>()
+        for _ in 0..<typeCount {
+            guard typeIDs.insert(try reader.readUInt32()).inserted else {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            try skipType(&reader)
+        }
+
+        let constantCount = try reader.readCount(maximum: nexaPortablePoolLimit)
+        var constants: [Constant] = []
+        constants.reserveCapacity(constantCount)
+        for _ in 0..<constantCount {
+            switch try reader.readUInt8() {
+            case 1:
+                let raw = try reader.readUInt8()
+                guard raw <= 1 else { throw NexaPortableProgramDecodeError.invalidPayload }
+                constants.append(.bool(raw == 1))
+            case 2: constants.append(.i32(try reader.readInt32()))
+            case 3: constants.append(.i64(try reader.readInt64()))
+            case 4:
+                let value = try reader.readDouble()
+                guard value.isFinite else { throw NexaPortableProgramDecodeError.invalidPayload }
+                constants.append(.f64(value))
+            case 5: constants.append(.string(try reader.readString(maximum: nexaPortableProgramLimit)))
+            case 6: constants.append(.bytes(Data(try reader.readLengthPrefixedBytes(maximum: nexaPortableProgramLimit))))
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+        try reader.finish()
+        return constants
+    }
+
+    private static func decodeResourceKeys(_ data: Data?) throws -> [String: ResourceDescriptor] {
+        guard let data else { return [:] }
+        var reader = Reader(data)
+        let count = try reader.readCount(maximum: 65_536)
+        var resources: [String: ResourceDescriptor] = [:]
+        for _ in 0..<count {
+            let id = try reader.readUInt32()
+            let mediaType = try reader.readString(maximum: 1024)
+            let byteLength = try reader.readUInt64()
+            let digest = Data(try reader.readBytes(count: 32))
+            guard !mediaType.isEmpty,
+                  byteLength <= 256 * 1024 * 1024,
+                  resources.updateValue(
+                    ResourceDescriptor(mediaType: mediaType, byteLength: byteLength, sha256: digest),
+                    forKey: "resource-\(id)"
+                  ) == nil else {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+        try reader.finish()
+        return resources
+    }
+
+    private static func skipType(_ reader: inout Reader) throws {
+        switch try reader.readUInt8() {
+        case 1, 2, 3, 4, 5, 6: break
+        case 7, 8: _ = try reader.readUInt32()
+        case 9:
+            let count = try reader.readCount(maximum: nexaPortablePoolLimit)
+            for _ in 0..<count {
+                _ = try reader.readString(maximum: nexaPortableProgramLimit)
+                _ = try reader.readUInt32()
+            }
+        case 10:
+            let count = try reader.readCount(maximum: nexaPortablePoolLimit)
+            for _ in 0..<count {
+                _ = try reader.readString(maximum: nexaPortableProgramLimit)
+                switch try reader.readUInt8() {
+                case 0: break
+                case 1: _ = try reader.readUInt32()
+                default: throw NexaPortableProgramDecodeError.invalidPayload
+                }
+            }
+        default: throw NexaPortableProgramDecodeError.invalidPayload
+        }
+    }
+
+    private static func decodeStateSchema(_ data: Data?, constants: [Constant]) throws -> StateSchema {
+        guard let data else { throw NexaPortableProgramDecodeError.missingSection(3) }
+        var reader = Reader(data)
+        let slotCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+        var slots: [StateSlot] = []
+        slots.reserveCapacity(slotCount)
+        var slotIDs = Set<UInt32>()
+        for _ in 0..<slotCount {
+            let id = try reader.readUInt32()
+            let owner = try reader.readUInt32()
+            let fingerprint = Data(try reader.readBytes(count: 32))
+            let initializer: UInt32?
+            switch try reader.readUInt8() {
+            case 0: initializer = nil
+            case 1: initializer = try reader.readUInt32()
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            if let initializer, constants[safe: Int(initializer)] == nil {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            let dependencyCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+            var dependencies: [UInt32] = []
+            dependencies.reserveCapacity(dependencyCount)
+            for _ in 0..<dependencyCount { dependencies.append(try reader.readUInt32()) }
+            guard slotIDs.insert(id).inserted else { throw NexaPortableProgramDecodeError.invalidPayload }
+            slots.append(StateSlot(id: id, owner: owner, fingerprint: fingerprint, initializer: initializer, dependencies: dependencies))
+        }
+
+        let bindingCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+        var bindings: [BindingDescriptor] = []
+        bindings.reserveCapacity(bindingCount)
+        var bindingIDs = Set<UInt32>()
+        for _ in 0..<bindingCount {
+            let id = try reader.readUInt32()
+            let fingerprint = Data(try reader.readBytes(count: 32))
+            let dependencyCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+            var dependencies: [UInt32] = []
+            dependencies.reserveCapacity(dependencyCount)
+            for _ in 0..<dependencyCount { dependencies.append(try reader.readUInt32()) }
+            guard bindingIDs.insert(id).inserted,
+                  dependencies.allSatisfy(slotIDs.contains) else {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            bindings.append(BindingDescriptor(id: id, fingerprint: fingerprint, dependencies: dependencies))
+        }
+        guard slots.allSatisfy({ $0.dependencies.allSatisfy(bindingIDs.contains) }) else {
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        try reader.finish()
+        return StateSchema(slots: slots, bindings: bindings)
+    }
+
+    private static func decodeTemplates(_ data: Data?) throws -> [Template] {
+        guard let data else { throw NexaPortableProgramDecodeError.missingSection(4) }
+        var reader = Reader(data)
+        let templateCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+        guard templateCount > 0 else {
+            throw NexaPortableProgramDecodeError.unsupportedProgramShape("program must contain a root screen template")
+        }
+        var templates: [Template] = []
+        templates.reserveCapacity(templateCount)
+        for _ in 0..<templateCount {
+            let id = try reader.readUInt32()
+            let rootCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+            var roots: [UInt64] = []
+            roots.reserveCapacity(rootCount)
+            for _ in 0..<rootCount { roots.append(try reader.readUInt64()) }
+            let nodeCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+            var nodes: [RenderNode] = []
+            nodes.reserveCapacity(nodeCount)
+            var nodeIDs = Set<UInt64>()
+            for _ in 0..<nodeCount {
+                let nodeID = try reader.readUInt64()
+                let kind = try reader.readUInt16()
+                let argumentCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+                var arguments: [NodeValue] = []
+                arguments.reserveCapacity(argumentCount)
+                for _ in 0..<argumentCount { arguments.append(try readNodeValue(&reader)) }
+                let slotCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+                var childSlots: [[UInt64]] = []
+                childSlots.reserveCapacity(slotCount)
+                for _ in 0..<slotCount {
+                    let childCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+                    var children: [UInt64] = []
+                    children.reserveCapacity(childCount)
+                    for _ in 0..<childCount { children.append(try reader.readUInt64()) }
+                    childSlots.append(children)
+                }
+                let bindingCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+                var bindings: [UInt32] = []
+                bindings.reserveCapacity(bindingCount)
+                for _ in 0..<bindingCount { bindings.append(try reader.readUInt32()) }
+                let functionCount = try reader.readCount(maximum: nexaPortableRenderLimit)
+                var functions: [UInt32] = []
+                functions.reserveCapacity(functionCount)
+                for _ in 0..<functionCount { functions.append(try reader.readUInt32()) }
+                guard nodeIDs.insert(nodeID).inserted else {
+                    throw NexaPortableProgramDecodeError.invalidRenderGraph
+                }
+                nodes.append(RenderNode(
+                    id: nodeID,
+                    kind: kind,
+                    arguments: arguments,
+                    childSlots: childSlots,
+                    bindings: bindings,
+                    functions: functions
+                ))
+            }
+            guard Set(roots).count == roots.count, roots.allSatisfy(nodeIDs.contains) else {
+                throw NexaPortableProgramDecodeError.invalidRenderGraph
+            }
+            templates.append(Template(id: id, roots: roots, nodes: nodes))
+        }
+        try reader.finish()
+        return templates
+    }
+
+    private static func readNodeValue(_ reader: inout Reader) throws -> NodeValue {
+        switch try reader.readUInt8() {
+        case 1: return .constant(try reader.readUInt32())
+        case 2: return .binding(try reader.readUInt32())
+        case 3: return .function(try reader.readUInt32())
+        case 4: return .type(try reader.readUInt32())
+        case 5:
+            let raw = try reader.readUInt8()
+            guard raw <= 1 else { throw NexaPortableProgramDecodeError.invalidPayload }
+            return .bool(raw == 1)
+        case 6: return .i64(try reader.readInt64())
+        default: throw NexaPortableProgramDecodeError.invalidPayload
+        }
+    }
+
+    private static func resolveBindings(
+        schema: StateSchema,
+        slotsByState: [UInt32: StateSlot],
+        stateValues: [UInt32: NexaPortableStateValue],
+        constants: [Constant]
+    ) throws -> [UInt32: DirectBinding] {
+        var result: [UInt32: DirectBinding] = [:]
+        for binding in schema.bindings {
+            guard binding.dependencies.count == 1,
+                  let stateID = binding.dependencies.first,
+                  let slot = slotsByState[stateID],
+                  binding.fingerprint == slot.fingerprint,
+                  slot.dependencies.contains(binding.id) else {
+                continue
+            }
+            let value: NexaPortableBindingValue
+            if let current = stateValues[stateID] {
+                guard current.declarationOwner == slot.owner,
+                      current.typeFingerprint == slot.fingerprint else {
+                    throw NexaPortableProgramDecodeError.invalidState(stateID)
+                }
+                value = try portableValue(current.value, stateID: stateID)
+            } else if let initializer = slot.initializer,
+                      let constant = constants[safe: Int(initializer)] {
+                value = try portableValue(constant, stateID: stateID)
+            } else {
+                throw NexaPortableProgramDecodeError.invalidState(stateID)
+            }
+            result[binding.id] = DirectBinding(stateID: stateID, value: value)
+        }
+        return result
+    }
+
+    private static func portableValue(
+        _ value: NexaPortableBindingValue,
+        stateID: UInt32
+    ) throws -> NexaPortableBindingValue {
+        switch value {
+        case .null, .bool, .i32, .i64, .f32, .f64, .utf8: return value
+        case .bytes: throw NexaPortableProgramDecodeError.invalidState(stateID)
+        }
+    }
+
+    private static func portableValue(
+        _ value: Constant,
+        stateID: UInt32
+    ) throws -> NexaPortableBindingValue {
+        switch value {
+        case .bool(let value): return .bool(value)
+        case .i32(let value): return .i32(value)
+        case .i64(let value): return .i64(value)
+        case .f64(let value): return .f64(value)
+        case .string(let value): return .utf8(value)
+        case .bytes: throw NexaPortableProgramDecodeError.invalidState(stateID)
+        }
+    }
+
+    private static func buildTree(
+        template: Template,
+        nodeMap: [UInt64: RenderNode],
+        bindingsByID: [UInt32: BindingDescriptor],
+        directBindings: [UInt32: DirectBinding],
+        constants: [Constant],
+        resourceKeys: [String: ResourceDescriptor],
+        templateIDs: Set<UInt32>,
+        minimumRuntimeABI: UInt32
+    ) throws -> BuiltTree {
+        guard template.roots.allSatisfy({ nodeMap[$0] != nil }) else {
+            throw NexaPortableProgramDecodeError.invalidRenderGraph
+        }
+        var parentCounts: [UInt64: Int] = [:]
+        for node in template.nodes {
+            for child in node.children {
+                guard nodeMap[child] != nil else { throw NexaPortableProgramDecodeError.invalidRenderGraph }
+                let count = (parentCounts[child] ?? 0) + 1
+                guard count == 1 else { throw NexaPortableProgramDecodeError.invalidRenderGraph }
+                parentCounts[child] = count
+            }
+        }
+        guard template.roots.allSatisfy({ parentCounts[$0] == nil }) else {
+            throw NexaPortableProgramDecodeError.invalidRenderGraph
+        }
+
+        var marks: [UInt64: UInt8] = [:]
+        var postOrder: [UInt64] = []
+        var pending = template.roots.reversed().map { ($0, false, 1) }
+        while let (id, expanded, depth) = pending.popLast() {
+            guard depth <= nexaPortableRenderDepthLimit else {
+                throw NexaPortableProgramDecodeError.invalidRenderGraph
+            }
+            if expanded {
+                marks[id] = 2
+                postOrder.append(id)
+                continue
+            }
+            if marks[id] == 1 { throw NexaPortableProgramDecodeError.invalidRenderGraph }
+            if marks[id] == 2 { continue }
+            guard let node = nodeMap[id] else { throw NexaPortableProgramDecodeError.invalidRenderGraph }
+            marks[id] = 1
+            pending.append((id, true, depth))
+            for child in node.children.reversed() {
+                if marks[child] == 1 { throw NexaPortableProgramDecodeError.invalidRenderGraph }
+                if marks[child] != 2 { pending.append((child, false, depth + 1)) }
+            }
+        }
+        guard postOrder.count == template.nodes.count else {
+            throw NexaPortableProgramDecodeError.invalidRenderGraph
+        }
+
+        var built: [UInt64: NexaPortableNode] = [:]
+        built.reserveCapacity(template.nodes.count)
+        var initialBindings: [NexaPortableBindingUpdate] = []
+        var stateBindings: [UInt32: [NexaPortableBindingKey]] = [:]
+        for id in postOrder {
+            guard let node = nodeMap[id] else { throw NexaPortableProgramDecodeError.invalidRenderGraph }
+            let childSlots = try node.childSlots.map { slot in
+                try slot.map { childID -> NexaPortableNode in
+                    guard let child = built[childID] else {
+                        throw NexaPortableProgramDecodeError.invalidRenderGraph
+                    }
+                    return child
+                }
+            }
+            let output: NexaPortableNode
+            switch node.kind {
+            case 1:
+                guard node.arguments.count == 1,
+                      node.childSlots.isEmpty,
+                      node.functions.isEmpty else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape("Text node payload")
+                }
+                switch node.arguments[0] {
+                case .constant(let constantID):
+                    guard node.bindings.isEmpty,
+                          let value = constants[safe: Int(constantID)] else {
+                        throw NexaPortableProgramDecodeError.invalidPayload
+                    }
+                    output = .text(id: id, value: .constant(try textValue(value)))
+                case .binding(let bindingID):
+                    guard node.bindings == [bindingID],
+                          let direct = directBindings[bindingID],
+                          bindingsByID[bindingID]?.dependencies == [direct.stateID] else {
+                        throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
+                    }
+                    let key = NexaPortableBindingKey(nodeID: id, bindingID: bindingID)
+                    stateBindings[direct.stateID, default: []].append(key)
+                    initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
+                    output = .text(id: id, value: .binding(key, fallback: try textValue(direct.value)))
+                default:
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                        "Text functions and typed values are not in the current native slice"
+                    )
+                }
+            case 6:
+                guard minimumRuntimeABI >= 4 else {
+                    throw NexaPortableProgramDecodeError.unsupportedVersion
+                }
+                guard node.arguments.count == 3,
+                      node.childSlots.isEmpty,
+                      node.bindings.isEmpty,
+                      node.functions.isEmpty,
+                      case .constant(let resourceConstantID) = node.arguments[0],
+                      case .bool(let fill) = node.arguments[1],
+                      case .constant(let descriptionConstantID) = node.arguments[2],
+                      let resourceValue = constants[safe: Int(resourceConstantID)],
+                      let descriptionValue = constants[safe: Int(descriptionConstantID)],
+                      case .string(let resourceKey) = resourceValue,
+                      case .string(let description) = descriptionValue,
+                      let resource = resourceKeys[resourceKey],
+                      resource.mediaType.hasPrefix("image/"),
+                      resourceKey.hasPrefix("resource-") else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                        "Image requires an ABI 4 packaged resource, fit flag, accessibility description, and no children or bindings"
+                    )
+                }
+                output = .image(
+                    id: id,
+                    resourceKey: resourceKey,
+                    byteLength: resource.byteLength,
+                    sha256: resource.sha256,
+                    fill: fill,
+                    accessibilityDescription: description
+                )
+            case 2:
+                guard node.arguments.count == 1,
+                      node.childSlots.isEmpty,
+                      node.functions.count == 1 else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                        "Button requires one label and one action function"
+                    )
+                }
+                let title: NexaPortableText
+                switch node.arguments[0] {
+                case .constant(let constantID):
+                    guard node.bindings.isEmpty,
+                          let value = constants[safe: Int(constantID)] else {
+                        throw NexaPortableProgramDecodeError.invalidPayload
+                    }
+                    title = .constant(try textValue(value))
+                case .binding(let bindingID):
+                    guard node.bindings == [bindingID],
+                          let direct = directBindings[bindingID],
+                          bindingsByID[bindingID]?.dependencies == [direct.stateID] else {
+                        throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
+                    }
+                    let key = NexaPortableBindingKey(nodeID: id, bindingID: bindingID)
+                    stateBindings[direct.stateID, default: []].append(key)
+                    initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
+                    title = .binding(key, fallback: try textValue(direct.value))
+                default:
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                        "Button label must be a constant or direct state binding"
+                    )
+                }
+                output = .button(id: id, title: title, functionID: node.functions[0])
+            case 3, 4, 5:
+                guard node.arguments.count == 1,
+                      node.childSlots.count == 1,
+                      node.bindings.isEmpty,
+                      node.functions.isEmpty,
+                      case .constant(let spacingIndex) = node.arguments[0],
+                      let spacingConstant = constants[safe: Int(spacingIndex)],
+                      case .f64(let spacing) = spacingConstant,
+                      spacing.isFinite, spacing >= 0 else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape("layout node payload")
+                }
+                let children = childSlots[0]
+                switch node.kind {
+                case 3: output = .column(id: id, spacing: CGFloat(spacing), children: children)
+                case 4: output = .row(id: id, spacing: CGFloat(spacing), children: children)
+                default:
+                    guard spacing == 0 else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "Stack spacing is not represented by the native stack primitive"
+                        )
+                    }
+                    output = .stack(id: id, children: children)
+                }
+            case 8:
+                guard minimumRuntimeABI >= 2 else {
+                    throw NexaPortableProgramDecodeError.unsupportedVersion
+                }
+                guard node.arguments.count == 1,
+                      node.childSlots.count == 1,
+                      childSlots.count == 1,
+                      childSlots[0].count == 1,
+                      node.bindings.count <= 1,
+                      node.functions.isEmpty else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList requires one count and one row template")
+                }
+                let count: NexaPortableCount
+                switch node.arguments[0] {
+                case .constant(let constantID):
+                    guard node.bindings.isEmpty,
+                          let value = constants[safe: Int(constantID)],
+                          case .i32(let constantCount) = value,
+                          (0...100_000).contains(constantCount) else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList count must be an I32 constant or direct I32 state binding")
+                    }
+                    count = .constant(Int(constantCount))
+                case .binding(let bindingID):
+                    guard node.bindings == [bindingID],
+                          let direct = directBindings[bindingID],
+                          bindingsByID[bindingID]?.dependencies == [direct.stateID],
+                          case .i32(let boundCount) = direct.value else {
+                        throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
+                    }
+                    guard (0...100_000).contains(boundCount) else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList count must be between zero and 100000")
+                    }
+                    let key = NexaPortableBindingKey(nodeID: id, bindingID: bindingID)
+                    stateBindings[direct.stateID, default: []].append(key)
+                    initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
+                    count = .binding(key, fallback: Int(boundCount))
+                default:
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList count must be an I32 constant or direct I32 state binding")
+                }
+                guard let rowTemplate = childSlots[0].first else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList requires one row template")
+                }
+                output = .virtualizedCount(id: id, count: count, rowTemplate: rowTemplate)
+            case 9:
+                guard minimumRuntimeABI >= 2 else {
+                    throw NexaPortableProgramDecodeError.unsupportedVersion
+                }
+                guard node.arguments.count == 1,
+                      node.childSlots.count == 1,
+                      childSlots.count == 1,
+                      childSlots[0].count == 1,
+                      node.bindings.isEmpty,
+                      node.functions.isEmpty,
+                      case .i64(let rawDestination) = node.arguments[0],
+                      let destination = UInt32(exactly: rawDestination),
+                      templateIDs.contains(destination),
+                      case let .text(_, title) = childSlots[0][0] else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape("NavigationLink requires one valid I64 screen destination and one Text label")
+                }
+                output = .navigate(id: id, title: title, destination: UInt64(destination))
+            default:
+                throw NexaPortableProgramDecodeError.unsupportedNodeKind(node.kind)
+            }
+            built[id] = output
+        }
+        let roots = try template.roots.map { root -> NexaPortableNode in
+            guard let node = built[root] else { throw NexaPortableProgramDecodeError.invalidRenderGraph }
+            return node
+        }
+        return BuiltTree(
+            roots: roots,
+            initialBindings: initialBindings,
+            stateBindings: stateBindings
+        )
+    }
+
+    private static func textValue(_ value: Constant) throws -> String {
+        switch value {
+        case .string(let value): return value
+        case .bool(let value): return value ? "true" : "false"
+        case .i32(let value): return String(value)
+        case .i64(let value): return String(value)
+        case .f64(let value):
+            guard value.isFinite else { throw NexaPortableProgramDecodeError.invalidPayload }
+            return String(value)
+        case .bytes:
+            throw NexaPortableProgramDecodeError.unsupportedProgramShape("byte values cannot render as Text")
+        }
+    }
+
+    private static func textValue(_ value: NexaPortableBindingValue) throws -> String {
+        switch value {
+        case .null: throw NexaPortableProgramDecodeError.unsupportedProgramShape("null state cannot render as Text")
+        case .bool(let value): return value ? "true" : "false"
+        case .i32(let value): return String(value)
+        case .i64(let value): return String(value)
+        case .f32(let value):
+            guard value.isFinite else { throw NexaPortableProgramDecodeError.invalidPayload }
+            return String(value)
+        case .f64(let value):
+            guard value.isFinite else { throw NexaPortableProgramDecodeError.invalidPayload }
+            return String(value)
+        case .utf8(let value): return value
+        case .bytes:
+            throw NexaPortableProgramDecodeError.unsupportedProgramShape("byte values cannot render as Text")
+        }
+    }
+
+    private static func syntheticNodeID(_ templateID: UInt32) -> UInt64 {
+        0xFFFF_FFFF_0000_0000 | UInt64(templateID)
+    }
+}
+
+private struct Reader {
+    private let bytes: [UInt8]
+    private(set) var offset = 0
+
+    init(_ data: Data) {
+        bytes = Array(data)
+    }
+
+    mutating func readBytes(count: Int) throws -> [UInt8] {
+        guard count >= 0, count <= bytes.count - offset else {
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        let end = offset + count
+        defer { offset = end }
+        return Array(bytes[offset..<end])
+    }
+
+    mutating func readUInt8() throws -> UInt8 { try readBytes(count: 1)[0] }
+
+    mutating func readUInt16() throws -> UInt16 {
+        let value = try readBytes(count: 2)
+        return UInt16(value[0]) | (UInt16(value[1]) << 8)
+    }
+
+    mutating func readUInt32() throws -> UInt32 {
+        let value = try readBytes(count: 4)
+        return UInt32(value[0]) | (UInt32(value[1]) << 8) | (UInt32(value[2]) << 16) | (UInt32(value[3]) << 24)
+    }
+
+    mutating func readUInt64() throws -> UInt64 {
+        let value = try readBytes(count: 8)
+        return UInt64(value[0])
+            | (UInt64(value[1]) << 8)
+            | (UInt64(value[2]) << 16)
+            | (UInt64(value[3]) << 24)
+            | (UInt64(value[4]) << 32)
+            | (UInt64(value[5]) << 40)
+            | (UInt64(value[6]) << 48)
+            | (UInt64(value[7]) << 56)
+    }
+
+    mutating func readInt32() throws -> Int32 { Int32(bitPattern: try readUInt32()) }
+    mutating func readInt64() throws -> Int64 { Int64(bitPattern: try readUInt64()) }
+    mutating func readDouble() throws -> Double { Double(bitPattern: try readUInt64()) }
+
+    mutating func readCount(maximum: Int) throws -> Int {
+        let count = try readUInt32()
+        guard count <= maximum else { throw NexaPortableProgramDecodeError.invalidPayload }
+        return Int(count)
+    }
+
+    mutating func readIntegerOffset() throws -> Int {
+        guard let value = Int(exactly: try readUInt64()) else {
+            throw NexaPortableProgramDecodeError.invalidSection
+        }
+        return value
+    }
+
+    mutating func readLengthPrefixedBytes(maximum: Int) throws -> [UInt8] {
+        let count = try readCount(maximum: maximum)
+        return try readBytes(count: count)
+    }
+
+    mutating func readString(maximum: Int) throws -> String {
+        let data = Data(try readLengthPrefixedBytes(maximum: maximum))
+        guard let value = String(data: data, encoding: .utf8) else {
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        return value
+    }
+
+    mutating func finish() throws {
+        guard offset == bytes.count else { throw NexaPortableProgramDecodeError.invalidPayload }
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}

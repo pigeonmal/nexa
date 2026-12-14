@@ -547,6 +547,7 @@ mod tests {
         let enumerations = vec![EnumDecl {
             name: "LoadState".to_owned(),
             cases: vec!["idle".to_owned(), "ready".to_owned()],
+            case_payloads: Vec::new(),
         }];
         render_type_codec(
             &Type::Numeric(NumericType::Int32),
@@ -598,6 +599,7 @@ mod tests {
                     "missingField".to_owned(),
                     "invalidValue".to_owned(),
                 ],
+                case_payloads: Vec::new(),
             }],
             false,
             &mut output,

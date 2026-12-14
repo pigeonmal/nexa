@@ -21,6 +21,28 @@ import org.junit.Test
  */
 class NexaDevPatchTest {
     @Test
+    fun frameFenceRequiresTheCompositionRequestItArmed() {
+        val fence = NexaDevFrameFence()
+        val initialRequest = fence.compositionRequest
+        var presentedRevision: String? = null
+        fence.onPresented = { revision, _ -> presentedRevision = revision }
+        assertFalse(fence.needsPresentationCheck(initialRequest))
+
+        fence.arm("dev-android-2", generation = 7)
+
+        val armedRequest = fence.compositionRequest
+        assertEquals(initialRequest + 1, armedRequest)
+        assertTrue(fence.needsPresentationCheck(armedRequest))
+        assertFalse(fence.needsPresentationCheck(initialRequest))
+        assertFalse(fence.presented(generation = 7, compositionRequest = initialRequest))
+        assertNull(presentedRevision)
+        assertTrue(fence.presented(generation = 7, compositionRequest = armedRequest))
+        assertFalse(fence.needsPresentationCheck(armedRequest))
+        assertEquals("dev-android-2", presentedRevision)
+        assertFalse(fence.presented(generation = 7, compositionRequest = armedRequest))
+    }
+
+    @Test
     fun compiledDevExpressionsCoverArithmeticClosuresAndFixedFunctionSlots() {
         val arithmetic = JSONObject(
             """{"Arithmetic":{"op":"Subtract","left":{"Number":{"raw":"4","ty":"Int32"}},"right":{"Number":{"raw":"2","ty":"Int32"}},"ty":"Int32"}}""",
@@ -68,6 +90,17 @@ class NexaDevPatchTest {
         assertEquals("emailFocused", JSONObject().put("focused", "emailFocused").nexaDevOptionalString("focused"))
         assertNull(fields.nexaDevOptionalString("font_family"))
         assertEquals("Gilroy", JSONObject().put("font_family", "Gilroy").nexaDevOptionalString("font_family"))
+    }
+
+    @Test
+    fun nativeIntWritesKeepTheObservedLongStateSlot() {
+        val slots = NexaDevStateSlots()
+        val key = "app/state/selectedTab"
+        slots[key] = 0L
+
+        slots[key] = 1
+
+        assertEquals(1L, slots[key])
     }
 
     @Test

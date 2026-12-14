@@ -1148,6 +1148,7 @@ pub fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
                 walk_expression(argument, visit);
             }
         }
+        Expr::EnumPayloadValue { payload, .. } => walk_expression(payload, visit),
         Expr::PluginEnumOptionalConstructor { value, .. } => walk_expression(value, visit),
         Expr::CollectionTransform {
             collection,
@@ -3161,6 +3162,7 @@ pub fn walk_expr_children<V: IrVisitor>(expr: &Expr, visitor: &mut V) {
                 visitor.visit_expr(argument);
             }
         }
+        Expr::EnumPayloadValue { payload, .. } => visitor.visit_expr(payload),
         Expr::PluginEnumOptionalConstructor { value, .. } => visitor.visit_expr(value),
         Expr::CollectionTransform {
             collection,
@@ -4907,6 +4909,15 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
                 .collect(),
             return_type,
         },
+        Expr::EnumPayloadValue {
+            enum_name,
+            case_name,
+            payload,
+        } => Expr::EnumPayloadValue {
+            enum_name,
+            case_name,
+            payload: Box::new(folder.fold_expr(*payload)),
+        },
         Expr::PluginEnumOptionalConstructor {
             namespace,
             enum_name,
@@ -4973,6 +4984,7 @@ pub fn fold_expr_children<F: IrFolder>(expr: Expr, folder: &mut F) -> Expr {
                 .map(|case| crate::SelectionCase {
                     value: folder.fold_expr(case.value),
                     result: folder.fold_expr(case.result),
+                    binding: case.binding,
                 })
                 .collect(),
             else_value: else_value.map(|value| Box::new(folder.fold_expr(*value))),

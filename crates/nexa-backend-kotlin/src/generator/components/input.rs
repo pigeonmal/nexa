@@ -123,7 +123,8 @@ pub(crate) fn imports(
 }
 
 pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &mut SourceWriter) {
-    let primitive = nexa_ir::ui_semantics::component_contract(NodeKind::TextInput)
+    let text_input_contract = nexa_ir::ui_semantics::component_contract(NodeKind::TextInput);
+    let primitive = text_input_contract
         .kotlin_primitive
         .expect("TextInput primitive must come from its shared component contract");
     let TextInputProps {
@@ -179,9 +180,12 @@ pub(crate) fn render_text_input(props: TextInputProps<'_>, depth: usize, out: &m
     }
     indent(out, depth);
     out.push_str(&format!("{primitive}(\n"));
+    let focused_default = text_input_contract
+        .effective_bool_default("focused")
+        .expect("TextInput contract must declare a boolean effective default for focused");
     let initial_focus = focused
         .map(crate::generator::engine::expressions::expression)
-        .unwrap_or_else(|| "false".to_owned());
+        .unwrap_or_else(|| focused_default.to_string());
     out.line_at(depth + 1, format_args!("initialFocus = {initial_focus},"));
     let component_ref = component_ref
         .map(crate::generator::engine::expressions::expression)

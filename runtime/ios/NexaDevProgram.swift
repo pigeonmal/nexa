@@ -934,7 +934,7 @@ indirect enum NexaDevExpressionProgram: Sendable {
             else { return nil }
             let closureSlots = [parameters[0]: 0]
             return .map(child(fields["collection"]), 0, closureSlots, child(body))
-        case .thisValue, .localizedText, .interpolation, .pluginEnumConstructor,
+        case .closure, .thisValue, .localizedText, .interpolation, .pluginEnumConstructor,
              .pluginEnumOptionalConstructor, .componentRefCreate,
              .contains, .collectionUtility, .nativeCall, .networkFetch, .networkDownload,
              .pathJoin, .fileExists, .fileReadText, .fileReadBytes, .fileWriteText,

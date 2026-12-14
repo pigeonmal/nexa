@@ -32,7 +32,7 @@ use self::{
     },
     themes::lower_theme,
 };
-use crate::Target;
+use crate::{Target, project::SourceSnippet};
 
 mod components;
 mod context;
@@ -457,9 +457,37 @@ pub fn lower_with_warnings(
     target: Target,
 ) -> Result<(Module, Vec<CompileWarning>, crate::testing::TestSuite), CompileError> {
     let (module, warnings, tests, _) = lower_with_warnings_in_mode(
-        app, target, false, false, None, None, None, None, None, None,
+        app, target, false, false, None, None, None, None, None, None, None,
     )?;
     Ok((module, warnings, tests))
+}
+
+/// Lower a portable entry while retaining declared async functions and their
+/// dependencies so the portable compiler can decide which entries it supports.
+pub(crate) fn lower_with_portable_async_roots(
+    app: ast::App,
+    target: Target,
+) -> Result<Module, CompileError> {
+    let roots = app
+        .functions
+        .iter()
+        .filter(|function| function.is_async)
+        .map(|function| function.name.clone())
+        .collect::<HashSet<_>>();
+    let (module, _, _, _) = lower_with_warnings_in_mode(
+        app,
+        target,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&roots),
+    )?;
+    Ok(module)
 }
 
 pub(super) fn lower_with_project_targets(
@@ -479,6 +507,7 @@ pub(super) fn lower_with_project_targets(
         None,
         None,
         None,
+        None,
     )?;
     Ok((module, warnings, tests))
 }
@@ -489,9 +518,9 @@ pub(crate) fn lower_with_project_targets_and_dev_cache(
     target: Target,
     custom_icons: &nexa_icon_font::IconRegistry,
     cache: &mut DevFunctionLoweringCache,
-    function_sources: &HashMap<String, String>,
-    screen_sources: &HashMap<String, String>,
-    component_sources: &HashMap<String, String>,
+    function_sources: &HashMap<String, SourceSnippet>,
+    screen_sources: &HashMap<String, SourceSnippet>,
+    component_sources: &HashMap<String, SourceSnippet>,
     app_source: Option<&str>,
 ) -> Result<(Module, Vec<CompileWarning>, crate::testing::TestSuite), CompileError> {
     let (module, warnings, tests, _) = lower_with_warnings_in_mode(
@@ -505,6 +534,7 @@ pub(crate) fn lower_with_project_targets_and_dev_cache(
         Some(screen_sources),
         Some(component_sources),
         app_source,
+        None,
     )?;
     Ok((module, warnings, tests))
 }
@@ -534,6 +564,7 @@ pub(super) fn lower_with_project_targets_and_optimization_report(
         None,
         None,
         None,
+        None,
     )?;
     Ok((module, warnings, tests, report.unwrap_or_default()))
 }
@@ -546,10 +577,11 @@ fn lower_with_warnings_in_mode(
     include_optimization_report: bool,
     custom_icons: Option<&nexa_icon_font::IconRegistry>,
     mut dev_function_cache: Option<&mut DevFunctionLoweringCache>,
-    function_sources: Option<&HashMap<String, String>>,
-    screen_sources: Option<&HashMap<String, String>>,
-    component_sources: Option<&HashMap<String, String>>,
+    function_sources: Option<&HashMap<String, SourceSnippet>>,
+    screen_sources: Option<&HashMap<String, SourceSnippet>>,
+    component_sources: Option<&HashMap<String, SourceSnippet>>,
     app_source: Option<&str>,
+    portable_function_roots: Option<&HashSet<String>>,
 ) -> Result<
     (
         Module,
@@ -569,20 +601,19 @@ fn lower_with_warnings_in_mode(
             custom_icons,
         )
     });
-    let program_environment_key = screen_environment.as_ref().map(|screen_key| {
-        let component_sources = component_sources.map(|sources| {
-            let mut declarations = sources.iter().collect::<Vec<_>>();
-            declarations.sort_unstable_by_key(|(name, _)| *name);
-            declarations
-        });
-        let state_initials = app
-            .states
-            .iter()
-            .chain(&app.globals)
-            .map(|state| (state.name.as_str(), format!("{:?}", state.initial)))
-            .collect::<Vec<_>>();
-        format!("{screen_key}\n{component_sources:?}\n{state_initials:?}")
-    });
+    let program_environment_key =
+        screen_environment
+            .as_ref()
+            .map(|screen_key| ProgramEnvironmentKey {
+                screen_environment: screen_key.clone(),
+                component_sources: component_sources.cloned().unwrap_or_default(),
+                state_initials: app
+                    .states
+                    .iter()
+                    .chain(&app.globals)
+                    .map(|state| (state.name.clone(), format!("{:?}", state.initial)))
+                    .collect(),
+            });
     let app_source_file = app.source_file.clone();
     let warnings_started = Instant::now();
     let warnings = if let Some(cache) = dev_function_cache.as_mut() {
@@ -1455,6 +1486,7 @@ fn lower_with_warnings_in_mode(
 
     let mut screens = Vec::with_capacity(app.screens.len());
     let mut unchanged_screen_indices = Vec::new();
+    let mut reusable_folded_screen_names = HashSet::new();
     let mut next_cached_screens = HashMap::with_capacity(app.screens.len());
 
     for (index, screen) in app.screens.into_iter().enumerate() {
@@ -1465,6 +1497,9 @@ fn lower_with_warnings_in_mode(
         {
             for state in &cached.screen.states {
                 all_state_names.insert(state.name.clone());
+            }
+            if cached.folded_body_cached {
+                reusable_folded_screen_names.insert(screen.name.clone());
             }
             cached.screen.id = ScreenId(index);
             unchanged_screen_indices.push(index);
@@ -1665,8 +1700,10 @@ fn lower_with_warnings_in_mode(
             next_cached_screens.insert(
                 screen_name,
                 CachedScreen {
-                    source: source.to_owned(),
+                    source: source.clone(),
                     screen: lowered_screen,
+                    optimization_facts: None,
+                    folded_body_cached: false,
                 },
             );
         }
@@ -1677,6 +1714,7 @@ fn lower_with_warnings_in_mode(
         cache.pure_functions.clone_from(&pure_functions);
         cache.screens = next_cached_screens;
         cache.unchanged_screen_indices = unchanged_screen_indices.clone();
+        cache.reusable_folded_screen_names = reusable_folded_screen_names;
         cache.last_stats.reused_screens = unchanged_screen_indices.len();
         cache.last_stats.lowered_screens = screens.len() - unchanged_screen_indices.len();
     }
@@ -2130,11 +2168,15 @@ fn lower_with_warnings_in_mode(
             on_background,
         )
     };
-    let components = if dev_function_cache.is_some() {
-        components
-    } else {
-        retain_reachable(components, &body, &screens, &widgets)
-    };
+    // Reachability pruning runs in both modes: `components` here is a clone
+    // of the cached program environment's full declaration set, so pruning
+    // the clone does not affect the Dev cache — a later edit that calls a
+    // previously unused component retains it from the cached set. Dev IR
+    // patches component declarations by name, so inserting/removing a pruned
+    // declaration is a normal declaration patch. Skipping this in Dev mode
+    // (as was done for function/state pruning, see `optimize.rs`) made the
+    // canonical IR mode-dependent for unreachable declarations.
+    let components = retain_reachable(components, &body, &screens, &widgets);
     let plugins = app
         .plugins
         .iter()
@@ -2211,6 +2253,7 @@ fn lower_with_warnings_in_mode(
                 "missingField".to_owned(),
                 "invalidValue".to_owned(),
             ],
+            case_payloads: Vec::new(),
         });
     }
     let validation_started = Instant::now();
@@ -2222,15 +2265,23 @@ fn lower_with_warnings_in_mode(
         Some(crate::optimize::optimize_with_report(&mut module))
     } else if let Some(cache) = dev_function_cache.as_mut() {
         let reused_count = cache.unchanged_function_names.len();
-        crate::optimize::optimize_with_cached_function_names(
-            &mut module,
-            &cache.unchanged_function_names,
-            &cache.optimization_facts,
-        );
+        let cached_screen_facts = cache.cached_screen_optimization_facts();
+        let (screen_facts, cache_folded_bodies) =
+            crate::optimize::optimize_with_cached_function_names(
+                &mut module,
+                &cache.unchanged_function_names,
+                &cache.optimization_facts,
+                &cached_screen_facts,
+                &cache.reusable_folded_screen_names,
+            );
+        cache.update_cached_screen_optimization(screen_facts, cache_folded_bodies, &module);
         cache.update_cached_functions(&module);
         if allow_nullable_generic_plugin_reads {
             eprintln!("Nexa semantic optimized function cache: {reused_count} reused");
         }
+        None
+    } else if let Some(roots) = portable_function_roots {
+        crate::optimize::optimize_with_function_roots(&mut module, roots);
         None
     } else {
         crate::optimize::optimize(&mut module);
@@ -2914,6 +2965,8 @@ fn lower_enum_declarations(
                 .iter()
                 .map(|case| case.name.clone())
                 .collect(),
+            // Source `enum` declarations are payload-less.
+            case_payloads: declaration.cases.iter().map(|_| None).collect(),
         });
     }
     Ok(lowered)
@@ -3403,10 +3456,11 @@ pub(crate) struct DevFunctionLoweringCache {
     all_functions: Option<Vec<Function>>,
     optimization_facts: HashMap<String, crate::optimize::FunctionOptimizationFacts>,
     unchanged_function_names: HashSet<String>,
-    cached_function_sources: Option<HashMap<String, String>>,
+    reusable_folded_screen_names: HashSet<String>,
+    cached_function_sources: Option<HashMap<String, SourceSnippet>>,
     screen_environment: Option<String>,
     pure_functions: HashSet<String>,
-    program_environment_key: Option<String>,
+    program_environment_key: Option<ProgramEnvironmentKey>,
     screens: HashMap<String, CachedScreen>,
     unchanged_screen_indices: Vec<usize>,
     cached_warnings: Option<Vec<CompileWarning>>,
@@ -3462,6 +3516,13 @@ struct ProgramEnvironment {
     class_method_declarations: Vec<ast::FunctionDecl>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ProgramEnvironmentKey {
+    screen_environment: String,
+    component_sources: HashMap<String, SourceSnippet>,
+    state_initials: Vec<(String, String)>,
+}
+
 #[derive(Clone, PartialEq)]
 struct FunctionLoweringEnvironment {
     signatures: FunctionSignatures,
@@ -3473,15 +3534,17 @@ struct FunctionLoweringEnvironment {
 }
 
 struct CachedFunction {
-    source: String,
+    source: SourceSnippet,
     dependency_fingerprint: String,
     function: Option<Function>,
 }
 
 #[derive(Clone)]
 struct CachedScreen {
-    source: String,
+    source: SourceSnippet,
     screen: Screen,
+    optimization_facts: Option<crate::optimize::ScreenOptimizationFacts>,
+    folded_body_cached: bool,
 }
 
 impl DevFunctionLoweringCache {
@@ -3502,6 +3565,49 @@ impl DevFunctionLoweringCache {
                 })
                 .collect(),
             unchanged_screen_indices: self.unchanged_screen_indices.clone(),
+        }
+    }
+
+    fn cached_screen_optimization_facts(
+        &self,
+    ) -> HashMap<String, crate::optimize::ScreenOptimizationFacts> {
+        self.screens
+            .iter()
+            .filter_map(|(name, screen)| {
+                screen
+                    .optimization_facts
+                    .as_ref()
+                    .map(|facts| (name.clone(), facts.clone()))
+            })
+            .collect()
+    }
+
+    fn update_cached_screen_optimization(
+        &mut self,
+        facts: HashMap<String, crate::optimize::ScreenOptimizationFacts>,
+        cache_folded_bodies: bool,
+        module: &Module,
+    ) {
+        if !cache_folded_bodies {
+            for screen in self.screens.values_mut() {
+                screen.optimization_facts = None;
+                screen.folded_body_cached = false;
+            }
+            self.reusable_folded_screen_names.clear();
+            return;
+        }
+        for (name, facts) in facts {
+            if let Some(screen) = self.screens.get_mut(&name) {
+                screen.optimization_facts = Some(facts);
+            }
+        }
+        for optimized in &module.screens {
+            if let Some(screen) = self.screens.get_mut(&optimized.name)
+                && !screen.folded_body_cached
+            {
+                screen.screen.body.clone_from(&optimized.body);
+                screen.folded_body_cached = true;
+            }
         }
     }
 
@@ -3694,7 +3800,10 @@ fn lower_functions(
     declarations: Vec<ast::FunctionDecl>,
     context: FunctionLoweringContext<'_>,
     is_warm_decl: bool,
-    mut dev_cache: Option<(&mut DevFunctionLoweringCache, &HashMap<String, String>)>,
+    mut dev_cache: Option<(
+        &mut DevFunctionLoweringCache,
+        &HashMap<String, SourceSnippet>,
+    )>,
 ) -> Result<Vec<Function>, CompileError> {
     if is_warm_decl
         && let Some((cache, sources)) = &mut dev_cache
@@ -3742,11 +3851,11 @@ fn lower_functions(
             let source = sources
                 .get(&name)
                 .cloned()
-                .unwrap_or_else(|| format!("{declaration:?}"));
+                .unwrap_or_else(|| SourceSnippet::owned(format!("{declaration:?}")));
             let dependency_fingerprint =
                 dependency_index.as_ref().map_or_else(String::new, |index| {
                     function_dependency_fingerprint(
-                        &source,
+                        source.as_str(),
                         index,
                         context.allow_nullable_generic_plugin_reads,
                     )

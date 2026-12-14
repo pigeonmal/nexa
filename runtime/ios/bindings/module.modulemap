@@ -1,0 +1,6 @@
+module NexaRuntimeFFI {
+    // OTA declarations in this header are visible only when the host passes
+    // -DNEXA_ENABLE_OTA_STORE to Clang's C importer.
+    header "../../../crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h"
+    export *
+}

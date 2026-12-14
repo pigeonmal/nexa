@@ -2,7 +2,7 @@ use nexa_codegen::SourceWriter;
 use nexa_codegen::names::state_name;
 use nexa_ir::{
     Action, BoolExpression, Expr, FastListMove, FastListRefresh, FastListSwipeActions,
-    FastListSwipeEdge, ListAxis, ListPlan, Module, Node, NodeKind, NumberExpression,
+    FastListSwipeEdge, ListAxis, ListPlan, Module, Node, NumberExpression,
 };
 
 use crate::generator::{
@@ -103,6 +103,8 @@ pub(crate) fn render_virtualized_list(
     depth: usize,
     out: &mut SourceWriter,
 ) {
+    let strategy = nexa_ir::ui_semantics::fast_list_strategy(plan, false)
+        .expect("FastList plan strategy must come from its shared component contract");
     match plan {
         ListPlan::Sections {
             collection,
@@ -132,6 +134,7 @@ pub(crate) fn render_virtualized_list(
                     refresh: common.refresh.as_ref(),
                     component_ref: common.component_ref.as_ref(),
                 },
+                strategy.swift_aot,
                 &RenderScope { module, features },
                 depth,
                 out,
@@ -364,6 +367,7 @@ fn row_references_binding(children: &[Node], binding: &str) -> bool {
 
 fn render_sectioned_list(
     pieces: SectionedPieces<'_>,
+    list_primitive: &str,
     scope: &RenderScope<'_>,
     depth: usize,
     out: &mut SourceWriter,
@@ -584,9 +588,11 @@ fn render_sectioned_list(
     }
     indent(out, depth);
     if section_header.is_some() {
-        out.push_str("NexaFastSectionedListPrimitive(\n");
+        out.push_str(list_primitive);
+        out.push_str("(\n");
     } else {
-        out.push_str("NexaFastSectionedListPrimitive<_, EmptyView>(\n");
+        out.push_str(list_primitive);
+        out.push_str("<_, EmptyView>(\n");
     }
     out.line_at(depth + 1, format_args!("sectionCount: {collection}.count,"));
     out.line_at(
@@ -750,9 +756,8 @@ fn list_constructor(config: ListConstructorConfig<'_>) -> String {
     let component_ref_argument = component_ref
         .map(|reference| format!(", componentRef: {}", expression(reference)))
         .unwrap_or_default();
-    let vertical_primitive = nexa_ir::ui_semantics::component_contract(NodeKind::FastList)
-        .swift_primitive
-        .expect("FastList primitive must come from its shared component contract");
+    let strategy = nexa_ir::ui_semantics::fast_list_axis_strategy(axis)
+        .expect("FastList axis strategy must come from its shared component contract");
     match axis {
         ListAxis::Vertical => {
             let reverse = if reverse_layout {
@@ -762,22 +767,26 @@ fn list_constructor(config: ListConstructorConfig<'_>) -> String {
             };
             let page_snap = if page_snap { ", pageSnap: true" } else { "" };
             format!(
-                "{vertical_primitive}(rowCount: {row_count}, rowHeight: {extent}{spacing_argument}, showDividers: {show_dividers}{scrollbar_arguments}{scroll_enabled_argument}{key}{reverse}{page_snap}{component_ref_argument})"
+                "{}(rowCount: {row_count}, rowHeight: {extent}{spacing_argument}, showDividers: {show_dividers}{scrollbar_arguments}{scroll_enabled_argument}{key}{reverse}{page_snap}{component_ref_argument})",
+                strategy.swift_aot
             )
         }
         ListAxis::Horizontal => {
             format!(
-                "NexaFastHorizontalListPrimitive(rowCount: {row_count}, itemExtent: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument})"
+                "{}(rowCount: {row_count}, itemExtent: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument})",
+                strategy.swift_aot
             )
         }
         ListAxis::Grid { columns } => {
             format!(
-                "NexaFastGridListPrimitive(rowCount: {row_count}, columns: {columns}, itemHeight: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument})"
+                "{}(rowCount: {row_count}, columns: {columns}, itemHeight: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument})",
+                strategy.swift_aot
             )
         }
         ListAxis::AutoGrid { min_cell_width } => {
             format!(
-                "NexaFastGridListPrimitive(rowCount: {row_count}, columns: 1, minCellWidth: {min_cell_width}, itemHeight: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument})"
+                "{}(rowCount: {row_count}, columns: 1, minCellWidth: {min_cell_width}, itemHeight: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument})",
+                strategy.swift_aot
             )
         }
         ListAxis::Masonry { columns } => {
@@ -788,7 +797,8 @@ fn list_constructor(config: ListConstructorConfig<'_>) -> String {
                 )
             });
             format!(
-                "NexaFastGridListPrimitive(rowCount: {row_count}, columns: {columns}, itemHeight: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument}{reorder_arguments}, masonry: true)"
+                "{}(rowCount: {row_count}, columns: {columns}, itemHeight: {extent}{spacing_argument}{scrollbar_arguments}{scroll_enabled_argument}{key}{component_ref_argument}{reorder_arguments}, masonry: true)",
+                strategy.swift_aot
             )
         }
     }

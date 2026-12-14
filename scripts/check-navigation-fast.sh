@@ -4,11 +4,11 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/nexa-verification-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}"
 
-cargo test -p nexa-compiler --test navigation_semantics --test action_parity_gate
-cargo test -p nexa-backend-kotlin renders_bounded_pop_and_graph_safe_root_reset_commands
-cargo test -p nexa-cli --lib dev_android_projects_ship_runtime_logic_with_its_jvm_tests
+python3 "$repo_root/scripts/cargo-safe.py" test -p nexa-compiler --test navigation_semantics --test action_parity_gate
+python3 "$repo_root/scripts/cargo-safe.py" test -p nexa-backend-kotlin renders_bounded_pop_and_graph_safe_root_reset_commands
+python3 "$repo_root/scripts/cargo-safe.py" test -p nexa-cli --lib dev_android_projects_ship_runtime_logic_with_its_jvm_tests
 
 if [[ -n "${NEXA_ANDROID_TEST_PROJECT:-}" ]]; then
   android_project="$NEXA_ANDROID_TEST_PROJECT"
