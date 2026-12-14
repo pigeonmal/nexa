@@ -170,9 +170,12 @@ fn ios_screen_scoped_hot_reload_renders_the_latest_screen_body() {
     assert!(node_list.contains("store.revisionObserver(for: stateScope)"));
 
     let screen_renderer = swift
-        .split_once("private func renderScreen(")
+        .split_once("private struct NexaDevScreenContentView: View {")
         .expect("find iOS screen renderer")
-        .1;
+        .1
+        .split_once("private struct NexaDevScreenEdgeStepModifier")
+        .expect("find the end of the iOS screen renderer")
+        .0;
     assert!(screen_renderer.contains("screenName: name"));
     assert!(state.contains("invalidateScreenScopes(named: name)"));
     assert!(state.contains("screenDeclarationsByName[name]"));
@@ -364,32 +367,62 @@ fn scroll_view_dev_runtime_preserves_viewport_dimensions_and_typed_controls() {
         "NexaScrollViewPrimitive(",
         "hideHorizontalScrollbar: fields[NexaDevKeys.hideHorizontalScrollbar] as? Bool ?? true",
         "hideVerticalScrollbar: fields[NexaDevKeys.hideVerticalScrollbar] as? Bool ?? true",
-        "nexaDevDimension(style[\"width\"], store: store, locals: locals, scope: scope)",
-        "NexaParentRelativeDimensionModifier",
+        "NexaDevSizeModifier(style: style, store: store, locals: locals, scope: scope, frameAlignment: .topLeading)",
         "NexaScrollContent",
-        "return applyViewSurfaceAndEffects(scrollView, style: style, locals: locals, scope: scope)",
+        "NexaDevSurfaceModifier(style: style, store: store, locals: locals, scope: scope)",
     ] {
         assert!(
             swift_scroll.contains(marker),
             "iOS ScrollView is missing {marker}"
         );
     }
+    // The size modifier keeps parent-relative dimensions for ScrollView styles.
+    let swift_size = section(
+        &swift_renderer,
+        "private struct NexaDevSizeModifier: ViewModifier {",
+        "private struct NexaDevOpacityStepModifier",
+    );
+    assert!(
+        swift_size.contains(
+            "nexaDevDimension(style[\"width\"], store: store, locals: locals, scope: scope)"
+        ),
+        "iOS size modifier must resolve fixed and parent-relative width dimensions"
+    );
+    assert!(
+        swift_size.contains("NexaDevParentRelativeStepModifier("),
+        "iOS size modifier must apply parent-relative dimensions"
+    );
     let swift_surface = section(
         &swift_renderer,
-        "private func applyViewSurfaceAndEffects(",
-        "private func applyViewStyle(",
+        "private struct NexaDevSurfaceModifier: ViewModifier {",
+        "private struct NexaDevGeneralStyleModifier",
     );
     for marker in [
-        "UnevenRoundedRectangle",
-        "styled.overlay(shape.stroke(border, lineWidth: borderWidth))",
-        "styled.scaleEffect",
-        "styled.nexaDevGlass",
+        "NexaDevCornerClipStepModifier(",
+        "NexaDevBorderOverlayStepModifier(",
+        "NexaDevEffectsModifier(style: style, store: store, locals: locals, scope: scope)",
     ] {
         assert!(
             swift_surface.contains(marker),
             "iOS surface styling is missing {marker}"
         );
     }
+    let swift_border = section(
+        &swift_renderer,
+        "private struct NexaDevBorderOverlayStepModifier: ViewModifier {",
+        "private struct NexaDevImageFillStepModifier",
+    );
+    assert!(swift_border.contains("UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii("));
+    assert!(swift_border.contains("content.overlay(shape.stroke(border, lineWidth: borderWidth))"));
+    let swift_effects = section(
+        &swift_renderer,
+        "private struct NexaDevEffectsModifier: ViewModifier {",
+        "private struct NexaDevSurfaceModifier",
+    );
+    assert!(swift_effects.contains("NexaDevScaleStepModifier(scaleX: scaleX, scaleY: scaleY)"));
+    assert!(swift_effects.contains("NexaDevGlassStepModifier(tint: glassTint, shape: glassShape)"));
+    assert!(swift_renderer.contains("content.scaleEffect(x: scaleX ?? 1, y: scaleY)"));
+    assert!(swift_renderer.contains("content.nexaDevGlass(tint: tint, shape: shape)"));
     assert!(swift_scroll_helper.contains("attachedAxis != axis"));
     assert!(swift_scroll_helper.contains("attachedReference !== reference"));
     for marker in [
@@ -1851,27 +1884,43 @@ fn ios_dev_runtime_keeps_fixed_dimensions_outside_flexible_bounds() {
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
-    let layout = renderer
-        .split_once("private func applyViewSize(")
+    let size_styles = renderer
+        .split_once("private struct NexaDevSizeModifier: ViewModifier {")
         .expect("find iOS style helper")
-        .1;
-    let size_styles = layout
-        .split_once("let widthDimension = nexaDevDimension(style[\"width\"], store: store, locals: locals, scope: scope)")
-        .expect("find iOS style sizing")
         .1
-        .split_once("private func applyViewSurfaceAndEffects(")
+        .split_once("private struct NexaDevOpacityStepModifier")
         .expect("find end of iOS style sizing")
         .0;
     let bounds = size_styles
-        .find("if minWidth != nil || maxWidth != nil")
+        .find("NexaDevMinMaxFrameStepModifier(")
         .expect("apply flexible bounds");
     let fixed = size_styles
-        .find("if let width, let height")
+        .find("NexaDevFixedFrameStepModifier(")
         .expect("apply explicit dimensions");
     assert!(bounds < fixed, "SwiftUI fixed dimensions must wrap bounds");
     assert!(size_styles.contains("alignment: frameAlignment"));
-    assert!(size_styles.contains("if maxHeight != nil"));
-    assert!(size_styles.contains("styled.clipped()"));
+    assert!(size_styles.contains("NexaDevClippedStepModifier(enabled: maxHeight != nil)"));
+    let flexible_bounds = renderer
+        .split_once("private struct NexaDevMinMaxFrameStepModifier: ViewModifier {")
+        .expect("find flexible bounds helper")
+        .1
+        .split_once("private struct NexaDevFixedFrameStepModifier")
+        .expect("find end of flexible bounds helper")
+        .0;
+    assert!(
+        flexible_bounds.contains(
+            "if minWidth != nil || maxWidth != nil || minHeight != nil || maxHeight != nil"
+        )
+    );
+    assert!(flexible_bounds.contains("alignment: alignment"));
+    let clipped = renderer
+        .split_once("private struct NexaDevClippedStepModifier: ViewModifier {")
+        .expect("find clipped helper")
+        .1
+        .split_once("private struct NexaDevParentRelativeStepModifier")
+        .expect("find end of clipped helper")
+        .0;
+    assert!(clipped.contains("if enabled { content.clipped() } else { content }"));
 }
 
 #[test]
@@ -1881,23 +1930,26 @@ fn ios_dev_runtime_keeps_bottom_sheets_out_of_layout_spacing() {
         .expect("read iOS DevRuntime renderer");
     let layout = section(
         &renderer,
-        "private func renderNodeContent(",
-        "case \"ContentUnavailable\":",
+        "let toolbarNodes = children.compactMap",
+        "case .contentUnavailable:",
     );
 
     assert!(layout.contains("let bottomSheetNodes = children.filter"));
     assert!(layout.contains(
         "node.keys.first != NexaDevNodeKind.toolbar && node.keys.first != NexaDevNodeKind.bottomSheet"
     ));
+    let background = layout
+        .find(".background {")
+        .expect("attach sheet presenters outside spaced content");
     let sheet_background = layout
         .find("if !bottomSheetNodes.isEmpty")
-        .expect("attach sheet presenters outside spaced content");
+        .expect("render bottom sheets from the background attachment");
     let toolbar = layout
         .find("if !toolbarNodes.isEmpty")
         .expect("preserve toolbar attachment");
+    assert!(background < sheet_background);
     assert!(sheet_background < toolbar);
-    assert!(layout[sheet_background..toolbar].contains("styled.background {"));
-    assert!(layout[sheet_background..toolbar].contains("renderNode(bottomSheetNodes[index]"));
+    assert!(layout[sheet_background..toolbar].contains("renderChild(bottomSheetNodes[index]"));
 }
 
 #[test]
@@ -2114,18 +2166,24 @@ fn ios_dev_runtime_inherits_column_text_alignment_when_unset() {
     let (root, _) = fixture();
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
-    let text = section(&renderer, "case \"Text\":", "case \"TextInput\":");
+    let node_renderer = renderer
+        .find("private func renderNode(")
+        .expect("find iOS DevRuntime node renderer");
+    let text = section(&renderer[node_renderer..], "case .text:", "case .spacer:");
 
     assert!(renderer.contains("let columnTextAlignment: TextAlignment"));
     assert!(renderer.contains("textAlignment: columnTextAlignment"));
     assert!(renderer.contains(
         "NexaColumnPrimitive(alignment: .center, textAlignment: .center, spacing: 0) {\n                ForEach(activeNodes.indices"
     ));
-    assert!(renderer.contains("private func renderScreen("));
+    assert!(renderer.contains("private struct NexaDevScreenContentView: View {"));
     let screen_renderer = renderer
-        .split_once("private func renderScreen(")
+        .split_once("private struct NexaDevScreenContentView: View {")
         .expect("find per-screen renderer")
-        .1;
+        .1
+        .split_once("private struct NexaDevScreenEdgeStepModifier")
+        .expect("find the end of the per-screen renderer")
+        .0;
     assert!(screen_renderer.contains("let screenContent = NexaDevNodeList("));
     assert!(!screen_renderer.contains("nexaDevScreenNeedsIntrinsicHeight"));
     assert!(
@@ -2233,9 +2291,21 @@ fn ios_dev_app_bottom_bar_pages_match_aot_top_leading_alignment() {
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
     let tabs = section(&renderer, "case \"AppBottomBar\":", "case \"PagePager\":");
-
     assert!(
-        tabs.contains("tabContent.frame(\n                    maxWidth: .infinity,\n                    maxHeight: .infinity,\n                    alignment: .topLeading\n                )"),
+        tabs.contains("NexaDevTabPageView("),
+        "DevRuntime tabs must render through the shared tab page view"
+    );
+    assert!(
+        tabs.contains("tabPage(index)"),
+        "DevRuntime tabs must use the shared tab page builder"
+    );
+    let tab_page = section(
+        &renderer,
+        "private struct NexaDevTabPageView: View {",
+        "private struct NexaDevPressableContextMenuStepModifier",
+    );
+    assert!(
+        tab_page.contains(".frame(\n                maxWidth: .infinity,\n                maxHeight: .infinity,\n                alignment: .topLeading\n            )"),
         "DevRuntime tab content must fill and align top-leading like AOT tab helpers"
     );
 }
@@ -3816,13 +3886,18 @@ fn ios_dev_scaled_text_preserves_intrinsic_width_before_transform() {
         .expect("find iOS DevRuntime node renderer");
     let text = section(&swift[node_renderer..], "case .text:", "case .spacer:");
     let intrinsic_width = text
-        .find("fixedSize(horizontal: true, vertical: false)")
+        .find("NexaDevTextFixedSizeStepModifier(enabled: scaleXValue != nil)")
         .expect("scaled iOS DevRuntime Text keeps its ideal width");
     let scale = text
-        .find("scaleEffect(x: scaleXValue ?? 1, y: scaleYValue)")
+        .find("NexaDevEffectsModifier(style: style, store: store, locals: locals, scope: scope)")
         .expect("iOS DevRuntime applies the visual scale");
 
     assert!(intrinsic_width < scale, "{text}");
+    assert!(swift.contains(
+        "if enabled { content.fixedSize(horizontal: true, vertical: false) } else { content }"
+    ));
+    assert!(swift.contains("NexaDevScaleStepModifier(scaleX: scaleX, scaleY: scaleY)"));
+    assert!(swift.contains("content.scaleEffect(x: scaleX ?? 1, y: scaleY)"));
 }
 
 #[test]
@@ -4309,7 +4384,7 @@ fn pressable_long_press_duration_is_consumed_by_both_dev_renderers() {
     let kotlin = fs::read_to_string(root.join("../../runtime/android/NexaDevRenderer.kt"))
         .expect("read Android renderer");
 
-    assert!(swift.contains("let durationMs = nexaDevIntProperty(fields[NexaDevKeys.longPressDurationMs], store: store, locals: locals, scope: scope)"));
+    assert!(swift.contains("let longPressMinimumDuration: Double = hasLongPress\n                ? Double(max(1, nexaDevIntProperty(fields[NexaDevKeys.longPressDurationMs], store: store, locals: locals, scope: scope) ?? 500)) / 1000.0"));
     assert!(swift.contains("LongPressGesture(minimumDuration: longPressMinimumDuration)"));
     assert!(kotlin.contains("NexaDevKeys.LONG_PRESS_DURATION_MS"));
     assert!(kotlin.contains("override val longPressTimeoutMillis: Long = longPressDurationMs"));
@@ -4391,8 +4466,24 @@ fn ios_dev_runtime_animates_measured_layout_size_without_fading_children() {
         animated_layout
             .contains("subview.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)")
     );
-    assert!(swift.contains("rendered.transition(.identity)"));
-    assert!(swift.contains("NexaDevAnimateContentSizeModifier(animation: value)"));
+    assert!(
+        swift.contains(
+            "renderContent(condition, locals)\n                        .transition(.identity)"
+        ),
+        "conditional children without a transition must not fade"
+    );
+    assert!(
+        swift.contains(
+            "renderContent(value, locals)\n                        .transition(.identity)"
+        ),
+        "when branches without a transition must not fade"
+    );
+    assert!(
+        !modifier.contains(".transition("),
+        "measured size animation must not apply a view transition that fades children"
+    );
+    assert!(swift.contains("NexaDevAnimateContentSizeModifier(animation: animation)"));
+    assert!(swift.contains("NexaDevAnimateContentSizeStepModifier(animation: animationValue)"));
     let node_list_start = swift
         .find("struct NexaDevNodeList: View")
         .expect("iOS DevRuntime should define the shared node list renderer");
@@ -4482,10 +4573,12 @@ fn conditional_view_transitions_are_consumed_by_both_dev_renderers() {
 
     assert!(swift.contains("private func nexaDevTransition(_ raw: Any?) -> AnyTransition?"));
     assert!(swift.contains("nexaDevAnimation(fields[\"transition_animation\"]) ?? .default"));
-    assert!(
-        swift.contains("rendered.transition(transition).animation(animation, value: condition)")
-    );
-    assert!(swift.contains("rendered.transition(transition).animation(animation, value: value)"));
+    assert!(swift.contains(
+        "renderContent(condition, locals)\n                            .transition(transition)\n                            .animation(animation, value: condition)"
+    ));
+    assert!(swift.contains(
+        "renderContent(value, locals)\n                            .transition(transition)\n                            .animation(animation, value: value)"
+    ));
     for transition in [
         "Fade",
         "SlideFromBottom",
@@ -6374,11 +6467,19 @@ fn navigation_result_waiters_are_bound_to_the_popped_entry() {
 fn ios_dev_toolbar_items_observe_their_screen_state_scope() {
     let renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
     let toolbar_item = renderer
-        .split_once("private func renderToolbarItem(")
+        .split_once("private func toolbarItem(")
         .expect("find the scoped toolbar renderer")
         .1
-        .split_once("private func renderNodeContent(")
+        .split_once("private func applyViewSize<")
         .expect("find the end of the scoped toolbar renderer")
+        .0;
+
+    let dynamic_node = renderer
+        .split_once("private struct NexaDevDynamicNode: View {")
+        .expect("find the dynamic node renderer")
+        .1
+        .split_once("private func nodeContent(")
+        .expect("find the end of the dynamic node renderer")
         .0;
 
     let toolbar_revision = renderer
@@ -6389,35 +6490,51 @@ fn ios_dev_toolbar_items_observe_their_screen_state_scope() {
         .expect("find the end of the toolbar-specific revision boundary")
         .0;
 
-    assert!(toolbar_item.contains("store.revisionObserver(for: scope)"));
-    assert!(toolbar_item.contains("NexaDevToolbarRevisionView"));
     assert!(
-        toolbar_item
-            .contains("renderNode(rawNode, locals: locals, scope: scope, identity: identity)")
+        dynamic_node
+            .contains("NexaDevToolbarRevisionView(revision: store.revisionObserver(for: scope))")
     );
+    assert!(toolbar_item.contains("NexaDevDynamicNode("));
+    assert!(toolbar_item.contains("isToolbarItem: true"));
+    assert!(toolbar_item.contains("scope: scope"));
     assert!(toolbar_revision.contains("content().id(revision.revision)"));
-    assert!(renderer.contains(
-        "renderToolbarItem(children[itemIndex], locals: screenBindings, scope: effectiveScope"
-    ));
+    assert!(
+        renderer.contains("toolbarItem(children[index], locals: locals, scope: scope, identity:")
+    );
 }
 
 #[test]
 fn ios_dev_navigation_title_tint_reaches_title_and_subtitle() {
     let renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
     let screen_renderer = renderer
-        .split_once("private func renderScreen(")
-        .expect("find the iOS DevRuntime screen renderer")
+        .split_once("private func titledContent<ScreenContent: View>(")
+        .expect("find the iOS DevRuntime screen title renderer")
         .1
-        .split_once("\n    }\n}\n\n@MainActor\nfunc playNexaHaptic")
-        .expect("find the end of the screen renderer")
+        .split_once("private func performRouteLifecycle(")
+        .expect("find the end of the screen title renderer")
         .0;
 
     assert!(screen_renderer.contains("let titleTint = color(\"tint\")"));
-    assert!(screen_renderer.contains(".foregroundStyle(titleTint ?? Color.primary)"));
-    assert!(
-        screen_renderer.contains(".foregroundStyle(titleTint?.opacity(0.72) ?? Color.secondary)")
-    );
-    assert!(screen_renderer.contains("titled.tint(tint)"));
+    assert!(screen_renderer.contains("tint: titleTint"));
+
+    let principal = renderer
+        .split_once("private struct NexaDevScreenPrincipalStepModifier: ViewModifier {")
+        .expect("find the principal title modifier")
+        .1
+        .split_once("private struct NexaDevScreenSearchTintStepModifier")
+        .expect("find the end of the principal title modifier")
+        .0;
+    assert!(principal.contains(".foregroundStyle(tint ?? Color.primary)"));
+    assert!(principal.contains(".foregroundStyle(tint?.opacity(0.72) ?? Color.secondary)"));
+
+    let tint = renderer
+        .split_once("private struct NexaDevScreenTintStepModifier: ViewModifier {")
+        .expect("find the navigation tint modifier")
+        .1
+        .split_once("private struct NexaDevScreenToolbarsStepModifier")
+        .expect("find the end of the navigation tint modifier")
+        .0;
+    assert!(tint.contains("content.tint(tint)"));
 }
 
 #[test]
@@ -6447,7 +6564,9 @@ fn ios_dev_layout_uses_uniform_shapes_for_uniform_corner_radii() {
     let renderer = fs::read_to_string(root.join("../../runtime/ios/NexaDevRenderer.swift"))
         .expect("read iOS DevRuntime renderer");
 
-    assert!(renderer.contains("let shape = RoundedRectangle(cornerRadius: cornerRadius)"));
+    assert!(renderer.contains(
+        "} else if hasCornerRadius {\n            content.clipShape(RoundedRectangle(cornerRadius: cornerRadius))"
+    ));
     assert!(
         renderer.contains("let shape = UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(")
     );

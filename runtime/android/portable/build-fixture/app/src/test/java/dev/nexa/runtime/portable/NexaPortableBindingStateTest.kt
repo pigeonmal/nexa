@@ -3,6 +3,7 @@ package dev.nexa.runtime.portable
 import androidx.compose.runtime.snapshots.Snapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -85,6 +86,50 @@ class NexaPortableBindingStateTest {
         assertEquals(NexaPortableValue.IntValue(2), first.value)
         assertSame(second, bindings.boxForIdentity(entries[1].identity))
         assertEquals(NexaPortableValue.StringValue("stable"), second.value)
+    }
+
+    @Test
+    fun changedTypeFingerprintResetsTheSlotAndStopsOldExtraction() {
+        val entry = stateEntry(5u, NexaPortableValue.IntValue(1))
+        val bindings = NexaPortableBindingState()
+        bindings.replaceAll(emptyList(), listOf(entry))
+        val box = bindings.boxForIdentity(entry.identity)!!
+
+        val retyped = entry.copy(
+            typeFingerprint = ByteArray(32) { 4 },
+            value = NexaPortableValue.StringValue("reset"),
+        )
+        bindings.replaceAll(emptyList(), listOf(retyped))
+
+        // Observation continuity is kept, but the slot value is the policy
+        // reset value and the old type fingerprint no longer resolves.
+        assertSame(box, bindings.boxForIdentity(entry.identity))
+        assertEquals(NexaPortableValue.StringValue("reset"), box.value)
+        assertNull(bindings.stateEntry(5u, 2u, ByteArray(32) { 3 }, null))
+        assertEquals(
+            NexaPortableValue.StringValue("reset"),
+            bindings.stateEntry(5u, 2u, ByteArray(32) { 4 }, null),
+        )
+    }
+
+    @Test
+    fun adoptionKeepsOnlyUnchangedIdentityBoxes() {
+        val entries = listOf(
+            stateEntry(5u, NexaPortableValue.IntValue(1)),
+            stateEntry(6u, NexaPortableValue.StringValue("stable")),
+        )
+        val old = NexaPortableBindingState()
+        old.replaceAll(emptyList(), entries)
+        val oldBoxes = entries.map { old.boxForIdentity(it.identity)!! }
+
+        val changed = entries[0].copy(value = NexaPortableValue.IntValue(2))
+        val next = NexaPortableBindingState()
+        next.replaceAll(emptyList(), listOf(changed, entries[1]), adoptFrom = old)
+
+        assertNotSame("a changed entry must not reuse the old observed box", oldBoxes[0], next.boxForIdentity(entries[0].identity))
+        assertSame("an unchanged entry keeps its observed box", oldBoxes[1], next.boxForIdentity(entries[1].identity))
+        assertEquals(NexaPortableValue.IntValue(2), next.valueForIdentity(entries[0].identity))
+        assertEquals("adoption never mutates the retained last-known-good boxes", NexaPortableValue.IntValue(1), old.valueForIdentity(entries[0].identity))
     }
 
     @Test

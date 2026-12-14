@@ -91,9 +91,38 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
     fun replaceAll(
         updates: List<NexaPortableUpdate>,
         stateEntries: List<NexaVmStateEntry> = emptyList(),
+        adoptFrom: NexaPortableBindingState? = null,
     ) {
         Snapshot.withMutableSnapshot {
+            if (adoptFrom != null) adoptUnchangedInSnapshot(adoptFrom, stateEntries)
             replaceAllInSnapshot(updates, stateEntries)
+        }
+    }
+
+    /**
+     * Carries boxes from the previous generation's projection when the complete
+     * entry (identity, type fingerprint, value) is unchanged. A live delta then
+     * leaves unchanged Compose readers observing the exact same box, so native
+     * focus and scroll state is not invalidated by the session swap. The source
+     * boxes are only read, never mutated, so the retained last-known-good
+     * projection stays intact.
+     */
+    private fun adoptUnchangedInSnapshot(
+        previous: NexaPortableBindingState,
+        stateEntries: List<NexaVmStateEntry>,
+    ) {
+        val incoming = LinkedHashMap<NexaVmStateIdentity, NexaVmStateEntry>()
+        stateEntries.forEach { entry ->
+            if (!incoming.containsKey(entry.identity)) incoming[entry.identity] = entry
+        }
+        incoming.forEach { (identity, entry) ->
+            val box = previous.valuesByIdentity[identity] ?: return@forEach
+            if (box.value == entry.value &&
+                previous.fingerprintsByIdentity[identity]?.contentEquals(entry.typeFingerprint) == true
+            ) {
+                valuesByIdentity[identity] = box
+                fingerprintsByIdentity[identity] = entry.typeFingerprint
+            }
         }
     }
 

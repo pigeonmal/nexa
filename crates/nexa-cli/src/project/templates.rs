@@ -781,6 +781,9 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
     let packages = merge_swift_packages(plugins)?;
     let frameworks = merge_ios_frameworks(plugins);
     let linker_flags = merge_ios_linker_flags(plugins);
+    // Development and OTA hosts share the configured iOS floor (16.0) and
+    // the same Combine-based portable observation pipeline; no dev-only
+    // deployment-target bump.
     let minimum_version = minimum_ios_version(&config.ios_min_version, plugins)?;
     let widget_minimum_version = if has_configurable_widget
         && minimum_version
@@ -2375,6 +2378,7 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
         ));
     }
     let cpp_native_build = if ota_runtime
+        || dev_runtime
         || plugins.iter().any(super::plugins::plugin_has_cpp_sources)
     {
         "\n    androidResources { noCompress += listOf(\"tflite\", \"lite\") }\n    externalNativeBuild { cmake { path = file(\"src/main/cpp/CMakeLists.txt\"); version = \"3.22.1\" } }"
@@ -2494,14 +2498,14 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
         .as_deref()
         .map(crate::config::android_abis_for_arches)
         .transpose()?;
-    let abi_filters = if ota_runtime {
+    let abi_filters = if ota_runtime || dev_runtime {
         let abis = configured_abis.unwrap_or_else(|| vec!["arm64-v8a", "x86_64"]);
         if abis
             .iter()
             .any(|abi| !matches!(*abi, "arm64-v8a" | "x86_64"))
         {
             return Err(
-                "OTA runtime currently supports Android arm64-v8a and x86_64 ABIs; update android.arch in nexa.config.nx".to_owned(),
+                "the Nexa portable runtime currently supports Android arm64-v8a and x86_64 ABIs; update android.arch in nexa.config.nx".to_owned(),
             );
         }
         Some(abis)
@@ -2526,7 +2530,7 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
         .unwrap_or_default();
     Ok(format!(
         "plugins {{\n    id(\"com.android.application\")\n    id(\"org.jetbrains.kotlin.plugin.compose\")\n}}\n\nandroid {{\n    namespace = \"{package}\"\n    compileSdk = {android_compile_sdk}\n    {}defaultConfig {{ applicationId = \"{}\"; minSdk = {minimum_sdk}; targetSdk = {}; versionCode = {}; versionName = \"{}\"{ndk_config}{manifest_placeholders} }}\n    buildFeatures {{ compose = true }}{cpp_native_build}{test_options}\n    signingConfigs {{\n        create(\"nexaRelease\") {{\n            val keystorePath = System.getenv(\"NEXA_ANDROID_KEYSTORE\")\n            if (!keystorePath.isNullOrBlank()) {{\n                storeFile = file(keystorePath)\n                storePassword = System.getenv(\"NEXA_ANDROID_STORE_PASSWORD\")\n                keyAlias = System.getenv(\"NEXA_ANDROID_KEY_ALIAS\")\n                keyPassword = System.getenv(\"NEXA_ANDROID_KEY_PASSWORD\")\n            }}\n        }}\n    }}\n    compileOptions {{ sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }}\n    buildTypes {{\n        release {{\n            signingConfig = signingConfigs.getByName(\"nexaRelease\")\n            isMinifyEnabled = true\n            isShrinkResources = true\n            proguardFiles(\n                getDefaultProguardFile(\"proguard-android-optimize.txt\"),\n                \"proguard-rules.pro\"\n            )\n        }}\n    }}\n}}\n\nkotlin {{\n    compilerOptions {{\n        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n    }}\n}}\n\ndependencyLocking {{\n    lockAllConfigurations()\n}}\n\ndependencies {{\n{dependencies}}}\n",
-        if ota_runtime {
+        if ota_runtime || dev_runtime {
             "    ndkVersion = \"28.2.13676358\"\n"
         } else {
             ""

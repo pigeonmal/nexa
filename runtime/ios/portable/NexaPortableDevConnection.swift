@@ -1,7 +1,30 @@
+import Combine
 import Foundation
-import Observation
 
 private let nexaPortableDevProgramDeltaFormat = "program_delta_v1"
+
+/// Why the portable transport stopped and the host should select the Dev IR
+/// runtime instead. The portable root is the default; this is the explicit,
+/// diagnostic-carrying fallback path, never a silent downgrade.
+enum NexaPortableDevFallbackReason: Equatable {
+    /// The server answered Hello without selecting `program_delta_v1`.
+    case notNegotiated
+    /// The server asked for a rebuild before a portable baseline mounted.
+    case serverRequestedRebuild(String)
+    /// The NXPF baseline was rejected and no portable program was mounted.
+    case programUnsupported(String)
+
+    var message: String {
+        switch self {
+        case .notNegotiated:
+            "The Nexa development server did not negotiate program_delta_v1. Using the Dev IR runtime."
+        case let .serverRequestedRebuild(reason):
+            "The portable runtime could not attach: \(reason) Using the Dev IR runtime."
+        case let .programUnsupported(reason):
+            "This program is not supported by the portable runtime: \(reason) Using the Dev IR runtime."
+        }
+    }
+}
 
 enum NexaPortableDevSocketMessage: Sendable {
     case string(String)
@@ -57,11 +80,15 @@ private final class NexaURLSessionPortableDevSocket: NexaPortableDevSocket {
 
 /// Authenticated typed-program development transport. A host should use this
 /// connection only after its portable runtime and native renderer are present.
+/// Observation is Combine, matching the OTA portable session, so the
+/// development host keeps the iOS 16 floor shared with OTA hosts.
 @MainActor
-@Observable
-final class NexaPortableDevConnection {
+final class NexaPortableDevConnection: ObservableObject {
     let receiver = NexaPortableDevProgramReceiver()
-    private(set) var statusMessage = "Connecting to Nexa…"
+    @Published private(set) var statusMessage = "Connecting to Nexa…"
+    /// Set when the host should render the Dev IR runtime instead. Once set,
+    /// the portable socket loop stops and does not reconnect.
+    @Published private(set) var fallbackReason: NexaPortableDevFallbackReason?
 
     private let serverURL: String
     private let sessionToken: String
@@ -89,7 +116,7 @@ final class NexaPortableDevConnection {
     }
 
     func start() {
-        guard connectionTask == nil else { return }
+        guard connectionTask == nil, fallbackReason == nil else { return }
         connectionTask = Task { [weak self] in
             await self?.runConnectionLoop()
             self?.connectionTask = nil
@@ -128,7 +155,7 @@ final class NexaPortableDevConnection {
             return
         }
         var retryDelayNanoseconds: UInt64 = 50_000_000
-        while !Task.isCancelled {
+        while !Task.isCancelled, fallbackReason == nil {
             let connection = socketFactory(url)
             connection.maximumMessageSize = NexaPortableDevProgramFrameDecoder.maximumFrameBytes
             socket = connection
@@ -136,7 +163,7 @@ final class NexaPortableDevConnection {
             do {
                 try await sendHello(on: connection)
                 var negotiatedRevision: UInt64?
-                while !Task.isCancelled {
+                receiveLoop: while !Task.isCancelled {
                     let message = try await withTaskCancellationHandler {
                         try await connection.receive()
                     } onCancel: {
@@ -146,8 +173,13 @@ final class NexaPortableDevConnection {
                     }
                     switch message {
                     case let .string(text):
-                        if let revision = try receiveControl(text) {
+                        switch try receiveControl(text) {
+                        case let .welcome(revision):
                             negotiatedRevision = revision
+                        case .ignored:
+                            break
+                        case .fallback:
+                            break receiveLoop
                         }
                     case let .data(data):
                         guard let negotiatedRevision else {
@@ -156,6 +188,15 @@ final class NexaPortableDevConnection {
                         guard receiver.receive(data) else {
                             if receiver.hasPendingLiveActivation {
                                 _ = receiver.rollbackMountedCandidate()
+                            }
+                            // A rejected baseline with no mounted portable
+                            // program means this program is outside the
+                            // portable subset: stop and let the host render
+                            // the Dev IR fallback with the reason overlay.
+                            if receiver.session == nil,
+                               let rejection = receiver.baselineRejectionMessage {
+                                enterFallback(.programUnsupported(rejection))
+                                break receiveLoop
                             }
                             try await requestFullBaseline(on: connection)
                             statusMessage = receiver.failureMessage ?? "Portable update was rejected."
@@ -187,11 +228,19 @@ final class NexaPortableDevConnection {
             }
             connection.cancel(with: Task.isCancelled ? .goingAway : .normalClosure, reason: nil)
             if socket === connection { socket = nil }
+            if fallbackReason != nil { return }
             if !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: retryDelayNanoseconds)
                 retryDelayNanoseconds = min(retryDelayNanoseconds * 2, 1_000_000_000)
             }
         }
+    }
+
+    private func enterFallback(_ reason: NexaPortableDevFallbackReason) {
+        guard fallbackReason == nil else { return }
+        fallbackReason = reason
+        statusMessage = reason.message
+        finishMountConfirmation(false)
     }
 
     private func sendHello(on connection: NexaPortableDevSocket) async throws {
@@ -208,9 +257,17 @@ final class NexaPortableDevConnection {
         try await connection.send(.string(try encode(payload)))
     }
 
+    private enum ControlOutcome {
+        case welcome(UInt64)
+        case ignored
+        case fallback
+    }
+
     /// Returns the negotiated baseline token for Welcome. Other control
-    /// messages retain the current negotiated token.
-    private func receiveControl(_ text: String) throws -> UInt64? {
+    /// messages retain the current negotiated token. A Welcome that does not
+    /// select the portable format is a selection outcome, not an error: the
+    /// root switches to the explicit Dev IR fallback.
+    private func receiveControl(_ text: String) throws -> ControlOutcome {
         guard let data = text.data(using: .utf8),
               let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = envelope["type"] as? String,
@@ -221,18 +278,21 @@ final class NexaPortableDevConnection {
         case "welcome":
             guard payload["protocol_version"] as? Int == protocolVersion,
                   payload["dev_ir_format_version"] as? Int == devIRFormatVersion,
-                  payload["update_format"] as? String == nexaPortableDevProgramDeltaFormat,
                   let revisionText = payload["revision"] as? String,
                   let revision = UInt64(revisionText) else {
                 throw NexaPortableDevConnectionError.incompatibleWelcome
             }
-            return revision
+            guard payload["update_format"] as? String == nexaPortableDevProgramDeltaFormat else {
+                enterFallback(.notNegotiated)
+                return .fallback
+            }
+            return .welcome(revision)
         case "rebuild_required":
             let reason = payload["reason"] as? String ?? "The dev host must be rebuilt."
-            statusMessage = reason
-            throw NexaPortableDevConnectionError.rebuildRequired(reason)
+            enterFallback(.serverRequestedRebuild(reason))
+            return .fallback
         default:
-            return nil
+            return .ignored
         }
     }
 

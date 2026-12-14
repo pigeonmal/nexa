@@ -375,6 +375,11 @@ final class NexaPortableRuntimeSession: ObservableObject {
 
         let candidateBindings = candidate.makeBindingStore()
         candidateBindings.replaceSnapshot(decoded.initialBindings)
+        // Keep boxes for entries the delta did not change so unchanged native
+        // subtrees are not invalidated (focus/scroll survive a successful edit).
+        if let activeBindings {
+            candidateBindings.adoptUnchangedStateBoxes(from: activeBindings, entries: decoded.stateValues)
+        }
         candidateBindings.replaceStateSnapshot(decoded.stateValues)
         let candidateMount = NexaPortableMountedProgram(
             app: decoded.app,
@@ -489,7 +494,9 @@ final class NexaPortableRuntimeSession: ObservableObject {
             return false
         }
 
-        let restoredBindings = lastKnownGood.makeBindingStore()
+        let restoredBindings = (pending.lastKnownGoodState.mountedProgram?.bindings)
+            .flatMap { $0.isOwned(by: lastKnownGood) ? $0 : nil }
+            ?? lastKnownGood.makeBindingStore()
         restoredBindings.replaceSnapshot(decoded.initialBindings)
         restoredBindings.replaceStateSnapshot(decoded.stateValues)
         let restoredMount = NexaPortableMountedProgram(

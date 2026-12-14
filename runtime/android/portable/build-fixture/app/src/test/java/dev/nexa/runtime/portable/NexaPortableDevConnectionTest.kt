@@ -2,6 +2,8 @@ package dev.nexa.runtime.portable
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -49,6 +51,39 @@ class NexaPortableDevConnectionTest {
                 99,
             )
         }
+    }
+
+    @Test
+    fun welcomeWithoutPortableSelectionYieldsExplicitDevIRFallback() {
+        assertNull(
+            NexaPortableDevConnection.fallbackReasonFor(
+                NexaPortableWelcome(17, 99, "program_delta_v1"),
+                17,
+                99,
+            ),
+        )
+        val omitted = NexaPortableDevConnection.fallbackReasonFor(
+            NexaPortableWelcome(17, 99, ""),
+            17,
+            99,
+        )
+        assertNotNull("an omitted update_format means the server selected Dev IR", omitted)
+        assertTrue(omitted!!.contains("dev_ir"))
+        val devIr = NexaPortableDevConnection.fallbackReasonFor(
+            NexaPortableWelcome(17, 99, "dev_ir"),
+            17,
+            99,
+        )
+        assertNotNull(devIr)
+        assertTrue(devIr!!.contains("program_delta_v1"))
+        assertNull(
+            "a version mismatch stays a hard handshake error, not a fallback",
+            NexaPortableDevConnection.fallbackReasonFor(
+                NexaPortableWelcome(16, 99, "dev_ir"),
+                17,
+                99,
+            ),
+        )
     }
 
     @Test

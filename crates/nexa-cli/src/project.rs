@@ -40,22 +40,56 @@ pub mod writers;
 static NEXT_DEV_MODULE_REVISION: AtomicU64 = AtomicU64::new(1);
 const IOS_OTA_RUNTIME_MINIMUM_OS_VERSION: &str = "15.0";
 
-/// Builds the mode-specific Rust runtime artifact that OTA-generated native
-/// projects link. Project generation remains deterministic and toolchain-free;
-/// the release command calls this only after validating and writing an OTA
-/// host plan.
-pub(crate) fn build_ota_runtime_artifacts(
+/// Which Rust runtime the generated host links. OTA hosts additionally compile
+/// the signed update store; Dev hosts use the runtime's default feature set and
+/// keep the update-store adapters out of the build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeArtifactMode {
+    Dev,
+    Ota,
+}
+
+impl RuntimeArtifactMode {
+    fn features(self) -> &'static [&'static str] {
+        match self {
+            Self::Dev => &[],
+            Self::Ota => &["ota-store"],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dev => "Dev",
+            Self::Ota => "OTA",
+        }
+    }
+}
+
+/// Builds the mode-specific Rust runtime artifact that OTA- and Dev-generated
+/// native projects link. Project generation remains deterministic and
+/// toolchain-free; the release/dev commands call this only after validating and
+/// writing a host plan.
+pub(crate) fn build_runtime_artifacts(
     output: &Path,
     app_name: &str,
     platform: &str,
+    mode: RuntimeArtifactMode,
 ) -> Result<(), String> {
     if !matches!(platform, "ios" | "android" | "all") {
-        return Err(format!("unsupported OTA runtime platform `{platform}`"));
+        return Err(format!(
+            "unsupported {} runtime platform `{platform}`",
+            mode.label()
+        ));
     }
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
-        .ok_or("cannot locate the Nexa workspace for the OTA runtime build")?
+        .ok_or_else(|| {
+            format!(
+                "cannot locate the Nexa workspace for the {} runtime build",
+                mode.label()
+            )
+        })?
         .to_path_buf();
     let cargo_target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(path) => {
@@ -100,7 +134,8 @@ pub(crate) fn build_ota_runtime_artifacts(
             let linker = ndk_bin.join(compiler);
             if !linker.is_file() {
                 return Err(format!(
-                    "Android OTA runtime needs the NDK compiler {}; install NDK 28.2.13676358 or set ANDROID_NDK_HOME",
+                    "Android {} runtime needs the NDK compiler {}; install NDK 28.2.13676358 or set ANDROID_NDK_HOME",
+                    mode.label(),
                     linker.display()
                 ));
             }
@@ -126,7 +161,8 @@ pub(crate) fn build_ota_runtime_artifacts(
             if !cc.is_file() {
                 return Err(format!("Android NDK compiler is missing: {}", cc.display()));
             }
-            let archive = build_runtime_archive(&workspace, &cargo_target_dir, target, &envs)?;
+            let archive =
+                build_runtime_archive(&workspace, &cargo_target_dir, target, &envs, mode)?;
             let destination = cpp_root
                 .join("nexa-runtime")
                 .join(abi)
@@ -137,7 +173,8 @@ pub(crate) fn build_ota_runtime_artifacts(
             }
             fs::copy(&archive, &destination).map_err(|error| {
                 format!(
-                    "copy Android OTA runtime {} to {}: {error}",
+                    "copy Android {} runtime {} to {}: {error}",
+                    mode.label(),
                     archive.display(),
                     destination.display()
                 )
@@ -158,12 +195,14 @@ pub(crate) fn build_ota_runtime_artifacts(
             &cargo_target_dir,
             "aarch64-apple-ios",
             &ios_environment,
+            mode,
         )?;
         let simulator_archive = build_runtime_archive(
             &workspace,
             &cargo_target_dir,
             "aarch64-apple-ios-sim",
             &ios_environment,
+            mode,
         )?;
         if build_directory.exists() {
             fs::remove_dir_all(&build_directory)
@@ -237,13 +276,13 @@ fn android_ndk_path() -> Result<PathBuf, String> {
     let sdk = std::env::var_os("ANDROID_HOME")
         .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
         .map(PathBuf::from)
-        .ok_or("set ANDROID_HOME or ANDROID_NDK_HOME to build the Android OTA runtime")?;
+        .ok_or("set ANDROID_HOME or ANDROID_NDK_HOME to build the Android portable runtime")?;
     let ndk = sdk.join("ndk/28.2.13676358");
     if ndk.join("toolchains/llvm/prebuilt").is_dir() {
         Ok(ndk)
     } else {
         Err(format!(
-            "Android OTA runtime requires NDK 28.2.13676358 under {}; install it or set ANDROID_NDK_HOME",
+            "Android portable runtime requires NDK 28.2.13676358 under {}; install it or set ANDROID_NDK_HOME",
             ndk.display()
         ))
     }
@@ -254,6 +293,7 @@ fn build_runtime_archive(
     target_dir: &Path,
     target: &str,
     environment: &[(String, String)],
+    mode: RuntimeArtifactMode,
 ) -> Result<PathBuf, String> {
     let target_libdir = Command::new("rustc")
         .args(["--print", "target-libdir", "--target", target])
@@ -292,31 +332,36 @@ fn build_runtime_archive(
             command.args(["-Z", "build-std=std,panic_abort"]);
             command.env("RUSTC_BOOTSTRAP", "1");
         }
+        command.args([
+            "build",
+            "--locked",
+            "--manifest-path",
+            workspace.join("Cargo.toml").to_string_lossy().as_ref(),
+            "-p",
+            "nexa-runtime-ffi",
+            "--target",
+            target,
+            "--release",
+        ]);
+        if !mode.features().is_empty() {
+            command.arg("--features").arg(mode.features().join(","));
+        }
         command
-            .args([
-                "build",
-                "--locked",
-                "--manifest-path",
-                workspace.join("Cargo.toml").to_string_lossy().as_ref(),
-                "-p",
-                "nexa-runtime-ffi",
-                "--target",
-                target,
-                "--release",
-                "--features",
-                "ota-store",
-            ])
             .current_dir(workspace)
             .env("CARGO_TARGET_DIR", target_dir)
             .envs(environment.iter().map(|(key, value)| (key, value)));
-        command
-            .output()
-            .map_err(|error| format!("run Rust OTA runtime build for `{target}`: {error}"))
+        command.output().map_err(|error| {
+            format!(
+                "run Rust {} runtime build for `{target}`: {error}",
+                mode.label()
+            )
+        })
     };
     let output = run_build(!standard_installed)?;
     if !output.status.success() {
         return Err(format!(
-            "Rust OTA runtime build for `{target}` failed:\n{}{}",
+            "Rust {} runtime build for `{target}` failed:\n{}{}",
+            mode.label(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ));
@@ -326,7 +371,8 @@ fn build_runtime_archive(
         .join("release/libnexa_runtime_ffi.a");
     if !archive.is_file() {
         return Err(format!(
-            "Rust OTA runtime build succeeded but did not create {}",
+            "Rust {} runtime build succeeded but did not create {}",
+            mode.label(),
             archive.display()
         ));
     }
@@ -1429,10 +1475,10 @@ const IOS_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Production portable host sources are kept separate from DevRuntime files;
-/// OTA projects stage only these typed adapters and the separately linked Rust
-/// static runtime.
-const IOS_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
+/// Shared portable host adapters that link the Rust `NexaRuntimeFFI` static
+/// runtime without any update-store dependency. OTA and Dev hosts both stage
+/// these; the Dev host compiles the same Swift against the same framework.
+const IOS_PORTABLE_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaPortableNativePrimitives.swift",
         include_str!("../../../runtime/ios/primitives/NexaPortableNativePrimitives.swift"),
@@ -1481,6 +1527,12 @@ const IOS_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
         "NexaAotStateHandoff.swift",
         include_str!("../../../runtime/ios/portable/NexaAotStateHandoff.swift"),
     ),
+];
+
+/// OTA-store-only Swift adapters. They are guarded by
+/// `NEXA_ENABLE_OTA_STORE`, which Dev hosts intentionally do not define, so a
+/// Dev host must not stage them (nor the TUF/baseline payloads they read).
+const IOS_OTA_STORE_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaUpdateResourceFrame.swift",
         include_str!("../../../runtime/ios/updates/NexaUpdateResourceFrame.swift"),
@@ -1502,6 +1554,15 @@ const IOS_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
         include_str!("../../../runtime/ios/updates/NexaOTAHostBootstrap.swift"),
     ),
 ];
+
+/// Complete source set for an OTA host: shared portable adapters plus the
+/// update-store client.
+fn ios_ota_runtime_files() -> impl Iterator<Item = (&'static str, &'static str)> {
+    IOS_PORTABLE_RUNTIME_FILES
+        .iter()
+        .chain(IOS_OTA_STORE_RUNTIME_FILES)
+        .copied()
+}
 
 /// Opt-in portable Dev socket/receiver sources. Generated Dev hosts stage
 /// these alongside the shared portable runtime so a host can negotiate
@@ -2179,19 +2240,31 @@ fn ota_kotlin_app_root_source(module: &Module, config: &ProjectConfig) -> String
         )
 }
 
-fn android_ota_cmake(existing: &str) -> String {
+/// Appends the Nexa Rust runtime target to an Android CMake project.
+///
+/// OTA hosts compile both the portable bindings and the signed update-store
+/// bridge. Dev hosts compile only the portable bindings against the runtime's
+/// default feature set, so they neither need `ota-store` nor stage its JNI
+/// source.
+fn android_portable_cmake(existing: &str, ota_store: bool) -> String {
     let mut cmake = existing.to_owned();
     if cmake.trim().is_empty() {
         cmake.push_str(
-            "cmake_minimum_required(VERSION 3.22.1)\nproject(nexa_ota LANGUAGES CXX)\n\n",
+            "cmake_minimum_required(VERSION 3.22.1)\nproject(nexa_portable_bindings LANGUAGES CXX)\n\n",
         );
     }
     if !cmake.ends_with('\n') {
         cmake.push('\n');
     }
-    cmake.push_str(
-        "\n# Nexa OTA portable runtime (Rust verifier/VM + typed JNI bridge).\nadd_library(nexa_runtime_ffi STATIC IMPORTED)\nset_target_properties(nexa_runtime_ffi PROPERTIES IMPORTED_LOCATION \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/${ANDROID_ABI}/libnexa_runtime_ffi.a\")\nadd_library(nexa_portable_bindings SHARED NexaPortableBindingsJni.cpp NexaPortableUpdateStoreJni.cpp)\ntarget_compile_features(nexa_portable_bindings PRIVATE cxx_std_17)\ntarget_compile_definitions(nexa_portable_bindings PRIVATE NEXA_ENABLE_OTA_STORE=1)\ntarget_include_directories(nexa_portable_bindings PRIVATE \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/include\")\ntarget_compile_options(nexa_portable_bindings PRIVATE -Wall -Wextra -Werror)\nfind_library(nexa_android_log log)\ntarget_link_libraries(nexa_portable_bindings PRIVATE nexa_runtime_ffi ${nexa_android_log} android)\n",
-    );
+    if ota_store {
+        cmake.push_str(
+            "\n# Nexa OTA portable runtime (Rust verifier/VM + typed JNI bridge).\nadd_library(nexa_runtime_ffi STATIC IMPORTED)\nset_target_properties(nexa_runtime_ffi PROPERTIES IMPORTED_LOCATION \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/${ANDROID_ABI}/libnexa_runtime_ffi.a\")\nadd_library(nexa_portable_bindings SHARED NexaPortableBindingsJni.cpp NexaPortableUpdateStoreJni.cpp)\ntarget_compile_features(nexa_portable_bindings PRIVATE cxx_std_17)\ntarget_compile_definitions(nexa_portable_bindings PRIVATE NEXA_ENABLE_OTA_STORE=1)\ntarget_include_directories(nexa_portable_bindings PRIVATE \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/include\")\ntarget_compile_options(nexa_portable_bindings PRIVATE -Wall -Wextra -Werror)\nfind_library(nexa_android_log log)\ntarget_link_libraries(nexa_portable_bindings PRIVATE nexa_runtime_ffi ${nexa_android_log} android)\n",
+        );
+    } else {
+        cmake.push_str(
+            "\n# Nexa portable runtime (Rust verifier/VM + typed JNI bridge).\nadd_library(nexa_runtime_ffi STATIC IMPORTED)\nset_target_properties(nexa_runtime_ffi PROPERTIES IMPORTED_LOCATION \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/${ANDROID_ABI}/libnexa_runtime_ffi.a\")\nadd_library(nexa_portable_bindings SHARED NexaPortableBindingsJni.cpp)\ntarget_compile_features(nexa_portable_bindings PRIVATE cxx_std_17)\ntarget_include_directories(nexa_portable_bindings PRIVATE \"${CMAKE_CURRENT_SOURCE_DIR}/nexa-runtime/include\")\ntarget_compile_options(nexa_portable_bindings PRIVATE -Wall -Wextra -Werror)\nfind_library(nexa_android_log log)\ntarget_link_libraries(nexa_portable_bindings PRIVATE nexa_runtime_ffi ${nexa_android_log} android)\n",
+        );
+    }
     cmake
 }
 
@@ -2209,7 +2282,8 @@ fn generated_unit_names(plan: &ProjectPlan, dev_runtime: bool) -> Vec<String> {
         }
         // Dev hosts also package the shared portable runtime and its typed
         // NXPF/NXPD receiver; selection still defaults to the Dev IR root.
-        for (filename, _) in IOS_OTA_RUNTIME_FILES
+        // Update-store sources stay OTA-only.
+        for (filename, _) in IOS_PORTABLE_RUNTIME_FILES
             .iter()
             .chain(IOS_PORTABLE_DEV_RUNTIME_FILES)
         {
@@ -2277,10 +2351,10 @@ fn prepare_ios(
         dev_runtime,
     )?;
     if generation.ota_baseline.is_some() {
-        source_units.extend(IOS_OTA_RUNTIME_FILES.iter().map(|(name, contents)| {
+        source_units.extend(ios_ota_runtime_files().map(|(name, contents)| {
             nexa_codegen::SourceUnit {
-                name: (*name).to_owned(),
-                contents: (*contents).to_owned(),
+                name: name.to_owned(),
+                contents: contents.to_owned(),
             }
         }));
         source_units.push(nexa_codegen::SourceUnit {
@@ -2333,7 +2407,12 @@ fn prepare_ios(
         .iter()
         .map(|artifact| artifact.name.clone())
         .collect::<Vec<_>>();
-    if generation.ota_baseline.is_some() {
+    // OTA and Dev hosts both compile the shared portable Swift adapters, which
+    // import the Rust `NexaRuntimeFFI` module. Link the same static
+    // XCFramework in both modes so Dev does not silently depend on a
+    // previously generated OTA project. The framework is link-only (see the
+    // Xcode project template): a static framework has no embed phase.
+    if generation.ota_baseline.is_some() || dev_runtime {
         xcframeworks.push("NexaRuntime.xcframework".to_owned());
         xcframeworks.sort();
         xcframeworks.dedup();
@@ -2392,7 +2471,7 @@ fn ios_plan(
     let dev_runtime = dev_session.is_some();
     let app_root = match dev_session {
         Some(dev_session) => format!(
-            "NexaDevRuntimeRoot(serverURL: \"{}\", sessionToken: \"{}\")",
+            "NexaPortableDevRuntimeRoot(serverURL: \"{}\", sessionToken: \"{}\", protocolVersion: NexaDevSchema.protocolVersion, devIRFormatVersion: NexaDevSchema.devIRFormatVersion)",
             swift_escape(&dev_session.server_url),
             swift_escape(&dev_session.session_token)
         ),
@@ -2642,16 +2721,21 @@ fn ios_plan(
         // Package the shared portable renderer/FFI adapters and the opt-in
         // typed Dev receiver next to the Dev IR runtime. The generated app
         // root still selects the Dev IR root until a host negotiates
-        // `program_delta_v1`.
-        for (filename, content) in IOS_OTA_RUNTIME_FILES
+        // `program_delta_v1`. Update-store adapters are OTA-only; Dev hosts
+        // do not define `NEXA_ENABLE_OTA_STORE`.
+        for (filename, content) in IOS_PORTABLE_RUNTIME_FILES
             .iter()
             .chain(IOS_PORTABLE_DEV_RUNTIME_FILES)
         {
             plan = plan.with_file(format!("{directory}/{filename}"), (*content).to_owned());
         }
-        // A prior OTA generation may have staged the OTA app root; Dev hosts
-        // keep the Dev IR root and must not leave a second entry point.
+        // A prior OTA generation may have staged the OTA app root and update
+        // store; Dev hosts keep the Dev IR root and must not leave a second
+        // entry point or OTA-only material behind.
         plan = plan.with_removal(format!("{directory}/NexaOTAAppRoot.swift"));
+        for (filename, _) in IOS_OTA_STORE_RUNTIME_FILES {
+            plan = plan.with_removal(format!("{directory}/{filename}"));
+        }
     } else {
         for (filename, _) in IOS_DEV_RUNTIME_FILES {
             plan = plan.with_removal(format!("{directory}/{filename}"));
@@ -2662,7 +2746,7 @@ fn ios_plan(
         plan = plan.with_removal(format!("{directory}/NexaDevPluginBridge.swift"));
     }
     if ota_baseline.is_none() && !dev_runtime {
-        for (filename, _) in IOS_OTA_RUNTIME_FILES {
+        for (filename, _) in ios_ota_runtime_files() {
             plan = plan.with_removal(format!("{directory}/{filename}"));
         }
         plan = plan.with_removal(format!("{directory}/NexaOTAAppRoot.swift"));
@@ -2908,7 +2992,9 @@ fn generate_android(
         &widget_resources,
     )?;
     let portable_source_directory = "android/app/src/main/java/dev/nexa/runtime/portable";
-    let ota_cpp_directory = "android/app/src/main/cpp";
+    let cpp_directory = "android/app/src/main/cpp";
+    let cmake_path = root.join("android/app/src/main/cpp/CMakeLists.txt");
+    let existing_cmake = fs::read_to_string(&cmake_path).unwrap_or_default();
     if let Some(baseline) = generation.ota_baseline {
         plan = plan.with_binary(
             "android/app/src/main/assets/nexa-baseline.nxb",
@@ -2932,50 +3018,64 @@ fn generate_android(
         }
         plan = plan
             .with_file(
-                format!("{ota_cpp_directory}/NexaPortableBindingsJni.cpp"),
+                format!("{cpp_directory}/NexaPortableBindingsJni.cpp"),
                 include_str!(
                     "../../../runtime/android/portable/native/NexaPortableBindingsJni.cpp"
                 ),
             )
             .with_file(
-                format!("{ota_cpp_directory}/NexaPortableUpdateStoreJni.cpp"),
+                format!("{cpp_directory}/NexaPortableUpdateStoreJni.cpp"),
                 include_str!(
                     "../../../runtime/android/portable/native/NexaPortableUpdateStoreJni.cpp"
                 ),
             )
             .with_file(
-                format!("{ota_cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"),
+                format!("{cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"),
                 include_str!("../../../crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h"),
+            )
+            .with_file(
+                format!("{cpp_directory}/CMakeLists.txt"),
+                android_portable_cmake(&existing_cmake, true),
             );
-        let cmake_path = root.join("android/app/src/main/cpp/CMakeLists.txt");
-        let existing_cmake = fs::read_to_string(&cmake_path).unwrap_or_default();
-        plan = plan.with_file(
-            format!("{ota_cpp_directory}/CMakeLists.txt"),
-            android_ota_cmake(&existing_cmake),
-        );
+    } else if dev_session.is_some() {
+        // Dev hosts compile the same portable JNI bridge as OTA hosts but
+        // against the runtime's default feature set: no signed update store,
+        // no embedded baseline or TUF root. `NexaOTAAppRoot.kt` is the OTA
+        // entry point and stays out of the Dev host.
+        plan = plan
+            .with_removal("android/app/src/main/assets/nexa-baseline.nxb")
+            .with_removal("android/app/src/main/assets/nexa-tuf-root.json")
+            .with_removal(format!("{portable_source_directory}/NexaOTAAppRoot.kt"))
+            .with_removal(format!("{cpp_directory}/NexaPortableUpdateStoreJni.cpp"))
+            .with_file(
+                format!("{cpp_directory}/NexaPortableBindingsJni.cpp"),
+                include_str!(
+                    "../../../runtime/android/portable/native/NexaPortableBindingsJni.cpp"
+                ),
+            )
+            .with_file(
+                format!("{cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"),
+                include_str!("../../../crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h"),
+            )
+            .with_file(
+                format!("{cpp_directory}/CMakeLists.txt"),
+                android_portable_cmake(&existing_cmake, false),
+            );
     } else {
         plan = plan
             .with_removal("android/app/src/main/assets/nexa-baseline.nxb")
             .with_removal("android/app/src/main/assets/nexa-tuf-root.json")
-            .with_removal(format!("{ota_cpp_directory}/nexa-runtime"))
-            .with_removal(format!("{ota_cpp_directory}/NexaPortableBindingsJni.cpp"))
+            .with_removal(format!("{cpp_directory}/nexa-runtime"))
+            .with_removal(format!("{cpp_directory}/NexaPortableBindingsJni.cpp"))
+            .with_removal(format!("{cpp_directory}/NexaPortableUpdateStoreJni.cpp"))
             .with_removal(format!(
-                "{ota_cpp_directory}/NexaPortableUpdateStoreJni.cpp"
-            ))
-            .with_removal(format!(
-                "{ota_cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"
+                "{cpp_directory}/nexa-runtime/include/nexa_runtime_ffi.h"
             ));
-        if dev_session.is_none() {
-            for (filename, _) in ANDROID_OTA_RUNTIME_FILES {
-                plan = plan.with_removal(format!("{portable_source_directory}/{filename}"));
-            }
-        } else {
-            // Dev hosts stage the shared portable runtime but keep the Dev IR
-            // root, so a leftover OTA entry point is removed explicitly.
-            plan = plan.with_removal(format!("{portable_source_directory}/NexaOTAAppRoot.kt"));
+        for (filename, _) in ANDROID_OTA_RUNTIME_FILES {
+            plan = plan.with_removal(format!("{portable_source_directory}/{filename}"));
         }
         if !plugins.iter().any(plugins::plugin_has_cpp_sources) {
-            plan = plan.with_removal(format!("{ota_cpp_directory}/CMakeLists.txt"));
+            plan = plan.with_removal(format!("{cpp_directory}/CMakeLists.txt"));
         }
     }
     for filename in stale_widget_xml {
@@ -3169,9 +3269,9 @@ fn android_plan(
     let portable_source_directory = "android/app/src/main/java/dev/nexa/runtime/portable";
     let compose_root = match dev_session {
         Some(dev_session) => format!(
-            "NexaDevRuntimeRoot(serverURL = \"{}\", sessionToken = \"{}\")",
-            kotlin_escape(&dev_session.server_url),
-            kotlin_escape(&dev_session.session_token)
+            "dev.nexa.runtime.portable.NexaPortableDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\", protocolVersion = NexaDevSchema.PROTOCOL_VERSION, devIRFormatVersion = NexaDevSchema.DEV_IR_FORMAT_VERSION, devIRFallback = {{ reason -> dev.nexa.runtime.portable.NexaPortableDevFallback(reason) {{ NexaDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\") }} }})",
+            url = kotlin_escape(&dev_session.server_url),
+            token = kotlin_escape(&dev_session.session_token)
         ),
         None if ota_runtime => "dev.nexa.runtime.portable.NexaOTAAppRoot()".to_owned(),
         None => format!("{screen}()"),
@@ -4063,6 +4163,28 @@ mod tests {
     }
 
     #[test]
+    fn runtime_artifact_modes_select_the_matching_rust_feature_set() {
+        use super::RuntimeArtifactMode;
+        assert!(
+            RuntimeArtifactMode::Dev.features().is_empty(),
+            "Dev hosts must not compile the OTA update store"
+        );
+        assert_eq!(RuntimeArtifactMode::Ota.features(), ["ota-store"]);
+    }
+
+    #[test]
+    fn android_portable_cmake_matches_the_host_mode() {
+        let dev = super::android_portable_cmake("", false);
+        assert!(dev.contains("nexa_portable_bindings"));
+        assert!(dev.contains("NexaPortableBindingsJni.cpp"));
+        assert!(!dev.contains("NexaPortableUpdateStoreJni.cpp"));
+        assert!(!dev.contains("NEXA_ENABLE_OTA_STORE"));
+        let ota = super::android_portable_cmake("", true);
+        assert!(ota.contains("NexaPortableUpdateStoreJni.cpp"));
+        assert!(ota.contains("NEXA_ENABLE_OTA_STORE=1"));
+    }
+
+    #[test]
     fn ota_host_generation_embeds_portable_runtime_and_aot_generation_removes_it() {
         let project = TestProject::new("nexa-ota-host-project-plan");
         let entry = project.write_app(r#"app PortableOTA { Text("OTA baseline") }"#);
@@ -4175,7 +4297,7 @@ mod tests {
         // added to a runtime directory but not to the staging list (the
         // NexaVmStateSnapshotCodec incident) must fail here, not at
         // generated-host compile time.
-        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+        for (filename, _) in super::ios_ota_runtime_files() {
             assert!(
                 ios.join(filename).is_file(),
                 "iOS OTA host stages {filename}"
@@ -4205,7 +4327,7 @@ mod tests {
             std::fs::read_to_string(output.join("ios/PortableOTA.xcodeproj/project.pbxproj"))
                 .expect("generated iOS project");
         assert!(ios_project.contains("NexaRuntime.xcframework"));
-        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+        for (filename, _) in super::ios_ota_runtime_files() {
             assert!(
                 ios_project.contains(filename),
                 "OTA Xcode project references staged portable file {filename}"
@@ -4273,7 +4395,7 @@ mod tests {
         );
         assert!(!ios.join("NexaPortableRuntime.swift").exists());
         assert!(!ios.join("NexaOTAAppRoot.swift").exists());
-        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+        for (filename, _) in super::ios_ota_runtime_files() {
             assert!(
                 !ios.join(filename).exists(),
                 "pure AOT output removes staged iOS portable file {filename}"
@@ -4291,7 +4413,7 @@ mod tests {
         let aot_ios_project =
             std::fs::read_to_string(output.join("ios/PortableOTA.xcodeproj/project.pbxproj"))
                 .expect("regenerated AOT iOS project");
-        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+        for (filename, _) in super::ios_ota_runtime_files() {
             assert!(
                 !aot_ios_project.contains(filename),
                 "pure AOT Xcode project must not reference portable file {filename}"
@@ -4330,7 +4452,7 @@ mod tests {
         let android_portable = android.join("app/src/main/java/dev/nexa/runtime/portable");
         for (filename, _) in super::IOS_DEV_RUNTIME_FILES
             .iter()
-            .chain(super::IOS_OTA_RUNTIME_FILES)
+            .chain(super::IOS_PORTABLE_RUNTIME_FILES)
             .chain(super::IOS_PORTABLE_DEV_RUNTIME_FILES)
         {
             assert!(
@@ -4338,6 +4460,25 @@ mod tests {
                 "Dev iOS host stages {filename}"
             );
         }
+        // Update-store adapters are OTA-only: Dev hosts do not define
+        // `NEXA_ENABLE_OTA_STORE` and must not carry OTA material.
+        for (filename, _) in super::IOS_OTA_STORE_RUNTIME_FILES {
+            assert!(
+                !ios.join(filename).exists(),
+                "Dev iOS host must not stage OTA store source {filename}"
+            );
+        }
+        assert!(
+            !ios.join("Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb")
+                .exists(),
+            "Dev iOS host must not embed an OTA baseline"
+        );
+        assert!(
+            !ios.join("Assets.xcassets/NexaTufRoot.dataset/NexaTufRoot.json")
+                .exists(),
+            "Dev iOS host must not embed a TUF root"
+        );
+        assert!(!ios.join("NexaOTAAppRoot.swift").exists());
         for (filename, _) in super::ANDROID_DEV_RUNTIME_FILES {
             assert!(
                 android_source.join(filename).is_file(),
@@ -4360,28 +4501,82 @@ mod tests {
                 "Dev Android host stages typed receiver {filename}"
             );
         }
+        let dev_cpp = android.join("app/src/main/cpp");
+        assert!(
+            dev_cpp.join("NexaPortableBindingsJni.cpp").is_file(),
+            "Dev Android host packages the portable JNI bridge"
+        );
+        assert!(
+            !dev_cpp.join("NexaPortableUpdateStoreJni.cpp").exists(),
+            "Dev Android host must not package the OTA update-store JNI bridge"
+        );
+        assert!(
+            dev_cpp
+                .join("nexa-runtime/include/nexa_runtime_ffi.h")
+                .is_file(),
+            "Dev Android host packages the Rust FFI header"
+        );
+        let dev_cmake = std::fs::read_to_string(dev_cpp.join("CMakeLists.txt"))
+            .expect("Dev Android CMake plan");
+        assert!(
+            dev_cmake
+                .contains("add_library(nexa_portable_bindings SHARED NexaPortableBindingsJni.cpp)")
+        );
+        assert!(dev_cmake.contains("nexa_runtime_ffi STATIC IMPORTED"));
+        assert!(!dev_cmake.contains("NexaPortableUpdateStoreJni.cpp"));
+        assert!(!dev_cmake.contains("NEXA_ENABLE_OTA_STORE"));
+        let dev_gradle = std::fs::read_to_string(android.join("app/build.gradle.kts"))
+            .expect("Dev Android Gradle plan");
+        assert!(dev_gradle.contains("externalNativeBuild"));
+        assert!(dev_gradle.contains("ndkVersion = \"28.2.13676358\""));
+        assert!(
+            !android
+                .join("app/src/main/assets/nexa-baseline.nxb")
+                .exists(),
+            "Dev Android host must not embed an OTA baseline"
+        );
+        assert!(
+            !android
+                .join("app/src/main/assets/nexa-tuf-root.json")
+                .exists(),
+            "Dev Android host must not embed a TUF root"
+        );
 
-        // Packaging does not change selection: the Dev IR root remains the
-        // default until a host negotiates `program_delta_v1`.
+        // The portable root is the default entry; it negotiates
+        // `program_delta_v1` and falls back to the Dev IR root explicitly.
         assert!(
             std::fs::read_to_string(ios.join("PortableDevApp.swift"))
                 .expect("generated iOS app entry")
-                .contains("NexaDevRuntimeRoot")
+                .contains("NexaPortableDevRuntimeRoot")
         );
         assert!(
             std::fs::read_to_string(android_source.join("MainActivity.kt"))
                 .expect("generated Android activity")
-                .contains("NexaDevRuntimeRoot")
+                .contains("NexaPortableDevRuntimeRoot")
         );
         let dev_ios_project =
             std::fs::read_to_string(output.join("ios/PortableDev.xcodeproj/project.pbxproj"))
                 .expect("generated Dev iOS project");
-        for (filename, _) in super::IOS_PORTABLE_DEV_RUNTIME_FILES {
+        assert!(
+            dev_ios_project.contains("NexaRuntime.xcframework"),
+            "Dev iOS project links the Rust NexaRuntime XCFramework"
+        );
+        for (filename, _) in super::IOS_PORTABLE_RUNTIME_FILES
+            .iter()
+            .chain(super::IOS_PORTABLE_DEV_RUNTIME_FILES)
+        {
             assert!(
                 dev_ios_project.contains(filename),
-                "Dev Xcode project references staged portable dev file {filename}"
+                "Dev Xcode project references staged portable file {filename}"
             );
         }
+        for (filename, _) in super::IOS_OTA_STORE_RUNTIME_FILES {
+            assert!(
+                !dev_ios_project.contains(filename),
+                "Dev Xcode project must not reference OTA store source {filename}"
+            );
+        }
+        assert!(!dev_ios_project.contains("NEXA_ENABLE_OTA_STORE"));
 
         crate::generate_project(&entry, "all", &output, "PortableDev")
             .expect("regenerate AOT hosts");
@@ -4406,6 +4601,20 @@ mod tests {
                 "pure AOT Xcode project must not reference portable dev file {filename}"
             );
         }
+        assert!(
+            !aot_ios_project.contains("NexaRuntime.xcframework"),
+            "pure AOT Xcode project must not link the portable runtime"
+        );
+        assert!(
+            !android.join("app/src/main/cpp/CMakeLists.txt").exists(),
+            "pure AOT Android project must not keep the portable CMake target"
+        );
+        assert!(
+            !android
+                .join("app/src/main/cpp/NexaPortableBindingsJni.cpp")
+                .exists(),
+            "pure AOT Android project must not keep the portable JNI bridge"
+        );
     }
 
     #[test]

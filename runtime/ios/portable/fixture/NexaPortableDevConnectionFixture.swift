@@ -1,4 +1,17 @@
 import Foundation
+import SwiftUI
+
+/// Fixture-only stand-in for the generated Dev IR root. The portable harnesses
+/// do not link the full Dev IR runtime; generated hosts provide the real
+/// `NexaDevRuntimeRoot` with the same initializer.
+struct NexaDevRuntimeRoot: View {
+    let serverURL: String
+    let sessionToken: String
+
+    var body: some View {
+        Text("Dev IR fallback")
+    }
+}
 
 @MainActor
 enum NexaPortableDevConnectionFixture {
@@ -23,7 +36,10 @@ enum NexaPortableDevConnectionFixture {
                 delta: confirmedDelta,
                 baselineRevision: 40
             )
-            return "PASS · hello, NXPF/NXPD mounts, ACKs, rollback, mount-failure rollback"
+            try await verifyDevIRFallbackWhenNotNegotiated()
+            try await verifyRebuildRequiredFallsBack()
+            try await verifyUnsupportedBaselineFallsBack()
+            return "PASS · hello, NXPF/NXPD mounts, ACKs, rollback, mount-failure rollback, explicit Dev IR fallback"
         } catch {
             return "FAIL · \(error.localizedDescription)"
         }
@@ -59,9 +75,21 @@ enum NexaPortableDevConnectionFixture {
         try expectAcknowledgement(socket.sentMessages[1], revision: baselineRevision)
 
         guard let baselineGeneration = connection.receiver.session?.state.mountedProgram?.generation,
+              let baselineSession = connection.receiver.session,
+              let baselineMount = baselineSession.state.mountedProgram,
               connection.receiver.committedRevision == baselineRevision else {
             throw FixtureFailure("NXPF mount did not commit its session generation and revision")
         }
+        let baselineState = Dictionary(
+            uniqueKeysWithValues: baselineMount.stateValues.map { ($0.identity, $0.value) }
+        )
+        let baselineBoxes = Dictionary(
+            uniqueKeysWithValues: baselineMount.stateValues.compactMap { value -> (NexaPortableStateIdentity, NexaPortableStateBox)? in
+                guard let box = baselineMount.bindings.stateBox(forIdentity: value.identity) else { return nil }
+                return (value.identity, box)
+            }
+        )
+        let baselineNodes = nodeIDs(baselineMount.app)
 
         socket.receive(.data(delta))
         try await waitUntil {
@@ -78,7 +106,97 @@ enum NexaPortableDevConnectionFixture {
         }
         try await socket.waitForSentCount(3)
         try expectAcknowledgement(socket.sentMessages[2], revision: baselineRevision + 1)
+        guard connection.receiver.session === baselineSession,
+              let liveMount = baselineSession.state.mountedProgram,
+              liveMount.generation == baselineGeneration + 1 else {
+            throw FixtureFailure("NXPD replaced the mounted session instead of advancing it in place")
+        }
+        let liveState = Dictionary(
+            uniqueKeysWithValues: liveMount.stateValues.map { ($0.identity, $0.value) }
+        )
+        guard liveState == baselineState else {
+            throw FixtureFailure("NXPD lost per-instance or collection-item state values it did not change")
+        }
+        for (identity, box) in baselineBoxes {
+            guard liveMount.bindings.stateBox(forIdentity: identity) === box else {
+                throw FixtureFailure("NXPD replaced an unchanged per-identity box, invalidating focus/scroll observers")
+            }
+        }
+        guard baselineNodes.isSubset(of: nodeIDs(liveMount.app)) else {
+            throw FixtureFailure("NXPD dropped stable node identities, which would reset focus and scroll")
+        }
         connection.stop()
+    }
+
+    private static func verifyDevIRFallbackWhenNotNegotiated() async throws {
+        let socket = FixtureSocket()
+        let connection = makeConnection(socket: socket)
+        connection.start()
+        try await socket.waitForSentCount(1)
+        try expectHello(socket.sentMessages[0])
+
+        socket.receive(.string(try welcome(revision: 7, updateFormat: "dev_ir")))
+        try await waitUntil { connection.fallbackReason == .notNegotiated }
+        guard connection.receiver.presentedSession == nil,
+              socket.sentMessages.count == 1 else {
+            throw FixtureFailure("a non-portable Welcome mounted or acknowledged a portable program")
+        }
+        connection.stop()
+    }
+
+    private static func verifyRebuildRequiredFallsBack() async throws {
+        let socket = FixtureSocket()
+        let connection = makeConnection(socket: socket)
+        connection.start()
+        try await socket.waitForSentCount(1)
+        try expectHello(socket.sentMessages[0])
+
+        socket.receive(.string(#"{"type":"rebuild_required","payload":{"reason":"No portable baseline is installed for Ios; rebuild the dev host."}}"#))
+        try await waitUntil {
+            if case .serverRequestedRebuild = connection.fallbackReason { return true }
+            return false
+        }
+        connection.stop()
+    }
+
+    private static func verifyUnsupportedBaselineFallsBack() async throws {
+        let socket = FixtureSocket()
+        let connection = makeConnection(socket: socket)
+        connection.start()
+        try await socket.waitForSentCount(1)
+        try expectHello(socket.sentMessages[0])
+
+        socket.receive(.string(try welcome(revision: 40)))
+        socket.receive(.data(baselineFrame(Data([0x01]), revision: 40)))
+        try await waitUntil {
+            if case .programUnsupported = connection.fallbackReason { return true }
+            return false
+        }
+        guard connection.receiver.presentedSession == nil,
+              socket.sentMessages.count == 1 else {
+            throw FixtureFailure("an unsupported baseline was mounted or acknowledged")
+        }
+        connection.stop()
+    }
+
+    /// Stable node identities are the native focus/scroll identity inputs.
+    private static func nodeIDs(_ program: NexaPortableAppProgram) -> Set<UInt64> {
+        var ids = Set<UInt64>()
+        func visit(_ node: NexaPortableNode) {
+            ids.insert(node.id)
+            switch node {
+            case .text, .image, .button, .navigate:
+                break
+            case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
+                children.forEach(visit)
+            case let .branch(_, _, child):
+                visit(child)
+            case let .virtualizedCount(_, _, rowTemplate):
+                visit(rowTemplate)
+            }
+        }
+        program.screens.forEach { visit($0.content) }
+        return ids
     }
 
     private static func verifyRollbackDoesNotAcknowledge(
@@ -196,13 +314,16 @@ enum NexaPortableDevConnectionFixture {
         )
     }
 
-    private static func welcome(revision: UInt64) throws -> String {
+    private static func welcome(
+        revision: UInt64,
+        updateFormat: String = "program_delta_v1"
+    ) throws -> String {
         let payload: [String: Any] = [
             "type": "welcome",
             "payload": [
                 "protocol_version": 1,
                 "dev_ir_format_version": 1,
-                "update_format": "program_delta_v1",
+                "update_format": updateFormat,
                 "revision": String(revision),
             ],
         ]

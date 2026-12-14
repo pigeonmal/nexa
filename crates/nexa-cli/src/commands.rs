@@ -790,6 +790,12 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
             server.session_token().to_owned(),
         ]);
         super::project::run(&project_args)?;
+        super::project::build_runtime_artifacts(
+            &output,
+            &project_name,
+            &platform,
+            super::project::RuntimeArtifactMode::Dev,
+        )?;
         if compile_only {
             return build_platforms(
                 &output,
@@ -831,7 +837,12 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
     } else {
         super::project::run(&project_args)?;
         let mode = if host_mode == "ota" {
-            super::project::build_ota_runtime_artifacts(&output, &project_name, &platform)?;
+            super::project::build_runtime_artifacts(
+                &output,
+                &project_name,
+                &platform,
+                super::project::RuntimeArtifactMode::Ota,
+            )?;
             BuildMode::Ota
         } else {
             // Check the generated source tree before native compilation as

@@ -284,6 +284,14 @@ fn android_dev_runtime_preloads_compose_and_platform_dependencies() {
         dependencies.contains("implementation(\"androidx.navigation:navigation-compose:2.9.8\")")
     );
     assert!(!dependencies.contains("org.chromium.net:cronet-embedded"));
+    // Dev hosts package the portable JNI bridge, so the Gradle project must
+    // configure the same CMake/NDK inputs as an OTA host.
+    assert!(
+        dependencies
+            .contains("externalNativeBuild { cmake { path = file(\"src/main/cpp/CMakeLists.txt\")")
+    );
+    assert!(dependencies.contains("ndkVersion = \"28.2.13676358\""));
+    assert!(dependencies.contains("ndk { abiFilters.addAll(listOf(\"arm64-v8a\", \"x86_64\")) }"));
 }
 
 #[test]

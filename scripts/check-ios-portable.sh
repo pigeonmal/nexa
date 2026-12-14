@@ -145,4 +145,30 @@ xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
   -o "$module_dir/portable-binding-store-harness"
 "$module_dir/portable-binding-store-harness"
 
+# Receiver transaction harness: NXPF mount then verified NXPD preserves
+# per-identity values and stable node identities; a rejected patch and a
+# failed native mount both retain the last known good session.
+xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
+  -sdk "$host_sdk" -I runtime/ios/bindings -target "${host_arch}-apple-macosx14.0" \
+  -L "$target_dir/debug" -lnexa_runtime_ffi \
+  -Xlinker -rpath -Xlinker "$target_dir/debug" \
+  runtime/ios/primitives/NexaPortableNativePrimitives.swift \
+  runtime/ios/bindings/NexaPortableAsync.swift \
+  runtime/ios/bindings/NexaPortableRuntime.swift \
+  runtime/ios/bindings/NexaPortableBindingStore.swift \
+  runtime/ios/portable/NexaPortableRuntimeBootstrap.swift \
+  runtime/ios/portable/NexaPortableDevBaselineSlot.swift \
+  runtime/ios/portable/NexaPortableDevProgramFrame.swift \
+  runtime/ios/portable/NexaPortableDevProgramReceiver.swift \
+  runtime/ios/portable/NexaPortableProgramDecoder.swift \
+  runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/portable/NexaPortableNodeHost.swift \
+  runtime/ios/portable/NexaPortableRuntimeSession.swift \
+  runtime/ios/portable/NexaPortableFastList.swift \
+  runtime/ios/bindings/tests/NexaPortableDevReceiverHarness.swift \
+  -o "$module_dir/portable-dev-receiver-harness"
+"$module_dir/portable-dev-receiver-harness" \
+  runtime/ios/portable/fixture/portable-counter.nxb \
+  "$module_dir/confirmed.nxpd" "$module_dir/rollback.nxpd"
+
 bash scripts/check-ios-portable-transport.sh

@@ -31,6 +31,32 @@ internal sealed interface NexaPortableSessionOpenResult {
 }
 
 /**
+ * Session surface the development receiver can stage, render, and swap
+ * without owning the runtime or its native bindings. Production uses
+ * [NexaPortableRuntimeSession]; JVM tests use a fake.
+ */
+internal interface NexaPortableDevSession {
+    val generation: ULong
+    val program: NexaPortableAppProgram
+    val bindingState: NexaPortableBindingState
+
+    suspend fun dispatch(
+        functionId: UInt,
+        mountedInstance: ULong,
+        cancellationScope: ULong,
+    ): NexaPortableProgramResult
+
+    suspend fun forkDevCandidate(encodedDelta: ByteArray): NexaPortableDevForkResult
+
+    suspend fun close()
+}
+
+internal sealed interface NexaPortableDevForkResult {
+    data class Ready(val session: NexaPortableDevSession) : NexaPortableDevForkResult
+    data class Failed(val failure: NexaPortableProgramResult) : NexaPortableDevForkResult
+}
+
+/**
  * Owns an already-loaded Rust runtime and the native tree projected from its
  * consistent program/state snapshot. Open only after the FFI has accepted the
  * program. Opening consumes the [NexaPortableRuntimeHandle]: it transfers to
@@ -43,29 +69,30 @@ internal sealed interface NexaPortableSessionOpenResult {
 internal class NexaPortableRuntimeSession private constructor(
     ownedRuntimeHandle: Long,
     decoded: NexaPortableDecodedProgram,
-) {
+    adoptBindingsFrom: NexaPortableBindingState? = null,
+) : NexaPortableDevSession {
     private val operationMutex = Mutex()
     private val asyncExecutionMutex = Mutex()
     private var runtimeHandle by mutableLongStateOf(ownedRuntimeHandle)
     private var pendingPreviousRuntimeHandle by mutableLongStateOf(0L)
     private var bindings by mutableStateOf(NexaPortableBindingState().apply {
-        replaceAll(decoded.initialBindings, decoded.stateEntries)
+        replaceAll(decoded.initialBindings, decoded.stateEntries, adoptBindingsFrom)
     })
 
-    var program by mutableStateOf(decoded.app)
+    override var program by mutableStateOf(decoded.app)
         private set
 
     var stateBindings by mutableStateOf(decoded.stateBindings)
         private set
 
     private var generationValue by mutableLongStateOf(decoded.generation.toLong())
-    val generation: ULong get() = generationValue.toULong()
+    override val generation: ULong get() = generationValue.toULong()
 
     /** Last structured VM, FFI, or decoder failure; cleared after recovery. */
     var lastFailure by mutableStateOf<NexaPortableProgramResult?>(null)
         private set
 
-    val bindingState: NexaPortableBindingState get() = bindings
+    override val bindingState: NexaPortableBindingState get() = bindings
 
     /**
      * Reads and decodes one consistent native snapshot on a worker dispatcher.
@@ -112,10 +139,10 @@ internal class NexaPortableRuntimeSession private constructor(
      * Compose. A failed refresh leaves the existing native tree and bindings
      * mounted and is exposed through [lastFailure].
      */
-    suspend fun dispatch(
+    override suspend fun dispatch(
         functionId: UInt,
-        mountedInstance: ULong = 0uL,
-        cancellationScope: ULong = 0uL,
+        mountedInstance: ULong,
+        cancellationScope: ULong,
     ): NexaPortableProgramResult {
         val asyncResult = runAsync(
             functionId = functionId,
@@ -125,6 +152,10 @@ internal class NexaPortableRuntimeSession private constructor(
         val mapped = NexaPortableAsyncActionMapping.toProgramResult(asyncResult)
         return mapped ?: dispatchSynchronous(functionId)
     }
+
+    /** Convenience overload for callers that only need the canonical slot. */
+    suspend fun dispatch(functionId: UInt): NexaPortableProgramResult =
+        dispatch(functionId, 0uL, 0uL)
 
     private suspend fun dispatchSynchronous(functionId: UInt): NexaPortableProgramResult = operationMutex.withLock {
         val handle = runtimeHandle
@@ -394,7 +425,11 @@ internal class NexaPortableRuntimeSession private constructor(
                     try {
                         candidateHandle = candidate.takeRuntimeHandle()
                         val candidateSession = withContext(NonCancellable + Dispatchers.Main.immediate) {
-                            NexaPortableRuntimeSession(candidateHandle, preparation.decoded)
+                            NexaPortableRuntimeSession(
+                                candidateHandle,
+                                preparation.decoded,
+                                adoptBindingsFrom = bindings,
+                            )
                         }
                         transferred = true
                         NexaPortableSessionOpenResult.Ready(candidateSession)
@@ -410,6 +445,13 @@ internal class NexaPortableRuntimeSession private constructor(
                     }
                 }
             }
+        }
+
+    /** Receiver-facing wrapper over [forkLiveCandidate] with an opaque result. */
+    override suspend fun forkDevCandidate(encodedDelta: ByteArray): NexaPortableDevForkResult =
+        when (val fork = forkLiveCandidate(encodedDelta)) {
+            is NexaPortableSessionOpenResult.Ready -> NexaPortableDevForkResult.Ready(fork.session)
+            is NexaPortableSessionOpenResult.Failed -> NexaPortableDevForkResult.Failed(fork.failure)
         }
 
     /**
@@ -552,7 +594,11 @@ internal class NexaPortableRuntimeSession private constructor(
             withContext(NonCancellable) {
                 withContext(Dispatchers.Main.immediate) {
                     val rollbackBindings = NexaPortableBindingState().apply {
-                        replaceAll(rollbackProgram.initialBindings, rollbackProgram.stateEntries)
+                        replaceAll(
+                            rollbackProgram.initialBindings,
+                            rollbackProgram.stateEntries,
+                            adoptFrom = bindings,
+                        )
                     }
                     Snapshot.withMutableSnapshot {
                         runtimeHandle = previousHandle
@@ -581,7 +627,7 @@ internal class NexaPortableRuntimeSession private constructor(
      * Releases the Rust handle after pending VM work has finished. The caller
      * should invoke this from its app/session owner, not from composition.
      */
-    suspend fun close() {
+    override suspend fun close() {
         operationMutex.withLock {
             val handle = runtimeHandle
             val previousHandle = pendingPreviousRuntimeHandle

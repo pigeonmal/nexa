@@ -1,10 +1,17 @@
 import SwiftUI
 
-/// Opt-in development root for hosts that link NexaRuntimeFFI and ship the
-/// portable renderer. Existing generated DevRuntime roots remain Dev IR based.
+/// Development root for hosts that link NexaRuntimeFFI and ship the portable
+/// renderer. Portable selection is the default: the connection negotiates
+/// `program_delta_v1` (NXPF baseline + NXPD deltas) and mounts the typed
+/// session. When the server does not negotiate it, or the program is outside
+/// the portable subset, this root renders the Dev IR runtime and keeps an
+/// overlay diagnostic stating why the fallback happened. The fallback is
+/// explicit, never silent.
 @MainActor
 struct NexaPortableDevRuntimeRoot: View {
-    @State private var connection: NexaPortableDevConnection
+    @StateObject private var connection: NexaPortableDevConnection
+    private let serverURL: String
+    private let sessionToken: String
 
     init(
         serverURL: String,
@@ -12,7 +19,9 @@ struct NexaPortableDevRuntimeRoot: View {
         protocolVersion: Int,
         devIRFormatVersion: Int
     ) {
-        _connection = State(initialValue: NexaPortableDevConnection(
+        self.serverURL = serverURL
+        self.sessionToken = sessionToken
+        _connection = StateObject(wrappedValue: NexaPortableDevConnection(
             serverURL: serverURL,
             sessionToken: sessionToken,
             protocolVersion: protocolVersion,
@@ -21,9 +30,34 @@ struct NexaPortableDevRuntimeRoot: View {
     }
 
     var body: some View {
-        let receiver = connection.receiver
+        NexaPortableDevRuntimeRootContent(
+            connection: connection,
+            receiver: connection.receiver,
+            serverURL: serverURL,
+            sessionToken: sessionToken
+        )
+    }
+}
+
+/// The connection owns the socket loop; the receiver owns NXPF/NXPD
+/// transactions. Both are `ObservableObject`s (the OTA session's Combine
+/// pipeline), observed separately so a staged baseline, a confirmed delta,
+/// or a failure message invalidates exactly this content.
+@MainActor
+private struct NexaPortableDevRuntimeRootContent: View {
+    @ObservedObject var connection: NexaPortableDevConnection
+    @ObservedObject var receiver: NexaPortableDevProgramReceiver
+    let serverURL: String
+    let sessionToken: String
+
+    var body: some View {
         Group {
-            if let session = receiver.presentedSession,
+            if let fallback = connection.fallbackReason {
+                NexaDevRuntimeRoot(serverURL: serverURL, sessionToken: sessionToken)
+                    .overlay(alignment: .top) {
+                        notice(fallback.message)
+                    }
+            } else if let session = receiver.presentedSession,
                let generation = session.state.mountedProgram?.generation {
                 NexaPortableRuntimeHost(session: session)
                     .task(id: generation) {
@@ -37,15 +71,19 @@ struct NexaPortableDevRuntimeRoot: View {
             }
         }
         .overlay(alignment: .top) {
-            if let failure = receiver.failureMessage {
-                Text(failure)
-                    .font(.footnote)
-                    .padding(8)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.top, 8)
+            if connection.fallbackReason == nil, let failure = receiver.failureMessage {
+                notice(failure)
             }
         }
         .onAppear { connection.start() }
         .onDisappear { connection.stop() }
+    }
+
+    private func notice(_ message: String) -> some View {
+        Text(message)
+            .font(.footnote)
+            .padding(8)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.top, 8)
     }
 }

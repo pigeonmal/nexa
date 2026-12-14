@@ -769,6 +769,12 @@ fn rebuild_dev_app(
         }
     }
     crate::project::run(context.project_args)?;
+    crate::project::build_runtime_artifacts(
+        context.output,
+        context.project_name,
+        context.platform,
+        crate::project::RuntimeArtifactMode::Dev,
+    )?;
     build_platforms(
         context.output,
         context.project_name,

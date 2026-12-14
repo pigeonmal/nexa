@@ -667,12 +667,12 @@ fn development_runtime_is_debug_only_and_removed_by_aot_regeneration() {
     assert!(
         fs::read_to_string(&ios_app)
             .expect("read iOS app entry")
-            .contains("NexaDevRuntimeRoot")
+            .contains("NexaPortableDevRuntimeRoot")
     );
     assert!(
         fs::read_to_string(&android_root)
             .expect("read Android activity")
-            .contains("NexaDevRuntimeRoot")
+            .contains("NexaPortableDevRuntimeRoot")
     );
     let android_runtime = fs::read_to_string(
         output.join("android/app/src/main/java/dev/nexa/runtimesmoke/NexaDevRuntime.kt"),
@@ -1472,7 +1472,8 @@ fn development_remote_images_use_the_release_coil_and_cronet_pipeline() {
         "colorScheme = if (isSystemInDarkTheme()) darkColorScheme(primary = Color(0xFF0A84FF)"
     ));
     assert!(activity.contains("else lightColorScheme(primary = Color(0xFF007AFF)"));
-    assert!(activity.contains("NexaDevRuntimeRoot(serverURL = "));
+    assert!(activity.contains("NexaPortableDevRuntimeRoot(serverURL = "));
+    assert!(activity.contains("devIRFallback = { reason ->"));
     assert!(
         output
             .join("android/app/src/main/res/values/nexa_theme.xml")

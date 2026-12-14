@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -23,6 +24,13 @@ internal enum class NexaPortableReceiverRejection {
 internal enum class NexaPortableCandidateKind {
     BASELINE,
     LIVE_DELTA,
+}
+
+/** Baseline opener outcome the receiver can stage without owning JNI. */
+internal sealed interface NexaPortableDevBaselineResult {
+    data class Ready(val session: NexaPortableDevSession) : NexaPortableDevBaselineResult
+    data class Failed(val failure: NexaPortableProgramResult) : NexaPortableDevBaselineResult
+    data object RuntimeUnavailable : NexaPortableDevBaselineResult
 }
 
 internal sealed interface NexaPortableReceiverResult {
@@ -54,18 +62,30 @@ internal sealed interface NexaPortableReceiverResult {
  * swaps the candidate into the confirmed slot; rollback discards it.
  */
 internal class NexaPortableDevReceiver(
-    private val runtimeFactory: () -> NexaPortableRuntimeHandle? = {
+    runtimeFactory: () -> NexaPortableRuntimeHandle? = {
         NexaPortableBindings.createRuntime()
     },
+    private val baselineOpener: suspend (NexaPortableWireFrame.Baseline) -> NexaPortableDevBaselineResult = { baseline ->
+        when (val opened = NexaPortableAppBootstrap.openBaseline(
+            baseline = baseline,
+            runtimeFactory = runtimeFactory,
+        )) {
+            is NexaPortableBootstrapResult.Ready -> NexaPortableDevBaselineResult.Ready(opened.session)
+            is NexaPortableBootstrapResult.Failed -> NexaPortableDevBaselineResult.Failed(opened.failure)
+            NexaPortableBootstrapResult.RuntimeUnavailable ->
+                NexaPortableDevBaselineResult.RuntimeUnavailable
+        }
+    },
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
     private val operationMutex = Mutex()
 
     /** Last host-confirmed portable session. */
-    var session: NexaPortableRuntimeSession? by mutableStateOf(null)
+    var session: NexaPortableDevSession? by mutableStateOf(null)
         private set
 
     /** Candidate tree for mounting, or [session] when no candidate is pending. */
-    var presentedSession: NexaPortableRuntimeSession? by mutableStateOf(null)
+    var presentedSession: NexaPortableDevSession? by mutableStateOf(null)
         private set
 
     /** Last host-confirmed ProgramDelta sequence revision. */
@@ -79,10 +99,14 @@ internal class NexaPortableDevReceiver(
     var pendingCandidateKind: NexaPortableCandidateKind? by mutableStateOf(null)
         private set
 
+    /** Last rejected frame, retained for the host's diagnostic overlay. */
+    var lastRejection: NexaPortableReceiverResult.Rejected? by mutableStateOf(null)
+        private set
+
     suspend fun receive(encodedFrame: ByteArray): NexaPortableReceiverResult =
         operationMutex.withLock {
             receiveLocked(encodedFrame)
-        }
+        }.also(::publishRejection)
 
     /**
      * Network-free entry: accepts exactly one NXPD ProgramDelta frame and
@@ -106,7 +130,7 @@ internal class NexaPortableDevReceiver(
                 )
             }
             stageDeltaLocked(frame)
-        }
+        }.also(::publishRejection)
 
     private suspend fun receiveLocked(encodedFrame: ByteArray): NexaPortableReceiverResult {
         val frame = decodeFrame(encodedFrame)
@@ -168,6 +192,7 @@ internal class NexaPortableDevReceiver(
                 activeRevision = null
                 pendingRevision = null
                 pendingCandidateKind = null
+                lastRejection = null
             }
         }
     }
@@ -175,12 +200,9 @@ internal class NexaPortableDevReceiver(
     private suspend fun stageBaselineLocked(
         baseline: NexaPortableWireFrame.Baseline,
     ): NexaPortableReceiverResult {
-        val opened = NexaPortableAppBootstrap.openBaseline(
-            baseline = baseline,
-            runtimeFactory = runtimeFactory,
-        )
+        val opened = baselineOpener(baseline)
         return when (opened) {
-            is NexaPortableBootstrapResult.Ready -> {
+            is NexaPortableDevBaselineResult.Ready -> {
                 withContext(NonCancellable) {
                     publishState {
                         presentedSession = opened.session
@@ -190,11 +212,11 @@ internal class NexaPortableDevReceiver(
                 }
                 NexaPortableReceiverResult.BaselinePending(baseline.revision)
             }
-            is NexaPortableBootstrapResult.Failed -> NexaPortableReceiverResult.Rejected(
+            is NexaPortableDevBaselineResult.Failed -> NexaPortableReceiverResult.Rejected(
                 NexaPortableReceiverRejection.BASELINE_REJECTED,
                 opened.failure,
             )
-            NexaPortableBootstrapResult.RuntimeUnavailable -> NexaPortableReceiverResult.Rejected(
+            NexaPortableDevBaselineResult.RuntimeUnavailable -> NexaPortableReceiverResult.Rejected(
                 NexaPortableReceiverRejection.BASELINE_REJECTED,
                 NexaPortableProgramResult.InvalidBuffer,
             )
@@ -220,8 +242,8 @@ internal class NexaPortableDevReceiver(
                 NexaPortableReceiverRejection.NO_ACTIVE_SESSION,
             )
 
-        return when (val candidate = confirmedSession.forkLiveCandidate(delta.encoded)) {
-            is NexaPortableSessionOpenResult.Ready -> {
+        return when (val candidate = confirmedSession.forkDevCandidate(delta.encoded)) {
+            is NexaPortableDevForkResult.Ready -> {
                 try {
                     withContext(NonCancellable) {
                         publishState {
@@ -240,7 +262,7 @@ internal class NexaPortableDevReceiver(
                     generation = candidate.session.generation,
                 )
             }
-            is NexaPortableSessionOpenResult.Failed -> NexaPortableReceiverResult.Rejected(
+            is NexaPortableDevForkResult.Failed -> NexaPortableReceiverResult.Rejected(
                 NexaPortableReceiverRejection.DELTA_REJECTED,
                 candidate.failure,
             )
@@ -319,8 +341,14 @@ internal class NexaPortableDevReceiver(
     }
 
     private suspend fun publishState(update: () -> Unit) {
-        withContext(Dispatchers.Main.immediate) {
+        withContext(mainDispatcher) {
             Snapshot.withMutableSnapshot(update)
         }
+    }
+
+    /** Publishes the latest frame outcome without holding the operation lock. */
+    private fun publishRejection(result: NexaPortableReceiverResult) {
+        val rejection = result as? NexaPortableReceiverResult.Rejected
+        Snapshot.withMutableSnapshot { lastRejection = rejection }
     }
 }

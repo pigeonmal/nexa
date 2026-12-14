@@ -238,12 +238,26 @@ schema adapter, and atomic native-tree/state swap are still unimplemented.
 
 ### Development transport envelopes
 
-The development protocol keeps legacy Dev IR as its default format. A native
-host may advertise `program_delta_v1` in `Hello.update_formats` only after it
-can load `.nxb` and apply updates through the portable runtime. The server
-returns that selection in `Welcome.update_format`; one client connection must
-not mix Dev IR and portable revisions. `RequestFullModule` remains the resync
-request and returns the selected format's baseline.
+Generated development hosts default to the portable format: the dev root
+(`NexaPortableDevRuntimeRoot` on iOS, `NexaPortableDevRuntimeRoot` on Android)
+advertises `program_delta_v1` in `Hello.update_formats`, mounts NXPF baselines
+into a `NexaPortableRuntimeSession`, and applies NXPD deltas transactionally.
+A host may advertise `program_delta_v1` only after it can load `.nxb` and apply
+updates through the portable runtime. The server returns that selection in
+`Welcome.update_format`; one client connection must not mix Dev IR and portable
+revisions. When the server does not select `program_delta_v1`, asks for a
+rebuild, or the NXPF baseline is rejected with no portable program mounted, the
+root falls back to the Dev IR runtime with a visible diagnostic — the fallback
+is explicit, never silent. `RequestFullModule` remains the resync request and
+returns the selected format's baseline. Development and OTA hosts share the
+same deployment floor and observation pipeline (§5.5 parity): iOS dev keeps the
+configured iOS 16 target and the Combine (`ObservableObject`) portable session
+used by OTA, with per-`StateIdentity` publication and no `AnyView` erasure.
+iOS dev builds link the prebuilt Rust `NexaRuntime.xcframework` without the OTA
+store, signing, or baseline staging; Android dev builds package the JNI/CMake
+FFI without `NEXA_ENABLE_OTA_STORE`. Pure AOT release generation excludes all
+VM, Dev, and OTA artifacts (verified by the release-artifact and template
+gates).
 
 The portable baseline binary frame is `NXPF` v1: `magic[4]="NXPF"`,
 `revision:u64`, `payload_length:u32`, followed by exactly that many canonical
@@ -261,9 +275,10 @@ and advances the retained baseline only after a delta applies and encodes
 successfully. A later Dev IR publication clears that target's portable
 baseline, so a typed client cannot attach to stale bytecode. The CLI watcher
 compiles and publishes typed baselines/deltas for clients that negotiate this
-format. Generated iOS and Android Dev hosts now stage the portable dev roots
+format. Generated iOS and Android Dev hosts stage the portable dev roots
 (`NexaPortableDevRuntimeRoot`, `NexaPortableDevReceiver`/`DevConnection`)
-alongside the Dev IR root; selection remains opt-in per host. Applying one NXPD
+alongside the Dev IR root, and the generated dev entry selects the portable
+root by default (above). Applying one NXPD
 frame is transactional: a candidate runtime is forked, its NXVS v2 snapshot is
 decoded and the native tree prepared off-screen, and the active handle, tree and
 state swap in one UI transaction. Any failure discards the candidate and keeps

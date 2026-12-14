@@ -16,6 +16,8 @@ with zipfile.ZipFile(artifact, 'w', compression=zipfile.ZIP_STORED) as z:
         library = b'\x7fELF\x02\x01' + b'nexa_runtime_load_program_at_revision_v1\0nexa_update_store_open_v1'
         if variant == 'missing_abi': library = b'\x7fELF\x02\x01'
         z.writestr('base/lib/arm64-v8a/libnexa_portable_bindings.so', library)
+        if variant == 'portable_linkage':
+            z.writestr('base/lib/arm64-v8a/libnexa_runtime_ffi.so', b'\x7fELF portable rust runtime')
     elif platform == 'ios':
         app = 'Payload/NexaFixture.app/'
         plist = {'CFBundleExecutable': 'NexaFixture', 'CFBundleIdentifier': 'dev.nexa.fixture'}
@@ -27,6 +29,8 @@ with zipfile.ZipFile(artifact, 'w', compression=zipfile.ZIP_STORED) as z:
         if variant == 'missing_abi': executable = b'\xcf\xfa\xed\xfe'
         if variant == 'dev_marker': executable += b'NexaDevRuntime'
         z.writestr(app + 'NexaFixture', executable)
+        if variant == 'portable_linkage':
+            z.writestr(app + 'Frameworks/NexaRuntime.xcframework/Info.plist', b'nexa_runtime_ static framework')
     else:
         raise ValueError(platform)
 "#;
@@ -109,6 +113,11 @@ fn ota_gate_rejects_dev_runtime_markers_and_aot_gate_still_rejects_ota_payloads(
         assert!(
             !scan("aot", &valid_ota).status.success(),
             "pure AOT gate accepted {platform} OTA package"
+        );
+        let portable_linkage = fixture(directory.path(), platform, "portable_linkage");
+        assert!(
+            !scan("aot", &portable_linkage).status.success(),
+            "pure AOT gate accepted {platform} portable Rust runtime linkage"
         );
     }
 }

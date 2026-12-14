@@ -691,6 +691,11 @@
         "android": "covered"
       },
       {
+        "name": "EnumPayloadValue",
+        "ios": "covered",
+        "android": "covered"
+      },
+      {
         "name": "PluginEnumValue",
         "ios": "covered",
         "android": "covered"

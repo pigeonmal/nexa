@@ -106,6 +106,8 @@ fn typecheck_ios_hosts(hosts: &[(&str, &str, Vec<String>)], sdk: &str) {
                         .arg("-target")
                         .arg(*deployment_target)
                         .args(sources)
+                        .arg("-I")
+                        .arg(swift_ffi_module_path())
                         .output()
                         .expect("Swift compiler should start");
                     assert!(
@@ -585,6 +587,8 @@ fn animations_and_segmented_control_dev_runtime_hosts_compile_when_native_toolch
                 "arm64-apple-ios16.0-simulator",
             ])
             .args(swift_sources(&ios.join("ios/NexaAnimationDev")))
+            .arg("-I")
+            .arg(swift_ffi_module_path())
             .output()
             .expect("Swift compiler should start for the animation DevRuntime host");
         assert!(
@@ -848,6 +852,8 @@ fn imported_websocket_screen_generates_a_hot_reloadable_plugin_bridge() {
                 "arm64-apple-ios16.0-simulator",
             ])
             .args(swift_sources(&ios.join("ios/NexaWebSocketDemo")))
+            .arg("-I")
+            .arg(swift_ffi_module_path())
             .output()
             .expect("Swift compiler should start for the WebSocket DevRuntime host");
         assert!(
@@ -1359,6 +1365,8 @@ fn generated_network_cache_policy_aot_and_dev_hosts_compile_when_native_toolchai
             .args(swift_sources(
                 &ios_dev.join("ios/NexaNetworkCachePolicyDev"),
             ))
+            .arg("-I")
+            .arg(swift_ffi_module_path())
             .output()
             .expect("Swift compiler should start for the network cache-policy DevRuntime host");
         assert!(
@@ -1392,6 +1400,13 @@ fn example_app_dir(example: &str) -> String {
         }
     }
     name
+}
+
+/// Module search path exposing the Rust `NexaRuntimeFFI` interface to a
+/// source-level Swift typecheck (the generated project links the compiled
+/// framework; typecheck-only runs import the checked-in modulemap).
+fn swift_ffi_module_path() -> String {
+    format!("{}/../../runtime/ios/bindings", env!("CARGO_MANIFEST_DIR"))
 }
 
 fn swift_sources(root: &Path) -> Vec<String> {
