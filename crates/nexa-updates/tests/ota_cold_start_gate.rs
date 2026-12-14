@@ -4,9 +4,14 @@
 //! record/enum/list aggregate state, then times one cold-start path:
 //!
 //! `InstallStore::open` -> `select_for_startup` (re-reads the selected artifact
-//! and runs Ed25519 + SHA-256 bundle verification) -> copy selected program and
-//! resources -> ABI 6 bytecode verification -> VM initial-state materialization
+//! and runs Ed25519 + SHA-256 bundle verification, including every NXRS
+//! resource payload in the candidate) -> copy selected program and resources
+//! -> ABI 6 bytecode verification -> VM initial-state materialization
 //! -> first NXVS v2 snapshot encode.
+//!
+//! The measured candidate carries multiple resources (image + content
+//! payloads, ~272 KiB total, well within the bundle caps) in addition to the
+//! program, and the timed path copies/verifies all of them.
 //!
 //! The native boundary calls exactly these operations: `nexa-runtime-ffi`
 //! selects through `InstallStore`, verifies with `VerifiedProgram`, and encodes
@@ -126,9 +131,23 @@ fn ota_cold_start_stays_within_budget() {
         revoked_at_sequence: None,
     };
 
-    let hero = vec![0x5au8; 4096];
+    // Multi-resource candidate payload (images + content), realistic sizes
+    // within the existing bundle caps. Deterministic patterned bytes so the
+    // SHA-256 verification in `select_for_startup` does real work.
+    let patterned = |seed: u8, len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
+    };
+    let hero = patterned(0x5a, 128 * 1024);
+    let thumbnail = patterned(0x31, 32 * 1024);
+    let content = patterned(0x7e, 64 * 1024);
+    let font = patterned(0x19, 48 * 1024);
     let mut resources = BTreeMap::new();
+    resources.insert("assets/content.bin".to_owned(), content.clone());
+    resources.insert("assets/font.bin".to_owned(), font.clone());
     resources.insert("assets/hero.bin".to_owned(), hero.clone());
+    resources.insert("assets/thumb.bin".to_owned(), thumbnail.clone());
     let manifest = BundleManifest {
         schema_version: BundleManifest::SCHEMA_VERSION,
         app_id: candidate.manifest.app_identity.clone(),
@@ -142,11 +161,15 @@ fn ota_cold_start_stays_within_budget() {
             sha256: Sha256Digest::of(&candidate_bytes),
         },
         sections: sections(&decoded_candidate),
-        resources: vec![ResourceDigest {
-            id: "assets/hero.bin".into(),
-            size: hero.len() as u64,
-            sha256: Sha256Digest::of(&hero),
-        }],
+        // BTreeMap iteration order is sorted by ID, as the manifest requires.
+        resources: resources
+            .iter()
+            .map(|(id, bytes)| ResourceDigest {
+                id: id.clone(),
+                size: bytes.len() as u64,
+                sha256: Sha256Digest::of(bytes),
+            })
+            .collect(),
         required_capabilities: candidate
             .capabilities
             .iter()
@@ -220,7 +243,7 @@ fn ota_cold_start_stays_within_budget() {
         assert_eq!(&snapshot[..4], b"NXVS");
         assert_eq!(u16::from_le_bytes([snapshot[4], snapshot[5]]), 2);
         assert_eq!(program_copy, candidate_bytes);
-        assert_eq!(resource_copy.get("assets/hero.bin"), Some(&hero));
+        assert_eq!(resource_copy, resources);
 
         // Untimed cross-check through the actual native boundary: loading the
         // same program through `nexa-runtime-ffi` performs the same ABI 6

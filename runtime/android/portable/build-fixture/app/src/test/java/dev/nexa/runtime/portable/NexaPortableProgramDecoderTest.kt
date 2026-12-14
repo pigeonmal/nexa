@@ -30,6 +30,7 @@ class NexaPortableProgramDecoderTest {
         val snapshot = snapshotFor(
             strings = listOf("resource-7", "Company logo"),
             minimumRuntimeAbi = 4u,
+            resources = listOf(ResourceFixture(7u, "image/jpeg", byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xd9.toByte()))),
             renderTemplates = listOf(
                 TemplateFixture(
                     7u,
@@ -49,10 +50,14 @@ class NexaPortableProgramDecoderTest {
             ),
         )
 
+        val decoded = decodeNexaPortableProgram(snapshot)
         assertEquals(
             NexaPortableNode.ImageNode(100L, "resource-7", true, "Company logo"),
-            decodeNexaPortableProgram(snapshot).app.screens.single().content,
+            decoded.app.screens.single().content,
         )
+        val descriptor = decoded.resourceDescriptors["resource-7"] ?: error("missing descriptor")
+        assertEquals("image/jpeg", descriptor.mediaType)
+        assertEquals(4uL, descriptor.byteLength)
     }
 
     @Test
@@ -1237,6 +1242,7 @@ class NexaPortableProgramDecoderTest {
         renderTemplates: List<TemplateFixture>? = null,
         minimumRuntimeAbi: UInt = if (renderTemplates.isNullOrEmpty()) 1u else 2u,
         constantsSection: ByteArray? = null,
+        resources: List<ResourceFixture> = emptyList(),
     ): NexaPortableRuntimeSnapshot {
         val constants = constantsSection ?: section {
             u32(0u) // type count
@@ -1363,13 +1369,25 @@ class NexaPortableProgramDecoderTest {
         }
         val functions = section { u32(0u) }
         val capabilities = section { u32(0u) }
-        val payloads = listOf(
+        val payloads = mutableListOf(
             2 to constants,
             3 to stateSchema,
             4 to templates,
             5 to functions,
             6 to capabilities,
         )
+        if (resources.isNotEmpty()) {
+            val resourceSection = section {
+                u32(resources.size.toUInt())
+                resources.forEach { resource ->
+                    u32(resource.id)
+                    utf8(resource.mediaType)
+                    u64(resource.bytes.size.toLong())
+                    bytes(MessageDigest.getInstance("SHA-256").digest(resource.bytes))
+                }
+            }
+            payloads += 7 to resourceSection
+        }
         val manifest = section {
             utf8("Demo")
             u32(minimumRuntimeAbi)
@@ -1504,6 +1522,8 @@ class NexaPortableProgramDecoderTest {
         val fingerprint: ByteArray,
         val dependencies: List<UInt>,
     )
+
+    private data class ResourceFixture(val id: UInt, val mediaType: String, val bytes: ByteArray)
 
     private data class TemplateFixture(
         val id: UInt,

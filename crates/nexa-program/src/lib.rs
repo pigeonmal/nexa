@@ -36,6 +36,40 @@ pub const MAX_RECORD_ITEMS: usize = 65_536;
 pub const MAX_EXTRACTION_PATH_STEPS: usize = 64;
 /// Maximum encoded development delta size (including its 12-byte envelope).
 pub const MAX_DELTA_BYTES: usize = 32 * 1024 * 1024;
+/// Raster image media types accepted for packaged `Image` resources. The
+/// descriptor is the only place the media type is recorded (`.nxb` section
+/// 7); NXRS v1 carries id+length+digest+bytes per entry and is unchanged.
+pub const IMAGE_PNG_MEDIA_TYPE: &str = "image/png";
+pub const IMAGE_JPEG_MEDIA_TYPE: &str = "image/jpeg";
+pub const IMAGE_WEBP_MEDIA_TYPE: &str = "image/webp";
+/// Bounded JSON string catalog: `{"format":1,"kind":"strings","locale":..,"entries":{..}}`.
+pub const STRING_CATALOG_MEDIA_TYPE: &str = "application/x-nexa-strings+json";
+/// Bounded JSON theme catalog: `{"format":1,"kind":"theme","name":..,"tokens":{..}}`.
+pub const THEME_CATALOG_MEDIA_TYPE: &str = "application/x-nexa-theme+json";
+/// Per-resource cap matching the NXRS installers' per-entry bound.
+pub const MAX_IMAGE_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
+/// Content catalogs are small text payloads, not media: 1 MiB per catalog.
+pub const MAX_CONTENT_CATALOG_BYTES: u64 = 1024 * 1024;
+/// Maximum entries/tokens in one content catalog (mirrored by native parsers).
+pub const MAX_CONTENT_CATALOG_ENTRIES: usize = 8192;
+/// Maximum UTF-8 bytes of one catalog key (mirrored by native parsers).
+pub const MAX_CONTENT_CATALOG_KEY_BYTES: usize = 256;
+/// Maximum UTF-8 bytes of one catalog value (mirrored by native parsers).
+pub const MAX_CONTENT_CATALOG_VALUE_BYTES: usize = 4096;
+
+pub fn is_image_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        IMAGE_PNG_MEDIA_TYPE | IMAGE_JPEG_MEDIA_TYPE | IMAGE_WEBP_MEDIA_TYPE
+    )
+}
+
+pub fn is_content_catalog_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        STRING_CATALOG_MEDIA_TYPE | THEME_CATALOG_MEDIA_TYPE
+    )
+}
 const DELTA_MAGIC: &[u8; 4] = b"NXPD";
 const DELTA_CODEC_VERSION: u16 = 1;
 const SECTION_OPTIONAL: u16 = 1;
@@ -1033,6 +1067,7 @@ impl PortableProgram {
         )?;
         let mut resources_by_id = BTreeMap::new();
         for resource in &self.resources {
+            validate_resource_descriptor(resource)?;
             if resources_by_id.insert(resource.id, resource).is_some() {
                 return Err(ProgramError::InvalidPayload("duplicate resource id"));
             }
@@ -1582,6 +1617,38 @@ fn validate_template(
     Ok(())
 }
 
+/// Descriptor-level resource rules shared by full programs and delta
+/// candidates. Recognised image and content-catalog media types get their
+/// stricter caps; other well-formed media types stay opaque generic
+/// resources (never parsed as images or catalogs by native resolvers), so
+/// pre-existing generic descriptors (for example `application/octet-stream`
+/// in CLI packaging fixtures) keep validating under `.nxb` v1.
+fn validate_resource_descriptor(resource: &ResourceDescriptor) -> Result<(), ProgramError> {
+    let media_type = resource.media_type.as_str();
+    let well_formed = !media_type.is_empty()
+        && media_type.len() <= 128
+        && media_type.contains('/')
+        && media_type.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'/' | b'.' | b'-' | b'+' | b'_')
+        });
+    if !well_formed {
+        return Err(ProgramError::InvalidPayload("resource media type"));
+    }
+    let cap = if is_content_catalog_media_type(media_type) {
+        MAX_CONTENT_CATALOG_BYTES
+    } else {
+        MAX_IMAGE_RESOURCE_BYTES
+    };
+    if resource.byte_length == 0 || resource.byte_length > cap {
+        return Err(ProgramError::InvalidPayload(
+            "resource byte length exceeds its media bound",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_image_render_node(
     node: &RenderNode,
     constants: &[Constant],
@@ -1621,12 +1688,7 @@ fn validate_image_render_node(
             "packaged Image resource descriptor",
         ));
     };
-    if resource.byte_length == 0
-        || !matches!(
-            resource.media_type.as_str(),
-            "image/png" | "image/jpeg" | "image/webp"
-        )
-    {
+    if resource.byte_length == 0 || !is_image_media_type(&resource.media_type) {
         return Err(ProgramError::InvalidPayload(
             "packaged Image resource format",
         ));
@@ -3305,7 +3367,7 @@ mod tests {
         base.resources.push(ResourceDescriptor {
             id: ResourceId(9),
             media_type: "text/plain".into(),
-            byte_length: 0,
+            byte_length: 1,
             sha256: [9; 32],
         });
         let mut next = base.clone();
@@ -3347,7 +3409,7 @@ mod tests {
         next.resources.push(ResourceDescriptor {
             id: ResourceId(6),
             media_type: "text/plain".into(),
-            byte_length: 0,
+            byte_length: 1,
             sha256: [6; 32],
         });
         let mut base_declarations = sample_declarations();
@@ -3981,7 +4043,7 @@ d748ea778adc52bc498ce80524c014b811190000000000000100000001000000
             ResourceDescriptor {
                 id: ResourceId(4),
                 media_type: "text/plain".into(),
-                byte_length: 0,
+                byte_length: 1,
                 sha256: [0; 32],
             },
         );
@@ -4152,5 +4214,141 @@ d748ea778adc52bc498ce80524c014b811190000000000000100000001000000
             }
             exercise(&input);
         }
+    }
+
+    fn image_program(media_type: &str, byte_length: u64) -> PortableProgram {
+        let mut program = sample();
+        program.manifest.minimum_runtime_abi = 4;
+        program
+            .types_and_constants
+            .constants
+            .push(Constant::String("resource-9".into()));
+        program
+            .types_and_constants
+            .constants
+            .push(Constant::String("description".into()));
+        let node = &mut program.templates[0].nodes[0];
+        node.kind = BuiltinNodeKind::Image;
+        node.arguments = vec![
+            TypedNodeValue::Constant(1),
+            TypedNodeValue::Bool(true),
+            TypedNodeValue::Constant(2),
+        ];
+        program.resources.push(ResourceDescriptor {
+            id: ResourceId(9),
+            media_type: media_type.into(),
+            byte_length,
+            sha256: [9; 32],
+        });
+        program
+    }
+
+    #[test]
+    fn image_descriptors_accept_png_jpeg_and_webp_and_reject_other_rasters() {
+        for media_type in [
+            IMAGE_PNG_MEDIA_TYPE,
+            IMAGE_JPEG_MEDIA_TYPE,
+            IMAGE_WEBP_MEDIA_TYPE,
+        ] {
+            let program = image_program(media_type, 128);
+            assert_eq!(program.validate(), Ok(()), "{media_type}");
+            let encoded = program.encode().expect("image program encodes");
+            let decoded = PortableProgram::decode(&encoded).expect("image program decodes");
+            assert_eq!(decoded.resources, program.resources);
+            assert_eq!(decoded.encode().expect("decoded re-encodes"), encoded);
+        }
+        for media_type in ["image/gif", "image/svg+xml", "application/octet-stream"] {
+            assert!(
+                image_program(media_type, 128).validate().is_err(),
+                "{media_type} must not satisfy an Image node"
+            );
+        }
+        assert!(image_program(IMAGE_PNG_MEDIA_TYPE, 0).validate().is_err());
+        assert!(
+            image_program(IMAGE_JPEG_MEDIA_TYPE, MAX_IMAGE_RESOURCE_BYTES + 1)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn content_catalog_descriptors_are_bounded_and_fail_closed_on_bad_media() {
+        for media_type in [STRING_CATALOG_MEDIA_TYPE, THEME_CATALOG_MEDIA_TYPE] {
+            let mut program = sample();
+            program.resources.push(ResourceDescriptor {
+                id: ResourceId(11),
+                media_type: media_type.into(),
+                byte_length: MAX_CONTENT_CATALOG_BYTES,
+                sha256: [11; 32],
+            });
+            assert_eq!(program.validate(), Ok(()), "{media_type} at cap");
+            program.resources[0].byte_length = MAX_CONTENT_CATALOG_BYTES + 1;
+            assert!(program.validate().is_err(), "{media_type} over cap");
+            program.resources[0].byte_length = 0;
+            assert!(program.validate().is_err(), "{media_type} empty");
+        }
+        // Legacy generic descriptors remain opaque and valid when non-empty.
+        let mut program = sample();
+        program.resources.push(ResourceDescriptor {
+            id: ResourceId(12),
+            media_type: "application/octet-stream".into(),
+            byte_length: 3,
+            sha256: [12; 32],
+        });
+        assert_eq!(program.validate(), Ok(()));
+
+        for bad in ["", "IMAGE/PNG", "image png", "image/png;evil", "no-slash"] {
+            let mut program = sample();
+            program.resources.push(ResourceDescriptor {
+                id: ResourceId(13),
+                media_type: bad.into(),
+                byte_length: 3,
+                sha256: [13; 32],
+            });
+            assert!(program.validate().is_err(), "{bad:?} rejected");
+        }
+        let mut duplicate = sample();
+        for _ in 0..2 {
+            duplicate.resources.push(ResourceDescriptor {
+                id: ResourceId(14),
+                media_type: STRING_CATALOG_MEDIA_TYPE.into(),
+                byte_length: 3,
+                sha256: [14; 32],
+            });
+        }
+        assert!(duplicate.validate().is_err(), "duplicate resource id");
+    }
+
+    #[test]
+    fn content_only_delta_changes_only_the_catalog_descriptor_atomically() {
+        let mut base = sample();
+        base.resources.push(ResourceDescriptor {
+            id: ResourceId(21),
+            media_type: STRING_CATALOG_MEDIA_TYPE.into(),
+            byte_length: 40,
+            sha256: [21; 32],
+        });
+        let mut next = base.clone();
+        next.resources[0].byte_length = 41;
+        next.resources[0].sha256 = [22; 32];
+        let declarations = sample_declarations();
+        let base_before = base.clone();
+        let delta = ProgramDelta::between(&base, &next, 7, &declarations, &declarations)
+            .expect("content-only diff is valid")
+            .expect("content-only diff is delta-representable");
+        let candidate = delta
+            .apply_to(&base, 7, &declarations)
+            .expect("content-only candidate applies");
+        assert_eq!(candidate.program.encode().unwrap(), next.encode().unwrap());
+        assert_eq!(candidate.program.templates, base.templates);
+        assert_eq!(candidate.program.functions, base.functions);
+        assert_eq!(base, base_before, "base is never mutated by a candidate");
+
+        // An oversized catalog in the next program fails closed at diff time
+        // and leaves the base program usable as last-known-good.
+        let mut oversized = base.clone();
+        oversized.resources[0].byte_length = MAX_CONTENT_CATALOG_BYTES + 1;
+        assert!(ProgramDelta::between(&base, &oversized, 7, &declarations, &declarations).is_err());
+        assert_eq!(base, base_before);
     }
 }

@@ -20,7 +20,12 @@ libc = "=0.2.189"
 nexa-testkit = { path = "../nexa-testkit" }
 nexa-compiler = { path = "../nexa-compiler" }
 nexa-vm = { path = "../nexa-vm" }
-nexa-runtime-ffi = { path = "../nexa-runtime-ffi" }
-tokio = { version = "1", features = ["macros", "rt"] }
+nexa-runtime-ffi = { path = "../nexa-runtime-ffi", features = ["ota-store"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
 tempfile = "3"
+rcgen = "0.13"
+rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
+futures = "0.3"
+aws-lc-rs = "1"
 

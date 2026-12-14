@@ -14,9 +14,11 @@ pub use compile::{
 };
 pub use nexa_diagnostics::{CompileError, CompileWarning, Span, WarningCode};
 pub use portable::{
-    PortableCompilation, PortableCompileError, PortableImageResource, PortableUnsupportedConstruct,
-    compile_portable, compile_portable_with_declarations, lower_portable,
-    lower_portable_with_declarations, lower_portable_with_declarations_and_resources,
+    PortableCompilation, PortableCompileError, PortableContentKind, PortableContentResource,
+    PortableImageResource, PortableUnsupportedConstruct, compile_portable,
+    compile_portable_with_declarations, lower_portable, lower_portable_with_declarations,
+    lower_portable_with_declarations_and_all_resources,
+    lower_portable_with_declarations_and_resources, portable_content_resource_id,
     portable_image_resource_id,
 };
 

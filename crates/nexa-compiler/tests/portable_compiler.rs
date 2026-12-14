@@ -1,8 +1,10 @@
 use nexa_bytecode::RegisterType;
 use nexa_compiler::{
-    PortableCompileError, PortableImageResource, compile_portable,
-    compile_portable_with_declarations, lower_portable_with_declarations,
-    lower_portable_with_declarations_and_resources,
+    PortableCompileError, PortableContentKind, PortableContentResource, PortableImageResource,
+    compile_portable, compile_portable_with_declarations, lower_portable_with_declarations,
+    lower_portable_with_declarations_and_all_resources,
+    lower_portable_with_declarations_and_resources, portable_content_resource_id,
+    portable_image_resource_id,
 };
 use nexa_ir::{Action, Expr, Function, FunctionParameter, ListPlan, NumericType, Type};
 use nexa_program::{
@@ -1286,5 +1288,155 @@ app AggregateResult {
             assert!(item.reason.contains("scalar"));
         }
         other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+}
+
+/// Minimal valid 1x1 PNG signature+IEND-shaped payload (compiler sees only
+/// length/digest metadata; native decoders verify the real bytes).
+const MINIMAL_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00IEND\xaeB`\x82";
+/// Minimal JPEG SOI..EOI payload.
+const MINIMAL_JPEG: &[u8] = b"\xff\xd8\xff\xd9";
+/// Minimal WebP RIFF/WEBP header payload (empty VP8 chunk declared).
+const MINIMAL_WEBP: &[u8] = b"RIFF\x04\x00\x00\x00WEBP";
+
+#[test]
+fn packaged_jpeg_and_webp_assets_lower_to_their_media_types() {
+    for (asset, bytes, media_type) in [
+        ("hero.png", MINIMAL_PNG, "image/png"),
+        ("hero.jpg", MINIMAL_JPEG, "image/jpeg"),
+        ("hero.jpeg", MINIMAL_JPEG, "image/jpeg"),
+        ("hero.webp", MINIMAL_WEBP, "image/webp"),
+    ] {
+        let source = format!(
+            "app PortableImage {{ Image(asset: \"{asset}\", description: \"Product image\", fit: Fill) }}"
+        );
+        let module = nexa_compiler::compile(&source).expect("source lowers to typed Module");
+        let catalog = BTreeMap::from([(
+            asset.to_owned(),
+            PortableImageResource {
+                byte_length: bytes.len() as u64,
+                sha256: [0x5a; 32],
+            },
+        )]);
+        let compilation = lower_portable_with_declarations_and_resources(&module, &catalog)
+            .unwrap_or_else(|e| panic!("{asset} lowers: {e}"));
+        let program = compilation.program;
+        assert_eq!(program.resources.len(), 1, "{asset}");
+        assert_eq!(program.resources[0].media_type, media_type, "{asset}");
+        assert_eq!(
+            program.resources[0].byte_length,
+            bytes.len() as u64,
+            "{asset}"
+        );
+        assert_eq!(
+            program.resources[0].id,
+            portable_image_resource_id("PortableImage", asset),
+            "{asset}"
+        );
+        let encoded = program.encode().expect("program encodes");
+        let decoded = PortableProgram::decode(&encoded).expect("program verifies");
+        assert_eq!(decoded.resources[0].media_type, media_type, "{asset}");
+    }
+}
+
+#[test]
+fn content_catalogs_lower_to_bounded_unreferenced_descriptors() {
+    let source = r#"
+app PortableContent {
+    Text("content-only candidate")
+}
+"#;
+    let module = nexa_compiler::compile(source).expect("source lowers to typed Module");
+    let strings = br#"{"format":1,"kind":"strings","locale":"en","entries":{"hello":"Hello"}}"#;
+    let theme =
+        br##"{"format":1,"kind":"theme","name":"default","tokens":{"color.primary":"#000000"}}"##;
+    let catalog = BTreeMap::from([
+        (
+            "en.strings.json".to_owned(),
+            PortableContentResource {
+                kind: PortableContentKind::Strings,
+                byte_length: strings.len() as u64,
+                sha256: [0x11; 32],
+            },
+        ),
+        (
+            "default.theme.json".to_owned(),
+            PortableContentResource {
+                kind: PortableContentKind::Theme,
+                byte_length: theme.len() as u64,
+                sha256: [0x22; 32],
+            },
+        ),
+    ]);
+    let compilation =
+        lower_portable_with_declarations_and_all_resources(&module, &BTreeMap::new(), &catalog)
+            .expect("content catalogs lower without render references");
+    let program = compilation.program;
+    assert_eq!(program.resources.len(), 2);
+    let by_id: BTreeMap<_, _> = program
+        .resources
+        .iter()
+        .map(|resource| (resource.id, resource))
+        .collect();
+    let strings_id = portable_content_resource_id(
+        "PortableContent",
+        PortableContentKind::Strings,
+        "en.strings.json",
+    );
+    let theme_id = portable_content_resource_id(
+        "PortableContent",
+        PortableContentKind::Theme,
+        "default.theme.json",
+    );
+    assert_ne!(strings_id, theme_id, "kinds are namespaced");
+    assert_eq!(
+        by_id[&strings_id].media_type,
+        "application/x-nexa-strings+json"
+    );
+    assert_eq!(by_id[&strings_id].byte_length, strings.len() as u64);
+    assert_eq!(by_id[&theme_id].media_type, "application/x-nexa-theme+json");
+    assert_eq!(by_id[&theme_id].byte_length, theme.len() as u64);
+    let encoded = program.encode().expect("content program encodes");
+    let decoded = PortableProgram::decode(&encoded).expect("content program verifies");
+    assert_eq!(decoded.resources, program.resources);
+    assert_eq!(decoded.encode().expect("decoded re-encodes"), encoded);
+
+    // Same program, changed catalog bytes: only the descriptor changes.
+    let changed = br#"{"format":1,"kind":"strings","locale":"en","entries":{"hello":"Bonjour"}}"#;
+    let mut changed_catalog = catalog.clone();
+    changed_catalog
+        .get_mut("en.strings.json")
+        .unwrap()
+        .byte_length = changed.len() as u64;
+    changed_catalog.get_mut("en.strings.json").unwrap().sha256 = [0x33; 32];
+    let changed_program = lower_portable_with_declarations_and_all_resources(
+        &module,
+        &BTreeMap::new(),
+        &changed_catalog,
+    )
+    .expect("changed catalog lowers");
+    assert_eq!(changed_program.program.templates, program.templates);
+    assert_eq!(changed_program.program.functions, program.functions);
+    assert_ne!(changed_program.program.resources, program.resources);
+
+    // Oversized / empty catalogs fail closed at lowering.
+    for byte_length in [0, nexa_program::MAX_CONTENT_CATALOG_BYTES + 1] {
+        let oversized = BTreeMap::from([(
+            "en.strings.json".to_owned(),
+            PortableContentResource {
+                kind: PortableContentKind::Strings,
+                byte_length,
+                sha256: [0x44; 32],
+            },
+        )]);
+        assert!(
+            lower_portable_with_declarations_and_all_resources(
+                &module,
+                &BTreeMap::new(),
+                &oversized
+            )
+            .is_err(),
+            "byte_length {byte_length} rejected"
+        );
     }
 }

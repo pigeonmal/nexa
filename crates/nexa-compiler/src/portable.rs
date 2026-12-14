@@ -14,9 +14,10 @@ use nexa_ir::{
 };
 use nexa_program::{
     BindingDescriptor, BindingId, BindingMode, BuiltinNodeKind, CapabilityDescriptor, Declaration,
-    DeclarationId, EnumVariant, ExtractionStep, MAX_POOL_ENTRIES, Manifest, NodeId,
-    PortableProgram, RenderNode, RenderTemplate, ResourceDescriptor, ResourceId, StateSchema,
-    StateSlot, TemplateId, TypeDescriptor, TypeField, TypeKind, TypedNodeValue, TypesAndConstants,
+    DeclarationId, EnumVariant, ExtractionStep, MAX_CONTENT_CATALOG_BYTES, MAX_POOL_ENTRIES,
+    Manifest, NodeId, PortableProgram, RenderNode, RenderTemplate, ResourceDescriptor, ResourceId,
+    StateSchema, StateSlot, TemplateId, TypeDescriptor, TypeField, TypeKind, TypedNodeValue,
+    TypesAndConstants,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,6 +65,35 @@ pub struct PortableCompilation {
 /// descriptor in `.nxb` and binds the render node to its stable resource ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PortableImageResource {
+    pub byte_length: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Which bounded JSON content catalog a [`PortableContentResource`] is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortableContentKind {
+    Strings,
+    Theme,
+}
+
+impl PortableContentKind {
+    pub fn media_type(self) -> &'static str {
+        match self {
+            Self::Strings => nexa_program::STRING_CATALOG_MEDIA_TYPE,
+            Self::Theme => nexa_program::THEME_CATALOG_MEDIA_TYPE,
+        }
+    }
+}
+
+/// Metadata for a packaged content catalog (translations/theme tokens).
+/// Bytes remain with the build/OTA layer; the compiler includes only the
+/// descriptor in `.nxb` section 7, exactly like images. Content catalogs are
+/// intentionally allowed to be unreferenced by render nodes: template-level
+/// consumption is a separate seam, while descriptor + NXRS plumbing lets a
+/// content-only candidate install/resolve/roll back per artifact today.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortableContentResource {
+    pub kind: PortableContentKind,
     pub byte_length: u64,
     pub sha256: [u8; 32],
 }
@@ -505,6 +535,17 @@ pub fn lower_portable_with_declarations_and_resources(
     module: &Module,
     image_resources: &BTreeMap<String, PortableImageResource>,
 ) -> Result<PortableCompilation, PortableCompileError> {
+    lower_portable_with_declarations_and_all_resources(module, image_resources, &BTreeMap::new())
+}
+
+/// Lower a typed module with packaged image metadata plus content catalogs.
+/// Catalog keys are stable logical names (for example `en.strings.json` or
+/// `default.theme.json`); unlike images they need no render-node reference.
+pub fn lower_portable_with_declarations_and_all_resources(
+    module: &Module,
+    image_resources: &BTreeMap<String, PortableImageResource>,
+    content_resources: &BTreeMap<String, PortableContentResource>,
+) -> Result<PortableCompilation, PortableCompileError> {
     validate_module_scope(module)?;
     let screens = portable_screen_order(module)?;
     let hook_functions = synthetic_hook_functions(module, screens.as_deref())?;
@@ -518,6 +559,43 @@ pub fn lower_portable_with_declarations_and_resources(
             return Err(unsupported(
                 "portable resources",
                 "image resource identity",
+                "stable ResourceId collision",
+            ));
+        }
+    }
+
+    let mut all_resource_ids = image_ids
+        .iter()
+        .map(|(id, name)| (*id, format!("image:{name}")))
+        .collect::<BTreeMap<_, _>>();
+    for (name, resource) in content_resources {
+        if name.is_empty()
+            || name.len() > 255
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(unsupported(
+                "portable resources",
+                "content catalog name",
+                "catalog names must be 1..=255 bytes of [A-Za-z0-9._-]",
+            ));
+        }
+        if resource.byte_length == 0 || resource.byte_length > MAX_CONTENT_CATALOG_BYTES {
+            return Err(unsupported(
+                "portable resources",
+                "content catalog size",
+                "content catalog byte length must be within the bounded catalog limit",
+            ));
+        }
+        let id = portable_content_resource_id(&module.app_name, resource.kind, name).0;
+        if all_resource_ids
+            .insert(id, format!("content:{name}"))
+            .is_some()
+        {
+            return Err(unsupported(
+                "portable resources",
+                "content resource identity",
                 "stable ResourceId collision",
             ));
         }
@@ -743,6 +821,27 @@ pub fn lower_portable_with_declarations_and_resources(
             "image resource catalog",
             "every supplied image resource must be referenced by a supported Image node",
         ));
+    }
+    // Content catalogs are descriptor-only in this slice: they may be
+    // unreferenced by templates, and their bytes travel in NXRS per
+    // selected artifact. Insert after the image-reference check above.
+    for (name, resource) in content_resources {
+        let resource_id = portable_content_resource_id(&module.app_name, resource.kind, name).0;
+        let descriptor = ResourceDescriptor {
+            id: ResourceId(resource_id),
+            media_type: resource.kind.media_type().to_owned(),
+            byte_length: resource.byte_length,
+            sha256: resource.sha256,
+        };
+        if let Some(previous) = resource_descriptors.insert(resource_id, descriptor.clone())
+            && previous != descriptor
+        {
+            return Err(unsupported(
+                "portable resources",
+                "content resource identity",
+                "stable ResourceId collision",
+            ));
+        }
     }
 
     let requires_abi5 = functions.iter().any(|function| {
@@ -4686,10 +4785,10 @@ fn fingerprint(type_id: u32) -> [u8; 32] {
     [type_id as u8; 32]
 }
 fn image_media_type(name: &str) -> Option<&'static str> {
-    match name.rsplit_once('.')?.1 {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
+    match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" => Some(nexa_program::IMAGE_PNG_MEDIA_TYPE),
+        "jpg" | "jpeg" => Some(nexa_program::IMAGE_JPEG_MEDIA_TYPE),
+        "webp" => Some(nexa_program::IMAGE_WEBP_MEDIA_TYPE),
         _ => None,
     }
 }
@@ -4698,6 +4797,21 @@ fn image_media_type(name: &str) -> Option<&'static str> {
 pub fn portable_image_resource_id(app_identity: &str, asset_name: &str) -> ResourceId {
     ResourceId(stable_u32(&format!(
         "{app_identity}::image-resource::{asset_name}"
+    )))
+}
+/// Stable resource identity for one named content catalog, namespaced by
+/// kind so a strings catalog and a theme catalog never share an ID.
+pub fn portable_content_resource_id(
+    app_identity: &str,
+    kind: PortableContentKind,
+    catalog_name: &str,
+) -> ResourceId {
+    let kind_name = match kind {
+        PortableContentKind::Strings => "strings",
+        PortableContentKind::Theme => "theme",
+    };
+    ResourceId(stable_u32(&format!(
+        "{app_identity}::content-resource::{kind_name}::{catalog_name}"
     )))
 }
 fn stable_u32(text: &str) -> u32 {

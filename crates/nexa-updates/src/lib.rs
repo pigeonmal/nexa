@@ -110,6 +110,33 @@ pub async fn verify_tuf_bundle_target(
     datastore: impl Into<std::path::PathBuf>,
     target_name: &str,
 ) -> Result<Vec<u8>, UpdateError> {
+    verify_tuf_bundle_target_with_transport(
+        trusted_root_json,
+        metadata_base_url,
+        targets_base_url,
+        datastore,
+        target_name,
+        tough::DefaultTransport::new(),
+    )
+    .await
+}
+
+/// Identical to [`verify_tuf_bundle_target`] with a caller-supplied transport.
+/// Production callers must not use this entry point with a transport that
+/// trusts anything beyond the platform roots; it exists so tests can inject a
+/// transport that trusts a loopback test certificate.
+#[doc(hidden)]
+pub async fn verify_tuf_bundle_target_with_transport<T>(
+    trusted_root_json: &[u8],
+    metadata_base_url: url::Url,
+    targets_base_url: url::Url,
+    datastore: impl Into<std::path::PathBuf>,
+    target_name: &str,
+    transport: T,
+) -> Result<Vec<u8>, UpdateError>
+where
+    T: tough::Transport + Send + Sync + 'static,
+{
     for url in [&metadata_base_url, &targets_base_url] {
         if !matches!(url.scheme(), "https" | "file") {
             return Err(UpdateError::Invalid(
@@ -121,7 +148,7 @@ pub async fn verify_tuf_bundle_target(
         tough::TargetName::new(target_name).map_err(|error| UpdateError::Tuf(error.to_string()))?;
     let repository =
         tough::RepositoryLoader::new(&trusted_root_json, metadata_base_url, targets_base_url)
-            .transport(tough::DefaultTransport::new())
+            .transport(transport)
             .datastore(datastore)
             .expiration_enforcement(tough::ExpirationEnforcement::Safe)
             .load()

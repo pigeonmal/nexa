@@ -30,6 +30,8 @@ internal data class NexaPortableDecodedProgram(
      * per-instance and composite values no scalar binding consumes.
      */
     val stateEntries: List<NexaVmStateEntry> = emptyList(),
+    /** Section-7 descriptors keyed `resource-<id>`; empty when absent. */
+    val resourceDescriptors: Map<String, NexaPortableResourceDescriptor> = emptyMap(),
 )
 
 /**
@@ -49,6 +51,7 @@ internal fun decodeNexaPortableProgram(
     verifySectionDigests(container, manifest.digests)
 
     val constants = decodeConstants(container.section(2), manifest.minimumRuntimeAbi)
+    val resourceDescriptors = decodeResourceDescriptors(container.optionalSection(7))
     val stateSchema = decodeStateSchema(container.section(3))
     val templates = decodeTemplates(container.section(4), constants, manifest.minimumRuntimeAbi)
     require(templates.isNotEmpty()) { "portable program has no render templates" }
@@ -133,6 +136,7 @@ internal fun decodeNexaPortableProgram(
                 stateIdsWithEntries = entriesByState.keys,
                 initialBindings = initialBindings,
                 stateBindings = stateBindings,
+                resourceDescriptors = resourceDescriptors,
             ),
         )
     }
@@ -150,6 +154,7 @@ internal fun decodeNexaPortableProgram(
             keys.sortedWith(compareBy(NexaBindingKey::nodeId, NexaBindingKey::bindingId))
         },
         stateEntries = effectiveEntries,
+        resourceDescriptors = resourceDescriptors,
     )
 }
 
@@ -159,6 +164,13 @@ private data class NxbContainer(
 ) {
     fun section(kind: Int): ByteBuffer {
         val section = sections[kind] ?: throw IllegalArgumentException("missing .nxb section $kind")
+        return ByteBuffer.wrap(bytes, section.offset, section.length)
+            .slice()
+            .order(ByteOrder.LITTLE_ENDIAN)
+    }
+
+    fun optionalSection(kind: Int): ByteBuffer? {
+        val section = sections[kind] ?: return null
         return ByteBuffer.wrap(bytes, section.offset, section.length)
             .slice()
             .order(ByteOrder.LITTLE_ENDIAN)
@@ -427,6 +439,40 @@ private fun decodeManifest(section: ByteBuffer): NxbManifest {
     reader.finish()
     require(appIdentity.isNotEmpty()) { "empty app identity" }
     return NxbManifest(appIdentity, minimumRuntimeAbi, semanticContractVersion, digests)
+}
+
+private const val NXB_MAX_RESOURCE_BYTES = 256 * 1024 * 1024L
+
+/**
+ * Decodes optional section 7 with the same bounds as the Rust verifier:
+ * canonical `resource-<id>` keys, non-empty media type, and the per-media
+ * byte caps (content catalogs are capped at 1 MiB, everything else at the
+ * 256 MiB NXRS per-entry bound).
+ */
+internal fun decodeResourceDescriptors(section: ByteBuffer?): Map<String, NexaPortableResourceDescriptor> {
+    if (section == null) return emptyMap()
+    val reader = CheckedReader(section)
+    val count = reader.count(NXB_MAX_RECORD_ITEMS, "resource descriptor count")
+    val descriptors = linkedMapOf<String, NexaPortableResourceDescriptor>()
+    repeat(count) {
+        val id = reader.u32()
+        val mediaType = reader.utf8(1_024)
+        val byteLength = reader.u64Bits()
+        val digest = reader.bytes(32)
+        require(mediaType.isNotEmpty()) { "resource media type is empty" }
+        require(byteLength in 1..NXB_MAX_RESOURCE_BYTES) { "resource byte length exceeds its bound" }
+        if (NexaPortableContentKind.forMediaType(mediaType) != null) {
+            require(byteLength <= NEXA_PORTABLE_MAX_CONTENT_CATALOG_BYTES.toLong()) {
+                "content catalog exceeds its byte cap"
+            }
+        }
+        val key = "resource-$id"
+        require(descriptors.put(key, NexaPortableResourceDescriptor(mediaType, byteLength.toULong(), digest)) == null) {
+            "duplicate resource descriptor id"
+        }
+    }
+    reader.finish()
+    return descriptors
 }
 
 private fun verifySectionDigests(container: NxbContainer, expected: Map<Int, ByteArray>) {
@@ -850,6 +896,7 @@ private fun buildRenderTree(
     stateIdsWithEntries: Set<UInt>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
+    resourceDescriptors: Map<String, NexaPortableResourceDescriptor>,
 ): NexaPortableNode {
     val nodes = template.nodes.associateBy { it.id }
     require(nodes.size == template.nodes.size) { "duplicate render node id" }
@@ -876,7 +923,7 @@ private fun buildRenderTree(
                 require(spacing(node, constants) == 0f) { "nonzero Stack spacing is unsupported" }
                 NexaPortableNode.StackNode(node.id, children())
             }
-            6 -> decodeImage(node, constants)
+            6 -> decodeImage(node, constants, resourceDescriptors)
             8 -> {
                 require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
                     "FastList requires one row-template root"
@@ -935,6 +982,7 @@ private fun buildRenderTree(
 private fun decodeImage(
     node: NxbRenderNode,
     constants: List<NxbConstant>,
+    resourceDescriptors: Map<String, NexaPortableResourceDescriptor>,
 ): NexaPortableNode.ImageNode {
     require(node.arguments.size == 3) { "Image requires asset, fill, and accessibility description arguments" }
     require(node.childSlots.isEmpty()) { "Image cannot have children" }
@@ -950,6 +998,14 @@ private fun decodeImage(
             resourceId.toUIntOrNull()?.toString() == resourceId,
     ) {
         "Image asset must reference a canonical packaged resource id"
+    }
+    val descriptor = resourceDescriptors[asset]
+        ?: throw IllegalArgumentException("Image asset has no packaged resource descriptor")
+    require(
+        descriptor.mediaType in setOf("image/png", "image/jpeg", "image/webp") &&
+            descriptor.byteLength in 1uL..NXB_MAX_RESOURCE_BYTES.toULong(),
+    ) {
+        "Image asset descriptor must be a bounded PNG, JPEG, or WebP resource"
     }
     val fill = (node.arguments[1] as? NxbTypedValue.BoolValue)?.value
         ?: throw IllegalArgumentException("Image fill argument must be a constant bool")

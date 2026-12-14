@@ -175,6 +175,22 @@ renderer still needs full component-contract dispatch, binding-expression
 evaluation, broader async UI/lifecycle integration, and generated DevRuntime
 integration. No JSON bridge is used or required by this renderer.
 
+## Content catalogs (OTA resources)
+
+Section-7 descriptors may carry bounded JSON content catalogs beside images:
+strings (`application/x-nexa-strings+json`:
+`{"format":1,"kind":"strings","locale":..,"entries":{..}}`) and theme tokens
+(`application/x-nexa-theme+json`:
+`{"format":1,"kind":"theme","name":..,"tokens":{..}}`). Caps mirror
+`nexa-program`: 1 MiB per catalog, 8192 entries, 256-byte keys, 4096-byte
+values. `NexaPortableAppBootstrap.openSelected` requires the NXRS frame to
+match the section-7 descriptors exactly (ids, lengths, SHA-256) and parses
+catalogs on IO before install; any malformed, duplicate-key, oversized, or
+wrong-kind catalog rejects the candidate and the prior slot's resource set is
+untouched. Parsed catalogs are exposed artifact-scoped on
+`NexaPortableStartupSession.contentCatalogs`. Template-level consumption
+(localized `Text` keys) has no seam yet and remains future work.
+
 ## AOT state handoff boundary
 
 `NexaAotStateHandoffPreflight` accepts an explicit full-identity NXAH input

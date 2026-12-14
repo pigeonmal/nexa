@@ -43,6 +43,8 @@ internal class NexaPortableStartupSession internal constructor(
     val selection: NexaPortableUpdateSelection,
     val resources: NexaPortableInstalledResources,
     private val store: NexaPortableUpdateStore,
+    /** Parsed content catalogs for this exact artifact; empty when none. */
+    val contentCatalogs: NexaPortableContentCatalogSet = NexaPortableContentCatalogSet.Empty,
 ) {
     private val lifecycleMutex = Mutex()
     private var confirmation: NexaPortableMountConfirmation? = null
@@ -113,9 +115,38 @@ internal object NexaPortableAppBootstrap {
             when (result) {
                 is NexaPortableBootstrapResult.Ready -> {
                     val frameResources = decodedResources.orEmpty()
-                    if (result.session.program.imageResourceIdentifiers() !=
-                        frameResources.mapTo(mutableSetOf()) { resource -> resource.identifier }
-                    ) {
+                    // The frame must match the program's section-7 descriptors
+                    // exactly (images and unreferenced content catalogs alike):
+                    // same identifier set, and every entry's length + SHA-256
+                    // must equal its descriptor. Content catalogs are then
+                    // parsed/validated on IO before anything is installed, so
+                    // a malformed candidate rejects without touching the
+                    // last-known-good artifact's resource set.
+                    val descriptors = result.session.resourceDescriptors
+                    val frameById = frameResources.associateBy { it.identifier }
+                    val descriptorsMatch = frameById.size == frameResources.size &&
+                        frameById.keys == descriptors.keys &&
+                        descriptors.all { (identifier, descriptor) ->
+                            val resource = frameById[identifier]
+                            resource != null &&
+                                resource.bytes.size.toULong() == descriptor.byteLength &&
+                                java.security.MessageDigest.isEqual(
+                                    java.security.MessageDigest.getInstance("SHA-256").digest(resource.bytes),
+                                    descriptor.sha256,
+                                )
+                        }
+                    val contentCatalogs = if (descriptorsMatch) {
+                        withContext(Dispatchers.IO) {
+                            validateNexaPortableContentCatalogs(
+                                artifactDigest = selection.artifactDigest,
+                                descriptors = descriptors,
+                                resources = frameResources,
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                    if (!descriptorsMatch || contentCatalogs == null) {
                         result.session.close()
                         rejectSelected(selection, store, it, NexaPortableProgramResult.InvalidProgram)?.let {
                             return it
@@ -136,6 +167,7 @@ internal object NexaPortableAppBootstrap {
                                         selection,
                                         installed.resources,
                                         store,
+                                        contentCatalogs,
                                     ),
                                 )
                             }
@@ -298,21 +330,3 @@ internal object NexaPortableAppBootstrap {
     }
 }
 
-private fun NexaPortableAppProgram.imageResourceIdentifiers(): Set<String> {
-    val identifiers = mutableSetOf<String>()
-    fun visit(node: NexaPortableNode) {
-        when (node) {
-            is NexaPortableNode.ImageNode -> identifiers += node.resourceIdentifier
-            is NexaPortableNode.ColumnNode -> node.children.forEach(::visit)
-            is NexaPortableNode.RowNode -> node.children.forEach(::visit)
-            is NexaPortableNode.StackNode -> node.children.forEach(::visit)
-            is NexaPortableNode.VirtualizedCountNode -> visit(node.rowTemplate)
-            is NexaPortableNode.BranchNode -> visit(node.child)
-            is NexaPortableNode.TextNode,
-            is NexaPortableNode.ButtonNode,
-            is NexaPortableNode.NavigateNode -> Unit
-        }
-    }
-    screens.forEach { screen -> visit(screen.content) }
-    return identifiers
-}

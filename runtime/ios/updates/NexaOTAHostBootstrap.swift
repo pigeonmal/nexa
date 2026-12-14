@@ -1,4 +1,5 @@
 #if NEXA_ENABLE_OTA_STORE
+import CryptoKit
 import Foundation
 import NexaRuntimeFFI
 
@@ -104,6 +105,33 @@ enum NexaOTAHostBootstrap {
         return .recoveryFailed(.invalidSelection)
     }
 
+    nonisolated static func resourcesMatchDescriptorsAndCatalogs(
+        artifactDigest: Data,
+        descriptors: [String: NexaOTAContentCatalogDescriptor],
+        resources: [NexaUpdateResource]
+    ) -> Bool {
+        var byID: [String: NexaUpdateResource] = [:]
+        for resource in resources {
+            guard byID[resource.id] == nil else { return false }
+            byID[resource.id] = resource
+        }
+        guard Set(byID.keys) == Set(descriptors.keys) else { return false }
+        for (identifier, descriptor) in descriptors {
+            guard let resource = byID[identifier],
+                  UInt64(resource.data.count) == descriptor.byteLength,
+                  Data(SHA256.hash(data: resource.data)) == descriptor.sha256 else {
+                return false
+            }
+        }
+        do {
+            _ = try NexaOTAContentCatalogValidator.validatedCatalogs(
+                artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     private static func mountSelected(
         _ selection: NexaUpdateSelection,
         artifact: NexaUpdateArtifact,
@@ -114,6 +142,28 @@ enum NexaOTAHostBootstrap {
             generation: selection.releaseSequence
         ) {
         case let .ready(session):
+            // Fail closed before the host mount/health window: the NXRS
+            // frame must match the program's section-7 descriptors exactly
+            // (ids, lengths, SHA-256), and every content catalog must parse
+            // under the bounded grammar. Runs detached so catalog parsing
+            // never blocks the main actor; a failure rejects this candidate
+            // and the recovery loop selects the previous artifact untouched.
+            let descriptors = (session.state.mountedProgram?.resourceDescriptors ?? [:])
+                .mapValues { descriptor in
+                    NexaOTAContentCatalogDescriptor(
+                        mediaType: descriptor.mediaType,
+                        byteLength: descriptor.byteLength,
+                        sha256: descriptor.sha256)
+                }
+            let resources = artifact.resources
+            let artifactDigest = selection.artifactDigest
+            let validated = await Task.detached(priority: .utility) {
+                Self.resourcesMatchDescriptorsAndCatalogs(
+                    artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
+            }.value
+            guard validated else {
+                return .failed(.invalidProgram)
+            }
             guard await mount(session, selection, artifact.resources) else {
                 // The failed session is released when this helper returns,
                 // before the durable recovery ledger is advanced.

@@ -192,3 +192,361 @@ internal object NexaPortableResourceInstaller {
 internal val LocalNexaPortableResources = staticCompositionLocalOf {
     NexaPortableInstalledResources.Empty
 }
+
+/** One `.nxb` section-7 resource descriptor, keyed in decoders as `resource-<id>`. */
+internal data class NexaPortableResourceDescriptor(
+    val mediaType: String,
+    val byteLength: ULong,
+    val sha256: ByteArray,
+)
+
+/**
+ * Bounded JSON content-catalog media types. Mirrors nexa-program's
+ * `STRING_CATALOG_MEDIA_TYPE` / `THEME_CATALOG_MEDIA_TYPE` and caps exactly:
+ * strings `{"format":1,"kind":"strings","locale":..,"entries":{..}}`,
+ * theme `{"format":1,"kind":"theme","name":..,"tokens":{..}}`.
+ */
+internal enum class NexaPortableContentKind(
+    val mediaType: String,
+    val jsonKind: String,
+    val qualifierKey: String,
+    val entriesKey: String,
+) {
+    STRINGS("application/x-nexa-strings+json", "strings", "locale", "entries"),
+    THEME("application/x-nexa-theme+json", "theme", "name", "tokens");
+
+    companion object {
+        fun forMediaType(mediaType: String): NexaPortableContentKind? =
+            entries.firstOrNull { it.mediaType == mediaType }
+    }
+}
+
+internal const val NEXA_PORTABLE_MAX_CONTENT_CATALOG_BYTES = 1_048_576
+internal const val NEXA_PORTABLE_MAX_CONTENT_CATALOG_ENTRIES = 8_192
+internal const val NEXA_PORTABLE_MAX_CONTENT_CATALOG_KEY_BYTES = 256
+internal const val NEXA_PORTABLE_MAX_CONTENT_CATALOG_VALUE_BYTES = 4_096
+
+/** One parsed, validated content catalog scoped to a single artifact. */
+internal data class NexaPortableContentCatalog(
+    val resourceIdentifier: String,
+    val kind: NexaPortableContentKind,
+    val qualifier: String,
+    val entries: Map<String, String>,
+) {
+    operator fun get(key: String): String? = entries[key]
+}
+
+/** Immutable catalog set for exactly one selected artifact. */
+internal class NexaPortableContentCatalogSet internal constructor(
+    val artifactDigest: String,
+    private val catalogsById: Map<String, NexaPortableContentCatalog>,
+) {
+    val identifiers: Set<String> get() = catalogsById.keys
+
+    fun catalog(resourceIdentifier: String): NexaPortableContentCatalog? =
+        catalogsById[resourceIdentifier]
+
+    fun value(resourceIdentifier: String, key: String): String? =
+        catalogsById[resourceIdentifier]?.entries?.get(key)
+
+    companion object {
+        val Empty = NexaPortableContentCatalogSet("", emptyMap())
+    }
+}
+
+internal enum class NexaPortableContentCatalogError {
+    EMPTY,
+    OVERSIZED,
+    INVALID_UTF8,
+    MALFORMED_JSON,
+    DUPLICATE_KEY,
+    UNKNOWN_OR_MISSING_FIELD,
+    WRONG_KIND,
+    DUPLICATE_RESOURCE,
+    EMPTY_ENTRIES,
+    ENTRY_LIMIT,
+    KEY_LIMIT,
+    VALUE_LIMIT,
+    UNSUPPORTED_MEDIA_TYPE,
+}
+
+internal sealed interface NexaPortableContentCatalogResult {
+    data class Parsed(val catalog: NexaPortableContentCatalog) : NexaPortableContentCatalogResult
+    data class Rejected(val error: NexaPortableContentCatalogError) : NexaPortableContentCatalogResult
+}
+
+/**
+ * Strict bounded parser for the two catalog shapes. Platform JSON parsers
+ * silently keep the last duplicate key, so this small parser rejects
+ * duplicate keys at every object level, unknown top-level fields, trailing
+ * data, unescaped controls, and lone surrogates. Run off the UI path (the
+ * bootstrap calls it on IO inside the startup transaction).
+ */
+internal object NexaPortableContentCatalogParser {
+    fun parse(
+        resourceIdentifier: String,
+        mediaType: String,
+        bytes: ByteArray,
+    ): NexaPortableContentCatalogResult {
+        val kind = NexaPortableContentKind.forMediaType(mediaType)
+            ?: return rejected(NexaPortableContentCatalogError.UNSUPPORTED_MEDIA_TYPE)
+        if (bytes.isEmpty()) return rejected(NexaPortableContentCatalogError.EMPTY)
+        if (bytes.size > NEXA_PORTABLE_MAX_CONTENT_CATALOG_BYTES) {
+            return rejected(NexaPortableContentCatalogError.OVERSIZED)
+        }
+        val text = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Exception) {
+            return rejected(NexaPortableContentCatalogError.INVALID_UTF8)
+        }
+        return try {
+            val parsed = Cursor(text).parseCatalog(kind)
+            NexaPortableContentCatalogResult.Parsed(
+                NexaPortableContentCatalog(resourceIdentifier, kind, parsed.first, parsed.second),
+            )
+        } catch (failure: CatalogFailure) {
+            rejected(failure.error)
+        }
+    }
+
+    private fun rejected(error: NexaPortableContentCatalogError) =
+        NexaPortableContentCatalogResult.Rejected(error)
+
+    private class CatalogFailure(val error: NexaPortableContentCatalogError) : Exception()
+
+    private class Cursor(private val text: String) {
+        private var index = 0
+
+        /** Returns (qualifier, entries). */
+        fun parseCatalog(kind: NexaPortableContentKind): Pair<String, Map<String, String>> {
+            var format: String? = null
+            var jsonKind: String? = null
+            var locale: String? = null
+            var themeName: String? = null
+            var entries: Map<String, String>? = null
+            var tokens: Map<String, String>? = null
+            val seenTopKeys = HashSet<String>()
+            skipWhitespace()
+            expect('{')
+            skipWhitespace()
+            if (peek() == '}') fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+            while (true) {
+                skipWhitespace()
+                val key = parseString()
+                if (!seenTopKeys.add(key)) fail(NexaPortableContentCatalogError.DUPLICATE_KEY)
+                skipWhitespace()
+                expect(':')
+                skipWhitespace()
+                when (key) {
+                    "format" -> format = parseNumberToken()
+                    "kind" -> jsonKind = parseString()
+                    // Both qualifier/entries spellings parse here; the kind
+                    // check below decides which pair this catalog must use,
+                    // so a theme catalog under a strings media type reports
+                    // WRONG_KIND instead of an unknown-field error.
+                    "locale" -> locale = parseString()
+                    "name" -> themeName = parseString()
+                    "entries" -> entries = parseEntries()
+                    "tokens" -> tokens = parseEntries()
+                    else -> fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+                }
+                skipWhitespace()
+                when (next()) {
+                    ',' -> continue
+                    '}' -> break
+                    else -> fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                }
+            }
+            skipWhitespace()
+            if (index != text.length) fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+            if (format != "1") fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+            if (jsonKind == null) fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+            if (jsonKind != kind.jsonKind) fail(NexaPortableContentCatalogError.WRONG_KIND)
+            val qualifier: String?
+            val selectedEntries: Map<String, String>?
+            if (kind == NexaPortableContentKind.STRINGS) {
+                if (themeName != null || tokens != null) fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+                qualifier = locale
+                selectedEntries = entries
+            } else {
+                if (locale != null || entries != null) fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+                qualifier = themeName
+                selectedEntries = tokens
+            }
+            val validQualifier = qualifier
+            if (validQualifier.isNullOrEmpty() ||
+                validQualifier.toByteArray(Charsets.UTF_8).size > 64 ||
+                validQualifier.any { it.code < 0x20 }
+            ) {
+                fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+            }
+            val validEntries = selectedEntries
+                ?: fail(NexaPortableContentCatalogError.UNKNOWN_OR_MISSING_FIELD)
+            if (validEntries.isEmpty()) fail(NexaPortableContentCatalogError.EMPTY_ENTRIES)
+            return validQualifier to validEntries
+        }
+
+        private fun parseEntries(): Map<String, String> {
+            val entries = linkedMapOf<String, String>()
+            expect('{')
+            skipWhitespace()
+            if (peek() == '}') {
+                index++
+                return entries
+            }
+            while (true) {
+                skipWhitespace()
+                val key = parseString()
+                if (key.isEmpty() || key.any { it.code < 0x20 }) {
+                    fail(NexaPortableContentCatalogError.KEY_LIMIT)
+                }
+                if (key.toByteArray(Charsets.UTF_8).size > NEXA_PORTABLE_MAX_CONTENT_CATALOG_KEY_BYTES) {
+                    fail(NexaPortableContentCatalogError.KEY_LIMIT)
+                }
+                if (entries.containsKey(key)) fail(NexaPortableContentCatalogError.DUPLICATE_KEY)
+                if (entries.size >= NEXA_PORTABLE_MAX_CONTENT_CATALOG_ENTRIES) {
+                    fail(NexaPortableContentCatalogError.ENTRY_LIMIT)
+                }
+                skipWhitespace()
+                expect(':')
+                skipWhitespace()
+                val value = parseString()
+                if (value.toByteArray(Charsets.UTF_8).size > NEXA_PORTABLE_MAX_CONTENT_CATALOG_VALUE_BYTES) {
+                    fail(NexaPortableContentCatalogError.VALUE_LIMIT)
+                }
+                entries[key] = value
+                skipWhitespace()
+                when (next()) {
+                    ',' -> continue
+                    '}' -> return entries
+                    else -> fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                }
+            }
+        }
+
+        private fun parseNumberToken(): String {
+            val start = index
+            while (index < text.length) {
+                val c = text[index]
+                if (c.isDigit() || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') index++ else break
+            }
+            if (index == start) fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+            return text.substring(start, index)
+        }
+
+        private fun parseString(): String {
+            expect('"')
+            val out = StringBuilder()
+            while (true) {
+                if (index >= text.length) fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                val c = text[index++]
+                when {
+                    c == '"' -> return out.toString()
+                    c == '\\' -> out.append(parseEscape())
+                    c.code < 0x20 -> fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                    else -> out.append(c)
+                }
+            }
+        }
+
+        private fun parseEscape(): CharSequence {
+            if (index >= text.length) fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+            return when (val e = text[index++]) {
+                '"', '\\', '/' -> e.toString()
+                'b' -> "\b"
+                'f' -> ""
+                'n' -> "\n"
+                'r' -> "\r"
+                't' -> "\t"
+                'u' -> {
+                    val first = parseHex4()
+                    when {
+                        first in 0xD800..0xDBFF -> {
+                            if (index + 1 >= text.length || text[index] != '\\' || text[index + 1] != 'u') {
+                                fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                            }
+                            index += 2
+                            val second = parseHex4()
+                            if (second !in 0xDC00..0xDFFF) {
+                                fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                            }
+                            String(Character.toChars(0x10000 + ((first - 0xD800) shl 10) + (second - 0xDC00)))
+                        }
+                        first in 0xDC00..0xDFFF -> fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                        else -> first.toChar().toString()
+                    }
+                }
+                else -> fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+            }
+        }
+
+        private fun parseHex4(): Int {
+            if (index + 4 > text.length) fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+            var value = 0
+            repeat(4) {
+                val digit = Character.digit(text[index++], 16)
+                if (digit < 0) fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+                value = value * 16 + digit
+            }
+            return value
+        }
+
+        private fun skipWhitespace() {
+            while (index < text.length && text[index] in " \t\n\r") index++
+        }
+
+        private fun peek(): Char =
+            if (index < text.length) text[index] else fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+
+        private fun next(): Char =
+            if (index < text.length) text[index++] else fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+
+        private fun expect(expected: Char) {
+            if (next() != expected) fail(NexaPortableContentCatalogError.MALFORMED_JSON)
+        }
+
+        private fun fail(error: NexaPortableContentCatalogError): Nothing =
+            throw CatalogFailure(error)
+    }
+}
+
+/**
+ * Validates every content-catalog descriptor against its NXRS frame bytes
+ * (exact length + SHA-256) and parses each catalog. Returns null on any
+ * mismatch so the caller rejects the whole candidate before activation.
+ * Non-catalog descriptors are ignored here; the bootstrap checks them
+ * against the frame separately.
+ */
+internal fun validateNexaPortableContentCatalogs(
+    artifactDigest: ByteArray,
+    descriptors: Map<String, NexaPortableResourceDescriptor>,
+    resources: List<NexaPortableResource>,
+): NexaPortableContentCatalogSet? {
+    val byId = resources.associateBy { it.identifier }
+    if (byId.size != resources.size) return null
+    val catalogs = linkedMapOf<String, NexaPortableContentCatalog>()
+    for ((identifier, descriptor) in descriptors) {
+        NexaPortableContentKind.forMediaType(descriptor.mediaType) ?: continue
+        val resource = byId[identifier] ?: return null
+        if (resource.bytes.size.toULong() != descriptor.byteLength) return null
+        val digest = MessageDigest.getInstance("SHA-256").digest(resource.bytes)
+        if (!MessageDigest.isEqual(digest, descriptor.sha256)) return null
+        when (val parsed = NexaPortableContentCatalogParser.parse(identifier, descriptor.mediaType, resource.bytes)) {
+            is NexaPortableContentCatalogResult.Parsed -> {
+                if (catalogs.put(identifier, parsed.catalog) != null) return null
+            }
+            is NexaPortableContentCatalogResult.Rejected -> return null
+        }
+    }
+    return NexaPortableContentCatalogSet(
+        artifactDigest = artifactDigest.toCatalogHex(),
+        catalogsById = catalogs,
+    )
+}
+
+private fun ByteArray.toCatalogHex() = joinToString(separator = "") { byte ->
+    byte.toUByte().toString(16).padStart(2, '0')
+}

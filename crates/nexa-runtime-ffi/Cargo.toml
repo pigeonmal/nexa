@@ -18,8 +18,13 @@ nexa-program = { path = "../nexa-program" }
 nexa-vm = { path = "../nexa-vm" }
 nexa-updates = { path = "../nexa-updates", optional = true }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"], optional = true }
-tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"], optional = true }
 url = { version = "=2.5.8", optional = true }
 
 [dev-dependencies]
 nexa-testkit = { path = "../nexa-testkit" }
+tough = { version = "=0.24.1", default-features = false }
+rcgen = "0.13"
+rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
+futures = "0.3"

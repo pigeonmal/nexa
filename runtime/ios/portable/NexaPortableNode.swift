@@ -88,6 +88,18 @@ struct NexaPortableResolvedResource: Sendable {
     let sha256: Data
 }
 
+/// One `.nxb` section-7 descriptor as decoded from the selected program.
+/// The resolver and the OTA content-catalog validator both key on these
+/// exact values; a frame entry that disagrees never resolves.
+struct NexaPortableResourceDescriptor: Sendable, Equatable {
+    let mediaType: String
+    let byteLength: UInt64
+    let sha256: Data
+
+    static let imageMediaTypes: Set<String> = ["image/png", "image/jpeg", "image/webp"]
+    func isImageMediaType() -> Bool { Self.imageMediaTypes.contains(mediaType) }
+}
+
 struct NexaPortableResourceResolver: Sendable {
     let artifactDigest: Data
     private let files: [String: NexaPortableResolvedResource]

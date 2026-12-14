@@ -150,4 +150,101 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   "$scratch/candidate.pub" "$scratch/store" \
   "$tuf_fixtures/root.json" "$test_tuf_repo" "$test_tampered_tuf_repo"
 
-echo "Nexa iOS OTA wrapper: typechecks, NXRS codec, signed candidate startup, loader health, restart fallback, safe Live flow, TUF NextLaunch staging, and tamper rejection passed"
+# Phase 6 image-format harness: PNG/JPEG/WebP fixtures flow NXRS decode ->
+# installer -> artifact-scoped resolver lookup (+ ImageIO decode), and
+# content catalogs validate/roll back per artifact. macOS host only.
+xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
+  -strict-concurrency=complete -parse-as-library -emit-executable \
+  -sdk "$macos_sdk" -target "${host_arch}-apple-macosx14.0" \
+  -I runtime/ios/bindings -D NEXA_ENABLE_OTA_STORE \
+  -Xcc -DNEXA_ENABLE_OTA_STORE -L "$(dirname "$ffi_library")" \
+  -lnexa_runtime_ffi -module-cache-path "$scratch/image-format-module-cache" \
+  runtime/ios/updates/NexaUpdateStoreTypes.swift \
+  runtime/ios/updates/NexaUpdateResourceFrame.swift \
+  runtime/ios/updates/NexaOTAResourceInstaller.swift \
+  "${portable_sources[@]}" \
+  runtime/ios/updates/tests/NexaOTAImageFormatHarness.swift \
+  -o "$scratch/nexa-ota-image-format-harness"
+"$scratch/nexa-ota-image-format-harness"
+
+# Phase 6 restart-recovery harness: build a seq-3 candidate (same fixture
+# signing seed as the delta-generator bundles) carrying its own image
+# resource, then drive unresolved-candidate relaunch recovery.
+restart_signing_key="$scratch/ios-restart-recovery.seed"
+restart_source="$scratch/ios-restart-recovery.nx"
+restart_png="$scratch/assets/images/restart_recovery.png"
+python3 - "$restart_signing_key" "$restart_png" "$restart_source" <<'PY'
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+Path(sys.argv[1]).write_bytes(bytes([7]) * 32)
+source = Path(sys.argv[3])
+source.write_text('''app PortableCounter {
+    screen Home {
+        Image(asset: "restart_recovery.png", description: "Restart recovery test image", fit: Fill)
+    }
+    NavigationStack(root: Home)
+}
+''')
+
+def chunk(kind: bytes, data: bytes) -> bytes:
+    body = kind + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+width = height = 120
+row = b"\x00" + bytes((255, 0, 255)) * width
+pixels = row * height
+png = (
+    b"\x89PNG\r\n\x1a\n"
+    + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    + chunk(b"IDAT", zlib.compress(pixels))
+    + chunk(b"IEND", b"")
+)
+asset = Path(sys.argv[2])
+asset.parent.mkdir(parents=True, exist_ok=True)
+asset.write_bytes(png)
+PY
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked -p nexa-cli -- ota build \
+  --source "$restart_source" \
+  --signing-key "$restart_signing_key" \
+  --key-id ios-fixture-key \
+  --release-sequence 3 \
+  --platform ios \
+  --channel test \
+  --host-id ios.test \
+  --vm-abi 6 \
+  --activation next-launch \
+  --out "$scratch/candidate3.nxota"
+python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked -p nexa-cli -- ota verify \
+  --bundle "$scratch/candidate3.nxota" \
+  --public-key "$scratch/candidate.pub" \
+  --host-id ios.test \
+  --platform ios \
+  --app-id PortableCounter \
+  --channel test \
+  --vm-abi 6 \
+  --render-contract 1 \
+  --minimum-release-sequence 1 \
+  --allow-capability nexa.core.time.sleep=1
+xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
+  -strict-concurrency=complete -parse-as-library -emit-executable \
+  -sdk "$macos_sdk" -target "${host_arch}-apple-macosx14.0" \
+  -I runtime/ios/bindings -D NEXA_ENABLE_OTA_STORE \
+  -Xcc -DNEXA_ENABLE_OTA_STORE -L "$(dirname "$ffi_library")" \
+  -lnexa_runtime_ffi -module-cache-path "$scratch/restart-recovery-module-cache" \
+  runtime/ios/updates/NexaUpdateStoreTypes.swift \
+  runtime/ios/updates/NexaUpdateResourceFrame.swift \
+  runtime/ios/updates/NexaUpdateStoreClient.swift \
+  runtime/ios/updates/NexaOTAResourceInstaller.swift \
+  runtime/ios/updates/NexaOTAHostBootstrap.swift \
+  "${portable_sources[@]}" \
+  runtime/ios/updates/tests/NexaUpdateRestartRecoveryHarness.swift \
+  -o "$scratch/nexa-update-restart-recovery-harness"
+"$scratch/nexa-update-restart-recovery-harness" \
+  runtime/ios/portable/fixture/portable-counter.nxb \
+  "$scratch/candidate.nxota" "$scratch/candidate3.nxota" \
+  "$scratch/candidate.pub" "$scratch/restart-recovery-store"
+
+echo "Nexa iOS OTA wrapper: typechecks, NXRS codec, signed candidate startup, loader health, restart fallback, safe Live flow, TUF NextLaunch staging, tamper rejection, PNG/JPEG/WebP image formats, and cross-reopen restart recovery passed"

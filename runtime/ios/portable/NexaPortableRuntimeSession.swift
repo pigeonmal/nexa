@@ -28,6 +28,8 @@ struct NexaPortableMountedProgram {
     /// this projection was prepared. Live values are observed per identity
     /// through `bindings`; this array is the consistent snapshot record.
     let stateValues: [NexaPortableStateValue]
+    /// Section-7 descriptors of this mount, keyed `resource-<id>`.
+    var resourceDescriptors: [String: NexaPortableResourceDescriptor] = [:]
 }
 
 struct NexaPortableRuntimeSessionState {
@@ -317,7 +319,8 @@ final class NexaPortableRuntimeSession: ObservableObject {
                     bindings: bindings,
                     stateBindings: decoded.stateBindings,
                     stateIdentityBindings: decoded.stateIdentityBindings,
-                    stateValues: decoded.stateValues
+                    stateValues: decoded.stateValues,
+                    resourceDescriptors: decoded.resourceDescriptors
                 ),
                 failure: nil
             )
@@ -388,7 +391,8 @@ final class NexaPortableRuntimeSession: ObservableObject {
             bindings: candidateBindings,
             stateBindings: decoded.stateBindings,
             stateIdentityBindings: decoded.stateIdentityBindings,
-            stateValues: decoded.stateValues
+            stateValues: decoded.stateValues,
+            resourceDescriptors: decoded.resourceDescriptors
         )
 
         // Validate the decoded native tree and run any host preparation
@@ -506,7 +510,8 @@ final class NexaPortableRuntimeSession: ObservableObject {
             bindings: restoredBindings,
             stateBindings: decoded.stateBindings,
             stateIdentityBindings: decoded.stateIdentityBindings,
-            stateValues: decoded.stateValues
+            stateValues: decoded.stateValues,
+            resourceDescriptors: decoded.resourceDescriptors
         )
         let candidateRuntime = runtime
         runtime = lastKnownGood

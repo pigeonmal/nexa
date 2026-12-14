@@ -31,6 +31,19 @@ reported as a terminal host error. The generated project still needs to embed
 its baseline, configure host-specific trust/grants, stage the portable runtime,
 and call this API from its application entry point.
 
+Section-7 descriptors may also carry bounded JSON content catalogs beside
+images: strings (`application/x-nexa-strings+json`:
+`{"format":1,"kind":"strings","locale":..,"entries":{..}}`) and theme tokens
+(`application/x-nexa-theme+json`:
+`{"format":1,"kind":"theme","name":..,"tokens":{..}}`), capped at 1 MiB /
+8192 entries / 256-byte keys / 4096-byte values (mirroring `nexa-program`).
+`NexaOTAHostBootstrap` requires the NXRS frame to match the decoded
+descriptors exactly and validates catalogs detached before the mount
+closure; malformed, duplicate-key, oversized, or wrong-kind catalogs reject
+the candidate with the previous artifact untouched. Hosts read parsed
+catalogs artifact-scoped via `NexaOTAInstalledResourceSet.contentCatalogs(descriptors:)`.
+Template-level consumption (localized `Text` keys) has no seam yet.
+
 Run `bash scripts/check-ios-updates.sh` for the OTA-enabled iOS typecheck, the
 OTA-disabled module visibility check, NXRS codec cases, and deterministic
 signed update integration. The harness stages through `NexaUpdateStoreClient`,

@@ -56,6 +56,7 @@ enum NexaOTAResourceInstallError: Error, Sendable, Equatable, CustomStringConver
     case duplicateIdentifier
     case digestMismatch(String)
     case corruptExistingSet
+    case invalidContentCatalog(String)
     case filesystem(String)
 
     var description: String {
@@ -67,6 +68,7 @@ enum NexaOTAResourceInstallError: Error, Sendable, Equatable, CustomStringConver
         case .duplicateIdentifier: "resource identifier is duplicated"
         case .digestMismatch(let id): "resource digest mismatch for \(id)"
         case .corruptExistingSet: "an existing content-addressed resource set is corrupt"
+        case .invalidContentCatalog(let id): "content catalog failed validation for \(id)"
         case .filesystem(let reason): "resource storage failed: \(reason)"
         }
     }
@@ -282,6 +284,388 @@ actor NexaOTAResourceInstaller {
             index = next
         }
         return result
+    }
+}
+
+// MARK: - Bounded content catalogs (translations / theme tokens)
+
+/// Descriptor mirror used by the OTA layer; hosts map the portable
+/// decoder's `NexaPortableResourceDescriptor` into this shape.
+struct NexaOTAContentCatalogDescriptor: Sendable, Equatable {
+    let mediaType: String
+    let byteLength: UInt64
+    let sha256: Data
+}
+
+/// Bounded JSON catalog kinds. Mirrors nexa-program's media-type constants
+/// and caps exactly; see NexaPortableContentCatalogParser for the grammar.
+struct NexaOTAContentKind: Sendable, Equatable {
+    let mediaType: String
+    let jsonKind: String
+    let qualifierKey: String
+    let entriesKey: String
+
+    static let strings = NexaOTAContentKind(
+        mediaType: "application/x-nexa-strings+json",
+        jsonKind: "strings", qualifierKey: "locale", entriesKey: "entries")
+    static let theme = NexaOTAContentKind(
+        mediaType: "application/x-nexa-theme+json",
+        jsonKind: "theme", qualifierKey: "name", entriesKey: "tokens")
+
+    static func forMediaType(_ mediaType: String) -> NexaOTAContentKind? {
+        if mediaType == strings.mediaType { return strings }
+        if mediaType == theme.mediaType { return theme }
+        return nil
+    }
+}
+
+struct NexaOTAContentCatalog: Sendable, Equatable {
+    let resourceID: String
+    let kind: NexaOTAContentKind
+    let qualifier: String
+    let entries: [String: String]
+
+    func value(forKey key: String) -> String? { entries[key] }
+}
+
+/// Immutable catalog set scoped to one selected artifact.
+struct NexaOTAContentCatalogSet: Sendable {
+    let artifactDigest: Data
+    private let catalogsByID: [String: NexaOTAContentCatalog]
+
+    init(artifactDigest: Data, catalogsByID: [String: NexaOTAContentCatalog]) {
+        self.artifactDigest = artifactDigest
+        self.catalogsByID = catalogsByID
+    }
+
+    static let empty = NexaOTAContentCatalogSet(artifactDigest: Data(), catalogsByID: [:])
+    var resourceIDs: [String] { catalogsByID.keys.sorted() }
+    func catalog(for resourceID: String) -> NexaOTAContentCatalog? { catalogsByID[resourceID] }
+    func value(resourceID: String, key: String) -> String? {
+        catalogsByID[resourceID]?.entries[key]
+    }
+}
+
+enum NexaOTAContentCatalogError: Error, Sendable, Equatable {
+    case empty
+    case oversized
+    case invalidUTF8
+    case malformedJSON
+    case duplicateKey
+    case unknownOrMissingField
+    case wrongKind
+    case emptyEntries
+    case entryLimit
+    case keyLimit
+    case valueLimit
+    case unsupportedMediaType
+}
+
+/// Strict bounded parser for the two catalog shapes:
+/// strings `{"format":1,"kind":"strings","locale":..,"entries":{..}}` and
+/// theme `{"format":1,"kind":"theme","name":..,"tokens":{..}}`.
+/// Foundation's JSON parsers silently keep the last duplicate key, so this
+/// parser rejects duplicates at every level, unknown fields, trailing
+/// data, unescaped controls, and lone surrogates. Caps mirror
+/// nexa-program: 1 MiB, 8192 entries, 256-byte keys, 4096-byte values.
+enum NexaOTAContentCatalogParser {
+    static let maximumBytes = 1024 * 1024
+    static let maximumEntries = 8192
+    static let maximumKeyBytes = 256
+    static let maximumValueBytes = 4096
+
+    static func parse(resourceID: String, mediaType: String, data: Data) throws -> NexaOTAContentCatalog {
+        guard let kind = NexaOTAContentKind.forMediaType(mediaType) else {
+            throw NexaOTAContentCatalogError.unsupportedMediaType
+        }
+        guard !data.isEmpty else { throw NexaOTAContentCatalogError.empty }
+        guard data.count <= maximumBytes else { throw NexaOTAContentCatalogError.oversized }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw NexaOTAContentCatalogError.invalidUTF8
+        }
+        var cursor = Cursor(text: text)
+        let (qualifier, entries) = try cursor.parseCatalog(kind: kind)
+        return NexaOTAContentCatalog(resourceID: resourceID, kind: kind, qualifier: qualifier, entries: entries)
+    }
+
+    private struct Cursor {
+        let characters: [Character]
+        var index = 0
+
+        init(text: String) { characters = Array(text) }
+
+        mutating func parseCatalog(kind: NexaOTAContentKind) throws -> (String, [String: String]) {
+            var format: String?
+            var jsonKind: String?
+            var locale: String?
+            var themeName: String?
+            var entries: [String: String]?
+            var tokens: [String: String]?
+            var seen = Set<String>()
+            try skipWhitespace()
+            try expect("{")
+            try skipWhitespace()
+            if try peek() == "}" { throw NexaOTAContentCatalogError.unknownOrMissingField }
+            while true {
+                try skipWhitespace()
+                let key = try parseString()
+                guard seen.insert(key).inserted else { throw NexaOTAContentCatalogError.duplicateKey }
+                try skipWhitespace()
+                try expect(":")
+                try skipWhitespace()
+                switch key {
+                case "format": format = try parseNumberToken()
+                case "kind": jsonKind = try parseString()
+                // Both spellings parse here; the kind check below selects
+                // the required pair so a mismatched catalog reports wrongKind.
+                case "locale": locale = try parseString()
+                case "name": themeName = try parseString()
+                case "entries": entries = try parseEntries()
+                case "tokens": tokens = try parseEntries()
+                default: throw NexaOTAContentCatalogError.unknownOrMissingField
+                }
+                try skipWhitespace()
+                let separator = try next()
+                if separator == "," { continue }
+                if separator == "}" { break }
+                throw NexaOTAContentCatalogError.malformedJSON
+            }
+            try skipWhitespace()
+            guard index == characters.count else { throw NexaOTAContentCatalogError.malformedJSON }
+            guard format == "1" else { throw NexaOTAContentCatalogError.unknownOrMissingField }
+            guard let jsonKind else { throw NexaOTAContentCatalogError.unknownOrMissingField }
+            guard jsonKind == kind.jsonKind else { throw NexaOTAContentCatalogError.wrongKind }
+            let qualifier: String?
+            let selectedEntries: [String: String]?
+            if kind == .strings {
+                guard themeName == nil, tokens == nil else {
+                    throw NexaOTAContentCatalogError.unknownOrMissingField
+                }
+                qualifier = locale
+                selectedEntries = entries
+            } else {
+                guard locale == nil, entries == nil else {
+                    throw NexaOTAContentCatalogError.unknownOrMissingField
+                }
+                qualifier = themeName
+                selectedEntries = tokens
+            }
+            guard let qualifier, !qualifier.isEmpty,
+                  qualifier.utf8.count <= 64,
+                  !qualifier.unicodeScalars.contains(where: { $0.value < 0x20 }) else {
+                throw NexaOTAContentCatalogError.unknownOrMissingField
+            }
+            guard let entries = selectedEntries else { throw NexaOTAContentCatalogError.unknownOrMissingField }
+            guard !entries.isEmpty else { throw NexaOTAContentCatalogError.emptyEntries }
+            return (qualifier, entries)
+        }
+
+        mutating func parseEntries() throws -> [String: String] {
+            var entries: [String: String] = [:]
+            try expect("{")
+            try skipWhitespace()
+            if try peek() == "}" {
+                index += 1
+                return entries
+            }
+            while true {
+                try skipWhitespace()
+                let key = try parseString()
+                guard !key.isEmpty,
+                      !key.unicodeScalars.contains(where: { $0.value < 0x20 }) else {
+                    throw NexaOTAContentCatalogError.keyLimit
+                }
+                guard key.utf8.count <= NexaOTAContentCatalogParser.maximumKeyBytes else {
+                    throw NexaOTAContentCatalogError.keyLimit
+                }
+                guard entries[key] == nil else { throw NexaOTAContentCatalogError.duplicateKey }
+                guard entries.count < NexaOTAContentCatalogParser.maximumEntries else {
+                    throw NexaOTAContentCatalogError.entryLimit
+                }
+                try skipWhitespace()
+                try expect(":")
+                try skipWhitespace()
+                let value = try parseString()
+                guard value.utf8.count <= NexaOTAContentCatalogParser.maximumValueBytes else {
+                    throw NexaOTAContentCatalogError.valueLimit
+                }
+                entries[key] = value
+                try skipWhitespace()
+                let separator = try next()
+                if separator == "," { continue }
+                if separator == "}" { return entries }
+                throw NexaOTAContentCatalogError.malformedJSON
+            }
+        }
+
+        mutating func parseNumberToken() throws -> String {
+            let start = index
+            while index < characters.count, characters[index].isNumber || "-+.eE".contains(characters[index]) {
+                index += 1
+            }
+            guard index > start else { throw NexaOTAContentCatalogError.malformedJSON }
+            return String(characters[start..<index])
+        }
+
+        mutating func parseString() throws -> String {
+            try expect("\"")
+            var result = ""
+            while true {
+                guard index < characters.count else { throw NexaOTAContentCatalogError.malformedJSON }
+                let character = characters[index]
+                index += 1
+                if character == "\"" { return result }
+                if character == "\\" {
+                    result += try parseEscape()
+                } else if character.unicodeScalars.contains(where: { $0.value < 0x20 }) {
+                    throw NexaOTAContentCatalogError.malformedJSON
+                } else {
+                    result.append(character)
+                }
+            }
+        }
+
+        mutating func parseEscape() throws -> String {
+            guard index < characters.count else { throw NexaOTAContentCatalogError.malformedJSON }
+            let escaped = characters[index]
+            index += 1
+            switch escaped {
+            case "\"", "\\", "/": return String(escaped)
+            case "b": return "\u{8}"
+            case "f": return "\u{c}"
+            case "n": return "\n"
+            case "r": return "\r"
+            case "t": return "\t"
+            case "u":
+                let first = try parseHex4()
+                if (0xD800...0xDBFF).contains(first) {
+                    guard index + 1 < characters.count, characters[index] == "\\", characters[index + 1] == "u" else {
+                        throw NexaOTAContentCatalogError.malformedJSON
+                    }
+                    index += 2
+                    let second = try parseHex4()
+                    guard (0xDC00...0xDFFF).contains(second),
+                          let scalar = UnicodeScalar(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)) else {
+                        throw NexaOTAContentCatalogError.malformedJSON
+                    }
+                    return String(Character(scalar))
+                }
+                guard !(0xDC00...0xDFFF).contains(first), let scalar = UnicodeScalar(first) else {
+                    throw NexaOTAContentCatalogError.malformedJSON
+                }
+                return String(Character(scalar))
+            default:
+                throw NexaOTAContentCatalogError.malformedJSON
+            }
+        }
+
+        mutating func parseHex4() throws -> UInt32 {
+            guard index + 4 <= characters.count else { throw NexaOTAContentCatalogError.malformedJSON }
+            var value: UInt32 = 0
+            for _ in 0..<4 {
+                let character = characters[index]
+                index += 1
+                guard character.isASCII, let digit = character.hexDigitValue else {
+                    throw NexaOTAContentCatalogError.malformedJSON
+                }
+                value = value * 16 + UInt32(digit)
+            }
+            return value
+        }
+
+        mutating func skipWhitespace() throws {
+            while index < characters.count, characters[index] == " " || characters[index] == "\t" || characters[index] == "\n" || characters[index] == "\r" {
+                index += 1
+            }
+        }
+
+        func peek() throws -> Character {
+            guard index < characters.count else { throw NexaOTAContentCatalogError.malformedJSON }
+            return characters[index]
+        }
+
+        mutating func next() throws -> Character {
+            let character = try peek()
+            index += 1
+            return character
+        }
+
+        mutating func expect(_ expected: Character) throws {
+            guard try next() == expected else { throw NexaOTAContentCatalogError.malformedJSON }
+        }
+    }
+}
+
+/// Validates NXRS frame entries against program descriptors and parses
+/// every content catalog. Any mismatch throws, so the startup bootstrap
+/// rejects the whole candidate and rolls back to the previous artifact.
+enum NexaOTAContentCatalogValidator {
+    static func validatedCatalogs(
+        artifactDigest: Data,
+        descriptors: [String: NexaOTAContentCatalogDescriptor],
+        resources: [NexaUpdateResource]
+    ) throws -> NexaOTAContentCatalogSet {
+        var byID: [String: NexaUpdateResource] = [:]
+        for resource in resources {
+            guard byID[resource.id] == nil else {
+                throw NexaOTAResourceInstallError.duplicateIdentifier
+            }
+            byID[resource.id] = resource
+        }
+        var catalogs: [String: NexaOTAContentCatalog] = [:]
+        for (identifier, descriptor) in descriptors {
+            guard NexaOTAContentKind.forMediaType(descriptor.mediaType) != nil else { continue }
+            guard let resource = byID[identifier] else {
+                throw NexaOTAResourceInstallError.invalidContentCatalog(identifier)
+            }
+            let digest = Data(SHA256.hash(data: resource.data))
+            guard UInt64(resource.data.count) == descriptor.byteLength,
+                  digest == descriptor.sha256 else {
+                throw NexaOTAResourceInstallError.invalidContentCatalog(identifier)
+            }
+            let catalog: NexaOTAContentCatalog
+            do {
+                catalog = try NexaOTAContentCatalogParser.parse(
+                    resourceID: identifier, mediaType: descriptor.mediaType, data: resource.data)
+            } catch {
+                throw NexaOTAResourceInstallError.invalidContentCatalog(identifier)
+            }
+            guard catalogs[identifier] == nil else {
+                throw NexaOTAResourceInstallError.duplicateIdentifier
+            }
+            catalogs[identifier] = catalog
+        }
+        return NexaOTAContentCatalogSet(artifactDigest: artifactDigest, catalogsByID: catalogs)
+    }
+}
+
+extension NexaOTAInstalledResourceSet {
+    /// Reads and validates this set's content catalogs from its installed
+    /// files. Call off the main actor (the installer already publishes via
+    /// a detached utility task); throws on any descriptor/file mismatch.
+    func contentCatalogs(
+        descriptors: [String: NexaOTAContentCatalogDescriptor]
+    ) throws -> NexaOTAContentCatalogSet {
+        var resources: [NexaUpdateResource] = []
+        resources.reserveCapacity(descriptors.count)
+        for (identifier, descriptor) in descriptors {
+            guard NexaOTAContentKind.forMediaType(descriptor.mediaType) != nil else { continue }
+            guard let url = url(for: identifier),
+                  let data = try? Data(contentsOf: url),
+                  UInt64(data.count) == descriptor.byteLength,
+                  digestsCheck(identifier: identifier, byteLength: descriptor.byteLength, sha256: descriptor.sha256) else {
+                throw NexaOTAResourceInstallError.invalidContentCatalog(identifier)
+            }
+            resources.append(NexaUpdateResource(id: identifier, data: data))
+        }
+        return try NexaOTAContentCatalogValidator.validatedCatalogs(
+            artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
+    }
+
+    private func digestsCheck(identifier: String, byteLength: UInt64, sha256: Data) -> Bool {
+        portableResolverFiles[identifier].map {
+            $0.byteLength == byteLength && $0.sha256 == sha256
+        } ?? false
     }
 }
 #endif

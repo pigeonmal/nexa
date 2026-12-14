@@ -568,16 +568,33 @@ confirm health after native mount, then best-effort stage a configured signed
 TUF target for `NextLaunch`. Local TUF candidates and post-signing target
 tampering are exercised through both generated roots; the Android root also
 checks candidate selection through its generated `MainActivity`/JNI/FFI path.
-Remote TUF transport and cross-process generated-host recovery remain
-unverified. Runtime ABI 4 now installs the selected artifact's verified NXRS
-resources into an app-private namespace and gives the portable image renderer
-an artifact-scoped resolver. This covers static packaged PNG, JPEG, and WebP
-images only. The Android renderer has passed JVM tests and Kotlin compilation;
-its latest connected gate stopped while rebuilding the Rust FFI archive due to
-host disk pressure. The iOS decoder/parser changes pass Swift parsing, but its
-latest OTA gate and simulator image display check have not run. Theme,
-translation, string-catalog, cross-process resource recovery, and full resource
-ownership gates remain incomplete. The Android connected fixture additionally tests a
+Remote TUF delivery is verified end-to-end over a loopback HTTPS server
+(signed root/targets/snapshot/timestamp, target download, Ed25519 + SHA-256
+verification, `InstallStore` staging through
+`nexa_update_store_stage_tuf_target_v1`) at the `nexa-updates` and FFI layers;
+the production transport keeps platform TLS roots (the trusting transport is
+test-only). Root rotation requires cross-signed roots, revoked-key and
+partial signatures are rejected, expired snapshot/timestamp metadata is
+rejected under Safe enforcement, and a retained datastore rejects
+timestamp/snapshot downgrades. `nexa ota publish`/`rollback` remain
+explicitly local-only operations; remote-shaped repositories are exercised
+through the library/FFI download path. Cross-process restart recovery is
+proven deterministically: an unresolved candidate (selected without
+`confirm_healthy`) falls back candidate → last-known-good → baseline across
+store reopenings (Rust, iOS host harness, Android JVM layers) with
+artifact-scoped resource cleanup. Runtime ABI 4 installs the selected
+artifact's verified NXRS resources into an app-private namespace and gives
+the portable image renderer an artifact-scoped resolver for static PNG,
+JPEG, and WebP images (exact media-type sets enforced natively at section-7
+decode; packaging rejects bytes whose magic signature mismatches the
+declared format). Content-only resources ride the same NXRS v1 framing as
+bounded JSON catalogs — `application/x-nexa-strings+json` and
+`application/x-nexa-theme+json`, each ≤1 MiB / ≤8192 entries with strict
+duplicate-key-rejecting parsers (mirrored Rust/Swift/Kotlin) validated
+off-main at install/startup and exposed per selected artifact; a malformed
+candidate catalog rejects before activation and leaves the last-known-good
+set untouched. Template-level consumption of string/theme catalogs in
+rendering remains future work, as do remote publishing/rollout operations. The Android connected fixture additionally tests a
 test-only signed candidate, fallback, and safe Live preparation/commit/health;
 the iOS host harness in `scripts/check-ios-updates.sh` exercises the matching
 actor and runtime bootstrap flow.
@@ -595,8 +612,12 @@ construct the store and select startup programs; AOT/Dev hosts still do not.
 Resource output is decoded and digest-checked at the ABI boundary. Generated
 OTA roots now install each selected artifact's NXRS set and scope image lookup
 to that artifact, so candidate fallback does not reuse another slot's resource
-set. The ABI 4 native consumer currently renders static packaged PNG, JPEG,
-and WebP images; latest end-to-end gates remain outstanding.
+set. The ABI 4 native consumer renders static packaged PNG, JPEG, and WebP
+images, and content catalogs are validated and exposed per artifact at
+install/startup. The deterministic cold-start gate (InstallStore select →
+Ed25519/SHA-256 verify of program and resources → ABI 6 verify → VM boot →
+first NXVS v2) measures a **10.01 ms** release median (min 8.99 / max 10.16)
+with a four-resource, ~272 KiB candidate, inside the 15 ms budget.
 
 `NexaUpdateStoreConfigV1` is a `struct_size`/`version=1` record containing the
 UTF-8 app-private directory, embedded baseline `.nxb`, nonzero baseline release
@@ -696,6 +717,12 @@ resource ID. Each entry is `id_length:u16`, `reserved:u16=0`, `data_length:u64`,
 limit and validates each digest. Invalid pointers remain a caller precondition;
 all reachable lengths, tags, reserved bytes, tokens, and arithmetic are checked
 before mutation. Rust panics and Android JNI exceptions return status codes.
+Image entries additionally carry exact `image/png`/`image/jpeg`/`image/webp`
+descriptors in the program, and packaging validates magic bytes against the
+declared format. Content entries use the
+`application/x-nexa-strings+json` / `application/x-nexa-theme+json` media
+types (≤1 MiB each, ≤8192 entries, bounded keys/values) with strict native
+parsers; generic media types remain opaque-valid for `.nxb` v1 compatibility.
 
 Pure AOT release builds do not link the VM, updater, dynamic dispatch, or Dev
 Runtime. OTA support is an explicit host-build capability.

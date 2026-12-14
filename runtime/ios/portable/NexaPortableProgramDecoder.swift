@@ -35,6 +35,9 @@ struct NexaPortableDecodedProgram {
     let stateValues: [NexaPortableStateValue]
     /// Initial VM values projected onto mounted node/binding identities.
     let initialBindings: [NexaPortableBindingUpdate]
+    /// Section-7 descriptors keyed `resource-<id>` (images and content
+    /// catalogs alike); empty when the program packages no resources.
+    let resourceDescriptors: [String: NexaPortableResourceDescriptor]
 }
 
 enum NexaPortableProgramDecoder {
@@ -184,7 +187,8 @@ enum NexaPortableProgramDecoder {
                 $0.key.nodeID == $1.key.nodeID
                     ? $0.key.bindingID < $1.key.bindingID
                     : $0.key.nodeID < $1.key.nodeID
-            }
+            },
+            resourceDescriptors: resourceKeys
         )
     }
 
@@ -233,12 +237,6 @@ enum NexaPortableProgramDecoder {
         let appIdentity: String
         let minimumRuntimeABI: UInt32
         let semanticContractVersion: UInt32
-    }
-
-    private struct ResourceDescriptor {
-        let mediaType: String
-        let byteLength: UInt64
-        let sha256: Data
     }
 
     private indirect enum Constant {
@@ -538,20 +536,25 @@ enum NexaPortableProgramDecoder {
         }
     }
 
-    private static func decodeResourceKeys(_ data: Data?) throws -> [String: ResourceDescriptor] {
+    private static func decodeResourceKeys(_ data: Data?) throws -> [String: NexaPortableResourceDescriptor] {
         guard let data else { return [:] }
         var reader = Reader(data)
         let count = try reader.readCount(maximum: 65_536)
-        var resources: [String: ResourceDescriptor] = [:]
+        var resources: [String: NexaPortableResourceDescriptor] = [:]
         for _ in 0..<count {
             let id = try reader.readUInt32()
             let mediaType = try reader.readString(maximum: 1024)
             let byteLength = try reader.readUInt64()
             let digest = Data(try reader.readBytes(count: 32))
+            let isContentCatalog = mediaType == "application/x-nexa-strings+json"
+                || mediaType == "application/x-nexa-theme+json"
             guard !mediaType.isEmpty,
+                  mediaType.utf8.count <= 128,
+                  byteLength >= 1,
                   byteLength <= 256 * 1024 * 1024,
+                  !isContentCatalog || byteLength <= 1024 * 1024,
                   resources.updateValue(
-                    ResourceDescriptor(mediaType: mediaType, byteLength: byteLength, sha256: digest),
+                    NexaPortableResourceDescriptor(mediaType: mediaType, byteLength: byteLength, sha256: digest),
                     forKey: "resource-\(id)"
                   ) == nil else {
                 throw NexaPortableProgramDecodeError.invalidPayload
@@ -855,7 +858,7 @@ enum NexaPortableProgramDecoder {
         slotsByState: [UInt32: StateSlot],
         directBindings: [UInt32: DirectBinding],
         constants: [Constant],
-        resourceKeys: [String: ResourceDescriptor],
+        resourceKeys: [String: NexaPortableResourceDescriptor],
         templateIDs: Set<UInt32>,
         minimumRuntimeABI: UInt32,
         appIdentity: String,
@@ -1079,7 +1082,7 @@ enum NexaPortableProgramDecoder {
                       case .string(let resourceKey) = resourceValue,
                       case .string(let description) = descriptionValue,
                       let resource = resourceKeys[resourceKey],
-                      resource.mediaType.hasPrefix("image/"),
+                      NexaPortableResourceDescriptor.imageMediaTypes.contains(resource.mediaType),
                       resourceKey.hasPrefix("resource-") else {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape(
                         "Image requires an ABI 4 packaged resource, fit flag, accessibility description, and no children or bindings"

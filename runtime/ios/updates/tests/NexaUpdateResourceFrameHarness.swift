@@ -77,7 +77,57 @@ struct NexaUpdateResourceFrameHarness {
             throw HarnessError.rollbackDidNotRetainOnlyBaseline
         }
 
-        print("Nexa OTA NXRS codec and resource installer: digest checks, app-private atomic sets, path-safe IDs, corruption rejection, and baseline rollback passed")
+        // JPEG/WebP payloads install byte-identically per artifact (media
+        // type lives in the .nxb descriptor; NXRS bytes are opaque here).
+        let jpegWebpFrame = encode([
+            ("resource-8", Data([0xff, 0xd8, 0xff, 0xd9])),
+            ("resource-9", Data("RIFF\u{0}\u{0}\u{0}\u{0}WEBP".utf8)),
+        ])
+        let jpegWebp = try NexaUpdateResourceFrame.decode(jpegWebpFrame)
+        let mediaSet = try await installer.install(
+            jpegWebp,
+            for: selection(digestByte: 9, slot: .candidate, sequence: 9)
+        )
+        guard mediaSet.resourceIDs == ["resource-8", "resource-9"],
+              let jpegURL = mediaSet.url(for: "resource-8"),
+              try Data(contentsOf: jpegURL) == Data([0xff, 0xd8, 0xff, 0xd9]) else {
+            throw HarnessError.resourceSetWasNotInstalled
+        }
+
+        // Content-only catalogs: per-artifact validation, malformed rejects,
+        // and a rejected candidate leaves the baseline set untouched.
+        let stringsMedia = "application/x-nexa-strings+json"
+        let enJSON = Data(#"{"format":1,"kind":"strings","locale":"en","entries":{"hello":"Hello"}}"#.utf8)
+        func catalogDescriptor(_ data: Data) -> NexaOTAContentCatalogDescriptor {
+            NexaOTAContentCatalogDescriptor(
+                mediaType: stringsMedia, byteLength: UInt64(data.count),
+                sha256: Data(SHA256.hash(data: data)))
+        }
+        let baselineCatalogs = try NexaOTAContentCatalogValidator.validatedCatalogs(
+            artifactDigest: Data(repeating: 2, count: 32),
+            descriptors: ["resource-11": catalogDescriptor(enJSON)],
+            resources: [NexaUpdateResource(id: "resource-11", data: enJSON)])
+        guard baselineCatalogs.value(resourceID: "resource-11", key: "hello") == "Hello" else {
+            throw HarnessError.resourceSetWasNotInstalled
+        }
+        let badJSON = Data(#"{"format":1,"kind":"strings","locale":"en","entries":{"a":"1","a":"2"}}"#.utf8)
+        do {
+            _ = try NexaOTAContentCatalogValidator.validatedCatalogs(
+                artifactDigest: Data(repeating: 3, count: 32),
+                descriptors: ["resource-11": catalogDescriptor(badJSON)],
+                resources: [NexaUpdateResource(id: "resource-11", data: badJSON)])
+            throw HarnessError.invalidFrameWasAccepted
+        } catch let error as NexaOTAResourceInstallError {
+            guard error == .invalidContentCatalog("resource-11") else {
+                throw HarnessError.wrongInstallError(error)
+            }
+        }
+        guard let baselineFileAgain = baselineSet.url(for: "baseline"),
+              try Data(contentsOf: baselineFileAgain) == Data("embedded".utf8) else {
+            throw HarnessError.rollbackDidNotRetainOnlyBaseline
+        }
+
+        print("Nexa OTA NXRS codec and resource installer: digest checks, app-private atomic sets, path-safe IDs, corruption rejection, JPEG/WebP install, content-catalog validation, and baseline rollback passed")
     }
 
     private static func selection(

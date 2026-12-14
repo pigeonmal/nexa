@@ -227,6 +227,74 @@ unsafe fn copy_text_with_limit(
     Ok(text)
 }
 
+/// Test-only transport override for loopback HTTPS coverage. This static and
+/// its setter exist only in `cfg(test)` builds; production staging always
+/// uses the platform-root `DefaultTransport` inside `nexa-updates`.
+#[cfg(test)]
+static TEST_TUF_TRANSPORT: Mutex<Option<Box<dyn tough::Transport>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn set_test_tuf_transport(transport: Option<Box<dyn tough::Transport>>) {
+    if let Ok(mut slot) = TEST_TUF_TRANSPORT.lock() {
+        *slot = transport;
+    }
+}
+
+#[cfg(test)]
+fn test_tuf_transport() -> Option<Box<dyn tough::Transport>> {
+    TEST_TUF_TRANSPORT.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Forwards `Transport` for a boxed trait object so the test override can be
+/// handed to the generic `verify_tuf_bundle_target_with_transport`.
+#[cfg(test)]
+#[derive(Clone)]
+struct BoxedTransport(Box<dyn tough::Transport>);
+
+#[cfg(test)]
+impl std::fmt::Debug for BoxedTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(test)]
+#[tough::async_trait]
+impl tough::Transport for BoxedTransport {
+    async fn fetch(&self, url: url::Url) -> Result<tough::TransportStream, tough::TransportError> {
+        self.0.fetch(url).await
+    }
+}
+
+async fn fetch_tuf_bundle(
+    trusted_root: &[u8],
+    metadata_url: url::Url,
+    targets_url: url::Url,
+    datastore: PathBuf,
+    target_name: &str,
+) -> Result<Vec<u8>, UpdateError> {
+    #[cfg(test)]
+    if let Some(transport) = test_tuf_transport() {
+        return nexa_updates::verify_tuf_bundle_target_with_transport(
+            trusted_root,
+            metadata_url,
+            targets_url,
+            datastore,
+            target_name,
+            BoxedTransport(transport),
+        )
+        .await;
+    }
+    nexa_updates::verify_tuf_bundle_target(
+        trusted_root,
+        metadata_url,
+        targets_url,
+        datastore,
+        target_name,
+    )
+    .await
+}
+
 fn tuf_runtime() -> Result<&'static tokio::runtime::Runtime, ()> {
     static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
         std::sync::OnceLock::new();
@@ -772,7 +840,7 @@ pub unsafe extern "C" fn nexa_update_store_stage_tuf_target_v1(
             Ok(runtime) => runtime,
             Err(_) => return NexaUpdateStatusV1::StorageFailure,
         };
-        let bundle = match runtime.block_on(nexa_updates::verify_tuf_bundle_target(
+        let bundle = match runtime.block_on(fetch_tuf_bundle(
             &trusted_root,
             metadata_url,
             targets_url,
@@ -1721,5 +1789,458 @@ mod tests {
             update_boundary(|| panic!("contained update boundary")),
             NexaUpdateStatusV1::Panic
         );
+    }
+
+    // -- Loopback HTTPS coverage -------------------------------------------
+    //
+    // The repository is served by a real TLS server on 127.0.0.1 with an
+    // rcgen self-signed certificate. Staging succeeds only while the
+    // `cfg(test)` transport override trusts that certificate; the production
+    // transport and a wrong-host name must stage nothing.
+
+    fn loopback_cert(subject_alt_names: &[&str]) -> (Vec<u8>, Vec<u8>) {
+        let key_pair = rcgen::KeyPair::generate().expect("generate test key pair");
+        let params = rcgen::CertificateParams::new(
+            subject_alt_names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .expect("test certificate params");
+        let cert = params
+            .self_signed(&key_pair)
+            .expect("self-sign test certificate");
+        (cert.der().to_vec(), key_pair.serialize_der())
+    }
+
+    #[allow(deprecated)]
+    fn loopback_tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+        std::sync::Arc::new(rustls::crypto::ring::default_provider())
+    }
+
+    fn loopback_header_end(bytes: &[u8]) -> Option<usize> {
+        bytes.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    fn loopback_content_length(header: &[u8]) -> Option<usize> {
+        String::from_utf8_lossy(header).lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    #[derive(Clone)]
+    struct LoopbackHttpsTransport {
+        config: std::sync::Arc<rustls::ClientConfig>,
+    }
+
+    impl std::fmt::Debug for LoopbackHttpsTransport {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LoopbackHttpsTransport")
+        }
+    }
+
+    impl LoopbackHttpsTransport {
+        fn trusting(cert_der: &[u8]) -> Self {
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
+                .expect("add test root");
+            let mut config = rustls::ClientConfig::builder_with_provider(loopback_tls_provider())
+                .with_safe_default_protocol_versions()
+                .expect("client TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Self {
+                config: std::sync::Arc::new(config),
+            }
+        }
+    }
+
+    fn loopback_transport_error(
+        kind: tough::TransportErrorKind,
+        url: &url::Url,
+        message: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> tough::TransportError {
+        tough::TransportError::new_with_cause(kind, url.to_string(), message.into())
+    }
+
+    #[tough::async_trait]
+    impl tough::Transport for LoopbackHttpsTransport {
+        async fn fetch(
+            &self,
+            url: url::Url,
+        ) -> Result<tough::TransportStream, tough::TransportError> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let config = self.config.clone();
+            async move {
+                // The override is process-wide in test builds; delegate
+                // file:// fetches to the filesystem transport so parallel
+                // tests using local repositories are unaffected.
+                if url.scheme() == "file" {
+                    return tough::DefaultTransport::new().fetch(url).await;
+                }
+                if url.scheme() != "https" {
+                    return Err(loopback_transport_error(
+                        tough::TransportErrorKind::UnsupportedUrlScheme,
+                        &url,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "loopback transport is HTTPS only",
+                        ),
+                    ));
+                }
+                let host = url
+                    .host_str()
+                    .ok_or_else(|| {
+                        loopback_transport_error(
+                            tough::TransportErrorKind::Other,
+                            &url,
+                            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing host"),
+                        )
+                    })?
+                    .to_owned();
+                let port = url.port().unwrap_or(443);
+                let server_name = match host.parse::<std::net::IpAddr>() {
+                    Ok(address) => rustls::pki_types::ServerName::IpAddress(address.into()),
+                    Err(_) => rustls::pki_types::ServerName::DnsName(
+                        rustls::pki_types::DnsName::try_from(host.clone()).map_err(|error| {
+                            loopback_transport_error(tough::TransportErrorKind::Other, &url, error)
+                        })?,
+                    ),
+                };
+                let stream = tokio::net::TcpStream::connect((host.as_str(), port))
+                    .await
+                    .map_err(|error| {
+                        loopback_transport_error(tough::TransportErrorKind::Other, &url, error)
+                    })?;
+                let connector = tokio_rustls::TlsConnector::from(config);
+                let mut tls = connector
+                    .connect(server_name, stream)
+                    .await
+                    .map_err(|error| {
+                        loopback_transport_error(tough::TransportErrorKind::Other, &url, error)
+                    })?;
+                let path = if url.path().is_empty() {
+                    "/".to_owned()
+                } else {
+                    url.path().to_owned()
+                };
+                let request = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+                );
+                tls.write_all(request.as_bytes()).await.map_err(|error| {
+                    loopback_transport_error(tough::TransportErrorKind::Other, &url, error)
+                })?;
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let count = tls.read(&mut chunk).await.map_err(|error| {
+                        loopback_transport_error(tough::TransportErrorKind::Other, &url, error)
+                    })?;
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..count]);
+                    if let Some(header_end) = loopback_header_end(&raw) {
+                        if let Some(length) = loopback_content_length(&raw[..header_end]) {
+                            if raw.len() >= header_end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let header_end = loopback_header_end(&raw).ok_or_else(|| {
+                    loopback_transport_error(
+                        tough::TransportErrorKind::Other,
+                        &url,
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated response"),
+                    )
+                })?;
+                let header = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let status = header
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|value| value.parse::<u16>().ok())
+                    .ok_or_else(|| {
+                        loopback_transport_error(
+                            tough::TransportErrorKind::Other,
+                            &url,
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "missing HTTP status",
+                            ),
+                        )
+                    })?;
+                match status {
+                    200 => {
+                        let body = raw[header_end + 4..].to_vec();
+                        let length =
+                            loopback_content_length(&raw[..header_end]).unwrap_or(body.len());
+                        let body = body[..length.min(body.len())].to_vec();
+                        Ok(Box::pin(futures::stream::once(async move {
+                            Ok::<tough::Bytes, tough::TransportError>(tough::Bytes::from(body))
+                        })) as tough::TransportStream)
+                    }
+                    403 | 404 | 410 => Err(loopback_transport_error(
+                        tough::TransportErrorKind::FileNotFound,
+                        &url,
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "loopback miss"),
+                    )),
+                    _ => Err(loopback_transport_error(
+                        tough::TransportErrorKind::Other,
+                        &url,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "unexpected HTTP status",
+                        ),
+                    )),
+                }
+            }
+            .await
+        }
+    }
+
+    fn start_https_server(
+        repo: std::path::PathBuf,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let (port_sender, port_receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind loopback TLS server");
+                let _ = port_sender.send(listener.local_addr().expect("loopback addr").port());
+                let mut config =
+                    rustls::ServerConfig::builder_with_provider(loopback_tls_provider())
+                        .with_safe_default_protocol_versions()
+                        .expect("server TLS versions")
+                        .with_no_client_auth()
+                        .with_single_cert(
+                            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+                            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+                        )
+                        .expect("server certificate");
+                config.alpn_protocols = vec![b"http/1.1".to_vec()];
+                let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let accepted = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        listener.accept(),
+                    )
+                    .await;
+                    let Ok(Ok((stream, _))) = accepted else {
+                        continue;
+                    };
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        continue;
+                    };
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut served = false;
+                    while loopback_header_end(&request).is_none() && request.len() <= 64 * 1024 {
+                        match tls.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => request.extend_from_slice(&chunk[..count]),
+                        }
+                    }
+                    let header = String::from_utf8_lossy(&request).into_owned();
+                    let path = header.split_whitespace().nth(1).unwrap_or("/");
+                    let relative = path.trim_start_matches('/');
+                    let response = if relative.contains("..") {
+                        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n".to_vec()
+                    } else {
+                        match tokio::fs::read(repo.join(relative)).await {
+                            Ok(bytes) => {
+                                let mut out = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                                    bytes.len()
+                                )
+                                .into_bytes();
+                                out.extend_from_slice(&bytes);
+                                out
+                            }
+                            Err(_) => {
+                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec()
+                            }
+                        }
+                    };
+                    if tls.write_all(&response).await.is_ok() {
+                        served = true;
+                    }
+                    let _ = tls.flush().await;
+                    let _ = served;
+                }
+            });
+        });
+        let port = port_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("loopback server port");
+        (port, stop, handle)
+    }
+
+    #[test]
+    fn https_loopback_tuf_target_stages_and_tls_failures_stage_nothing() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nexa-cli/tests/data/tuf-publish");
+        let trusted_root = std::fs::read(fixture.join("root.json")).unwrap();
+        let role_key = fixture.join("role-key.pem");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let trusted_key = NexaTrustedBundleKeyV1 {
+            key_id: byte_slice(b"test-key"),
+            public_key: *signing_key.verifying_key().as_bytes(),
+            valid_from_sequence: 1,
+            revoked_at_sequence: 0,
+            has_revoked_at: 0,
+            reserved: [0; 7],
+        };
+
+        let temp = TempDir::new("nexa-ota-ffi-https-tuf");
+        let program = baseline();
+        let bundle_path = temp.path().join("bundle.nxota");
+        std::fs::write(
+            &bundle_path,
+            signed_bundle(&program, &signing_key, ActivationPolicy::NextLaunch),
+        )
+        .unwrap();
+        let repository = temp.path().join("repository");
+        tuf_runtime()
+            .unwrap()
+            .block_on(nexa_updates::publish_tuf_bundle(
+                &bundle_path,
+                fixture.join("root.json"),
+                &repository,
+                &role_key,
+                &role_key,
+                &role_key,
+                "3000-01-01T00:00:00Z",
+            ))
+            .unwrap();
+
+        let (cert_der, key_der) = loopback_cert(&["127.0.0.1"]);
+        let (port, stop, server_thread) = start_https_server(repository, cert_der.clone(), key_der);
+
+        let open_store = |name: &str| {
+            let directory = temp.path().join(name);
+            let directory_bytes = directory.to_str().unwrap().as_bytes().to_vec();
+            let mut store_config = config(&directory_bytes, &program);
+            store_config.trusted_keys = &trusted_key;
+            store_config.trusted_key_count = 1;
+            let mut store = ptr::null_mut();
+            assert_eq!(
+                unsafe { nexa_update_store_open_v1(&store_config, &mut store) },
+                NexaUpdateStatusV1::Ok
+            );
+            store
+        };
+        let stage = |store: *mut NexaUpdateStore, host: &str| {
+            let metadata_url = format!("https://{host}:{port}/metadata/");
+            let targets_url = format!("https://{host}:{port}/targets/");
+            let mut sequence = 99u64;
+            let status = unsafe {
+                nexa_update_store_stage_tuf_target_v1(
+                    store,
+                    byte_slice(&trusted_root),
+                    byte_slice(metadata_url.as_bytes()),
+                    byte_slice(targets_url.as_bytes()),
+                    byte_slice(b"bundle.nxota"),
+                    &mut sequence,
+                )
+            };
+            (status, sequence)
+        };
+        let candidate_status = |store: *mut NexaUpdateStore| {
+            let mut required_program = 0u64;
+            let mut required_resources = 0u64;
+            unsafe {
+                nexa_update_store_copy_candidate_v1(
+                    store,
+                    ptr::null_mut(),
+                    0,
+                    &mut required_program,
+                    ptr::null_mut(),
+                    0,
+                    &mut required_resources,
+                )
+            }
+        };
+
+        // Trusting the loopback test certificate only: target bytes are
+        // TUF-verified (SHA-256) and the Ed25519-signed bundle is staged.
+        set_test_tuf_transport(Some(
+            Box::new(LoopbackHttpsTransport::trusting(&cert_der)) as Box<dyn tough::Transport>
+        ));
+        let valid_store = open_store("valid-store");
+        let (status, sequence) = stage(valid_store, "127.0.0.1");
+        set_test_tuf_transport(None);
+        assert_eq!(status, NexaUpdateStatusV1::Ok);
+        assert_eq!(sequence, 2);
+        let mut required_program = 0u64;
+        let mut required_resources = 0u64;
+        assert_eq!(
+            unsafe {
+                nexa_update_store_copy_candidate_v1(
+                    valid_store,
+                    ptr::null_mut(),
+                    0,
+                    &mut required_program,
+                    ptr::null_mut(),
+                    0,
+                    &mut required_resources,
+                )
+            },
+            NexaUpdateStatusV1::BufferTooSmall
+        );
+        assert_eq!(required_program as usize, program.len());
+        unsafe { nexa_update_store_destroy_v1(valid_store) };
+
+        // Production transport (platform roots) rejects the self-signed
+        // certificate and stages nothing.
+        let prod_store = open_store("production-store");
+        let (status, sequence) = stage(prod_store, "127.0.0.1");
+        assert_ne!(status, NexaUpdateStatusV1::Ok, "untrusted cert must fail");
+        assert_eq!(sequence, 0);
+        assert_eq!(
+            candidate_status(prod_store),
+            NexaUpdateStatusV1::NoCandidate
+        );
+        unsafe { nexa_update_store_destroy_v1(prod_store) };
+
+        // A certificate valid only for 127.0.0.1 does not authenticate the
+        // localhost name.
+        set_test_tuf_transport(Some(
+            Box::new(LoopbackHttpsTransport::trusting(&cert_der)) as Box<dyn tough::Transport>
+        ));
+        let wrong_store = open_store("wrong-host-store");
+        let (status, sequence) = stage(wrong_store, "localhost");
+        set_test_tuf_transport(None);
+        assert_ne!(status, NexaUpdateStatusV1::Ok, "wrong host must fail");
+        assert_eq!(sequence, 0);
+        assert_eq!(
+            candidate_status(wrong_store),
+            NexaUpdateStatusV1::NoCandidate
+        );
+        unsafe { nexa_update_store_destroy_v1(wrong_store) };
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server_thread.join();
     }
 }

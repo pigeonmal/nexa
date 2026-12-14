@@ -27,7 +27,7 @@ const HELP: &str = "Usage:
   nexa ota publish --confirm-candidate --channel-dir <dir>
   nexa ota rollback --channel-dir <dir>
 
-ota build compiles the supported portable subset from --source, including referenced static images from assets/images, or accepts an already compiled .nxb with --program. For --program, repeated --resource n=<file> inputs must exactly match the .nxb resource descriptors and their declared byte lengths and SHA-256 digests. Native OTA host compilation is not available. TUF verification requires all five TUF options; repository URLs must use https: (or file: for local fixtures and development), and plain http: is rejected. Local TUF publish verifies the bundle with --public-key, signs metadata with separate PEM role keys authorized by the supplied trusted root, requires an RFC3339 --expires-at and a new repository directory, and writes no remote state. Local channel publish writes an atomic channel index and content-addressed bundles; no remote transport is configured. The first channel publish requires a signed baseline. Confirm a candidate only after an external health check.";
+ota build compiles the supported portable subset from --source, including referenced static images from assets/images, or accepts an already compiled .nxb with --program. For --program, repeated --resource n=<file> inputs must exactly match the .nxb resource descriptors and their declared byte lengths and SHA-256 digests. Native OTA host compilation is not available. TUF verification requires all five TUF options; repository URLs must use https: (or file: for local fixtures and development), and plain http: is rejected. Local TUF publish verifies the bundle with --public-key, signs metadata with separate PEM role keys authorized by the supplied trusted root, requires an RFC3339 --expires-at and a new repository directory, and writes no remote state. Local channel publish writes an atomic channel index and content-addressed bundles; no remote transport is configured. The first channel publish requires a signed baseline. Confirm a candidate only after an external health check. publish (both forms) and rollback are explicitly local-only filesystem operations; only verify with TUF options fetches over https: (file: is accepted there for local fixtures). Source-image packaging validates PNG/JPEG/WebP magic bytes against the declared asset extension and fails closed on mismatch.";
 
 #[derive(Debug)]
 enum OtaError {
@@ -439,6 +439,7 @@ fn read_source_image_resources(
     for name in names {
         let path = find_project_image(&image_directory, &name)?;
         let bytes = read_limited(&path, nexa_updates::MAX_BUNDLE_RESOURCE_BYTES as usize)?;
+        validate_packaged_image_magic(&name, &bytes)?;
         let byte_length = u64::try_from(bytes.len())
             .map_err(|_| OtaError::Update(UpdateError::Limit("resource byte total")))?;
         total_bytes = total_bytes
@@ -462,6 +463,31 @@ fn read_source_image_resources(
         }
     }
     Ok((catalog, payloads))
+}
+
+/// Fail closed when packaged image bytes do not carry the magic signature
+/// for their declared extension. Only the portable PNG/JPEG/WebP set is
+/// accepted, matching the compiler's portable image media types.
+fn validate_packaged_image_magic(asset_name: &str, bytes: &[u8]) -> Result<(), OtaError> {
+    let extension = asset_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    let matches = match extension.as_deref() {
+        Some("png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        Some("jpg" | "jpeg") => bytes.starts_with(b"\xff\xd8\xff"),
+        Some("webp") => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => {
+            return Err(OtaError::Invalid(
+                "portable image asset must use a .png, .jpg, .jpeg, or .webp extension",
+            ));
+        }
+    };
+    if !matches {
+        return Err(OtaError::Invalid(
+            "packaged image bytes do not match the declared image type",
+        ));
+    }
+    Ok(())
 }
 
 fn find_project_image(directory: &Path, asset_name: &str) -> Result<PathBuf, OtaError> {
@@ -1720,7 +1746,7 @@ mod tests {
         let temp = TempDir::new("nexa-ota-source-image");
         let image_directory = temp.path().join("assets/images");
         fs::create_dir_all(&image_directory).expect("create app image directory");
-        let image = b"portable-image-payload";
+        let image: &[u8] = b"\x89PNG\r\n\x1a\nportable-image-payload";
         fs::write(image_directory.join("hero.png"), image).expect("write app image");
         let source = temp.path().join("App.nx");
         fs::write(
@@ -1792,5 +1818,214 @@ mod tests {
             output_parent(Path::new("build/out.nxota")),
             Path::new("build")
         );
+    }
+
+    #[test]
+    fn source_build_rejects_image_bytes_with_mismatched_magic() {
+        let temp = TempDir::new("nexa-ota-image-magic");
+        let image_directory = temp.path().join("assets/images");
+        fs::create_dir_all(&image_directory).expect("create app image directory");
+        let (secret, _) = keys(temp.path(), 53);
+        let build_source = |asset: &str, output_name: &str| {
+            let source = temp.path().join("App.nx");
+            fs::write(
+                &source,
+                format!(
+                    "app ImageOTA {{ Image(asset: \"{asset}\", description: \"Hero\", fit: Fill) }}"
+                ),
+            )
+            .expect("write image app");
+            let output = temp.path().join(output_name);
+            let mut args = build_args(&source, &secret, &output, 7);
+            let source_slot = args.iter().position(|value| value == "--program").unwrap();
+            args[source_slot] = "--source".into();
+            (execute(&args), output)
+        };
+
+        // JPEG bytes packaged as .png must fail closed before any output.
+        fs::write(
+            image_directory.join("hero.png"),
+            b"\xff\xd8\xff\xe0jpeg-bytes",
+        )
+        .expect("write mismatched image");
+        let (result, output) = build_source("hero.png", "mismatch.nxota");
+        assert!(
+            matches!(
+                result,
+                Err(OtaError::Invalid(
+                    "packaged image bytes do not match the declared image type"
+                ))
+            ),
+            "unexpected result: {result:?}"
+        );
+        assert!(!output.exists());
+
+        // A truncated PNG signature is also a mismatch.
+        fs::write(image_directory.join("hero.png"), b"\x89PNG").expect("write truncated image");
+        let (result, output) = build_source("hero.png", "truncated.nxota");
+        assert!(matches!(
+            result,
+            Err(OtaError::Invalid(
+                "packaged image bytes do not match the declared image type"
+            ))
+        ));
+        assert!(!output.exists());
+
+        // Correct PNG magic is accepted and packaged.
+        fs::write(
+            image_directory.join("hero.png"),
+            b"\x89PNG\r\n\x1a\nreal-png-payload",
+        )
+        .expect("write png image");
+        let (result, output) = build_source("hero.png", "png.nxota");
+        assert!(result.is_ok(), "unexpected result: {result:?}");
+        assert!(output.exists());
+
+        // PNG bytes packaged as .webp are rejected as well.
+        fs::write(
+            image_directory.join("hero.webp"),
+            b"\x89PNG\r\n\x1a\nnot-webp",
+        )
+        .expect("write mismatched webp");
+        let (result, output) = build_source("hero.webp", "webp-mismatch.nxota");
+        assert!(matches!(
+            result,
+            Err(OtaError::Invalid(
+                "packaged image bytes do not match the declared image type"
+            ))
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn build_tuf_publish_verify_tamper_and_channel_lifecycle_end_to_end() {
+        let temp = TempDir::new("nexa-ota-cli-e2e");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 54);
+        let baseline = temp.path().join("baseline.nxota");
+        let candidate = temp.path().join("candidate.nxota");
+        execute(&build_args(&program, &secret, &baseline, 1)).unwrap();
+        execute(&build_args(&program, &secret, &candidate, 2)).unwrap();
+
+        // Local-only channel lifecycle: publish, confirm, roll back.
+        let channel = temp.path().join("channel");
+        let mut publish = publish_args(&candidate, &public, &channel);
+        publish.extend(["--baseline".to_owned(), baseline.display().to_string()]);
+        assert!(execute(&publish).unwrap().contains("staged release 2"));
+        let confirm = [
+            "publish".to_owned(),
+            "--confirm-candidate".into(),
+            "--channel-dir".into(),
+            channel.display().to_string(),
+        ];
+        assert!(execute(&confirm).unwrap().contains("confirmed release 2"));
+        assert!(
+            execute(&[
+                "rollback".into(),
+                "--channel-dir".into(),
+                channel.display().to_string()
+            ])
+            .unwrap()
+            .contains("baseline release 1")
+        );
+
+        // Local-only TUF publish writes a repository directory; nothing is
+        // uploaded. Verification then reads it back through the TUF options
+        // (file: URLs, since publish is explicitly local-only; production
+        // verification uses https: URLs with the same option set).
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tuf-publish");
+        let root = fixtures.join("root.json");
+        let role_key = fixtures.join("role-key.pem");
+        let repo = temp.path().join("e2e-repository");
+        let publish_tuf = [
+            "publish".to_owned(),
+            "--bundle".into(),
+            candidate.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+            "--tuf-repo".into(),
+            repo.display().to_string(),
+            "--trusted-root".into(),
+            root.display().to_string(),
+            "--targets-key".into(),
+            role_key.display().to_string(),
+            "--snapshot-key".into(),
+            role_key.display().to_string(),
+            "--timestamp-key".into(),
+            role_key.display().to_string(),
+            "--expires-at".into(),
+            "2999-01-01T00:00:00Z".into(),
+        ];
+        assert!(
+            execute(&publish_tuf)
+                .unwrap()
+                .contains("published TUF repository")
+        );
+
+        let tuf_verify = |metadata: url::Url, targets: url::Url, datastore: &Path| {
+            execute(&[
+                "verify".to_owned(),
+                "--trusted-root".into(),
+                root.display().to_string(),
+                "--metadata-url".into(),
+                metadata.to_string(),
+                "--targets-url".into(),
+                targets.to_string(),
+                "--datastore".into(),
+                datastore.display().to_string(),
+                "--target".into(),
+                "candidate.nxota".into(),
+                "--public-key".into(),
+                public.display().to_string(),
+            ])
+        };
+        let metadata_url = url::Url::from_directory_path(repo.join("metadata")).unwrap();
+        let targets_url = url::Url::from_directory_path(repo.join("targets")).unwrap();
+        let datastore = temp.path().join("e2e-datastore");
+        assert!(
+            tuf_verify(metadata_url.clone(), targets_url.clone(), &datastore)
+                .unwrap()
+                .contains("verified release 2")
+        );
+
+        // An https: repository URL is accepted by the CLI parser and fails
+        // closed when nothing trustworthy answers on loopback.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind probe listener")
+            .local_addr()
+            .expect("probe address")
+            .port();
+        let https_metadata =
+            url::Url::parse(&format!("https://127.0.0.1:{closed_port}/metadata/")).unwrap();
+        let https_targets =
+            url::Url::parse(&format!("https://127.0.0.1:{closed_port}/targets/")).unwrap();
+        assert!(
+            tuf_verify(
+                https_metadata,
+                https_targets,
+                &temp.path().join("e2e-datastore-https")
+            )
+            .is_err()
+        );
+
+        // Tampering with the served target bytes breaks the TUF SHA-256
+        // digest check and verification fails closed.
+        let target_path = fs::read_dir(repo.join("targets"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut tampered = fs::read(&target_path).unwrap();
+        tampered[0] ^= 0x80;
+        fs::write(&target_path, tampered).unwrap();
+        let error = tuf_verify(
+            metadata_url,
+            targets_url,
+            &temp.path().join("e2e-datastore-tampered"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("TUF verification failed"), "{error}");
     }
 }

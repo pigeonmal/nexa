@@ -82,6 +82,10 @@ internal class NexaPortableRuntimeSession private constructor(
     override var program by mutableStateOf(decoded.app)
         private set
 
+    /** Section-7 descriptors of the currently mounted program. */
+    var resourceDescriptors by mutableStateOf(decoded.resourceDescriptors)
+        private set
+
     var stateBindings by mutableStateOf(decoded.stateBindings)
         private set
 
@@ -180,6 +184,7 @@ internal class NexaPortableRuntimeSession private constructor(
                 withContext(Dispatchers.Main.immediate) {
                     Snapshot.withMutableSnapshot {
                         program = refreshed.value.app
+                        resourceDescriptors = refreshed.value.resourceDescriptors
                         stateBindings = refreshed.value.stateBindings
                         bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
                         lastFailure = null
@@ -511,6 +516,7 @@ internal class NexaPortableRuntimeSession private constructor(
                             pendingPreviousRuntimeHandle = oldHandle
                             generationValue = preparation.decoded.generation.toLong()
                             program = preparation.decoded.app
+                            resourceDescriptors = preparation.decoded.resourceDescriptors
                             bindings = candidateBindings
                             stateBindings = preparation.decoded.stateBindings
                             lastFailure = null
@@ -605,6 +611,7 @@ internal class NexaPortableRuntimeSession private constructor(
                         pendingPreviousRuntimeHandle = 0L
                         generationValue = rollbackProgram.generation.toLong()
                         program = rollbackProgram.app
+                        resourceDescriptors = rollbackProgram.resourceDescriptors
                         bindings = rollbackBindings
                         stateBindings = rollbackProgram.stateBindings
                         lastFailure = null
@@ -665,6 +672,7 @@ internal class NexaPortableRuntimeSession private constructor(
             withContext(Dispatchers.Main.immediate) {
                 Snapshot.withMutableSnapshot {
                     program = refreshed.value.app
+                    resourceDescriptors = refreshed.value.resourceDescriptors
                     stateBindings = refreshed.value.stateBindings
                     bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
                     lastFailure = null
