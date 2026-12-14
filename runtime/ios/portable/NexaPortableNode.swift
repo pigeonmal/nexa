@@ -1,17 +1,44 @@
 import Foundation
 
+/// One step of an ABI 6 extraction path applied to a composite state value.
+enum NexaPortableExtractionStep: Equatable {
+    case field(UInt32)
+    case index(UInt32)
+    case listLength
+    case enumPayload(variant: UInt32)
+}
+
+/// Typed source for an extraction binding: the base state declaration plus
+/// the path/mode the host walks on every snapshot replace. `rowIndexed`
+/// keys resolution by the enclosing FastList row item; canonical entries
+/// remain the fallback when no item-keyed entry exists.
+struct NexaPortableExtractionSource: Equatable {
+    let key: NexaPortableBindingKey
+    let stateID: UInt32
+    let owner: UInt32
+    let fingerprint: Data
+    let rowIndexed: Bool
+    let path: [NexaPortableExtractionStep]
+    /// Scalar fallback constant converted to a binding value, when the
+    /// template carries one (enum-variant mismatch / index miss).
+    let fallbackValue: NexaPortableBindingValue?
+}
+
 indirect enum NexaPortableText: Equatable {
     case constant(String)
     case binding(NexaPortableBindingKey, fallback: String)
+    case extraction(NexaPortableExtractionSource, fallback: String)
 }
 
 enum NexaPortableCount: Equatable {
     case constant(Int)
     case binding(NexaPortableBindingKey, fallback: Int)
+    case extraction(NexaPortableExtractionSource, fallback: Int)
 
     func resolvedCount(currentValue: NexaPortableBindingValue?) -> Int {
         switch self {
         case let .constant(value): return value
+        case let .extraction(_, fallback): return fallback
         case let .binding(_, fallback):
             guard case let .i32(value) = currentValue,
                   (0...100_000).contains(value) else {

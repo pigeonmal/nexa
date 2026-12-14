@@ -8,8 +8,13 @@ struct NexaPortableFastList: View {
 
     var body: some View {
         List(0..<count, id: \.self) { index in
-            NexaPortableNodeHost(node: rowTemplate, bindings: bindings, dispatch: dispatch)
-                .id(index)
+            NexaPortableNodeHost(
+                node: rowTemplate,
+                bindings: bindings,
+                dispatch: dispatch,
+                rowIndex: index
+            )
+            .id(index)
         }
     }
 }

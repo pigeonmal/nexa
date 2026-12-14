@@ -34,16 +34,17 @@ internal fun NexaPortableNodeHost(
     bindings: NexaPortableBindingState,
     dispatch: (UInt, ULong, ULong) -> Unit,
     navigate: (Long) -> Unit,
+    rowIndex: Int? = null,
 ) {
     when (node) {
         is NexaPortableNode.TextNode -> {
-            NexaPortableNativePrimitives.text(resolveText(node.value, bindings))
+            NexaPortableNativePrimitives.text(resolveText(node.value, bindings, rowIndex))
         }
         is NexaPortableNode.ColumnNode -> {
             NexaPortableNativePrimitives.column(node.spacing) {
                 node.children.forEach { child ->
                     key(child.id) {
-                        NexaPortableNodeHost(child, bindings, dispatch, navigate)
+                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex)
                     }
                 }
             }
@@ -52,7 +53,7 @@ internal fun NexaPortableNodeHost(
             NexaPortableNativePrimitives.row(node.spacing) {
                 node.children.forEach { child ->
                     key(child.id) {
-                        NexaPortableNodeHost(child, bindings, dispatch, navigate)
+                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex)
                     }
                 }
             }
@@ -61,7 +62,7 @@ internal fun NexaPortableNodeHost(
             NexaPortableNativePrimitives.stack {
                 node.children.forEach { child ->
                     key(child.id) {
-                        NexaPortableNodeHost(child, bindings, dispatch, navigate)
+                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex)
                     }
                 }
             }
@@ -92,20 +93,20 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.ButtonNode -> {
-            NexaPortableNativePrimitives.button(resolveText(node.title, bindings)) {
+            NexaPortableNativePrimitives.button(resolveText(node.title, bindings, rowIndex)) {
                 dispatch(node.functionId, 0uL, node.id.toULong())
             }
         }
         is NexaPortableNode.NavigateNode -> {
-            NexaPortableNativePrimitives.button(resolveText(node.title, bindings)) { navigate(node.destination) }
+            NexaPortableNativePrimitives.button(resolveText(node.title, bindings, rowIndex)) { navigate(node.destination) }
         }
         is NexaPortableNode.VirtualizedCountNode -> {
-            NexaPortableFastList(node.count, node.rowTemplate, bindings, dispatch, navigate)
+            NexaPortableFastList(node.count, node.rowTemplate, bindings, dispatch, navigate, rowIndex)
         }
         is NexaPortableNode.BranchNode -> {
             if (node.isVisible) {
                 key(node.child.id) {
-                    NexaPortableNodeHost(node.child, bindings, dispatch, navigate)
+                    NexaPortableNodeHost(node.child, bindings, dispatch, navigate, rowIndex)
                 }
             }
         }
@@ -199,8 +200,20 @@ internal fun NexaPortableAppHost(
 private fun resolveText(
     source: NexaPortableText,
     bindings: NexaPortableBindingState,
+    rowIndex: Int? = null,
 ): String = when (source) {
     is NexaPortableText.Constant -> source.value
+    is NexaPortableText.Extraction -> when (
+        val value = bindings.extractedValue(source.source, rowIndex)
+    ) {
+        is NexaPortableValue.StringValue -> value.value
+        is NexaPortableValue.BooleanValue -> value.value.toString()
+        is NexaPortableValue.IntValue -> value.value.toString()
+        is NexaPortableValue.LongValue -> value.value.toString()
+        is NexaPortableValue.FloatValue -> value.value.takeIf { it.isFinite() }?.toString() ?: source.fallback
+        is NexaPortableValue.DoubleValue -> value.value.takeIf { it.isFinite() }?.toString() ?: source.fallback
+        else -> source.fallback
+    }
     is NexaPortableText.Binding -> when (val value = bindings.valueFor(source.key)) {
         is NexaPortableValue.StringValue -> value.value
         is NexaPortableValue.BooleanValue -> value.value.toString()

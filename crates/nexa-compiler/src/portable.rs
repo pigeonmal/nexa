@@ -13,10 +13,10 @@ use nexa_ir::{
     TextStyle, TimeMethod, Type, ViewStyle, ui_semantics::component_contract,
 };
 use nexa_program::{
-    BindingDescriptor, BindingId, BuiltinNodeKind, CapabilityDescriptor, Declaration,
-    DeclarationId, EnumVariant, MAX_POOL_ENTRIES, Manifest, NodeId, PortableProgram, RenderNode,
-    RenderTemplate, ResourceDescriptor, ResourceId, StateSchema, StateSlot, TemplateId,
-    TypeDescriptor, TypeField, TypeKind, TypedNodeValue, TypesAndConstants,
+    BindingDescriptor, BindingId, BindingMode, BuiltinNodeKind, CapabilityDescriptor, Declaration,
+    DeclarationId, EnumVariant, ExtractionStep, MAX_POOL_ENTRIES, Manifest, NodeId,
+    PortableProgram, RenderNode, RenderTemplate, ResourceDescriptor, ResourceId, StateSchema,
+    StateSlot, TemplateId, TypeDescriptor, TypeField, TypeKind, TypedNodeValue, TypesAndConstants,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -362,6 +362,104 @@ struct StateInfo {
     id: StateId,
     binding: BindingId,
     register_type: RegisterType,
+    /// Section-2 descriptor ID of the declared state type.
+    type_id: u32,
+}
+
+/// Registry for ABI 6 extraction bindings minted during render lowering.
+/// Each distinct `(base state, mode, path, fallback)` gets one stable
+/// section-3 binding descriptor whose fingerprint is the extracted scalar
+/// type; the base slot gains the binding as an additional dependency.
+#[derive(Default)]
+struct ExtractionRegistry {
+    by_key: BTreeMap<String, BindingId>,
+    descriptors: Vec<BindingDescriptor>,
+    result_types: BTreeMap<BindingId, RegisterType>,
+    fallback_indices: BTreeMap<BindingId, Option<u32>>,
+    slot_additions: BTreeMap<StateId, Vec<BindingId>>,
+    used_ids: BTreeSet<BindingId>,
+}
+
+impl ExtractionRegistry {
+    fn new(canonical_bindings: impl Iterator<Item = BindingId>) -> Self {
+        Self {
+            used_ids: canonical_bindings.collect(),
+            ..Self::default()
+        }
+    }
+
+    fn result_type(&self, binding: BindingId) -> Option<&RegisterType> {
+        self.result_types.get(&binding)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        state: &StateInfo,
+        mode: BindingMode,
+        path: &[ExtractionStep],
+        fallback: Option<Constant>,
+        result_type: RegisterType,
+        result_type_id: u32,
+        constants: &mut Vec<Constant>,
+        render_path: &str,
+    ) -> Result<(TypedNodeValue, BindingId), PortableCompileError> {
+        let mut key = format!("extraction:{}:{:?}", state.id.0, mode);
+        for step in path {
+            key.push_str(&format!(":{step:?}"));
+        }
+        key.push_str(&format!(":fallback={fallback:?}"));
+        if let Some(binding) = self.by_key.get(&key).copied() {
+            return Ok((
+                TypedNodeValue::Extraction {
+                    binding,
+                    mode,
+                    path: path.to_vec(),
+                    fallback: self.fallback_indices.get(&binding).copied().flatten(),
+                },
+                binding,
+            ));
+        }
+        let mut attempt = 0u32;
+        let binding = loop {
+            let candidate_key = if attempt == 0 {
+                key.clone()
+            } else {
+                format!("{key}#{attempt}")
+            };
+            let candidate = BindingId(stable_u32(&candidate_key));
+            if candidate.0 != 0 && !self.used_ids.contains(&candidate) {
+                break candidate;
+            }
+            attempt += 1;
+        };
+        self.used_ids.insert(binding);
+        self.by_key.insert(key, binding);
+        let fallback_index = match &fallback {
+            Some(constant) => Some(push_constant(constants, constant.clone(), render_path)?),
+            None => None,
+        };
+        self.result_types.insert(binding, result_type);
+        self.descriptors.push(BindingDescriptor {
+            id: binding,
+            type_fingerprint: fingerprint(result_type_id),
+            dependencies: vec![state.id],
+        });
+        let additions = self.slot_additions.entry(state.id).or_default();
+        if !additions.contains(&binding) {
+            additions.push(binding);
+        }
+        self.fallback_indices.insert(binding, fallback_index);
+        Ok((
+            TypedNodeValue::Extraction {
+                binding,
+                mode,
+                path: path.to_vec(),
+                fallback: fallback_index,
+            },
+            binding,
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -522,6 +620,7 @@ pub fn lower_portable_with_declarations_and_resources(
                 id,
                 binding,
                 register_type,
+                type_id,
             },
         );
     }
@@ -547,6 +646,7 @@ pub fn lower_portable_with_declarations_and_resources(
         functions.push(lowerer.lower()?);
     }
 
+    let mut extractions = ExtractionRegistry::new(states.values().map(|state| state.binding));
     let mut requires_abi2 = screens.is_some();
     let mut templates = Vec::new();
     let mut node_ids = BTreeSet::new();
@@ -579,6 +679,8 @@ pub fn lower_portable_with_declarations_and_resources(
                     &mut resource_descriptors,
                     &screens,
                     &mut portable_types,
+                    &mut extractions,
+                    false,
                 )?);
             }
             templates.push(RenderTemplate {
@@ -608,6 +710,8 @@ pub fn lower_portable_with_declarations_and_resources(
                 &mut resource_descriptors,
                 &[],
                 &mut portable_types,
+                &mut extractions,
+                false,
             )?);
         }
         templates.push(RenderTemplate {
@@ -656,9 +760,16 @@ pub fn lower_portable_with_declarations_and_resources(
             )
         })
     });
-    // ABI 6: aggregate section-2 constants (state initializers) and
-    // payload-enum extraction opcodes.
+    // ABI 6: aggregate section-2 constants (state initializers),
+    // payload-enum extraction opcodes, and section-4 extraction bindings.
     let requires_abi6 = constants.iter().any(Constant::is_aggregate)
+        || templates.iter().any(|template| {
+            template.nodes.iter().any(|node| {
+                node.arguments
+                    .iter()
+                    .any(|arg| matches!(arg, TypedNodeValue::Extraction { .. }))
+            })
+        })
         || functions.iter().any(|function| {
             function.instructions.iter().any(|instruction| {
                 matches!(
@@ -667,6 +778,18 @@ pub fn lower_portable_with_declarations_and_resources(
                 )
             })
         });
+    // Merge extraction binding descriptors and their slot dependency edges
+    // minted during render lowering into the section-3 schema.
+    for slot in &mut state_slots {
+        if let Some(additions) = extractions.slot_additions.get(&slot.id) {
+            for binding in additions {
+                if !slot.dependencies.contains(binding) {
+                    slot.dependencies.push(*binding);
+                }
+            }
+        }
+    }
+    bindings.extend(extractions.descriptors);
     let types_and_constants = TypesAndConstants {
         types: std::mem::take(&mut portable_types.descriptors),
         constants,
@@ -2926,7 +3049,14 @@ fn lower_render_node(
     resource_descriptors: &mut BTreeMap<u32, ResourceDescriptor>,
     screens: &[&Screen],
     types: &mut PortableTypes,
+    extractions: &mut ExtractionRegistry,
+    row_indexed: bool,
 ) -> Result<NodeId, PortableCompileError> {
+    let mode = if row_indexed {
+        BindingMode::RowIndex
+    } else {
+        BindingMode::Canonical
+    };
     let node_id = NodeId(stable_u64(&format!("{app_name}::{path}")));
     if !node_ids.insert(node_id) {
         return Err(unsupported(
@@ -2996,6 +3126,8 @@ fn lower_render_node(
                         resource_descriptors,
                         screens,
                         types,
+                        extractions,
+                        row_indexed,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -3020,8 +3152,16 @@ fn lower_render_node(
                     "only default Text styling is represented in this portable slice",
                 ));
             }
-            let (arguments, bindings, functions) =
-                lower_render_value(value, path, states, function_infos, constants)?;
+            let (arguments, bindings, functions) = lower_render_value(
+                value,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+            )?;
             RenderNode {
                 id: node_id,
                 kind: BuiltinNodeKind::Text,
@@ -3073,15 +3213,29 @@ fn lower_render_node(
                     "Button contract must declare `label` first and its zero-argument `actions` event binding".to_owned(),
                 ));
             }
-            let (arguments, bindings, _) =
-                lower_render_value(label, path, states, function_infos, constants)?;
+            let (arguments, bindings, _) = lower_render_value(
+                label,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+            )?;
             if arguments.len() != 1
-                || !render_value_matches(&arguments[0], &RegisterType::String, states, constants)
+                || !render_value_matches(
+                    &arguments[0],
+                    &RegisterType::String,
+                    states,
+                    constants,
+                    extractions,
+                )
             {
                 return Err(unsupported(
                     path,
                     "Button label",
-                    "label must be a String constant or direct String app-state binding",
+                    "label must be a String constant, direct String app-state binding, or scalar extraction binding",
                 ));
             }
 
@@ -3236,6 +3390,8 @@ fn lower_render_node(
                 resource_descriptors,
                 screens,
                 types,
+                extractions,
+                row_indexed,
             )?;
             RenderNode {
                 id: node_id,
@@ -3263,16 +3419,30 @@ fn lower_render_node(
                     "a count-based FastList requires exactly one row-template root",
                 ));
             }
-            let (arguments, bindings, value_functions) =
-                lower_render_value(count, path, states, function_infos, constants)?;
+            let (arguments, bindings, value_functions) = lower_render_value(
+                count,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+            )?;
             if arguments.len() != 1
-                || !render_value_matches(&arguments[0], &RegisterType::I32, states, constants)
+                || !render_value_matches(
+                    &arguments[0],
+                    &RegisterType::I32,
+                    states,
+                    constants,
+                    extractions,
+                )
                 || !value_functions.is_empty()
             {
                 return Err(unsupported(
                     path,
                     "FastList count",
-                    "count must be an Int32 constant or direct Int32 app-state binding",
+                    "count must be an Int32 constant, direct Int32 app-state binding, or Int32 extraction binding",
                 ));
             }
             if let TypedNodeValue::Constant(index) = &arguments[0] {
@@ -3307,6 +3477,8 @@ fn lower_render_node(
                 resource_descriptors,
                 screens,
                 types,
+                extractions,
+                true,
             )?;
             RenderNode {
                 id: node_id,
@@ -3449,20 +3621,38 @@ fn validate_count_list_common(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_render_value(
     expression: &Expr,
     path: &str,
     states: &BTreeMap<String, StateInfo>,
     _function_infos: &BTreeMap<String, FunctionInfo>,
     constants: &mut Vec<Constant>,
+    types: &mut PortableTypes,
+    extractions: &mut ExtractionRegistry,
+    mode: BindingMode,
 ) -> Result<(Vec<TypedNodeValue>, Vec<BindingId>, Vec<FunctionId>), PortableCompileError> {
     match expression {
-        Expr::Located { expression, .. } => {
-            lower_render_value(expression, path, states, _function_infos, constants)
-        }
-        Expr::LocalizedText { value, .. } => {
-            lower_render_value(value, path, states, _function_infos, constants)
-        }
+        Expr::Located { expression, .. } => lower_render_value(
+            expression,
+            path,
+            states,
+            _function_infos,
+            constants,
+            types,
+            extractions,
+            mode,
+        ),
+        Expr::LocalizedText { value, .. } => lower_render_value(
+            value,
+            path,
+            states,
+            _function_infos,
+            constants,
+            types,
+            extractions,
+            mode,
+        ),
         Expr::String(value) => Ok((
             vec![TypedNodeValue::Constant(push_constant(
                 constants,
@@ -3540,11 +3730,38 @@ fn lower_render_value(
                     "state expression type does not match its declaration",
                 ));
             }
+            // Inside a count-FastList row a scalar state read resolves
+            // against the row-keyed instance, so it lowers to an empty-path
+            // extraction binding instead of the canonical direct binding.
+            if mode == BindingMode::RowIndex {
+                let (argument, binding) = extractions.register(
+                    state,
+                    mode,
+                    &[],
+                    None,
+                    state.register_type.clone(),
+                    state.type_id,
+                    constants,
+                    path,
+                )?;
+                return Ok((vec![argument], vec![binding], vec![]));
+            }
             Ok((
                 vec![TypedNodeValue::Binding(state.binding)],
                 vec![state.binding],
                 vec![],
             ))
+        }
+        Expr::Member { .. } | Expr::Index { .. } | Expr::Selection { .. } => {
+            lower_extraction_value(
+                expression,
+                path,
+                states,
+                constants,
+                types,
+                extractions,
+                mode,
+            )
         }
         Expr::Call { .. } => Err(unsupported(
             path,
@@ -3554,7 +3771,7 @@ fn lower_render_value(
         _ => Err(unsupported(
             path,
             expression_name(expression),
-            "text values must be scalar constants or app state reads",
+            "text values must be scalar constants, app state reads, or scalar extractions from app state",
         )),
     }
 }
@@ -3564,6 +3781,7 @@ fn render_value_matches(
     expected: &RegisterType,
     states: &BTreeMap<String, StateInfo>,
     constants: &[Constant],
+    extractions: &ExtractionRegistry,
 ) -> bool {
     match value {
         TypedNodeValue::Constant(index) => constants
@@ -3572,7 +3790,526 @@ fn render_value_matches(
         TypedNodeValue::Binding(binding) => states
             .values()
             .any(|state| state.binding == *binding && &state.register_type == expected),
+        TypedNodeValue::Extraction { binding, .. } => {
+            extractions.result_type(*binding) == Some(expected)
+        }
         _ => false,
+    }
+}
+
+/// A state-rooted render path resolved to a scalar extraction.
+struct ResolvedStatePath {
+    state: StateInfo,
+    steps: Vec<ExtractionStep>,
+    result_type: RegisterType,
+    result_type_id: u32,
+    fallback: Option<Constant>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_extraction_value(
+    expression: &Expr,
+    path: &str,
+    states: &BTreeMap<String, StateInfo>,
+    constants: &mut Vec<Constant>,
+    types: &mut PortableTypes,
+    extractions: &mut ExtractionRegistry,
+    mode: BindingMode,
+) -> Result<(Vec<TypedNodeValue>, Vec<BindingId>, Vec<FunctionId>), PortableCompileError> {
+    let Some(resolved) = resolve_state_path(expression, states, types, path)? else {
+        return Err(unsupported(
+            path,
+            expression_name(expression),
+            "text values must be scalar constants, app state reads, or scalar extractions from app state",
+        ));
+    };
+    if !matches!(
+        resolved.result_type,
+        RegisterType::Bool
+            | RegisterType::String
+            | RegisterType::I32
+            | RegisterType::I64
+            | RegisterType::F64
+    ) || !(1..=5).contains(&resolved.result_type_id)
+    {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "extraction results must be scalar (Bool, String, Int32, Int64, or Float64); aggregate results fail closed",
+        ));
+    }
+    let (argument, binding) = extractions.register(
+        &resolved.state,
+        mode,
+        &resolved.steps,
+        resolved.fallback,
+        resolved.result_type,
+        resolved.result_type_id,
+        constants,
+        path,
+    )?;
+    Ok((vec![argument], vec![binding], vec![]))
+}
+
+fn resolve_state_path(
+    expression: &Expr,
+    states: &BTreeMap<String, StateInfo>,
+    types: &mut PortableTypes,
+    path: &str,
+) -> Result<Option<ResolvedStatePath>, PortableCompileError> {
+    match expression {
+        Expr::Located { expression, .. } => resolve_state_path(expression, states, types, path),
+        Expr::LocalizedText { value, .. } => resolve_state_path(value, states, types, path),
+        Expr::State(name, ty) => {
+            let Some(state) = states.get(name).cloned() else {
+                return Ok(None);
+            };
+            if types.register_type(ty).as_ref() != Some(&state.register_type) {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "state expression type does not match its declaration",
+                ));
+            }
+            Ok(Some(ResolvedStatePath {
+                state: state.clone(),
+                steps: vec![],
+                result_type: state.register_type,
+                result_type_id: state.type_id,
+                fallback: None,
+            }))
+        }
+        Expr::Member {
+            base,
+            name,
+            kind,
+            field_type,
+            ..
+        } => {
+            let Some(mut resolved) = resolve_state_path(base, states, types, path)? else {
+                return Ok(None);
+            };
+            let (step, result_type, result_type_id) =
+                member_step(kind, name, field_type, &resolved.result_type, types, path)?;
+            resolved.steps.push(step);
+            resolved.result_type = result_type;
+            resolved.result_type_id = result_type_id;
+            Ok(Some(resolved))
+        }
+        Expr::Index {
+            collection,
+            index,
+            optional,
+            element_type,
+            ..
+        } => {
+            if *optional {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "optional-indexed reads are outside the portable extraction subset",
+                ));
+            }
+            let Some(mut resolved) = resolve_state_path(collection, states, types, path)? else {
+                return Ok(None);
+            };
+            let (step, result_type, result_type_id) =
+                index_step(index, element_type, &resolved.result_type, types, path)?;
+            resolved.steps.push(step);
+            resolved.result_type = result_type;
+            resolved.result_type_id = result_type_id;
+            Ok(Some(resolved))
+        }
+        Expr::Selection {
+            value,
+            cases,
+            else_value,
+            value_type,
+        } => {
+            let Some(selector) = resolve_state_path(value, states, types, path)? else {
+                return Ok(None);
+            };
+            resolve_selection_path(
+                selector,
+                cases,
+                else_value.as_deref(),
+                value_type,
+                types,
+                path,
+            )
+        }
+        _ => Ok(None),
+    }
+}
+
+/// One validated member step applied to a walked value.
+fn member_step(
+    kind: &MemberKind,
+    name: &str,
+    field_type: &Type,
+    base_type: &RegisterType,
+    types: &mut PortableTypes,
+    path: &str,
+) -> Result<(ExtractionStep, RegisterType, u32), PortableCompileError> {
+    match kind {
+        MemberKind::StructField(field_name) => {
+            let RegisterType::ValueType(type_id) = base_type else {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "field access requires a record value",
+                ));
+            };
+            let Some(declared) = types.struct_fields.get(type_id).cloned() else {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "field access requires a declared record value",
+                ));
+            };
+            let Some((position, (_, declared_ty))) = declared
+                .iter()
+                .enumerate()
+                .find(|(_, (field, _))| field == field_name)
+            else {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    &format!("record has no field `{field_name}`"),
+                ));
+            };
+            let result_type = types.register_type(declared_ty).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "aggregate extraction",
+                    "field type is outside the portable subset",
+                )
+            })?;
+            if types.register_type(field_type).as_ref() != Some(&result_type) {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "field expression type does not match the declared field",
+                ));
+            }
+            let result_type_id = types.descriptor_id(declared_ty).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "aggregate extraction",
+                    "field type is outside the portable subset",
+                )
+            })?;
+            let position = u32::try_from(position).map_err(|_| {
+                unsupported(path, "aggregate extraction", "field index limit exceeded")
+            })?;
+            Ok((ExtractionStep::Field(position), result_type, result_type_id))
+        }
+        MemberKind::CollectionCount => {
+            if !matches!(base_type, RegisterType::List(_)) {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "`.count` requires a list value in the portable extraction subset",
+                ));
+            }
+            if types.register_type(field_type) != Some(RegisterType::I32) {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "`.count` must have Int32 type in the portable extraction subset",
+                ));
+            }
+            Ok((ExtractionStep::ListLength, RegisterType::I32, 3))
+        }
+        _ => Err(unsupported(
+            path,
+            "aggregate extraction",
+            &format!("member `{name}` is outside the portable extraction subset"),
+        )),
+    }
+}
+
+/// One validated constant-index step applied to a walked list value.
+fn index_step(
+    index: &Expr,
+    element_type: &Type,
+    base_type: &RegisterType,
+    types: &mut PortableTypes,
+    path: &str,
+) -> Result<(ExtractionStep, RegisterType, u32), PortableCompileError> {
+    let RegisterType::List(element) = base_type else {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "portable extraction indexing reads list values only",
+        ));
+    };
+    let Some(raw) = constant_index(index) else {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "list extraction index must be a non-negative Int32 constant",
+        ));
+    };
+    let element = (**element).clone();
+    if types.register_type(element_type).as_ref() != Some(&element) {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "element type does not match the collection type",
+        ));
+    }
+    let result_type_id = types.descriptor_id_for_register_type(&element);
+    Ok((ExtractionStep::Index(raw), element, result_type_id))
+}
+
+fn constant_index(expression: &Expr) -> Option<u32> {
+    match expression {
+        Expr::Located { expression, .. } => constant_index(expression),
+        Expr::Number {
+            raw,
+            ty: NumericType::Int32,
+        } => {
+            let value: i32 = raw.replace('_', "").parse().ok()?;
+            u32::try_from(value).ok()
+        }
+        _ => None,
+    }
+}
+
+fn scalar_constant(expression: &Expr) -> Option<Constant> {
+    match expression {
+        Expr::Located { expression, .. } => scalar_constant(expression),
+        Expr::String(value) => Some(Constant::String(value.clone())),
+        Expr::Bool(value) => Some(Constant::Bool(*value)),
+        Expr::Number { raw, ty } => {
+            let raw = raw.replace('_', "");
+            match ty {
+                NumericType::Int32 => raw.parse().ok().map(Constant::I32),
+                NumericType::Int64 => raw.parse().ok().map(Constant::I64),
+                NumericType::Float64 => raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .map(Constant::F64),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a single-binding-case `Selection` over a state-rooted enum path:
+/// the case result must walk from the bound payload local, and the else
+/// value (when present) must be a scalar constant used as the extraction
+/// fallback for non-matching variants.
+fn resolve_selection_path(
+    mut resolved: ResolvedStatePath,
+    cases: &[nexa_ir::SelectionCase],
+    else_value: Option<&Expr>,
+    value_type: &Type,
+    types: &mut PortableTypes,
+    path: &str,
+) -> Result<Option<ResolvedStatePath>, PortableCompileError> {
+    let RegisterType::ValueType(enum_type_id) = resolved.result_type.clone() else {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "payload selection requires an enum state value",
+        ));
+    };
+    if cases.len() != 1 {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "payload selection extraction requires exactly one binding case; multi-case dispatch fails closed",
+        ));
+    }
+    let case = &cases[0];
+    let Some(binding) = case.binding.as_ref() else {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "payload selection extraction requires a case payload binding",
+        ));
+    };
+    let Expr::EnumValue {
+        enum_name,
+        case_name,
+    } = &case.value
+    else {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "payload selection requires an enum case pattern",
+        ));
+    };
+    let Some((type_id, variant, payload_ty)) = types.enum_variant(enum_name, case_name) else {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            &format!("`{enum_name}.{case_name}` is not a declared case"),
+        ));
+    };
+    if type_id != enum_type_id {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "selection case does not match the selector enum",
+        ));
+    }
+    let Some(payload_ty) = payload_ty else {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            &format!("`{enum_name}.{case_name}` has no payload to bind"),
+        ));
+    };
+    let payload_type = types.register_type(&payload_ty).ok_or_else(|| {
+        unsupported(
+            path,
+            "aggregate extraction",
+            "enum payload type is outside the portable subset",
+        )
+    })?;
+    let payload_type_id = types.descriptor_id(&payload_ty).ok_or_else(|| {
+        unsupported(
+            path,
+            "aggregate extraction",
+            "enum payload type is outside the portable subset",
+        )
+    })?;
+    let (suffix, result_type, result_type_id) = walk_payload_path(
+        &case.result,
+        binding,
+        payload_type,
+        payload_type_id,
+        types,
+        path,
+    )?;
+    if types.register_type(value_type).as_ref() != Some(&result_type) {
+        return Err(unsupported(
+            path,
+            "aggregate extraction",
+            "selection result type does not match the extracted payload type",
+        ));
+    }
+    let fallback = match else_value {
+        Some(expr) => Some(scalar_constant(expr).ok_or_else(|| {
+            unsupported(
+                path,
+                "aggregate extraction",
+                "payload selection fallback must be a scalar constant",
+            )
+        })?),
+        None => {
+            let exhaustive_single = types
+                .enum_cases
+                .get(&enum_type_id)
+                .is_some_and(|declared| declared.len() == 1);
+            if !exhaustive_single {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "payload selection without an else value requires a single-variant enum",
+                ));
+            }
+            None
+        }
+    };
+    resolved.steps.push(ExtractionStep::EnumPayload(variant));
+    resolved.steps.extend(suffix);
+    resolved.result_type = result_type;
+    resolved.result_type_id = result_type_id;
+    resolved.fallback = fallback;
+    Ok(Some(resolved))
+}
+
+/// Walk a selection case result rooted at the bound payload local.
+fn walk_payload_path(
+    expression: &Expr,
+    binding: &str,
+    start_type: RegisterType,
+    start_type_id: u32,
+    types: &mut PortableTypes,
+    path: &str,
+) -> Result<(Vec<ExtractionStep>, RegisterType, u32), PortableCompileError> {
+    match expression {
+        Expr::Located { expression, .. } => {
+            walk_payload_path(expression, binding, start_type, start_type_id, types, path)
+        }
+        Expr::LocalizedText { value, .. } => {
+            walk_payload_path(value, binding, start_type, start_type_id, types, path)
+        }
+        Expr::Local(name, ty) => {
+            if name != binding {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "selection result must read the bound payload",
+                ));
+            }
+            if types.register_type(ty).as_ref() != Some(&start_type) {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "payload local type does not match the declared payload",
+                ));
+            }
+            Ok((vec![], start_type, start_type_id))
+        }
+        Expr::Member {
+            base,
+            name,
+            kind,
+            field_type,
+            ..
+        } => {
+            let (mut steps, base_type, _base_id) = walk_payload_path(
+                base,
+                binding,
+                start_type.clone(),
+                start_type_id,
+                types,
+                path,
+            )?;
+            let (step, result_type, result_type_id) =
+                member_step(kind, name, field_type, &base_type, types, path)?;
+            steps.push(step);
+            Ok((steps, result_type, result_type_id))
+        }
+        Expr::Index {
+            collection,
+            index,
+            optional,
+            element_type,
+            ..
+        } => {
+            if *optional {
+                return Err(unsupported(
+                    path,
+                    "aggregate extraction",
+                    "optional-indexed reads are outside the portable extraction subset",
+                ));
+            }
+            let (mut steps, base_type, _base_id) = walk_payload_path(
+                collection,
+                binding,
+                start_type.clone(),
+                start_type_id,
+                types,
+                path,
+            )?;
+            let (step, result_type, result_type_id) =
+                index_step(index, element_type, &base_type, types, path)?;
+            steps.push(step);
+            Ok((steps, result_type, result_type_id))
+        }
+        _ => Err(unsupported(
+            path,
+            "aggregate extraction",
+            "selection result must be the bound payload or a field/index read from it",
+        )),
     }
 }
 

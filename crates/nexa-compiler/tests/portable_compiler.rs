@@ -6,7 +6,8 @@ use nexa_compiler::{
 };
 use nexa_ir::{Action, Expr, Function, FunctionParameter, ListPlan, NumericType, Type};
 use nexa_program::{
-    BuiltinNodeKind, CapabilityDescriptor, Declaration, PortableProgram, TypedNodeValue,
+    BindingMode, BuiltinNodeKind, CapabilityDescriptor, Declaration, ExtractionStep,
+    PortableProgram, TypedNodeValue,
 };
 use nexa_vm::{AsyncOutcome, CapabilitySignature, Value, VerifiedProgram, VmLimits, VmState};
 use std::collections::BTreeMap;
@@ -1016,6 +1017,273 @@ app CollectionList {
         PortableCompileError::Unsupported(item) => {
             assert_eq!(item.construct, "async function body");
             assert!(item.reason.contains("Time.sleep"));
+        }
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+}
+
+fn extraction_arguments(
+    program: &PortableProgram,
+) -> Vec<(BindingMode, Vec<ExtractionStep>, Option<u32>)> {
+    program
+        .templates
+        .iter()
+        .flat_map(|template| &template.nodes)
+        .filter_map(|node| {
+            node.arguments.iter().find_map(|argument| match argument {
+                TypedNodeValue::Extraction {
+                    mode,
+                    path,
+                    fallback,
+                    ..
+                } => Some((*mode, path.clone(), *fallback)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn aggregate_state_extractions_lower_to_abi6_bindings_in_render_positions() {
+    let source = r#"
+struct Point { x: Int32, y: Int32 }
+struct Wrap { p: Point, tag: Int32 }
+struct Label { title: String, n: Int32 }
+
+app ExtractionDemo {
+    state pt: Point = Point(x: 3, y: 4)
+    state wrap: Wrap = Wrap(Point(10, 20), 5)
+    state label: Label = Label(title: "Hi", n: 2)
+    state values: Array<Int32> = [7, 8, 9]
+
+    Column {
+        Text(pt.x)
+        Text(wrap.p.y)
+        Text(values[1])
+        Text(values.count)
+        Button(label.title) { }
+        FastList(count: pt.x) {
+            index in
+            Text(values[0])
+        }
+    }
+}
+"#;
+    let program = compile_portable(source).expect("aggregate render extractions compile");
+    assert_eq!(program.manifest.minimum_runtime_abi, 6);
+    let extractions = extraction_arguments(&program);
+    assert!(extractions.contains(&(BindingMode::Canonical, vec![ExtractionStep::Field(0)], None)));
+    assert!(extractions.contains(&(
+        BindingMode::Canonical,
+        vec![ExtractionStep::Field(0), ExtractionStep::Field(1)],
+        None
+    )));
+    assert!(extractions.contains(&(BindingMode::Canonical, vec![ExtractionStep::Index(1)], None)));
+    assert!(extractions.contains(&(
+        BindingMode::Canonical,
+        vec![ExtractionStep::ListLength],
+        None
+    )));
+    assert!(extractions.contains(&(BindingMode::RowIndex, vec![ExtractionStep::Index(0)], None)));
+
+    // Every extraction argument references a section-3 binding whose single
+    // dependency is a state slot that lists the binding back.
+    let slot_ids: std::collections::BTreeSet<_> = program
+        .state_schema
+        .slots
+        .iter()
+        .map(|slot| slot.id)
+        .collect();
+    for node in program.templates[0].nodes.iter() {
+        for argument in &node.arguments {
+            if let TypedNodeValue::Extraction { binding, .. } = argument {
+                let descriptor = program
+                    .state_schema
+                    .bindings
+                    .iter()
+                    .find(|candidate| candidate.id == *binding)
+                    .expect("extraction binding descriptor exists");
+                assert_eq!(descriptor.dependencies.len(), 1);
+                let slot = program
+                    .state_schema
+                    .slots
+                    .iter()
+                    .find(|slot| slot.id == descriptor.dependencies[0])
+                    .expect("extraction base slot exists");
+                assert!(slot_ids.contains(&slot.id));
+                assert!(slot.dependencies.contains(binding));
+                assert!(node.bindings.contains(binding));
+            }
+        }
+    }
+
+    let encoded = program.encode().expect("extraction program encodes");
+    let decoded = PortableProgram::decode(&encoded).expect("extraction program decodes");
+    assert_eq!(decoded.encode().expect("decoded re-encodes"), encoded);
+    assert_eq!(extraction_arguments(&decoded), extractions);
+
+    let mut lowered_abi = program.clone();
+    lowered_abi.manifest.minimum_runtime_abi = 5;
+    assert!(
+        lowered_abi.validate().is_err(),
+        "extraction bindings must be rejected by an ABI 5 manifest"
+    );
+}
+
+#[test]
+fn payload_selection_render_value_lowers_to_enum_payload_extraction() {
+    use nexa_ir::{Expr, SelectionCase};
+
+    let source = r#"
+enum Shape { none, circle }
+
+app PayloadRender {
+    state shape: Shape = Shape.none
+    Text("placeholder")
+}
+"#;
+    let mut module = nexa_compiler::compile(source)
+        .expect("source compiles before payload annotation and Selection injection");
+    for decl in &mut module.enums {
+        if decl.name == "Shape" {
+            decl.case_payloads = vec![None, Some(Type::Numeric(NumericType::Int32))];
+        }
+    }
+    if !module.enums.iter().any(|decl| decl.name == "Shape") {
+        module.enums.push(nexa_ir::EnumDecl {
+            name: "Shape".to_owned(),
+            cases: vec!["none".to_owned(), "circle".to_owned()],
+            case_payloads: vec![None, Some(Type::Numeric(NumericType::Int32))],
+        });
+    }
+    let shape_initial = Expr::EnumPayloadValue {
+        enum_name: "Shape".to_owned(),
+        case_name: "circle".to_owned(),
+        payload: Box::new(Expr::Number {
+            raw: "9".to_owned(),
+            ty: NumericType::Int32,
+        }),
+    };
+    if module
+        .states
+        .iter()
+        .chain(module.globals.iter())
+        .any(|state| state.name == "shape")
+    {
+        for state in &mut module.states {
+            if state.name == "shape" {
+                state.initial = shape_initial.clone();
+            }
+        }
+    } else {
+        module.states.push(nexa_ir::State {
+            name: "shape".to_owned(),
+            ty: Type::Enum("Shape".to_owned()),
+            initial: shape_initial,
+            mutable: true,
+            derived: false,
+        });
+    }
+    let nexa_ir::Node::Text { value, .. } = &mut module.body[0] else {
+        panic!("fixture root should be Text");
+    };
+    *value = Expr::Selection {
+        value: Box::new(Expr::State(
+            "shape".to_owned(),
+            Type::Enum("Shape".to_owned()),
+        )),
+        cases: vec![SelectionCase {
+            value: Expr::EnumValue {
+                enum_name: "Shape".to_owned(),
+                case_name: "circle".to_owned(),
+            },
+            result: Expr::Local("r".to_owned(), Type::Numeric(NumericType::Int32)),
+            binding: Some("r".to_owned()),
+        }],
+        else_value: Some(Box::new(Expr::Number {
+            raw: "99".to_owned(),
+            ty: NumericType::Int32,
+        })),
+        value_type: Type::Numeric(NumericType::Int32),
+    };
+    let program =
+        nexa_compiler::lower_portable(&module).expect("payload selection render value lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 6);
+    let extractions = extraction_arguments(&program);
+    let (mode, _path, fallback) = extractions
+        .iter()
+        .find(|(_, path, _)| path == &[ExtractionStep::EnumPayload(1)])
+        .expect("enum payload extraction is emitted");
+    assert_eq!(*mode, BindingMode::Canonical);
+    let fallback = fallback.expect("selection else becomes the extraction fallback");
+    assert_eq!(
+        program.types_and_constants.constants[fallback as usize],
+        nexa_bytecode::Constant::I32(99)
+    );
+    let decoded = PortableProgram::decode(&program.encode().expect("program encodes"))
+        .expect("payload extraction program decodes");
+
+    // A computed payload result is outside the extraction subset and fails
+    // closed with a structured diagnostic.
+    let nexa_ir::Node::Text { value, .. } = &mut module.body[0] else {
+        panic!("fixture root should be Text");
+    };
+    *value = Expr::Selection {
+        value: Box::new(Expr::State(
+            "shape".to_owned(),
+            Type::Enum("Shape".to_owned()),
+        )),
+        cases: vec![SelectionCase {
+            value: Expr::EnumValue {
+                enum_name: "Shape".to_owned(),
+                case_name: "circle".to_owned(),
+            },
+            result: Expr::Add(
+                Box::new(Expr::Local(
+                    "r".to_owned(),
+                    Type::Numeric(NumericType::Int32),
+                )),
+                Box::new(Expr::Number {
+                    raw: "1".to_owned(),
+                    ty: NumericType::Int32,
+                }),
+                NumericType::Int32,
+            ),
+            binding: Some("r".to_owned()),
+        }],
+        else_value: Some(Box::new(Expr::Number {
+            raw: "99".to_owned(),
+            ty: NumericType::Int32,
+        })),
+        value_type: Type::Numeric(NumericType::Int32),
+    };
+    let error = nexa_compiler::lower_portable(&module)
+        .expect_err("computed payload selection results fail closed");
+    match error {
+        PortableCompileError::Unsupported(item) => {
+            assert_eq!(item.construct, "aggregate extraction");
+        }
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+    }
+    let _ = decoded;
+}
+
+#[test]
+fn aggregate_extraction_results_must_be_scalar() {
+    let source = r#"
+struct Point { x: Int32, y: Int32 }
+struct Wrap { p: Point, tag: Int32 }
+
+app AggregateResult {
+    state wrap: Wrap = Wrap(Point(10, 20), 5)
+    Text(wrap.p)
+}
+"#;
+    let error = compile_portable(source).expect_err("record-valued extraction fails closed");
+    match error {
+        PortableCompileError::Unsupported(item) => {
+            assert_eq!(item.construct, "aggregate extraction");
+            assert!(item.reason.contains("scalar"));
         }
         other => panic!("expected structured unsupported diagnostic, got {other:?}"),
     }

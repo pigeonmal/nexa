@@ -144,6 +144,277 @@ class NexaPortableProgramDecoderTest {
     }
 
     @Test
+    fun decodesValidAggregateConstantsAndMaterializesComposites() {
+        val record = recordConstant(10u, listOf(i32Constant(3), stringConstant("x")))
+        val list = listConstant(listOf(i32Constant(1), i32Constant(2)))
+        val constants = decodeConstantsSection(
+            typesAndConstantsSection(
+                standardTypes(),
+                listOf(
+                    boolConstant(true),
+                    i32Constant(-1),
+                    i64Constant(9L),
+                    f64Constant(1.5),
+                    stringConstant("s"),
+                    bytesConstant(byteArrayOf(1, 2)),
+                    record,
+                    enumConstant(11u, 0u, null),
+                    enumConstant(11u, 1u, i32Constant(7)),
+                    enumConstant(11u, 2u, record),
+                    list,
+                    recordConstant(13u, listOf(list)),
+                    recordConstant(16u, listOf(record)),
+                    listConstant(emptyList()),
+                ),
+            ),
+        )
+
+        assertEquals(NxbConstant.BoolValue(true), constants[0])
+        assertEquals(NxbConstant.I32Value(-1), constants[1])
+        assertEquals(NxbConstant.I64Value(9L), constants[2])
+        assertEquals(NxbConstant.F64Value(1.5), constants[3])
+        assertEquals(NxbConstant.Utf8Value("s"), constants[4])
+        assertTrue((constants[5] as NxbConstant.BytesValue).value.contentEquals(byteArrayOf(1, 2)))
+        val expectedRecord = NxbConstant.RecordValue(
+            10u,
+            listOf(NxbConstant.I32Value(3), NxbConstant.Utf8Value("x")),
+        )
+        assertEquals(expectedRecord, constants[6])
+        assertEquals(NxbConstant.EnumValue(11u, 0u, null), constants[7])
+        assertEquals(NxbConstant.EnumValue(11u, 1u, NxbConstant.I32Value(7)), constants[8])
+        assertEquals(NxbConstant.EnumValue(11u, 2u, expectedRecord), constants[9])
+
+        assertEquals(
+            NexaPortableValue.RecordValue(
+                10u,
+                listOf(NexaPortableValue.IntValue(3), NexaPortableValue.StringValue("x")),
+            ),
+            constants[6].toPortableValue(),
+        )
+        assertEquals(
+            NexaPortableValue.EnumValue(11u, 1u, NexaPortableValue.IntValue(7)),
+            constants[8].toPortableValue(),
+        )
+        assertEquals(
+            NexaPortableValue.ListValue(listOf(NexaPortableValue.IntValue(1), NexaPortableValue.IntValue(2))),
+            constants[10].toPortableValue(),
+        )
+        assertEquals(
+            NexaPortableValue.RecordValue(
+                13u,
+                listOf(NexaPortableValue.ListValue(listOf(NexaPortableValue.IntValue(1), NexaPortableValue.IntValue(2)))),
+            ),
+            constants[11].toPortableValue(),
+        )
+        assertEquals(NexaPortableValue.ListValue(emptyList()), constants[13].toPortableValue())
+    }
+
+    @Test
+    fun rejectsRecordConstantDescriptorMismatches() {
+        val cases = listOf(
+            // Field count disagrees with the record descriptor.
+            recordConstant(10u, listOf(i32Constant(1))),
+            // First field type disagrees (String where I32 is declared).
+            recordConstant(10u, listOf(stringConstant("x"), stringConstant("y"))),
+            // Unknown type id.
+            recordConstant(999u, listOf(i32Constant(1))),
+            // Type id names an enum descriptor, not a record.
+            recordConstant(11u, listOf(i32Constant(1), stringConstant("x"), i32Constant(2))),
+            // Optional-typed field: constants have no Optional representation.
+            recordConstant(15u, listOf(i32Constant(1))),
+        )
+        cases.forEach { bad ->
+            assertThrows(IllegalArgumentException::class.java) {
+                decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(bad)))
+            }
+        }
+    }
+
+    @Test
+    fun rejectsEnumConstantDescriptorMismatches() {
+        val cases = listOf(
+            // Variant index out of bounds (declared variants are 0..2).
+            enumConstant(11u, 3u, null),
+            // Payload present where the variant declares none.
+            enumConstant(11u, 0u, i32Constant(1)),
+            // Payload missing where the variant declares one.
+            enumConstant(11u, 1u, null),
+            // Payload type disagrees (String where I32 is declared).
+            enumConstant(11u, 1u, stringConstant("x")),
+            // Unknown type id.
+            enumConstant(999u, 0u, null),
+            // Type id names a record descriptor, not an enum.
+            enumConstant(10u, 0u, null),
+        )
+        cases.forEach { bad ->
+            assertThrows(IllegalArgumentException::class.java) {
+                decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(bad)))
+            }
+        }
+    }
+
+    @Test
+    fun rejectsListElementsThatViolateTheirDescriptor() {
+        // Homogeneity via the declared List<I32> field type of record 13.
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeConstantsSection(
+                typesAndConstantsSection(
+                    standardTypes(),
+                    listOf(recordConstant(13u, listOf(listConstant(listOf(i32Constant(1), stringConstant("x")))))),
+                ),
+            )
+        }
+        // Intrinsic well-formedness of every bare-list element.
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeConstantsSection(
+                typesAndConstantsSection(
+                    standardTypes(),
+                    listOf(
+                        listConstant(
+                            listOf(
+                                recordConstant(10u, listOf(i32Constant(1), stringConstant("x"))),
+                                recordConstant(10u, listOf(i32Constant(1))),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun acceptsConstantDepth16AndRejectsDepth17() {
+        // Rust counting: root at depth 0, children at depth+1; the scalar at
+        // depth 16 inside 16 nested lists passes, at depth 17 it is rejected.
+        decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(nestedListConstant(16))))
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(nestedListConstant(17))))
+        }
+    }
+
+    @Test
+    fun rejectsOversizedAggregateCountsBeforeAllocation() {
+        val oversized = listOf(
+            section { u8(7); u32(10u); u32(65_537u) },
+            section { u8(9); u32(65_537u) },
+            section { u8(9); u32(UInt.MAX_VALUE) },
+            // Within the bound but larger than the remaining section bytes.
+            section { u8(9); u32(1_000u); bytes(i32Constant(1)) },
+            section { u8(7); u32(10u); u32(1_000u); bytes(i32Constant(1)) },
+        )
+        oversized.forEach { bad ->
+            assertThrows(IllegalArgumentException::class.java) {
+                decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(bad)))
+            }
+        }
+    }
+
+    @Test
+    fun rejectsUnknownTruncatedAndTrailingAggregateConstants() {
+        val malformed = listOf(
+            section { u8(0) },
+            section { u8(99) },
+            // Record declares two fields, only one is present before EOF.
+            section { u8(7); u32(10u); u32(2u); bytes(i32Constant(1)) },
+            // Truncated scalar payload inside a list.
+            section { u8(9); u32(1u); u8(2); u8(1) },
+            // Enum payload tag missing.
+            section { u8(8); u32(11u); u32(1u) },
+            // Enum payload tag is neither 0 nor 1.
+            section { u8(8); u32(11u); u32(1u); u8(2) },
+            // Invalid boolean byte nested in a record field.
+            section { u8(7); u32(10u); u32(2u); bytes(section { u8(1); u8(2) }); bytes(stringConstant("x")) },
+        )
+        malformed.forEach { bad ->
+            assertThrows(IllegalArgumentException::class.java) {
+                decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(bad)))
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeConstantsSection(
+                typesAndConstantsSection(standardTypes(), listOf(i32Constant(1))) + byteArrayOf(0),
+            )
+        }
+    }
+
+    @Test
+    fun rejectsAggregateConstantsBelowRuntimeAbi6() {
+        val aggregates = listOf(
+            recordConstant(10u, listOf(i32Constant(1), stringConstant("x"))),
+            enumConstant(11u, 1u, i32Constant(1)),
+            listConstant(listOf(i32Constant(1))),
+            listConstant(listOf(recordConstant(10u, listOf(i32Constant(1), stringConstant("x"))))),
+        )
+        aggregates.forEach { aggregate ->
+            assertThrows(IllegalArgumentException::class.java) {
+                decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(aggregate)), minimumRuntimeAbi = 5u)
+            }
+        }
+        // Scalar constants are unaffected by the ABI 6 aggregate gate.
+        decodeConstantsSection(typesAndConstantsSection(standardTypes(), listOf(i32Constant(1))), minimumRuntimeAbi = 5u)
+    }
+
+    @Test
+    fun decodesProgramWithAggregateConstantsInPoolAtAbi6() {
+        val constantsSection = typesAndConstantsSection(
+            standardTypes(),
+            listOf(
+                stringConstant("First"),
+                recordConstant(10u, listOf(i32Constant(3), stringConstant("x"))),
+                enumConstant(11u, 1u, i32Constant(7)),
+                listConstant(listOf(i32Constant(1), i32Constant(2))),
+            ),
+        )
+        val snapshot = snapshotFor(
+            strings = listOf("First"),
+            minimumRuntimeAbi = 6u,
+            constantsSection = constantsSection,
+        )
+        val text = decodeNexaPortableProgram(snapshot).app.screens.single().content as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("First"), text.value)
+    }
+
+    @Test
+    fun rejectsAggregateConstantsInProgramBelowAbi6() {
+        val constantsSection = typesAndConstantsSection(
+            standardTypes(),
+            listOf(
+                stringConstant("First"),
+                listConstant(listOf(i32Constant(1))),
+            ),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(
+                snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 5u, constantsSection = constantsSection),
+            )
+        }
+    }
+
+    @Test
+    fun rejectsAggregateStateInitializerBoundToScalarTextControl() {
+        val fingerprint = ByteArray(32) { 3 }
+        val constantsSection = typesAndConstantsSection(
+            standardTypes(),
+            listOf(
+                recordConstant(10u, listOf(i32Constant(3), stringConstant("x"))),
+                i32Constant(42),
+            ),
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            integerConstants = listOf(42),
+            minimumRuntimeAbi = 6u,
+            constantsSection = constantsSection,
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, 0u, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
+            textBindings = mapOf(0 to 7u),
+        )
+        // The initializer materializes as a RecordValue, which no scalar
+        // Text consumer can render: mounting fails closed.
+        assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(snapshot) }
+    }
+
+    @Test
     fun canonicalScalarBindingIgnoresPerInstanceCompositeEntriesButRetainsThem() {
         val fingerprint = ByteArray(32) { 3 }
         val canonical = NexaVmStateEntry(5u, 2u, fingerprint, NexaPortableValue.IntValue(42))
@@ -186,6 +457,230 @@ class NexaPortableProgramDecoderTest {
             stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
             stateEntries = listOf(composite),
             textBindings = mapOf(0 to 7u),
+        )
+
+        assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(snapshot) }
+    }
+
+    @Test
+    fun resolvesRecordFieldExtractionAndUpdatesOnSnapshotReplace() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        val entry = NexaVmStateEntry(
+            5u,
+            2u,
+            slotFingerprint,
+            NexaPortableValue.RecordValue(
+                4u,
+                listOf(NexaPortableValue.IntValue(7), NexaPortableValue.StringValue("ready")),
+            ),
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 1 }, listOf(5u))),
+            stateEntries = listOf(entry),
+            minimumRuntimeAbi = 6u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    false,
+                                    listOf(StepFixture.Field(1u)),
+                                    null,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val decoded = decodeNexaPortableProgram(snapshot)
+        val text = decoded.app.screens.single().content as NexaPortableNode.TextNode
+        val extraction = text.value as NexaPortableText.Extraction
+        assertEquals("ready", extraction.fallback)
+        assertEquals(NexaPortableValue.StringValue("ready"), decoded.initialBindings.single().value)
+        assertEquals(listOf(NexaBindingKey(100L, 7)), decoded.stateBindings[5u])
+
+        val bindings = NexaPortableBindingState()
+        bindings.replaceAll(decoded.initialBindings, decoded.stateEntries)
+        assertEquals(
+            NexaPortableValue.StringValue("ready"),
+            bindings.extractedValue(extraction.source, null),
+        )
+        val updated = entry.copy(
+            value = NexaPortableValue.RecordValue(
+                4u,
+                listOf(NexaPortableValue.IntValue(8), NexaPortableValue.StringValue("done")),
+            ),
+            app = "Demo",
+        )
+        bindings.replaceAll(emptyList(), listOf(updated))
+        assertEquals(
+            NexaPortableValue.StringValue("done"),
+            bindings.extractedValue(extraction.source, null),
+        )
+    }
+
+    @Test
+    fun resolvesEnumPayloadExtractionWithFallbackConstant() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        fun snapshotForEnum(value: NexaPortableValue) = snapshotFor(
+            strings = listOf("none"),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 3 }, listOf(5u))),
+            stateEntries = listOf(NexaVmStateEntry(5u, 2u, slotFingerprint, value)),
+            minimumRuntimeAbi = 6u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    false,
+                                    listOf(StepFixture.EnumPayload(1u)),
+                                    0u,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val mismatch = decodeNexaPortableProgram(
+            snapshotForEnum(NexaPortableValue.EnumValue(9u, 0u, null)),
+        )
+        val mismatchText = mismatch.app.screens.single().content as NexaPortableNode.TextNode
+        assertEquals("none", (mismatchText.value as NexaPortableText.Extraction).fallback)
+        assertEquals(NexaPortableValue.StringValue("none"), mismatch.initialBindings.single().value)
+
+        val match = decodeNexaPortableProgram(
+            snapshotForEnum(NexaPortableValue.EnumValue(9u, 1u, NexaPortableValue.IntValue(42))),
+        )
+        val matchText = match.app.screens.single().content as NexaPortableNode.TextNode
+        assertEquals("42", (matchText.value as NexaPortableText.Extraction).fallback)
+        assertEquals(NexaPortableValue.IntValue(42), match.initialBindings.single().value)
+    }
+
+    @Test
+    fun resolvesRowIndexedExtractionInFastListRows() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        val canonical = NexaVmStateEntry(
+            5u,
+            2u,
+            slotFingerprint,
+            NexaPortableValue.RecordValue(4u, listOf(NexaPortableValue.IntValue(7))),
+        )
+        val rowOne = NexaVmStateEntry(
+            5u,
+            2u,
+            slotFingerprint,
+            NexaPortableValue.RecordValue(4u, listOf(NexaPortableValue.IntValue(8))),
+            mountedInstance = 7uL,
+            collectionItemKey = NexaCollectionItemKey.I64(1L),
+            app = "Demo",
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            integerConstants = listOf(2),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 3 }, listOf(5u))),
+            stateEntries = listOf(canonical, rowOne),
+            minimumRuntimeAbi = 6u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            8,
+                            listOf(TypedValueFixture.ConstantRef(0u)),
+                            listOf(listOf(101L)),
+                        ),
+                        RenderNodeFixture(
+                            101L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    true,
+                                    listOf(StepFixture.Field(0u)),
+                                    null,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val decoded = decodeNexaPortableProgram(snapshot)
+        val list = decoded.app.screens.single().content as NexaPortableNode.VirtualizedCountNode
+        val rowText = list.rowTemplate as NexaPortableNode.TextNode
+        val extraction = rowText.value as NexaPortableText.Extraction
+        assertTrue(extraction.source.rowIndexed)
+        assertEquals("7", extraction.fallback)
+
+        val bindings = NexaPortableBindingState()
+        bindings.replaceAll(decoded.initialBindings, decoded.stateEntries)
+        assertEquals(NexaPortableValue.IntValue(7), bindings.extractedValue(extraction.source, 0))
+        assertEquals(NexaPortableValue.IntValue(8), bindings.extractedValue(extraction.source, 1))
+    }
+
+    @Test
+    fun rejectsExtractionBelowRuntimeAbi6() {
+        val slotFingerprint = ByteArray(32) { 9 }
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, slotFingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, ByteArray(32) { 1 }, listOf(5u))),
+            stateEntries = listOf(
+                NexaVmStateEntry(
+                    5u,
+                    2u,
+                    slotFingerprint,
+                    NexaPortableValue.RecordValue(4u, listOf(NexaPortableValue.StringValue("ready"))),
+                ),
+            ),
+            minimumRuntimeAbi = 5u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ExtractionRef(
+                                    7u,
+                                    false,
+                                    listOf(StepFixture.Field(0u)),
+                                    null,
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
         )
 
         assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(snapshot) }
@@ -449,8 +944,9 @@ class NexaPortableProgramDecoderTest {
         textBindings: Map<Int, UInt> = emptyMap(),
         renderTemplates: List<TemplateFixture>? = null,
         minimumRuntimeAbi: UInt = if (renderTemplates.isNullOrEmpty()) 1u else 2u,
+        constantsSection: ByteArray? = null,
     ): NexaPortableRuntimeSnapshot {
-        val constants = section {
+        val constants = constantsSection ?: section {
             u32(0u) // type count
             u32((strings.size + integerConstants.size + if (wrapperDepth > 0) 1 else 0).toUInt())
             strings.forEach { value ->
@@ -545,6 +1041,19 @@ class NexaPortableProgramDecoderTest {
                                 is TypedValueFixture.BindingRef -> { u8(2); u32(argument.id) }
                                 is TypedValueFixture.Bool -> { u8(5); u8(if (argument.value) 1 else 0) }
                                 is TypedValueFixture.I64 -> { u8(6); u64(argument.value) }
+                                is TypedValueFixture.ExtractionRef -> {
+                                    u8(7); u32(argument.bindingId); u8(if (argument.rowIndexed) 1 else 0)
+                                    if (argument.fallback != null) { u8(1); u32(argument.fallback) } else { u8(0) }
+                                    u32(argument.path.size.toUInt())
+                                    argument.path.forEach { step ->
+                                        when (step) {
+                                            is StepFixture.Field -> { u8(1); u32(step.index) }
+                                            is StepFixture.Index -> { u8(2); u32(step.index) }
+                                            StepFixture.ListLength -> u8(3)
+                                            is StepFixture.EnumPayload -> { u8(4); u32(step.variant) }
+                                        }
+                                    }
+                                }
                             }
                         }
                         u32(node.childSlots.size.toUInt())
@@ -620,6 +1129,76 @@ class NexaPortableProgramDecoderTest {
 
     private fun align8(value: Int): Int = Math.addExact(value, 7) and -8
 
+    private fun decodeConstantsSection(bytes: ByteArray, minimumRuntimeAbi: UInt = 6u) =
+        decodeConstants(ByteBuffer.wrap(bytes), minimumRuntimeAbi)
+
+    private fun typesAndConstantsSection(types: List<ByteArray>, constants: List<ByteArray>): ByteArray =
+        section {
+            u32(types.size.toUInt())
+            types.forEach { bytes(it) }
+            u32(constants.size.toUInt())
+            constants.forEach { bytes(it) }
+        }
+
+    // Type ids: 1 Bool, 2 I32, 3 I64, 4 F64, 5 String, 6 Bytes,
+    // 10 Record[I32, String], 11 Enum[none, some(I32), boxed(Record 10)],
+    // 12 List[I32], 13 Record[List[I32]], 14 Optional[I32],
+    // 15 Record[Optional[I32]], 16 Record[Record 10].
+    private fun standardTypes(): List<ByteArray> = listOf(
+        section { u32(1u); u8(1) },
+        section { u32(2u); u8(2) },
+        section { u32(3u); u8(3) },
+        section { u32(4u); u8(4) },
+        section { u32(5u); u8(5) },
+        section { u32(6u); u8(6) },
+        section {
+            u32(10u); u8(9); u32(2u)
+            utf8("count"); u32(2u)
+            utf8("label"); u32(5u)
+        },
+        section {
+            u32(11u); u8(10); u32(3u)
+            utf8("none"); u8(0)
+            utf8("some"); u8(1); u32(2u)
+            utf8("boxed"); u8(1); u32(10u)
+        },
+        section { u32(12u); u8(8); u32(2u) },
+        section { u32(13u); u8(9); u32(1u); utf8("values"); u32(12u) },
+        section { u32(14u); u8(7); u32(2u) },
+        section { u32(15u); u8(9); u32(1u); utf8("maybe"); u32(14u) },
+        section { u32(16u); u8(9); u32(1u); utf8("inner"); u32(10u) },
+    )
+
+    private fun boolConstant(value: Boolean): ByteArray = section { u8(1); u8(if (value) 1 else 0) }
+    private fun i32Constant(value: Int): ByteArray = section { u8(2); i32(value) }
+    private fun i64Constant(value: Long): ByteArray = section { u8(3); u64(value) }
+    private fun f64Constant(value: Double): ByteArray = section { u8(4); f64(value) }
+    private fun stringConstant(value: String): ByteArray = section { u8(5); utf8(value) }
+    private fun bytesConstant(value: ByteArray): ByteArray =
+        section { u8(6); u32(value.size.toUInt()); bytes(value) }
+
+    private fun recordConstant(typeId: UInt, fields: List<ByteArray>): ByteArray = section {
+        u8(7); u32(typeId); u32(fields.size.toUInt())
+        fields.forEach { bytes(it) }
+    }
+
+    private fun enumConstant(typeId: UInt, variant: UInt, payload: ByteArray?): ByteArray = section {
+        u8(8); u32(typeId); u32(variant)
+        if (payload == null) {
+            u8(0)
+        } else {
+            u8(1); bytes(payload)
+        }
+    }
+
+    private fun listConstant(items: List<ByteArray>): ByteArray = section {
+        u8(9); u32(items.size.toUInt())
+        items.forEach { bytes(it) }
+    }
+
+    private fun nestedListConstant(depth: Int): ByteArray =
+        if (depth == 0) i32Constant(0) else listConstant(listOf(nestedListConstant(depth - 1)))
+
     private data class StateSlotFixture(
         val id: UInt,
         val owner: UInt,
@@ -654,6 +1233,19 @@ class NexaPortableProgramDecoderTest {
         data class BindingRef(val id: UInt) : TypedValueFixture
         data class Bool(val value: Boolean) : TypedValueFixture
         data class I64(val value: Long) : TypedValueFixture
+        data class ExtractionRef(
+            val bindingId: UInt,
+            val rowIndexed: Boolean,
+            val path: List<StepFixture>,
+            val fallback: UInt?,
+        ) : TypedValueFixture
+    }
+
+    private sealed interface StepFixture {
+        data class Field(val index: UInt) : StepFixture
+        data class Index(val index: UInt) : StepFixture
+        data object ListLength : StepFixture
+        data class EnumPayload(val variant: UInt) : StepFixture
     }
 
     private fun section(write: SectionWriter.() -> Unit): ByteArray =

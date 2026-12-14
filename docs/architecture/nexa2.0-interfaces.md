@@ -161,10 +161,15 @@ typed payload per variant; `when`/`Selection` binding patterns extract via
 payload-equality semantics. The Rust FFI load gate and both native host ceilings now accept
 `minimum_runtime_abi` up to 6 (raised with the Phase 4 native NXVS v2
 decoders; >6 still fails closed). Native NXVS decoders accept major 1 and 2
-and the composite extension tag; composite/per-instance state is retained
-in the native binding stores and fails closed at mount for templates that
-cannot yet consume it (no per-instance node identity or aggregate
-extraction bindings in templates yet).
+and the composite extension tag. Templates consume composites through ABI 6
+extraction bindings (section-4 node-value tag 7: base binding + mode
+`0=Canonical`/`1=RowIndex` + fallback constant + path of ≤64 steps
+Field/Index/ListLength/EnumPayload), lowered by the compiler for state-rooted
+record-field, list-index/count, and single-binding-case enum-payload render
+expressions and resolved on both hosts against the identity-keyed stores
+(row-indexed entries resolve `collection_item_key=I64(row)` with canonical
+fallback). Direct composite bindings and deeper extraction shapes still
+fail closed at mount with the previous tree retained.
 
 ## `ProgramDelta`
 

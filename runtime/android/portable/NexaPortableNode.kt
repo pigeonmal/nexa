@@ -1,15 +1,46 @@
 package dev.nexa.runtime.portable
 
+/** One step of an ABI 6 extraction path applied to a composite state value. */
+internal sealed interface NexaPortableExtractionStep {
+    data class Field(val index: UInt) : NexaPortableExtractionStep
+    data class Index(val index: UInt) : NexaPortableExtractionStep
+    data object ListLength : NexaPortableExtractionStep
+    data class EnumPayload(val variant: UInt) : NexaPortableExtractionStep
+}
+
+/**
+ * Typed source for an extraction binding: base state declaration plus the
+ * path/mode walked on every snapshot replace. Row-indexed sources key by
+ * the enclosing FastList row item and fall back to the canonical entry.
+ */
+internal data class NexaPortableExtractionSource(
+    val key: NexaBindingKey,
+    val stateId: UInt,
+    val owner: UInt,
+    val fingerprint: ByteArray,
+    val rowIndexed: Boolean,
+    val path: List<NexaPortableExtractionStep>,
+    val fallbackValue: NexaPortableValue?,
+)
+
 /** Typed dynamic text source; portable programs resolve values through binding ids. */
 internal sealed interface NexaPortableText {
     data class Constant(val value: String) : NexaPortableText
     data class Binding(val key: NexaBindingKey, val fallback: String) : NexaPortableText
+    data class Extraction(
+        val source: NexaPortableExtractionSource,
+        val fallback: String,
+    ) : NexaPortableText
 }
 
 /** Count for a virtualized row template, resolved without expanding rows. */
 internal sealed interface NexaPortableListCount {
     data class Constant(val value: Int) : NexaPortableListCount
     data class Binding(val key: NexaBindingKey, val fallback: Int) : NexaPortableListCount
+    data class Extraction(
+        val source: NexaPortableExtractionSource,
+        val fallback: Int,
+    ) : NexaPortableListCount
 }
 
 /**

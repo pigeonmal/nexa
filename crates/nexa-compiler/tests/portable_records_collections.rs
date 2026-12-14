@@ -968,6 +968,33 @@ app PayloadEnums {
 }
 
 #[test]
+fn abi56_fixture_source_compiles_and_sums_aggregate_state() {
+    // Shared `.nx` fixture mounted by the iOS and Android portable
+    // harnesses: aggregate record/enum/list state initializers plus a
+    // for-loop counting list state into scalar `total`.
+    let source = include_str!("fixtures/portable-abi56-records.nx");
+    let (program, vm, mut state) = compile_decode_verify(source);
+    assert_eq!(
+        program.manifest.minimum_runtime_abi, 6,
+        "aggregate constants and the for-loop gate on ABI 6"
+    );
+    assert_eq!(program.manifest.app_identity, "PortableAbi56");
+
+    vm.execute(
+        button_function(&program),
+        &[],
+        &mut state,
+        &mut NoCapabilities,
+    )
+    .expect("fixture button action executes");
+    // pt.x + pt.y = 3 + 4, plus values 1 + 2 + 3, plus 100 for Color.green.
+    assert!(
+        state.iter().any(|(_, value)| *value == Value::I32(113)),
+        "for-loop over aggregate list state counts into scalar total"
+    );
+}
+
+#[test]
 fn unsupported_composite_forms_fail_closed_with_diagnostics() {
     // Aggregate state initializers are supported (see
     // `aggregate_state_initializers_materialize_in_vm`); optional-typed

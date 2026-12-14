@@ -1,0 +1,26 @@
+struct Point { x: Int32, y: Int32 }
+enum Color { red, green, blue }
+
+app PortableAbi56 {
+    state total: Int32 = 0
+    state pt: Point = Point(x: 3, y: 4)
+    state color: Color = Color.green
+    state values: Array<Int32> = [1, 2, 3]
+
+    screen Home {
+        Column {
+            Text(total)
+            Button("Sum points") {
+                total = pt.x + pt.y
+                for item in values {
+                    total = total + item
+                }
+                if color == Color.green {
+                    total = total + 100
+                }
+            }
+        }
+    }
+
+    NavigationStack(root: Home)
+}

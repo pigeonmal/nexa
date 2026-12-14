@@ -18,6 +18,9 @@ struct NexaPortableNodeHost: View {
     let node: NexaPortableNode
     @ObservedObject var bindings: NexaPortableBindingStore
     let dispatch: (UInt32, UInt64) -> Void
+    /// Enclosing count-FastList row index for row-keyed extraction
+    /// resolution; `nil` outside rows (canonical resolution).
+    var rowIndex: Int? = nil
     @Environment(\.nexaPortableResourceResolver) private var resourceResolver
 
     @ViewBuilder
@@ -38,13 +41,13 @@ struct NexaPortableNodeHost: View {
         case let .column(_, spacing, children):
             NexaPortableNativePrimitives.column(spacing: spacing) {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
                 }
             }
         case let .row(_, spacing, children):
             NexaPortableNativePrimitives.row(spacing: spacing) {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
                 }
             }
         case let .button(_, title, functionID):
@@ -54,12 +57,12 @@ struct NexaPortableNodeHost: View {
         case let .stack(_, children):
             NexaPortableNativePrimitives.stack {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
                 }
             }
         case let .branch(_, isVisible, child):
             if isVisible {
-                NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch)
+                NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
             }
         case let .navigate(_, title, destination):
             NavigationLink(value: destination) {
@@ -78,6 +81,20 @@ struct NexaPortableNodeHost: View {
     private func text(for source: NexaPortableText) -> String {
         switch source {
         case let .constant(value): return value
+        case let .extraction(extractionSource, fallback):
+            guard let value = bindings.extractedValue(
+                for: extractionSource,
+                rowIndex: rowIndex
+            ) else { return fallback }
+            switch value {
+            case .null, .bytes, .composite: return fallback
+            case let .bool(value): return value ? "true" : "false"
+            case let .i32(value): return String(value)
+            case let .i64(value): return String(value)
+            case let .f32(value): return value.isFinite ? String(value) : fallback
+            case let .f64(value): return value.isFinite ? String(value) : fallback
+            case let .utf8(value): return value
+            }
         case let .binding(key, fallback):
             guard let value = bindings.value(for: key) else { return fallback }
             switch value {
@@ -96,6 +113,13 @@ struct NexaPortableNodeHost: View {
         switch source {
         case .constant:
             return source.resolvedCount(currentValue: nil)
+        case let .extraction(extractionSource, _):
+            return source.resolvedCount(
+                currentValue: bindings.extractedValue(
+                    for: extractionSource,
+                    rowIndex: rowIndex
+                )
+            )
         case let .binding(key, _):
             return source.resolvedCount(currentValue: bindings.value(for: key))
         }

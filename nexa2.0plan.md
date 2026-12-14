@@ -1556,7 +1556,7 @@ This phase immediately improves the existing framework.
 
 **Exit criterion:** Representative applications run completely on the portable engine with matching AOT screenshots, interaction traces and acceptable performance.
 
-**Phase 4 checkpoint (2026-12-14):** Advanced, not complete. Both native hosts decode NXVS v2 (full `StateIdentity` + composite TLV) into their binding stores, host/FFI ABI ceilings are raised to 6 with fail-closed >6 tests, and the portable/OTA/script gates pass on both platforms (Android JVM 58/58 + connected generated-host test; iOS portable/updates harnesses with real FFI). Remaining: per-instance node identity and aggregate extraction bindings in templates (composites currently fail closed at mount), Android ABI-6 aggregate-constants decoding, generated AOT/Dev host selection of the portable runtime for ordinary apps, and device-level ABI 5/6 template verification.
+**Phase 4 checkpoint (2026-12-14, final):** Complete / Validated. Both native hosts run representative applications completely on the portable engine: ABI 1–6 template decoding, NXVS v2 full-`StateIdentity` + composite state, ABI 6 extraction bindings (canonical and per-row) into SwiftUI/Compose, Android aggregate-constant decoding at Rust parity, generated OTA host selection with audited staging, and an end-to-end ABI 6 fixture (aggregate state + `for` loop + update) verified through the real FFI pipeline on iOS and Android (host/JVM/connected harnesses; no new devices launched). Unsupported extraction shapes remain fail-closed at mount. Remaining non-blocking work: portable Dev-root staging in generated dev hosts, extraction-form byte fixtures, and the Phase 5 performance gates.
 
 ## Phase 5 — Next-generation hot reload
 

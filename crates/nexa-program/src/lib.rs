@@ -32,6 +32,8 @@ pub const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SECTIONS: usize = 64;
 pub const MAX_POOL_ENTRIES: usize = 1_000_000;
 pub const MAX_RECORD_ITEMS: usize = 65_536;
+/// Maximum steps in one extraction binding path (section-4 wire tag 7).
+pub const MAX_EXTRACTION_PATH_STEPS: usize = 64;
 /// Maximum encoded development delta size (including its 12-byte envelope).
 pub const MAX_DELTA_BYTES: usize = 32 * 1024 * 1024;
 const DELTA_MAGIC: &[u8; 4] = b"NXPD";
@@ -171,6 +173,56 @@ pub enum TypedNodeValue {
     Type(u32),
     Bool(bool),
     I64(i64),
+    /// ABI 6 aggregate-extraction binding (wire tag 7): reads a scalar out of
+    /// the composite value behind `binding` (a section-3 binding whose single
+    /// dependency is the base state slot) by walking `path`. An empty path is
+    /// a direct scalar read. `fallback` is a section-2 scalar constant used
+    /// when a step cannot be taken (enum variant mismatch, list index out of
+    /// bounds); without it such a value fails closed in the native decoder.
+    Extraction {
+        binding: BindingId,
+        mode: BindingMode,
+        path: Vec<ExtractionStep>,
+        fallback: Option<u32>,
+    },
+}
+
+/// Which state instance an extraction binding resolves against.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum BindingMode {
+    /// The canonical instance (`mounted_instance=0`, no collection item key).
+    Canonical = 0,
+    /// The instance keyed by the enclosing count-FastList row index
+    /// (`collection_item_key = I64(row_index)`), falling back to canonical
+    /// when no item-keyed entry exists.
+    RowIndex = 1,
+}
+
+impl BindingMode {
+    fn from_raw(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Canonical,
+            1 => Self::RowIndex,
+            _ => return None,
+        })
+    }
+}
+
+/// One step of an [`TypedNodeValue::Extraction`] path, applied to the base
+/// state value in order. Wire tags: 1 Field, 2 Index, 3 ListLength,
+/// 4 EnumPayload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtractionStep {
+    /// Record field by declaration-order index.
+    Field(u32),
+    /// List element by constant index.
+    Index(u32),
+    /// List length (yields an Int32 scalar).
+    ListLength,
+    /// Payload of the given enum variant; fails when the value's variant
+    /// differs (the extraction `fallback` then applies).
+    EnumPayload(u32),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RenderNode {
@@ -1023,6 +1075,16 @@ impl PortableProgram {
         // container stays .nxb v1.0 and the manifest ABI gates, following
         // the ABI 5 precedent.
         let requires_runtime_abi6 = tc.constants.iter().any(Constant::is_aggregate)
+            // ABI 6 also gates the section-4 extraction binding tag (7):
+            // hosts below ABI 6 reject the unknown tag, and the manifest
+            // check here keeps hand-built programs fail-closed too.
+            || self.templates.iter().any(|template| {
+                template.nodes.iter().any(|node| {
+                    node.arguments
+                        .iter()
+                        .any(|arg| matches!(arg, TypedNodeValue::Extraction { .. }))
+                })
+            })
             || self.functions.iter().any(|function| {
                 function.instructions.iter().any(|instruction| {
                     matches!(
@@ -1483,6 +1545,24 @@ fn validate_template(
                 }
                 TypedNodeValue::Binding(b) if !bindings.contains(b) => {
                     return Err(ProgramError::InvalidPayload("render binding index"));
+                }
+                TypedNodeValue::Extraction {
+                    binding,
+                    path,
+                    fallback,
+                    ..
+                } => {
+                    if !bindings.contains(binding) {
+                        return Err(ProgramError::InvalidPayload("render binding index"));
+                    }
+                    if path.len() > MAX_EXTRACTION_PATH_STEPS {
+                        return Err(ProgramError::InvalidPayload("extraction path length"));
+                    }
+                    if fallback.is_some_and(|i| i as usize >= constants.len()) {
+                        return Err(ProgramError::InvalidPayload(
+                            "extraction fallback constant index",
+                        ));
+                    }
                 }
                 TypedNodeValue::Function(f) if !functions.contains(f) => {
                     return Err(ProgramError::InvalidPayload("render function index"));
@@ -2562,6 +2642,43 @@ fn write_node_value(w: &mut Writer, v: &TypedNodeValue) {
             w.u8(6);
             w.i64(*v)
         }
+        TypedNodeValue::Extraction {
+            binding,
+            mode,
+            path,
+            fallback,
+        } => {
+            w.u8(7);
+            w.u32(binding.0);
+            w.u8(*mode as u8);
+            match fallback {
+                Some(index) => {
+                    w.u8(1);
+                    w.u32(*index)
+                }
+                None => w.u8(0),
+            }
+            // `validate` bounds the path before encoding; the decoder
+            // re-checks the count against MAX_EXTRACTION_PATH_STEPS.
+            w.u32(path.len() as u32);
+            for step in path {
+                match step {
+                    ExtractionStep::Field(index) => {
+                        w.u8(1);
+                        w.u32(*index)
+                    }
+                    ExtractionStep::Index(index) => {
+                        w.u8(2);
+                        w.u32(*index)
+                    }
+                    ExtractionStep::ListLength => w.u8(3),
+                    ExtractionStep::EnumPayload(variant) => {
+                        w.u8(4);
+                        w.u32(*variant)
+                    }
+                }
+            }
+        }
     }
 }
 fn read_node_value(r: &mut Reader<'_>) -> Result<TypedNodeValue, ProgramError> {
@@ -2576,6 +2693,36 @@ fn read_node_value(r: &mut Reader<'_>) -> Result<TypedNodeValue, ProgramError> {
             _ => return Err(ProgramError::InvalidPayload("bool node value")),
         }),
         6 => TypedNodeValue::I64(r.i64()?),
+        7 => {
+            let binding = BindingId(r.u32()?);
+            let mode = BindingMode::from_raw(r.u8()?)
+                .ok_or(ProgramError::InvalidPayload("extraction binding mode"))?;
+            let fallback = match r.u8()? {
+                0 => None,
+                1 => Some(r.u32()?),
+                _ => return Err(ProgramError::InvalidPayload("extraction fallback tag")),
+            };
+            let step_count = r.count()?;
+            if step_count > MAX_EXTRACTION_PATH_STEPS {
+                return Err(ProgramError::LimitExceeded("extraction path length"));
+            }
+            let mut path = Vec::with_capacity(step_count);
+            for _ in 0..step_count {
+                path.push(match r.u8()? {
+                    1 => ExtractionStep::Field(r.u32()?),
+                    2 => ExtractionStep::Index(r.u32()?),
+                    3 => ExtractionStep::ListLength,
+                    4 => ExtractionStep::EnumPayload(r.u32()?),
+                    _ => return Err(ProgramError::InvalidPayload("extraction step tag")),
+                });
+            }
+            TypedNodeValue::Extraction {
+                binding,
+                mode,
+                path,
+                fallback,
+            }
+        }
         _ => return Err(ProgramError::InvalidPayload("node value kind")),
     })
 }
@@ -3346,6 +3493,52 @@ mod tests {
                 "minimum runtime ABI is too low for async host calls"
             ))
         ));
+    }
+
+    #[test]
+    fn extraction_bindings_roundtrip_and_require_runtime_abi_6() {
+        let mut program = sample();
+        program.manifest.minimum_runtime_abi = 6;
+        program.state_schema.slots[0].dependencies = vec![BindingId(9)];
+        program.state_schema.bindings = vec![BindingDescriptor {
+            id: BindingId(9),
+            type_fingerprint: [3; 32],
+            dependencies: vec![StateId(2)],
+        }];
+        program.types_and_constants.constants = vec![Constant::I32(0), Constant::I32(99)];
+        program.functions.clear();
+        program.templates[0].nodes[0].arguments = vec![TypedNodeValue::Extraction {
+            binding: BindingId(9),
+            mode: BindingMode::RowIndex,
+            path: vec![ExtractionStep::Field(1), ExtractionStep::EnumPayload(2)],
+            fallback: Some(1),
+        }];
+        program.templates[0].nodes[0].bindings = vec![BindingId(9)];
+        let encoded = program.encode().unwrap();
+        let decoded = PortableProgram::decode(&encoded).unwrap();
+        assert_eq!(
+            decoded.templates[0].nodes[0].arguments,
+            program.templates[0].nodes[0].arguments
+        );
+        assert_eq!(decoded.encode().unwrap(), encoded);
+
+        program.manifest.minimum_runtime_abi = 5;
+        assert!(matches!(
+            program.validate(),
+            Err(ProgramError::InvalidPayload(
+                "minimum runtime ABI is too low for aggregate constants or payload-enum extraction"
+            ))
+        ));
+
+        // Unknown fallback constant and unknown binding fail validation.
+        program.manifest.minimum_runtime_abi = 6;
+        program.templates[0].nodes[0].arguments = vec![TypedNodeValue::Extraction {
+            binding: BindingId(9),
+            mode: BindingMode::Canonical,
+            path: vec![],
+            fallback: Some(99),
+        }];
+        assert!(program.validate().is_err());
     }
 
     #[test]

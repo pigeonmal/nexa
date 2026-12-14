@@ -71,4 +71,53 @@ xcrun --sdk iphonesimulator swiftc -warnings-as-errors -emit-module \
   -module-name NexaPortableRuntime -emit-module-path "$module_dir/NexaPortableRuntime.swiftmodule" \
   "${sources[@]}"
 
+# End-to-end ABI 6 fixture: .nx -> Rust compile_portable -> .nxb -> real
+# Rust FFI load on the macOS host -> native decode/mount -> dispatch.
+target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+if [[ "$target_dir" != /* ]]; then target_dir="$repo_root/$target_dir"; fi
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" build --locked -p nexa-runtime-ffi
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked \
+  -p nexa-compiler --example emit_portable_fixture -- \
+  crates/nexa-compiler/tests/fixtures/portable-abi56-records.nx \
+  "$module_dir/portable-abi56-records.nxb" - 6
+macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
+host_arch="$(uname -m)"
+xcrun --sdk macosx swiftc -warnings-as-errors -emit-executable \
+  -sdk "$macos_sdk" -I runtime/ios/bindings -target "${host_arch}-apple-macosx14.0" \
+  -L "$target_dir/debug" -lnexa_runtime_ffi \
+  -Xlinker -rpath -Xlinker "$target_dir/debug" \
+  runtime/ios/primitives/NexaPortableNativePrimitives.swift \
+  runtime/ios/bindings/NexaPortableAsync.swift \
+  runtime/ios/bindings/NexaPortableRuntime.swift \
+  runtime/ios/bindings/NexaPortableBindingStore.swift \
+  runtime/ios/portable/NexaPortableRuntimeBootstrap.swift \
+  runtime/ios/portable/NexaPortableProgramDecoder.swift \
+  runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/portable/NexaPortableNodeHost.swift \
+  runtime/ios/portable/NexaPortableRuntimeSession.swift \
+  runtime/ios/portable/NexaPortableFastList.swift \
+  runtime/ios/bindings/tests/NexaPortableAbi56FixtureHarness.swift \
+  -o "$module_dir/portable-abi56-fixture-harness"
+"$module_dir/portable-abi56-fixture-harness" "$module_dir/portable-abi56-records.nxb"
+
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}" python3 "$repo_root/scripts/cargo-safe.py" build --locked -p nexa-runtime-ffi
+host_sdk="$(xcrun --sdk macosx --show-sdk-path)"
+host_arch="$(uname -m)"
+target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+if [[ "$target_dir" != /* ]]; then
+  target_dir="$repo_root/$target_dir"
+fi
+xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
+  -sdk "$host_sdk" -I runtime/ios/bindings -target "${host_arch}-apple-macosx14.0" \
+  -L "$target_dir/debug" -lnexa_runtime_ffi \
+  -Xlinker -rpath -Xlinker "$target_dir/debug" \
+  runtime/ios/bindings/NexaPortableAsync.swift \
+  runtime/ios/bindings/NexaPortableRuntime.swift \
+  runtime/ios/bindings/NexaPortableBindingStore.swift \
+  runtime/ios/portable/NexaPortableProgramDecoder.swift \
+  runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/bindings/tests/NexaPortableProgramDecoderHarness.swift \
+  -o "$module_dir/portable-decoder-harness"
+"$module_dir/portable-decoder-harness"
+
 bash scripts/check-ios-portable-transport.sh

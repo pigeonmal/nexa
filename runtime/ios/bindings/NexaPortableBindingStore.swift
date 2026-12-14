@@ -51,8 +51,9 @@ enum NexaPortableBindingValue: Equatable {
     case bytes(Data)
     /// NXVS v2 outer tag 8 (ABI 5/6 aggregate state). Decoded snapshots
     /// carry composites as typed values; the FFI binding-update path cannot
-    /// send them (`apply` rejects them) and templates fail closed at mount
-    /// until a native aggregate consumer exists — never silently dropped.
+    /// send them (`apply` rejects them). ABI 6 extraction bindings consume
+    /// them through `nexaPortableApplyExtraction`; direct scalar bindings
+    /// over a composite still fail closed at mount — never silently dropped.
     case composite(NexaPortableCompositeValue)
 }
 
@@ -226,6 +227,58 @@ final class NexaPortableBindingStore: ObservableObject {
         stateValues = candidate
     }
 
+    /// Resolves the base entry for one extraction source: the row-keyed
+    /// instance (`collectionItemKey = .i64(rowIndex)`, any mounted instance)
+    /// when row-indexed, else the canonical entry; row-indexed lookups fall
+    /// back to canonical when no item-keyed entry exists for the row.
+    func stateEntry(
+        stateID: UInt32,
+        owner: UInt32,
+        fingerprint: Data,
+        rowIndex: Int?
+    ) -> NexaPortableStateValue? {
+        guard let rowIndex else {
+            return stateValues.values.first {
+                $0.identity.stateID == stateID
+                    && $0.identity.declarationOwner == owner
+                    && $0.typeFingerprint == fingerprint
+                    && $0.identity.isCanonical
+            }
+        }
+        let wanted = NexaPortableCollectionItemKey.i64(Int64(rowIndex))
+        return stateValues.values.first {
+            $0.identity.stateID == stateID
+                && $0.identity.declarationOwner == owner
+                && $0.typeFingerprint == fingerprint
+                && $0.identity.collectionItemKey == wanted
+        } ?? stateValues.values.first {
+            $0.identity.stateID == stateID
+                && $0.identity.declarationOwner == owner
+                && $0.typeFingerprint == fingerprint
+                && $0.identity.isCanonical
+        }
+    }
+
+    /// Extracts the scalar for one template extraction source from the
+    /// current identity-keyed snapshot, or the source's fallback constant
+    /// when the path cannot be taken on the current value.
+    func extractedValue(
+        for source: NexaPortableExtractionSource,
+        rowIndex: Int?
+    ) -> NexaPortableBindingValue? {
+        let entry = stateEntry(
+            stateID: source.stateID,
+            owner: source.owner,
+            fingerprint: source.fingerprint,
+            rowIndex: source.rowIndexed ? rowIndex : nil
+        )
+        if let entry,
+           let extracted = nexaPortableApplyExtraction(entry.value, path: source.path) {
+            return extracted
+        }
+        return source.fallbackValue
+    }
+
     /// Replaces the observable projection with one complete, consistent VM
     /// snapshot. Assigning once publishes the batch atomically to SwiftUI.
     func replaceSnapshot(_ updates: [NexaPortableBindingUpdate]) {
@@ -235,6 +288,59 @@ final class NexaPortableBindingStore: ObservableObject {
             candidate[update.key] = update.value
         }
         values = candidate
+    }
+}
+
+/// Applies an ABI 6 extraction path to one decoded state value. Returns the
+/// extracted scalar binding value, or `nil` when any step cannot be taken
+/// (shape mismatch, variant mismatch, index out of bounds, non-scalar
+/// result). Pure and allocation-bounded by the already-validated snapshot.
+func nexaPortableApplyExtraction(
+    _ value: NexaPortableBindingValue,
+    path: [NexaPortableExtractionStep]
+) -> NexaPortableBindingValue? {
+    var current: NexaPortableCompositeValue?
+    switch value {
+    case let .composite(composite): current = composite
+    case .bool, .i32, .i64, .f32, .f64, .utf8, .bytes, .null:
+        guard path.isEmpty else { return nil }
+        return value
+    }
+    for (position, step) in path.enumerated() {
+        guard let composite = current else { return nil }
+        switch (step, composite) {
+        case let (.field(index), .record(_, fields)):
+            guard let field = fields[safe: Int(index)] else { return nil }
+            current = field
+        case let (.index(index), .list(items)):
+            guard let item = items[safe: Int(index)] else { return nil }
+            current = item
+        case (.listLength, .list(let items)):
+            guard position == path.count - 1,
+                  let count = Int32(exactly: items.count) else { return nil }
+            return .i32(count)
+        case let (.enumPayload(variant), .enumValue(_, actual, payload)):
+            guard actual == variant, let payload else { return nil }
+            current = payload
+        default:
+            return nil
+        }
+    }
+    guard let current else { return nil }
+    switch current {
+    case let .bool(value): return .bool(value)
+    case let .i32(value): return .i32(value)
+    case let .i64(value): return .i64(value)
+    case let .f64(value): return value.isFinite ? .f64(value) : nil
+    case let .utf8(value): return .utf8(value)
+    case let .bytes(value): return .bytes(value)
+    case .record, .enumValue, .list: return nil
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
 

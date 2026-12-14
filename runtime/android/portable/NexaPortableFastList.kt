@@ -12,10 +12,17 @@ internal fun NexaPortableFastList(
     bindings: NexaPortableBindingState,
     dispatch: (UInt, ULong, ULong) -> Unit,
     navigate: (Long) -> Unit,
+    rowIndex: Int? = null,
 ) {
     val count = when (sourceCount) {
         is NexaPortableListCount.Constant -> sourceCount.value
         is NexaPortableListCount.Binding -> when (val value = bindings.valueFor(sourceCount.key)) {
+            is NexaPortableValue.IntValue -> value.value
+            else -> sourceCount.fallback
+        }
+        is NexaPortableListCount.Extraction -> when (
+            val value = bindings.extractedValue(sourceCount.source, rowIndex)
+        ) {
             is NexaPortableValue.IntValue -> value.value
             else -> sourceCount.fallback
         }
@@ -26,7 +33,7 @@ internal fun NexaPortableFastList(
             key = { index -> index.toLong() },
         ) { index ->
             key(index, rowTemplate.id) {
-                NexaPortableNodeHost(rowTemplate, bindings, dispatch, navigate)
+                NexaPortableNodeHost(rowTemplate, bindings, dispatch, navigate, index)
             }
         }
     }

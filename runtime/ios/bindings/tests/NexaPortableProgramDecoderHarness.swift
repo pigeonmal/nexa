@@ -20,6 +20,10 @@ struct NexaPortableProgramDecoderHarness {
             ("rejectsMalformedNXVS", rejectsMalformedNXVS),
             ("compositeFailsClosed", compositeBoundTextFailsClosedAtMount),
             ("rejectsABI7", rejectsABI7Programs),
+            ("resolvesRecordFieldExtraction", resolvesRecordFieldExtraction),
+            ("resolvesEnumPayloadExtraction", resolvesEnumPayloadExtractionWithFallback),
+            ("resolvesRowIndexedExtraction", resolvesRowIndexedExtraction),
+            ("rejectsExtractionBelowABI6", rejectsExtractionBelowABI6),
         ]
         for (name, check) in checks {
             do {
@@ -31,7 +35,7 @@ struct NexaPortableProgramDecoderHarness {
                 throw error
             }
         }
-        print("NexaPortableProgramDecoderHarness: 15 checks passed")
+        print("NexaPortableProgramDecoderHarness: \(checks.count) checks passed")
     }
 
     private static func decodesTextRoot() throws {
@@ -522,6 +526,173 @@ struct NexaPortableProgramDecoderHarness {
         }
     }
 
+    private static func extractionSnapshot(
+        stateValue: NexaPortableBindingValue,
+        path: [StepFixture],
+        fallbackConstant: UInt32?,
+        minimumRuntimeABI: UInt32 = 6,
+        scalarFingerprintByte: UInt8 = 1
+    ) throws -> NexaPortableRuntimeSnapshot {
+        let slotFingerprint = Data(repeating: 9, count: 32)
+        let state = NexaPortableStateSnapshot(
+            generation: 1,
+            stateRevision: 3,
+            values: [NexaPortableStateValue(
+                stateID: 5,
+                declarationOwner: 2,
+                typeFingerprint: slotFingerprint,
+                value: stateValue
+            )]
+        )
+        return try makeSnapshot(
+            nodes: [node(
+                id: 100,
+                kind: 1,
+                arguments: [.extraction(binding: 7, rowIndexed: false, path: path, fallback: fallbackConstant)],
+                bindings: [7]
+            )],
+            roots: [100],
+            constants: [.string("none")],
+            stateSchema: (
+                [StateFixture(id: 5, owner: 2, fingerprint: slotFingerprint, initializer: nil, dependencies: [7])],
+                [BindingFixture(id: 7, fingerprint: Data(repeating: scalarFingerprintByte, count: 32), dependencies: [5])]
+            ),
+            state: state,
+            minimumRuntimeABI: minimumRuntimeABI
+        )
+    }
+
+    private static func resolvesRecordFieldExtraction() throws {
+        let snapshot = try extractionSnapshot(
+            stateValue: .composite(.record(
+                typeID: 4,
+                fields: [.i32(7), .utf8("ready")]
+            )),
+            path: [.field(1)],
+            fallbackConstant: nil
+        )
+        let decoded = try NexaPortableProgramDecoder.decode(snapshot)
+        let key = NexaPortableBindingKey(nodeID: 100, bindingID: 7)
+        guard case let .text(_, .extraction(source, fallback)) = decoded.app.screens[0].content,
+              fallback == "ready",
+              source.key == key,
+              source.stateID == 5,
+              source.owner == 2,
+              !source.rowIndexed,
+              source.path == [.field(1)],
+              decoded.stateBindings[5] == [key],
+              decoded.initialBindings.count == 1,
+              decoded.initialBindings[0].key == key,
+              decoded.initialBindings[0].value == .utf8("ready") else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func resolvesEnumPayloadExtractionWithFallback() throws {
+        // Variant mismatch uses the encoded scalar fallback constant.
+        let mismatch = try extractionSnapshot(
+            stateValue: .composite(.enumValue(typeID: 9, variant: 0, payload: nil)),
+            path: [.enumPayload(1)],
+            fallbackConstant: 0,
+            scalarFingerprintByte: 3
+        )
+        let decodedMismatch = try NexaPortableProgramDecoder.decode(mismatch)
+        guard case let .text(_, .extraction(source, fallback)) = decodedMismatch.app.screens[0].content,
+              fallback == "none",
+              source.fallbackValue == .utf8("none"),
+              decodedMismatch.initialBindings.first?.value == .utf8("none") else {
+            throw HarnessError.expectation
+        }
+
+        // Matching variant extracts the payload scalar.
+        let match = try extractionSnapshot(
+            stateValue: .composite(.enumValue(
+                typeID: 9,
+                variant: 1,
+                payload: .i32(42)
+            )),
+            path: [.enumPayload(1)],
+            fallbackConstant: 0,
+            scalarFingerprintByte: 3
+        )
+        let decodedMatch = try NexaPortableProgramDecoder.decode(match)
+        guard case let .text(_, .extraction(_, fallback)) = decodedMatch.app.screens[0].content,
+              fallback == "42",
+              decodedMatch.initialBindings.first?.value == .i32(42) else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func resolvesRowIndexedExtraction() throws {
+        let slotFingerprint = Data(repeating: 9, count: 32)
+        let canonical = NexaPortableStateValue(
+            stateID: 5,
+            declarationOwner: 2,
+            typeFingerprint: slotFingerprint,
+            value: .composite(.record(typeID: 4, fields: [.i32(7)]))
+        )
+        let rowOne = NexaPortableStateValue(
+            identity: NexaPortableStateIdentity(
+                app: "Demo",
+                declarationOwner: 2,
+                mountedInstance: 7,
+                collectionItemKey: .i64(1),
+                stateID: 5
+            ),
+            typeFingerprint: slotFingerprint,
+            value: .composite(.record(typeID: 4, fields: [.i32(8)]))
+        )
+        let state = NexaPortableStateSnapshot(
+            generation: 1,
+            stateRevision: 3,
+            values: [canonical, rowOne]
+        )
+        let snapshot = try makeSnapshot(
+            nodes: [
+                node(id: 100, kind: 8, arguments: [.constant(0)], childSlots: [[200]]),
+                node(
+                    id: 200,
+                    kind: 1,
+                    arguments: [.extraction(binding: 7, rowIndexed: true, path: [.field(0)], fallback: nil)],
+                    bindings: [7]
+                ),
+            ],
+            roots: [100],
+            constants: [.i32(2)],
+            stateSchema: (
+                [StateFixture(id: 5, owner: 2, fingerprint: slotFingerprint, initializer: nil, dependencies: [7])],
+                [BindingFixture(id: 7, fingerprint: Data(repeating: 3, count: 32), dependencies: [5])]
+            ),
+            state: state,
+            minimumRuntimeABI: 6
+        )
+        let decoded = try NexaPortableProgramDecoder.decode(snapshot)
+        guard case let .virtualizedCount(_, _, rowTemplate) = decoded.app.screens[0].content,
+              case let .text(_, .extraction(source, fallback)) = rowTemplate,
+              source.rowIndexed,
+              fallback == "7",
+              // Row 1 resolves its item-keyed instance through the same
+              // extraction the host applies per row.
+              nexaPortableApplyExtraction(rowOne.value, path: source.path) == .i32(8) else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func rejectsExtractionBelowABI6() throws {
+        let snapshot = try extractionSnapshot(
+            stateValue: .composite(.record(typeID: 4, fields: [.utf8("ready")])),
+            path: [.field(0)],
+            fallbackConstant: nil,
+            minimumRuntimeABI: 5
+        )
+        do {
+            _ = try NexaPortableProgramDecoder.decode(snapshot)
+            throw HarnessError.expectation
+        } catch NexaPortableProgramDecodeError.unsupportedVersion {
+            return
+        }
+    }
+
     private static func rejectsABI7Programs() throws {
         let snapshot = try makeSnapshot(
             nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
@@ -545,6 +716,19 @@ struct NexaPortableProgramDecoderHarness {
         case constant(UInt32)
         case binding(UInt32)
         case i64(Int64)
+        case extraction(
+            binding: UInt32,
+            rowIndexed: Bool,
+            path: [StepFixture],
+            fallback: UInt32?
+        )
+    }
+
+    private enum StepFixture {
+        case field(UInt32)
+        case index(UInt32)
+        case listLength
+        case enumPayload(UInt32)
     }
 
     private struct NodeFixture {
@@ -673,6 +857,29 @@ struct NexaPortableProgramDecoderHarness {
                     case .i64(let value):
                         template.u8(6)
                         template.i64(value)
+                    case let .extraction(binding, rowIndexed, path, fallback):
+                        template.u8(7)
+                        template.u32(binding)
+                        template.u8(rowIndexed ? 1 : 0)
+                        if let fallback {
+                            template.u8(1)
+                            template.u32(fallback)
+                        } else {
+                            template.u8(0)
+                        }
+                        template.u32(UInt32(path.count))
+                        for step in path {
+                            switch step {
+                            case .field(let index):
+                                template.u8(1); template.u32(index)
+                            case .index(let index):
+                                template.u8(2); template.u32(index)
+                            case .listLength:
+                                template.u8(3)
+                            case .enumPayload(let variant):
+                                template.u8(4); template.u32(variant)
+                            }
+                        }
                     }
                 }
                 template.u32(UInt32(node.childSlots.count))

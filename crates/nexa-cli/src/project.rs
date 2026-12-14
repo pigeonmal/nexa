@@ -1474,6 +1474,14 @@ const IOS_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
         include_str!("../../../runtime/ios/portable/NexaPortableFastList.swift"),
     ),
     (
+        // Parity with Android's staged NexaAotStateHandoff.kt: owns the
+        // stable AOT-handoff identity/value model next to the portable
+        // runtime so generated OTA hosts never need a late staging fix
+        // when a handoff consumer lands.
+        "NexaAotStateHandoff.swift",
+        include_str!("../../../runtime/ios/portable/NexaAotStateHandoff.swift"),
+    ),
+    (
         "NexaUpdateResourceFrame.swift",
         include_str!("../../../runtime/ios/updates/NexaUpdateResourceFrame.swift"),
     ),
@@ -4070,6 +4078,25 @@ mod tests {
         );
         assert!(ios.join("NexaPortableRuntime.swift").is_file());
         assert!(ios.join("NexaOTAAppRoot.swift").is_file());
+        // Every staged portable source must land in the OTA host; a file
+        // added to a runtime directory but not to the staging list (the
+        // NexaVmStateSnapshotCodec incident) must fail here, not at
+        // generated-host compile time.
+        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+            assert!(
+                ios.join(filename).is_file(),
+                "iOS OTA host stages {filename}"
+            );
+        }
+        for (filename, _) in super::ANDROID_OTA_RUNTIME_FILES {
+            assert!(
+                android
+                    .join("app/src/main/java/dev/nexa/runtime/portable")
+                    .join(filename)
+                    .is_file(),
+                "Android OTA host stages {filename}"
+            );
+        }
         let ios_ota_root = std::fs::read_to_string(ios.join("NexaOTAAppRoot.swift"))
             .expect("generated iOS OTA root");
         assert!(ios_ota_root.contains("channel: \"beta-2\""));
@@ -4085,6 +4112,12 @@ mod tests {
             std::fs::read_to_string(output.join("ios/PortableOTA.xcodeproj/project.pbxproj"))
                 .expect("generated iOS project");
         assert!(ios_project.contains("NexaRuntime.xcframework"));
+        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+            assert!(
+                ios_project.contains(filename),
+                "OTA Xcode project references staged portable file {filename}"
+            );
+        }
         assert!(ios_project.contains("NEXA_ENABLE_OTA_STORE"));
         assert!(ios_project.contains(
             "SWIFT_ACTIVE_COMPILATION_CONDITIONS = ( \"$(inherited)\", \"NEXA_ENABLE_OTA_STORE\" )"
@@ -4147,6 +4180,30 @@ mod tests {
         );
         assert!(!ios.join("NexaPortableRuntime.swift").exists());
         assert!(!ios.join("NexaOTAAppRoot.swift").exists());
+        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+            assert!(
+                !ios.join(filename).exists(),
+                "pure AOT output removes staged iOS portable file {filename}"
+            );
+        }
+        for (filename, _) in super::ANDROID_OTA_RUNTIME_FILES {
+            assert!(
+                !android
+                    .join("app/src/main/java/dev/nexa/runtime/portable")
+                    .join(filename)
+                    .exists(),
+                "pure AOT output removes staged Android portable file {filename}"
+            );
+        }
+        let aot_ios_project =
+            std::fs::read_to_string(output.join("ios/PortableOTA.xcodeproj/project.pbxproj"))
+                .expect("regenerated AOT iOS project");
+        for (filename, _) in super::IOS_OTA_RUNTIME_FILES {
+            assert!(
+                !aot_ios_project.contains(filename),
+                "pure AOT Xcode project must not reference portable file {filename}"
+            );
+        }
         assert!(
             !std::fs::read_to_string(output.join("ios/PortableOTA.xcodeproj/project.pbxproj"))
                 .expect("regenerated AOT iOS project")

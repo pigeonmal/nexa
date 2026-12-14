@@ -35,6 +35,18 @@ generated_program="$scratch/portable-counter.nxb"
 python3 "$repo_root/scripts/cargo-safe.py" run --locked --quiet -p nexa-compiler --example emit_android_portable_fixture -- "$generated_program"
 cmp "$fixture/app/src/androidTest/assets/portable-counter.nxb" "$generated_program"
 
+# ABI 6 aggregate-state fixture: regenerate from the shared .nx source and
+# byte-compare against the committed JVM-test resources and device-test
+# asset so lowering drift fails here instead of silently changing fixtures.
+abi56_program="$scratch/portable-abi56-records.nxb"
+abi56_snapshot="$scratch/portable-abi56-records.nxvs"
+python3 "$repo_root/scripts/cargo-safe.py" run --locked --quiet -p nexa-compiler --example emit_portable_fixture -- \
+    "$repo_root/crates/nexa-compiler/tests/fixtures/portable-abi56-records.nx" \
+    "$abi56_program" "$abi56_snapshot" 6
+cmp "$fixture/app/src/test/resources/portable-abi56-records.nxb" "$abi56_program"
+cmp "$fixture/app/src/test/resources/portable-abi56-records.nxvs" "$abi56_snapshot"
+cmp "$fixture/app/src/androidTest/assets/portable-abi56-records.nxb" "$abi56_program"
+
 # These bundles are generated only for fixture instrumentation. The fixed
 # seed is public test material and must never be reused for a product release.
 test_signing_key="$scratch/android-portable-fixture-test.seed"
