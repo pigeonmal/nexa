@@ -3269,7 +3269,7 @@ fn android_plan(
     let portable_source_directory = "android/app/src/main/java/dev/nexa/runtime/portable";
     let compose_root = match dev_session {
         Some(dev_session) => format!(
-            "dev.nexa.runtime.portable.NexaPortableDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\", protocolVersion = NexaDevSchema.PROTOCOL_VERSION, devIRFormatVersion = NexaDevSchema.DEV_IR_FORMAT_VERSION, devIRFallback = {{ reason -> dev.nexa.runtime.portable.NexaPortableDevFallback(reason) {{ NexaDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\") }} }})",
+            "dev.nexa.runtime.portable.NexaPortableDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\", protocolVersion = NexaDevSchema.PROTOCOL_VERSION, devIrFormatVersion = NexaDevSchema.DEV_IR_FORMAT_VERSION, devIRFallback = {{ reason -> dev.nexa.runtime.portable.NexaPortableDevFallback(reason) {{ NexaDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\") }} }})",
             url = kotlin_escape(&dev_session.server_url),
             token = kotlin_escape(&dev_session.session_token)
         ),

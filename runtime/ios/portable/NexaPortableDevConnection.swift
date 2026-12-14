@@ -164,11 +164,15 @@ final class NexaPortableDevConnection: ObservableObject {
                 try await sendHello(on: connection)
                 var negotiatedRevision: UInt64?
                 receiveLoop: while !Task.isCancelled {
+                    // The socket is used only from this MainActor loop and
+                    // its cancellation task; the alias keeps Swift 6 region
+                    // isolation from rejecting the `sending` closures.
+                    nonisolated(unsafe) let cancellableConnection = connection
                     let message = try await withTaskCancellationHandler {
-                        try await connection.receive()
+                        try await cancellableConnection.receive()
                     } onCancel: {
                         Task { @MainActor in
-                            connection.cancel(with: .goingAway, reason: nil)
+                            cancellableConnection.cancel(with: .goingAway, reason: nil)
                         }
                     }
                     switch message {

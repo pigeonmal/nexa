@@ -1474,6 +1474,9 @@ fn development_remote_images_use_the_release_coil_and_cronet_pipeline() {
     assert!(activity.contains("else lightColorScheme(primary = Color(0xFF007AFF)"));
     assert!(activity.contains("NexaPortableDevRuntimeRoot(serverURL = "));
     assert!(activity.contains("devIRFallback = { reason ->"));
+    // The Kotlin parameter is spelled `devIrFormatVersion`; the generated
+    // call must match it exactly or the dev host fails to compile.
+    assert!(activity.contains("devIrFormatVersion = NexaDevSchema.DEV_IR_FORMAT_VERSION"));
     assert!(
         output
             .join("android/app/src/main/res/values/nexa_theme.xml")
