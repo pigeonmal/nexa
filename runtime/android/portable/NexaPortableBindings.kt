@@ -34,6 +34,15 @@ internal sealed interface NexaPortableValue {
     data class DoubleValue(val value: Double) : NexaPortableValue
     data class StringValue(val value: String) : NexaPortableValue
     data class BytesValue(val value: ByteArray) : NexaPortableValue
+
+    /** NXVS v2 composite (outer tag 8) payloads; type ids are carried verbatim. */
+    data class RecordValue(val typeId: UInt, val fields: List<NexaPortableValue>) : NexaPortableValue
+    data class EnumValue(
+        val typeId: UInt,
+        val variant: UInt,
+        val payload: NexaPortableValue?,
+    ) : NexaPortableValue
+    data class ListValue(val items: List<NexaPortableValue>) : NexaPortableValue
 }
 
 internal data class NexaPortableUpdate(
@@ -62,14 +71,83 @@ internal data class NexaVmStateSnapshot(
     val generation: ULong,
     val stateRevision: ULong,
     val entries: List<NexaVmStateEntry>,
+    /** NXVS wire major (1 or 2) the entries were decoded from. */
+    val majorVersion: Int = 1,
 )
+
+/**
+ * Complete portable state identity. Ordering matches the Rust derived `Ord`
+ * on `StateIdentity`: app (UTF-8 bytes), declaration owner, mounted instance,
+ * collection item key (None < I64 < U64 < String), then state declaration.
+ */
+internal data class NexaVmStateIdentity(
+    val app: String,
+    val declarationOwner: UInt,
+    val mountedInstance: ULong,
+    val collectionItemKey: NexaCollectionItemKey?,
+    val stateId: UInt,
+) : Comparable<NexaVmStateIdentity> {
+    val isCanonical: Boolean
+        get() = mountedInstance == 0uL && collectionItemKey == null
+
+    override fun compareTo(other: NexaVmStateIdentity): Int {
+        compareUtf8Bytes(app, other.app).let { if (it != 0) return it }
+        declarationOwner.compareTo(other.declarationOwner).let { if (it != 0) return it }
+        mountedInstance.compareTo(other.mountedInstance).let { if (it != 0) return it }
+        compareCollectionItemKey(collectionItemKey, other.collectionItemKey).let { if (it != 0) return it }
+        return stateId.compareTo(other.stateId)
+    }
+
+    companion object {
+        private fun compareCollectionItemKey(
+            left: NexaCollectionItemKey?,
+            right: NexaCollectionItemKey?,
+        ): Int {
+            fun rank(key: NexaCollectionItemKey?): Int = when (key) {
+                null -> 0
+                is NexaCollectionItemKey.I64 -> 1
+                is NexaCollectionItemKey.U64 -> 2
+                is NexaCollectionItemKey.StringKey -> 3
+            }
+            rank(left).compareTo(rank(right)).let { if (it != 0) return it }
+            return when {
+                left is NexaCollectionItemKey.I64 && right is NexaCollectionItemKey.I64 ->
+                    left.value.compareTo(right.value)
+                left is NexaCollectionItemKey.U64 && right is NexaCollectionItemKey.U64 ->
+                    left.value.compareTo(right.value)
+                left is NexaCollectionItemKey.StringKey && right is NexaCollectionItemKey.StringKey ->
+                    compareUtf8Bytes(left.value, right.value)
+                else -> 0
+            }
+        }
+
+        /** Rust `String` order is lexicographic over UTF-8 bytes, not UTF-16 units. */
+        internal fun compareUtf8Bytes(left: String, right: String): Int {
+            val leftBytes = left.toByteArray(Charsets.UTF_8)
+            val rightBytes = right.toByteArray(Charsets.UTF_8)
+            val shared = minOf(leftBytes.size, rightBytes.size)
+            for (index in 0 until shared) {
+                val compared = (leftBytes[index].toInt() and 0xff).compareTo(rightBytes[index].toInt() and 0xff)
+                if (compared != 0) return compared
+            }
+            return leftBytes.size.compareTo(rightBytes.size)
+        }
+    }
+}
 
 internal data class NexaVmStateEntry(
     val stateId: UInt,
     val declarationOwner: UInt,
     val typeFingerprint: ByteArray,
     val value: NexaPortableValue,
-)
+    /** Full v2 identity components; v1 records upgrade to mounted 0 / no item key. */
+    val mountedInstance: ULong = 0uL,
+    val collectionItemKey: NexaCollectionItemKey? = null,
+    val app: String = "",
+) {
+    val identity: NexaVmStateIdentity
+        get() = NexaVmStateIdentity(app, declarationOwner, mountedInstance, collectionItemKey, stateId)
+}
 
 internal sealed interface NexaPortableSnapshotResult {
     data class Snapshot(val value: NexaPortableRuntimeSnapshot) : NexaPortableSnapshotResult
@@ -295,7 +373,7 @@ internal object NexaPortableBindings {
     }
 
     /**
-     * Copies a generation-consistent `.nxb` and NXVS v1 VM state snapshot.
+     * Copies a generation-consistent `.nxb` and NXVS v1/v2 VM state snapshot.
      * The runtime lock covers both copies. A state or program change between
      * size query and copy causes a fresh bounded retry.
      */
@@ -358,7 +436,14 @@ internal object NexaPortableBindings {
             stateBuffer.position(0).limit(sizes.stateLength)
             stateBuffer.get(stateBytes)
             val state = try {
-                decodeVmStateSnapshot(ByteBuffer.wrap(stateBytes), sizes)
+                NexaVmStateSnapshotCodec.decode(
+                    bytes = stateBytes,
+                    expectedGeneration = sizes.generation,
+                    expectedStateRevision = sizes.stateRevision,
+                    // v1 records carry no app identity; the program decoder
+                    // binds them to the manifest app identity at mount.
+                    v1AppIdentity = "",
+                )
             } catch (_: IllegalArgumentException) {
                 return NexaPortableSnapshotResult.InvalidBuffer
             } catch (_: BufferUnderflowException) {
@@ -459,101 +544,6 @@ internal object NexaPortableBindings {
         require(programLength in 1..MAX_PROGRAM_BYTES)
         require(stateLength in 40..MAX_STATE_SNAPSHOT_BYTES)
         return SnapshotSizes(generation.toULong(), stateRevision.toULong(), programLength, stateLength)
-    }
-
-    private fun decodeVmStateSnapshot(
-        source: ByteBuffer,
-        expected: SnapshotSizes,
-    ): NexaVmStateSnapshot {
-        val input = source.duplicate().order(ByteOrder.LITTLE_ENDIAN).slice().order(ByteOrder.LITTLE_ENDIAN)
-        require(input.remaining() in 40..MAX_STATE_SNAPSHOT_BYTES)
-        require(input.get(0) == 'N'.code.toByte() && input.get(1) == 'X'.code.toByte() &&
-            input.get(2) == 'V'.code.toByte() && input.get(3) == 'S'.code.toByte())
-        require((input.getShort(4).toInt() and 0xffff) == 1)
-        require((input.getShort(6).toInt() and 0xffff) == 0)
-        require(input.getInt(8) == 40 && input.getInt(12) == 0)
-        val generation = input.getLong(16)
-        val stateRevision = input.getLong(24)
-        val entryCount = input.getInt(32)
-        val totalBytes = input.getInt(36)
-        require(generation >= 0L && generation.toULong() == expected.generation)
-        require(stateRevision >= 0L && stateRevision.toULong() == expected.stateRevision)
-        require(entryCount in 0..MAX_STATE_SNAPSHOT_SLOTS)
-        require(totalBytes == input.remaining())
-
-        var offset = 40
-        var previousId: UInt? = null
-        val entries = ArrayList<NexaVmStateEntry>(entryCount)
-        repeat(entryCount) {
-            require(offset <= totalBytes - 48)
-            val stateId = input.getInt(offset).toUInt()
-            val owner = input.getInt(offset + 4).toUInt()
-            previousId?.let { previous -> require(stateId > previous) }
-            previousId = stateId
-            val fingerprint = ByteArray(32)
-            val fingerprintView = input.duplicate()
-            fingerprintView.position(offset + 8).limit(offset + 40)
-            fingerprintView.get(fingerprint)
-            val tag = input.get(offset + 40).toInt() and 0xff
-            require(input.get(offset + 41) == 0.toByte() &&
-                input.get(offset + 42) == 0.toByte() && input.get(offset + 43) == 0.toByte())
-            val payloadLength = input.getInt(offset + 44)
-            require(payloadLength in 0..MAX_STATE_VALUE_BYTES)
-            val payloadOffset = Math.addExact(offset, 48)
-            require(payloadOffset <= totalBytes && payloadLength <= totalBytes - payloadOffset)
-            val value = decodeStateValue(input, tag, payloadOffset, payloadLength)
-            entries += NexaVmStateEntry(stateId, owner, fingerprint, value)
-            offset = Math.addExact(payloadOffset, payloadLength)
-        }
-        require(offset == totalBytes)
-        return NexaVmStateSnapshot(generation.toULong(), stateRevision.toULong(), entries)
-    }
-
-    private fun decodeStateValue(
-        input: ByteBuffer,
-        tag: Int,
-        offset: Int,
-        length: Int,
-    ): NexaPortableValue = when (tag) {
-        TAG_NULL -> {
-            require(length == 0)
-            NexaPortableValue.NullValue
-        }
-        TAG_BOOL -> {
-            require(length == 1)
-            val value = input.get(offset).toInt() and 0xff
-            require(value <= 1)
-            NexaPortableValue.BooleanValue(value == 1)
-        }
-        TAG_I32 -> {
-            require(length == 4)
-            NexaPortableValue.IntValue(input.getInt(offset))
-        }
-        TAG_I64 -> {
-            require(length == 8)
-            NexaPortableValue.LongValue(input.getLong(offset))
-        }
-        TAG_F64 -> {
-            require(length == 8)
-            NexaPortableValue.DoubleValue(input.getDouble(offset))
-        }
-        TAG_UTF8, TAG_BYTES -> {
-            val bytes = ByteArray(length)
-            val payload = input.duplicate()
-            payload.position(offset).limit(offset + length)
-            payload.get(bytes)
-            if (tag == TAG_BYTES) {
-                NexaPortableValue.BytesValue(bytes)
-            } else {
-                val decoder = Charsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                NexaPortableValue.StringValue(decoder.decode(ByteBuffer.wrap(bytes)).toString())
-            }
-        }
-        // NXVS v1 deliberately excludes F32 even though the broader binding
-        // update ABI has a F32 tag.
-        else -> throw IllegalArgumentException("unsupported VM state value tag")
     }
 
     /** Returns the current generation and bounded program counts. */

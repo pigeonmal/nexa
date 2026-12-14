@@ -109,7 +109,7 @@ build_test_bundle() {
         --platform android \
         --channel production \
         --host-id "$ota_host_id" \
-        --vm-abi 4 \
+        --vm-abi 6 \
         --activation "$ota_activation" \
         --out "$ota_output"
     python3 "$repo_root/scripts/cargo-safe.py" run --locked --quiet -p nexa-cli -- ota verify \
@@ -119,7 +119,7 @@ build_test_bundle() {
         --platform android \
         --app-id PortableCounter \
         --channel production \
-        --vm-abi 4 \
+        --vm-abi 6 \
         --render-contract 1 \
         --minimum-release-sequence 1 \
         --allow-capability nexa.core.time.sleep=1

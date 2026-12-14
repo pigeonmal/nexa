@@ -69,7 +69,7 @@ internal fun NexaOTAAppRoot() {
             appId = "__NEXA_OTA_APP_ID__",
             channel = "__NEXA_OTA_CHANNEL__",
             hostId = "__NEXA_OTA_HOST_ID__",
-            vmAbi = 4u,
+            vmAbi = 6u,
             renderContract = 1,
             bytecodeMajor = 1,
             bytecodeMinor = 0,

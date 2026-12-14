@@ -672,7 +672,7 @@ unsafe fn load_program_at_revision(
         Ok(program) => program,
         Err(_) => return NexaFfiStatus::InvalidProgram,
     };
-    if decoded.manifest.minimum_runtime_abi > 4 || decoded.manifest.semantic_contract_version != 1 {
+    if decoded.manifest.minimum_runtime_abi > 6 || decoded.manifest.semantic_contract_version != 1 {
         return NexaFfiStatus::InvalidProgram;
     }
     // SAFETY: Required by this function's handle contract.
@@ -2260,6 +2260,44 @@ mod tests {
             reserved: [0; 2],
         };
         unsafe { nexa_runtime_define_capability_v1(runtime as *const _ as *mut _, &grant) }
+    }
+
+    #[test]
+    fn load_program_gate_accepts_abi6_and_rejects_abi7_without_commit() {
+        let runtime = NexaRuntime::new(0);
+        let runtime_ptr = &runtime as *const _ as *mut _;
+
+        // ABI 7 exceeds the host ceiling: rejected, and nothing is committed,
+        // so a subsequent valid load on the same handle still succeeds.
+        let mut future = portable_state_program();
+        future.manifest.minimum_runtime_abi = 7;
+        let future_bytes = future.encode().expect("encode ABI 7 program");
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_v1(
+                    runtime_ptr,
+                    future_bytes.as_ptr(),
+                    future_bytes.len() as u32,
+                    1,
+                )
+            },
+            NexaFfiStatus::InvalidProgram
+        );
+
+        let mut abi6 = portable_state_program();
+        abi6.manifest.minimum_runtime_abi = 6;
+        let abi6_bytes = abi6.encode().expect("encode ABI 6 program");
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_v1(
+                    runtime_ptr,
+                    abi6_bytes.as_ptr(),
+                    abi6_bytes.len() as u32,
+                    1,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
     }
 
     #[test]

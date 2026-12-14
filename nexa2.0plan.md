@@ -1556,6 +1556,8 @@ This phase immediately improves the existing framework.
 
 **Exit criterion:** Representative applications run completely on the portable engine with matching AOT screenshots, interaction traces and acceptable performance.
 
+**Phase 4 checkpoint (2026-12-14):** Advanced, not complete. Both native hosts decode NXVS v2 (full `StateIdentity` + composite TLV) into their binding stores, host/FFI ABI ceilings are raised to 6 with fail-closed >6 tests, and the portable/OTA/script gates pass on both platforms (Android JVM 58/58 + connected generated-host test; iOS portable/updates harnesses with real FFI). Remaining: per-instance node identity and aggregate extraction bindings in templates (composites currently fail closed at mount), Android ABI-6 aggregate-constants decoding, generated AOT/Dev host selection of the portable runtime for ordinary apps, and device-level ABI 5/6 template verification.
+
 ## Phase 5 — Next-generation hot reload
 
 **Estimated duration: 3–5 weeks**

@@ -80,7 +80,7 @@ python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked -p nexa-cli -- o
   --platform ios \
   --app-id PortableCounter \
   --channel test \
-  --vm-abi 4 \
+  --vm-abi 6 \
   --render-contract 1 \
   --minimum-release-sequence 1 \
   --allow-capability nexa.core.time.sleep=1 \

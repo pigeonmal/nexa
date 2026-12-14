@@ -300,7 +300,7 @@ struct NexaUpdateCandidateHarness {
             appID: "PortableCounter",
             channel: "test",
             hostID: "ios.test",
-            vmABI: 4,
+            vmABI: 6,
             renderContract: 1,
             bytecodeMajor: 1,
             bytecodeMinor: 0,

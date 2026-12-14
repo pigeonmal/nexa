@@ -1556,6 +1556,14 @@ const ANDROID_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
         "NexaPortableWireFrame.kt",
         include_str!("../../../runtime/android/portable/NexaPortableWireFrame.kt"),
     ),
+    (
+        "NexaVmStateSnapshotCodec.kt",
+        include_str!("../../../runtime/android/portable/NexaVmStateSnapshotCodec.kt"),
+    ),
+    (
+        "NexaAotStateHandoff.kt",
+        include_str!("../../../runtime/android/portable/NexaAotStateHandoff.kt"),
+    ),
 ];
 
 const ANDROID_DEV_RUNTIME_TEST: &str =

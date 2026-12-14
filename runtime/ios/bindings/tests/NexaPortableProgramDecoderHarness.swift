@@ -4,18 +4,34 @@ import Foundation
 @main
 struct NexaPortableProgramDecoderHarness {
     static func main() throws {
-        try decodesTextRoot()
-        try formatsScalarTextConstantsLikeAOT()
-        try groupsMultipleRootsWithoutChangingTheirOrder()
-        try resolvesOneDirectStateBinding()
-        try resolvesNumericStateBindingsForNativeText()
-        try decodesNavigationAcrossMultipleScreens()
-        try decodesFastListWithConstantCount()
-        try decodesFastListWithStateBoundCount()
-        try rejectsInvalidNavigationAndFastListForms()
-        try rejectsUnsupportedNodeKinds()
-        try rejectsModifiedSectionPayloads()
-        print("NexaPortableProgramDecoderHarness: 11 checks passed")
+        let checks: [(String, () throws -> Void)] = [
+            ("decodesTextRoot", decodesTextRoot),
+            ("formatsScalarTextConstantsLikeAOT", formatsScalarTextConstantsLikeAOT),
+            ("groupsMultipleRoots", groupsMultipleRootsWithoutChangingTheirOrder),
+            ("resolvesOneDirectStateBinding", resolvesOneDirectStateBinding),
+            ("resolvesNumericStateBindings", resolvesNumericStateBindingsForNativeText),
+            ("decodesNavigation", decodesNavigationAcrossMultipleScreens),
+            ("decodesFastListConstant", decodesFastListWithConstantCount),
+            ("decodesFastListBound", decodesFastListWithStateBoundCount),
+            ("rejectsInvalidForms", rejectsInvalidNavigationAndFastListForms),
+            ("rejectsUnsupportedNodeKinds", rejectsUnsupportedNodeKinds),
+            ("rejectsModifiedPayloads", rejectsModifiedSectionPayloads),
+            ("decodesNXVSv2", decodesNXVSv2InstancesAndComposites),
+            ("rejectsMalformedNXVS", rejectsMalformedNXVS),
+            ("compositeFailsClosed", compositeBoundTextFailsClosedAtMount),
+            ("rejectsABI7", rejectsABI7Programs),
+        ]
+        for (name, check) in checks {
+            do {
+                try check()
+            } catch {
+                FileHandle.standardError.write(
+                    Data("FAILED check: \(name): \(error)\n".utf8)
+                )
+                throw error
+            }
+        }
+        print("NexaPortableProgramDecoderHarness: 15 checks passed")
     }
 
     private static func decodesTextRoot() throws {
@@ -269,9 +285,10 @@ struct NexaPortableProgramDecoderHarness {
                     nodes: [node(id: 200, kind: 1, arguments: [.constant(0)])]
                 )]
             ),
+            // Above the ABI 6 host ceiling.
             try makeSnapshot(
                 nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
-                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 3
+                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 7
             ),
         ]
         for snapshot in invalid {
@@ -305,6 +322,217 @@ struct NexaPortableProgramDecoderHarness {
             _ = try NexaPortableProgramDecoder.decode(corruptedSnapshot)
             throw HarnessError.expectation
         } catch NexaPortableProgramDecodeError.digestMismatch(2) {
+            return
+        }
+    }
+
+    // MARK: - NXVS v1/v2 wire fixtures
+
+    private enum ItemKeyFixture {
+        case none
+        case i64(Int64)
+        case u64(UInt64)
+        case string(String)
+    }
+
+    private struct NXVSEntry {
+        let stateID: UInt32
+        let owner: UInt32
+        let mounted: UInt64
+        let itemKey: ItemKeyFixture
+        let app: String
+        let tag: UInt8
+        let payload: [UInt8]
+    }
+
+    private static func encodeNXVS(major: UInt16, entries: [NXVSEntry]) -> Data {
+        var body = Writer()
+        body.raw(Data("NXVS".utf8))
+        body.u16(major)
+        body.u16(0)
+        body.u32(40)
+        body.u32(0)
+        body.u64(1)
+        body.u64(3)
+        body.u32(UInt32(entries.count))
+        body.u32(0)
+        for entry in entries {
+            body.u32(entry.stateID)
+            body.u32(entry.owner)
+            if major == 2 {
+                body.u64(entry.mounted)
+                switch entry.itemKey {
+                case .none: body.u8(0)
+                case .i64(let value): body.u8(1); body.i64(value)
+                case .u64(let value): body.u8(2); body.u64(value)
+                case .string(let value): body.u8(3); body.string(value)
+                }
+                body.string(entry.app)
+            }
+            body.raw(Data(repeating: 3, count: 32))
+            body.u8(entry.tag)
+            body.raw(Data([0, 0, 0]))
+            body.u32(UInt32(entry.payload.count))
+            body.raw(Data(entry.payload))
+        }
+        var data = body.data
+        let total = UInt32(data.count)
+        data[36] = UInt8(total & 0xff)
+        data[37] = UInt8((total >> 8) & 0xff)
+        data[38] = UInt8((total >> 16) & 0xff)
+        data[39] = UInt8((total >> 24) & 0xff)
+        return data
+    }
+
+    private static func innerI32(_ value: Int32) -> [UInt8] {
+        [2] + Array(value.littleEndianData)
+    }
+
+    private static func compositeRecordPayload() -> [UInt8] {
+        // RECORD type 4: [I32 7, UTF8 "ready", LIST [BOOL true, F64 1.25]]
+        var payload: [UInt8] = [8]
+        payload += Array(UInt32(4).littleEndianData)
+        payload += Array(UInt32(3).littleEndianData)
+        payload += innerI32(7)
+        payload += [6] + Array(UInt32(5).littleEndianData) + Array("ready".utf8)
+        payload += [10] + Array(UInt32(2).littleEndianData)
+        payload += [1, 1]
+        payload += [5] + Array(Double(1.25).bitPattern.littleEndianData)
+        return payload
+    }
+
+    private static func decodesNXVSv2InstancesAndComposites() throws {
+        let canonical = NXVSEntry(
+            stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "Demo",
+            tag: 8, payload: compositeRecordPayload()
+        )
+        let instance = NXVSEntry(
+            stateID: 5, owner: 2, mounted: 7, itemKey: .i64(-1), app: "Demo",
+            tag: 2, payload: Array(Int32(42).littleEndianData)
+        )
+        guard let decoded = NexaPortableStateSnapshot.decode(
+            encodeNXVS(major: 2, entries: [canonical, instance]),
+            appIdentity: "Demo"
+        ), decoded.values.count == 2,
+              decoded.values[0].identity.mountedInstance == 0,
+              decoded.values[0].value == .composite(.record(
+                  typeID: 4,
+                  fields: [.i32(7), .utf8("ready"), .list([.bool(true), .f64(1.25)])]
+              )),
+              decoded.values[1].identity.mountedInstance == 7,
+              decoded.values[1].identity.collectionItemKey == .i64(-1),
+              decoded.values[1].value == .i32(42) else {
+            throw HarnessError.expectation
+        }
+
+        // v1 still decodes to the canonical identity with the host app.
+        let v1 = NXVSEntry(
+            stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "",
+            tag: 2, payload: Array(Int32(9).littleEndianData)
+        )
+        guard let decodedV1 = NexaPortableStateSnapshot.decode(
+            encodeNXVS(major: 1, entries: [v1]),
+            appIdentity: "Demo"
+        ), decodedV1.values.first?.identity.app == "Demo",
+              decodedV1.values.first?.identity.isCanonical == true,
+              decodedV1.values.first?.value == .i32(9) else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func rejectsMalformedNXVS() throws {
+        let entry = NXVSEntry(
+            stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "Demo",
+            tag: 2, payload: Array(Int32(1).littleEndianData)
+        )
+        let later = NXVSEntry(
+            stateID: 5, owner: 2, mounted: 7, itemKey: .none, app: "Demo",
+            tag: 2, payload: Array(Int32(2).littleEndianData)
+        )
+        var deep: [UInt8] = innerI32(7)
+        for _ in 0..<65 {
+            deep = [10] + Array(UInt32(1).littleEndianData) + deep
+        }
+        let malformed: [Data] = [
+            // Duplicate full identity.
+            encodeNXVS(major: 2, entries: [entry, entry]),
+            // Out-of-order identities.
+            encodeNXVS(major: 2, entries: [later, entry]),
+            // Composite outer tag in a v1 record.
+            encodeNXVS(major: 1, entries: [NXVSEntry(
+                stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "Demo",
+                tag: 8, payload: compositeRecordPayload()
+            )]),
+            // Scalar root under the composite tag.
+            encodeNXVS(major: 2, entries: [NXVSEntry(
+                stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "Demo",
+                tag: 8, payload: innerI32(1)
+            )]),
+            // Trailing byte inside the composite payload.
+            encodeNXVS(major: 2, entries: [NXVSEntry(
+                stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "Demo",
+                tag: 8, payload: compositeRecordPayload() + [0]
+            )]),
+            // Depth past 64.
+            encodeNXVS(major: 2, entries: [NXVSEntry(
+                stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "Demo",
+                tag: 8, payload: deep
+            )]),
+            // List count exceeding remaining payload bytes.
+            encodeNXVS(major: 2, entries: [NXVSEntry(
+                stateID: 5, owner: 2, mounted: 0, itemKey: .none, app: "Demo",
+                tag: 8, payload: [10] + Array(UInt32(5).littleEndianData)
+            )]),
+            // Unknown item-key tag in v2.
+            encodeNXVS(major: 3, entries: [entry]),
+        ]
+        for data in malformed where NexaPortableStateSnapshot.decode(data, appIdentity: "Demo") != nil {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func compositeBoundTextFailsClosedAtMount() throws {
+        let fingerprint = Data(repeating: 3, count: 32)
+        let state = NexaPortableStateSnapshot(
+            generation: 1,
+            stateRevision: 3,
+            values: [NexaPortableStateValue(
+                stateID: 5,
+                declarationOwner: 2,
+                typeFingerprint: fingerprint,
+                value: .composite(.list([.i32(1)]))
+            )]
+        )
+        let snapshot = try makeSnapshot(
+            nodes: [node(id: 100, kind: 1, arguments: [.binding(7)], bindings: [7])],
+            roots: [100],
+            constants: [.string("Initial")],
+            stateSchema: (
+                [StateFixture(id: 5, owner: 2, fingerprint: fingerprint, initializer: 0, dependencies: [7])],
+                [BindingFixture(id: 7, fingerprint: fingerprint, dependencies: [5])]
+            ),
+            state: state,
+            minimumRuntimeABI: 6
+        )
+        do {
+            _ = try NexaPortableProgramDecoder.decode(snapshot)
+            throw HarnessError.expectation
+        } catch NexaPortableProgramDecodeError.unsupportedProgramShape {
+            return
+        }
+    }
+
+    private static func rejectsABI7Programs() throws {
+        let snapshot = try makeSnapshot(
+            nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
+            roots: [100],
+            constants: [.string("Root")],
+            minimumRuntimeABI: 7
+        )
+        do {
+            _ = try NexaPortableProgramDecoder.decode(snapshot)
+            throw HarnessError.expectation
+        } catch NexaPortableProgramDecodeError.unsupportedVersion {
             return
         }
     }

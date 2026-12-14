@@ -136,6 +136,84 @@ class NexaPortableProgramDecoderTest {
     }
 
     @Test
+    fun acceptsRuntimeAbi6AndRejectsAbi7() {
+        decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 6u))
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 7u))
+        }
+    }
+
+    @Test
+    fun canonicalScalarBindingIgnoresPerInstanceCompositeEntriesButRetainsThem() {
+        val fingerprint = ByteArray(32) { 3 }
+        val canonical = NexaVmStateEntry(5u, 2u, fingerprint, NexaPortableValue.IntValue(42))
+        val perInstance = NexaVmStateEntry(
+            5u,
+            2u,
+            fingerprint,
+            NexaPortableValue.RecordValue(4u, listOf(NexaPortableValue.IntValue(9))),
+            mountedInstance = 7uL,
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            integerConstants = listOf(42),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, 0u, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
+            stateEntries = listOf(canonical, perInstance),
+            textBindings = mapOf(0 to 7u),
+        )
+
+        val decoded = decodeNexaPortableProgram(snapshot)
+
+        assertEquals(NexaPortableValue.IntValue(42), decoded.initialBindings.single().value)
+        assertEquals(2, decoded.stateEntries.size)
+        assertTrue(decoded.stateEntries.contains(perInstance.copy(app = "Demo")))
+    }
+
+    @Test
+    fun rejectsCompositeBoundToScalarTextControl() {
+        val fingerprint = ByteArray(32) { 3 }
+        val composite = NexaVmStateEntry(
+            5u,
+            2u,
+            fingerprint,
+            NexaPortableValue.ListValue(listOf(NexaPortableValue.IntValue(1))),
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            integerConstants = listOf(42),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, 0u, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
+            stateEntries = listOf(composite),
+            textBindings = mapOf(0 to 7u),
+        )
+
+        assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(snapshot) }
+    }
+
+    @Test
+    fun rejectsBoundSlotWithOnlyPerInstanceEntries() {
+        val fingerprint = ByteArray(32) { 3 }
+        val perInstanceOnly = NexaVmStateEntry(
+            5u,
+            2u,
+            fingerprint,
+            NexaPortableValue.IntValue(42),
+            mountedInstance = 7uL,
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            integerConstants = listOf(42),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, 0u, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
+            stateEntries = listOf(perInstanceOnly),
+            textBindings = mapOf(0 to 7u),
+        )
+
+        assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(snapshot) }
+    }
+
+    @Test
     fun formatsScalarTextConstantsLikeAotRenderers() {
         val snapshot = snapshotFor(strings = emptyList(), integerConstants = listOf(42))
         val decoded = decodeNexaPortableProgram(snapshot)

@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             runtime: RuntimeCompatibility {
                 host_id: "ios.test".into(),
                 platform: Platform::Ios,
-                vm_abi: 4,
+                vm_abi: 6,
                 render_contract: 1,
                 bytecode_major: nexa_program::FORMAT_MAJOR,
                 bytecode_minor: nexa_program::FORMAT_MINOR,

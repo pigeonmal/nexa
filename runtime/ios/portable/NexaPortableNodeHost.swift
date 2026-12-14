@@ -81,7 +81,7 @@ struct NexaPortableNodeHost: View {
         case let .binding(key, fallback):
             guard let value = bindings.value(for: key) else { return fallback }
             switch value {
-            case .null, .bytes: return fallback
+            case .null, .bytes, .composite: return fallback
             case let .bool(value): return value ? "true" : "false"
             case let .i32(value): return String(value)
             case let .i64(value): return String(value)

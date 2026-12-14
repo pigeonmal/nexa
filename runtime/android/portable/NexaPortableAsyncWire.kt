@@ -404,6 +404,10 @@ internal object NexaPortableAsyncWire {
                 tag = TAG_BYTES
                 payload = value.value.copyOf()
             }
+            is NexaPortableValue.RecordValue,
+            is NexaPortableValue.EnumValue,
+            is NexaPortableValue.ListValue ->
+                throw IllegalArgumentException("composite values are not ABI 3 effect values")
         }
         require(payload.size <= ASYNC_MAX_VALUE_BYTES) { "async value exceeds limit" }
         val record = ByteBuffer.allocate(Math.addExact(8, payload.size)).order(ByteOrder.LITTLE_ENDIAN)

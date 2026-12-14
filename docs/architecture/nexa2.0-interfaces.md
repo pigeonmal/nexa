@@ -158,10 +158,13 @@ encode byte-identically, and aggregate initializers (record/enum/list,
 including empty lists) materialize at VM startup. Payload enums carry one
 typed payload per variant; `when`/`Selection` binding patterns extract via
 `GetEnumVariant` + `GetEnumPayload`, payload-expression patterns keep exact
-payload-equality semantics. The Rust FFI load gate still caps
-`minimum_runtime_abi` at 4 pending native decoder/host work (Phase 4);
-ABI 5/6 programs are verified and executed by the Rust VM/compiler layers
-ahead of host activation.
+payload-equality semantics. The Rust FFI load gate and both native host ceilings now accept
+`minimum_runtime_abi` up to 6 (raised with the Phase 4 native NXVS v2
+decoders; >6 still fails closed). Native NXVS decoders accept major 1 and 2
+and the composite extension tag; composite/per-instance state is retained
+in the native binding stores and fails closed at mount for templates that
+cannot yet consume it (no per-instance node identity or aggregate
+extraction bindings in templates yet).
 
 ## `ProgramDelta`
 

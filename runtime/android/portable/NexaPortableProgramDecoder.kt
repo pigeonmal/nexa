@@ -12,7 +12,7 @@ private const val NXB_MAX_SECTIONS = 64
 private const val NXB_MAX_POOL_ITEMS = 1_000_000
 private const val NXB_MAX_RECORD_ITEMS = 65_536
 private const val NXB_MAX_RENDER_DEPTH = 256
-private const val NEXA_PORTABLE_RUNTIME_ABI = 4u
+private const val NEXA_PORTABLE_RUNTIME_ABI = 6u
 private const val NEXA_PORTABLE_MAX_LIST_COUNT = 100_000
 
 internal data class NexaPortableDecodedProgram(
@@ -23,6 +23,12 @@ internal data class NexaPortableDecodedProgram(
     val initialBindings: List<NexaPortableUpdate>,
     /** Render bindings affected by each portable VM StateId. */
     val stateBindings: Map<UInt, List<NexaBindingKey>>,
+    /**
+     * Every decoded VM state entry keyed by its full identity (app resolved
+     * to the manifest identity for v1-upgraded records), including
+     * per-instance and composite values no scalar binding consumes.
+     */
+    val stateEntries: List<NexaVmStateEntry> = emptyList(),
 )
 
 /**
@@ -76,12 +82,31 @@ internal fun decodeNexaPortableProgram(
         require(binding.dependencies.toSet().size == binding.dependencies.size) { "duplicate binding state dependency" }
         require(binding.dependencies.all(slotById::containsKey)) { "binding references missing state" }
     }
-    val valuesByState = snapshot.state.entries.associateBy { it.stateId }
-    require(valuesByState.size == snapshot.state.entries.size) { "duplicate VM state id" }
-    valuesByState.forEach { (stateId, value) ->
-        val slot = slotById[stateId] ?: throw IllegalArgumentException("VM state references missing schema slot")
+    // NXVS v2 entries are keyed by the complete StateIdentity: several
+    // mounted instances / collection items may share one state declaration.
+    // Bindings consume the canonical entry (mounted instance 0, no item key);
+    // a v1-upgraded entry carries an empty app and resolves to the manifest
+    // identity. Every entry must belong to this program's schema.
+    val effectiveEntries = snapshot.state.entries.map { entry ->
+        val app = entry.app.ifEmpty { manifest.appIdentity }
+        require(app == manifest.appIdentity) { "VM state app identity mismatch" }
+        if (app == entry.app) entry else entry.copy(app = app)
+    }
+    require(effectiveEntries.map { it.identity }.toSet().size == effectiveEntries.size) {
+        "duplicate VM state identity"
+    }
+    effectiveEntries.forEach { value ->
+        val slot = slotById[value.stateId]
+            ?: throw IllegalArgumentException("VM state references missing schema slot")
         require(value.declarationOwner == slot.declarationOwner) { "VM state owner mismatch" }
         require(value.typeFingerprint.contentEquals(slot.fingerprint)) { "VM state type fingerprint mismatch" }
+    }
+    val entriesByState = effectiveEntries.groupBy { it.stateId }
+    val valuesByState = linkedMapOf<UInt, NexaVmStateEntry>()
+    entriesByState.forEach { (stateId, entriesForSlot) ->
+        val canonical = entriesForSlot.filter { it.identity.isCanonical }
+        require(canonical.size <= 1) { "duplicate canonical VM state entry" }
+        canonical.singleOrNull()?.let { valuesByState[stateId] = it }
     }
 
     val initialBindings = mutableListOf<NexaPortableUpdate>()
@@ -97,6 +122,7 @@ internal fun decodeNexaPortableProgram(
                 slotById = slotById,
                 bindingById = bindingById,
                 valuesByState = valuesByState,
+                stateIdsWithEntries = entriesByState.keys,
                 initialBindings = initialBindings,
                 stateBindings = stateBindings,
             ),
@@ -115,6 +141,7 @@ internal fun decodeNexaPortableProgram(
         stateBindings = stateBindings.mapValues { (_, keys) ->
             keys.sortedWith(compareBy(NexaBindingKey::nodeId, NexaBindingKey::bindingId))
         },
+        stateEntries = effectiveEntries,
     )
 }
 
@@ -457,6 +484,7 @@ private fun buildRenderTree(
     slotById: Map<UInt, NxbStateSlot>,
     bindingById: Map<UInt, NxbBinding>,
     valuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
 ): NexaPortableNode {
@@ -477,8 +505,8 @@ private fun buildRenderTree(
             return node.childSlots.single().map { child -> build(child, depth + 1) }
         }
         val result = when (node.kind) {
-            1 -> decodeText(node, constants, slotById, bindingById, valuesByState, initialBindings, stateBindings)
-            2 -> decodeButton(node, constants, slotById, bindingById, valuesByState, initialBindings, stateBindings)
+            1 -> decodeText(node, constants, slotById, bindingById, valuesByState, stateIdsWithEntries, initialBindings, stateBindings)
+            2 -> decodeButton(node, constants, slotById, bindingById, valuesByState, stateIdsWithEntries, initialBindings, stateBindings)
             3 -> NexaPortableNode.ColumnNode(node.id, spacing(node, constants), children())
             4 -> NexaPortableNode.RowNode(node.id, spacing(node, constants), children())
             5 -> {
@@ -496,6 +524,7 @@ private fun buildRenderTree(
                     slotById = slotById,
                     bindingById = bindingById,
                     valuesByState = valuesByState,
+                    stateIdsWithEntries = stateIdsWithEntries,
                     initialBindings = initialBindings,
                     stateBindings = stateBindings,
                 )
@@ -572,6 +601,7 @@ private fun decodeListCount(
     slotById: Map<UInt, NxbStateSlot>,
     bindingById: Map<UInt, NxbBinding>,
     valuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
 ): NexaPortableListCount {
@@ -603,6 +633,9 @@ private fun decodeListCount(
             val key = NexaBindingKey(node.id, argument.id.toInt())
             stateBindings.getOrPut(stateId) { mutableListOf() } += key
             val stateValue = valuesByState[stateId]
+            if (stateValue == null && stateId in stateIdsWithEntries) {
+                throw IllegalArgumentException("FastList count binding has only per-instance VM state entries")
+            }
             val current = if (stateValue == null) {
                 fallback
             } else {
@@ -653,6 +686,7 @@ private fun decodeText(
     slotById: Map<UInt, NxbStateSlot>,
     bindingById: Map<UInt, NxbBinding>,
     valuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
 ): NexaPortableNode {
@@ -666,6 +700,7 @@ private fun decodeText(
         slotById,
         bindingById,
         valuesByState,
+        stateIdsWithEntries,
         initialBindings,
         stateBindings,
     )
@@ -679,6 +714,7 @@ private fun decodeTextValue(
     slotById: Map<UInt, NxbStateSlot>,
     bindingById: Map<UInt, NxbBinding>,
     valuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
     stringOnly: Boolean = false,
@@ -702,6 +738,11 @@ private fun decodeTextValue(
     val key = NexaBindingKey(node.id, bindingId.toInt())
     stateBindings.getOrPut(stateId) { mutableListOf() } += key
     val stateValue = valuesByState[stateId]
+    if (stateValue == null && stateId in stateIdsWithEntries) {
+        // Only per-instance entries exist; the canonical binding cannot
+        // consume them, so mounting must fail instead of using the fallback.
+        throw IllegalArgumentException("state binding has only per-instance VM state entries")
+    }
     if (stateValue != null) {
         require(stateValue.declarationOwner == slot.declarationOwner) { "VM state owner mismatch" }
         require(stateValue.typeFingerprint.contentEquals(slot.fingerprint)) { "VM state type fingerprint mismatch" }
@@ -735,6 +776,11 @@ private fun stateText(value: NexaPortableValue, stringOnly: Boolean): String = w
     is NexaPortableValue.DoubleValue -> if (stringOnly) rejectTextType() else value.value.toString()
     is NexaPortableValue.FloatValue -> if (stringOnly) rejectTextType() else value.value.toString()
     NexaPortableValue.NullValue, is NexaPortableValue.BytesValue -> rejectTextType()
+    // Composite state cannot be consumed by a scalar Text control; failing
+    // here rejects the mount instead of silently dropping the value.
+    is NexaPortableValue.RecordValue,
+    is NexaPortableValue.EnumValue,
+    is NexaPortableValue.ListValue -> rejectTextType()
 }
 
 private fun rejectTextType(): Nothing =
@@ -746,6 +792,7 @@ private fun decodeButton(
     slotById: Map<UInt, NxbStateSlot>,
     bindingById: Map<UInt, NxbBinding>,
     valuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
 ): NexaPortableNode {
@@ -759,6 +806,7 @@ private fun decodeButton(
         slotById,
         bindingById,
         valuesByState,
+        stateIdsWithEntries,
         initialBindings,
         stateBindings,
         stringOnly = true,

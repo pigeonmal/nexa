@@ -287,7 +287,7 @@ class NexaGeneratedOTAHostTest {
                 appId = GENERATED_APP_ID,
                 channel = GENERATED_CHANNEL,
                 hostId = GENERATED_HOST_ID,
-                vmAbi = 4u,
+                vmAbi = 6u,
                 renderContract = 1,
                 bytecodeMajor = 1,
                 bytecodeMinor = 0,

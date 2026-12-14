@@ -208,6 +208,12 @@ private fun resolveText(
         is NexaPortableValue.LongValue -> value.value.toString()
         is NexaPortableValue.FloatValue -> value.value.takeIf { it.isFinite() }?.toString() ?: source.fallback
         is NexaPortableValue.DoubleValue -> value.value.takeIf { it.isFinite() }?.toString() ?: source.fallback
+        // Composites are rejected at mount for scalar Text controls; any
+        // late-arriving composite keeps the last scalar fallback, never a
+        // fabricated rendering, and the full value stays in the identity map.
+        is NexaPortableValue.RecordValue,
+        is NexaPortableValue.EnumValue,
+        is NexaPortableValue.ListValue -> source.fallback
         else -> source.fallback
     }
 }

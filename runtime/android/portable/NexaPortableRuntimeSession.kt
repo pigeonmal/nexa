@@ -49,7 +49,7 @@ internal class NexaPortableRuntimeSession private constructor(
     private var runtimeHandle by mutableLongStateOf(ownedRuntimeHandle)
     private var pendingPreviousRuntimeHandle by mutableLongStateOf(0L)
     private var bindings by mutableStateOf(NexaPortableBindingState().apply {
-        replaceAll(decoded.initialBindings)
+        replaceAll(decoded.initialBindings, decoded.stateEntries)
     })
 
     var program by mutableStateOf(decoded.app)
@@ -150,7 +150,7 @@ internal class NexaPortableRuntimeSession private constructor(
                     Snapshot.withMutableSnapshot {
                         program = refreshed.value.app
                         stateBindings = refreshed.value.stateBindings
-                        bindings.replaceAllInSnapshot(refreshed.value.initialBindings)
+                        bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
                         lastFailure = null
                     }
                 }
@@ -461,7 +461,7 @@ internal class NexaPortableRuntimeSession private constructor(
                 try {
                     withContext(NonCancellable + Dispatchers.Main.immediate) {
                         val candidateBindings = NexaPortableBindingState().apply {
-                            replaceAll(preparation.decoded.initialBindings)
+                            replaceAll(preparation.decoded.initialBindings, preparation.decoded.stateEntries)
                         }
                         newHandle = candidate.takeRuntimeHandle()
                         Snapshot.withMutableSnapshot {
@@ -552,7 +552,7 @@ internal class NexaPortableRuntimeSession private constructor(
             withContext(NonCancellable) {
                 withContext(Dispatchers.Main.immediate) {
                     val rollbackBindings = NexaPortableBindingState().apply {
-                        replaceAll(rollbackProgram.initialBindings)
+                        replaceAll(rollbackProgram.initialBindings, rollbackProgram.stateEntries)
                     }
                     Snapshot.withMutableSnapshot {
                         runtimeHandle = previousHandle
@@ -620,7 +620,7 @@ internal class NexaPortableRuntimeSession private constructor(
                 Snapshot.withMutableSnapshot {
                     program = refreshed.value.app
                     stateBindings = refreshed.value.stateBindings
-                    bindings.replaceAllInSnapshot(refreshed.value.initialBindings)
+                    bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
                     lastFailure = null
                 }
             }

@@ -364,7 +364,7 @@ class NexaPortableSignedUpdateTest {
                 appId = "PortableCounter",
                 channel = "production",
                 hostId = "android.portable.fixture",
-                vmAbi = 4u,
+                vmAbi = 6u,
                 renderContract = 1,
                 bytecodeMajor = 1,
                 bytecodeMinor = 0,

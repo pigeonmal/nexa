@@ -28,6 +28,11 @@ struct NexaPortableDecodedProgram {
     let stateRevision: UInt64
     /// State identity to the mounted node/binding keys that observe it.
     let stateBindings: [UInt32: [NexaPortableBindingKey]]
+    /// Full five-level identity to observing keys (canonical entries today).
+    let stateIdentityBindings: [NexaPortableStateIdentity: [NexaPortableBindingKey]]
+    /// Complete decoded state values, including per-instance and composite
+    /// entries templates cannot yet consume; never silently dropped.
+    let stateValues: [NexaPortableStateValue]
     /// Initial VM values projected onto mounted node/binding identities.
     let initialBindings: [NexaPortableBindingUpdate]
 }
@@ -38,10 +43,13 @@ enum NexaPortableProgramDecoder {
     ) throws -> NexaPortableDecodedProgram {
         let sections = try decodeContainer(snapshot.program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
-        guard manifest.minimumRuntimeABI <= 4, manifest.semanticContractVersion == 1 else {
+        guard manifest.minimumRuntimeABI <= 6, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
-        let constants = try decodeConstants(sections[2])
+        let constants = try decodeConstants(
+            sections[2],
+            minimumRuntimeABI: manifest.minimumRuntimeABI
+        )
         let resourceKeys = try decodeResourceKeys(sections[7])
         let schema = try decodeStateSchema(sections[3], constants: constants)
         let templates = try decodeTemplates(sections[4])
@@ -60,7 +68,18 @@ enum NexaPortableProgramDecoder {
             throw NexaPortableProgramDecodeError.invalidPayload
         }
 
-        let stateValues = Dictionary(uniqueKeysWithValues: snapshot.state.values.map { ($0.stateID, $0) })
+        // NXVS v2 may carry several instances of one declaration; only the
+        // canonical instance (mounted 0, no item key, this app) feeds direct
+        // node bindings. Others stay in `stateValues` (below) — selecting
+        // canonically also avoids trapping on duplicate state IDs.
+        var stateValues: [UInt32: NexaPortableStateValue] = [:]
+        for entry in snapshot.state.values
+        where entry.identity.isCanonical
+            && (entry.identity.app.isEmpty || entry.identity.app == manifest.appIdentity) {
+            if stateValues[entry.stateID] == nil {
+                stateValues[entry.stateID] = entry
+            }
+        }
         let slotsByState = Dictionary(uniqueKeysWithValues: schema.slots.map { ($0.id, $0) })
         let bindingsByID = Dictionary(uniqueKeysWithValues: schema.bindings.map { ($0.id, $0) })
         let directBindings = try resolveBindings(
@@ -126,6 +145,20 @@ enum NexaPortableProgramDecoder {
                         : $0.nodeID < $1.nodeID
                 }
             },
+            stateIdentityBindings: Dictionary(
+                uniqueKeysWithValues: stateBindings.compactMap { stateID, keys in
+                    let identity = stateValues[stateID]?.identity
+                        ?? NexaPortableStateIdentity(
+                            app: manifest.appIdentity,
+                            declarationOwner: 0,
+                            mountedInstance: 0,
+                            collectionItemKey: nil,
+                            stateID: stateID
+                        )
+                    return (identity, keys)
+                }
+            ),
+            stateValues: snapshot.state.values,
             initialBindings: initialBindings.sorted {
                 $0.key.nodeID == $1.key.nodeID
                     ? $0.key.bindingID < $1.key.bindingID
@@ -146,13 +179,17 @@ enum NexaPortableProgramDecoder {
         let sha256: Data
     }
 
-    private enum Constant {
+    private indirect enum Constant {
         case bool(Bool)
         case i32(Int32)
         case i64(Int64)
         case f64(Double)
         case string(String)
         case bytes(Data)
+        // ABI 6 aggregate constants (section-2 wire tags 7/8/9).
+        case record(typeID: UInt32, fields: [Constant])
+        case enumValue(typeID: UInt32, variant: UInt32, payload: Constant?)
+        case list([Constant])
     }
 
     private struct StateSlot {
@@ -331,7 +368,10 @@ enum NexaPortableProgramDecoder {
         )
     }
 
-    private static func decodeConstants(_ data: Data?) throws -> [Constant] {
+    private static func decodeConstants(
+        _ data: Data?,
+        minimumRuntimeABI: UInt32
+    ) throws -> [Constant] {
         guard let data else { throw NexaPortableProgramDecodeError.missingSection(2) }
         var reader = Reader(data)
         let typeCount = try reader.readCount(maximum: nexaPortablePoolLimit)
@@ -347,24 +387,87 @@ enum NexaPortableProgramDecoder {
         var constants: [Constant] = []
         constants.reserveCapacity(constantCount)
         for _ in 0..<constantCount {
-            switch try reader.readUInt8() {
-            case 1:
-                let raw = try reader.readUInt8()
-                guard raw <= 1 else { throw NexaPortableProgramDecodeError.invalidPayload }
-                constants.append(.bool(raw == 1))
-            case 2: constants.append(.i32(try reader.readInt32()))
-            case 3: constants.append(.i64(try reader.readInt64()))
-            case 4:
-                let value = try reader.readDouble()
-                guard value.isFinite else { throw NexaPortableProgramDecodeError.invalidPayload }
-                constants.append(.f64(value))
-            case 5: constants.append(.string(try reader.readString(maximum: nexaPortableProgramLimit)))
-            case 6: constants.append(.bytes(Data(try reader.readLengthPrefixedBytes(maximum: nexaPortableProgramLimit))))
-            default: throw NexaPortableProgramDecodeError.invalidPayload
-            }
+            constants.append(try readConstant(
+                &reader,
+                depth: 0,
+                minimumRuntimeABI: minimumRuntimeABI
+            ))
         }
         try reader.finish()
         return constants
+    }
+
+    /// Section-2 constants: scalar tags 1-6 as before; ABI 6 aggregate
+    /// tags 7 RECORD / 8 ENUM / 9 LIST (depth <= 16, collections
+    /// <= 65,536, counts checked against remaining bytes first).
+    private static func readConstant(
+        _ reader: inout Reader,
+        depth: Int,
+        minimumRuntimeABI: UInt32
+    ) throws -> Constant {
+        guard depth <= 16 else {
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        switch try reader.readUInt8() {
+        case 1:
+            let raw = try reader.readUInt8()
+            guard raw <= 1 else { throw NexaPortableProgramDecodeError.invalidPayload }
+            return .bool(raw == 1)
+        case 2: return .i32(try reader.readInt32())
+        case 3: return .i64(try reader.readInt64())
+        case 4:
+            let value = try reader.readDouble()
+            guard value.isFinite else { throw NexaPortableProgramDecodeError.invalidPayload }
+            return .f64(value)
+        case 5: return .string(try reader.readString(maximum: nexaPortableProgramLimit))
+        case 6: return .bytes(Data(try reader.readLengthPrefixedBytes(maximum: nexaPortableProgramLimit)))
+        case 7:
+            guard minimumRuntimeABI >= 6 else {
+                throw NexaPortableProgramDecodeError.unsupportedVersion
+            }
+            let typeID = try reader.readUInt32()
+            let count = try reader.readCount(maximum: 65_536)
+            guard count <= reader.remaining else {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            var fields: [Constant] = []
+            fields.reserveCapacity(count)
+            for _ in 0..<count {
+                fields.append(try readConstant(&reader, depth: depth + 1, minimumRuntimeABI: minimumRuntimeABI))
+            }
+            return .record(typeID: typeID, fields: fields)
+        case 8:
+            guard minimumRuntimeABI >= 6 else {
+                throw NexaPortableProgramDecodeError.unsupportedVersion
+            }
+            let typeID = try reader.readUInt32()
+            let variant = try reader.readUInt32()
+            switch try reader.readUInt8() {
+            case 0:
+                return .enumValue(typeID: typeID, variant: variant, payload: nil)
+            case 1:
+                let payload = try readConstant(&reader, depth: depth + 1, minimumRuntimeABI: minimumRuntimeABI)
+                return .enumValue(typeID: typeID, variant: variant, payload: payload)
+            default:
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        case 9:
+            guard minimumRuntimeABI >= 6 else {
+                throw NexaPortableProgramDecodeError.unsupportedVersion
+            }
+            let count = try reader.readCount(maximum: 65_536)
+            guard count <= reader.remaining else {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            var items: [Constant] = []
+            items.reserveCapacity(count)
+            for _ in 0..<count {
+                items.append(try readConstant(&reader, depth: depth + 1, minimumRuntimeABI: minimumRuntimeABI))
+            }
+            return .list(items)
+        default:
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
     }
 
     private static func decodeResourceKeys(_ data: Data?) throws -> [String: ResourceDescriptor] {
@@ -583,9 +686,12 @@ enum NexaPortableProgramDecoder {
         _ value: NexaPortableBindingValue,
         stateID: UInt32
     ) throws -> NexaPortableBindingValue {
+        // Bytes/composites surface as typed binding values; a template
+        // that tries to render one fails closed in `textValue` / count
+        // resolution at mount instead of the value being dropped here.
         switch value {
-        case .null, .bool, .i32, .i64, .f32, .f64, .utf8: return value
-        case .bytes: throw NexaPortableProgramDecodeError.invalidState(stateID)
+        case .null, .bool, .i32, .i64, .f32, .f64, .utf8, .bytes, .composite:
+            return value
         }
     }
 
@@ -599,7 +705,30 @@ enum NexaPortableProgramDecoder {
         case .i64(let value): return .i64(value)
         case .f64(let value): return .f64(value)
         case .string(let value): return .utf8(value)
-        case .bytes: throw NexaPortableProgramDecodeError.invalidState(stateID)
+        case .bytes(let value): return .bytes(value)
+        case .record, .enumValue, .list:
+            return .composite(try compositeValue(value))
+        }
+    }
+
+    private static func compositeValue(_ constant: Constant) throws -> NexaPortableCompositeValue {
+        switch constant {
+        case .bool(let value): return .bool(value)
+        case .i32(let value): return .i32(value)
+        case .i64(let value): return .i64(value)
+        case .f64(let value): return .f64(value)
+        case .string(let value): return .utf8(value)
+        case .bytes(let value): return .bytes(value)
+        case let .record(typeID, fields):
+            return .record(typeID: typeID, fields: try fields.map(compositeValue))
+        case let .enumValue(typeID, variant, payload):
+            return .enumValue(
+                typeID: typeID,
+                variant: variant,
+                payload: try payload.map(compositeValue)
+            )
+        case .list(let items):
+            return .list(try items.map(compositeValue))
         }
     }
 
@@ -871,6 +1000,10 @@ enum NexaPortableProgramDecoder {
             return String(value)
         case .bytes:
             throw NexaPortableProgramDecodeError.unsupportedProgramShape("byte values cannot render as Text")
+        case .record, .enumValue, .list:
+            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                "aggregate constants cannot render as Text"
+            )
         }
     }
 
@@ -889,6 +1022,10 @@ enum NexaPortableProgramDecoder {
         case .utf8(let value): return value
         case .bytes:
             throw NexaPortableProgramDecodeError.unsupportedProgramShape("byte values cannot render as Text")
+        case .composite:
+            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                "composite state cannot render as Text yet"
+            )
         }
     }
 
@@ -905,8 +1042,13 @@ private struct Reader {
         bytes = Array(data)
     }
 
+    var remaining: Int {
+        offset >= 0 && offset <= bytes.count ? bytes.count - offset : 0
+    }
+
     mutating func readBytes(count: Int) throws -> [UInt8] {
-        guard count >= 0, count <= bytes.count - offset else {
+        guard count >= 0, offset >= 0, offset <= bytes.count,
+              count <= bytes.count - offset else {
             throw NexaPortableProgramDecodeError.invalidPayload
         }
         let end = offset + count

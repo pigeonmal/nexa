@@ -16,6 +16,11 @@ struct NexaPortableMountedProgram {
     let stateRevision: UInt64
     let bindings: NexaPortableBindingStore
     let stateBindings: [UInt32: [NexaPortableBindingKey]]
+    /// Full five-level identities observing each canonical entry.
+    let stateIdentityBindings: [NexaPortableStateIdentity: [NexaPortableBindingKey]]
+    /// Complete decoded state (per-instance/composite included), mirrored
+    /// into `bindings.stateValues` for SwiftUI observation.
+    let stateValues: [NexaPortableStateValue]
 }
 
 struct NexaPortableRuntimeSessionState {
@@ -284,13 +289,16 @@ final class NexaPortableRuntimeSession: ObservableObject {
         case let .decoded(decoded):
             let bindings = runtime.makeBindingStore()
             bindings.replaceSnapshot(decoded.initialBindings)
+            bindings.replaceStateSnapshot(decoded.stateValues)
             state = NexaPortableRuntimeSessionState(
                 mountedProgram: NexaPortableMountedProgram(
                     app: decoded.app,
                     generation: decoded.generation,
                     stateRevision: decoded.stateRevision,
                     bindings: bindings,
-                    stateBindings: decoded.stateBindings
+                    stateBindings: decoded.stateBindings,
+                    stateIdentityBindings: decoded.stateIdentityBindings,
+                    stateValues: decoded.stateValues
                 ),
                 failure: nil
             )
@@ -348,12 +356,15 @@ final class NexaPortableRuntimeSession: ObservableObject {
 
         let candidateBindings = candidate.makeBindingStore()
         candidateBindings.replaceSnapshot(decoded.initialBindings)
+        candidateBindings.replaceStateSnapshot(decoded.stateValues)
         let candidateMount = NexaPortableMountedProgram(
             app: decoded.app,
             generation: decoded.generation,
             stateRevision: decoded.stateRevision,
             bindings: candidateBindings,
-            stateBindings: decoded.stateBindings
+            stateBindings: decoded.stateBindings,
+            stateIdentityBindings: decoded.stateIdentityBindings,
+            stateValues: decoded.stateValues
         )
 
         // Retain the previous runtime and model as the last-known-good until
@@ -416,12 +427,15 @@ final class NexaPortableRuntimeSession: ObservableObject {
 
         let restoredBindings = lastKnownGood.makeBindingStore()
         restoredBindings.replaceSnapshot(decoded.initialBindings)
+        restoredBindings.replaceStateSnapshot(decoded.stateValues)
         let restoredMount = NexaPortableMountedProgram(
             app: decoded.app,
             generation: decoded.generation,
             stateRevision: decoded.stateRevision,
             bindings: restoredBindings,
-            stateBindings: decoded.stateBindings
+            stateBindings: decoded.stateBindings,
+            stateIdentityBindings: decoded.stateIdentityBindings,
+            stateValues: decoded.stateValues
         )
         let candidateRuntime = runtime
         runtime = lastKnownGood
