@@ -13,6 +13,7 @@ ota_sources=(
   runtime/ios/updates/NexaUpdateResourceFrame.swift
   runtime/ios/updates/NexaOTAResourceInstaller.swift
   runtime/ios/updates/NexaUpdateStoreClient.swift
+  runtime/ios/portable/NexaPortableContentCatalogs.swift
 )
 
 # The Swift flag includes the OTA API in this wrapper; the Clang flag makes
@@ -52,6 +53,7 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   runtime/ios/updates/NexaUpdateStoreTypes.swift \
   runtime/ios/updates/NexaUpdateResourceFrame.swift \
   runtime/ios/updates/NexaOTAResourceInstaller.swift \
+  runtime/ios/portable/NexaPortableContentCatalogs.swift \
   runtime/ios/updates/tests/NexaUpdateResourceFrameHarness.swift \
   -o "$scratch/nexa-update-resource-frame-harness"
 "$scratch/nexa-update-resource-frame-harness"
@@ -114,6 +116,7 @@ portable_sources=(
   runtime/ios/bindings/NexaPortableBindingStore.swift
   runtime/ios/portable/NexaPortableProgramDecoder.swift
   runtime/ios/portable/NexaPortableNode.swift
+  runtime/ios/portable/NexaPortableContentCatalogs.swift
   runtime/ios/portable/NexaPortableNodeHost.swift
   runtime/ios/portable/NexaPortableRuntimeSession.swift
   runtime/ios/portable/NexaPortableFastList.swift

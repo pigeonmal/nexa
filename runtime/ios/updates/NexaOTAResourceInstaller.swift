@@ -344,6 +344,56 @@ struct NexaOTAContentCatalogSet: Sendable {
     func value(resourceID: String, key: String) -> String? {
         catalogsByID[resourceID]?.entries[key]
     }
+
+    /// Kind-scoped lookups across this artifact's catalogs only. Catalogs are
+    /// visited in sorted resource-id order and the first hit wins, so
+    /// resolution is deterministic regardless of dictionary order.
+    func stringValue(forKey key: String) -> String? {
+        for resourceID in resourceIDs {
+            guard let catalog = catalogsByID[resourceID], catalog.kind == .strings,
+                  let value = catalog.entries[key] else { continue }
+            return value
+        }
+        return nil
+    }
+
+    /// `catalog[key] ?? fallback` — the fallback is the compiled constant.
+    func localizedText(_ key: String, fallback: String) -> String {
+        stringValue(forKey: key) ?? fallback
+    }
+
+    func themeValue(forToken token: String) -> String? {
+        for resourceID in resourceIDs {
+            guard let catalog = catalogsByID[resourceID], catalog.kind == .theme,
+                  let value = catalog.entries[token] else { continue }
+            return value
+        }
+        return nil
+    }
+
+    func themeColor(forToken token: String) -> NexaPortableThemeColor? {
+        themeValue(forToken: token).flatMap(NexaPortableThemeColor.init(hexString:))
+    }
+}
+
+extension NexaOTAContentCatalogSet {
+    /// Bridge into the portable renderer's per-artifact resolver. Entries
+    /// merge first-wins in sorted resource-id order per kind; parsing already
+    /// happened at install/startup, so this is a dictionary copy, not a parse.
+    var portableResolver: NexaPortableContentCatalogResolver {
+        var strings: [String: String] = [:]
+        var theme: [String: String] = [:]
+        for resourceID in resourceIDs {
+            guard let catalog = catalog(for: resourceID) else { continue }
+            if catalog.kind == .strings {
+                for (key, value) in catalog.entries where strings[key] == nil { strings[key] = value }
+            } else if catalog.kind == .theme {
+                for (key, value) in catalog.entries where theme[key] == nil { theme[key] = value }
+            }
+        }
+        return NexaPortableContentCatalogResolver(
+            artifactDigest: artifactDigest, stringsByKey: strings, themeByToken: theme)
+    }
 }
 
 enum NexaOTAContentCatalogError: Error, Sendable, Equatable {

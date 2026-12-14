@@ -18,6 +18,7 @@ sources=(
   runtime/ios/bindings/NexaPortableBindingStore.swift
   runtime/ios/portable/NexaPortableProgramDecoder.swift
   runtime/ios/portable/NexaPortableNode.swift
+  runtime/ios/portable/NexaPortableContentCatalogs.swift
   runtime/ios/portable/NexaPortableNodeHost.swift
   runtime/ios/portable/NexaPortableRuntimeSession.swift
   runtime/ios/portable/NexaPortableFastList.swift
@@ -93,6 +94,7 @@ xcrun --sdk macosx swiftc -warnings-as-errors -emit-executable \
   runtime/ios/portable/NexaPortableRuntimeBootstrap.swift \
   runtime/ios/portable/NexaPortableProgramDecoder.swift \
   runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/portable/NexaPortableContentCatalogs.swift \
   runtime/ios/portable/NexaPortableNodeHost.swift \
   runtime/ios/portable/NexaPortableRuntimeSession.swift \
   runtime/ios/portable/NexaPortableFastList.swift \
@@ -116,6 +118,7 @@ xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
   runtime/ios/bindings/NexaPortableBindingStore.swift \
   runtime/ios/portable/NexaPortableProgramDecoder.swift \
   runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/portable/NexaPortableContentCatalogs.swift \
   runtime/ios/bindings/tests/NexaPortableProgramDecoderHarness.swift \
   -o "$module_dir/portable-decoder-harness"
 decoder_fixture_args=()
@@ -141,6 +144,7 @@ xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
   runtime/ios/bindings/NexaPortableBindingStore.swift \
   runtime/ios/portable/NexaPortableProgramDecoder.swift \
   runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/portable/NexaPortableContentCatalogs.swift \
   runtime/ios/bindings/tests/NexaPortableBindingStoreHarness.swift \
   -o "$module_dir/portable-binding-store-harness"
 "$module_dir/portable-binding-store-harness"
@@ -162,6 +166,7 @@ xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
   runtime/ios/portable/NexaPortableDevProgramReceiver.swift \
   runtime/ios/portable/NexaPortableProgramDecoder.swift \
   runtime/ios/portable/NexaPortableNode.swift \
+  runtime/ios/portable/NexaPortableContentCatalogs.swift \
   runtime/ios/portable/NexaPortableNodeHost.swift \
   runtime/ios/portable/NexaPortableRuntimeSession.swift \
   runtime/ios/portable/NexaPortableFastList.swift \

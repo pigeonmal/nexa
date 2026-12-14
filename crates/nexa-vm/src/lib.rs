@@ -210,6 +210,131 @@ impl VmState {
     }
 }
 
+/// Artifact-scoped content catalogs (translations / theme tokens) supplied by
+/// the host for exactly one selected OTA artifact.
+///
+/// Portable bytecode carries no localized-text marker: a static localized
+/// `Text` lowers to a plain string constant whose value is its own
+/// localization key. Hosts therefore resolve template constants through
+/// [`ContentCatalogs::localized_text`] at render time —
+/// `catalog["key"] ?? compiledConstant` — so a content-only update changes
+/// displayed strings without touching any bytecode function. With no catalog
+/// installed (the default), resolution returns the compiled constant
+/// unchanged and execution behavior is byte-identical.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContentCatalogs {
+    strings: BTreeMap<String, String>,
+    theme: BTreeMap<String, String>,
+}
+
+impl ContentCatalogs {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Build from pre-parsed catalog entries, enforcing the same bounded
+    /// caps the native catalog parsers enforce (8192 entries, 256-byte keys,
+    /// 4096-byte values per catalog kind). Oversized inputs fail closed
+    /// instead of being silently truncated.
+    pub fn try_new(
+        strings: BTreeMap<String, String>,
+        theme: BTreeMap<String, String>,
+    ) -> Result<Self, VmError> {
+        for entries in [&strings, &theme] {
+            if entries.len() > nexa_program::MAX_CONTENT_CATALOG_ENTRIES {
+                return Err(VmError::InvalidProgram(
+                    "content catalog entry limit exceeded".into(),
+                ));
+            }
+            for (key, value) in entries {
+                if key.is_empty() || key.len() > nexa_program::MAX_CONTENT_CATALOG_KEY_BYTES {
+                    return Err(VmError::InvalidProgram("content catalog key limit".into()));
+                }
+                if value.len() > nexa_program::MAX_CONTENT_CATALOG_VALUE_BYTES {
+                    return Err(VmError::InvalidProgram(
+                        "content catalog value limit".into(),
+                    ));
+                }
+            }
+        }
+        Ok(Self { strings, theme })
+    }
+
+    /// Resolve one static localized string: the catalog entry for `key`, or
+    /// the compiled `fallback` (the constant itself) when absent.
+    pub fn localized_text(&self, key: &str, fallback: &str) -> String {
+        self.strings
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// Raw string-catalog entry, when present.
+    pub fn string_entry(&self, key: &str) -> Option<&str> {
+        self.strings.get(key).map(String::as_str)
+    }
+
+    /// Raw theme-token value (for example `color.primary`), when present.
+    pub fn theme_token(&self, name: &str) -> Option<&str> {
+        self.theme.get(name).map(String::as_str)
+    }
+
+    /// Theme token value, or `fallback` when the token is absent.
+    pub fn theme_value(&self, name: &str, fallback: &str) -> String {
+        self.theme
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// Parse a theme token as a `#rrggbb` / `#rrggbbaa` color, returning
+    /// `(red, green, blue, alpha)` bytes. Absent tokens and malformed values
+    /// return `None` so callers apply their compiled/default color.
+    pub fn theme_color(&self, name: &str) -> Option<(u8, u8, u8, u8)> {
+        parse_theme_color(self.theme.get(name)?)
+    }
+
+    pub fn strings(&self) -> &BTreeMap<String, String> {
+        &self.strings
+    }
+
+    pub fn theme(&self) -> &BTreeMap<String, String> {
+        &self.theme
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty() && self.theme.is_empty()
+    }
+}
+
+/// Parse `#rrggbb` / `#rrggbbaa` hex color strings (the theme fixture
+/// convention). Anything else returns `None`.
+pub fn parse_theme_color(value: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let component = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
+    let red = component(0)?;
+    let green = component(2)?;
+    let blue = component(4)?;
+    let alpha = if hex.len() == 8 { component(6)? } else { 0xff };
+    Some((red, green, blue, alpha))
+}
+
+/// Resolve a localized string through an optional catalog set:
+/// `lookup(key) ?? inner value`. `None` (the default) is the identity.
+pub fn resolve_localized_text(
+    catalogs: Option<&ContentCatalogs>,
+    key: &str,
+    inner_value: &str,
+) -> String {
+    match catalogs {
+        Some(catalogs) => catalogs.localized_text(key, inner_value),
+        None => inner_value.to_owned(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VmLimits {
     pub max_steps: u64,
@@ -405,6 +530,9 @@ pub struct VerifiedProgram {
     /// `snapshot::VerifiedProgram::state_from_portable`).
     types: BTreeMap<u32, TypeKind>,
     limits: VmLimits,
+    /// Host-supplied content catalogs for this artifact only. Empty by
+    /// default; never consulted by bytecode execution.
+    content_catalogs: ContentCatalogs,
 }
 
 static NEXT_PROGRAM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -674,6 +802,7 @@ impl VerifiedProgram {
             required_state_ids,
             types,
             limits,
+            content_catalogs: ContentCatalogs::empty(),
         })
     }
 
@@ -689,6 +818,24 @@ impl VerifiedProgram {
         let verified = Self::verify(program, limits)?;
         verified.validate_capability_signatures(host)?;
         Ok(verified)
+    }
+
+    /// Attach the content catalogs of exactly this artifact. Hosts resolve
+    /// static localized template constants through
+    /// [`VerifiedProgram::localized_text`]; bytecode execution is unaffected.
+    pub fn with_content_catalogs(mut self, catalogs: ContentCatalogs) -> Self {
+        self.content_catalogs = catalogs;
+        self
+    }
+
+    pub fn content_catalogs(&self) -> &ContentCatalogs {
+        &self.content_catalogs
+    }
+
+    /// Resolve a static localized string constant for rendering:
+    /// catalog entry for `key`, else the compiled `fallback` constant.
+    pub fn localized_text(&self, key: &str, fallback: &str) -> String {
+        self.content_catalogs.localized_text(key, fallback)
     }
 
     /// Validate signatures for all sync and async capability instructions,
@@ -3072,5 +3219,112 @@ mod tests {
             ),
             Err(VmError::RegisterLimitExceeded(FunctionId(1)))
         ));
+    }
+
+    /// A function returning the static localized-text constant "hello":
+    /// execution is catalog-independent, render resolution overlays the
+    /// active artifact's catalog and falls back to the compiled constant.
+    #[test]
+    fn localized_text_resolves_through_catalog_with_compiled_fallback() {
+        let entry = FunctionBody {
+            id: FunctionId(1),
+            registers: vec![RegisterType::String],
+            instructions: vec![
+                Instruction::Const {
+                    dst: Register(0),
+                    value: 0,
+                },
+                Instruction::Return {
+                    value: Some(Register(0)),
+                },
+            ],
+        };
+        let base = || {
+            program(
+                vec![entry.clone()],
+                vec![Constant::String("hello".into())],
+                vec![],
+            )
+        };
+
+        // Default (no catalog): execution and resolution are the identity.
+        let vm = VerifiedProgram::verify(base(), VmLimits::default()).unwrap();
+        assert!(vm.content_catalogs().is_empty());
+        let mut state = VmState::new();
+        assert_eq!(
+            vm.execute(FunctionId(1), &[], &mut state, &mut NoCapabilities)
+                .unwrap(),
+            Some(Value::String("hello".into()))
+        );
+        assert_eq!(vm.localized_text("hello", "hello"), "hello");
+        assert_eq!(
+            resolve_localized_text(None, "hello", "hello"),
+            "hello".to_owned()
+        );
+
+        // Artifact catalog: key present -> catalog value; execution unchanged.
+        let catalogs = ContentCatalogs::try_new(
+            BTreeMap::from([("hello".to_owned(), "Bonjour".to_owned())]),
+            BTreeMap::from([("color.primary".to_owned(), "#112233".to_owned())]),
+        )
+        .unwrap();
+        let vm = VerifiedProgram::verify(base(), VmLimits::default())
+            .unwrap()
+            .with_content_catalogs(catalogs.clone());
+        let mut state = VmState::new();
+        assert_eq!(
+            vm.execute(FunctionId(1), &[], &mut state, &mut NoCapabilities)
+                .unwrap(),
+            Some(Value::String("hello".into())),
+            "bytecode execution ignores catalogs"
+        );
+        assert_eq!(vm.localized_text("hello", "hello"), "Bonjour");
+        // Key absent -> compiled constant fallback.
+        assert_eq!(vm.localized_text("goodbye", "goodbye"), "goodbye");
+        assert_eq!(
+            resolve_localized_text(Some(&catalogs), "goodbye", "goodbye"),
+            "goodbye".to_owned()
+        );
+
+        // Theme tokens: lookup, fallback, and #rrggbb(aa) parsing.
+        assert_eq!(catalogs.theme_token("color.primary"), Some("#112233"));
+        assert_eq!(catalogs.theme_value("color.missing", "#000000"), "#000000");
+        assert_eq!(
+            catalogs.theme_color("color.primary"),
+            Some((0x11, 0x22, 0x33, 0xff))
+        );
+        assert_eq!(catalogs.theme_color("color.missing"), None);
+        assert_eq!(
+            parse_theme_color("#11223380"),
+            Some((0x11, 0x22, 0x33, 0x80))
+        );
+        assert_eq!(parse_theme_color("#12345"), None);
+        assert_eq!(parse_theme_color("red"), None);
+        assert_eq!(parse_theme_color("#gggggg"), None);
+
+        // Per-artifact isolation: a second program's catalogs never leak
+        // into the first (and vice versa).
+        let other = ContentCatalogs::try_new(
+            BTreeMap::from([("hello".to_owned(), "Hola".to_owned())]),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let vm_other = VerifiedProgram::verify(base(), VmLimits::default())
+            .unwrap()
+            .with_content_catalogs(other);
+        assert_eq!(vm_other.localized_text("hello", "hello"), "Hola");
+        assert_eq!(vm.localized_text("hello", "hello"), "Bonjour");
+
+        // Bounded caps fail closed.
+        let oversized = BTreeMap::from([(
+            "k".repeat(nexa_program::MAX_CONTENT_CATALOG_KEY_BYTES + 1),
+            "v".to_owned(),
+        )]);
+        assert!(ContentCatalogs::try_new(oversized, BTreeMap::new()).is_err());
+        let oversized_value = BTreeMap::from([(
+            "hello".to_owned(),
+            "v".repeat(nexa_program::MAX_CONTENT_CATALOG_VALUE_BYTES + 1),
+        )]);
+        assert!(ContentCatalogs::try_new(oversized_value, BTreeMap::new()).is_err());
     }
 }

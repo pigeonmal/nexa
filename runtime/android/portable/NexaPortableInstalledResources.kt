@@ -249,9 +249,72 @@ internal class NexaPortableContentCatalogSet internal constructor(
     fun value(resourceIdentifier: String, key: String): String? =
         catalogsById[resourceIdentifier]?.entries?.get(key)
 
+    /** Kind-scoped lookups across this artifact's catalogs only, in sorted
+     *  resource-id order (first hit wins) for deterministic resolution. */
+    fun stringValue(key: String): String? {
+        for (identifier in identifiers.sorted()) {
+            val catalog = catalogsById[identifier] ?: continue
+            if (catalog.kind != NexaPortableContentKind.STRINGS) continue
+            catalog.entries[key]?.let { return it }
+        }
+        return null
+    }
+
+    /** `catalog[key] ?? fallback` — the fallback is the compiled constant. */
+    fun localizedText(key: String, fallback: String): String =
+        stringValue(key) ?: fallback
+
+    fun themeValue(token: String): String? {
+        for (identifier in identifiers.sorted()) {
+            val catalog = catalogsById[identifier] ?: continue
+            if (catalog.kind != NexaPortableContentKind.THEME) continue
+            catalog.entries[token]?.let { return it }
+        }
+        return null
+    }
+
+    fun themeToken(token: String, fallback: String): String =
+        themeValue(token) ?: fallback
+
+    fun themeColor(token: String): NexaPortableThemeColor? =
+        themeValue(token)?.let(NexaPortableThemeColor::parse)
+
     companion object {
         val Empty = NexaPortableContentCatalogSet("", emptyMap())
     }
+}
+
+/** One `#rrggbb` / `#rrggbbaa` theme color token value (0..255 components). */
+internal data class NexaPortableThemeColor(
+    val red: Int,
+    val green: Int,
+    val blue: Int,
+    val alpha: Int = 0xff,
+) {
+    /** Packed ARGB for Compose `Color(argb)`. */
+    val argb: Int get() = (alpha shl 24) or (red shl 16) or (green shl 8) or blue
+
+    companion object {
+        fun parse(value: String): NexaPortableThemeColor? {
+            if (!value.startsWith("#") || (value.length != 7 && value.length != 9)) return null
+            fun component(start: Int): Int? =
+                value.substring(start, start + 2).toIntOrNull(16)
+            val red = component(1) ?: return null
+            val green = component(3) ?: return null
+            val blue = component(5) ?: return null
+            val alpha = if (value.length == 9) component(7) ?: return null else 0xff
+            return NexaPortableThemeColor(red, green, blue, alpha)
+        }
+    }
+}
+
+/**
+ * Artifact-scoped string/theme catalogs for the selected startup artifact.
+ * `null` equivalent is [NexaPortableContentCatalogSet.Empty], which resolves
+ * every lookup to its compiled fallback.
+ */
+internal val LocalNexaPortableContentCatalogs = staticCompositionLocalOf {
+    NexaPortableContentCatalogSet.Empty
 }
 
 internal enum class NexaPortableContentCatalogError {

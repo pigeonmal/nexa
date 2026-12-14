@@ -200,6 +200,77 @@ class NexaPortableContentCatalogResolverTest {
     }
 
     @Test
+    fun resolvesStringsAndThemeThroughArtifactScopedSetWithFallback() {
+        val enBytes = """{"format":1,"kind":"strings","locale":"en","entries":{"hello":"Hello"}}""".encodeToByteArray()
+        val frBytes = """{"format":1,"kind":"strings","locale":"fr","entries":{"hello":"Bonjour"}}""".encodeToByteArray()
+        val themeBytes = """{"format":1,"kind":"theme","name":"default","tokens":{"color.primary":"#112233","color.placeholder":"#44556680"}}""".encodeToByteArray()
+        fun mixedSet(digestSeed: Int, strings: ByteArray) = validateNexaPortableContentCatalogs(
+            digest(digestSeed),
+            mapOf(
+                "resource-11" to descriptor(STRINGS_MEDIA, strings),
+                "resource-12" to descriptor(THEME_MEDIA, themeBytes),
+            ),
+            listOf(
+                NexaPortableResource("resource-11", strings),
+                NexaPortableResource("resource-12", themeBytes),
+            ),
+        )
+
+        val baseline = mixedSet(1, enBytes)
+        assertEquals("Hello", baseline?.stringValue("hello"))
+        assertEquals("Hello", baseline?.localizedText("hello", "hello"))
+        // Absent key -> compiled constant fallback; absent token -> fallback.
+        assertEquals("absent", baseline?.localizedText("absent", "absent"))
+        assertEquals("#112233", baseline?.themeValue("color.primary"))
+        assertEquals("#000000", baseline?.themeToken("color.missing", "#000000"))
+        assertEquals(
+            NexaPortableThemeColor(0x11, 0x22, 0x33),
+            baseline?.themeColor("color.primary"),
+        )
+        assertEquals(
+            NexaPortableThemeColor(0x44, 0x55, 0x66, 0x80),
+            baseline?.themeColor("color.placeholder"),
+        )
+        assertNull(baseline?.themeColor("color.missing"))
+        assertNull(NexaPortableThemeColor.parse("red"))
+        assertNull(NexaPortableThemeColor.parse("#12345"))
+        assertNull(NexaPortableThemeColor.parse("#gggggg"))
+
+        // Host seam: static Text constants resolve through the set; dynamic
+        // binding fallbacks are untouched, and the Empty set is the identity.
+        val bindings = NexaPortableBindingState()
+        assertEquals(
+            "Hello",
+            resolveText(NexaPortableText.Constant("hello"), bindings, contentCatalogs = baseline!!),
+        )
+        assertEquals(
+            "hello",
+            resolveText(NexaPortableText.Constant("hello"), bindings),
+        )
+        assertEquals(
+            "absent",
+            resolveText(NexaPortableText.Constant("absent"), bindings, contentCatalogs = baseline),
+        )
+
+        // Per-artifact isolation: candidate (fr) never leaks into baseline.
+        val candidate = mixedSet(2, frBytes)
+        assertEquals("Bonjour", candidate?.localizedText("hello", "hello"))
+        assertEquals("Hello", baseline.localizedText("hello", "hello"))
+
+        // Rejected candidate (bootstrap validation returns null) leaves the
+        // baseline/LKG resolver resolving its own catalog.
+        val badBytes = """{"format":1,"kind":"strings","locale":"en","entries":{"hello":}}""".encodeToByteArray()
+        assertNull(
+            validateNexaPortableContentCatalogs(
+                digest(3),
+                mapOf("resource-11" to descriptor(STRINGS_MEDIA, badBytes)),
+                listOf(NexaPortableResource("resource-11", badBytes)),
+            ),
+        )
+        assertEquals("Hello", baseline.localizedText("hello", "hello"))
+    }
+
+    @Test
     fun decodesSection7DescriptorsWithContentCap() {
         fun section(entries: List<Triple<UInt, String, ByteArray>>): ByteBuffer {
             val total = 4 + entries.sumOf { 4 + 4 + it.second.encodeToByteArray().size + 8 + 32 }

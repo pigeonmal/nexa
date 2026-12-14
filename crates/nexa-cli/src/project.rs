@@ -1508,6 +1508,10 @@ const IOS_PORTABLE_RUNTIME_FILES: &[(&str, &str)] = &[
         include_str!("../../../runtime/ios/portable/NexaPortableNode.swift"),
     ),
     (
+        "NexaPortableContentCatalogs.swift",
+        include_str!("../../../runtime/ios/portable/NexaPortableContentCatalogs.swift"),
+    ),
+    (
         "NexaPortableNodeHost.swift",
         include_str!("../../../runtime/ios/portable/NexaPortableNodeHost.swift"),
     ),

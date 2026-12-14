@@ -2,6 +2,10 @@
 //!
 //! The caller supplies an app-private directory. Every selected non-baseline
 //! artifact is re-read and re-verified before its program bytes are returned.
+//! Unreachable content-addressed artifacts under `artifacts/` are physically
+//! pruned by deterministic garbage collection at lifecycle transitions only
+//! (see [`InstallStore::collect_garbage`]); the healthy open/select path never
+//! scans the directory.
 
 use crate::{
     ActivationPolicy, BundleArtifact, HostPolicy, LiveActivationOutcome, LiveActivationTicket,
@@ -10,7 +14,7 @@ use crate::{
 };
 use nexa_program::PortableProgram;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -145,13 +149,17 @@ impl InstallStore {
             next_health_attempt: 1,
         };
         persist_record(&root, &record)?;
-        Ok(Self {
+        let mut store = Self {
             root,
             _lock: lock,
             trusted_keys,
             host,
             record,
-        })
+        };
+        // A previous aborted initialize may have left artifact bytes behind
+        // before its ledger was persisted; they are unreachable by definition.
+        let _ = store.collect_garbage();
+        Ok(store)
     }
 
     /// Reopen a store. An unresolved candidate launch is treated as a failed
@@ -192,6 +200,10 @@ impl InstallStore {
             next.candidate_policy = None;
             persist_record(&store.root, &next)?;
             store.record = next;
+            // The fallback ledger is already durable; now prune the rejected
+            // candidate. A healthy reopen takes no GC branch, so the measured
+            // cold-start path gains no directory scan.
+            let _ = store.collect_garbage();
         }
         Ok(store)
     }
@@ -267,6 +279,9 @@ impl InstallStore {
                     next.candidate_policy = None;
                     persist_record(&self.root, &next)?;
                     self.record = next;
+                    // Only this unverifiable-artifact fallback prunes; the
+                    // successful selection path above performs no GC work.
+                    let _ = self.collect_garbage();
                     let _ = error;
                 }
                 Err(error) => return Err(error),
@@ -301,6 +316,9 @@ impl InstallStore {
         next.candidate_policy = None;
         persist_record(&self.root, &next)?;
         self.record = next;
+        // Promotion replaced the previous last-known-good slot; its artifact
+        // (and any other orphan) is now unreachable and is pruned.
+        let _ = self.collect_garbage();
         Ok(outcome)
     }
 
@@ -313,6 +331,8 @@ impl InstallStore {
         }
         persist_record(&self.root, &next)?;
         self.record = next;
+        // The failed candidate/last-known-good is no longer referenced.
+        let _ = self.collect_garbage();
         Ok(outcome)
     }
 
@@ -325,6 +345,8 @@ impl InstallStore {
         }
         persist_record(&self.root, &next)?;
         self.record = next;
+        // The rolled-back candidate/last-known-good is no longer referenced.
+        let _ = self.collect_garbage();
         Ok(outcome)
     }
 
@@ -381,6 +403,39 @@ impl InstallStore {
             .candidate()
             .ok_or(UpdateError::Invalid("no OTA candidate is staged"))?;
         self.read_verified_program(candidate, false, false)
+    }
+
+    /// Physically prune every artifact under `artifacts/` that the ledger
+    /// does not reference, and return how many entries were removed.
+    ///
+    /// The reachable set is exactly the ledger's baseline digest, its
+    /// last-known-good digest when present, its candidate digest when
+    /// present (staged, active-pending-health, or bound to a prepared live
+    /// ticket — all three name the same candidate position), and the
+    /// pending-health artifact digest when present. Each is stored as
+    /// `artifacts/<lowercase-hex-sha256>.bin`; an entry is kept only on an
+    /// exact name match (a directory whose name is a reachable digest, with
+    /// or without `.bin`, is likewise never touched). Everything else in
+    /// `artifacts/` — abandoned candidates, a replaced last-known-good,
+    /// superseded bundles, interrupted atomic-write temp files, and unknown
+    /// planted files/directories — is unreachable and removed. Nothing
+    /// outside `artifacts/` is ever considered, so `install-state.json`,
+    /// `install.lock`, and the FFI layer's `tuf-metadata/` tree are safe.
+    ///
+    /// GC is deterministic (entries are visited in sorted order), idempotent
+    /// (a second run removes nothing), and best-effort: a failure to remove
+    /// one entry is ignored and retried next run, and an invalid ledger
+    /// record deletes nothing rather than guessing. It never rewrites the
+    /// ledger and never returns an error, so it cannot break startup. It
+    /// runs automatically after the ledger is persisted at the transitions
+    /// that abandon artifacts — healthy promotion, unresolved-candidate
+    /// fallback in `open` and in `select_for_startup`, `report_active_failure`,
+    /// and `rollback` — never on the healthy open/select path. Deletion is
+    /// crash-safe because it always follows the durable ledger transition:
+    /// interrupting it leaves unreachable entries for the next GC, and a
+    /// partially removed orphan directory remains unreachable by name.
+    pub fn collect_garbage(&mut self) -> usize {
+        collect_unreachable_artifacts(&self.root, &self.record)
     }
 
     fn read_verified_program(
@@ -591,6 +646,94 @@ fn read_artifact(root: &Path, digest: Sha256Digest) -> Result<Vec<u8>, UpdateErr
 fn artifact_path(root: &Path, digest: Sha256Digest) -> PathBuf {
     root.join("artifacts")
         .join(format!("{}.bin", encode_hex(&digest.0)))
+}
+
+/// Best-effort physical prune of unreachable entries under `artifacts/`.
+/// See [`InstallStore::collect_garbage`] for the reachable-set definition.
+fn collect_unreachable_artifacts(root: &Path, record: &StoreRecord) -> usize {
+    // When in doubt, delete nothing: an invalid record must never be used
+    // to decide what is reachable.
+    if validate_record(record).is_err() {
+        return 0;
+    }
+    let ledger = &record.ledger;
+    let mut reachable_digests = vec![ledger.baseline().digest];
+    if let Some(program) = ledger.last_known_good() {
+        reachable_digests.push(program.digest);
+    }
+    // Covers staged candidates and a live-prepared ticket's candidate alike:
+    // `prepared_live` always names this same candidate position.
+    if let Some(candidate) = ledger.candidate() {
+        reachable_digests.push(candidate.digest);
+    }
+    if let Some(attempt) = record.pending_health {
+        reachable_digests.push(attempt.artifact_digest);
+    }
+    let mut reachable_names: BTreeSet<String> = BTreeSet::new();
+    let mut reachable_hex: BTreeSet<String> = BTreeSet::new();
+    for digest in reachable_digests {
+        let hex = encode_hex(&digest.0);
+        reachable_names.insert(format!("{hex}.bin"));
+        reachable_hex.insert(hex);
+    }
+
+    let artifacts_dir = root.join("artifacts");
+    let Ok(entries) = fs::read_dir(&artifacts_dir) else {
+        return 0;
+    };
+    // Deterministic visit order regardless of filesystem enumeration order.
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+
+    let mut removed = 0usize;
+    for path in paths {
+        let Some(file_name) = path.file_name() else {
+            continue;
+        };
+        if file_name
+            .to_str()
+            .is_some_and(|name| reachable_names.contains(name))
+        {
+            continue;
+        }
+        // `symlink_metadata` does not follow links: a symlink is removed as
+        // a link (`remove_file`), never as its target.
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_dir()
+            && file_name.to_str().is_some_and(|name| {
+                let stem = name.strip_suffix(".bin").unwrap_or(name);
+                reachable_hex
+                    .iter()
+                    .any(|hex| hex.eq_ignore_ascii_case(stem))
+            })
+        {
+            // A directory named like a reachable artifact is never touched.
+            continue;
+        }
+        let result = if file_type.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        // Per-entry failures are ignored: the entry stays unreachable by
+        // name and a later GC run retries it. Reachable entries are
+        // separate directory entries and cannot be affected.
+        if result.is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        if let Ok(directory) = File::open(&artifacts_dir) {
+            let _ = directory.sync_all();
+        }
+    }
+    removed
 }
 
 fn atomic_write(destination: &Path, bytes: &[u8]) -> Result<(), UpdateError> {

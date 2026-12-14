@@ -1440,3 +1440,145 @@ app PortableContent {
         );
     }
 }
+
+/// Extract one `.nxb` section payload by kind using the wire section table
+/// (32-byte header; count at offset 12; 24-byte entries kind/flags/offset/length).
+fn nxb_section(encoded: &[u8], kind: u16) -> Vec<u8> {
+    let count = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
+    for index in 0..count {
+        let base = 32 + index * 24;
+        let entry_kind = u16::from_le_bytes(encoded[base..base + 2].try_into().unwrap());
+        if entry_kind == kind {
+            let offset =
+                u64::from_le_bytes(encoded[base + 4..base + 12].try_into().unwrap()) as usize;
+            let length =
+                u64::from_le_bytes(encoded[base + 12..base + 20].try_into().unwrap()) as usize;
+            return encoded[offset..offset + length].to_vec();
+        }
+    }
+    panic!("section kind {kind} not present");
+}
+
+#[test]
+fn content_only_delta_leaves_function_section_bytes_identical() {
+    // Static localized text: the template constant is the localization key
+    // and the compiled fallback, so catalogs resolve at render time with no
+    // bytecode involvement.
+    let source = r#"
+app PortableLocalized {
+    Text("hello")
+}
+"#;
+    let module = nexa_compiler::compile(source).expect("source lowers to typed Module");
+    let strings_v1 = br#"{"format":1,"kind":"strings","locale":"en","entries":{"hello":"Hello"}}"#;
+    let theme_v1 =
+        br##"{"format":1,"kind":"theme","name":"default","tokens":{"color.primary":"#000000"}}"##;
+    let make_catalog = |strings: &[u8], theme: &[u8], sha: u8| {
+        BTreeMap::from([
+            (
+                "en.strings.json".to_owned(),
+                PortableContentResource {
+                    kind: PortableContentKind::Strings,
+                    byte_length: strings.len() as u64,
+                    sha256: [sha; 32],
+                },
+            ),
+            (
+                "default.theme.json".to_owned(),
+                PortableContentResource {
+                    kind: PortableContentKind::Theme,
+                    byte_length: theme.len() as u64,
+                    sha256: [sha.wrapping_add(1); 32],
+                },
+            ),
+        ])
+    };
+    let baseline = lower_portable_with_declarations_and_all_resources(
+        &module,
+        &BTreeMap::new(),
+        &make_catalog(strings_v1, theme_v1, 0x11),
+    )
+    .expect("baseline catalog lowers")
+    .program;
+
+    // The static Text constant is the key "hello" (== fallback).
+    let text_constants: Vec<_> = baseline.templates[0]
+        .nodes
+        .iter()
+        .filter(|node| node.kind == BuiltinNodeKind::Text)
+        .filter_map(|node| node.arguments.first())
+        .collect();
+    assert!(
+        text_constants.iter().any(|argument| matches!(
+            argument,
+            TypedNodeValue::Constant(index)
+                if matches!(&baseline.types_and_constants.constants[*index as usize], nexa_bytecode::Constant::String(value) if value == "hello")
+        )),
+        "static localized text compiles to the key constant"
+    );
+
+    // Content-only candidate: changed catalog payloads (new lengths/digests).
+    let strings_v2 =
+        br#"{"format":1,"kind":"strings","locale":"fr","entries":{"hello":"Bonjour"}}"#;
+    let theme_v2 =
+        br##"{"format":1,"kind":"theme","name":"default","tokens":{"color.primary":"#112233"}}"##;
+    let candidate = lower_portable_with_declarations_and_all_resources(
+        &module,
+        &BTreeMap::new(),
+        &make_catalog(strings_v2, theme_v2, 0x55),
+    )
+    .expect("candidate catalog lowers")
+    .program;
+    assert_ne!(baseline.resources, candidate.resources);
+
+    let baseline_encoded = baseline.encode().expect("baseline encodes");
+    let candidate_encoded = candidate.encode().expect("candidate encodes");
+    assert_ne!(baseline_encoded, candidate_encoded);
+    // Function section (5) — and every non-resource/non-manifest section —
+    // is byte-identical; only section 7 (resources) and section 1 (manifest
+    // digests covering it) change.
+    for kind in [
+        nexa_program::SectionKind::TypesAndConstants,
+        nexa_program::SectionKind::StateSchema,
+        nexa_program::SectionKind::RenderTemplates,
+        nexa_program::SectionKind::Bytecode,
+        nexa_program::SectionKind::Capabilities,
+    ] {
+        assert_eq!(
+            nxb_section(&baseline_encoded, kind as u16),
+            nxb_section(&candidate_encoded, kind as u16),
+            "section {kind:?} must be identical for a content-only delta"
+        );
+    }
+    assert_ne!(
+        nxb_section(
+            &baseline_encoded,
+            nexa_program::SectionKind::Resources as u16
+        ),
+        nxb_section(
+            &candidate_encoded,
+            nexa_program::SectionKind::Resources as u16
+        ),
+        "resource descriptors carry the content delta"
+    );
+    assert_eq!(baseline.functions, candidate.functions);
+    assert_eq!(baseline.templates, candidate.templates);
+
+    // The decoded candidate still verifies and executes identically; string
+    // resolution happens host-side through the VM catalog seam.
+    let decoded = PortableProgram::decode(&candidate_encoded).expect("candidate verifies");
+    let vm =
+        VerifiedProgram::verify(decoded, VmLimits::default()).expect("candidate verifies in VM");
+    let catalogs = nexa_vm::ContentCatalogs::try_new(
+        BTreeMap::from([("hello".to_owned(), "Bonjour".to_owned())]),
+        BTreeMap::from([("color.primary".to_owned(), "#112233".to_owned())]),
+    )
+    .unwrap();
+    let vm = vm.with_content_catalogs(catalogs);
+    assert_eq!(vm.localized_text("hello", "hello"), "Bonjour");
+    assert_eq!(vm.localized_text("absent", "absent"), "absent");
+    assert_eq!(
+        vm.content_catalogs().theme_color("color.primary"),
+        Some((0x11, 0x22, 0x33, 0xff))
+    );
+}

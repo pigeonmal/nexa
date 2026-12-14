@@ -58,6 +58,7 @@ sources=(
   runtime/ios/portable/NexaPortableDevRuntimeRoot.swift
   runtime/ios/portable/NexaPortableProgramDecoder.swift
   runtime/ios/portable/NexaPortableNode.swift
+  runtime/ios/portable/NexaPortableContentCatalogs.swift
   runtime/ios/portable/NexaPortableNodeHost.swift
   runtime/ios/portable/NexaPortableRuntimeSession.swift
   runtime/ios/portable/NexaPortableFastList.swift

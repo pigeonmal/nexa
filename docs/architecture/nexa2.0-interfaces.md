@@ -593,8 +593,15 @@ bounded JSON catalogs — `application/x-nexa-strings+json` and
 duplicate-key-rejecting parsers (mirrored Rust/Swift/Kotlin) validated
 off-main at install/startup and exposed per selected artifact; a malformed
 candidate catalog rejects before activation and leaves the last-known-good
-set untouched. Template-level consumption of string/theme catalogs in
-rendering remains future work, as do remote publishing/rollout operations. The Android connected fixture additionally tests a
+set untouched. Static localized text resolves through the active artifact's
+strings catalog at render/eval time (`catalog[key] ?? compiledConstant` in
+`nexa-vm` and both native hosts; content-only deltas leave bytecode sections
+byte-identical), and theme tokens resolve through the same artifact-scoped
+resolver (exposed API on both platforms, applied at the image-placeholder
+color seam — portable templates carry no authored style arguments, so full
+template color roles await a future style argument). Interpolated/dynamic
+text localization and multi-catalog locale preference matching remain future
+work, as do remote publishing/rollout operations. The Android connected fixture additionally tests a
 test-only signed candidate, fallback, and safe Live preparation/commit/health;
 the iOS host harness in `scripts/check-ios-updates.sh` exercises the matching
 actor and runtime bootstrap flow.
@@ -613,11 +620,20 @@ Resource output is decoded and digest-checked at the ABI boundary. Generated
 OTA roots now install each selected artifact's NXRS set and scope image lookup
 to that artifact, so candidate fallback does not reuse another slot's resource
 set. The ABI 4 native consumer renders static packaged PNG, JPEG, and WebP
-images, and content catalogs are validated and exposed per artifact at
-install/startup. The deterministic cold-start gate (InstallStore select →
-Ed25519/SHA-256 verify of program and resources → ABI 6 verify → VM boot →
-first NXVS v2) measures a **10.01 ms** release median (min 8.99 / max 10.16)
-with a four-resource, ~272 KiB candidate, inside the 15 ms budget.
+images, and content catalogs are validated, exposed per artifact at
+install/startup, and consumed at template level for static localized text
+and theme-token lookup (above). `InstallStore` physically garbage-collects
+unreachable artifacts: the reachable set is exactly the ledger-referenced
+digests (baseline, last-known-good, candidate/live-prepared), and pruning
+runs only after ledger-persisted transitions (confirm-healthy promotion,
+fallback on open/select, rollback, report-active-failure, initialize) —
+never on healthy open/select paths, idempotently and fail-closed when the
+ledger does not validate. The deterministic cold-start gate (InstallStore
+select → Ed25519/SHA-256 verify of program and resources → ABI 6 verify →
+VM boot → first NXVS v2, with strings/theme catalogs resolved in the timed
+path) measures an **8.2 ms** release median in the lead re-run (9.2–10.4 ms
+across runs) with a descriptor-backed ~272 KiB-image candidate, inside the
+15 ms budget.
 
 `NexaUpdateStoreConfigV1` is a `struct_size`/`version=1` record containing the
 UTF-8 app-private directory, embedded baseline `.nxb`, nonzero baseline release

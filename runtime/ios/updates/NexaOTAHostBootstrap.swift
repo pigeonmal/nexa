@@ -105,31 +105,35 @@ enum NexaOTAHostBootstrap {
         return .recoveryFailed(.invalidSelection)
     }
 
+    nonisolated static func validatedCatalogSet(
+        artifactDigest: Data,
+        descriptors: [String: NexaOTAContentCatalogDescriptor],
+        resources: [NexaUpdateResource]
+    ) -> NexaOTAContentCatalogSet? {
+        var byID: [String: NexaUpdateResource] = [:]
+        for resource in resources {
+            guard byID[resource.id] == nil else { return nil }
+            byID[resource.id] = resource
+        }
+        guard Set(byID.keys) == Set(descriptors.keys) else { return nil }
+        for (identifier, descriptor) in descriptors {
+            guard let resource = byID[identifier],
+                  UInt64(resource.data.count) == descriptor.byteLength,
+                  Data(SHA256.hash(data: resource.data)) == descriptor.sha256 else {
+                return nil
+            }
+        }
+        return try? NexaOTAContentCatalogValidator.validatedCatalogs(
+            artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
+    }
+
     nonisolated static func resourcesMatchDescriptorsAndCatalogs(
         artifactDigest: Data,
         descriptors: [String: NexaOTAContentCatalogDescriptor],
         resources: [NexaUpdateResource]
     ) -> Bool {
-        var byID: [String: NexaUpdateResource] = [:]
-        for resource in resources {
-            guard byID[resource.id] == nil else { return false }
-            byID[resource.id] = resource
-        }
-        guard Set(byID.keys) == Set(descriptors.keys) else { return false }
-        for (identifier, descriptor) in descriptors {
-            guard let resource = byID[identifier],
-                  UInt64(resource.data.count) == descriptor.byteLength,
-                  Data(SHA256.hash(data: resource.data)) == descriptor.sha256 else {
-                return false
-            }
-        }
-        do {
-            _ = try NexaOTAContentCatalogValidator.validatedCatalogs(
-                artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
-            return true
-        } catch {
-            return false
-        }
+        validatedCatalogSet(
+            artifactDigest: artifactDigest, descriptors: descriptors, resources: resources) != nil
     }
 
     private static func mountSelected(
@@ -157,13 +161,17 @@ enum NexaOTAHostBootstrap {
                 }
             let resources = artifact.resources
             let artifactDigest = selection.artifactDigest
-            let validated = await Task.detached(priority: .utility) {
-                Self.resourcesMatchDescriptorsAndCatalogs(
+            let catalogSet = await Task.detached(priority: .utility) {
+                Self.validatedCatalogSet(
                     artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
             }.value
-            guard validated else {
+            guard let catalogSet else {
                 return .failed(.invalidProgram)
             }
+            // Attach this artifact's parsed catalogs to its session only;
+            // a rejected candidate drops its session (and resolver) here,
+            // leaving the last-known-good session's catalogs untouched.
+            session.contentCatalogResolver = catalogSet.portableResolver
             guard await mount(session, selection, artifact.resources) else {
                 // The failed session is released when this helper returns,
                 // before the durable recovery ledger is advanced.

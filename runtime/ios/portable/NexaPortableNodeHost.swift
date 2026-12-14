@@ -14,6 +14,20 @@ extension EnvironmentValues {
     }
 }
 
+private struct NexaPortableContentCatalogsEnvironmentKey: EnvironmentKey {
+    static let defaultValue: NexaPortableContentCatalogResolver? = nil
+}
+
+extension EnvironmentValues {
+    /// Artifact-scoped string/theme catalogs installed by the OTA startup
+    /// transaction. `nil` (embedded baseline / non-OTA hosts) renders the
+    /// compiled constants exactly as authored.
+    var nexaPortableContentCatalogs: NexaPortableContentCatalogResolver? {
+        get { self[NexaPortableContentCatalogsEnvironmentKey.self] }
+        set { self[NexaPortableContentCatalogsEnvironmentKey.self] = newValue }
+    }
+}
+
 struct NexaPortableNodeHost: View {
     let node: NexaPortableNode
     @ObservedObject var bindings: NexaPortableBindingStore
@@ -22,6 +36,7 @@ struct NexaPortableNodeHost: View {
     /// resolution; `nil` outside rows (canonical resolution).
     var rowIndex: Int? = nil
     @Environment(\.nexaPortableResourceResolver) private var resourceResolver
+    @Environment(\.nexaPortableContentCatalogs) private var contentCatalogs
 
     @ViewBuilder
     var body: some View {
@@ -47,7 +62,14 @@ struct NexaPortableNodeHost: View {
                     sha256: sha256
                 ),
                 fill: fill,
-                accessibilityDescription: accessibilityDescription
+                accessibilityDescription: accessibilityDescription,
+                // Portable templates carry no color arguments (styled nodes
+                // are rejected at lowering), so theming applies at this
+                // native-default seam: catalog `color.placeholder` token,
+                // else the historical placeholder fill.
+                placeholderColor: contentCatalogs?
+                    .themeColor(forToken: "color.placeholder")
+                    .map(nexaPortableSwiftUIColor)
             )
         case let .column(_, spacing, children):
             NexaPortableNativePrimitives.column(spacing: spacing) {
@@ -131,7 +153,10 @@ struct NexaPortableNodeHost: View {
 
     private func text(for source: NexaPortableText) -> String {
         switch source {
-        case let .constant(value): return value
+        case let .constant(value):
+            // Static text constants are their own localization keys; the
+            // active artifact's string catalog overlays the compiled value.
+            return contentCatalogs?.localizedText(value, fallback: value) ?? value
         case let .extraction(extractionSource, fallback):
             guard let value = bindings.extractedValue(
                 for: extractionSource,
@@ -231,9 +256,20 @@ private struct NexaPortableStateBoxReader<Content: View>: View {
     }
 }
 
+private func nexaPortableSwiftUIColor(_ color: NexaPortableThemeColor) -> Color {
+    Color(
+        .sRGB,
+        red: Double(color.red) / 255.0,
+        green: Double(color.green) / 255.0,
+        blue: Double(color.blue) / 255.0,
+        opacity: Double(color.alpha) / 255.0
+    )
+}
+
 private struct NexaPortableImageHost: View {    let resourceURL: URL?
     let fill: Bool
     let accessibilityDescription: String
+    var placeholderColor: Color? = nil
 
     #if canImport(UIKit)
     private var decodedImage: UIImage? {
@@ -257,13 +293,13 @@ private struct NexaPortableImageHost: View {    let resourceURL: URL?
                 .accessibilityHidden(accessibilityDescription.isEmpty)
         } else {
             Rectangle()
-                .fill(Color.secondary.opacity(0.12))
+                .fill(placeholderColor ?? Color.secondary.opacity(0.12))
                 .accessibilityLabel(accessibilityDescription)
                 .accessibilityHidden(accessibilityDescription.isEmpty)
         }
         #else
         Rectangle()
-            .fill(Color.secondary.opacity(0.12))
+            .fill(placeholderColor ?? Color.secondary.opacity(0.12))
             .accessibilityLabel(accessibilityDescription)
             .accessibilityHidden(accessibilityDescription.isEmpty)
         #endif

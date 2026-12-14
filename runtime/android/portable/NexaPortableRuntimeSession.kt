@@ -86,6 +86,16 @@ internal class NexaPortableRuntimeSession private constructor(
     var resourceDescriptors by mutableStateOf(decoded.resourceDescriptors)
         private set
 
+    /**
+     * String/theme catalogs parsed for exactly this session's selected
+     * artifact by the OTA startup transaction (on IO at startup). Set before
+     * the [NexaPortableStartupSession] is returned; a rejected candidate's
+     * session is closed with its catalogs, so candidate entries never render
+     * through the last-known-good/baseline session. Empty renders compiled
+     * constants unchanged.
+     */
+    var contentCatalogs by mutableStateOf(NexaPortableContentCatalogSet.Empty)
+
     var stateBindings by mutableStateOf(decoded.stateBindings)
         private set
 
@@ -769,7 +779,11 @@ internal fun NexaPortableRuntimeHost(
     }
     // Keep the selected artifact's verified set in scope for every ImageNode;
     // the composition-local Empty value is only for non-OTA/test callers.
-    CompositionLocalProvider(LocalNexaPortableResources provides resources) {
+    // The same artifact's parsed catalogs scope string/theme resolution.
+    CompositionLocalProvider(
+        LocalNexaPortableResources provides resources,
+        LocalNexaPortableContentCatalogs provides session.contentCatalogs,
+    ) {
         NexaPortableAppHost(
             program = session.program,
             bindings = session.bindingState,

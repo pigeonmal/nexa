@@ -1,5 +1,6 @@
 package dev.nexa.runtime.portable
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.Image
 import androidx.compose.material3.Text
@@ -36,9 +37,12 @@ internal fun NexaPortableNodeHost(
     navigate: (Long) -> Unit,
     rowIndex: Int? = null,
 ) {
+    val contentCatalogs = LocalNexaPortableContentCatalogs.current
     when (node) {
         is NexaPortableNode.TextNode -> {
-            NexaPortableNativePrimitives.text(resolveText(node.value, bindings, rowIndex))
+            NexaPortableNativePrimitives.text(
+                resolveText(node.value, bindings, rowIndex, contentCatalogs),
+            )
         }
         is NexaPortableNode.ColumnNode -> {
             NexaPortableNativePrimitives.column(node.spacing) {
@@ -74,9 +78,16 @@ internal fun NexaPortableNodeHost(
                     resources.file(node.resourceIdentifier)?.let(::decodePortableImage)
                 }
             }.value
-            val placeholderModifier = Modifier.semantics {
-                contentDescription = node.accessibilityDescription
-            }
+            // Portable templates carry no color arguments (styled nodes are
+            // rejected at lowering), so theming applies at this native-default
+            // seam: catalog `color.placeholder` token, else transparent as before.
+            val placeholderColor = contentCatalogs.themeColor("color.placeholder")
+                ?.let { androidx.compose.ui.graphics.Color(it.argb) }
+            val placeholderModifier = Modifier
+                .semantics {
+                    contentDescription = node.accessibilityDescription
+                }
+                .then(if (placeholderColor != null) Modifier.background(placeholderColor) else Modifier)
             if (image == null) {
                 // Missing and malformed resources mount as an accessible empty surface.
                 Box(placeholderModifier)
@@ -93,12 +104,16 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.ButtonNode -> {
-            NexaPortableNativePrimitives.button(resolveText(node.title, bindings, rowIndex)) {
+            NexaPortableNativePrimitives.button(
+                resolveText(node.title, bindings, rowIndex, contentCatalogs),
+            ) {
                 dispatch(node.functionId, 0uL, node.id.toULong())
             }
         }
         is NexaPortableNode.NavigateNode -> {
-            NexaPortableNativePrimitives.button(resolveText(node.title, bindings, rowIndex)) { navigate(node.destination) }
+            NexaPortableNativePrimitives.button(
+                resolveText(node.title, bindings, rowIndex, contentCatalogs),
+            ) { navigate(node.destination) }
         }
         is NexaPortableNode.VirtualizedCountNode -> {
             NexaPortableFastList(node.count, node.rowTemplate, bindings, dispatch, navigate, rowIndex)
@@ -175,7 +190,14 @@ internal fun NexaPortableAppHost(
                     }
                 }
                 androidx.compose.material3.Scaffold(
-                    topBar = { androidx.compose.material3.TopAppBar(title = { Text(screen.title) }) },
+                    topBar = {
+                        androidx.compose.material3.TopAppBar(title = {
+                            Text(
+                                LocalNexaPortableContentCatalogs.current
+                                    .localizedText(screen.title, screen.title),
+                            )
+                        })
+                    },
                 ) {
                     Box(modifier = Modifier.padding(it)) {
                         NexaPortableNodeHost(
@@ -197,12 +219,15 @@ internal fun NexaPortableAppHost(
     }
 }
 
-private fun resolveText(
+internal fun resolveText(
     source: NexaPortableText,
     bindings: NexaPortableBindingState,
     rowIndex: Int? = null,
+    contentCatalogs: NexaPortableContentCatalogSet = NexaPortableContentCatalogSet.Empty,
 ): String = when (source) {
-    is NexaPortableText.Constant -> source.value
+    // Static text constants are their own localization keys; the active
+    // artifact's string catalog overlays the compiled value.
+    is NexaPortableText.Constant -> contentCatalogs.localizedText(source.value, source.value)
     is NexaPortableText.Extraction -> when (
         val value = bindings.extractedValue(source.source, rowIndex)
     ) {

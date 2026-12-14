@@ -152,6 +152,10 @@ internal object NexaPortableAppBootstrap {
                             return it
                         }
                     } else {
+                        // Scope this artifact's parsed catalogs to its session
+                        // before install/mount; a later rejection closes the
+                        // session with them, leaving LKG catalogs intact.
+                        result.session.contentCatalogs = contentCatalogs
                         val installed = withContext(Dispatchers.IO) {
                             NexaPortableResourceInstaller.install(
                                 root = resourceDirectory,

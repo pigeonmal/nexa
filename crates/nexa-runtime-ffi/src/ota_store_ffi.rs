@@ -1237,6 +1237,16 @@ mod tests {
         key: &ed25519_dalek::SigningKey,
         activation: ActivationPolicy,
     ) -> Vec<u8> {
+        signed_bundle_with(program, key, activation, 2, BTreeMap::new())
+    }
+
+    fn signed_bundle_with(
+        program: &[u8],
+        key: &ed25519_dalek::SigningKey,
+        activation: ActivationPolicy,
+        release_sequence: u64,
+        resources: BTreeMap<String, Vec<u8>>,
+    ) -> Vec<u8> {
         let decoded = PortableProgram::decode(program).expect("baseline program decodes");
         let sections = decoded
             .manifest
@@ -1260,21 +1270,28 @@ mod tests {
                 bytecode_major: nexa_program::FORMAT_MAJOR,
                 bytecode_minor: nexa_program::FORMAT_MINOR,
             },
-            release_sequence: 2,
+            release_sequence,
             activation,
             program: nexa_updates::ArtifactDigest {
                 size: program.len() as u64,
                 sha256: nexa_updates::Sha256Digest::of(program),
             },
             sections,
-            resources: Vec::new(),
+            resources: resources
+                .iter()
+                .map(|(id, bytes)| nexa_updates::ResourceDigest {
+                    id: id.clone(),
+                    size: bytes.len() as u64,
+                    sha256: nexa_updates::Sha256Digest::of(bytes),
+                })
+                .collect(),
             required_capabilities: Vec::new(),
         };
         nexa_updates::BundleArtifact {
             signed_manifest: nexa_updates::sign_bundle_manifest("test-key", manifest, key)
                 .expect("bundle manifest signs"),
             program_bytes: program.to_vec(),
-            resources: BTreeMap::new(),
+            resources,
         }
         .encode()
         .expect("signed bundle encodes")
@@ -1774,6 +1791,199 @@ mod tests {
         );
         assert_eq!(selection.slot, 1);
         assert_eq!(selection.release_sequence, 1);
+        unsafe { nexa_update_store_destroy_v1(store) };
+    }
+
+    fn gc_artifact_path(
+        root: &std::path::Path,
+        digest: nexa_updates::Sha256Digest,
+    ) -> std::path::PathBuf {
+        let hex: String = digest.0.iter().map(|byte| format!("{byte:02x}")).collect();
+        root.join("artifacts").join(format!("{hex}.bin"))
+    }
+
+    fn gc_artifacts_bytes(root: &std::path::Path) -> u64 {
+        fn walk(path: &std::path::Path) -> u64 {
+            let metadata = std::fs::symlink_metadata(path).expect("measurement path exists");
+            if metadata.file_type().is_dir() {
+                std::fs::read_dir(path)
+                    .expect("measurement dir readable")
+                    .map(|entry| walk(&entry.expect("measurement entry").path()))
+                    .sum()
+            } else {
+                metadata.len()
+            }
+        }
+        walk(&root.join("artifacts"))
+    }
+
+    /// Physical GC through the C ABI only: stage/select/confirm/reopen via
+    /// `nexa_update_store_*_v1`, with on-disk assertions on `artifacts/`.
+    /// No GC-specific export exists; internal InstallStore collection runs
+    /// at the same lifecycle transitions as the Rust API.
+    #[test]
+    fn garbage_collection_through_c_abi_prunes_abandoned_candidates() {
+        let directory = TempDir::new("nexa-ota-ffi-gc");
+        let root = directory.path().to_path_buf();
+        let directory_bytes = root.to_str().expect("UTF-8 temp path").as_bytes();
+        let program = baseline();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let trusted_key = NexaTrustedBundleKeyV1 {
+            key_id: byte_slice(b"test-key"),
+            public_key: *signing_key.verifying_key().as_bytes(),
+            valid_from_sequence: 1,
+            revoked_at_sequence: 0,
+            has_revoked_at: 0,
+            reserved: [0; 7],
+        };
+        let mut config = config(directory_bytes, &program);
+        config.trusted_keys = &trusted_key;
+        config.trusted_key_count = 1;
+
+        let baseline_path = gc_artifact_path(&root, nexa_updates::Sha256Digest::of(&program));
+        let open_store = |config: &NexaUpdateStoreConfigV1| {
+            let mut store = ptr::null_mut();
+            assert_eq!(
+                unsafe { nexa_update_store_open_v1(config, &mut store) },
+                NexaUpdateStatusV1::Ok
+            );
+            assert!(!store.is_null());
+            store
+        };
+        let stage = |store: *mut NexaUpdateStore, bundle: &[u8]| {
+            let mut sequence = 0u64;
+            assert_eq!(
+                unsafe {
+                    nexa_update_store_stage_bundle_v1(
+                        store,
+                        bundle.as_ptr(),
+                        bundle.len() as u32,
+                        &mut sequence,
+                    )
+                },
+                NexaUpdateStatusV1::Ok
+            );
+            sequence
+        };
+        let select = |store: *mut NexaUpdateStore| {
+            let mut selection = NexaUpdateSelectionV1::default();
+            assert_eq!(
+                unsafe { nexa_update_store_select_startup_v1(store, &mut selection) },
+                NexaUpdateStatusV1::Ok
+            );
+            selection
+        };
+
+        let mut store = open_store(&config);
+        assert!(baseline_path.is_file(), "baseline artifact stored");
+
+        // Promotion via confirm_healthy: the promoted artifact and baseline
+        // survive; a planted orphan directory is physically pruned.
+        let bundle2 = signed_bundle_with(
+            &program,
+            &signing_key,
+            ActivationPolicy::NextLaunch,
+            2,
+            BTreeMap::from([("assets/a.bin".to_owned(), vec![0xA2; 4096])]),
+        );
+        let path2 = gc_artifact_path(&root, nexa_updates::Sha256Digest::of(&bundle2));
+        assert_eq!(stage(store, &bundle2), 2);
+        assert!(path2.is_file(), "staged candidate stored");
+        let selection = select(store);
+        assert_eq!(selection.slot, 3);
+        assert_ne!(selection.health_token, 0);
+        let orphan_dir = root.join("artifacts/planted-orphan-dir");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("inner.bin"), vec![0xEE; 1024]).unwrap();
+        assert_eq!(
+            unsafe { nexa_update_store_confirm_healthy_v1(store, selection.health_token) },
+            NexaUpdateStatusV1::Ok
+        );
+        assert!(
+            !orphan_dir.exists(),
+            "confirm_healthy GC prunes planted orphans"
+        );
+        assert!(path2.is_file(), "promoted LKG artifact retained");
+        assert!(baseline_path.is_file());
+
+        // Second promotion replaces seq2 as LKG: its file is reclaimed and
+        // the artifact area shrinks by exactly its length.
+        let bundle3 = signed_bundle_with(
+            &program,
+            &signing_key,
+            ActivationPolicy::NextLaunch,
+            3,
+            BTreeMap::from([("assets/a.bin".to_owned(), vec![0xA3; 4096])]),
+        );
+        let path3 = gc_artifact_path(&root, nexa_updates::Sha256Digest::of(&bundle3));
+        assert_eq!(stage(store, &bundle3), 3);
+        let selection3 = select(store);
+        assert_eq!(selection3.slot, 3);
+        let bytes_before = gc_artifacts_bytes(&root);
+        let len2 = std::fs::metadata(&path2).unwrap().len();
+        assert_eq!(
+            unsafe { nexa_update_store_confirm_healthy_v1(store, selection3.health_token) },
+            NexaUpdateStatusV1::Ok
+        );
+        assert!(!path2.exists(), "replaced LKG artifact pruned on promotion");
+        assert!(path3.is_file(), "new LKG artifact retained");
+        assert!(baseline_path.is_file());
+        assert_eq!(bytes_before - gc_artifacts_bytes(&root), len2);
+
+        // Unresolved candidate: select, destroy without confirming, reopen.
+        // The reopen fallback must physically prune the candidate artifact.
+        let bundle4 = signed_bundle_with(
+            &program,
+            &signing_key,
+            ActivationPolicy::NextLaunch,
+            4,
+            BTreeMap::from([("assets/a.bin".to_owned(), vec![0xA4; 4096])]),
+        );
+        let path4 = gc_artifact_path(&root, nexa_updates::Sha256Digest::of(&bundle4));
+        assert_eq!(stage(store, &bundle4), 4);
+        let selection4 = select(store);
+        assert_eq!(selection4.slot, 3);
+        assert!(path4.is_file());
+        unsafe { nexa_update_store_destroy_v1(store) };
+
+        store = open_store(&config);
+        assert!(!path4.exists(), "reopen fallback prunes rejected candidate");
+        assert!(path3.is_file(), "LKG retained after fallback");
+        assert!(baseline_path.is_file(), "baseline retained after fallback");
+        let fallback = select(store);
+        assert_eq!(fallback.slot, 2, "fallback selects last-known-good");
+        assert_eq!(fallback.release_sequence, 3);
+
+        // Rollback of a staged candidate prunes its artifact via the ABI.
+        assert_eq!(stage(store, &bundle4), 4);
+        assert!(path4.is_file(), "re-staged candidate stored again");
+        assert_eq!(
+            unsafe { nexa_update_store_rollback_v1(store) },
+            NexaUpdateStatusV1::Ok
+        );
+        assert!(!path4.exists(), "rollback prunes abandoned candidate");
+        assert!(path3.is_file());
+        assert!(baseline_path.is_file());
+
+        // report_active_failure of an active candidate prunes it as well.
+        assert_eq!(stage(store, &bundle4), 4);
+        let selection4 = select(store);
+        assert_eq!(selection4.slot, 3);
+        assert!(path4.is_file());
+        assert_eq!(
+            unsafe { nexa_update_store_report_active_failure_v1(store) },
+            NexaUpdateStatusV1::Ok
+        );
+        assert!(
+            !path4.exists(),
+            "report_active_failure prunes failed candidate"
+        );
+        assert!(path3.is_file(), "LKG retained after failure report");
+        assert!(baseline_path.is_file());
+        let fallback = select(store);
+        assert_eq!(fallback.slot, 2);
+        assert_eq!(fallback.release_sequence, 3);
+
         unsafe { nexa_update_store_destroy_v1(store) };
     }
 

@@ -69,6 +69,14 @@ final class NexaPortableRuntimeSession: ObservableObject {
     /// Production hosts leave this nil.
     var mountPreparation: ((NexaPortableMountedProgram) throws -> Void)?
 
+    /// String/theme catalogs parsed for exactly this session's selected
+    /// artifact by the OTA startup transaction (off-main at install/startup).
+    /// Set before the host mount callback; a rejected candidate's session is
+    /// discarded with its resolver, so candidate catalogs never render
+    /// through the last-known-good/baseline session. `nil` renders compiled
+    /// constants unchanged.
+    var contentCatalogResolver: NexaPortableContentCatalogResolver?
+
     var hasPendingLiveActivation: Bool { pendingLiveActivation != nil }
 
     init(runtime: NexaPortableRuntime) {
@@ -560,6 +568,7 @@ struct NexaPortableRuntimeHost: View {
                     )
                 }
             )
+            .environment(\.nexaPortableContentCatalogs, session.contentCatalogResolver)
             .onAppear { onMounted?() }
         } else {
             NexaPortableNativePrimitives.text("Portable app unavailable.")

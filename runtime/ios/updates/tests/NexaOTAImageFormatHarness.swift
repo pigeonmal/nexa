@@ -113,6 +113,78 @@ struct NexaOTAImageFormatHarness {
             throw HarnessError.baselineMutated
         }
 
+        // Resolver-level string/theme lookup through the portable bridge:
+        // catalog overlays the compiled constant, absent keys fall back, and
+        // candidate/baseline resolvers stay isolated per artifact.
+        let themeMedia = "application/x-nexa-theme+json"
+        let themeJSON = Data(##"{"format":1,"kind":"theme","name":"default","tokens":{"color.primary":"#112233","color.placeholder":"#44556680"}}"##.utf8)
+        let mixedDescriptors: [String: NexaOTAContentCatalogDescriptor] = [
+            "resource-11": descriptor(stringsMedia, enJSON),
+            "resource-12": descriptor(themeMedia, themeJSON),
+        ]
+        let baselineMixed = try NexaOTAContentCatalogValidator.validatedCatalogs(
+            artifactDigest: Data(repeating: 1, count: 32),
+            descriptors: mixedDescriptors,
+            resources: [
+                NexaUpdateResource(id: "resource-11", data: enJSON),
+                NexaUpdateResource(id: "resource-12", data: themeJSON),
+            ])
+        guard baselineMixed.localizedText("hello", fallback: "hello") == "Hello",
+              baselineMixed.localizedText("absent", fallback: "absent") == "absent",
+              baselineMixed.stringValue(forKey: "hello") == "Hello",
+              baselineMixed.themeValue(forToken: "color.primary") == "#112233",
+              baselineMixed.themeColor(forToken: "color.primary")
+                == NexaPortableThemeColor(red: 0x11, green: 0x22, blue: 0x33),
+              baselineMixed.themeColor(forToken: "color.placeholder")
+                == NexaPortableThemeColor(red: 0x44, green: 0x55, blue: 0x66, alpha: 0x80),
+              baselineMixed.themeColor(forToken: "color.missing") == nil else {
+            throw HarnessError.catalogResolver
+        }
+        let baselineResolver = baselineMixed.portableResolver
+        guard baselineResolver.localizedText("hello", fallback: "hello") == "Hello",
+              baselineResolver.localizedText("absent", fallback: "absent") == "absent",
+              baselineResolver.themeColor(forToken: "color.primary", fallback: NexaPortableThemeColor(red: 0, green: 0, blue: 0))
+                == NexaPortableThemeColor(red: 0x11, green: 0x22, blue: 0x33),
+              baselineResolver.themeColor(forToken: "color.missing", fallback: NexaPortableThemeColor(red: 0, green: 0, blue: 0))
+                == NexaPortableThemeColor(red: 0, green: 0, blue: 0),
+              NexaPortableThemeColor(hexString: "red") == nil,
+              NexaPortableThemeColor(hexString: "#12345") == nil else {
+            throw HarnessError.catalogResolver
+        }
+
+        // Candidate resolver (fr) must not leak into the baseline (en) one.
+        let candidateMixed = try NexaOTAContentCatalogValidator.validatedCatalogs(
+            artifactDigest: Data(repeating: 2, count: 32),
+            descriptors: [
+                "resource-11": descriptor(stringsMedia, frJSON),
+                "resource-12": descriptor(themeMedia, themeJSON),
+            ],
+            resources: [
+                NexaUpdateResource(id: "resource-11", data: frJSON),
+                NexaUpdateResource(id: "resource-12", data: themeJSON),
+            ])
+        guard candidateMixed.portableResolver.localizedText("hello", fallback: "hello") == "Bonjour",
+              baselineResolver.localizedText("hello", fallback: "hello") == "Hello" else {
+            throw HarnessError.contentOnlyScoping
+        }
+
+        // Rejection path (the same validator the bootstrap gates on): a
+        // candidate whose frame is missing a descriptor rejects outright,
+        // and the LKG resolver keeps resolving its own catalog.
+        do {
+            _ = try NexaOTAContentCatalogValidator.validatedCatalogs(
+                artifactDigest: Data(repeating: 3, count: 32),
+                descriptors: mixedDescriptors,
+                resources: [NexaUpdateResource(id: "resource-11", data: frJSON)])
+            throw HarnessError.rejectedCandidateLeaked
+        } catch is NexaOTAResourceInstallError {
+            // expected fail-closed rejection
+        }
+        guard baselineResolver.localizedText("hello", fallback: "hello") == "Hello",
+              NexaPortableContentCatalogResolver.empty.localizedText("hello", fallback: "hello") == "hello" else {
+            throw HarnessError.rejectedCandidateLeaked
+        }
+
         print("Nexa OTA image formats + content catalogs: PNG/JPEG/WebP NXRS->install->resolver (ImageIO-decodable), content-only per-artifact catalogs, malformed rejection with baseline untouched passed")
     }
 
@@ -159,6 +231,7 @@ struct NexaOTAImageFormatHarness {
 
     private enum HarnessError: Error, CustomStringConvertible {
         case frameOrder, fixtureBase64, baselineCatalog, contentOnlyScoping, baselineMutated
+        case catalogResolver, rejectedCandidateLeaked
         case resolverLookup(String), resolverMismatchAccepted(String), undecodable(String)
         case badCatalogAccepted(String), wrongCatalogError(String)
 
@@ -167,6 +240,8 @@ struct NexaOTAImageFormatHarness {
             case .frameOrder: "NXRS frame order changed"
             case .fixtureBase64: "fixture base64 failed to decode"
             case .baselineCatalog: "baseline catalog did not resolve"
+            case .catalogResolver: "catalog string/theme resolver lookup or fallback failed"
+            case .rejectedCandidateLeaked: "rejected candidate leaked into LKG catalog resolution"
             case .contentOnlyScoping: "content-only candidate leaked into baseline or vice versa"
             case .baselineMutated: "baseline bytes changed after rejected candidate"
             case let .resolverLookup(id): "resolver lookup failed for \(id)"
