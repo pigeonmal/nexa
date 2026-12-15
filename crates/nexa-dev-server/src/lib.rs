@@ -286,17 +286,27 @@ impl DevServer {
             .map_err(|error| {
                 format!("cannot apply typed ProgramDelta to retained baseline: {error:?}")
             })?;
+        // `apply_to` already validated the candidate, so encode without the
+        // redundant full re-validation `encode` performs.
         let encoded = candidate
             .program
-            .encode()
+            .encode_validated()
             .map_err(|error| format!("cannot encode typed ProgramDelta candidate: {error}"))?;
-        nexa_dev_protocol::encode_program_frame(&ServerMessage::PortableBaseline {
-            revision: candidate.revision,
-            program: encoded.clone(),
-        })?;
-        delta
-            .encode()
-            .map_err(|error| format!("cannot encode typed ProgramDelta: {error}"))?;
+        // Frame-size guard replacing the former discarded
+        // `encode_program_frame(PortableBaseline { program: encoded.clone() })`
+        // validation, which copied the whole program into a frame only to
+        // throw it away. `encode_program_frame` fails a baseline frame iff
+        // `16 + program.len()` exceeds its 32 MiB cap, so check the length
+        // directly and keep the bytes for the retained baseline.
+        if encoded.len() > 32 * 1024 * 1024 - 16 {
+            return Err(format!(
+                "cannot publish typed ProgramDelta to {target:?}: portable baseline frame exceeds 32 MiB"
+            ));
+        }
+        // The delta's own validation/encoding happens once inside
+        // `encode_update` below (via `encode_program_frame`); the former
+        // standalone `delta.encode()` here re-ran both and discarded the
+        // bytes. Errors still surface before any state mutation (phase 3).
         let next = delta.next_revision;
         let update = encode_update(&ServerMessage::ProgramDelta {
             delta: Box::new(delta),
@@ -1365,7 +1375,6 @@ fn serve_client(
                         let _ = editor_requests.send(EditorRequest { file, line, column });
                     }
                 }
-                Ok(ClientMessage::Disconnect { .. }) => break,
                 Ok(ClientMessage::Hello { .. }) => {
                     eprintln!(
                         "Nexa {} dev runtime sent a second handshake; closing session.",

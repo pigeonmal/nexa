@@ -61,7 +61,6 @@ pub enum TargetPlatform {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateFormat {
-    DevIr,
     ProgramDeltaV1,
 }
 
@@ -102,9 +101,6 @@ pub enum ClientMessage {
         file: String,
         line: u32,
         column: u32,
-    },
-    Disconnect {
-        reason: Option<String>,
     },
     /// Test-only render fence: the native host produced a frame for `revision`.
     ///

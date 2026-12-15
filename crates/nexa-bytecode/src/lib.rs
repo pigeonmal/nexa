@@ -540,6 +540,37 @@ pub enum Instruction {
         map: Register,
         key: Register,
     },
+    /// ABI 9 (opcode 46): `dst = list + [item]` (immutable append; `dst`
+    /// may alias `list`). The VM bounds the resulting length (100,000)
+    /// and total value bytes. Programs using this opcode set
+    /// `minimum_runtime_abi=9`.
+    ListAppend {
+        dst: Register,
+        list: Register,
+        item: Register,
+    },
+    /// ABI 9 (opcode 47): unwind with the typed payload value in `src`.
+    /// The nearest enclosing `EnterTry` handler in the current frame
+    /// (or in a caller reached through `Call`) receives the payload in
+    /// its error register and resumes at its catch pc; with no handler
+    /// the execution fails with `VmError::Thrown`. Handlers do not
+    /// persist across async suspension (the compiler only emits them
+    /// in synchronous bodies that cannot suspend).
+    Throw {
+        src: Register,
+    },
+    /// ABI 9 (opcode 48): push a catch handler for the current frame.
+    /// `catch_target` is the instruction index that starts the catch
+    /// block; `error_dst` receives the thrown payload there.
+    EnterTry {
+        catch_target: u32,
+        error_dst: Register,
+    },
+    /// ABI 9 (opcode 49): pop the innermost catch handler (normal exit
+    /// from a try body). Popping an empty handler stack is a verifier
+    /// failure at encode time and a `VmError::InvalidProgram` at
+    /// runtime for hand-built bodies.
+    ExitTry,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -938,6 +969,31 @@ impl FunctionBody {
                         return Err(ValidationError::RegisterTypeMismatch(*map));
                     }
                 }
+                // ABI 9 opcodes (46..=49).
+                Instruction::ListAppend { dst, list, item } => {
+                    check(*dst)?;
+                    check(*list)?;
+                    check(*item)?;
+                    let RegisterType::List(element) = &self.registers[dst.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    };
+                    if self.registers[list.0 as usize] != self.registers[dst.0 as usize]
+                        || &self.registers[item.0 as usize] != element.as_ref()
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::Throw { src } => {
+                    check(*src)?;
+                }
+                Instruction::EnterTry {
+                    catch_target,
+                    error_dst,
+                } => {
+                    check(*error_dst)?;
+                    check_jump(*catch_target, self.instructions.len())?;
+                }
+                Instruction::ExitTry => {}
             }
             // Every non-terminal instruction has an implicit successor at
             // `pc + 1`. Reject a function that can fall off its end here,
@@ -945,7 +1001,9 @@ impl FunctionBody {
             if pc + 1 == self.instructions.len()
                 && !matches!(
                     instruction,
-                    Instruction::Return { .. } | Instruction::Jump { .. }
+                    Instruction::Return { .. }
+                        | Instruction::Jump { .. }
+                        | Instruction::Throw { .. }
                 )
             {
                 return Err(ValidationError::FallthroughOutOfBounds(pc));

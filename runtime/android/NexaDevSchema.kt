@@ -41,7 +41,6 @@ internal object NexaDevKeys {
     const val MSG_HELLO = "hello"
     const val MSG_ACKNOWLEDGE = "acknowledge"
     const val MSG_REQUEST_FULL_MODULE = "request_full_module"
-    const val MSG_DISCONNECT = "disconnect"
     const val MSG_OPEN_IN_EDITOR = "open_in_editor"
     const val MSG_FRAME_PRESENTED = "frame_presented"
 

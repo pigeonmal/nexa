@@ -246,6 +246,19 @@ internal sealed interface NexaPortableNode {
         val style: NexaPortableStyleSpec? = null,
     ) : NexaPortableNode
 
+    /** ABI 8 sectioned FastList (wire tag 13): [count] is the outer
+     * list-length extraction, [collection] walks to the
+     * list-of-lists value for per-section counts, headers render in
+     * section-index context, rows in (section, row) context. */
+    data class VirtualizedSectionsNode(
+        override val id: Long,
+        val count: NexaPortableListCount,
+        val collection: NexaPortableExtractionSource,
+        val headerTemplates: List<NexaPortableNode>,
+        val rowTemplate: NexaPortableNode,
+        val style: NexaPortableStyleSpec? = null,
+    ) : NexaPortableNode
+
     /**
      * ABI 8 conditional/lifecycle branch (wire kind 255 Other). A Bool
      * source selects between the child's first two stack children (or

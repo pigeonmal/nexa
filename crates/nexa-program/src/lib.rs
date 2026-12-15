@@ -314,6 +314,13 @@ pub mod style_fields {
     pub const REVEAL_SEGMENTS: u8 = 58;
     pub const REVEAL_POSITION: u8 = 59;
     pub const REVEAL_SEEK_REVISION: u8 = 60;
+    /// ABI 9 dynamic shadow parts (String binding for the color code,
+    /// numeric bindings for the rest), applied over the static
+    /// `StyleSpec.shadow` placeholder by hosts on every render.
+    pub const SHADOW_COLOR: u8 = 61;
+    pub const SHADOW_RADIUS: u8 = 62;
+    pub const SHADOW_X: u8 = 63;
+    pub const SHADOW_Y: u8 = 64;
 }
 
 /// Which state instance an extraction binding resolves against.
@@ -566,11 +573,13 @@ impl ProgramDelta {
             Err(DeltaApplyError::Sequence(_)) => return Ok(None),
         };
         // The candidate intentionally keeps the base source map (deltas do
-        // not carry source maps), so compare against next normalized to it.
-        let mut expected = next.clone();
-        expected.source_map = base.source_map.clone();
+        // not carry source maps). `encode` recomputes section digests from
+        // the payloads, so encode-equality against `next` normalized to the
+        // base source map is exactly field equality modulo the stale digest
+        // cache; compare fields directly instead of cloning `next` and
+        // encoding (validate + hash) both programs on every hot-reload edit.
         if candidate.declarations != *next_declarations
-            || candidate.program.encode()? != expected.encode()?
+            || !program_matches_delta_target(&candidate.program, next, base)?
         {
             return Ok(None);
         }
@@ -602,24 +611,24 @@ impl ProgramDelta {
         apply_collection(&mut candidate.functions, &self.functions.0, |item| item.id);
         apply_collection(&mut candidate.templates, &self.templates.0, |item| item.id);
         apply_collection(&mut candidate.resources, &self.resources.0, |item| item.id);
-        apply_collection(
+        apply_collection_refs(
             &mut candidate.state_schema.slots,
             &self
                 .state_schema
                 .upsert
                 .iter()
-                .map(|v| (v.id, Some(v.clone())))
+                .map(|v| (v.id, Some(v)))
                 .chain(self.state_schema.remove.iter().map(|id| (*id, None)))
                 .collect(),
             |item| item.id,
         );
-        apply_collection(
+        apply_collection_refs(
             &mut candidate.state_schema.bindings,
             &self
                 .state_schema
                 .bindings_upsert
                 .iter()
-                .map(|v| (v.id, Some(v.clone())))
+                .map(|v| (v.id, Some(v)))
                 .chain(
                     self.state_schema
                         .bindings_remove
@@ -857,9 +866,8 @@ fn apply_collection<K: Ord + Copy, V: Clone>(
     changes: &BTreeMap<K, Option<V>>,
     key: impl Fn(&V) -> K,
 ) {
-    values.retain(|value| {
-        !changes.contains_key(&key(value)) || changes.get(&key(value)).is_some_and(Option::is_some)
-    });
+    // One map probe per retained element (the previous form probed twice).
+    values.retain(|value| !matches!(changes.get(&key(value)), Some(None)));
     for (id, value) in changes {
         if let Some(value) = value {
             if let Some(existing) = values.iter_mut().find(|existing| key(existing) == *id) {
@@ -871,20 +879,75 @@ fn apply_collection<K: Ord + Copy, V: Clone>(
     }
 }
 
+/// Reference form of [`apply_collection`]: the change map borrows the delta's
+/// values, so each changed record is cloned exactly once into the candidate
+/// (the previous state-schema path cloned every upsert into a temporary map
+/// and again into the candidate).
+fn apply_collection_refs<K: Ord + Copy, V: Clone>(
+    values: &mut Vec<V>,
+    changes: &BTreeMap<K, Option<&V>>,
+    key: impl Fn(&V) -> K,
+) {
+    values.retain(|value| !matches!(changes.get(&key(value)), Some(None)));
+    for (id, value) in changes {
+        if let Some(value) = value {
+            if let Some(existing) = values.iter_mut().find(|existing| key(existing) == *id) {
+                *existing = (*value).clone();
+            } else {
+                values.push((*value).clone());
+            }
+        }
+    }
+}
+
+/// Fieldwise reconstruction check behind [`ProgramDelta::between`]: the
+/// candidate `encode`s to `next` (with the base source map) iff these fields
+/// match. Manifest section digests are excluded because `encode` recomputes
+/// them from the payloads. Extension-kind errors mirror `encode`, whose
+/// checks `validate` does not perform.
+fn program_matches_delta_target(
+    candidate: &PortableProgram,
+    next: &PortableProgram,
+    base: &PortableProgram,
+) -> Result<bool, ProgramError> {
+    let mut extension_kinds = BTreeSet::new();
+    for extension in &candidate.extensions {
+        if SectionKind::from_raw(extension.kind).is_some() || extension.kind == 0 {
+            return Err(ProgramError::InvalidSection(
+                "extension collides with reserved kind",
+            ));
+        }
+        if !extension_kinds.insert(extension.kind) {
+            return Err(ProgramError::InvalidSection("duplicate extension kind"));
+        }
+    }
+    Ok(
+        candidate.manifest.app_identity == next.manifest.app_identity
+            && candidate.manifest.minimum_runtime_abi == next.manifest.minimum_runtime_abi
+            && candidate.manifest.semantic_contract_version
+                == next.manifest.semantic_contract_version
+            && candidate.types_and_constants == next.types_and_constants
+            && candidate.state_schema == next.state_schema
+            && candidate.templates == next.templates
+            && candidate.functions == next.functions
+            && candidate.capabilities == next.capabilities
+            && candidate.resources == next.resources
+            && candidate.extensions == next.extensions
+            && candidate.source_map == base.source_map,
+    )
+}
+
 fn diff_records<K, V>(base: &[V], next: &[V], key: impl Fn(&V) -> K) -> BTreeMap<K, Option<V>>
 where
     K: Copy + Ord,
     V: Clone + PartialEq,
 {
-    let base = base
-        .iter()
-        .map(|value| (key(value), value.clone()))
-        .collect();
-    let next = next
-        .iter()
-        .map(|value| (key(value), value.clone()))
-        .collect();
-    diff_maps(&base, &next)
+    // Index by reference: unchanged records are compared in place and only
+    // changed/new records are cloned into the delta (the previous form
+    // deep-cloned both whole programs before diffing them).
+    let base: BTreeMap<K, &V> = base.iter().map(|value| (key(value), value)).collect();
+    let next: BTreeMap<K, &V> = next.iter().map(|value| (key(value), value)).collect();
+    diff_maps_ref(&base, &next)
 }
 
 fn diff_maps<K, V>(base: &BTreeMap<K, V>, next: &BTreeMap<K, V>) -> BTreeMap<K, Option<V>>
@@ -892,15 +955,50 @@ where
     K: Copy + Ord,
     V: Clone + PartialEq,
 {
-    let keys: BTreeSet<_> = base.keys().chain(next.keys()).copied().collect();
-    keys.into_iter()
-        .filter_map(|key| match (base.get(&key), next.get(&key)) {
-            (Some(before), Some(after)) if before == after => None,
-            (_, Some(after)) => Some((key, Some(after.clone()))),
-            (Some(_), None) => Some((key, None)),
-            (None, None) => None,
-        })
-        .collect()
+    let base: BTreeMap<K, &V> = base.iter().map(|(key, value)| (*key, value)).collect();
+    let next: BTreeMap<K, &V> = next.iter().map(|(key, value)| (*key, value)).collect();
+    diff_maps_ref(&base, &next)
+}
+
+fn diff_maps_ref<K, V>(base: &BTreeMap<K, &V>, next: &BTreeMap<K, &V>) -> BTreeMap<K, Option<V>>
+where
+    K: Copy + Ord,
+    V: Clone + PartialEq,
+{
+    let mut diff = BTreeMap::new();
+    let mut base_iter = base.iter().peekable();
+    let mut next_iter = next.iter().peekable();
+    loop {
+        let base_head = base_iter.peek().map(|(key, value)| (**key, **value));
+        let next_head = next_iter.peek().map(|(key, value)| (**key, **value));
+        match (base_head, next_head) {
+            (Some((base_key, before)), Some((next_key, after))) => {
+                if base_key == next_key {
+                    if before != after {
+                        diff.insert(next_key, Some(after.clone()));
+                    }
+                    base_iter.next();
+                    next_iter.next();
+                } else if base_key < next_key {
+                    diff.insert(base_key, None);
+                    base_iter.next();
+                } else {
+                    diff.insert(next_key, Some(after.clone()));
+                    next_iter.next();
+                }
+            }
+            (Some((base_key, _)), None) => {
+                diff.insert(base_key, None);
+                base_iter.next();
+            }
+            (None, Some((next_key, after))) => {
+                diff.insert(next_key, Some(after.clone()));
+                next_iter.next();
+            }
+            (None, None) => break,
+        }
+    }
+    diff
 }
 
 fn diff_state_schema(base: &StateSchema, next: &StateSchema) -> StateSchemaDelta {
@@ -994,6 +1092,14 @@ impl PortableProgram {
 
     pub fn encode(&self) -> Result<Vec<u8>, ProgramError> {
         self.validate()?;
+        self.encode_validated()
+    }
+
+    /// Encode a program the caller has just validated (for example a
+    /// [`ProgramDelta::apply_to`] candidate, which validates before
+    /// returning), skipping the redundant full re-validation `encode`
+    /// performs. The produced bytes are identical to [`Self::encode`].
+    pub fn encode_validated(&self) -> Result<Vec<u8>, ProgramError> {
         let mut payloads = BTreeMap::<u16, (u16, Vec<u8>)>::new();
         payloads.insert(2, (0, encode_types_constants(&self.types_and_constants)?));
         payloads.insert(3, (0, encode_state_schema(&self.state_schema)?));
@@ -1415,6 +1521,29 @@ impl PortableProgram {
                 "minimum runtime ABI is too low for ABI 8 collections, task handles, dynamic styles, or collection bindings",
             ));
         }
+        // ABI 9 adds the list-append opcode (46) and the typed
+        // throw/catch opcodes (47..=49) used by collection transforms
+        // and throwing bodies. The container stays .nxb v1.0 and the
+        // manifest ABI gates, following ABI 8. Hosts whose runtime ABI
+        // ceiling is 8 (FFI gate, native decoder ceilings) must raise
+        // their ceiling to 9 to mount these programs; the gate here is
+        // the producer-side mirror of that contract.
+        let requires_runtime_abi9 = self.functions.iter().any(|function| {
+            function.instructions.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::ListAppend { .. }
+                        | Instruction::Throw { .. }
+                        | Instruction::EnterTry { .. }
+                        | Instruction::ExitTry
+                )
+            })
+        });
+        if requires_runtime_abi9 && self.manifest.minimum_runtime_abi < 9 {
+            return Err(ProgramError::InvalidPayload(
+                "minimum runtime ABI is too low for ABI 9 list-append or throw/catch bytecode",
+            ));
+        }
         for template in &self.templates {
             validate_template(
                 template,
@@ -1801,7 +1930,11 @@ fn validate_function_indexes(
             }
             Instruction::MakeRange { .. }
             | Instruction::MakeSet { .. }
-            | Instruction::CancelTask { .. } => {
+            | Instruction::CancelTask { .. }
+            | Instruction::ListAppend { .. }
+            | Instruction::Throw { .. }
+            | Instruction::EnterTry { .. }
+            | Instruction::ExitTry => {
                 // Register shapes are enforced by FunctionBody::validate.
             }
             Instruction::GetEnumVariant { dst, source } => {
@@ -3905,6 +4038,28 @@ fn write_instruction(w: &mut Writer, i: &Instruction) -> Result<(), ProgramError
             w.u8(45);
             three_reg(w, *dst, *map, *key)
         }
+        // ABI 9 opcodes (46..=49). ListAppend shares the three-register
+        // shape; Throw carries one register; EnterTry carries a catch
+        // target plus the error register; ExitTry is operand-free.
+        Instruction::ListAppend { dst, list, item } => {
+            w.u8(46);
+            three_reg(w, *dst, *list, *item)
+        }
+        Instruction::Throw { src } => {
+            w.u8(47);
+            reg(w, *src)
+        }
+        Instruction::EnterTry {
+            catch_target,
+            error_dst,
+        } => {
+            w.u8(48);
+            w.u32(*catch_target);
+            reg(w, *error_dst)
+        }
+        Instruction::ExitTry => {
+            w.u8(49);
+        }
     }
     Ok(())
 }
@@ -4063,6 +4218,23 @@ fn read_instruction(r: &mut Reader<'_>) -> Result<Instruction, ProgramError> {
             let key = read_reg(r)?;
             Instruction::MapGet { dst, map, key }
         }
+        // ABI 9 opcodes (46..=49).
+        46 => {
+            let dst = read_reg(r)?;
+            let list = read_reg(r)?;
+            let item = read_reg(r)?;
+            Instruction::ListAppend { dst, list, item }
+        }
+        47 => Instruction::Throw { src: read_reg(r)? },
+        48 => {
+            let catch_target = r.u32()?;
+            let error_dst = read_reg(r)?;
+            Instruction::EnterTry {
+                catch_target,
+                error_dst,
+            }
+        }
+        49 => Instruction::ExitTry,
         _ => return Err(ProgramError::InvalidPayload("instruction opcode")),
     })
 }

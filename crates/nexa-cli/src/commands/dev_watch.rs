@@ -106,7 +106,7 @@ pub(super) fn watch_sources(
         }
         let command = pending_commands.pop_front().or_else(|| {
             console_commands
-                .recv_timeout(Duration::from_millis(50))
+                .recv_timeout(Duration::from_millis(5))
                 .ok()
         });
         match command {
@@ -457,8 +457,13 @@ pub(super) fn coalesce_source_changes(
 ) -> SourceChangeBatch {
     // Editors often save one file through multiple writes or a temporary-file
     // rename. Wait for the complete save burst before compiling, even when the
-    // first notification names only one path.
-    let quiet_window = Duration::from_millis(40);
+    // first notification names only one path. Single-path batches (the
+    // dominant atomic-save pattern) use a shorter quiet window: a lone
+    // file's write burst settles in a few ms, and the remaining saves still
+    // arrive as follow-up batches that recompile incrementally. Multi-path
+    // bursts keep the full window so cross-file state is never compiled
+    // half-saved (which would tear the portable session via RebuildRequired).
+    let quiet_window = Duration::from_millis(if paths.len() <= 1 { 15 } else { 40 });
     let mut seen_source = paths.iter().any(|path| !is_translation_catalog(path));
     let mut changed = paths.into_iter().collect::<BTreeSet<_>>();
     let mut first_detected_at = detected_at;
@@ -927,15 +932,14 @@ mod portable_watcher_tests {
         compiler.pending_portable.insert(TARGET, Ok(first_portable));
         compiler.install_initial_portable_baselines(&server);
 
-        // Screen-local state and range loops now lower portably; a
-        // collection transform still fails closed (no portable closure
-        // invocation opcodes), so it exercises the same Dev IR fallback
-        // path.
+        // Screen-local state, range loops, and map transforms now lower
+        // portably; sortedBy still fails closed (no sort opcode), so it
+        // exercises the same Dev IR fallback path.
         let unsupported = compilation(
-            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { let doubled: Array<Int32> = [1, 2, 3].map { value -> value * 2 } count = doubled[0] } } }",
+            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { let sorted: Array<Int32> = [3, 1, 2].sortedBy { value -> value } count = sorted[0] } } }",
         );
         let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
-            .expect_err("collection transforms are outside the portable subset")
+            .expect_err("sortedBy is outside the portable subset")
             .to_string();
         assert!(
             portable_error.contains("collection transform"),

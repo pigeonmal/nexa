@@ -3772,7 +3772,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn dev_watcher_coalesces_a_single_file_save_burst_for_40ms() {
+    fn dev_watcher_coalesces_a_single_file_save_burst_for_15ms() {
         let (sender, receiver) = mpsc::channel();
         let first_detected_at = Instant::now();
         // Queue the second filesystem event before coalescing so this test
@@ -3792,7 +3792,7 @@ mod tests {
             &mut VecDeque::new(),
         );
 
-        assert!(start.elapsed() >= Duration::from_millis(40));
+        assert!(start.elapsed() >= Duration::from_millis(15));
         assert_eq!(
             changes.paths,
             [
@@ -3807,7 +3807,7 @@ mod tests {
     fn catalog_write_does_not_extend_a_source_save_window() {
         let (sender, receiver) = mpsc::channel();
         let start = Instant::now();
-        for (path, elapsed) in [("locales/translations.json", 30), ("Later.nx", 55)] {
+        for (path, elapsed) in [("locales/translations.json", 10), ("Later.nx", 20)] {
             sender
                 .send(DevConsoleCommand::SourceChanges {
                     paths: vec![PathBuf::from(path)],

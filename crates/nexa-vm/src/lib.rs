@@ -600,6 +600,10 @@ pub enum VmError {
     MissingReturn(FunctionId),
     HostFailure(String),
     HostPanicked,
+    /// ABI 9 typed throw that reached the entry boundary without an
+    /// enclosing `EnterTry` handler. The payload is the thrown value
+    /// (its register type is the throwing function's failure type).
+    Thrown(Value),
 }
 
 #[derive(Clone, Debug)]
@@ -610,11 +614,18 @@ struct Signature {
 
 pub struct VerifiedProgram {
     instance_id: u64,
-    functions: BTreeMap<FunctionId, FunctionBody>,
+    /// Function bodies behind `Arc` so a fork (`verify_fork`) can reuse the
+    /// previous generation's unchanged bodies (and their cached analyses)
+    /// instead of re-cloning and re-analyzing every function per edit.
+    functions: BTreeMap<FunctionId, std::sync::Arc<FunctionBody>>,
     async_entries: BTreeSet<FunctionId>,
     function_arities: BTreeMap<FunctionId, usize>,
-    constants: Vec<Constant>,
-    capabilities: BTreeMap<CapabilityId, CapabilityDescriptor>,
+    /// Per-function return-register type (the `Signature.result` computed at
+    /// verify time), retained so `verify_fork` can reuse it for unchanged
+    /// bodies without rescanning their return instructions.
+    function_results: BTreeMap<FunctionId, Option<RegisterType>>,
+    constants: std::sync::Arc<Vec<Constant>>,
+    capabilities: std::sync::Arc<BTreeMap<CapabilityId, CapabilityDescriptor>>,
     state_types: BTreeMap<StateId, RegisterType>,
     /// `StateId` -> canonical full identity derived from the state schema.
     /// Program validation requires every bytecode state access to name a
@@ -626,7 +637,7 @@ pub struct VerifiedProgram {
     /// Section-2 type descriptors by ID, retained so portable values can be
     /// reconstructed into nominal VM record/enum values type-awarely (see
     /// `snapshot::VerifiedProgram::state_from_portable`).
-    types: BTreeMap<u32, TypeKind>,
+    types: std::sync::Arc<BTreeMap<u32, TypeKind>>,
     limits: VmLimits,
     /// Host-supplied content catalogs for this artifact only. Empty by
     /// default; never consulted by bytecode execution.
@@ -676,6 +687,193 @@ struct SuspendedFrame {
     callers: Vec<CallerFrame>,
 }
 
+/// Verify stage shared by [`VerifiedProgram::verify`] and
+/// [`VerifiedProgram::verify_fork`]: every call edge (direct, host, async,
+/// spawn) plus per-instruction aggregate checks, in the same function and
+/// instruction order both entry points have always used.
+fn check_call_edges(
+    functions: &BTreeMap<FunctionId, std::sync::Arc<FunctionBody>>,
+    signatures: &mut BTreeMap<FunctionId, Signature>,
+    function_arities: &BTreeMap<FunctionId, usize>,
+    async_entries: &BTreeSet<FunctionId>,
+    capabilities: &BTreeMap<CapabilityId, CapabilityDescriptor>,
+    types: &BTreeMap<u32, TypeKind>,
+    limits: VmLimits,
+) -> Result<(), VmError> {
+    for function in functions.values() {
+        for instruction in &function.instructions {
+            if let Instruction::Call {
+                function: callee_id,
+                args,
+                ..
+            } = instruction
+            {
+                // ABI 8: an async-capable callee may be awaited only
+                // from an async-capable caller (the call-stack
+                // suspension carries the caller frame). A purely
+                // synchronous caller may not suspend transitively;
+                // rejecting the first synchronous edge into the
+                // async-capable subgraph also rejects transitive
+                // paths at that edge.
+                if async_entries.contains(callee_id) && !async_entries.contains(&function.id) {
+                    return Err(VmError::UnsupportedAsyncCall);
+                }
+                let callee = functions
+                    .get(callee_id)
+                    .ok_or(VmError::UnknownFunction(*callee_id))?;
+                let callee_arity = function_arities
+                    .get(callee_id)
+                    .copied()
+                    .ok_or(VmError::UnknownFunction(*callee_id))?;
+                if args.len() != callee_arity || args.len() > limits.max_arguments {
+                    return Err(VmError::CallSignatureMismatch(*callee_id));
+                }
+                let mut argument_types = Vec::with_capacity(args.len());
+                for register in args {
+                    argument_types.push(
+                        function
+                            .registers
+                            .get(register.0 as usize)
+                            .ok_or_else(|| {
+                                VmError::InvalidProgram(
+                                    "call argument register out of bounds".into(),
+                                )
+                            })?
+                            .clone(),
+                    );
+                }
+                // Both mismatches below report the same error for this
+                // callee, so storing the first-seen argument types after
+                // the register zip check is unobservable versus storing
+                // them first (and saves a clone per distinct callee).
+                let signature = signatures
+                    .get_mut(callee_id)
+                    .ok_or(VmError::UnknownFunction(*callee_id))?;
+                let mut store_arguments = false;
+                if let Some(existing) = &signature.arguments {
+                    if existing != &argument_types {
+                        return Err(VmError::CallSignatureMismatch(*callee_id));
+                    }
+                } else {
+                    store_arguments = true;
+                }
+                if argument_types
+                    .iter()
+                    .zip(&callee.registers)
+                    .any(|(argument, register)| argument != register)
+                {
+                    return Err(VmError::CallSignatureMismatch(*callee_id));
+                }
+                if store_arguments {
+                    signature.arguments = Some(argument_types);
+                }
+                if let Instruction::Call { dst: Some(dst), .. } = instruction
+                    && signature.result.as_ref() != function.registers.get(dst.0 as usize)
+                {
+                    return Err(VmError::ReturnTypeMismatch(*callee_id));
+                }
+            }
+            if let Instruction::CallHost { capability, .. } = instruction
+                && !capabilities.contains_key(capability)
+            {
+                return Err(VmError::UnknownCapability(*capability));
+            }
+            if let Instruction::CallHost { args, .. } = instruction
+                && args.len() > limits.max_arguments
+            {
+                return Err(VmError::ArgumentLimitExceeded);
+            }
+            if let Instruction::CallHostAsync { args, .. } = instruction
+                && args.len() > limits.max_arguments
+            {
+                return Err(VmError::ArgumentLimitExceeded);
+            }
+            if let Instruction::SpawnTask {
+                function: callee_id,
+                args,
+                ..
+            } = instruction
+            {
+                let callee = functions
+                    .get(callee_id)
+                    .ok_or(VmError::UnknownFunction(*callee_id))?;
+                if args.len() != function_arities.get(callee_id).copied().unwrap_or(0)
+                    || args.len() > limits.max_arguments
+                {
+                    return Err(VmError::CallSignatureMismatch(*callee_id));
+                }
+                for (register, expected) in args.iter().zip(&callee.registers) {
+                    let actual = function.registers.get(register.0 as usize).ok_or_else(|| {
+                        VmError::InvalidProgram("spawn argument register out of bounds".into())
+                    })?;
+                    if actual != expected {
+                        return Err(VmError::CallSignatureMismatch(*callee_id));
+                    }
+                }
+            }
+            verify_aggregate_instruction(function, instruction, types)?;
+        }
+    }
+    Ok(())
+}
+
+/// Verify stage shared by `verify`/`verify_fork`: canonical state identities,
+/// fingerprints, initializer values (+ their type merge into `state_types`),
+/// and the constant size bound, in the original order.
+#[allow(clippy::type_complexity)]
+fn build_state_maps(
+    app_identity: &str,
+    state_schema: &nexa_program::StateSchema,
+    constants: &[Constant],
+    limits: VmLimits,
+    state_types: &mut BTreeMap<StateId, RegisterType>,
+) -> Result<
+    (
+        BTreeMap<StateId, StateIdentity>,
+        BTreeMap<StateId, TypeFingerprint>,
+        VmState,
+    ),
+    VmError,
+> {
+    let mut state_identities = BTreeMap::new();
+    let mut state_fingerprints = BTreeMap::new();
+    for slot in &state_schema.slots {
+        state_identities.insert(slot.id, canonical_state_identity(app_identity, slot));
+        state_fingerprints.insert(slot.id, TypeFingerprint(slot.type_fingerprint));
+    }
+    let mut state_initializers = VmState::new();
+    for slot in &state_schema.slots {
+        if let Some(index) = slot.initializer_constant {
+            let constant = constants
+                .get(index as usize)
+                .ok_or(VmError::InvalidConstant(index))?;
+            let value = Value::from_constant(constant);
+            if value.byte_len() > limits.max_value_bytes {
+                return Err(VmError::ValueLimitExceeded);
+            }
+            state_initializers.set(canonical_state_identity(app_identity, slot), value);
+        }
+    }
+    for (identity, value) in state_initializers.iter() {
+        let state_id = identity.state_declaration;
+        match state_types.get(&state_id) {
+            Some(expected) if !value.matches_register_type(expected) => {
+                return Err(VmError::StateTypeMismatch(state_id));
+            }
+            Some(_) => {}
+            None => {
+                state_types.insert(state_id, value.register_type());
+            }
+        }
+    }
+    for constant in constants {
+        if Value::constant_byte_len(constant) > limits.max_value_bytes {
+            return Err(VmError::ValueLimitExceeded);
+        }
+    }
+    Ok((state_identities, state_fingerprints, state_initializers))
+}
+
 impl VerifiedProgram {
     /// Validate the complete program before exposing it to the executor.
     pub fn verify(program: PortableProgram, limits: VmLimits) -> Result<Self, VmError> {
@@ -698,16 +896,30 @@ impl VerifiedProgram {
             .collect();
         let mut functions = BTreeMap::new();
         let mut direct_async = BTreeSet::new();
+        let mut called_by_call: BTreeSet<FunctionId> = BTreeSet::new();
+        let mut callers: BTreeMap<FunctionId, Vec<FunctionId>> = BTreeMap::new();
         for function in program.functions {
-            function
-                .validate()
-                .map_err(|error| VmError::InvalidProgram(error.to_string()))?;
+            // No per-function `validate()` here: `program.validate()` above
+            // already validated every function body (it runs before any
+            // per-function limit/type check below can be reached), so the
+            // former second full scan was unreachable dead work per fork.
             let is_async_entry = function
                 .instructions
                 .iter()
                 .any(|instruction| matches!(instruction, Instruction::CallHostAsync { .. }));
             if is_async_entry {
                 direct_async.insert(function.id);
+            }
+            // Collect call edges during the build scan (the former separate
+            // pass over every instruction only fed the two sets below).
+            for instruction in &function.instructions {
+                if let Instruction::Call {
+                    function: callee, ..
+                } = instruction
+                {
+                    called_by_call.insert(*callee);
+                    callers.entry(*callee).or_default().push(function.id);
+                }
             }
             if function.registers.len() > limits.max_registers_per_function {
                 return Err(VmError::RegisterLimitExceeded(function.id));
@@ -732,10 +944,13 @@ impl VerifiedProgram {
                 )));
             }
             // `function` is already owned (moved out of the program), so
-            // inserting it directly avoids a deep clone of every function
-            // body on each verify/fork.
+            // wrapping it in an `Arc` (one allocation, no body clone) lets a
+            // later fork reuse this exact body for unchanged functions.
             let function_id = function.id;
-            if functions.insert(function_id, function).is_some() {
+            if functions
+                .insert(function_id, std::sync::Arc::new(function))
+                .is_some()
+            {
                 return Err(VmError::DuplicateFunction(function_id));
             }
         }
@@ -744,54 +959,37 @@ impl VerifiedProgram {
         // async-capable function. Awaited async helpers may return
         // values (their caller receives the resume value); the Void
         // requirement applies precisely to functions nobody calls —
-        // the startable entries hosts launch directly.
-        let mut called_by_call: BTreeSet<FunctionId> = BTreeSet::new();
-        for function in functions.values() {
-            for instruction in &function.instructions {
-                if let Instruction::Call {
-                    function: callee, ..
-                } = instruction
-                {
-                    called_by_call.insert(*callee);
-                }
-            }
-        }
+        // the startable entries hosts launch directly. The fixpoint runs
+        // as a reverse-edge worklist over the edges collected above
+        // instead of rescanning every instruction per growth round.
         for function_id in &direct_async {
             let function = &functions[function_id];
             if function_result_type(function)?.is_some() && !called_by_call.contains(function_id) {
                 return Err(VmError::AsyncResultMustBeVoid(*function_id));
             }
         }
-        let mut async_entries = direct_async.clone();
-        loop {
-            let mut grew = false;
-            for function in functions.values() {
-                if async_entries.contains(&function.id) {
-                    continue;
+        let mut async_entries = direct_async;
+        let mut async_work: std::collections::VecDeque<FunctionId> =
+            async_entries.iter().copied().collect();
+        while let Some(callee) = async_work.pop_front() {
+            if let Some(callers_of_callee) = callers.get(&callee) {
+                for caller in callers_of_callee {
+                    if async_entries.insert(*caller) {
+                        async_work.push_back(*caller);
+                    }
                 }
-                let calls_async = function.instructions.iter().any(|instruction| {
-                    matches!(
-                        instruction,
-                        Instruction::Call { function: callee, .. } if async_entries.contains(callee)
-                    )
-                });
-                if calls_async {
-                    async_entries.insert(function.id);
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
             }
         }
         let mut signatures = BTreeMap::new();
         let mut function_arities = BTreeMap::new();
+        let mut function_results = BTreeMap::new();
         let mut state_types = BTreeMap::new();
         let mut required_state_ids = BTreeSet::new();
         for function in functions.values() {
             let result = function_result_type(function)?;
             let arity = infer_function_arity(function, limits.max_analysis_cells)?;
             function_arities.insert(function.id, arity);
+            function_results.insert(function.id, result.clone());
             signatures.insert(
                 function.id,
                 Signature {
@@ -820,159 +1018,22 @@ impl VerifiedProgram {
                 }
             }
         }
-        for function in functions.values() {
-            for instruction in &function.instructions {
-                if let Instruction::Call {
-                    function: callee_id,
-                    args,
-                    ..
-                } = instruction
-                {
-                    // ABI 8: an async-capable callee may be awaited only
-                    // from an async-capable caller (the call-stack
-                    // suspension carries the caller frame). A purely
-                    // synchronous caller may not suspend transitively;
-                    // rejecting the first synchronous edge into the
-                    // async-capable subgraph also rejects transitive
-                    // paths at that edge.
-                    if async_entries.contains(callee_id) && !async_entries.contains(&function.id) {
-                        return Err(VmError::UnsupportedAsyncCall);
-                    }
-                    let callee = functions
-                        .get(callee_id)
-                        .ok_or(VmError::UnknownFunction(*callee_id))?;
-                    let callee_arity = function_arities
-                        .get(callee_id)
-                        .copied()
-                        .ok_or(VmError::UnknownFunction(*callee_id))?;
-                    if args.len() != callee_arity || args.len() > limits.max_arguments {
-                        return Err(VmError::CallSignatureMismatch(*callee_id));
-                    }
-                    let mut argument_types = Vec::with_capacity(args.len());
-                    for register in args {
-                        argument_types.push(
-                            function
-                                .registers
-                                .get(register.0 as usize)
-                                .ok_or_else(|| {
-                                    VmError::InvalidProgram(
-                                        "call argument register out of bounds".into(),
-                                    )
-                                })?
-                                .clone(),
-                        );
-                    }
-                    let signature = signatures
-                        .get_mut(callee_id)
-                        .ok_or(VmError::UnknownFunction(*callee_id))?;
-                    if let Some(existing) = &signature.arguments {
-                        if existing != &argument_types {
-                            return Err(VmError::CallSignatureMismatch(*callee_id));
-                        }
-                    } else {
-                        signature.arguments = Some(argument_types.clone());
-                    }
-                    if argument_types
-                        .iter()
-                        .zip(&callee.registers)
-                        .any(|(argument, register)| argument != register)
-                    {
-                        return Err(VmError::CallSignatureMismatch(*callee_id));
-                    }
-                    if let Instruction::Call { dst: Some(dst), .. } = instruction
-                        && signature.result.as_ref() != function.registers.get(dst.0 as usize)
-                    {
-                        return Err(VmError::ReturnTypeMismatch(*callee_id));
-                    }
-                }
-                if let Instruction::CallHost { capability, .. } = instruction
-                    && !capabilities.contains_key(capability)
-                {
-                    return Err(VmError::UnknownCapability(*capability));
-                }
-                if let Instruction::CallHost { args, .. } = instruction
-                    && args.len() > limits.max_arguments
-                {
-                    return Err(VmError::ArgumentLimitExceeded);
-                }
-                if let Instruction::CallHostAsync { args, .. } = instruction
-                    && args.len() > limits.max_arguments
-                {
-                    return Err(VmError::ArgumentLimitExceeded);
-                }
-                if let Instruction::SpawnTask {
-                    function: callee_id,
-                    args,
-                    ..
-                } = instruction
-                {
-                    let callee = functions
-                        .get(callee_id)
-                        .ok_or(VmError::UnknownFunction(*callee_id))?;
-                    if args.len() != function_arities.get(callee_id).copied().unwrap_or(0)
-                        || args.len() > limits.max_arguments
-                    {
-                        return Err(VmError::CallSignatureMismatch(*callee_id));
-                    }
-                    for (register, expected) in args.iter().zip(&callee.registers) {
-                        let actual =
-                            function.registers.get(register.0 as usize).ok_or_else(|| {
-                                VmError::InvalidProgram(
-                                    "spawn argument register out of bounds".into(),
-                                )
-                            })?;
-                        if actual != expected {
-                            return Err(VmError::CallSignatureMismatch(*callee_id));
-                        }
-                    }
-                }
-                verify_aggregate_instruction(function, instruction, &types)?;
-            }
-        }
-        let mut state_identities = BTreeMap::new();
-        let mut state_fingerprints = BTreeMap::new();
-        for slot in &program.state_schema.slots {
-            state_identities.insert(
-                slot.id,
-                canonical_state_identity(&program.manifest.app_identity, slot),
-            );
-            state_fingerprints.insert(slot.id, TypeFingerprint(slot.type_fingerprint));
-        }
-        let mut state_initializers = VmState::new();
-        for slot in &program.state_schema.slots {
-            if let Some(index) = slot.initializer_constant {
-                let constant = program
-                    .types_and_constants
-                    .constants
-                    .get(index as usize)
-                    .ok_or(VmError::InvalidConstant(index))?;
-                let value = Value::from_constant(constant);
-                if value.byte_len() > limits.max_value_bytes {
-                    return Err(VmError::ValueLimitExceeded);
-                }
-                state_initializers.set(
-                    canonical_state_identity(&program.manifest.app_identity, slot),
-                    value,
-                );
-            }
-        }
-        for (identity, value) in state_initializers.iter() {
-            let state_id = identity.state_declaration;
-            match state_types.get(&state_id) {
-                Some(expected) if !value.matches_register_type(expected) => {
-                    return Err(VmError::StateTypeMismatch(state_id));
-                }
-                Some(_) => {}
-                None => {
-                    state_types.insert(state_id, value.register_type());
-                }
-            }
-        }
-        for constant in &program.types_and_constants.constants {
-            if Value::constant_byte_len(constant) > limits.max_value_bytes {
-                return Err(VmError::ValueLimitExceeded);
-            }
-        }
+        check_call_edges(
+            &functions,
+            &mut signatures,
+            &function_arities,
+            &async_entries,
+            &capabilities,
+            &types,
+            limits,
+        )?;
+        let (state_identities, state_fingerprints, state_initializers) = build_state_maps(
+            &program.manifest.app_identity,
+            &program.state_schema,
+            &program.types_and_constants.constants,
+            limits,
+            &mut state_types,
+        )?;
         let instance_id = NEXT_PROGRAM_INSTANCE_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
@@ -983,14 +1044,15 @@ impl VerifiedProgram {
             functions,
             async_entries,
             function_arities,
-            constants: program.types_and_constants.constants,
-            capabilities,
+            function_results,
+            constants: std::sync::Arc::new(program.types_and_constants.constants),
+            capabilities: std::sync::Arc::new(capabilities),
             state_types,
             state_identities,
             state_fingerprints,
             state_initializers,
             required_state_ids,
-            types,
+            types: std::sync::Arc::new(types),
             limits,
             content_catalogs: ContentCatalogs::empty(),
             spawn_registry: Mutex::new(BTreeMap::new()),
@@ -1009,6 +1071,235 @@ impl VerifiedProgram {
         host: &impl CapabilityHost,
     ) -> Result<Self, VmError> {
         let verified = Self::verify(program, limits)?;
+        verified.validate_capability_signatures(host)?;
+        Ok(verified)
+    }
+
+    /// Fork-aware verification of a delta candidate against the previous
+    /// generation: same validation stages and error precedence as
+    /// [`Self::verify`], but functions whose bodies are unchanged from
+    /// `previous` reuse the previous `Arc<FunctionBody>` and its cached
+    /// arity/result analyses instead of being re-cloned by the caller into
+    /// fresh bodies and re-analyzed (the per-function definite-assignment
+    /// dataflow was ~98% of full-verify cost on hot-reload-shaped
+    /// programs). Changed and new functions are analyzed exactly as in
+    /// `verify`; with different `limits` nothing is reused. Hosts that
+    /// retain the active program in an `Arc` can skip the candidate clone
+    /// entirely by moving sections here as they adopt this entry point —
+    /// the FFI fork site (`prepare_program_delta` in nexa-runtime-ffi)
+    /// currently clones `candidate.program` into `verify_with_host`.
+    pub fn verify_fork(
+        previous: &VerifiedProgram,
+        program: PortableProgram,
+        limits: VmLimits,
+    ) -> Result<Self, VmError> {
+        program
+            .validate()
+            .map_err(|error| VmError::InvalidProgram(error.to_string()))?;
+        let capabilities: BTreeMap<_, _> = program
+            .capabilities
+            .into_iter()
+            .map(|descriptor| (descriptor.id, descriptor))
+            .collect();
+        let types: BTreeMap<u32, TypeKind> = program
+            .types_and_constants
+            .types
+            .into_iter()
+            .map(|descriptor| (descriptor.id, descriptor.kind))
+            .collect();
+        let reuse_analyses = previous.limits == limits;
+        let mut functions = BTreeMap::new();
+        let mut reused: BTreeSet<FunctionId> = BTreeSet::new();
+        let mut direct_async = BTreeSet::new();
+        let mut called_by_call: BTreeSet<FunctionId> = BTreeSet::new();
+        let mut callers: BTreeMap<FunctionId, Vec<FunctionId>> = BTreeMap::new();
+        for function in program.functions {
+            let is_async_entry = function
+                .instructions
+                .iter()
+                .any(|instruction| matches!(instruction, Instruction::CallHostAsync { .. }));
+            if is_async_entry {
+                direct_async.insert(function.id);
+            }
+            for instruction in &function.instructions {
+                if let Instruction::Call {
+                    function: callee, ..
+                } = instruction
+                {
+                    called_by_call.insert(*callee);
+                    callers.entry(*callee).or_default().push(function.id);
+                }
+            }
+            if function.registers.len() > limits.max_registers_per_function {
+                return Err(VmError::RegisterLimitExceeded(function.id));
+            }
+            if function.instructions.len() > limits.max_instructions_per_function {
+                return Err(VmError::InstructionLimitExceeded(function.id));
+            }
+            if function
+                .registers
+                .iter()
+                .any(|ty| !is_supported_type(ty, &types))
+            {
+                return Err(VmError::UnsupportedRegisterType(function.id));
+            }
+            if !matches!(
+                function.instructions.last(),
+                Some(Instruction::Return { .. } | Instruction::Jump { .. })
+            ) {
+                return Err(VmError::InvalidProgram(format!(
+                    "function {:?} can fall through",
+                    function.id
+                )));
+            }
+            let function_id = function.id;
+            let body = if reuse_analyses {
+                match previous.functions.get(&function_id) {
+                    Some(previous_body) if **previous_body == function => {
+                        reused.insert(function_id);
+                        std::sync::Arc::clone(previous_body)
+                    }
+                    _ => std::sync::Arc::new(function),
+                }
+            } else {
+                std::sync::Arc::new(function)
+            };
+            if functions.insert(function_id, body).is_some() {
+                return Err(VmError::DuplicateFunction(function_id));
+            }
+        }
+        for function_id in &direct_async {
+            let function = &functions[function_id];
+            let result = if reused.contains(function_id) {
+                match previous.function_results.get(function_id) {
+                    Some(result) => result.clone(),
+                    None => function_result_type(function)?,
+                }
+            } else {
+                function_result_type(function)?
+            };
+            if result.is_some() && !called_by_call.contains(function_id) {
+                return Err(VmError::AsyncResultMustBeVoid(*function_id));
+            }
+        }
+        let mut async_entries = direct_async;
+        let mut async_work: std::collections::VecDeque<FunctionId> =
+            async_entries.iter().copied().collect();
+        while let Some(callee) = async_work.pop_front() {
+            if let Some(callers_of_callee) = callers.get(&callee) {
+                for caller in callers_of_callee {
+                    if async_entries.insert(*caller) {
+                        async_work.push_back(*caller);
+                    }
+                }
+            }
+        }
+        let mut signatures = BTreeMap::new();
+        let mut function_arities = BTreeMap::new();
+        let mut function_results = BTreeMap::new();
+        let mut state_types = BTreeMap::new();
+        let mut required_state_ids = BTreeSet::new();
+        for function in functions.values() {
+            let cached = if reused.contains(&function.id) {
+                match (
+                    previous.function_arities.get(&function.id),
+                    previous.function_results.get(&function.id),
+                ) {
+                    (Some(arity), Some(result)) => Some((*arity, result.clone())),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let (result, arity) = match cached {
+                Some((arity, result)) => (result, arity),
+                None => {
+                    let result = function_result_type(function)?;
+                    let arity = infer_function_arity(function, limits.max_analysis_cells)?;
+                    (result, arity)
+                }
+            };
+            function_arities.insert(function.id, arity);
+            function_results.insert(function.id, result.clone());
+            signatures.insert(
+                function.id,
+                Signature {
+                    arguments: None,
+                    result,
+                },
+            );
+            for instruction in &function.instructions {
+                match instruction {
+                    Instruction::LoadState { dst, state } => {
+                        required_state_ids.insert(*state);
+                        let register_type =
+                            function.registers.get(dst.0 as usize).ok_or_else(|| {
+                                VmError::InvalidProgram("state load register out of bounds".into())
+                            })?;
+                        merge_state_type(&mut state_types, *state, register_type)?;
+                    }
+                    Instruction::StoreState { state, src } => {
+                        let register_type =
+                            function.registers.get(src.0 as usize).ok_or_else(|| {
+                                VmError::InvalidProgram("state store register out of bounds".into())
+                            })?;
+                        merge_state_type(&mut state_types, *state, register_type)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        check_call_edges(
+            &functions,
+            &mut signatures,
+            &function_arities,
+            &async_entries,
+            &capabilities,
+            &types,
+            limits,
+        )?;
+        let (state_identities, state_fingerprints, state_initializers) = build_state_maps(
+            &program.manifest.app_identity,
+            &program.state_schema,
+            &program.types_and_constants.constants,
+            limits,
+            &mut state_types,
+        )?;
+        let instance_id = NEXT_PROGRAM_INSTANCE_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| VmError::ProgramIdentityExhausted)?;
+        Ok(Self {
+            instance_id,
+            functions,
+            async_entries,
+            function_arities,
+            function_results,
+            constants: std::sync::Arc::new(program.types_and_constants.constants),
+            capabilities: std::sync::Arc::new(capabilities),
+            state_types,
+            state_identities,
+            state_fingerprints,
+            state_initializers,
+            required_state_ids,
+            types: std::sync::Arc::new(types),
+            limits,
+            content_catalogs: ContentCatalogs::empty(),
+            spawn_registry: Mutex::new(BTreeMap::new()),
+            next_spawn_handle: AtomicU64::new(1),
+            next_spawn_request_id: AtomicU64::new(1 << 32),
+        })
+    }
+
+    /// [`Self::verify_fork`] plus host capability-signature validation.
+    pub fn verify_fork_with_host(
+        previous: &VerifiedProgram,
+        program: PortableProgram,
+        limits: VmLimits,
+        host: &impl CapabilityHost,
+    ) -> Result<Self, VmError> {
+        let verified = Self::verify_fork(previous, program, limits)?;
         verified.validate_capability_signatures(host)?;
         Ok(verified)
     }
@@ -1851,6 +2142,11 @@ impl VerifiedProgram {
             });
         }
         let mut pc = start_pc;
+        // ABI 9 catch-handler stack for this frame (innermost last).
+        // Handlers are frame-local: the compiler only emits them in
+        // synchronous bodies that cannot suspend, so no handler is
+        // ever live at a `CallHostAsync`/`Call`-pending suspension.
+        let mut handlers: Vec<(usize, Register)> = Vec::new();
         while let Some(instruction) = function.instructions.get(pc) {
             context.meter.tick()?;
             match instruction {
@@ -2090,15 +2386,35 @@ impl VerifiedProgram {
                     args,
                 } => {
                     let values = self.read_arguments(id, args, function, &registers)?;
-                    match self.run_function_outcome(*callee, &values, context, allow_suspension)? {
-                        FrameOutcome::Complete(returned) => {
+                    // ABI 9: a thrown payload from the callee unwinds
+                    // to this frame's innermost handler when one is
+                    // active; otherwise it keeps propagating.
+                    let call_outcome =
+                        self.run_function_outcome(*callee, &values, context, allow_suspension);
+                    match call_outcome {
+                        Err(VmError::Thrown(payload)) => match handlers.pop() {
+                            Some((catch_target, error_dst)) => {
+                                self.write_register(
+                                    id,
+                                    error_dst,
+                                    payload,
+                                    function,
+                                    &mut registers,
+                                )?;
+                                pc = catch_target;
+                                continue;
+                            }
+                            None => return Err(VmError::Thrown(payload)),
+                        },
+                        Err(error) => return Err(error),
+                        Ok(FrameOutcome::Complete(returned)) => {
                             if let (Some(dst), Some(value)) = (dst, returned) {
                                 self.write_register(id, *dst, value, function, &mut registers)?;
                             } else if dst.is_some() {
                                 return Err(VmError::ReturnTypeMismatch(*callee));
                             }
                         }
-                        FrameOutcome::Pending(mut frame) => {
+                        Ok(FrameOutcome::Pending(mut frame)) => {
                             // ABI 8: suspend the caller below the callee
                             // frame; resume delivers the callee's return
                             // value into `dst` (see `resume_async`).
@@ -2448,6 +2764,52 @@ impl VerifiedProgram {
                     };
                     let value = found.ok_or(VmError::IndexOutOfBounds)?;
                     self.write_register(id, *dst, value, function, &mut registers)?;
+                }
+                Instruction::ListAppend { dst, list, item } => {
+                    let item_value = self.read_register(id, *item, function, &registers)?.clone();
+                    let mut items = match self.read_register(id, *list, function, &registers)? {
+                        Value::List(items) => items.clone(),
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *list,
+                            });
+                        }
+                    };
+                    if items.len() >= 100_000 {
+                        return Err(VmError::ValueLimitExceeded);
+                    }
+                    items.push(item_value);
+                    self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
+                }
+                Instruction::Throw { src } => {
+                    let payload = self.read_register(id, *src, function, &registers)?.clone();
+                    return Err(VmError::Thrown(payload));
+                }
+                Instruction::EnterTry {
+                    catch_target,
+                    error_dst,
+                } => {
+                    let target = *catch_target as usize;
+                    if target >= function.instructions.len() {
+                        return Err(VmError::InvalidProgramCounter {
+                            function: id,
+                            pc: target,
+                        });
+                    }
+                    if handlers.len() >= 64 {
+                        return Err(VmError::InvalidProgram(
+                            "try handler nesting limit exceeded".to_owned(),
+                        ));
+                    }
+                    handlers.push((target, *error_dst));
+                }
+                Instruction::ExitTry => {
+                    if handlers.pop().is_none() {
+                        return Err(VmError::InvalidProgram(
+                            "ExitTry without a matching EnterTry".to_owned(),
+                        ));
+                    }
                 }
                 Instruction::SpawnTask {
                     dst,
@@ -2952,6 +3314,13 @@ fn infer_function_arity(function: &FunctionBody, max_cells: usize) -> Result<usi
     let inferred = first_missing
         .map(|register| usize::from(register.0) + 1)
         .unwrap_or(0);
+    if inferred == 0 {
+        // The confirmation pass below would rerun the identical fixpoint
+        // (same argument count) and return the same `None`; skip it. This
+        // was half of every verify/fork's analysis cost for the common
+        // zero-argument function shape.
+        return Ok(0);
+    }
     if let Some(register) = definite_assignment(function, inferred, max_cells)? {
         return Err(VmError::UninitializedRead {
             function: function.id,
@@ -2982,81 +3351,120 @@ fn definite_assignment(
             actual: argument_count,
         });
     }
-    let mut successors = vec![Vec::<usize>::new(); instruction_count];
-    let mut predecessors = vec![Vec::<usize>::new(); instruction_count];
+    // Successors are stored flat (at most a jump target plus fallthrough per
+    // pc) and predecessors in CSR form: the previous Vec<Vec<_>> graph plus
+    // per-visit Vec allocations made this analysis dominate verify/fork cost.
+    // Bounds are checked in the same pc/successor order, so the first
+    // fall-through error is unchanged.
+    let mut successors = vec![[u32::MAX; 2]; instruction_count];
+    let mut successor_counts = vec![0u8; instruction_count];
+    let mut predecessor_counts = vec![0usize; instruction_count];
     for (pc, instruction) in function.instructions.iter().enumerate() {
-        let next = match instruction {
-            Instruction::Return { .. } => Vec::new(),
-            Instruction::Jump { target } => vec![*target as usize],
-            Instruction::JumpIf { target, .. } => vec![*target as usize, pc + 1],
-            _ => vec![pc + 1],
-        };
-        for successor in next {
+        let mut next = [pc + 1, usize::MAX];
+        let mut next_len = 1usize;
+        match instruction {
+            Instruction::Return { .. } | Instruction::Throw { .. } => next_len = 0,
+            Instruction::Jump { target } => next[0] = *target as usize,
+            Instruction::JumpIf { target, .. } => {
+                next[0] = *target as usize;
+                next[1] = pc + 1;
+                next_len = 2;
+            }
+            _ => {}
+        }
+        for &successor in &next[..next_len] {
             if successor >= instruction_count {
                 return Err(VmError::InvalidProgram(format!(
                     "function {:?} can fall through",
                     function.id
                 )));
             }
-            successors[pc].push(successor);
-            predecessors[successor].push(pc);
+            successors[pc][successor_counts[pc] as usize] = successor as u32;
+            successor_counts[pc] += 1;
+            predecessor_counts[successor] += 1;
         }
     }
+    let mut predecessor_offsets = vec![0usize; instruction_count + 1];
+    for pc in 0..instruction_count {
+        predecessor_offsets[pc + 1] = predecessor_offsets[pc] + predecessor_counts[pc];
+    }
+    let mut predecessors = vec![0u32; predecessor_offsets[instruction_count]];
+    let mut predecessor_cursor = predecessor_offsets[..instruction_count].to_vec();
+    for (pc, row) in successors.iter().enumerate() {
+        for &successor in &row[..successor_counts[pc] as usize] {
+            let successor = successor as usize;
+            predecessors[predecessor_cursor[successor]] = pc as u32;
+            predecessor_cursor[successor] += 1;
+        }
+    }
+    let successors_of = |pc: usize| &successors[pc][..successor_counts[pc] as usize];
+    let predecessors_of =
+        |pc: usize| &predecessors[predecessor_offsets[pc]..predecessor_offsets[pc + 1]];
     let mut reachable = vec![false; instruction_count];
     let mut queue = std::collections::VecDeque::from([0usize]);
     reachable[0] = true;
     while let Some(pc) = queue.pop_front() {
-        for successor in &successors[pc] {
-            if !reachable[*successor] {
-                reachable[*successor] = true;
-                queue.push_back(*successor);
+        for successor in successors_of(pc) {
+            let successor = *successor as usize;
+            if !reachable[successor] {
+                reachable[successor] = true;
+                queue.push_back(successor);
             }
         }
     }
 
     // Must-analysis starts at the lattice top. The initial function entry is
-    // an additional predecessor containing only positional arguments.
-    let mut outgoing = vec![vec![true; register_count]; instruction_count];
-    let mut incoming = vec![vec![true; register_count]; instruction_count];
+    // an additional predecessor containing only positional arguments. Sets are
+    // flat rows (pc * register_count) with reused scratch rows.
+    let mut outgoing = vec![true; instruction_count * register_count];
+    let mut incoming = vec![true; instruction_count * register_count];
+    let mut next_in = vec![false; register_count];
+    let mut next_out = vec![false; register_count];
     let mut work =
         std::collections::VecDeque::from_iter((0..instruction_count).filter(|pc| reachable[*pc]));
     let mut queued = reachable.clone();
     while let Some(pc) = work.pop_front() {
         queued[pc] = false;
-        let mut next_in = if pc == 0 {
-            let mut initial = vec![false; register_count];
-            initial[..argument_count].fill(true);
-            initial
+        if pc == 0 {
+            next_in.fill(false);
+            next_in[..argument_count].fill(true);
         } else {
-            vec![true; register_count]
-        };
+            next_in.fill(true);
+        }
         let mut has_predecessor = pc == 0;
-        for predecessor in &predecessors[pc] {
-            if !reachable[*predecessor] {
+        for predecessor in predecessors_of(pc) {
+            let predecessor = *predecessor as usize;
+            if !reachable[predecessor] {
                 continue;
             }
             has_predecessor = true;
-            for (slot, definitely_set) in next_in.iter_mut().zip(&outgoing[*predecessor]) {
+            let base = predecessor * register_count;
+            for (slot, definitely_set) in next_in
+                .iter_mut()
+                .zip(&outgoing[base..base + register_count])
+            {
                 *slot &= *definitely_set;
             }
         }
         if !has_predecessor {
             continue;
         }
-        let mut next_out = next_in.clone();
-        for register in written_registers(&function.instructions[pc]) {
-            if let Some(slot) = next_out.get_mut(register.0 as usize) {
-                *slot = true;
+        next_out.copy_from_slice(&next_in);
+        for_each_written_register(&function.instructions[pc], |register| {
+            if (register.0 as usize) < register_count {
+                next_out[register.0 as usize] = true;
             }
-        }
-        let changed = incoming[pc] != next_in || outgoing[pc] != next_out;
-        incoming[pc] = next_in;
-        outgoing[pc] = next_out;
+        });
+        let row = pc * register_count..(pc + 1) * register_count;
+        let changed = incoming[row.clone()] != next_in[..] || outgoing[row.clone()] != next_out[..];
+        incoming[row.clone()].copy_from_slice(&next_in);
+        outgoing[row].copy_from_slice(&next_out);
         if changed {
-            for successor in &successors[pc] {
-                if reachable[*successor] && !queued[*successor] {
-                    queued[*successor] = true;
-                    work.push_back(*successor);
+            for successor in successors_of(pc) {
+                let successor = *successor as usize;
+                if reachable[successor] && !queued[successor] {
+                    queued[successor] = true;
+                    work.push_back(successor);
                 }
             }
         }
@@ -3066,26 +3474,24 @@ fn definite_assignment(
         if !reachable[pc] {
             continue;
         }
-        for register in read_registers(instruction) {
-            if !incoming[pc]
-                .get(register.0 as usize)
-                .copied()
-                .unwrap_or(false)
+        let base = pc * register_count;
+        for_each_read_register(instruction, |register| {
+            let definitely_set =
+                (register.0 as usize) < register_count && incoming[base + register.0 as usize];
+            if !definitely_set
                 && first_missing.is_none_or(|current: Register| current.0 < register.0)
             {
                 first_missing = Some(register);
             }
-        }
+        });
     }
     Ok(first_missing)
 }
 
-fn read_registers(instruction: &Instruction) -> Vec<Register> {
+fn for_each_read_register<F: FnMut(Register)>(instruction: &Instruction, mut f: F) {
     match instruction {
-        Instruction::Const { .. } | Instruction::LoadState { .. } | Instruction::Jump { .. } => {
-            vec![]
-        }
-        Instruction::Move { src, .. } | Instruction::StoreState { src, .. } => vec![*src],
+        Instruction::Const { .. } | Instruction::LoadState { .. } | Instruction::Jump { .. } => {}
+        Instruction::Move { src, .. } | Instruction::StoreState { src, .. } => f(*src),
         Instruction::AddI32 { lhs, rhs, .. }
         | Instruction::AddI64 { lhs, rhs, .. }
         | Instruction::AddF64 { lhs, rhs, .. }
@@ -3106,35 +3512,52 @@ fn read_registers(instruction: &Instruction) -> Vec<Register> {
         | Instruction::LessEqual { lhs, rhs, .. }
         | Instruction::Greater { lhs, rhs, .. }
         | Instruction::GreaterEqual { lhs, rhs, .. }
-        | Instruction::Equal { lhs, rhs, .. } => vec![*lhs, *rhs],
-        Instruction::JumpIf { condition, .. } => vec![*condition],
+        | Instruction::Equal { lhs, rhs, .. } => {
+            f(*lhs);
+            f(*rhs);
+        }
+        Instruction::JumpIf { condition, .. } => f(*condition),
         Instruction::Call { args, .. }
         | Instruction::CallHost { args, .. }
-        | Instruction::CallHostAsync { args, .. } => args.clone(),
-        Instruction::MakeRecord { fields, .. } => fields.clone(),
-        Instruction::GetField { record, .. } => vec![*record],
-        Instruction::MakeEnum { payload, .. } => payload.iter().copied().collect(),
-        Instruction::GetEnumVariant { source, .. } => vec![*source],
-        Instruction::GetEnumPayload { source, .. } => vec![*source],
-        Instruction::MakeList { items, .. } | Instruction::MakeSet { items, .. } => items.clone(),
-        Instruction::MakeMap { pairs, .. } => pairs.clone(),
+        | Instruction::CallHostAsync { args, .. } => args.iter().for_each(|arg| f(*arg)),
+        Instruction::MakeRecord { fields, .. } => fields.iter().for_each(|field| f(*field)),
+        Instruction::GetField { record, .. } => f(*record),
+        Instruction::MakeEnum { payload, .. } => payload.iter().for_each(|item| f(*item)),
+        Instruction::GetEnumVariant { source, .. } => f(*source),
+        Instruction::GetEnumPayload { source, .. } => f(*source),
+        Instruction::MakeList { items, .. } | Instruction::MakeSet { items, .. } => {
+            items.iter().for_each(|item| f(*item))
+        }
+        Instruction::MakeMap { pairs, .. } => pairs.iter().for_each(|pair| f(*pair)),
         Instruction::MakeRange {
             start, end, step, ..
         } => {
-            let mut reads = vec![*start, *end];
-            reads.extend(step.iter().copied());
-            reads
+            f(*start);
+            f(*end);
+            step.iter().for_each(|item| f(*item));
         }
-        Instruction::SpawnTask { args, .. } => args.clone(),
-        Instruction::CancelTask { src } => vec![*src],
-        Instruction::MapGet { map, key, .. } => vec![*map, *key],
-        Instruction::ListLen { list, .. } => vec![*list],
-        Instruction::ListGet { list, index, .. } => vec![*list, *index],
-        Instruction::Return { value } => value.iter().copied().collect(),
+        Instruction::SpawnTask { args, .. } => args.iter().for_each(|arg| f(*arg)),
+        Instruction::CancelTask { src } => f(*src),
+        Instruction::MapGet { map, key, .. } => {
+            f(*map);
+            f(*key);
+        }
+        Instruction::ListAppend { list, item, .. } => {
+            f(*list);
+            f(*item);
+        }
+        Instruction::Throw { src } => f(*src),
+        Instruction::EnterTry { .. } | Instruction::ExitTry => {}
+        Instruction::ListLen { list, .. } => f(*list),
+        Instruction::ListGet { list, index, .. } => {
+            f(*list);
+            f(*index);
+        }
+        Instruction::Return { value } => value.iter().for_each(|item| f(*item)),
     }
 }
 
-fn written_registers(instruction: &Instruction) -> Vec<Register> {
+fn for_each_written_register<F: FnMut(Register)>(instruction: &Instruction, mut f: F) {
     match instruction {
         Instruction::Const { dst, .. }
         | Instruction::LoadState { dst, .. }
@@ -3170,17 +3593,21 @@ fn written_registers(instruction: &Instruction) -> Vec<Register> {
         | Instruction::MakeMap { dst, .. }
         | Instruction::MakeRange { dst, .. }
         | Instruction::MapGet { dst, .. }
+        | Instruction::ListAppend { dst, .. }
         | Instruction::ListLen { dst, .. }
-        | Instruction::ListGet { dst, .. } => vec![*dst],
+        | Instruction::ListGet { dst, .. } => f(*dst),
         Instruction::Call { dst, .. }
         | Instruction::CallHost { dst, .. }
         | Instruction::CallHostAsync { dst, .. }
-        | Instruction::SpawnTask { dst, .. } => dst.iter().copied().collect(),
-        Instruction::CancelTask { .. } => vec![],
-        Instruction::StoreState { .. }
+        | Instruction::SpawnTask { dst, .. } => dst.iter().for_each(|item| f(*item)),
+        Instruction::CancelTask { .. }
+        | Instruction::Throw { .. }
+        | Instruction::EnterTry { .. }
+        | Instruction::ExitTry
+        | Instruction::StoreState { .. }
         | Instruction::Jump { .. }
         | Instruction::JumpIf { .. }
-        | Instruction::Return { .. } => vec![],
+        | Instruction::Return { .. } => {}
     }
 }
 fn function_result_type(function: &FunctionBody) -> Result<Option<RegisterType>, VmError> {
@@ -3755,6 +4182,83 @@ mod tests {
         assert!(matches!(result, Err(VmError::InvalidProgram(_))));
         let host = CountingHost { calls: 0 };
         assert_eq!(host.calls, 0);
+    }
+
+    #[test]
+    fn verify_fork_reuses_unchanged_bodies_and_matches_verify() {
+        let make = || {
+            program(
+                vec![
+                    FunctionBody {
+                        id: FunctionId(1),
+                        registers: vec![RegisterType::I64],
+                        instructions: vec![
+                            Instruction::Const {
+                                dst: Register(0),
+                                value: 0,
+                            },
+                            Instruction::Return {
+                                value: Some(Register(0)),
+                            },
+                        ],
+                    },
+                    FunctionBody {
+                        id: FunctionId(2),
+                        registers: vec![RegisterType::I64, RegisterType::I64],
+                        instructions: vec![
+                            Instruction::AddI64 {
+                                dst: Register(1),
+                                lhs: Register(0),
+                                rhs: Register(0),
+                            },
+                            Instruction::Return {
+                                value: Some(Register(1)),
+                            },
+                        ],
+                    },
+                ],
+                vec![Constant::I64(1), Constant::I64(2)],
+                vec![],
+            )
+        };
+        let previous = VerifiedProgram::verify(make(), VmLimits::default()).expect("verify");
+        // Unchanged candidate: previous bodies and analyses are reused.
+        let forked =
+            VerifiedProgram::verify_fork(&previous, make(), VmLimits::default()).expect("fork");
+        assert!(std::sync::Arc::ptr_eq(
+            &forked.functions[&FunctionId(1)],
+            &previous.functions[&FunctionId(1)]
+        ));
+        assert_eq!(forked.function_arities, previous.function_arities);
+        assert_eq!(forked.function_results, previous.function_results);
+        // One changed body: fresh Arc for it, reuse for the other, and the
+        // same analyses a fresh verify computes.
+        let mut changed = make();
+        changed.functions[1].instructions[0] = Instruction::Const {
+            dst: Register(1),
+            value: 1,
+        };
+        let forked = VerifiedProgram::verify_fork(&previous, changed.clone(), VmLimits::default())
+            .expect("fork changed");
+        let fresh = VerifiedProgram::verify(changed, VmLimits::default()).expect("verify changed");
+        assert!(std::sync::Arc::ptr_eq(
+            &forked.functions[&FunctionId(1)],
+            &previous.functions[&FunctionId(1)]
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &forked.functions[&FunctionId(2)],
+            &previous.functions[&FunctionId(2)]
+        ));
+        assert_eq!(forked.function_arities, fresh.function_arities);
+        assert_eq!(forked.function_results, fresh.function_results);
+        // Invalid changed body: fork and verify report the same error.
+        let mut invalid = make();
+        invalid.functions[1].registers = vec![RegisterType::I32];
+        let fork_err =
+            VerifiedProgram::verify_fork(&previous, invalid.clone(), VmLimits::default()).err();
+        let fresh_err = VerifiedProgram::verify(invalid, VmLimits::default()).err();
+        assert!(matches!(fork_err, Some(VmError::InvalidProgram(_))));
+        assert_eq!(format!("{fork_err:?}"), format!("{fresh_err:?}"));
     }
 
     #[test]

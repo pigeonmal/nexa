@@ -253,6 +253,8 @@ struct NexaUpdateCandidateHarness {
             return imageNode(in: child)
         case let .virtualizedCount(_, _, rowTemplate):
             return imageNode(in: rowTemplate)
+        case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
+            return (headerTemplates + [rowTemplate]).lazy.compactMap(imageNode(in:)).first
         case .text, .button, .navigate:
             return nil
         }

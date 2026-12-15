@@ -69,11 +69,11 @@ struct NexaPortableNodeHost: View {
                 case let .stack(_, children):
                     NexaPortableNativePrimitives.stack {
                         ForEach(children) { grandchild in
-                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
+                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
                         }
                     }
                 default:
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
                 }
             }
             .modifier(NexaPortableStyleModifier(style: resolved, catalogs: contentCatalogs))
@@ -83,7 +83,7 @@ struct NexaPortableNodeHost: View {
                 NexaPortableExtractionReader(
                     bindings: bindings,
                     source: extraction,
-                    rowIndex: rowIndex
+                    rowIndex: rowIndex, sectionIndex: sectionIndex
                 ) { value in
                     NexaPortableNativePrimitives.text(nexaPortableFormat(value, fallback: fallback))
                 }
@@ -110,13 +110,13 @@ struct NexaPortableNodeHost: View {
         case let .column(_, spacing, children):
             NexaPortableNativePrimitives.column(spacing: spacing) {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
                 }
             }
         case let .row(_, spacing, children):
             NexaPortableNativePrimitives.row(spacing: spacing) {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
                 }
             }
         case let .button(_, title, functionID):
@@ -125,7 +125,7 @@ struct NexaPortableNodeHost: View {
                 NexaPortableExtractionReader(
                     bindings: bindings,
                     source: extraction,
-                    rowIndex: rowIndex
+                    rowIndex: rowIndex, sectionIndex: sectionIndex
                 ) { value in
                     NexaPortableNativePrimitives.button(nexaPortableFormat(value, fallback: fallback)) {
                         dispatch(functionID, node.id)
@@ -139,7 +139,7 @@ struct NexaPortableNodeHost: View {
         case let .stack(_, children):
             NexaPortableNativePrimitives.stack {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
                 }
             }
         case let .branch(_, source, child):
@@ -151,7 +151,7 @@ struct NexaPortableNodeHost: View {
                     NexaPortableExtractionReader(
                         bindings: bindings,
                         source: extraction,
-                        rowIndex: rowIndex
+                        rowIndex: rowIndex, sectionIndex: sectionIndex
                     ) { value in
                         NexaPortableNativePrimitives.text(nexaPortableFormat(value, fallback: fallback))
                     }
@@ -165,7 +165,7 @@ struct NexaPortableNodeHost: View {
                 NexaPortableExtractionReader(
                     bindings: bindings,
                     source: extraction,
-                    rowIndex: rowIndex
+                    rowIndex: rowIndex, sectionIndex: sectionIndex
                 ) { value in
                     NexaPortableFastList(
                         count: count.resolvedCount(currentValue: value),
@@ -177,6 +177,34 @@ struct NexaPortableNodeHost: View {
             case .constant, .binding:
                 NexaPortableFastList(
                     count: currentCount(for: count),
+                    rowTemplate: rowTemplate,
+                    bindings: bindings,
+                    dispatch: dispatch
+                )
+            }
+        case let .virtualizedSections(_, sections, collection, headerTemplates, rowTemplate):
+            // Re-render on collection state changes via the sections
+            // count extraction (same state identity as `collection`).
+            switch sections {
+            case let .extraction(extraction, _):
+                NexaPortableExtractionReader(
+                    bindings: bindings,
+                    source: extraction,
+                    rowIndex: rowIndex,
+                    sectionIndex: sectionIndex
+                ) { _ in
+                    NexaPortableSectionsList(
+                        collection: collection,
+                        headerTemplates: headerTemplates,
+                        rowTemplate: rowTemplate,
+                        bindings: bindings,
+                        dispatch: dispatch
+                    )
+                }
+            case .constant, .binding:
+                NexaPortableSectionsList(
+                    collection: collection,
+                    headerTemplates: headerTemplates,
                     rowTemplate: rowTemplate,
                     bindings: bindings,
                     dispatch: dispatch
@@ -358,6 +386,17 @@ struct NexaPortableNodeHost: View {
         if let v = number(22) { resolved.offsetY = v }
         if let v = number(23) { resolved.rotation = v }
         if let v = number(24) { resolved.blur = v }
+        // ABI 9 dynamic shadow parts (codes 61..=64) over the static
+        // shadow placeholder.
+        if style.dynamicFields.contains(where: { (61...64).contains($0.field) }) {
+            var shadow = resolved.shadow ?? NexaPortableStyleShadow(
+                color: .rgba(0, 0, 0, 255), radius: 0, x: 0, y: 0)
+            if let v = color(61) { shadow.color = v }
+            if let v = number(62) { shadow.radius = v }
+            if let v = number(63) { shadow.x = v }
+            if let v = number(64) { shadow.y = v }
+            resolved.shadow = shadow
+        }
         resolved.padding = edge(25, resolved.padding)
         resolved.margin = edge(29, resolved.margin)
         for (field, target) in [(33 as UInt8, \NexaPortableStyleSpec.italic), (34 as UInt8, \NexaPortableStyleSpec.underline), (35 as UInt8, \NexaPortableStyleSpec.strikethrough)] {
@@ -701,23 +740,26 @@ private struct NexaPortableExtractionReader<Content: View>: View {
     @ObservedObject var bindings: NexaPortableBindingStore
     let source: NexaPortableExtractionSource
     let rowIndex: Int?
+    var sectionIndex: Int? = nil
     let content: (NexaPortableBindingValue?) -> Content
 
     init(
         bindings: NexaPortableBindingStore,
         source: NexaPortableExtractionSource,
         rowIndex: Int?,
+        sectionIndex: Int? = nil,
         @ViewBuilder content: @escaping (NexaPortableBindingValue?) -> Content
     ) {
         self.bindings = bindings
         self.source = source
         self.rowIndex = rowIndex
+        self.sectionIndex = sectionIndex
         self.content = content
     }
 
     var body: some View {
         if let box = bindings.stateBox(for: source, rowIndex: rowIndex) {
-            NexaPortableStateBoxReader(box: box, source: source, rowIndex: rowIndex, content: content)
+            NexaPortableStateBoxReader(box: box, source: source, rowIndex: rowIndex, sectionIndex: sectionIndex, content: content)
         } else {
             content(nil)
         }
@@ -805,17 +847,101 @@ private func nexaPortableStyleColorFromString(_ text: String) -> NexaPortableSty
     return .token(text)
 }
 
+/// Composite-preserving extraction walk for sectioned lists: applies
+/// field/index/enum-payload steps and returns the composite value
+/// itself (the scalar walk above rejects lists at the end).
+private func nexaPortableHostComposite(
+    _ value: NexaPortableBindingValue,
+    path: [NexaPortableExtractionStep]
+) -> NexaPortableCompositeValue? {
+    guard case let .composite(start) = value else { return path.isEmpty ? nil : nil }
+    var current = start
+    for step in path {
+        switch (step, current) {
+        case let (.field(index), .record(_, fields)):
+            guard fields.indices.contains(Int(index)) else { return nil }
+            current = fields[Int(index)]
+        case let (.index(index), .list(items)):
+            guard items.indices.contains(Int(index)) else { return nil }
+            current = items[Int(index)]
+        case let (.enumPayload(variant), .enumValue(_, actual, payload)):
+            guard actual == variant, let payload else { return nil }
+            current = payload
+        default:
+            return nil
+        }
+    }
+    return current
+}
+
+/// ABI 8 sectioned FastList rendering (wire tag 13): one SwiftUI
+/// `Section` per list-of-lists element, header templates in the
+/// section header (section-index context), row templates keyed by
+/// (section, row) with both indices in context for mode 3/4/5
+/// extraction resolution.
+private struct NexaPortableSectionsList: View {
+    let collection: NexaPortableExtractionSource
+    let headerTemplates: [NexaPortableNode]
+    let rowTemplate: NexaPortableNode
+    let bindings: NexaPortableBindingStore
+    let dispatch: (UInt32, UInt64) -> Void
+
+    var body: some View {
+        let counts = sectionCounts()
+        List {
+            ForEach(0..<counts.count, id: \.self) { section in
+                Section {
+                    ForEach(0..<counts[section], id: \.self) { row in
+                        NexaPortableNodeHost(
+                            node: rowTemplate,
+                            bindings: bindings,
+                            dispatch: dispatch,
+                            rowIndex: row,
+                            sectionIndex: section
+                        )
+                        .id("\(section):\(row)")
+                    }
+                } header: {
+                    ForEach(headerTemplates) { header in
+                        NexaPortableNodeHost(
+                            node: header,
+                            bindings: bindings,
+                            dispatch: dispatch,
+                            sectionIndex: section
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func sectionCounts() -> [Int] {
+        guard let box = bindings.stateBox(for: collection, rowIndex: nil),
+              let composite = nexaPortableHostComposite(box.entry.value, path: collection.path),
+              case let .list(sections) = composite else {
+            return []
+        }
+        return sections.map { section in
+            if case let .list(rows) = section {
+                return min(rows.count, 100_000)
+            }
+            return 0
+        }
+    }
+}
+
 private struct NexaPortableStateBoxReader<Content: View>: View {
     @ObservedObject var box: NexaPortableStateBox
     let source: NexaPortableExtractionSource
     let rowIndex: Int?
+    var sectionIndex: Int? = nil
     let content: (NexaPortableBindingValue?) -> Content
 
     var body: some View {
         content(
             nexaPortableHostApplyExtraction(
                 box.entry.value, path: source.path,
-                rowIndex: rowIndex ?? 0, sectionIndex: 0
+                rowIndex: rowIndex ?? 0, sectionIndex: sectionIndex ?? 0
             ) ?? source.fallbackValue
         )
     }

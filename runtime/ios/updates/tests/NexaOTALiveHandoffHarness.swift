@@ -398,6 +398,9 @@ struct NexaOTALiveHandoffHarness {
             return navigateNodes(in: child)
         case let .virtualizedCount(_, _, rowTemplate):
             return navigateNodes(in: rowTemplate)
+        case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
+            return headerTemplates.flatMap(navigateNodes(in:))
+                + navigateNodes(in: rowTemplate)
         case .text, .button, .image:
             return []
         }
@@ -415,6 +418,8 @@ struct NexaOTALiveHandoffHarness {
             return imageNode(in: child)
         case let .virtualizedCount(_, _, rowTemplate):
             return imageNode(in: rowTemplate)
+        case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
+            return (headerTemplates + [rowTemplate]).lazy.compactMap(imageNode(in:)).first
         case .text, .button, .navigate:
             return nil
         }

@@ -336,6 +336,9 @@ struct NexaOTAPhase7ClosureHarness {
             return navigateNodes(in: child)
         case let .virtualizedCount(_, _, rowTemplate):
             return navigateNodes(in: rowTemplate)
+        case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
+            return headerTemplates.flatMap(navigateNodes(in:))
+                + navigateNodes(in: rowTemplate)
         case .text, .button, .image:
             return []
         }

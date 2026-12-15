@@ -39,4 +39,73 @@ internal fun NexaPortableFastList(
     }
 }
 
+/**
+ * ABI 8 sectioned FastList (wire tag 13): one lazy section per
+ * list-of-lists element. Header templates render in section-index
+ * context; row templates render per (section, row) with both
+ * indices threaded into extraction resolution (modes 3/4/5).
+ */
+@Composable
+internal fun NexaPortableSectionsList(
+    sourceCount: NexaPortableListCount,
+    collection: NexaPortableExtractionSource,
+    headerTemplates: List<NexaPortableNode>,
+    rowTemplate: NexaPortableNode,
+    bindings: NexaPortableBindingState,
+    dispatch: (UInt, ULong, ULong) -> Unit,
+    navigate: (Long) -> Unit,
+) {
+    // Recompose when the count extraction's state changes; the
+    // collection source shares that state identity.
+    val sectionTotal = when (sourceCount) {
+        is NexaPortableListCount.Constant -> sourceCount.value
+        is NexaPortableListCount.Binding -> when (val value = bindings.valueFor(sourceCount.key)) {
+            is NexaPortableValue.IntValue -> value.value
+            else -> sourceCount.fallback
+        }
+        is NexaPortableListCount.Extraction -> when (
+            val value = bindings.extractedValue(sourceCount.source, null)
+        ) {
+            is NexaPortableValue.IntValue -> value.value
+            else -> sourceCount.fallback
+        }
+    }.takeIf { it in 0..MAX_PORTABLE_LIST_COUNT } ?: 0
+    val base = bindings.stateEntry(collection.stateId, collection.owner, collection.fingerprint, null)
+    val sections = base?.let { nexaPortableHostApplyExtractionComposite(it, collection.path) }
+        as? NexaPortableValue.ListValue
+    val counts = if (sections == null) {
+        List(sectionTotal) { 0 }
+    } else {
+        sections.items.map { section ->
+            ((section as? NexaPortableValue.ListValue)?.items?.size ?: 0)
+                .coerceIn(0, MAX_PORTABLE_LIST_COUNT)
+        }
+    }
+    LazyColumn {
+        counts.forEachIndexed { sectionIndex, rowCount ->
+            item(key = "s$sectionIndex-h") {
+                headerTemplates.forEach { header ->
+                    key(header.id) {
+                        NexaPortableNodeHost(
+                            header, bindings, dispatch, navigate,
+                            rowIndex = null, sectionIndex = sectionIndex,
+                        )
+                    }
+                }
+            }
+            items(
+                count = rowCount,
+                key = { row -> "s$sectionIndex-r$row" },
+            ) { row ->
+                key(row, rowTemplate.id) {
+                    NexaPortableNodeHost(
+                        rowTemplate, bindings, dispatch, navigate,
+                        rowIndex = row, sectionIndex = sectionIndex,
+                    )
+                }
+            }
+        }
+    }
+}
+
 private const val MAX_PORTABLE_LIST_COUNT = 100_000

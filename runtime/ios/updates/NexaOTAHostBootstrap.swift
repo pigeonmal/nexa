@@ -120,6 +120,9 @@ enum NexaLiveNavigationMapping {
             return navigateDestinations(in: child)
         case let .virtualizedCount(_, _, rowTemplate):
             return navigateDestinations(in: rowTemplate)
+        case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
+            return headerTemplates.flatMap(navigateDestinations(in:))
+                + navigateDestinations(in: rowTemplate)
         case .text, .button, .image:
             return []
         }

@@ -86,10 +86,10 @@ enum NexaPortableStyleColor: Equatable {
 
 /// Bounded shadow inside a style spec: color, radius, x/y offsets.
 struct NexaPortableStyleShadow: Equatable {
-    let color: NexaPortableStyleColor
-    let radius: Double
-    let x: Double
-    let y: Double
+    var color: NexaPortableStyleColor
+    var radius: Double
+    var x: Double
+    var y: Double
 }
 
 /// Button corner shape inside a style spec.
@@ -196,6 +196,18 @@ indirect enum NexaPortableNode: Identifiable {
     case branch(id: UInt64, source: NexaPortableValueSource, child: NexaPortableNode)
     case navigate(id: UInt64, title: NexaPortableText, destination: UInt64)
     case virtualizedCount(id: UInt64, count: NexaPortableCount, rowTemplate: NexaPortableNode)
+    /// ABI 8 sectioned FastList (wire tag 13): `sections` is the outer
+    /// list length extraction, `collection` walks to the list-of-lists
+    /// value for per-section row counts, header templates render once
+    /// per section (section-index context), `rowTemplate` renders per
+    /// (section, row) with both indices in context.
+    case virtualizedSections(
+        id: UInt64,
+        sections: NexaPortableCount,
+        collection: NexaPortableExtractionSource,
+        headerTemplates: [NexaPortableNode],
+        rowTemplate: NexaPortableNode
+    )
     /// ABI 7 styled node: the trailing style-constant argument of `child`
     /// (same node id), applied by the host in canonical order.
     case styled(id: UInt64, style: NexaPortableStyleSpec, child: NexaPortableNode)
@@ -206,6 +218,7 @@ indirect enum NexaPortableNode: Identifiable {
              let .image(id, _, _, _, _, _),
              let .button(id, _, _), let .stack(id, _), let .branch(id, _, _),
              let .navigate(id, _, _), let .virtualizedCount(id, _, _),
+             let .virtualizedSections(id, _, _, _, _),
              let .styled(id, _, _): id
         }
     }

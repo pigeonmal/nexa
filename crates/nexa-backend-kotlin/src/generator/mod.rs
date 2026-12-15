@@ -2684,11 +2684,13 @@ internal class NexaNavigationTitleSlot {
 internal val LocalNexaNavigationTitleSlot =
     androidx.compose.runtime.staticCompositionLocalOf<NexaNavigationTitleSlot?> { null }
 
+// nexa-codegen: LocalNexaTabActive
 internal val LocalNexaTabActive =
     androidx.compose.runtime.staticCompositionLocalOf<Boolean> { true }
 
 // Tracks pushed destinations through nested NavigationStacks so bottom bars
 // can respond without sharing a concrete NavController.
+// nexa-codegen: LocalNexaNavigationStackDepth
 internal val LocalNexaNavigationStackDepth =
     androidx.compose.runtime.staticCompositionLocalOf<Int> { 0 }
 

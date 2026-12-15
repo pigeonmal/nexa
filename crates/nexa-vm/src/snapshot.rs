@@ -1292,6 +1292,49 @@ mod tests {
             "  clone+verify: {:.1} us/iter (sink {sink})",
             started.elapsed().as_micros() as f64 / ITERATIONS as f64
         );
+        // Fork path: unchanged candidate reuses previous bodies/analyses;
+        // one changed function re-analyzes only that body. The program
+        // clone above remains (FFI fork-site cost) until hosts move
+        // sections instead of cloning the candidate program.
+        let started = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..ITERATIONS {
+            let candidate = VerifiedProgram::verify_fork(
+                &previous,
+                program.clone(),
+                crate::VmLimits::default(),
+            )
+            .expect("verify_fork");
+            sink += candidate.functions.len();
+            assert!(std::sync::Arc::ptr_eq(
+                &candidate.functions[&nexa_bytecode::FunctionId(1)],
+                &previous.functions[&nexa_bytecode::FunctionId(1)]
+            ));
+        }
+        eprintln!(
+            "  clone+verify_fork (unchanged): {:.1} us/iter (sink {sink})",
+            started.elapsed().as_micros() as f64 / ITERATIONS as f64
+        );
+        let mut changed_program = program.clone();
+        changed_program.functions[0].instructions[0] = Instruction::Const {
+            dst: nexa_bytecode::Register(1),
+            value: 1,
+        };
+        let started = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..ITERATIONS {
+            let candidate = VerifiedProgram::verify_fork(
+                &previous,
+                changed_program.clone(),
+                crate::VmLimits::default(),
+            )
+            .expect("verify_fork changed");
+            sink += candidate.functions.len();
+        }
+        eprintln!(
+            "  clone+verify_fork (1 changed fn): {:.1} us/iter (sink {sink})",
+            started.elapsed().as_micros() as f64 / ITERATIONS as f64
+        );
         let started = Instant::now();
         for _ in 0..ITERATIONS {
             let reconciled = previous

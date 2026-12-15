@@ -478,6 +478,8 @@ internal object NexaLiveNavigationMapping {
         is NexaPortableNode.StackNode -> node.children.flatMap(::navigateDestinations)
         is NexaPortableNode.BranchNode -> navigateDestinations(node.child)
         is NexaPortableNode.VirtualizedCountNode -> navigateDestinations(node.rowTemplate)
+        is NexaPortableNode.VirtualizedSectionsNode ->
+            node.headerTemplates.flatMap(::navigateDestinations) + navigateDestinations(node.rowTemplate)
         is NexaPortableNode.TextNode,
         is NexaPortableNode.ImageNode,
         is NexaPortableNode.ButtonNode -> emptyList()

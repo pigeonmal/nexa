@@ -42,7 +42,6 @@ public enum NexaDevKeys {
     public static let msgHello = "hello"
     public static let msgAcknowledge = "acknowledge"
     public static let msgRequestFullModule = "request_full_module"
-    public static let msgDisconnect = "disconnect"
     public static let msgOpenInEditor = "open_in_editor"
     public static let msgFramePresented = "frame_presented"
 

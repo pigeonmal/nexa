@@ -193,6 +193,9 @@ enum NexaPortableDevConnectionFixture {
                 visit(child)
             case let .virtualizedCount(_, _, rowTemplate):
                 visit(rowTemplate)
+            case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
+                headerTemplates.forEach(visit)
+                visit(rowTemplate)
             }
         }
         program.screens.forEach { visit($0.content) }

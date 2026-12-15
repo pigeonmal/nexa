@@ -14,29 +14,35 @@
 //! evaluator branch stays reachable by mixed programs even for constructs
 //! that lower portably on their own.
 //!
-//! Phase 8C Wave-2 re-audit (verified against the current
-//! `nexa-compiler/src/portable.rs` rejection sites and the native portable
-//! decoders): portable lowering now covers concat/interpolation,
-//! comparisons/arithmetic, custom components, static and dynamic style
-//! fields, screen-local state, screen parameters, lifecycle hooks
-//! (`onAppear`/`onDisappear`/`onFocus`/`onBlur`, per-instance component
-//! hooks), count- and collection-based FastList items, conditional
-//! `If`/`When` plus scalar `SelectionScope` expansion, Set/Map/range
-//! expressions, async helpers with `SpawnTask`/`CancelTask` handles, and
-//! receiver-less non-generic plugin `NativeCall` capability minting (ABI
-//! pinned to 1 — typed IR carries no plugin manifest ABI).
+//! Phase 8D Census v2 (verified against the current
+//! `nexa-compiler/src/portable.rs` rejection sites and both native
+//! portable decoders): portable lowering now additionally covers
+//! sectioned FastList rendering (ABI 8 tag 13 in both decoders/renderers),
+//! collection transforms `map`/`filter`/`flatMap`/`reduce` (inlined
+//! closures), `keys()`/`values()` map forms, triples, and synchronous
+//! throw/catch (ABI 9 opcodes 47–49) on top of the 8C coverage
+//! (concat/interpolation, comparisons/arithmetic, custom components,
+//! static and dynamic style fields, screen-local state/parameters,
+//! lifecycle hooks incl. per-instance, count/collection FastList items,
+//! `If`/`When` + scalar `SelectionScope`, Set/Map/range opcodes, async
+//! non-Void helpers with `SpawnTask`/`CancelTask` handles, receiver-less
+//! non-generic plugin `NativeCall` minting).
 //!
-//! Still rejected portably (each keeps the corresponding Dev IR piece
-//! alive): sectioned FastList native rendering (decoders fail closed on
-//! ABI 8 tag 13 pending host section support) and non-default FastList
-//! options / swipe / refresh row actions; plugin component adapters as
-//! native views (host-registered by stable adapter id; `ComponentRef`
-//! handles and instance methods have no portable representation), generic
-//! plugin codecs, and plugin instance methods; screen return values and
-//! screen presentation config; throwing functions/calls; collection
-//! transforms/utilities and closures; `keys()`/`values()` map forms;
-//! triples, optional indexing, class construction, and non-literal
-//! dynamic style colors.
+//! None of that coverage retires a Dev IR renderer/evaluator branch: a
+//! program containing any still-blocked construct routes whole-program
+//! to Dev IR, so branches for covered constructs stay reachable through
+//! mixed programs. What remains blocked portably (each keeps its Dev IR
+//! piece alive): `sortedBy`/`groupedBy`; `first`/`last` and optional
+//! indexing `?[i]` (no Optional VM value); standalone closure values;
+//! async throwing functions, typed plugin-error catch arms, and throwing
+//! plugin calls; screen return values and presentation config; class
+//! construction (no heap object store); plugin manifest-ABI threading
+//! (no ABI field in the manifest schema), generic plugin codecs, plugin
+//! instance methods and `ComponentRef` handles; plugin adapter native
+//! views (no host registry); FastList non-default options / swipe /
+//! refresh, and row-action item/index host dispatch (native session
+//! dispatch passes no arguments); non-literal dynamic style colors
+//! beyond the StyleField-expr forms.
 //! Removing any piece below is gated on the corresponding portable
 //! rejection disappearing; `dev_ir_format_version` in the handshake is
 //! additionally shared with portable clients and must stay.

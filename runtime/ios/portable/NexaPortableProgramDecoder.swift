@@ -46,7 +46,7 @@ enum NexaPortableProgramDecoder {
     ) throws -> NexaPortableDecodedProgram {
         let sections = try decodeContainer(snapshot.program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
-        guard manifest.minimumRuntimeABI <= 8, manifest.semanticContractVersion == 1 else {
+        guard manifest.minimumRuntimeABI <= 9, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let constants = try decodeConstants(
@@ -1707,16 +1707,63 @@ enum NexaPortableProgramDecoder {
                 }
                 // ABI 8 collection plans: [collection extraction,
                 // I64(12)] reuses the count path with a ListLength
-                // extraction count; I64(13) (sections) fails closed
-                // natively until host section support lands (session).
+                // extraction count; I64(13) (sections) carries the
+                // header templates in child slot 0 and the single row
+                // template in child slot 1.
                 if values.count == 2, case .i64(let abi8Tag) = values[1] {
                     guard minimumRuntimeABI >= 8 else {
                         throw NexaPortableProgramDecodeError.unsupportedVersion
                     }
                     if abi8Tag == 13 {
-                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
-                            "sectioned FastList (ABI 8 tag 13) native rendering pending host section support"
+                        guard node.childSlots.count == 2,
+                              childSlots.count == 2,
+                              childSlots[1].count == 1,
+                              node.functions.isEmpty,
+                              case let .extraction(collectionBinding, _, collectionPath, _) = values[0] else {
+                            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                                "sectioned FastList requires one collection extraction, header templates, and one row template")
+                        }
+                        guard node.bindings == [collectionBinding] else {
+                            throw NexaPortableProgramDecodeError.invalidBinding(collectionBinding)
+                        }
+                        let (countSource, extractedCount) = try resolveExtractionMode(
+                            bindingID: collectionBinding,
+                            mode: 0,
+                            path: collectionPath + [.listLength],
+                            fallback: nil,
+                            nodeID: id,
+                            allowCompositeFingerprint: true
                         )
+                        guard case let .i32(sectionCount) = extractedCount,
+                              (0...100_000).contains(sectionCount) else {
+                            throw NexaPortableProgramDecodeError.invalidBinding(collectionBinding)
+                        }
+                        // The collection source walks to the
+                        // list-of-lists value itself (the count source
+                        // without its trailing listLength step); it
+                        // shares the count source's binding key.
+                        var collectionSteps = countSource.path
+                        if collectionSteps.last == .listLength {
+                            collectionSteps.removeLast()
+                        }
+                        let collectionSource = NexaPortableExtractionSource(
+                            key: countSource.key,
+                            stateID: countSource.stateID,
+                            owner: countSource.owner,
+                            fingerprint: countSource.fingerprint,
+                            rowIndexed: countSource.rowIndexed,
+                            path: collectionSteps,
+                            fallbackValue: countSource.fallbackValue,
+                            mode: 0
+                        )
+                        output = .virtualizedSections(
+                            id: id,
+                            sections: .extraction(countSource, fallback: Int(sectionCount)),
+                            collection: collectionSource,
+                            headerTemplates: childSlots[0],
+                            rowTemplate: childSlots[1][0]
+                        )
+                        break
                     }
                     guard abi8Tag == 12,
                           node.childSlots.count == 1,

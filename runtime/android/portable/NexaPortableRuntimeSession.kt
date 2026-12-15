@@ -515,6 +515,13 @@ internal class NexaPortableRuntimeSession private constructor(
                     prepareLiveCandidate(
                         NexaPortableBindings.forkProgramDelta(activeHandle, directDelta, activeGeneration),
                         activeGeneration,
+                        // Same incremental decode `activateLive` already
+                        // uses: patch changed templates from the NXPD delta
+                        // against the cached decoded program instead of
+                        // decoding the whole candidate section 4. Null-safe
+                        // fallback to the full decoder lives in
+                        // `prepareLiveCandidate`.
+                        ownedDelta,
                     ).also { result ->
                         if (result is LiveCandidatePreparation.Ready) {
                             preparedCandidate = result.candidate

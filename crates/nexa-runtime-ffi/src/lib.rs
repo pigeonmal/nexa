@@ -679,7 +679,7 @@ unsafe fn load_program_at_revision(
         Ok(program) => program,
         Err(_) => return NexaFfiStatus::InvalidProgram,
     };
-    if decoded.manifest.minimum_runtime_abi > 8 || decoded.manifest.semantic_contract_version != 1 {
+    if decoded.manifest.minimum_runtime_abi > 9 || decoded.manifest.semantic_contract_version != 1 {
         return NexaFfiStatus::InvalidProgram;
     }
     // SAFETY: Required by this function's handle contract.
@@ -1066,9 +1066,13 @@ fn prepare_program_delta(
     let host = RegistryCapabilityHost {
         grants: &state.capability_grants,
     };
-    let next_vm =
-        VerifiedProgram::verify_with_host(candidate.program.clone(), VmLimits::default(), &host)
-            .map_err(|_| NexaFfiStatus::InvalidProgram)?;
+    let next_vm = VerifiedProgram::verify_fork_with_host(
+        &active.vm,
+        candidate.program.clone(),
+        VmLimits::default(),
+        &host,
+    )
+    .map_err(|_| NexaFfiStatus::InvalidProgram)?;
     let next_vm_state = next_vm
         .reconcile_state(&active.vm, &active.state)
         .map_err(|_| NexaFfiStatus::InvalidProgram)?;
@@ -2380,16 +2384,16 @@ mod tests {
     }
 
     #[test]
-    fn load_program_gate_accepts_abi8_and_rejects_abi9_without_commit() {
+    fn load_program_gate_accepts_abi9_and_rejects_abi10_without_commit() {
         let runtime = NexaRuntime::new(0);
         let runtime_ptr = &runtime as *const _ as *mut _;
 
-        // ABI 9 exceeds the host ceiling (the Wave-1 feature ABI): rejected,
+        // ABI 10 exceeds the host ceiling (the Wave-1 feature ABI): rejected,
         // and nothing is committed, so a subsequent valid load on the same
         // handle still succeeds.
         let mut future = portable_state_program();
-        future.manifest.minimum_runtime_abi = 9;
-        let future_bytes = future.encode().expect("encode ABI 9 program");
+        future.manifest.minimum_runtime_abi = 10;
+        let future_bytes = future.encode().expect("encode ABI 10 program");
         assert_eq!(
             unsafe {
                 nexa_runtime_load_program_v1(
@@ -2403,8 +2407,8 @@ mod tests {
         );
 
         let mut abi7 = portable_state_program();
-        abi7.manifest.minimum_runtime_abi = 8;
-        let abi7_bytes = abi7.encode().expect("encode ABI 8 program");
+        abi7.manifest.minimum_runtime_abi = 9;
+        let abi7_bytes = abi7.encode().expect("encode ABI 9 program");
         assert_eq!(
             unsafe {
                 nexa_runtime_load_program_v1(

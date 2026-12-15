@@ -12,7 +12,7 @@ private const val NXB_MAX_POOL_ITEMS = 1_000_000
 private const val NXB_MAX_RECORD_ITEMS = 65_536
 private const val NXB_MAX_CONSTANT_DEPTH = 16
 private const val NXB_MAX_RENDER_DEPTH = 256
-private const val NEXA_PORTABLE_RUNTIME_ABI = 8u
+private const val NEXA_PORTABLE_RUNTIME_ABI = 9u
 private const val NEXA_PORTABLE_MAX_LIST_COUNT = 100_000
 
 internal data class NexaPortableDecodedProgram(
@@ -1618,17 +1618,57 @@ private fun buildRenderTree(
                 rowZeroValuesByState, initialBindings, stateBindings, resourceDescriptors,
             )
             8 -> {
-                require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
-                    "FastList requires one row-template root"
-                }
                 val split = splitStyleArgument(node, constants)
                 val abi8Tag = (split.values.getOrNull(1) as? NxbTypedValue.I64Value)?.value
                 if (abi8Tag == 13L) {
-                    throw IllegalArgumentException(
-                        "sectioned FastList (ABI 8 tag 13) native rendering pending host section support",
+                    // ABI 8 sections: child slot 0 = header templates,
+                    // child slot 1 = the single row template.
+                    require(split.values.size == 2 && node.functions.isEmpty()) {
+                        "sectioned FastList requires one collection extraction, header templates, and one row template"
+                    }
+                    require(node.childSlots.size == 2 && node.childSlots[1].size == 1) {
+                        "sectioned FastList requires header templates and one row-template root"
+                    }
+                    val collection = split.values[0] as? NxbTypedValue.ExtractionRef
+                        ?: throw IllegalArgumentException("sectioned FastList collection must be an extraction")
+                    require(node.bindings == listOf(collection.bindingId)) {
+                        "sectioned FastList collection binding references disagree"
+                    }
+                    val (countSource, extractedCount) = resolveExtractionMode(
+                        node = node,
+                        argument = NxbTypedValue.ExtractionModeRef(
+                            collection.bindingId, 0,
+                            collection.path + NexaPortableExtractionStep.ListLength, null,
+                        ),
+                        constants = constants,
+                        slotById = slotById,
+                        bindingById = bindingById,
+                        valuesByState = valuesByState,
+                        initialBindings = initialBindings,
+                        stateBindings = stateBindings,
+                        expectedBindings = node.bindings,
+                        allowCompositeFingerprint = true,
                     )
-                }
-                if (abi8Tag == 12L) {
+                    val sectionCount = (extractedCount as? NexaPortableValue.IntValue)?.value
+                        ?: throw IllegalArgumentException("sectioned FastList section count must be I32")
+                    require(sectionCount in 0..NEXA_PORTABLE_MAX_LIST_COUNT) {
+                        "sectioned FastList section count is outside 0..100000"
+                    }
+                    NexaPortableNode.VirtualizedSectionsNode(
+                        node.id,
+                        NexaPortableListCount.Extraction(countSource, sectionCount),
+                        countSource.copy(path = collection.path),
+                        node.childSlots[0].map { build(it, depth + 1, rowIndexed = false) },
+                        build(node.childSlots[1].single(), depth + 1, rowIndexed = true),
+                        split.style.withDynamicFields(
+                            split, node, constants, slotById, bindingById, valuesByState,
+                            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                        ),
+                    )
+                } else if (abi8Tag == 12L) {
+                    require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
+                        "FastList requires one row-template root"
+                    }
                     require(split.values.size == 2 && node.functions.isEmpty()) {
                         "FastList items requires one collection extraction and one row template"
                     }
@@ -1667,6 +1707,9 @@ private fun buildRenderTree(
                         ),
                     )
                 } else {
+                    require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
+                        "FastList requires one row-template root"
+                    }
                     val count = decodeListCount(
                         node = node,
                         arguments = split.values,
@@ -2336,6 +2379,10 @@ private fun validateNavigationDestinations(node: NexaPortableNode, screenIds: Se
         is NexaPortableNode.RowNode -> node.children.forEach { validateNavigationDestinations(it, screenIds) }
         is NexaPortableNode.StackNode -> node.children.forEach { validateNavigationDestinations(it, screenIds) }
         is NexaPortableNode.VirtualizedCountNode -> validateNavigationDestinations(node.rowTemplate, screenIds)
+        is NexaPortableNode.VirtualizedSectionsNode -> {
+            node.headerTemplates.forEach { validateNavigationDestinations(it, screenIds) }
+            validateNavigationDestinations(node.rowTemplate, screenIds)
+        }
         is NexaPortableNode.BranchNode -> validateNavigationDestinations(node.child, screenIds)
         is NexaPortableNode.TextNode, is NexaPortableNode.ButtonNode, is NexaPortableNode.ImageNode -> Unit
     }

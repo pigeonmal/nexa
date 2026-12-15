@@ -19,7 +19,7 @@ struct NexaPortableProgramDecoderHarness {
             ("decodesNXVSv2", decodesNXVSv2InstancesAndComposites),
             ("rejectsMalformedNXVS", rejectsMalformedNXVS),
             ("compositeFailsClosed", compositeBoundTextFailsClosedAtMount),
-            ("rejectsABI7", rejectsABI7Programs),
+            ("rejectsABI10", rejectsABI10Programs),
             ("resolvesRecordFieldExtraction", resolvesRecordFieldExtraction),
             ("resolvesEnumPayloadExtraction", resolvesEnumPayloadExtractionWithFallback),
             ("resolvesRowIndexedExtraction", resolvesRowIndexedExtraction),
@@ -297,10 +297,10 @@ struct NexaPortableProgramDecoderHarness {
                     nodes: [node(id: 200, kind: 1, arguments: [.constant(0)])]
                 )]
             ),
-            // Above the ABI 8 host ceiling.
+            // Above the ABI 9 host ceiling.
             try makeSnapshot(
                 nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
-                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 9
+                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 10
             ),
         ]
         for snapshot in invalid {
@@ -921,14 +921,20 @@ struct NexaPortableProgramDecoderHarness {
         }
     }
 
-    private static func rejectsABI7Programs() throws {
-        // ABI 8 is now the host ceiling (dynamic styles, collection
-        // bindings, task handles); ABI 9 programs fail closed.
-        let snapshot = try makeSnapshot(
+    private static func rejectsABI10Programs() throws {
+        // ABI 9 is now the host ceiling (task handles, collections, dynamic
+        // styles); ABI 9 programs mount, ABI 10 fails closed.
+        _ = try makeSnapshot(
             nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
             roots: [100],
             constants: [.string("Root")],
             minimumRuntimeABI: 9
+        )
+        let snapshot = try makeSnapshot(
+            nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
+            roots: [100],
+            constants: [.string("Root")],
+            minimumRuntimeABI: 10
         )
         do {
             _ = try NexaPortableProgramDecoder.decode(snapshot)

@@ -70,7 +70,7 @@ struct NexaOTAAppRoot: View {
             appID: "__NEXA_OTA_APP_ID__",
             channel: "__NEXA_OTA_CHANNEL__",
             hostID: "__NEXA_OTA_HOST_ID__",
-            vmABI: 7,
+            vmABI: 9,
             renderContract: 1,
             bytecodeMajor: 1,
             bytecodeMinor: 0,

@@ -31,7 +31,6 @@
     "acknowledge",
     "request_full_module",
     "open_in_editor",
-    "disconnect",
     "frame_presented"
   ],
   "server_messages": [

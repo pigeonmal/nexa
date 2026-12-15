@@ -126,6 +126,10 @@ struct PortableTypes {
     /// ABI 8 set/map descriptor caches by element / key-value descriptor.
     set_ids: BTreeMap<u32, u32>,
     map_ids: BTreeMap<(u32, u32), u32>,
+    /// ABI 9 synthetic triple-record descriptors keyed by field types.
+    triple_ids: BTreeMap<(u32, u32, u32), u32>,
+    /// ABI 9 synthetic result-enum descriptors keyed by (ok, err) types.
+    result_ids: BTreeMap<(u32, u32), u32>,
     task_handle_id: Option<u32>,
     next_id: u32,
 }
@@ -143,6 +147,8 @@ impl PortableTypes {
             pair_ids: BTreeMap::new(),
             set_ids: BTreeMap::new(),
             map_ids: BTreeMap::new(),
+            triple_ids: BTreeMap::new(),
+            result_ids: BTreeMap::new(),
             task_handle_id: None,
             next_id: 6,
         };
@@ -357,6 +363,17 @@ impl PortableTypes {
                 let second_id = self.descriptor_id(second)?;
                 Some(self.pair_descriptor(first_id, second_id))
             }
+            Type::Triple(first, second, third) => {
+                let first_id = self.descriptor_id(first)?;
+                let second_id = self.descriptor_id(second)?;
+                let third_id = self.descriptor_id(third)?;
+                Some(self.triple_descriptor(first_id, second_id, third_id))
+            }
+            Type::Result(ok, err) => {
+                let ok_id = self.descriptor_id(ok)?;
+                let err_id = self.descriptor_id(err)?;
+                Some(self.result_descriptor(ok_id, err_id))
+            }
             _ => None,
         }
     }
@@ -417,6 +434,79 @@ impl PortableTypes {
             ]),
         });
         id
+    }
+
+    /// Synthetic triple-record descriptor: fields `first`, `second`,
+    /// `third` (ABI 9; mirrors the pair record for `Type::Pair`).
+    fn triple_descriptor(&mut self, first_id: u32, second_id: u32, third_id: u32) -> u32 {
+        if let Some(existing) = self.triple_ids.get(&(first_id, second_id, third_id)) {
+            return *existing;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.triple_ids.insert((first_id, second_id, third_id), id);
+        self.descriptors.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Record(vec![
+                TypeField {
+                    name: "first".to_owned(),
+                    type_id: first_id,
+                },
+                TypeField {
+                    name: "second".to_owned(),
+                    type_id: second_id,
+                },
+                TypeField {
+                    name: "third".to_owned(),
+                    type_id: third_id,
+                },
+            ]),
+        });
+        id
+    }
+
+    /// Synthetic result-enum descriptor: variant 0 `Ok` carries the Ok
+    /// payload type, variant 1 `Err` carries the Err payload type
+    /// (ABI 9). Values ride ordinary `MakeEnum`/`GetEnumVariant`/
+    /// `GetEnumPayload` bytecode.
+    fn result_descriptor(&mut self, ok_id: u32, err_id: u32) -> u32 {
+        if let Some(existing) = self.result_ids.get(&(ok_id, err_id)) {
+            return *existing;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.result_ids.insert((ok_id, err_id), id);
+        self.descriptors.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Enum(vec![
+                nexa_program::EnumVariant {
+                    name: "Ok".to_owned(),
+                    payload_type: Some(ok_id),
+                },
+                nexa_program::EnumVariant {
+                    name: "Err".to_owned(),
+                    payload_type: Some(err_id),
+                },
+            ]),
+        });
+        id
+    }
+
+    /// Register types of every field of a record descriptor, in
+    /// declaration order, or `None` when `type_id` is not a record.
+    fn record_field_types(&self, type_id: u32) -> Option<Vec<RegisterType>> {
+        let kind = self
+            .descriptors
+            .iter()
+            .find(|descriptor| descriptor.id == type_id)
+            .map(|descriptor| descriptor.kind.clone())?;
+        let TypeKind::Record(fields) = kind else {
+            return None;
+        };
+        fields
+            .iter()
+            .map(|field| descriptor_id_to_register_type(field.type_id, &self.descriptors, 0))
+            .collect()
     }
 
     fn register_type(&mut self, ty: &Type) -> Option<RegisterType> {
@@ -608,8 +698,85 @@ struct RowItemScope {
     collection_state: StateInfo,
     collection_steps: Vec<ExtractionStep>,
     element_type: RegisterType,
+    /// Source element type, used only to name synthetic row-action
+    /// parameters (ABI 9 row-argument channel); register typing rides
+    /// `element_type`/`FunctionInfo.arguments`.
+    element_ir_type: Type,
     element_type_id: u32,
     mode: BindingMode,
+}
+
+/// Best-effort inverse of `register_type` for naming synthetic
+/// row-action parameters. Falls back to `Void` for shapes the
+/// registry cannot name; parameter *typing* decisions always use
+/// register types from `FunctionInfo.arguments`, never this value.
+fn ir_type_for_register_type(types: &PortableTypes, ty: &RegisterType) -> Type {
+    match ty {
+        RegisterType::Bool => Type::Bool,
+        RegisterType::I32 => Type::Numeric(NumericType::Int32),
+        RegisterType::I64 => Type::Numeric(NumericType::Int64),
+        RegisterType::F64 => Type::Numeric(NumericType::Float64),
+        RegisterType::String => Type::String,
+        RegisterType::Bytes => Type::Bytes,
+        RegisterType::Optional(inner) => {
+            Type::Optional(Box::new(ir_type_for_register_type(types, inner)))
+        }
+        RegisterType::List(element) => {
+            Type::Array(Box::new(ir_type_for_register_type(types, element)))
+        }
+        RegisterType::ValueType(id) => {
+            if let Some(fields) = types.struct_fields.get(id) {
+                let name = types
+                    .struct_ids
+                    .iter()
+                    .find(|(_, struct_id)| *struct_id == id)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_default();
+                return Type::Struct {
+                    name,
+                    fields: fields.clone(),
+                };
+            }
+            if let Some((name, _)) = types.enum_ids.iter().find(|(_, enum_id)| *enum_id == id) {
+                return Type::Enum(name.clone());
+            }
+            if let Some(fields) = types.record_field_types(*id) {
+                let ir_fields: Vec<Type> = fields
+                    .iter()
+                    .map(|field| ir_type_for_register_type(types, field))
+                    .collect();
+                return match ir_fields.as_slice() {
+                    [first, second] => {
+                        Type::Pair(Box::new(first.clone()), Box::new(second.clone()))
+                    }
+                    [first, second, third] => Type::Triple(
+                        Box::new(first.clone()),
+                        Box::new(second.clone()),
+                        Box::new(third.clone()),
+                    ),
+                    _ => Type::Void,
+                };
+            }
+            if let Some(descriptor) = types.descriptors.iter().find(|d| d.id == *id)
+                && let TypeKind::Enum(variants) = &descriptor.kind
+                && variants.len() == 2
+                && variants[0].name == "Ok"
+                && variants[1].name == "Err"
+            {
+                let payload = |index: usize| {
+                    variants[index]
+                        .payload_type
+                        .and_then(|payload_id| {
+                            descriptor_id_to_register_type(payload_id, &types.descriptors, 0)
+                        })
+                        .map(|reg| ir_type_for_register_type(types, &reg))
+                        .unwrap_or(Type::Void)
+                };
+                return Type::Result(Box::new(payload(0)), Box::new(payload(1)));
+            }
+            Type::Void
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -719,6 +886,9 @@ struct FunctionInfo {
     id: FunctionId,
     arguments: Vec<RegisterType>,
     result: Option<RegisterType>,
+    /// ABI 9: typed failure payload register type for `throws`
+    /// functions (synchronous only; async throwing stays blocked).
+    failure: Option<RegisterType>,
     /// For synthesized `Task.launch` bodies (ABI 8): the launched action
     /// list this function was minted for, so launch sites can find their
     /// `SpawnTask` target by body equality.
@@ -1358,6 +1528,21 @@ pub fn lower_portable_with_declarations_and_all_resources(
                 tagged || fastlist_tagged || node.arguments.iter().any(arg_uses_abi8)
             })
         });
+    // ABI 9: ListAppend (46) and throw/catch opcodes (47..=49), plus
+    // the synthetic triple/result descriptors they ride with (record/
+    // enum machinery is ABI 5/6, so the opcode scan is the gate).
+    // Mirrors the program validator.
+    let requires_abi9 = functions.iter().any(|function| {
+        function.instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                Instruction::ListAppend { .. }
+                    | Instruction::Throw { .. }
+                    | Instruction::EnterTry { .. }
+                    | Instruction::ExitTry
+            )
+        })
+    });
     let types_and_constants = TypesAndConstants {
         types: std::mem::take(&mut portable_types.descriptors),
         constants,
@@ -1365,7 +1550,9 @@ pub fn lower_portable_with_declarations_and_all_resources(
     let program = PortableProgram {
         manifest: Manifest {
             app_identity: module.app_name.clone(),
-            minimum_runtime_abi: if requires_abi8 {
+            minimum_runtime_abi: if requires_abi9 {
+                9
+            } else if requires_abi8 {
                 8
             } else if requires_abi7 {
                 7
@@ -1471,6 +1658,16 @@ fn zero_expr_for(ty: &Type, types: &PortableTypes) -> Option<Expr> {
             Box::new(zero_expr_for(first, types)?),
             Box::new(zero_expr_for(second, types)?),
         )),
+        Type::Triple(first, second, third) => Some(Expr::Triple(
+            Box::new(zero_expr_for(first, types)?),
+            Box::new(zero_expr_for(second, types)?),
+            Box::new(zero_expr_for(third, types)?),
+        )),
+        Type::Result(ok, err) => Some(Expr::ResultOk {
+            value: Box::new(zero_expr_for(ok, types)?),
+            value_type: (**ok).clone(),
+            error_type: (**err).clone(),
+        }),
         _ => None,
     }
 }
@@ -1926,16 +2123,34 @@ fn collect_function_info(
             validate_async_body(function, is_awaited_helper)?;
         }
         if function.receiver.is_some()
-            || function.is_throwing
+            || (function.is_throwing && function.is_async)
             || (function.is_async && !is_awaited_helper && !function.locals.is_empty())
             || !function.class_initializers.is_empty()
         {
             return Err(unsupported(
                 &path,
                 "function form",
-                "only synchronous functions without receivers, throws, or class initialization are supported; async entries remain the scalar subset, while awaited async helpers may use the full register types",
+                "only synchronous functions without receivers or class initialization are supported; synchronous `throws` functions lower through ABI 9 throw/catch, throwing async functions remain blocked (handlers do not persist across suspension), and async entries remain the scalar subset, while awaited async helpers may use the full register types",
             ));
         }
+        // ABI 9: synchronous throwing functions carry a typed failure
+        // payload register type that catch handlers bind.
+        let failure = if function.is_throwing {
+            // Untyped `throws` (the free-function form) carries a
+            // String failure payload by convention: typed failure
+            // types exist only on component-ref methods, which this
+            // subset rejects for their receiver form anyway.
+            let failure_type = function.failure_type.as_ref().unwrap_or(&Type::String);
+            Some(types.register_type(failure_type).ok_or_else(|| {
+                unsupported(
+                    &path,
+                    "failure type",
+                    "failure payload type is outside the portable subset",
+                )
+            })?)
+        } else {
+            None
+        };
         let mut arguments = Vec::with_capacity(function.parameters.len());
         for parameter in &function.parameters {
             // Startable async entries keep the scalar-only parameter
@@ -2002,6 +2217,7 @@ fn collect_function_info(
                     id,
                     arguments,
                     result,
+                    failure,
                     task_body,
                 },
             )
@@ -3054,6 +3270,1069 @@ impl<'a> FunctionLowerer<'a> {
         Ok(())
     }
 
+    /// ABI 9 collection-state mutations. Portable values are
+    /// immutable, so every operation rebuilds the target list
+    /// (opcode 46 `ListAppend`) and stores the result back, matching
+    /// the headless oracle in `testing.rs::mutate_collection`
+    /// exactly, including first-position map replacement and the
+    /// subset-move cursor walk.
+    fn lower_collection_mutation(
+        &mut self,
+        name: &str,
+        operation: nexa_ir::CollectionMutation,
+        arguments: &[Expr],
+        path: &str,
+    ) -> Result<(), PortableCompileError> {
+        use nexa_ir::CollectionMutation as Mutation;
+        // Resolve the target and its current register type.
+        enum Target {
+            Bound(Register),
+            State(StateInfo),
+        }
+        let (target, current_ty) = if let Some((register, ty)) = self.lookup_local(name) {
+            (Target::Bound(register), ty)
+        } else if let Some(register) = self.parameters.get(name).copied() {
+            let ty = self.registers[register.0 as usize].clone();
+            (Target::Bound(register), ty)
+        } else {
+            let scoped = self.scoped_states.get(name).cloned();
+            let Some(state) = scoped.as_ref().or_else(|| self.states.get(name)) else {
+                return Err(unsupported(
+                    path,
+                    "collection mutation",
+                    &format!("`{name}` is not a portable state or local collection binding"),
+                ));
+            };
+            (Target::State(state.clone()), state.register_type.clone())
+        };
+        let RegisterType::List(element_ty) = current_ty.clone() else {
+            return Err(unsupported(
+                path,
+                "collection mutation",
+                "mutation target must be a portable collection value",
+            ));
+        };
+        let element_ty = *element_ty;
+        let load_current = |lowerer: &mut Self| -> Result<Register, PortableCompileError> {
+            let dst = lowerer.allocate(current_ty.clone(), path)?;
+            match &target {
+                Target::Bound(register) => {
+                    lowerer.instructions.push(Instruction::Move {
+                        dst,
+                        src: *register,
+                    });
+                }
+                Target::State(state) => {
+                    lowerer.instructions.push(Instruction::LoadState {
+                        dst,
+                        state: state.id,
+                    });
+                }
+            }
+            Ok(dst)
+        };
+        let store_result = |lowerer: &mut Self, src: Register| match &target {
+            Target::Bound(register) => {
+                lowerer.instructions.push(Instruction::Move {
+                    dst: *register,
+                    src,
+                });
+            }
+            Target::State(state) => {
+                lowerer.instructions.push(Instruction::StoreState {
+                    state: state.id,
+                    src,
+                });
+            }
+        };
+        let arg = |index: usize| -> Result<&Expr, PortableCompileError> {
+            arguments.get(index).ok_or_else(|| {
+                unsupported(path, "collection mutation", "missing mutation argument")
+            })
+        };
+        match operation {
+            Mutation::Replace => {
+                let (src, ty) = self.lower_expr(arg(0)?, path)?;
+                if ty != current_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "replacement value type does not match the collection state type",
+                    ));
+                }
+                store_result(self, src);
+                Ok(())
+            }
+            Mutation::ArrayAppend => {
+                let (item_reg, item_ty) = self.lower_expr(arg(0)?, path)?;
+                if item_ty != element_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "appended item type does not match the element type",
+                    ));
+                }
+                let current = load_current(self)?;
+                let dst = self.allocate(current_ty.clone(), path)?;
+                self.instructions.push(Instruction::ListAppend {
+                    dst,
+                    list: current,
+                    item: item_reg,
+                });
+                store_result(self, dst);
+                Ok(())
+            }
+            Mutation::ArrayRemoveAt => {
+                let (index_reg, index_ty) = self.lower_expr(arg(0)?, path)?;
+                if index_ty != RegisterType::I32 {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "remove index must have Int32 type",
+                    ));
+                }
+                let current = load_current(self)?;
+                let len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::ListLen {
+                    dst: len,
+                    list: current,
+                });
+                let zero = self.const_i32(0, path)?;
+                let one = self.const_i32(1, path)?;
+                // Trap (oracle errors) when index is negative or >= len.
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
+                let is_negative = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: is_negative,
+                    lhs: index_reg,
+                    rhs: zero,
+                });
+                let trap_a = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_negative,
+                    target: 0,
+                });
+                let in_bounds = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: in_bounds,
+                    lhs: index_reg,
+                    rhs: len,
+                });
+                let is_out = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_out,
+                    lhs: in_bounds,
+                    rhs: false_reg,
+                });
+                let trap_b = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_out,
+                    target: 0,
+                });
+                let proceed = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let trap_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(trap_a, trap_target, path)?;
+                self.patch_jump_if(trap_b, trap_target, path)?;
+                let dummy = self.allocate(element_ty.clone(), path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: dummy,
+                    list: current,
+                    index: len,
+                });
+                let proceed_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(proceed, proceed_target, path)?;
+                let (result_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let element_reg = self.allocate(element_ty.clone(), path)?;
+                let (index, _len2, loop_head, exit_jump) =
+                    self.emit_list_loop_header(current, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: current,
+                    index,
+                });
+                let is_removed = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_removed,
+                    lhs: index,
+                    rhs: index_reg,
+                });
+                let skip = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_removed,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                let step_start = instruction_target(self.instructions.len(), path)?;
+                self.emit_loop_step(index, one, loop_head, path)?;
+                self.patch_jump_if(skip, step_start, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                store_result(self, result_reg);
+                Ok(())
+            }
+            Mutation::ArrayMove => {
+                let (from_reg, from_ty) = self.lower_expr(arg(0)?, path)?;
+                let (to_reg, to_ty) = self.lower_expr(arg(1)?, path)?;
+                if from_ty != RegisterType::I32 || to_ty != RegisterType::I32 {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "move indexes must have Int32 type",
+                    ));
+                }
+                let current = load_current(self)?;
+                let len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::ListLen {
+                    dst: len,
+                    list: current,
+                });
+                let zero = self.const_i32(0, path)?;
+                let one = self.const_i32(1, path)?;
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
+                // Oracle: out-of-bounds or equal indexes are a no-op.
+                let mut bad_jumps: Vec<usize> = Vec::new();
+                let mut emit_bad_if =
+                    |lowerer: &mut Self, condition: Register| -> Result<(), PortableCompileError> {
+                        let at = lowerer.instructions.len();
+                        lowerer.instructions.push(Instruction::JumpIf {
+                            condition,
+                            target: 0,
+                        });
+                        bad_jumps.push(at);
+                        Ok(())
+                    };
+                let from_negative = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: from_negative,
+                    lhs: from_reg,
+                    rhs: zero,
+                });
+                emit_bad_if(self, from_negative)?;
+                let from_in = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: from_in,
+                    lhs: from_reg,
+                    rhs: len,
+                });
+                let from_out = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: from_out,
+                    lhs: from_in,
+                    rhs: false_reg,
+                });
+                emit_bad_if(self, from_out)?;
+                let to_negative = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: to_negative,
+                    lhs: to_reg,
+                    rhs: zero,
+                });
+                emit_bad_if(self, to_negative)?;
+                let to_in = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: to_in,
+                    lhs: to_reg,
+                    rhs: len,
+                });
+                let to_out = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: to_out,
+                    lhs: to_in,
+                    rhs: false_reg,
+                });
+                emit_bad_if(self, to_out)?;
+                let equal = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: equal,
+                    lhs: from_reg,
+                    rhs: to_reg,
+                });
+                emit_bad_if(self, equal)?;
+                let proceed = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                // Unchanged block: store the current value back.
+                let bad_target = instruction_target(self.instructions.len(), path)?;
+                for at in &bad_jumps {
+                    self.patch_jump_if(*at, bad_target, path)?;
+                }
+                store_result(self, current);
+                let done_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let proceed_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(proceed, proceed_target, path)?;
+                let moved = self.allocate(element_ty.clone(), path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: moved,
+                    list: current,
+                    index: from_reg,
+                });
+                // Two-phase move matching the oracle: first copy the
+                // list without `from`, then insert `moved` at `to`.
+                let (tmp_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let element_reg = self.allocate(element_ty.clone(), path)?;
+                let (index, _len2, loop_head, exit_jump) =
+                    self.emit_list_loop_header(current, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: current,
+                    index,
+                });
+                let is_from = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_from,
+                    lhs: index,
+                    rhs: from_reg,
+                });
+                let skip_from = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_from,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: tmp_reg,
+                    list: tmp_reg,
+                    item: element_reg,
+                });
+                let step_start = instruction_target(self.instructions.len(), path)?;
+                self.emit_loop_step(index, one, loop_head, path)?;
+                self.patch_jump_if(skip_from, step_start, path)?;
+                let phase1_end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, phase1_end, path)?;
+                let (result_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let (index2, _len3, loop2_head, exit2_jump) =
+                    self.emit_list_loop_header(tmp_reg, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: tmp_reg,
+                    index: index2,
+                });
+                let is_to = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_to,
+                    lhs: index2,
+                    rhs: to_reg,
+                });
+                let not_to = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: not_to,
+                    lhs: is_to,
+                    rhs: false_reg,
+                });
+                let skip_insert = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: not_to,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: moved,
+                });
+                let append_elem = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_insert, append_elem, path)?;
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                self.emit_loop_step(index2, one, loop2_head, path)?;
+                let end2 = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit2_jump, end2, path)?;
+                // `to == len - 1` inserts at the end (index == tmp len).
+                let tmp_len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::SubI32 {
+                    dst: tmp_len,
+                    lhs: len,
+                    rhs: one,
+                });
+                let at_end = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: at_end,
+                    lhs: to_reg,
+                    rhs: tmp_len,
+                });
+                let skip_append = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: at_end,
+                    target: 0,
+                });
+                let store_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let append_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_append, append_target, path)?;
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: moved,
+                });
+                let store_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(store_jump, store_target, path)?;
+                store_result(self, result_reg);
+                let final_end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(done_jump, final_end, path)?;
+                Ok(())
+            }
+            Mutation::ArrayMoveSubset => {
+                let (from_reg, from_ty) = self.lower_expr(arg(0)?, path)?;
+                let (to_reg, to_ty) = self.lower_expr(arg(1)?, path)?;
+                let (subset_reg, subset_ty) = self.lower_expr(arg(2)?, path)?;
+                if from_ty != RegisterType::I32 || to_ty != RegisterType::I32 {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "moveSubset indexes must have Int32 type",
+                    ));
+                }
+                if subset_ty != current_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "moveSubset subset type does not match the collection type",
+                    ));
+                }
+                let current = load_current(self)?;
+                let subset_len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::ListLen {
+                    dst: subset_len,
+                    list: subset_reg,
+                });
+                let zero = self.const_i32(0, path)?;
+                let one = self.const_i32(1, path)?;
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
+                let mut bad_jumps: Vec<usize> = Vec::new();
+                let mut emit_bad_if =
+                    |lowerer: &mut Self, condition: Register| -> Result<(), PortableCompileError> {
+                        let at = lowerer.instructions.len();
+                        lowerer.instructions.push(Instruction::JumpIf {
+                            condition,
+                            target: 0,
+                        });
+                        bad_jumps.push(at);
+                        Ok(())
+                    };
+                let from_negative = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: from_negative,
+                    lhs: from_reg,
+                    rhs: zero,
+                });
+                emit_bad_if(self, from_negative)?;
+                let from_in = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: from_in,
+                    lhs: from_reg,
+                    rhs: subset_len,
+                });
+                let from_out = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: from_out,
+                    lhs: from_in,
+                    rhs: false_reg,
+                });
+                emit_bad_if(self, from_out)?;
+                let to_negative = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: to_negative,
+                    lhs: to_reg,
+                    rhs: zero,
+                });
+                emit_bad_if(self, to_negative)?;
+                let to_in = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: to_in,
+                    lhs: to_reg,
+                    rhs: subset_len,
+                });
+                let to_out = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: to_out,
+                    lhs: to_in,
+                    rhs: false_reg,
+                });
+                emit_bad_if(self, to_out)?;
+                let equal = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: equal,
+                    lhs: from_reg,
+                    rhs: to_reg,
+                });
+                emit_bad_if(self, equal)?;
+                let proceed = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let bad_target = instruction_target(self.instructions.len(), path)?;
+                for at in &bad_jumps {
+                    self.patch_jump_if(*at, bad_target, path)?;
+                }
+                store_result(self, current);
+                let done_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let proceed_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(proceed, proceed_target, path)?;
+                // Reordered subset: move(from -> to) over `subset`.
+                let moved = self.allocate(element_ty.clone(), path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: moved,
+                    list: subset_reg,
+                    index: from_reg,
+                });
+                let subset_element = self.allocate(element_ty.clone(), path)?;
+                // Phase 1: subset without `from`.
+                let (tmp_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let (sub_index, _sub_len, sub_head, sub_exit) =
+                    self.emit_list_loop_header(subset_reg, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: subset_element,
+                    list: subset_reg,
+                    index: sub_index,
+                });
+                let is_from = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_from,
+                    lhs: sub_index,
+                    rhs: from_reg,
+                });
+                let skip_from = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_from,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: tmp_reg,
+                    list: tmp_reg,
+                    item: subset_element,
+                });
+                let step_start = instruction_target(self.instructions.len(), path)?;
+                self.emit_loop_step(sub_index, one, sub_head, path)?;
+                self.patch_jump_if(skip_from, step_start, path)?;
+                let phase1_end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(sub_exit, phase1_end, path)?;
+                // Phase 2: insert `moved` at `to`.
+                let (reordered_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let (index2, _len3, loop2_head, exit2_jump) =
+                    self.emit_list_loop_header(tmp_reg, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: subset_element,
+                    list: tmp_reg,
+                    index: index2,
+                });
+                let is_to = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_to,
+                    lhs: index2,
+                    rhs: to_reg,
+                });
+                let not_to = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: not_to,
+                    lhs: is_to,
+                    rhs: false_reg,
+                });
+                let skip_insert = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: not_to,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: reordered_reg,
+                    list: reordered_reg,
+                    item: moved,
+                });
+                let append_elem = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_insert, append_elem, path)?;
+                self.instructions.push(Instruction::ListAppend {
+                    dst: reordered_reg,
+                    list: reordered_reg,
+                    item: subset_element,
+                });
+                self.emit_loop_step(index2, one, loop2_head, path)?;
+                let end2 = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit2_jump, end2, path)?;
+                let tmp_len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::SubI32 {
+                    dst: tmp_len,
+                    lhs: subset_len,
+                    rhs: one,
+                });
+                let at_end = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: at_end,
+                    lhs: to_reg,
+                    rhs: tmp_len,
+                });
+                let skip_append = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: at_end,
+                    target: 0,
+                });
+                let cursor_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let append_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_append, append_target, path)?;
+                self.instructions.push(Instruction::ListAppend {
+                    dst: reordered_reg,
+                    list: reordered_reg,
+                    item: moved,
+                });
+                let cursor_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(cursor_jump, cursor_target, path)?;
+                // Cursor walk over the backing list (oracle order).
+                let (result_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let cursor = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::Move {
+                    dst: cursor,
+                    src: zero,
+                });
+                let element_reg = self.allocate(element_ty.clone(), path)?;
+                let (index, _len2, loop_head, exit_jump) =
+                    self.emit_list_loop_header(current, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: current,
+                    index,
+                });
+                let cursor_in = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: cursor_in,
+                    lhs: cursor,
+                    rhs: subset_len,
+                });
+                let cursor_out = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: cursor_out,
+                    lhs: cursor_in,
+                    rhs: false_reg,
+                });
+                let use_backing_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: cursor_out,
+                    target: 0,
+                });
+                let subset_at_cursor = self.allocate(element_ty.clone(), path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: subset_at_cursor,
+                    list: subset_reg,
+                    index: cursor,
+                });
+                let matches = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: matches,
+                    lhs: element_reg,
+                    rhs: subset_at_cursor,
+                });
+                let use_backing2 = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: matches,
+                    target: 0,
+                });
+                let backing_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let replace_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(use_backing2, replace_target, path)?;
+                let reordered_at_cursor = self.allocate(element_ty.clone(), path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: reordered_at_cursor,
+                    list: reordered_reg,
+                    index: cursor,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: reordered_at_cursor,
+                });
+                self.instructions.push(Instruction::AddI32 {
+                    dst: cursor,
+                    lhs: cursor,
+                    rhs: one,
+                });
+                let after_replace = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let backing_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(use_backing_jump, backing_target, path)?;
+                self.patch_jump(backing_jump, backing_target, path)?;
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                let step_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(after_replace, step_target, path)?;
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                store_result(self, result_reg);
+                let final_end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(done_jump, final_end, path)?;
+                Ok(())
+            }
+            Mutation::SetInsert | Mutation::SetRemove => {
+                let (item_reg, item_ty) = self.lower_expr(arg(0)?, path)?;
+                if item_ty != element_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "set item type does not match the element type",
+                    ));
+                }
+                let current = load_current(self)?;
+                let one = self.const_i32(1, path)?;
+                let element_reg = self.allocate(element_ty.clone(), path)?;
+                let found = self.allocate(RegisterType::Bool, path)?;
+                let (result_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(current, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: current,
+                    index,
+                });
+                let is_item = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_item,
+                    lhs: element_reg,
+                    rhs: item_reg,
+                });
+                // found registers OR-accumulation via Move under branch.
+                let skip_set = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_item,
+                    target: 0,
+                });
+                let set_found = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let set_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_set, set_target, path)?;
+                let true_reg = self.allocate(RegisterType::Bool, path)?;
+                let true_index = push_constant(self.constants, Constant::Bool(true), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: true_reg,
+                    value: true_index,
+                });
+                self.instructions.push(Instruction::Move {
+                    dst: found,
+                    src: true_reg,
+                });
+                let after_set = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(set_found, after_set, path)?;
+                if matches!(operation, Mutation::SetRemove) {
+                    let skip_append = self.instructions.len();
+                    self.instructions.push(Instruction::JumpIf {
+                        condition: is_item,
+                        target: 0,
+                    });
+                    self.instructions.push(Instruction::ListAppend {
+                        dst: result_reg,
+                        list: result_reg,
+                        item: element_reg,
+                    });
+                    let after_append = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(skip_append, after_append, path)?;
+                } else {
+                    self.instructions.push(Instruction::ListAppend {
+                        dst: result_reg,
+                        list: result_reg,
+                        item: element_reg,
+                    });
+                }
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                // `found` starts uninitialized; initialize before loop
+                // would be needed for the insert check below. The loop
+                // above only writes it on a hit; when no hit occurred
+                // the register is unreadable, so record the search by
+                // re-deriving membership from the result list instead:
+                // for insert, append when the result lacks the item.
+                if matches!(operation, Mutation::SetInsert) {
+                    let _ = found;
+                    let present = self.allocate(RegisterType::Bool, path)?;
+                    let present_reg = self.allocate(RegisterType::Bool, path)?;
+                    let false_reg = self.allocate(RegisterType::Bool, path)?;
+                    let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                    self.instructions.push(Instruction::Const {
+                        dst: false_reg,
+                        value: false_index,
+                    });
+                    self.instructions.push(Instruction::Move {
+                        dst: present_reg,
+                        src: false_reg,
+                    });
+                    let scan_element = self.allocate(element_ty.clone(), path)?;
+                    let (scan_index, _scan_len, scan_head, scan_exit) =
+                        self.emit_list_loop_header(result_reg, path)?;
+                    self.instructions.push(Instruction::ListGet {
+                        dst: scan_element,
+                        list: result_reg,
+                        index: scan_index,
+                    });
+                    let is_item = self.allocate(RegisterType::Bool, path)?;
+                    self.instructions.push(Instruction::Equal {
+                        dst: is_item,
+                        lhs: scan_element,
+                        rhs: item_reg,
+                    });
+                    let skip_set = self.instructions.len();
+                    self.instructions.push(Instruction::JumpIf {
+                        condition: is_item,
+                        target: 0,
+                    });
+                    let set_present = self.instructions.len();
+                    self.instructions.push(Instruction::Jump { target: 0 });
+                    let set_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(skip_set, set_target, path)?;
+                    let true_reg = self.allocate(RegisterType::Bool, path)?;
+                    let true_index = push_constant(self.constants, Constant::Bool(true), path)?;
+                    self.instructions.push(Instruction::Const {
+                        dst: true_reg,
+                        value: true_index,
+                    });
+                    self.instructions.push(Instruction::Move {
+                        dst: present_reg,
+                        src: true_reg,
+                    });
+                    let after_set = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump(set_present, after_set, path)?;
+                    let _ = present;
+                    self.emit_loop_step(scan_index, one, scan_head, path)?;
+                    let scan_end = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(scan_exit, scan_end, path)?;
+                    let skip_append = self.instructions.len();
+                    self.instructions.push(Instruction::JumpIf {
+                        condition: present_reg,
+                        target: 0,
+                    });
+                    self.instructions.push(Instruction::ListAppend {
+                        dst: result_reg,
+                        list: result_reg,
+                        item: item_reg,
+                    });
+                    let after_append = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(skip_append, after_append, path)?;
+                }
+                store_result(self, result_reg);
+                Ok(())
+            }
+            Mutation::MapSet => {
+                let (key_reg, key_ty) = self.lower_expr(arg(0)?, path)?;
+                let (value_reg, value_ty) = self.lower_expr(arg(1)?, path)?;
+                let RegisterType::ValueType(pair_id) = &element_ty else {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "map set requires a portable map value",
+                    ));
+                };
+                let (expected_key_ty, expected_value_ty) =
+                    self.types.pair_field_types(*pair_id).ok_or_else(|| {
+                        unsupported(
+                            path,
+                            "collection mutation",
+                            "map pair descriptor is malformed",
+                        )
+                    })?;
+                if key_ty != expected_key_ty || value_ty != expected_value_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "map set key/value types do not match the map type",
+                    ));
+                }
+                let pair_id = *pair_id;
+                let new_pair = self.allocate(RegisterType::ValueType(pair_id), path)?;
+                self.instructions.push(Instruction::MakeRecord {
+                    dst: new_pair,
+                    fields: vec![key_reg, value_reg],
+                });
+                let current = load_current(self)?;
+                let one = self.const_i32(1, path)?;
+                let (result_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let pair_reg = self.allocate(RegisterType::ValueType(pair_id), path)?;
+                let entry_key = self.allocate(expected_key_ty.clone(), path)?;
+                let replaced = self.allocate(RegisterType::Bool, path)?;
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
+                self.instructions.push(Instruction::Move {
+                    dst: replaced,
+                    src: false_reg,
+                });
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(current, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: pair_reg,
+                    list: current,
+                    index,
+                });
+                self.instructions.push(Instruction::GetField {
+                    dst: entry_key,
+                    record: pair_reg,
+                    field: 0,
+                });
+                let is_key = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_key,
+                    lhs: entry_key,
+                    rhs: key_reg,
+                });
+                let skip_replace = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_key,
+                    target: 0,
+                });
+                let do_replace = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let replace_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_replace, replace_target, path)?;
+                let true_reg = self.allocate(RegisterType::Bool, path)?;
+                let true_index = push_constant(self.constants, Constant::Bool(true), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: true_reg,
+                    value: true_index,
+                });
+                self.instructions.push(Instruction::Move {
+                    dst: replaced,
+                    src: true_reg,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: new_pair,
+                });
+                let after_replace = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(do_replace, after_replace, path)?;
+                let skip_append = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_key,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: pair_reg,
+                });
+                let after_append = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_append, after_append, path)?;
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                let skip_new = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: replaced,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: new_pair,
+                });
+                let after_new = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_new, after_new, path)?;
+                store_result(self, result_reg);
+                Ok(())
+            }
+            Mutation::MapRemove => {
+                let (key_reg, key_ty) = self.lower_expr(arg(0)?, path)?;
+                let RegisterType::ValueType(pair_id) = &element_ty else {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "map remove requires a portable map value",
+                    ));
+                };
+                let (expected_key_ty, _) =
+                    self.types.pair_field_types(*pair_id).ok_or_else(|| {
+                        unsupported(
+                            path,
+                            "collection mutation",
+                            "map pair descriptor is malformed",
+                        )
+                    })?;
+                if key_ty != expected_key_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "map remove key type does not match the map key type",
+                    ));
+                }
+                let pair_id = *pair_id;
+                let current = load_current(self)?;
+                let one = self.const_i32(1, path)?;
+                let (result_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                let pair_reg = self.allocate(RegisterType::ValueType(pair_id), path)?;
+                let entry_key = self.allocate(expected_key_ty, path)?;
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(current, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: pair_reg,
+                    list: current,
+                    index,
+                });
+                self.instructions.push(Instruction::GetField {
+                    dst: entry_key,
+                    record: pair_reg,
+                    field: 0,
+                });
+                let is_key = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_key,
+                    lhs: entry_key,
+                    rhs: key_reg,
+                });
+                let skip = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_key,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: pair_reg,
+                });
+                let after = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip, after, path)?;
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                store_result(self, result_reg);
+                Ok(())
+            }
+            Mutation::MapClear => {
+                if !arguments.is_empty() {
+                    return Err(unsupported(
+                        path,
+                        "collection mutation",
+                        "map clear expects no arguments",
+                    ));
+                }
+                let (result_reg, _) = self.empty_list(element_ty.clone(), path)?;
+                store_result(self, result_reg);
+                Ok(())
+            }
+        }
+    }
+
     fn lower_actions(
         &mut self,
         actions: &[Action],
@@ -3438,51 +4717,163 @@ impl<'a> FunctionLowerer<'a> {
                     catch_body,
                 } => {
                     if !self.async_mode {
-                        return Err(unsupported(
-                            &action_path,
-                            "try/catch",
-                            "try/catch suspensions are only supported inside async portable bodies",
-                        ));
-                    }
-                    if !error_catches.is_empty() || !matches!(catch_body.as_deref(), Some([])) {
-                        return Err(unsupported(
-                            &action_path,
-                            "async error handling",
-                            "only an explicitly empty catch body without typed error arms is supported for awaited suspensions",
-                        ));
-                    }
-                    let [Action::Expression(awaited)] = body.as_slice() else {
-                        return Err(unsupported(
-                            &action_path,
-                            "async function body",
-                            "try bodies in async functions may contain only a single awaited suspension statement",
-                        ));
-                    };
-                    let inner = match awaited {
-                        Expr::TryAwait(inner) | Expr::Await(inner) => inner.as_ref(),
-                        other => other,
-                    };
-                    match inner {
-                        Expr::TimeCall {
-                            method: TimeMethod::Sleep,
-                            arguments,
-                            ..
-                        } => {
-                            let [argument] = arguments.as_slice() else {
+                        // ABI 9 synchronous try/catch: EnterTry/ExitTry
+                        // around the body; a thrown payload lands in
+                        // the catch block. Typed plugin-error arms
+                        // remain a precise blocker (their payloads are
+                        // plugin enum values with no portable register
+                        // representation). Flat catch bodies carry no
+                        // payload binding in IR, so none is bound here.
+                        if !error_catches.is_empty() {
+                            return Err(unsupported(
+                                &action_path,
+                                "try/catch",
+                                "typed error catch arms (plugin error variants) have no portable lowering; use a flat catch body",
+                            ));
+                        }
+                        struct FailureScan<'a> {
+                            infos: &'a BTreeMap<String, FunctionInfo>,
+                            types: &'a mut PortableTypes,
+                            failures: Vec<RegisterType>,
+                        }
+                        impl nexa_ir::walk::IrVisitor for FailureScan<'_> {
+                            fn visit_expr(&mut self, expr: &Expr) {
+                                match expr {
+                                    Expr::Call {
+                                        name,
+                                        is_throwing: true,
+                                        ..
+                                    } => {
+                                        if let Some(failure) = self
+                                            .infos
+                                            .get(name)
+                                            .and_then(|info| info.failure.clone())
+                                        {
+                                            self.failures.push(failure);
+                                        }
+                                    }
+                                    Expr::Try { error_type, .. } => {
+                                        if let Some(failure) = self.types.register_type(error_type)
+                                        {
+                                            self.failures.push(failure);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                nexa_ir::walk::walk_expr_children(expr, self);
+                            }
+                        }
+                        use nexa_ir::walk::IrVisitor as _;
+                        let infos = self.function_infos;
+                        let mut scan = FailureScan {
+                            infos,
+                            types: &mut *self.types,
+                            failures: Vec::new(),
+                        };
+                        for action in body.iter() {
+                            scan.visit_action(action);
+                        }
+                        let mut failure_ty = RegisterType::I32;
+                        for failure in &scan.failures {
+                            if failure != &failure_ty {
+                                failure_ty = failure.clone();
+                                break;
+                            }
+                        }
+                        if scan.failures.iter().any(|f| f != &failure_ty) {
+                            return Err(unsupported(
+                                &action_path,
+                                "try/catch",
+                                "try body throws more than one failure type; portable catch handlers bind one typed payload register",
+                            ));
+                        }
+                        drop(scan);
+                        let error_reg = self.allocate(failure_ty, &action_path)?;
+                        let enter_at = self.instructions.len();
+                        self.instructions.push(Instruction::EnterTry {
+                            catch_target: 0,
+                            error_dst: error_reg,
+                        });
+                        let body_falls = self.lower_actions(body, &action_path)?;
+                        self.instructions.push(Instruction::ExitTry);
+                        let mut end_jump = None;
+                        if body_falls {
+                            let at = self.instructions.len();
+                            self.instructions.push(Instruction::Jump { target: 0 });
+                            end_jump = Some(at);
+                        }
+                        let catch_target =
+                            instruction_target(self.instructions.len(), &action_path)?;
+                        match self.instructions.get_mut(enter_at) {
+                            Some(Instruction::EnterTry {
+                                catch_target: slot, ..
+                            }) => *slot = catch_target,
+                            _ => {
                                 return Err(unsupported(
                                     &action_path,
-                                    "async capability arguments",
-                                    "`Time.sleep` requires exactly one scalar Int64 argument",
+                                    "try/catch",
+                                    "catch handler instruction is unavailable",
                                 ));
-                            };
-                            self.emit_time_sleep(argument, &action_path)?;
+                            }
                         }
-                        _ => {
-                            // Awaited helper/plugin call inside try: lower
-                            // the call and discard its value.
-                            self.lower_expr(inner, &action_path)?;
+                        let catch_falls = match catch_body {
+                            Some(actions) => self.lower_actions(actions, &action_path)?,
+                            None => true,
+                        };
+                        if let Some(at) = end_jump {
+                            let end = instruction_target(self.instructions.len(), &action_path)?;
+                            self.patch_jump(at, end, &action_path)?;
                         }
+                        body_falls || catch_falls
+                    } else {
+                        if !error_catches.is_empty() || !matches!(catch_body.as_deref(), Some([])) {
+                            return Err(unsupported(
+                                &action_path,
+                                "async error handling",
+                                "only an explicitly empty catch body without typed error arms is supported for awaited suspensions",
+                            ));
+                        }
+                        let [Action::Expression(awaited)] = body.as_slice() else {
+                            return Err(unsupported(
+                                &action_path,
+                                "async function body",
+                                "try bodies in async functions may contain only a single awaited suspension statement",
+                            ));
+                        };
+                        let inner = match awaited {
+                            Expr::TryAwait(inner) | Expr::Await(inner) => inner.as_ref(),
+                            other => other,
+                        };
+                        match inner {
+                            Expr::TimeCall {
+                                method: TimeMethod::Sleep,
+                                arguments,
+                                ..
+                            } => {
+                                let [argument] = arguments.as_slice() else {
+                                    return Err(unsupported(
+                                        &action_path,
+                                        "async capability arguments",
+                                        "`Time.sleep` requires exactly one scalar Int64 argument",
+                                    ));
+                                };
+                                self.emit_time_sleep(argument, &action_path)?;
+                            }
+                            _ => {
+                                // Awaited helper/plugin call inside try: lower
+                                // the call and discard its value.
+                                self.lower_expr(inner, &action_path)?;
+                            }
+                        }
+                        true
                     }
+                }
+                Action::CollectionMutation {
+                    name,
+                    operation,
+                    arguments,
+                } => {
+                    self.lower_collection_mutation(name, *operation, arguments, &action_path)?;
                     true
                 }
                 _ => {
@@ -4005,25 +5396,58 @@ impl<'a> FunctionLowerer<'a> {
                 self.instructions.push(Instruction::MakeMap { dst, pairs });
                 Ok((dst, list_ty))
             }
-            Expr::Triple(_, _, _) => Err(unsupported(
+            Expr::Triple(first, second, third) => {
+                // ABI 9: triples ride synthetic three-field records
+                // (`first`/`second`/`third`), mirroring pair records.
+                let (first_reg, first_ty) = self.lower_expr(first, path)?;
+                let (second_reg, second_ty) = self.lower_expr(second, path)?;
+                let (third_reg, third_ty) = self.lower_expr(third, path)?;
+                let triple_id = {
+                    let first_id = self.types.descriptor_id_for_register_type(&first_ty);
+                    let second_id = self.types.descriptor_id_for_register_type(&second_ty);
+                    let third_id = self.types.descriptor_id_for_register_type(&third_ty);
+                    self.types.triple_descriptor(first_id, second_id, third_id)
+                };
+                let triple_ty = RegisterType::ValueType(triple_id);
+                let dst = self.allocate(triple_ty.clone(), path)?;
+                self.instructions.push(Instruction::MakeRecord {
+                    dst,
+                    fields: vec![first_reg, second_reg, third_reg],
+                });
+                Ok((dst, triple_ty))
+            }
+            Expr::CollectionTransform {
+                operation,
+                collection,
+                initial,
+                closure,
+            } => self.lower_collection_transform(
+                *operation,
+                collection,
+                initial.as_deref(),
+                closure,
                 path,
-                "tuple expression",
-                "triple values have no portable register type; use a declared record instead (pairs lower through synthetic pair records)",
-            )),
-            Expr::CollectionTransform { .. } => Err(unsupported(
+            ),
+            Expr::CollectionUtility {
+                operation,
+                collection,
+                start,
+                end,
+                inclusive,
+                element_type,
+            } => self.lower_collection_utility(
+                *operation,
+                collection,
+                start.as_deref(),
+                end.as_deref(),
+                *inclusive,
+                element_type,
                 path,
-                "collection transform",
-                "collection transforms need closure invocation and list materialization, which the portable bytecode has no opcodes for",
-            )),
-            Expr::CollectionUtility { .. } => Err(unsupported(
-                path,
-                "collection utility",
-                "collection utilities (first/last/slice/take/append/reverse) have no portable opcodes; only count/isEmpty/index reads lower",
-            )),
+            ),
             Expr::Closure { .. } => Err(unsupported(
                 path,
                 "closure expression",
-                "first-class closures have no portable function-value representation",
+                "first-class closure values have no portable function-value representation; collection transforms inline their closures at lowering time (see lower_collection_transform)",
             )),
             Expr::Coalesce(lhs, rhs) => {
                 // ABI 8 narrow coalesce: non-optional identity, and
@@ -4156,16 +5580,15 @@ impl<'a> FunctionLowerer<'a> {
                 arguments,
                 return_type,
                 is_async: _,
-                is_throwing,
+                is_throwing: _,
                 is_constructor,
             } => {
-                if *is_throwing {
-                    return Err(unsupported(
-                        path,
-                        "function call",
-                        "throwing calls are outside the portable subset",
-                    ));
-                }
+                // ABI 9: synchronous throwing calls emit an ordinary
+                // `Call`; a thrown payload unwinds through the VM to
+                // the nearest `EnterTry` handler (or propagates to the
+                // entry boundary as `VmError::Thrown`). Semantic
+                // lowering guarantees the call sits inside a try or a
+                // throwing function.
                 // ABI 8: awaited async calls emit an ordinary `Call`;
                 // when the callee suspends, the VM carries the caller
                 // frame under the callee frame and delivers the return
@@ -4298,6 +5721,152 @@ impl<'a> FunctionLowerer<'a> {
                     payload: Some(payload_reg),
                 });
                 Ok((dst, RegisterType::ValueType(type_id)))
+            }
+            Expr::ResultOk {
+                value,
+                value_type,
+                error_type,
+            } => {
+                let (payload_reg, payload_ty) = self.lower_expr(value, path)?;
+                let ok_id = self.types.descriptor_id_for_register_type(&payload_ty);
+                let err_id = match self.types.register_type(error_type) {
+                    Some(err_ty) => self.types.descriptor_id_for_register_type(&err_ty),
+                    None => {
+                        return Err(unsupported(
+                            path,
+                            "result expression",
+                            "Err payload type is outside the portable subset",
+                        ));
+                    }
+                };
+                if self.types.register_type(value_type).as_ref() != Some(&payload_ty) {
+                    return Err(unsupported(
+                        path,
+                        "result expression",
+                        "Ok payload type does not match its declaration",
+                    ));
+                }
+                let result_id = self.types.result_descriptor(ok_id, err_id);
+                let dst = self.allocate(RegisterType::ValueType(result_id), path)?;
+                self.instructions.push(Instruction::MakeEnum {
+                    dst,
+                    variant: 0,
+                    payload: Some(payload_reg),
+                });
+                Ok((dst, RegisterType::ValueType(result_id)))
+            }
+            Expr::ResultErr {
+                error,
+                value_type,
+                error_type,
+            } => {
+                let (payload_reg, payload_ty) = self.lower_expr(error, path)?;
+                let err_id = self.types.descriptor_id_for_register_type(&payload_ty);
+                let ok_id = match self.types.register_type(value_type) {
+                    Some(ok_ty) => self.types.descriptor_id_for_register_type(&ok_ty),
+                    None => {
+                        return Err(unsupported(
+                            path,
+                            "result expression",
+                            "Ok payload type is outside the portable subset",
+                        ));
+                    }
+                };
+                if self.types.register_type(error_type).as_ref() != Some(&payload_ty) {
+                    return Err(unsupported(
+                        path,
+                        "result expression",
+                        "Err payload type does not match its declaration",
+                    ));
+                }
+                let result_id = self.types.result_descriptor(ok_id, err_id);
+                let dst = self.allocate(RegisterType::ValueType(result_id), path)?;
+                self.instructions.push(Instruction::MakeEnum {
+                    dst,
+                    variant: 1,
+                    payload: Some(payload_reg),
+                });
+                Ok((dst, RegisterType::ValueType(result_id)))
+            }
+            Expr::Try {
+                expr,
+                value_type,
+                error_type,
+            } => {
+                // ABI 9 postfix `?`: an `Err` payload throws (opcode
+                // 47) toward the nearest EnterTry handler; `Ok`
+                // delivers its payload as the expression value.
+                let (result_reg, result_ty) = self.lower_expr(expr, path)?;
+                let RegisterType::ValueType(result_id) = &result_ty else {
+                    return Err(unsupported(
+                        path,
+                        "result expression",
+                        "postfix `?` requires a Result value",
+                    ));
+                };
+                let ok_ty = self.types.register_type(value_type).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "result expression",
+                        "Ok type is outside the portable subset",
+                    )
+                })?;
+                let err_ty = self.types.register_type(error_type).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "result expression",
+                        "Err type is outside the portable subset",
+                    )
+                })?;
+                let expected_id = {
+                    let ok_id = self.types.descriptor_id_for_register_type(&ok_ty);
+                    let err_id = self.types.descriptor_id_for_register_type(&err_ty);
+                    self.types.result_descriptor(ok_id, err_id)
+                };
+                if *result_id != expected_id {
+                    return Err(unsupported(
+                        path,
+                        "result expression",
+                        "postfix `?` result type does not match its declaration",
+                    ));
+                }
+                let variant = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::GetEnumVariant {
+                    dst: variant,
+                    source: result_reg,
+                });
+                let one = self.const_i32(1, path)?;
+                let is_err = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_err,
+                    lhs: variant,
+                    rhs: one,
+                });
+                let throw_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_err,
+                    target: 0,
+                });
+                let dst = self.allocate(ok_ty.clone(), path)?;
+                self.instructions.push(Instruction::GetEnumPayload {
+                    dst,
+                    source: result_reg,
+                    variant: 0,
+                });
+                let done_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let throw_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(throw_jump, throw_target, path)?;
+                let err_reg = self.allocate(err_ty, path)?;
+                self.instructions.push(Instruction::GetEnumPayload {
+                    dst: err_reg,
+                    source: result_reg,
+                    variant: 1,
+                });
+                self.instructions.push(Instruction::Throw { src: err_reg });
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(done_jump, end, path)?;
+                Ok((dst, ok_ty))
             }
             Expr::Member {
                 base,
@@ -4730,32 +6299,36 @@ impl<'a> FunctionLowerer<'a> {
                 Ok((dst, RegisterType::Bool))
             }
             MemberKind::TupleIndex(position) => {
-                // ABI 8: `Pair.first`/`second` read fields 0/1 of the
-                // synthetic pair record.
+                // ABI 8/9: `Pair.first`/`second` read fields 0/1 of the
+                // synthetic pair record; `Triple.third` reads field 2
+                // of the synthetic triple record.
                 let field_index = match position {
                     nexa_ir::TuplePosition::First => 0u16,
                     nexa_ir::TuplePosition::Second => 1u16,
-                    nexa_ir::TuplePosition::Third => {
-                        return Err(unsupported(
-                            path,
-                            "member access",
-                            "triple access is outside the portable subset; pairs lower through pair records",
-                        ));
-                    }
+                    nexa_ir::TuplePosition::Third => 2u16,
                 };
                 let (base_reg, base_ty) = self.lower_expr(base, path)?;
                 let RegisterType::ValueType(type_id) = &base_ty else {
                     return Err(unsupported(
                         path,
                         "member access",
-                        "tuple access requires a pair value",
+                        "tuple access requires a pair or triple value",
                     ));
                 };
-                let (key_ty, value_ty) =
-                    self.types.pair_field_types(*type_id).ok_or_else(|| {
-                        unsupported(path, "member access", "tuple access requires a pair value")
-                    })?;
-                let field_ty = if field_index == 0 { key_ty } else { value_ty };
+                let fields = self.types.record_field_types(*type_id).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "tuple access requires a pair or triple value",
+                    )
+                })?;
+                let field_ty = fields.get(field_index as usize).cloned().ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "tuple access requires a pair or triple value",
+                    )
+                })?;
                 if self.types.register_type(field_type).as_ref() != Some(&field_ty) {
                     return Err(unsupported(
                         path,
@@ -4771,6 +6344,43 @@ impl<'a> FunctionLowerer<'a> {
                 });
                 Ok((dst, field_ty))
             }
+            MemberKind::ResultIsSuccess => {
+                // ABI 9: variant 0 (`Ok`) is success on the synthetic
+                // result enum.
+                let (base_reg, base_ty) = self.lower_expr(base, path)?;
+                if !matches!(base_ty, RegisterType::ValueType(_)) {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "`.isSuccess` requires a Result value",
+                    ));
+                }
+                if self.types.register_type(field_type) != Some(RegisterType::Bool) {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "`.isSuccess` must have Bool type",
+                    ));
+                }
+                let variant = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::GetEnumVariant {
+                    dst: variant,
+                    source: base_reg,
+                });
+                let zero = self.const_i32(0, path)?;
+                let dst = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst,
+                    lhs: variant,
+                    rhs: zero,
+                });
+                Ok((dst, RegisterType::Bool))
+            }
+            MemberKind::ResultValue | MemberKind::ResultError => Err(unsupported(
+                path,
+                "member access",
+                "Result `.value`/`.error` return optionals, and portable VM values have no Optional representation; use postfix `?` (Expr::Try) or `.isSuccess` with a branch instead",
+            )),
             _ => Err(unsupported(
                 path,
                 "member access",
@@ -5386,6 +6996,718 @@ impl<'a> FunctionLowerer<'a> {
         Ok(dst)
     }
 
+    // ---- ABI 9 collection transforms/utilities -------------------------
+    //
+    // Closure scheme (the one consistent scheme for this ABI): a
+    // `CollectionTransform` closure is never a first-class value. The
+    // compiler inlines the closure body exactly once inside a
+    // generated loop, binding the closure parameter(s) to
+    // loop-element registers in a fresh lexical scope. Captures of
+    // enclosing locals and state therefore need no closure object:
+    // the inlined body reads the same registers/state slots as the
+    // enclosing code would. Result lists materialize through the
+    // ABI 9 `ListAppend` opcode (46). Standalone `Expr::Closure`
+    // values (stored or passed) remain a precise blocker.
+
+    fn const_i32(&mut self, value: i32, path: &str) -> Result<Register, PortableCompileError> {
+        let dst = self.allocate(RegisterType::I32, path)?;
+        let index = push_constant(self.constants, Constant::I32(value), path)?;
+        self.instructions
+            .push(Instruction::Const { dst, value: index });
+        Ok(dst)
+    }
+
+    fn empty_list(
+        &mut self,
+        element_ty: RegisterType,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        let list_ty = RegisterType::List(Box::new(element_ty));
+        self.types.ensure_list_descriptor(&list_ty);
+        let dst = self.allocate(list_ty.clone(), path)?;
+        self.instructions.push(Instruction::MakeList {
+            dst,
+            items: Vec::new(),
+        });
+        Ok((dst, list_ty))
+    }
+
+    /// Lower `body` once against scratch state to learn its register
+    /// type, then roll back every emitted instruction/register/
+    /// constant so the real lowering inside the loop is the only one
+    /// that survives. `bindings` are (name, register, type) triples
+    /// for the closure parameters.
+    fn probe_expr_register_type(
+        &mut self,
+        body: &Expr,
+        bindings: &[(String, Register, RegisterType)],
+        path: &str,
+    ) -> Result<RegisterType, PortableCompileError> {
+        let saved_instructions = self.instructions.len();
+        let saved_registers = self.registers.len();
+        let saved_constants = self.constants.len();
+        self.scopes.push(BTreeMap::new());
+        for (name, register, ty) in bindings {
+            let _ = self.bind_local(name, *register, ty.clone(), path);
+        }
+        let result = self.lower_expr(body, path);
+        self.scopes.pop();
+        self.instructions.truncate(saved_instructions);
+        self.registers.truncate(saved_registers);
+        self.constants.truncate(saved_constants);
+        result.map(|(_, ty)| ty)
+    }
+
+    /// Emit the shared list-loop header: `len = ListLen(list)`,
+    /// `index = 0`, then the exit test. Returns
+    /// `(index, len, loop_head)`; the caller patches the returned
+    /// exit-jump instruction index to the loop end.
+    fn emit_list_loop_header(
+        &mut self,
+        list: Register,
+        path: &str,
+    ) -> Result<(Register, Register, usize, usize), PortableCompileError> {
+        let index = self.allocate(RegisterType::I32, path)?;
+        let zero = self.const_i32(0, path)?;
+        self.instructions.push(Instruction::Move {
+            dst: index,
+            src: zero,
+        });
+        let len = self.allocate(RegisterType::I32, path)?;
+        self.instructions
+            .push(Instruction::ListLen { dst: len, list });
+        let loop_head = self.instructions.len();
+        let at_end = self.allocate(RegisterType::Bool, path)?;
+        self.instructions.push(Instruction::Equal {
+            dst: at_end,
+            lhs: len,
+            rhs: index,
+        });
+        let exit_jump = self.instructions.len();
+        self.instructions.push(Instruction::JumpIf {
+            condition: at_end,
+            target: 0,
+        });
+        Ok((index, len, loop_head, exit_jump))
+    }
+
+    fn emit_loop_step(
+        &mut self,
+        index: Register,
+        one: Register,
+        loop_head: usize,
+        path: &str,
+    ) -> Result<(), PortableCompileError> {
+        self.instructions.push(Instruction::AddI32 {
+            dst: index,
+            lhs: index,
+            rhs: one,
+        });
+        let target = instruction_target(loop_head, path)?;
+        self.instructions.push(Instruction::Jump { target });
+        Ok(())
+    }
+
+    fn lower_list_operands(
+        &mut self,
+        collection: &Expr,
+        path: &str,
+        what: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        let (register, ty) = self.lower_expr(collection, path)?;
+        let RegisterType::List(element) = ty.clone() else {
+            return Err(unsupported(
+                path,
+                what,
+                "collection must resolve to a portable list value",
+            ));
+        };
+        let _ = element;
+        Ok((register, ty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_collection_transform(
+        &mut self,
+        operation: nexa_ir::CollectionTransform,
+        collection: &Expr,
+        initial: Option<&Expr>,
+        closure: &Expr,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        use nexa_ir::CollectionTransform as Transform;
+        let Expr::Closure { parameters, body } = closure else {
+            return Err(unsupported(
+                path,
+                "collection transform",
+                "collection transforms require an inline closure in the portable subset",
+            ));
+        };
+        let (collection_reg, collection_ty) =
+            self.lower_list_operands(collection, path, "collection transform")?;
+        let RegisterType::List(element_ty) = collection_ty.clone() else {
+            unreachable!("lower_list_operands guarantees a list type");
+        };
+        let element_ty = *element_ty;
+        let element_reg = self.allocate(element_ty.clone(), path)?;
+        let one = self.const_i32(1, path)?;
+        match operation {
+            Transform::Map | Transform::FlatMap => {
+                let [parameter] = parameters.as_slice() else {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "map/flatMap closures must take exactly one parameter",
+                    ));
+                };
+                let mapped_ty = self.probe_expr_register_type(
+                    body,
+                    &[(parameter.clone(), element_reg, element_ty.clone())],
+                    path,
+                )?;
+                let (result_element_ty, flat_map_element_ty) = match operation {
+                    Transform::Map => (mapped_ty.clone(), None),
+                    _ => {
+                        let RegisterType::List(inner) = mapped_ty.clone() else {
+                            return Err(unsupported(
+                                path,
+                                "collection transform",
+                                "flatMap closures must return a list value",
+                            ));
+                        };
+                        ((*inner).clone(), Some((*inner).clone()))
+                    }
+                };
+                let _ = flat_map_element_ty;
+                let (result_reg, result_ty) = self.empty_list(result_element_ty.clone(), path)?;
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(collection_reg, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.scopes.push(BTreeMap::new());
+                self.bind_local(parameter, element_reg, element_ty.clone(), path)?;
+                let lowered = self.lower_expr(body, path);
+                self.scopes.pop();
+                let (mapped_reg, mapped_rt) = lowered?;
+                if mapped_rt != mapped_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "closure body type does not match its declared result",
+                    ));
+                }
+                if matches!(operation, Transform::Map) {
+                    self.instructions.push(Instruction::ListAppend {
+                        dst: result_reg,
+                        list: result_reg,
+                        item: mapped_reg,
+                    });
+                } else {
+                    let inner_element = self.allocate(result_element_ty.clone(), path)?;
+                    let (inner_index, _inner_len, inner_head, inner_exit) =
+                        self.emit_list_loop_header(mapped_reg, path)?;
+                    self.instructions.push(Instruction::ListGet {
+                        dst: inner_element,
+                        list: mapped_reg,
+                        index: inner_index,
+                    });
+                    self.instructions.push(Instruction::ListAppend {
+                        dst: result_reg,
+                        list: result_reg,
+                        item: inner_element,
+                    });
+                    self.emit_loop_step(inner_index, one, inner_head, path)?;
+                    let inner_end = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(inner_exit, inner_end, path)?;
+                }
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                Ok((result_reg, result_ty))
+            }
+            Transform::Filter => {
+                let [parameter] = parameters.as_slice() else {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "filter closures must take exactly one parameter",
+                    ));
+                };
+                let (result_reg, result_ty) = self.empty_list(element_ty.clone(), path)?;
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(collection_reg, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.scopes.push(BTreeMap::new());
+                self.bind_local(parameter, element_reg, element_ty.clone(), path)?;
+                let lowered = self.lower_expr(body, path);
+                self.scopes.pop();
+                let (condition_reg, condition_ty) = lowered?;
+                if condition_ty != RegisterType::Bool {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "filter closures must return Bool",
+                    ));
+                }
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
+                let is_false = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_false,
+                    lhs: condition_reg,
+                    rhs: false_reg,
+                });
+                let skip_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_false,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(skip_jump, end, path)?;
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let loop_end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, loop_end, path)?;
+                Ok((result_reg, result_ty))
+            }
+            Transform::Reduce => {
+                let [accumulator_parameter, value_parameter] = parameters.as_slice() else {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "reduce closures must take exactly two parameters",
+                    ));
+                };
+                let Some(initial) = initial else {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "reduce requires an initial value",
+                    ));
+                };
+                let (initial_reg, acc_ty) = self.lower_expr(initial, path)?;
+                let acc_reg = self.allocate(acc_ty.clone(), path)?;
+                self.instructions.push(Instruction::Move {
+                    dst: acc_reg,
+                    src: initial_reg,
+                });
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(collection_reg, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.scopes.push(BTreeMap::new());
+                self.bind_local(accumulator_parameter, acc_reg, acc_ty.clone(), path)?;
+                self.bind_local(value_parameter, element_reg, element_ty.clone(), path)?;
+                let lowered = self.lower_expr(body, path);
+                self.scopes.pop();
+                let (body_reg, body_ty) = lowered?;
+                if body_ty != acc_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "reduce closure body type does not match the accumulator type",
+                    ));
+                }
+                self.instructions.push(Instruction::Move {
+                    dst: acc_reg,
+                    src: body_reg,
+                });
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                Ok((acc_reg, acc_ty))
+            }
+            Transform::SortedBy => Err(unsupported(
+                path,
+                "collection transform",
+                "sortedBy needs a portable sort primitive (key comparison over a materialized list); no such opcode exists in ABI 9 — sort eagerly at the source or use a host capability",
+            )),
+            Transform::GroupedBy => Err(unsupported(
+                path,
+                "collection transform",
+                "groupedBy needs indexed list replacement (to grow a group in place); no such opcode exists in ABI 9 — group at the source instead",
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_collection_utility(
+        &mut self,
+        operation: nexa_ir::CollectionUtilityKind,
+        collection: &Expr,
+        start: Option<&Expr>,
+        end: Option<&Expr>,
+        inclusive: bool,
+        element_type: &Type,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        use nexa_ir::CollectionUtilityKind as Utility;
+        match operation {
+            Utility::First | Utility::Last => {
+                return Err(unsupported(
+                    path,
+                    "collection utility",
+                    "first/last return an optional element, and portable VM values have no Optional representation (RegisterType::Optional is unverifiable in nexa-vm); read by index with a count guard instead",
+                ));
+            }
+            Utility::Random | Utility::Shuffled => {
+                return Err(unsupported(
+                    path,
+                    "collection utility",
+                    "random/shuffled are nondeterministic and have no portable semantics",
+                ));
+            }
+            _ => {}
+        }
+        let (collection_reg, collection_ty) =
+            self.lower_list_operands(collection, path, "collection utility")?;
+        let RegisterType::List(element_ty) = collection_ty.clone() else {
+            unreachable!("lower_list_operands guarantees a list type");
+        };
+        let element_ty = *element_ty;
+        if self.types.register_type(element_type).as_ref() != Some(&element_ty) {
+            return Err(unsupported(
+                path,
+                "collection utility",
+                "utility element type does not match the collection type",
+            ));
+        }
+        let element_reg = self.allocate(element_ty.clone(), path)?;
+        let one = self.const_i32(1, path)?;
+        match operation {
+            Utility::Reverse => {
+                let (result_reg, result_ty) = self.empty_list(element_ty.clone(), path)?;
+                let len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::ListLen {
+                    dst: len,
+                    list: collection_reg,
+                });
+                let index = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::Move {
+                    dst: index,
+                    src: len,
+                });
+                let zero = self.const_i32(0, path)?;
+                let loop_head = self.instructions.len();
+                let at_start = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: at_start,
+                    lhs: index,
+                    rhs: zero,
+                });
+                let exit_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: at_start,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::SubI32 {
+                    dst: index,
+                    lhs: index,
+                    rhs: one,
+                });
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                let target = instruction_target(loop_head, path)?;
+                self.instructions.push(Instruction::Jump { target });
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                Ok((result_reg, result_ty))
+            }
+            Utility::Take => {
+                let Some(end) = end else {
+                    return Err(unsupported(
+                        path,
+                        "collection utility",
+                        "take requires a count argument",
+                    ));
+                };
+                let (count_reg, count_ty) = self.lower_expr(end, path)?;
+                if count_ty != RegisterType::I32 {
+                    return Err(unsupported(
+                        path,
+                        "collection utility",
+                        "take count must have Int32 type",
+                    ));
+                }
+                let (result_reg, result_ty) = self.empty_list(element_ty.clone(), path)?;
+                let len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::ListLen {
+                    dst: len,
+                    list: collection_reg,
+                });
+                let limit = self.allocate(RegisterType::I32, path)?;
+                let below = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: below,
+                    lhs: count_reg,
+                    rhs: len,
+                });
+                let take_count_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: below,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::Move {
+                    dst: limit,
+                    src: len,
+                });
+                let done_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let take_count = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(take_count_jump, take_count, path)?;
+                self.instructions.push(Instruction::Move {
+                    dst: limit,
+                    src: count_reg,
+                });
+                let limit_done = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(done_jump, limit_done, path)?;
+                // A negative count takes nothing (oracle clamps to 0).
+                let zero = self.const_i32(0, path)?;
+                let negative = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: negative,
+                    lhs: limit,
+                    rhs: zero,
+                });
+                let clamp_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: negative,
+                    target: 0,
+                });
+                let index = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::Move {
+                    dst: index,
+                    src: zero,
+                });
+                let skip_body_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let clamp_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(clamp_jump, clamp_target, path)?;
+                self.instructions.push(Instruction::Move {
+                    dst: limit,
+                    src: zero,
+                });
+                self.instructions.push(Instruction::Move {
+                    dst: index,
+                    src: zero,
+                });
+                let body_start = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(skip_body_jump, body_start, path)?;
+                let loop_head = self.instructions.len();
+                let at_end = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: at_end,
+                    lhs: index,
+                    rhs: limit,
+                });
+                let exit_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: at_end,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                Ok((result_reg, result_ty))
+            }
+            Utility::Slice => {
+                let len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::ListLen {
+                    dst: len,
+                    list: collection_reg,
+                });
+                let start_reg = match start {
+                    Some(expr) => {
+                        let (reg, ty) = self.lower_expr(expr, path)?;
+                        if ty != RegisterType::I32 {
+                            return Err(unsupported(
+                                path,
+                                "collection utility",
+                                "slice start must have Int32 type",
+                            ));
+                        }
+                        reg
+                    }
+                    None => self.const_i32(0, path)?,
+                };
+                let end_reg = match end {
+                    Some(expr) => {
+                        let (reg, ty) = self.lower_expr(expr, path)?;
+                        if ty != RegisterType::I32 {
+                            return Err(unsupported(
+                                path,
+                                "collection utility",
+                                "slice end must have Int32 type",
+                            ));
+                        }
+                        reg
+                    }
+                    None => len,
+                };
+                let end_exclusive = if inclusive {
+                    let adjusted = self.allocate(RegisterType::I32, path)?;
+                    self.instructions.push(Instruction::AddI32 {
+                        dst: adjusted,
+                        lhs: end_reg,
+                        rhs: one,
+                    });
+                    adjusted
+                } else {
+                    end_reg
+                };
+                // Oracle traps when start > end (or a bound is
+                // negative/out of range); the trap is a ListGet at
+                // index `len`, which is always out of bounds here.
+                let inverted = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Greater {
+                    dst: inverted,
+                    lhs: start_reg,
+                    rhs: end_exclusive,
+                });
+                let trap_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: inverted,
+                    target: 0,
+                });
+                let zero = self.const_i32(0, path)?;
+                let negative = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Less {
+                    dst: negative,
+                    lhs: start_reg,
+                    rhs: zero,
+                });
+                let neg_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: negative,
+                    target: 0,
+                });
+                let proceed_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let trap_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(trap_jump, trap_target, path)?;
+                self.patch_jump_if(neg_jump, trap_target, path)?;
+                let dummy = self.allocate(element_ty.clone(), path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: dummy,
+                    list: collection_reg,
+                    index: len,
+                });
+                let proceed = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(proceed_jump, proceed, path)?;
+                let (result_reg, result_ty) = self.empty_list(element_ty.clone(), path)?;
+                let index = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::Move {
+                    dst: index,
+                    src: start_reg,
+                });
+                let loop_head = self.instructions.len();
+                let at_end = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: at_end,
+                    lhs: index,
+                    rhs: end_exclusive,
+                });
+                let exit_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: at_end,
+                    target: 0,
+                });
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                Ok((result_reg, result_ty))
+            }
+            Utility::Appending => {
+                let Some(end) = end else {
+                    return Err(unsupported(
+                        path,
+                        "collection utility",
+                        "appending requires an item argument",
+                    ));
+                };
+                let (item_reg, item_ty) = self.lower_expr(end, path)?;
+                if item_ty != element_ty {
+                    return Err(unsupported(
+                        path,
+                        "collection utility",
+                        "appended item type does not match the collection element type",
+                    ));
+                }
+                let (result_reg, result_ty) = self.empty_list(element_ty.clone(), path)?;
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(collection_reg, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: element_reg,
+                });
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: item_reg,
+                });
+                Ok((result_reg, result_ty))
+            }
+            Utility::First | Utility::Last | Utility::Random | Utility::Shuffled => {
+                unreachable!("rejected above");
+            }
+        }
+    }
+
     /// Lower a plugin `NativeCall` (ABI 8): receiver-less calls mint a
     /// deterministic capability (`plugin.<namespace>.<name>`, ABI 1)
     /// collected in `collect_capabilities` and dispatch through
@@ -5445,6 +7767,53 @@ impl<'a> FunctionLowerer<'a> {
                     "map pair descriptor is malformed",
                 )
             })?;
+            // ABI 9: `keys()`/`values()` projections materialize a list
+            // by walking the pair records (field 0/1) — no key argument.
+            if matches!(name, "keys" | "values") && arguments.is_empty() {
+                let field = if name == "keys" { 0u16 } else { 1u16 };
+                let projected_ty = if field == 0 {
+                    key_ty.clone()
+                } else {
+                    value_ty.clone()
+                };
+                if self.types.register_type(return_type).as_ref()
+                    != Some(&RegisterType::List(Box::new(projected_ty.clone())))
+                {
+                    return Err(unsupported(
+                        path,
+                        "plugin capability call",
+                        &format!(
+                            "`__NexaMap.{name}` result type does not match the projection type"
+                        ),
+                    ));
+                }
+                let (result_reg, result_ty) = self.empty_list(projected_ty.clone(), path)?;
+                let pair_reg = self.allocate(RegisterType::ValueType(pair_id), path)?;
+                let projected_reg = self.allocate(projected_ty.clone(), path)?;
+                let (index, _len, loop_head, exit_jump) =
+                    self.emit_list_loop_header(map_reg, path)?;
+                let one = self.const_i32(1, path)?;
+                self.instructions.push(Instruction::ListGet {
+                    dst: pair_reg,
+                    list: map_reg,
+                    index,
+                });
+                self.instructions.push(Instruction::GetField {
+                    dst: projected_reg,
+                    record: pair_reg,
+                    field,
+                });
+                self.instructions.push(Instruction::ListAppend {
+                    dst: result_reg,
+                    list: result_reg,
+                    item: projected_reg,
+                });
+                self.emit_loop_step(index, one, loop_head, path)?;
+                let end = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(exit_jump, end, path)?;
+                let _ = result_ty;
+                return Ok((result_reg, RegisterType::List(Box::new(projected_ty))));
+            }
             let Some((_, key_expr)) = arguments.first() else {
                 return Err(unsupported(
                     path,
@@ -5615,26 +7984,6 @@ impl<'a> FunctionLowerer<'a> {
 // because StyleSpec carries canonical static values only. Theme-token
 // references appear as `StyleColor::Token` for non-hex dynamic string
 // literals; static colors are already resolved values in IR.
-
-fn style_number(
-    value: &NumberExpression,
-    path: &str,
-    what: &str,
-) -> Result<f64, PortableCompileError> {
-    match value {
-        PropertyValue::Static(v) if v.is_finite() && v.abs() <= 1_000_000.0 => Ok(f64::from(*v)),
-        PropertyValue::Static(_) => Err(unsupported(
-            path,
-            what,
-            "style number must be finite and within portable bounds",
-        )),
-        PropertyValue::Dynamic(_) => Err(unsupported(
-            path,
-            what,
-            "dynamic style values are not represented in StyleSpec; only static values encode",
-        )),
-    }
-}
 
 fn style_color(
     value: &nexa_ir::ColorExpression,
@@ -5924,11 +8273,50 @@ fn style_effects(
         );
     }
     if let Some(shadow) = &effects.shadow {
+        // ABI 9: dynamic shadow parts ride StyleField codes 61..=64
+        // over a static placeholder shadow (hosts substitute on every
+        // render). Fully static shadows encode exactly as before.
+        let mut shadow_color: Option<StyleColor> = None;
+        style_color_field(
+            &shadow.color,
+            out,
+            style_fields::SHADOW_COLOR,
+            &mut shadow_color,
+            path,
+            "shadow color",
+        )?;
+        let mut shadow_radius: Option<f64> = None;
+        style_number_field(
+            &shadow.radius,
+            out,
+            style_fields::SHADOW_RADIUS,
+            &mut shadow_radius,
+            path,
+            "shadow radius",
+        )?;
+        let mut shadow_x: Option<f64> = None;
+        style_number_field(
+            &shadow.x,
+            out,
+            style_fields::SHADOW_X,
+            &mut shadow_x,
+            path,
+            "shadow x",
+        )?;
+        let mut shadow_y: Option<f64> = None;
+        style_number_field(
+            &shadow.y,
+            out,
+            style_fields::SHADOW_Y,
+            &mut shadow_y,
+            path,
+            "shadow y",
+        )?;
         spec.shadow = Some(Box::new(StyleShadow {
-            color: style_color(&shadow.color, path, "shadow color")?,
-            radius: style_number(&shadow.radius, path, "shadow radius")?,
-            x: style_number(&shadow.x, path, "shadow x")?,
-            y: style_number(&shadow.y, path, "shadow y")?,
+            color: shadow_color.unwrap_or(StyleColor::Rgba([0, 0, 0, 255])),
+            radius: shadow_radius.unwrap_or(0.0),
+            x: shadow_x.unwrap_or(0.0),
+            y: shadow_y.unwrap_or(0.0),
         }));
     }
     if let Some(glass) = &effects.glass {
@@ -6484,6 +8872,7 @@ fn synthesize_render_hook(
         id: hook_id,
         arguments: Vec::new(),
         result: None,
+        failure: None,
         task_body: None,
     };
     let mut lowerer = FunctionLowerer::new(
@@ -7001,6 +9390,48 @@ fn lower_render_node(
                     "stable function ID collision",
                 ));
             }
+            // ABI 9 row-argument channel (host dispatch convention):
+            // a Button action lowered inside a collection row declares
+            // hidden parameters in this exact order — [row item,
+            // row index (when bound), section index (sections only)] —
+            // typed by the section-5 function signature. Hosts invoking
+            // the function for a rendered row MUST supply the row
+            // element value, the row index, and the section index in
+            // that order (FastList `items:`/ForEach: item+index;
+            // `sections:`: item+index+section). Buttons outside rows
+            // keep the historical zero-argument entry shape.
+            let row_parameters: Vec<(String, Type, RegisterType)> = match &scope.row_item {
+                Some(row) => {
+                    let mut parameters = vec![(
+                        row.name.clone(),
+                        row.element_ir_type.clone(),
+                        row.element_type.clone(),
+                    )];
+                    if let Some(index_name) = &row.index_name {
+                        parameters.push((
+                            index_name.clone(),
+                            Type::Numeric(NumericType::Int32),
+                            RegisterType::I32,
+                        ));
+                    }
+                    if let Some(section_name) = &row.section_name {
+                        parameters.push((
+                            section_name.clone(),
+                            Type::Numeric(NumericType::Int32),
+                            RegisterType::I32,
+                        ));
+                    }
+                    parameters
+                }
+                None => Vec::new(),
+            };
+            let row_function_parameters: Vec<nexa_ir::FunctionParameter> = row_parameters
+                .iter()
+                .map(|(name, ty, _)| nexa_ir::FunctionParameter {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                })
+                .collect();
             let (action_is_async, action_body) = match actions.as_slice() {
                 [
                     Action::TaskLaunch {
@@ -7016,7 +9447,7 @@ fn lower_render_node(
                         is_async: true,
                         is_throwing: false,
                         failure_type: None,
-                        parameters: Vec::new(),
+                        parameters: row_function_parameters.clone(),
                         locals: Vec::new(),
                         return_type: Type::Void,
                         body: Expr::Bool(false),
@@ -7040,7 +9471,7 @@ fn lower_render_node(
                 is_async: action_is_async,
                 is_throwing: false,
                 failure_type: None,
-                parameters: Vec::new(),
+                parameters: row_function_parameters,
                 locals: Vec::new(),
                 return_type: Type::Void,
                 body: Expr::Bool(false),
@@ -7048,8 +9479,9 @@ fn lower_render_node(
             };
             let action_info = FunctionInfo {
                 id: action_id,
-                arguments: Vec::new(),
+                arguments: row_parameters.iter().map(|(_, _, ty)| ty.clone()).collect(),
                 result: None,
+                failure: None,
                 task_body: None,
             };
             let mut action_lowerer = FunctionLowerer::new(
@@ -7061,6 +9493,12 @@ fn lower_render_node(
                 constants,
                 types,
             )?;
+            // Row parameters are host-supplied, not source parameters:
+            // reading them is optional, so the unused-parameter gate
+            // must not reject actions that ignore index/section.
+            for (name, _, _) in &row_parameters {
+                action_lowerer.used_parameters.insert(name.clone());
+            }
             action_lowerer.scoped_states = scope.locals.clone();
             action_lowerer.props = scope.props.clone();
             let body = action_lowerer.lower()?;
@@ -7241,6 +9679,7 @@ fn lower_render_node(
                         collection_state: resolved.state.clone(),
                         collection_steps: resolved.steps.clone(),
                         element_type: *element_ty,
+                        element_ir_type: element_type.clone(),
                         element_type_id,
                         mode: BindingMode::Item,
                     });
@@ -7281,7 +9720,7 @@ fn lower_render_node(
                 }
                 ListPlan::Sections {
                     collection,
-                    element_type: _,
+                    element_type,
                     section,
                     item,
                     common,
@@ -7354,6 +9793,7 @@ fn lower_render_node(
                         collection_state: resolved.state.clone(),
                         collection_steps: resolved.steps.clone(),
                         element_type: *row_ty,
+                        element_ir_type: element_type.clone(),
                         element_type_id: row_type_id,
                         mode: BindingMode::SectionItem,
                     });
@@ -8425,6 +10865,7 @@ fn lower_render_node(
                     id: handler_id,
                     arguments: Vec::new(),
                     result: None,
+                    failure: None,
                     task_body: None,
                 };
                 let mut lowerer = FunctionLowerer::new(
@@ -8683,6 +11124,7 @@ fn lower_render_node(
                 section_name: None,
                 collection_state: resolved.state.clone(),
                 collection_steps: resolved.steps.clone(),
+                element_ir_type: ir_type_for_register_type(types, &element_ty),
                 element_type: *element_ty,
                 element_type_id,
                 mode: BindingMode::Item,
@@ -10089,6 +12531,92 @@ fn lower_constant_expr(
                     fields: vec![key_value, entry_value],
                 },
                 RegisterType::ValueType(pair_id),
+            )
+        }
+        Expr::Triple(first, second, third) => {
+            let Type::Triple(first_ty, second_ty, third_ty) = expected else {
+                return Err("triple initializer does not match the expected type".to_owned());
+            };
+            let first_id = types
+                .descriptor_id(first_ty)
+                .ok_or_else(|| "triple first type is outside the portable subset".to_owned())?;
+            let second_id = types
+                .descriptor_id(second_ty)
+                .ok_or_else(|| "triple second type is outside the portable subset".to_owned())?;
+            let third_id = types
+                .descriptor_id(third_ty)
+                .ok_or_else(|| "triple third type is outside the portable subset".to_owned())?;
+            let triple_id = types.triple_descriptor(first_id, second_id, third_id);
+            let (first_value, _) = lower_constant_expr(first, types, first_ty)?
+                .ok_or_else(|| "triple first initializer is not a constant".to_owned())?;
+            let (second_value, _) = lower_constant_expr(second, types, second_ty)?
+                .ok_or_else(|| "triple second initializer is not a constant".to_owned())?;
+            let (third_value, _) = lower_constant_expr(third, types, third_ty)?
+                .ok_or_else(|| "triple third initializer is not a constant".to_owned())?;
+            (
+                Constant::Record {
+                    type_id: triple_id,
+                    fields: vec![first_value, second_value, third_value],
+                },
+                RegisterType::ValueType(triple_id),
+            )
+        }
+        Expr::ResultOk {
+            value,
+            value_type,
+            error_type,
+        } => {
+            let Type::Result(ok_ty, err_ty) = expected else {
+                return Err("Ok initializer does not match the expected type".to_owned());
+            };
+            if ok_ty.as_ref() != value_type || err_ty.as_ref() != error_type {
+                return Err("Ok initializer does not match the expected type".to_owned());
+            }
+            let ok_id = types
+                .descriptor_id(ok_ty)
+                .ok_or_else(|| "result Ok type is outside the portable subset".to_owned())?;
+            let err_id = types
+                .descriptor_id(err_ty)
+                .ok_or_else(|| "result Err type is outside the portable subset".to_owned())?;
+            let result_id = types.result_descriptor(ok_id, err_id);
+            let (payload, _) = lower_constant_expr(value, types, value_type)?
+                .ok_or_else(|| "Ok initializer is not a constant".to_owned())?;
+            (
+                Constant::Enum {
+                    type_id: result_id,
+                    variant: 0,
+                    payload: Some(Box::new(payload)),
+                },
+                RegisterType::ValueType(result_id),
+            )
+        }
+        Expr::ResultErr {
+            error,
+            value_type,
+            error_type,
+        } => {
+            let Type::Result(ok_ty, err_ty) = expected else {
+                return Err("Err initializer does not match the expected type".to_owned());
+            };
+            if ok_ty.as_ref() != value_type || err_ty.as_ref() != error_type {
+                return Err("Err initializer does not match the expected type".to_owned());
+            }
+            let ok_id = types
+                .descriptor_id(ok_ty)
+                .ok_or_else(|| "result Ok type is outside the portable subset".to_owned())?;
+            let err_id = types
+                .descriptor_id(err_ty)
+                .ok_or_else(|| "result Err type is outside the portable subset".to_owned())?;
+            let result_id = types.result_descriptor(ok_id, err_id);
+            let (payload, _) = lower_constant_expr(error, types, error_type)?
+                .ok_or_else(|| "Err initializer is not a constant".to_owned())?;
+            (
+                Constant::Enum {
+                    type_id: result_id,
+                    variant: 1,
+                    payload: Some(Box::new(payload)),
+                },
+                RegisterType::ValueType(result_id),
             )
         }
         Expr::Map(entries) => {
