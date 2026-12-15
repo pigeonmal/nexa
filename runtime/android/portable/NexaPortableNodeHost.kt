@@ -68,10 +68,11 @@ internal fun NexaPortableNodeHost(
     val contentCatalogs = LocalNexaPortableContentCatalogs.current
     when (node) {
         is NexaPortableNode.TextNode -> {
-            val textStyle = node.style?.toPortableTextStyle(contentCatalogs)
-            val maxLines = node.style?.lineLimit?.takeIf { it > 0 } ?: Int.MAX_VALUE
-            val modifier = Modifier.applyPortableStyle(node.style, contentCatalogs)
-            if (node.style?.selectable == true) {
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex)
+            val textStyle = style?.toPortableTextStyle(contentCatalogs)
+            val maxLines = style?.lineLimit?.takeIf { it > 0 } ?: Int.MAX_VALUE
+            val modifier = Modifier.applyPortableStyle(style, contentCatalogs)
+            if (style?.selectable == true) {
                 SelectionContainer {
                     NexaPortableNativePrimitives.text(
                         resolveText(node.value, bindings, rowIndex, contentCatalogs),
@@ -90,11 +91,12 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.ColumnNode -> {
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex)
             NexaPortableNativePrimitives.column(
-                node.spacing,
-                modifier = Modifier.applyPortableStyle(node.style, contentCatalogs),
-                horizontalAlignment = node.style.alignmentCode().horizontalAlignment(),
-                verticalArrangementAlignment = node.style.horizontalArrangementCode()?.verticalAlignment(),
+                node.style.gapValue(bindings, rowIndex, node.spacing),
+                modifier = Modifier.applyPortableStyle(style, contentCatalogs),
+                horizontalAlignment = style.alignmentCode().horizontalAlignment(),
+                verticalArrangementAlignment = style.horizontalArrangementCode()?.verticalAlignment(),
             ) {
                 node.children.forEach { child ->
                     key(child.id) {
@@ -104,11 +106,12 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.RowNode -> {
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex)
             NexaPortableNativePrimitives.row(
-                node.spacing,
-                modifier = Modifier.applyPortableStyle(node.style, contentCatalogs),
-                verticalAlignment = node.style.alignmentCode().verticalAlignment(),
-                horizontalArrangementAlignment = node.style.horizontalArrangementCode()?.horizontalAlignment(),
+                node.style.gapValue(bindings, rowIndex, node.spacing),
+                modifier = Modifier.applyPortableStyle(style, contentCatalogs),
+                verticalAlignment = style.alignmentCode().verticalAlignment(),
+                horizontalArrangementAlignment = style.horizontalArrangementCode()?.horizontalAlignment(),
             ) {
                 node.children.forEach { child ->
                     key(child.id) {
@@ -118,8 +121,9 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.StackNode -> {
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex)
             NexaPortableNativePrimitives.stack(
-                modifier = Modifier.applyPortableStyle(node.style, contentCatalogs),
+                modifier = Modifier.applyPortableStyle(style, contentCatalogs),
             ) {
                 node.children.forEach { child ->
                     key(child.id) {
@@ -141,7 +145,7 @@ internal fun NexaPortableNodeHost(
             // historical transparent placeholder.
             val placeholderColor = contentCatalogs.themeColor("color.placeholder")
                 ?.let { androidx.compose.ui.graphics.Color(it.argb) }
-            val styledModifier = Modifier.applyPortableStyle(node.style, contentCatalogs)
+            val styledModifier = Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex), contentCatalogs)
             val placeholderModifier = styledModifier
                 .semantics {
                     contentDescription = node.accessibilityDescription
@@ -163,38 +167,62 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.ButtonNode -> {
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex)
             NexaPortableNativePrimitives.button(
                 resolveText(node.title, bindings, rowIndex, contentCatalogs),
-                modifier = Modifier.applyPortableStyle(node.style, contentCatalogs),
-                textStyle = node.style?.toPortableTextStyle(contentCatalogs),
-                containerColor = node.style?.tint?.resolvePortableColor(contentCatalogs),
-                shape = node.style.buttonShape(),
-                outlined = node.style?.buttonStyle == 1,
-                contentPadding = node.style.buttonContentPadding(),
+                modifier = Modifier.applyPortableStyle(style, contentCatalogs),
+                textStyle = style?.toPortableTextStyle(contentCatalogs),
+                containerColor = style?.tint?.resolvePortableColor(contentCatalogs),
+                shape = style.buttonShape(),
+                outlined = style?.buttonStyle == 1,
+                contentPadding = style.buttonContentPadding(),
             ) {
                 dispatch(node.functionId, 0uL, node.id.toULong())
             }
         }
         is NexaPortableNode.NavigateNode -> {
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex)
             NexaPortableNativePrimitives.button(
                 resolveText(node.title, bindings, rowIndex, contentCatalogs),
-                modifier = Modifier.applyPortableStyle(node.style, contentCatalogs),
-                textStyle = node.style?.toPortableTextStyle(contentCatalogs),
-                containerColor = node.style?.tint?.resolvePortableColor(contentCatalogs),
-                shape = node.style.buttonShape(),
-                outlined = node.style?.buttonStyle == 1,
-                contentPadding = node.style.buttonContentPadding(),
+                modifier = Modifier.applyPortableStyle(style, contentCatalogs),
+                textStyle = style?.toPortableTextStyle(contentCatalogs),
+                containerColor = style?.tint?.resolvePortableColor(contentCatalogs),
+                shape = style.buttonShape(),
+                outlined = style?.buttonStyle == 1,
+                contentPadding = style.buttonContentPadding(),
             ) { navigate(node.destination) }
         }
         is NexaPortableNode.VirtualizedCountNode -> {
-            Box(Modifier.applyPortableStyle(node.style, contentCatalogs)) {
+            Box(Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex), contentCatalogs)) {
                 NexaPortableFastList(node.count, node.rowTemplate, bindings, dispatch, navigate, rowIndex)
             }
         }
         is NexaPortableNode.BranchNode -> {
-            if (node.isVisible) {
-                key(node.child.id) {
-                    NexaPortableNodeHost(node.child, bindings, dispatch, navigate, rowIndex)
+            val stackChildren = (node.child as? NexaPortableNode.StackNode)?.children
+            val selected: NexaPortableNode? = when (val source = node.source) {
+                is NexaPortableValueSource.ChoiceValue -> {
+                    val selectedValue = portableValueForSource(source.selector, bindings, rowIndex)
+                    val matchIndex = source.cases.indexOfFirst {
+                        portableValueForSource(it, bindings, rowIndex) == selectedValue
+                    }.let { if (it < 0) source.cases.size else it }
+                    stackChildren?.getOrNull(matchIndex)
+                }
+                is NexaPortableValueSource.ConstantValue ->
+                    if (source.value is NexaPortableValue.LongValue) node.child else null
+                else -> {
+                    val visible = (portableValueForSource(source, bindings, rowIndex)
+                        as? NexaPortableValue.BooleanValue)?.value == true
+                    when {
+                        stackChildren != null && stackChildren.size == 2 ->
+                            if (visible) stackChildren[0] else stackChildren[1]
+                        visible -> node.child
+                        else -> null
+                    }
+                }
+            }
+            if (selected != null) {
+                key(selected.id) {
+                    NexaPortableNodeHost(selected, bindings, dispatch, navigate, rowIndex)
                 }
             }
         }
@@ -362,6 +390,184 @@ internal fun formatPortableInterpolated(template: String, arguments: List<String
     return out.toString()
 }
 
+/** ABI 8-aware extraction resolution for the node host. */
+internal fun hostExtractedValue(
+    bindings: NexaPortableBindingState,
+    source: NexaPortableExtractionSource,
+    rowIndex: Int?,
+): NexaPortableValue? = when (source.mode) {
+    4 -> NexaPortableValue.IntValue(rowIndex ?: 0)
+    5 -> NexaPortableValue.IntValue(0)
+    2, 3 -> {
+        val base = bindings.stateEntry(source.stateId, source.owner, source.fingerprint, null)
+        base?.let {
+            nexaPortableHostApplyExtraction(it, source.path, rowIndex ?: 0, 0)
+        } ?: source.fallbackValue
+    }
+    else -> bindings.extractedValue(source, rowIndex)
+}
+
+/** Row-aware extraction application mirroring the decoder walk. */
+internal fun nexaPortableHostApplyExtraction(
+    value: NexaPortableValue,
+    path: List<NexaPortableExtractionStep>,
+    rowIndex: Int,
+    sectionIndex: Int,
+): NexaPortableValue? {
+    var current: NexaPortableValue = value
+    for ((position, step) in path.withIndex()) {
+        current = when (step) {
+            is NexaPortableExtractionStep.Field -> {
+                val record = current as? NexaPortableValue.RecordValue ?: return null
+                record.fields.getOrNull(step.index.toInt()) ?: return null
+            }
+            is NexaPortableExtractionStep.Index -> {
+                val list = current as? NexaPortableValue.ListValue ?: return null
+                list.items.getOrNull(step.index.toInt()) ?: return null
+            }
+            NexaPortableExtractionStep.ListLength -> {
+                if (position != path.lastIndex) return null
+                val list = current as? NexaPortableValue.ListValue ?: return null
+                NexaPortableValue.IntValue(list.items.size)
+            }
+            is NexaPortableExtractionStep.EnumPayload -> {
+                val enumValue = current as? NexaPortableValue.EnumValue ?: return null
+                if (enumValue.variant != step.variant) return null
+                enumValue.payload ?: return null
+            }
+            NexaPortableExtractionStep.RowItemElement -> {
+                val list = current as? NexaPortableValue.ListValue ?: return null
+                list.items.getOrNull(rowIndex) ?: return null
+            }
+            NexaPortableExtractionStep.SectionRowElement -> {
+                val sections = current as? NexaPortableValue.ListValue ?: return null
+                val section = sections.items.getOrNull(sectionIndex) as? NexaPortableValue.ListValue ?: return null
+                section.items.getOrNull(rowIndex) ?: return null
+            }
+        }
+    }
+    return when (current) {
+        is NexaPortableValue.RecordValue,
+        is NexaPortableValue.EnumValue,
+        is NexaPortableValue.ListValue -> null
+        else -> current
+    }
+}
+
+internal fun portableValueForSource(
+    source: NexaPortableValueSource,
+    bindings: NexaPortableBindingState,
+    rowIndex: Int?,
+): NexaPortableValue? = when (source) {
+    is NexaPortableValueSource.ConstantValue -> source.value
+    is NexaPortableValueSource.BindingValue -> bindings.valueFor(source.key) ?: source.fallback
+    is NexaPortableValueSource.ExtractionValue -> hostExtractedValue(bindings, source.source, rowIndex)
+    is NexaPortableValueSource.ChoiceValue -> null
+}
+
+private fun portableStyleColorFromString(text: String): NexaPortableStyleColor? {
+    if (text.startsWith("#")) {
+        val hex = text.drop(1)
+        if (hex.length != 6 && hex.length != 8) return null
+        fun component(start: Int): Int? = hex.substring(start, start + 2).toIntOrNull(16)
+        val r = component(0) ?: return null
+        val g = component(2) ?: return null
+        val b = component(4) ?: return null
+        val a = if (hex.length == 8) component(6) ?: return null else 255
+        return NexaPortableStyleColor.Rgba(r, g, b, a)
+    }
+    if (text.isEmpty() || text.length > 256) return null
+    if (!text.all { it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' || it == ':' }) return null
+    return NexaPortableStyleColor.Token(text)
+}
+
+/** Applies ABI 8 dynamic style fields over a static spec for this composition. */
+internal fun NexaPortableStyleSpec?.resolvedWithDynamicFields(
+    bindings: NexaPortableBindingState,
+    rowIndex: Int?,
+): NexaPortableStyleSpec? {
+    if (this == null || dynamicFields.isEmpty()) return this
+    fun number(field: Int): Double? = when (
+        val raw = dynamicFields.firstOrNull { it.field == field }
+            ?.let { portableValueForSource(it.source, bindings, rowIndex) }
+    ) {
+        is NexaPortableValue.IntValue -> raw.value.toDouble()
+        is NexaPortableValue.LongValue -> raw.value.toDouble()
+        is NexaPortableValue.FloatValue -> raw.value.toDouble()
+        is NexaPortableValue.DoubleValue -> raw.value.takeIf { it.isFinite() }
+        else -> null
+    }
+    fun color(field: Int): NexaPortableStyleColor? {
+        val raw = dynamicFields.firstOrNull { it.field == field }
+            ?.let { portableValueForSource(it.source, bindings, rowIndex) }
+        val text = (raw as? NexaPortableValue.StringValue)?.value ?: return null
+        return portableStyleColorFromString(text)
+    }
+    fun edge(base: Int, current: List<Double>?): List<Double>? {
+        val edges = (current ?: listOf(0.0, 0.0, 0.0, 0.0)).toMutableList()
+        var changed = current != null
+        for (offset in 0..3) {
+            number(base + offset)?.let { edges[offset] = it; changed = true }
+        }
+        return if (changed) edges else null
+    }
+    val resolved = copy(
+        width = number(1) ?: width,
+        height = number(2) ?: height,
+        minWidth = number(3) ?: minWidth,
+        maxWidth = number(4) ?: maxWidth,
+        minHeight = number(5) ?: minHeight,
+        maxHeight = number(6) ?: maxHeight,
+        background = color(7) ?: background,
+        borderColor = color(8) ?: borderColor,
+        borderWidth = number(9) ?: borderWidth,
+        cornerRadius = number(10) ?: cornerRadius,
+        cornerRadiusBottom = number(11) ?: cornerRadiusBottom,
+        opacity = number(12) ?: opacity,
+        fontSize = number(13) ?: fontSize,
+        lineHeight = number(14) ?: lineHeight,
+        letterSpacing = number(15) ?: letterSpacing,
+        textColor = color(16) ?: textColor,
+        tint = color(41) ?: tint,
+        zIndex = number(18)?.toInt() ?: zIndex,
+        lineLimit = number(19)?.toInt() ?: lineLimit,
+        scale = number(20) ?: scale,
+        scaleY = number(21) ?: scaleY,
+        offsetY = number(22) ?: offsetY,
+        rotation = number(23) ?: rotation,
+        blur = number(24) ?: blur,
+        padding = edge(25, padding),
+        margin = edge(29, margin),
+        italic = dynamicFields.firstOrNull { it.field == 33 }
+            ?.let { portableValueForSource(it.source, bindings, rowIndex) as? NexaPortableValue.BooleanValue }
+            ?.value ?: italic,
+        underline = dynamicFields.firstOrNull { it.field == 34 }
+            ?.let { portableValueForSource(it.source, bindings, rowIndex) as? NexaPortableValue.BooleanValue }
+            ?.value ?: underline,
+        strikethrough = dynamicFields.firstOrNull { it.field == 35 }
+            ?.let { portableValueForSource(it.source, bindings, rowIndex) as? NexaPortableValue.BooleanValue }
+            ?.value ?: strikethrough,
+        glass = glass || color(41) != null,
+    )
+    return resolved.copy(dynamicFields = emptyList())
+}
+
+internal fun NexaPortableStyleSpec?.gapValue(
+    bindings: NexaPortableBindingState,
+    rowIndex: Int?,
+    fallback: Float,
+): Float {
+    val entry = this?.dynamicFields?.firstOrNull { it.field == 40 } ?: return fallback
+    return when (val raw = portableValueForSource(entry.source, bindings, rowIndex)) {
+        is NexaPortableValue.IntValue -> raw.value.coerceAtLeast(0).toFloat()
+        is NexaPortableValue.LongValue -> raw.value.coerceAtLeast(0L).toFloat()
+        is NexaPortableValue.FloatValue -> raw.value.coerceAtLeast(0f)
+        is NexaPortableValue.DoubleValue ->
+            if (raw.value.isFinite()) raw.value.coerceAtLeast(0.0).toFloat() else fallback
+        else -> fallback
+    }
+}
+
 internal fun resolveText(
     source: NexaPortableText,
     bindings: NexaPortableBindingState,
@@ -372,7 +578,7 @@ internal fun resolveText(
     // artifact's string catalog overlays the compiled value.
     is NexaPortableText.Constant -> contentCatalogs.localizedText(source.value, source.value)
     is NexaPortableText.Extraction -> formatPortableBindingValue(
-        bindings.extractedValue(source.source, rowIndex),
+        hostExtractedValue(bindings, source.source, rowIndex),
         source.fallback,
     )
     is NexaPortableText.Binding -> formatPortableBindingValue(
@@ -392,7 +598,7 @@ internal fun resolveText(
                     argument.fallback,
                 )
                 is NexaPortableTextArgument.ExtractionArg -> formatPortableBindingValue(
-                    bindings.extractedValue(argument.source, rowIndex),
+                    hostExtractedValue(bindings, argument.source, rowIndex),
                     argument.fallback,
                 )
             }

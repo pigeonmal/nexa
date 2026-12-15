@@ -862,6 +862,29 @@ pub(crate) fn render_screen_view(
         helper_nodes.extend(nav_title.custom_content.iter().cloned());
     }
     super::bottom_bar::render_bottom_bar_helpers(&helper_nodes, module, features, out);
+    let screen_export_slots: Vec<(nexa_ir::State, u32)> = screen
+        .states
+        .iter()
+        .filter(|state| crate::generator::aot_exportable_state(state))
+        .map(|state| {
+            (
+                state.clone(),
+                crate::generator::aot_stable_u32(&format!(
+                    "{}::screen-state::{}::{}",
+                    module.app_name, screen.name, state.name
+                )),
+            )
+        })
+        .collect();
+    crate::generator::render_aot_state_exporter(
+        out,
+        &module.app_name,
+        crate::generator::aot_stable_u32(&format!(
+            "{}::owner::screen::{}",
+            module.app_name, screen.name
+        )),
+        &screen_export_slots,
+    );
     out.push_str("}\n");
 }
 

@@ -458,7 +458,7 @@ app UnsupportedBackgroundButtonTask {
     let error = compile_portable(source).expect_err("background task launch is not portable");
     match error {
         PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "Button task launch");
+            assert_eq!(item.construct, "task launch");
             assert!(item.reason.contains("TaskExecutor.Main"));
         }
         other => panic!("expected structured unsupported diagnostic, got {other:?}"),
@@ -468,17 +468,6 @@ app UnsupportedBackgroundButtonTask {
 #[test]
 fn rejects_async_forms_outside_the_single_empty_catch_sleep_subset() {
     let cases = [
-        (
-            r#"
-async fn pause(milliseconds: Int64) -> Void {
-    if milliseconds > 0 {
-        try { await Time.sleep(milliseconds: milliseconds) } catch { }
-    }
-}
-app UnsupportedAsyncControlFlow { Text("unsupported") }
-"#,
-            "async control flow",
-        ),
         (
             r#"
 async fn pause(milliseconds: Int64) -> Void {
@@ -495,7 +484,7 @@ async fn pause() -> Void {
 }
 app UnsupportedTaskLaunch { Text("unsupported") }
 "#,
-            "task launch",
+            "async function body",
         ),
         (
             r#"
@@ -533,6 +522,10 @@ app UnsupportedAsyncResult { Text("unsupported") }
             PortableCompileError::Unsupported(item) => {
                 assert_eq!(item.construct, expected_construct, "{source}");
             }
+            // `Task.cancel` inside a plain function body is rejected by
+            // semantic lowering before portable lowering (cancellation
+            // is supported in hooks/Button actions, where it lowers
+            // through the ABI 8 `CancelTask` opcode).
             PortableCompileError::Source(error) if expected_construct == "task cancellation" => {
                 assert!(error.to_string().contains("task cancellation"));
             }
@@ -937,27 +930,6 @@ fn rejects_unsupported_screen_and_list_forms_with_structured_diagnostics() {
     for (source, construct) in [
         (
             r#"
-app ScreenParameters {
-    screen Home(id: Int32) { Text("home") }
-    NavigationStack(root: Home(1))
-}
-"#,
-            "screen parameters",
-        ),
-        (
-            r#"
-app ScreenLifecycle {
-    screen Home {
-        onFocus { }
-        Text("home")
-    }
-    NavigationStack(root: Home)
-}
-"#,
-            "screen lifecycle hooks",
-        ),
-        (
-            r#"
 app OversizedCount {
     FastList(count: 100001) {
         index in
@@ -1012,10 +984,12 @@ app CollectionList {
             common,
         }),
     };
-    let error =
-        nexa_compiler::lower_portable(&module).expect_err("collection-backed rows are unsupported");
+    let error = nexa_compiler::lower_portable(&module)
+        .expect_err("non-state-rooted collections are unsupported");
     match error {
-        PortableCompileError::Unsupported(item) => assert_eq!(item.construct, "FastList plan"),
+        PortableCompileError::Unsupported(item) => {
+            assert_eq!(item.construct, "collection binding")
+        }
         other => panic!("expected structured unsupported diagnostic, got {other:?}"),
     }
 

@@ -135,6 +135,36 @@ impl KotlinBackend {
         generator::generate_units_with_network_and_project_features(module)
     }
 
+    /// Generate OTA host units including NXAH AOT state exporters. Kotlin
+    /// has no conditional compilation, so portable-runtime references are
+    /// emitted only through this OTA entry point; pure AOT generation
+    /// stays free of VM/OTA artifacts. Callers building OTA hosts (whose
+    /// projects already include the portable runtime) should use this in
+    /// OTA mode.
+    pub fn generate_ota_units_with_project_features(
+        &self,
+        module: &nexa_ir::Module,
+    ) -> (nexa_codegen::GeneratedSources, KotlinProjectFeatures) {
+        generator::generate_ota_units_with_project_features(module)
+    }
+
+    /// Generate OTA project units with fonts/drawables/network inputs
+    /// preserved (see `generate_project_units`).
+    pub fn generate_ota_project_units(
+        &self,
+        module: &nexa_ir::Module,
+        font_catalog: nexa_codegen::FontCatalog,
+        known_drawables: std::collections::BTreeSet<String>,
+        plugin_requires_network: bool,
+    ) -> (nexa_codegen::GeneratedSources, KotlinProjectFeatures) {
+        generator::generate_ota_project_units(
+            module,
+            font_catalog,
+            known_drawables,
+            plugin_requires_network,
+        )
+    }
+
     /// Generate release units with plugin networking and project fonts.
     pub fn generate_units_with_network_and_font_catalog_and_project_features(
         &self,

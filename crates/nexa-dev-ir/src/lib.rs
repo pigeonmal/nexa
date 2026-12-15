@@ -9,15 +9,34 @@
 //! subset: generated dev hosts mount the portable root first, and only a
 //! portable rejection (server not negotiating `program_delta_v1`, a
 //! baseline rejection with nothing mounted, or a rebuild request) selects
-//! this runtime, always with a visible reason. The portable compiler
-//! (`nexa-compiler/src/portable.rs`) still rejects, among others:
-//! collection/section FastList plans and collection-backed ForEach rows
-//! (no collection-binding wire), optimizer-factored scalar
-//! `SelectionScope`, `Task.launch`/`cancel` handles (no opcode),
-//! Set/Map/range values (no register types), plugin `NativeCall` and
-//! plugin component adapters (no stable capability IDs / wire shape),
-//! per-instance component lifecycle, screen parameters/returns,
-//! `onFocus`/`onBlur`, and dynamic style values/animation/marquee/glass.
+//! this runtime, always with a visible reason. Because one blocked
+//! construct routes the whole program to Dev IR, every legacy renderer /
+//! evaluator branch stays reachable by mixed programs even for constructs
+//! that lower portably on their own.
+//!
+//! Phase 8C Wave-2 re-audit (verified against the current
+//! `nexa-compiler/src/portable.rs` rejection sites and the native portable
+//! decoders): portable lowering now covers concat/interpolation,
+//! comparisons/arithmetic, custom components, static and dynamic style
+//! fields, screen-local state, screen parameters, lifecycle hooks
+//! (`onAppear`/`onDisappear`/`onFocus`/`onBlur`, per-instance component
+//! hooks), count- and collection-based FastList items, conditional
+//! `If`/`When` plus scalar `SelectionScope` expansion, Set/Map/range
+//! expressions, async helpers with `SpawnTask`/`CancelTask` handles, and
+//! receiver-less non-generic plugin `NativeCall` capability minting (ABI
+//! pinned to 1 — typed IR carries no plugin manifest ABI).
+//!
+//! Still rejected portably (each keeps the corresponding Dev IR piece
+//! alive): sectioned FastList native rendering (decoders fail closed on
+//! ABI 8 tag 13 pending host section support) and non-default FastList
+//! options / swipe / refresh row actions; plugin component adapters as
+//! native views (host-registered by stable adapter id; `ComponentRef`
+//! handles and instance methods have no portable representation), generic
+//! plugin codecs, and plugin instance methods; screen return values and
+//! screen presentation config; throwing functions/calls; collection
+//! transforms/utilities and closures; `keys()`/`values()` map forms;
+//! triples, optional indexing, class construction, and non-literal
+//! dynamic style colors.
 //! Removing any piece below is gated on the corresponding portable
 //! rejection disappearing; `dev_ir_format_version` in the handshake is
 //! additionally shared with portable clients and must stay.

@@ -5821,6 +5821,93 @@ pub(super) fn generate_units_with_plugin_value_runtime_and_font_catalog_and_proj
     )
 }
 
+/// FNV-1a-64 truncated to `u32`, mirroring `stable_u32` in the portable
+/// compiler (`crates/nexa-compiler/src/portable.rs`) so generated exporter
+/// identities match the portable state schema exactly.
+pub(crate) fn aot_stable_u32(text: &str) -> u32 {
+    let mut value = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        value ^= u64::from(*byte);
+        value = value.wrapping_mul(0x100_0000_01b3);
+    }
+    value as u32
+}
+
+/// Portable section-2 descriptor ID for a scalar state type, when the slot
+/// is exportable at all. Primitive IDs are historical constants
+/// (1 String, 2 Bool, 3 Int32, 4 Int64, 5 Float64) and the portable type
+/// fingerprint is `[type_id as u8; 32]`.
+pub(crate) fn aot_export_type_id(ty: &nexa_ir::Type) -> Option<u32> {
+    match ty {
+        nexa_ir::Type::String => Some(1),
+        nexa_ir::Type::Bool => Some(2),
+        nexa_ir::Type::Numeric(nexa_ir::NumericType::Int32) => Some(3),
+        nexa_ir::Type::Numeric(nexa_ir::NumericType::Int64) => Some(4),
+        nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64) => Some(5),
+        _ => None,
+    }
+}
+
+/// Whether an `@State` slot can be exported into an NXAH entry with an
+/// exact portable identity + fingerprint. Only mutable scalar slots
+/// qualify: record/enum/list fingerprints depend on portable descriptor
+/// allocation order during lowering (not reproducible from IR alone in
+/// general), `Signal`/native-class/component-ref slots have no portable
+/// value form, and derived slots are computed, not stored.
+pub(crate) fn aot_exportable_state(state: &nexa_ir::State) -> bool {
+    state.mutable
+        && !state.derived
+        && !state.is_native_class_constructor_binding()
+        && !matches!(
+            state.ty,
+            nexa_ir::Type::Signal(_)
+                | nexa_ir::Type::ComponentRef { .. }
+                | nexa_ir::Type::ComponentRefError(_)
+        )
+        && aot_export_type_id(&state.ty).is_some()
+}
+
+/// Renders the OTA-only (`#if NEXA_ENABLE_OTA_STORE`) NXAH exporter method
+/// for one view's own exportable slots. Pure AOT builds never define the
+/// condition, so the method (and its portable-runtime types) is compiled
+/// out entirely and cannot leak VM/OTA symbols into release artifacts.
+/// `slots` yields `(state, state_id)` pairs with identities already
+/// resolved per the portable scheme (app/screen owners; canonical
+/// `mountedInstance = 0`, no collection key).
+pub(crate) fn render_aot_state_exporter(
+    out: &mut nexa_codegen::SourceWriter,
+    app_identity: &str,
+    declaration_owner: u32,
+    slots: &[(nexa_ir::State, u32)],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    out.push_str(
+        "    #if NEXA_ENABLE_OTA_STORE\n    /// Live AOT state export for NXAH v1 Live OTA handoff (OTA builds\n    /// only; compiled out of pure AOT). Covers this view's mutable\n    /// scalar `@State` slots under their portable identities.\n    func nexaAotStateEntries() -> [NexaAotStateEntry] {\n        [\n",
+    );
+    for (state, state_id) in slots {
+        let name = nexa_codegen::names::state_name(&state.name);
+        let type_id = aot_export_type_id(&state.ty).expect("eligible slot");
+        let fingerprint = [type_id as u8; 32]
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let value = match &state.ty {
+            nexa_ir::Type::String => format!(".string({name})"),
+            nexa_ir::Type::Bool => format!(".bool({name})"),
+            nexa_ir::Type::Numeric(nexa_ir::NumericType::Int32) => format!(".i32({name})"),
+            nexa_ir::Type::Numeric(nexa_ir::NumericType::Int64) => format!(".i64({name})"),
+            _ => format!(".f64({name})"),
+        };
+        out.push_str(&format!(
+            "            NexaAotStateEntry(identity: NexaAotStateIdentity(appIdentity: {app_identity:?}, declarationOwner: {declaration_owner}, mountedInstance: 0, collectionItemKey: nil, stateDeclaration: {state_id}), typeFingerprint: Data([{fingerprint}]), value: {value}),\n",
+        ));
+    }
+    out.push_str("        ]\n    }\n    #endif\n");
+}
+
 fn generate_with_analysis(module: &Module, features: features::Features) -> GeneratedSources {
     generate_with_analysis_mode(module, features, false, false)
 }
@@ -6019,6 +6106,23 @@ fn generate_with_analysis_mode(
         {
             out.push('\n');
         }
+        let app_export_slots: Vec<(nexa_ir::State, u32)> = module
+            .states
+            .iter()
+            .filter(|state| aot_exportable_state(state))
+            .map(|state| {
+                (
+                    state.clone(),
+                    aot_stable_u32(&format!("{}::state::{}", module.app_name, state.name)),
+                )
+            })
+            .collect();
+        render_aot_state_exporter(
+            out,
+            &module.app_name,
+            aot_stable_u32(&format!("{}::owner::app", module.app_name)),
+            &app_export_slots,
+        );
         if has_signals {
             out.push_str("    public init() {\n");
             let mut writer = nexa_codegen::SourceWriter::new();
@@ -6309,7 +6413,7 @@ fn module_has_native_object_state(module: &Module) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        NEXA_APP_BOTTOM_BAR_PRIMITIVE, NEXA_SHARED_COMPONENT_PRIMITIVES, generate,
+        NEXA_APP_BOTTOM_BAR_PRIMITIVE, NEXA_SHARED_COMPONENT_PRIMITIVES, aot_stable_u32, generate,
         generate_units_with_network_and_project_features, shared_component_primitives,
     };
     use nexa_ir::{
@@ -7645,6 +7749,91 @@ mod tests {
         assert!(
             swift.contains(".onDisappear {\n                    nexa_refreshTask?.cancel()"),
             "task scope cleanup must apply to the full conditional view"
+        );
+    }
+
+    #[test]
+    fn aot_state_exporter_emits_ota_guarded_scalar_entries() {
+        let module = Module {
+            widgets: Vec::new(),
+            app_name: "ExportApp".to_owned(),
+            plugins: Vec::new(),
+            plugin_assets: Vec::new(),
+            enums: Vec::new(),
+            structs: Vec::new(),
+            functions: Vec::new(),
+            background_tasks: Vec::new(),
+            globals: Vec::new(),
+            states: vec![
+                State {
+                    name: "counter".to_owned(),
+                    ty: Type::Numeric(nexa_ir::NumericType::Int32),
+                    initial: Expr::Number {
+                        raw: "0".to_owned(),
+                        ty: NumericType::Int32,
+                    },
+                    mutable: true,
+                    derived: false,
+                },
+                State {
+                    name: "label".to_owned(),
+                    ty: Type::String,
+                    initial: Expr::String(String::new()),
+                    mutable: true,
+                    derived: false,
+                },
+                State {
+                    name: "items".to_owned(),
+                    ty: Type::Array(Box::new(Type::String)),
+                    initial: Expr::Array(vec![]),
+                    mutable: true,
+                    derived: false,
+                },
+            ],
+            screens: Vec::new(),
+            components: Vec::new(),
+            body: vec![Node::Text {
+                value: Expr::String("Ready".to_owned()),
+                style: TextStyle::default(),
+            }],
+            status_bar: None,
+            direction: None,
+            on_appear: None,
+            on_appear_async: false,
+            on_disappear: None,
+            on_active: None,
+            on_inactive: None,
+            on_background: None,
+        };
+        let swift = generate(&module);
+        let owner = aot_stable_u32("ExportApp::owner::app");
+        let counter_id = aot_stable_u32("ExportApp::state::counter");
+        let label_id = aot_stable_u32("ExportApp::state::label");
+        assert!(
+            swift.contains("#if NEXA_ENABLE_OTA_STORE\n    /// Live AOT state export"),
+            "exporter must be OTA-compile-condition guarded: {swift}"
+        );
+        assert!(
+            swift.contains(&format!(
+                "NexaAotStateIdentity(appIdentity: \"ExportApp\", declarationOwner: {owner}, mountedInstance: 0, collectionItemKey: nil, stateDeclaration: {counter_id})"
+            )),
+            "counter identity must follow the portable scheme"
+        );
+        assert!(
+            swift.contains(&format!(
+                "typeFingerprint: Data([{}]), value: .i32(nexa_counter)",
+                vec!["3"; 32].join(", ")
+            )),
+            "Int32 fingerprint must be [3; 32]"
+        );
+        assert!(
+            swift.contains(&format!("stateDeclaration: {label_id}"))
+                && swift.contains("value: .string(nexa_label)"),
+            "string slot must export with its portable identity"
+        );
+        assert!(
+            !swift.contains(".list(") && !swift.contains("value: .string(nexa_items)"),
+            "list slots are not exportable (allocation-order fingerprint)"
         );
     }
 

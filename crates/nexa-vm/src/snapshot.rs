@@ -681,6 +681,30 @@ pub fn decode_state_snapshot(
     })
 }
 
+/// Mirrors the failure conditions of [`value_to_portable_inner`] (nesting
+/// depth and record field count) without converting, so the reconcile fast
+/// path can prove the portable round-trip would have succeeded.
+fn portable_conversion_within_limits(value: &Value, depth: usize) -> bool {
+    if depth > MAX_SNAPSHOT_VALUE_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Record { fields, .. } => {
+            u32::try_from(fields.len()).is_ok()
+                && fields
+                    .iter()
+                    .all(|field| portable_conversion_within_limits(field, depth + 1))
+        }
+        Value::Enum { payload, .. } => payload
+            .as_ref()
+            .is_none_or(|payload| portable_conversion_within_limits(payload, depth + 1)),
+        Value::List(items) => items
+            .iter()
+            .all(|item| portable_conversion_within_limits(item, depth + 1)),
+        _ => true,
+    }
+}
+
 fn value_to_portable_inner(
     value: &Value,
     depth: usize,
@@ -946,6 +970,49 @@ impl VerifiedProgram {
         previous: &VerifiedProgram,
         active: &VmState,
     ) -> Result<VmState, SnapshotCodecError> {
+        // Fork fast path: when this program and `previous` declare identical
+        // state identities, fingerprints, register types, and type
+        // descriptors, the portable round-trip below is the identity on
+        // values (nominal type ids cannot move, scalar expectations cannot
+        // differ), so reconcile directly on VM values. Canonical slots
+        // transfer by identity or take this program's initializer;
+        // non-canonical entries of a surviving declaration carry through;
+        // entries of undeclared declarations drop. This mirrors
+        // `candidate_schema_for` + `prepare_reconciliation` exactly under
+        // the identity guards; any doubt (including the portable depth
+        // limit) falls back to the general path.
+        if self.state_identities == previous.state_identities
+            && self.state_fingerprints == previous.state_fingerprints
+            && self.state_types == previous.state_types
+            && self.types == previous.types
+            && active
+                .iter()
+                .all(|(_, value)| portable_conversion_within_limits(value, 0))
+        {
+            let mut state = VmState::new();
+            for identity in self.state_identities.values() {
+                match active.get(identity) {
+                    Some(value) => state.set(identity.clone(), value.clone()),
+                    None => {
+                        if let Some(initializer) = self.state_initializers.get(identity) {
+                            state.set(identity.clone(), initializer.clone());
+                        }
+                    }
+                }
+            }
+            for (identity, value) in active.iter() {
+                let is_canonical =
+                    self.state_identities.get(&identity.state_declaration) == Some(identity);
+                if !is_canonical
+                    && self
+                        .state_fingerprints
+                        .contains_key(&identity.state_declaration)
+                {
+                    state.set(identity.clone(), value.clone());
+                }
+            }
+            return Ok(state);
+        }
         let active_snapshot = previous.portable_snapshot(active)?;
         let schema = self.candidate_schema_for(&active_snapshot)?;
         let prepared = active_snapshot.prepare_reconciliation(&schema)?;
@@ -1090,7 +1157,7 @@ impl From<SnapshotCodecError> for VmError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexa_bytecode::{FunctionBody, Instruction, StateId};
+    use nexa_bytecode::{FunctionBody, Instruction, Register, StateId};
     use nexa_program::{
         Constant, EnumVariant, Manifest, PortableProgram, PortableStateField, StateSchema,
         StateSlot, TypeDescriptor, TypeField, TypesAndConstants,
@@ -1144,6 +1211,98 @@ mod tests {
     fn verified(fingerprint: u8) -> VerifiedProgram {
         VerifiedProgram::verify(state_program(fingerprint), crate::VmLimits::default())
             .expect("valid test program")
+    }
+
+    /// Fork-path micro-benchmark: `verify` (per-function analysis) plus
+    /// `reconcile_state` (candidate isolation) over a program shaped like a
+    /// full-feature hot-reload edit (~200 functions, string constants, and
+    /// string/list state). Ignored by default; run with `--ignored`.
+    #[test]
+    #[ignore = "fork micro-benchmark (manual timing)"]
+    fn fork_microbenchmark() {
+        use std::time::Instant;
+        let mut program = state_program(3);
+        program.types_and_constants.constants = (0..512)
+            .map(|index| {
+                if index % 2 == 0 {
+                    Constant::I32(index)
+                } else {
+                    Constant::String(format!("constant-{index}-{}", "x".repeat(64)))
+                }
+            })
+            .collect();
+        program.state_schema.slots = vec![StateSlot {
+            id: StateId(5),
+            declaration_owner: 1,
+            type_fingerprint: [3; 32],
+            initializer_constant: Some(0),
+            dependencies: vec![],
+        }];
+        program.functions = (0..200u32)
+            .map(|index| FunctionBody {
+                id: nexa_bytecode::FunctionId(index + 1),
+                registers: vec![RegisterType::I32, RegisterType::String],
+                instructions: (0..48)
+                    .map(|step| Instruction::Const {
+                        dst: Register((step % 2) as u16),
+                        value: (step % 512) as u32,
+                    })
+                    .chain(std::iter::once(Instruction::Return { value: None }))
+                    .collect(),
+            })
+            .collect();
+        let previous =
+            VerifiedProgram::verify(program.clone(), crate::VmLimits::default()).expect("verify");
+        let mut active = VmState::new();
+        active.set(identity(0, None), Value::I32(99));
+        active.set(identity(7, None), Value::I32(55));
+        const ITERATIONS: usize = 300;
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            // Mirrors the FFI fork: clone candidate program, verify, reconcile.
+            let candidate = VerifiedProgram::verify(program.clone(), crate::VmLimits::default())
+                .expect("verify");
+            let reconciled = candidate
+                .reconcile_state(&previous, &active)
+                .expect("reconcile");
+            assert_eq!(reconciled.get(&identity(0, None)), Some(&Value::I32(99)));
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "fork microbenchmark: {ITERATIONS} iterations in {elapsed:?} ({:.1} us/iter)",
+            elapsed.as_micros() as f64 / ITERATIONS as f64
+        );
+        // Stage split: program clone vs verify vs reconcile.
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            std::hint::black_box(program.clone());
+        }
+        eprintln!(
+            "  clone only: {:.1} us/iter",
+            started.elapsed().as_micros() as f64 / ITERATIONS as f64
+        );
+        let started = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..ITERATIONS {
+            let candidate = VerifiedProgram::verify(program.clone(), crate::VmLimits::default())
+                .expect("verify");
+            sink += candidate.functions.len();
+        }
+        eprintln!(
+            "  clone+verify: {:.1} us/iter (sink {sink})",
+            started.elapsed().as_micros() as f64 / ITERATIONS as f64
+        );
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            let reconciled = previous
+                .reconcile_state(&previous, &active)
+                .expect("reconcile");
+            assert_eq!(reconciled.get(&identity(0, None)), Some(&Value::I32(99)));
+        }
+        eprintln!(
+            "  reconcile only: {:.1} us/iter",
+            started.elapsed().as_micros() as f64 / ITERATIONS as f64
+        );
     }
 
     #[test]

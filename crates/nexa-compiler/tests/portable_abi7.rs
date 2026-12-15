@@ -399,8 +399,9 @@ app CondDemo {
 
     // Same-shape `when` branches are factored by the optimizer into a
     // SelectionScope whose leaves are scalar `Selection` values over a
-    // local selector; those fail closed with a precise blocker instead of
-    // silently miscompiling (enum-payload factored selections do lower).
+    // local selector. ABI 8 expands those leaves back into conditional
+    // `Other` templates over the original selector, so the factored
+    // shape lowers and renders exactly like the authored `when` above.
     let factored = r#"
 app FactoredWhen {
     state flag: Bool = true
@@ -416,52 +417,38 @@ app FactoredWhen {
     }
 }
 "#;
-    let error = compile_portable(factored).expect_err("factored scalar when fails closed");
-    match error {
-        nexa_compiler::PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "selection scope", "{item:?}");
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
+    let program = compile_portable(factored).expect("factored scalar when lowers (ABI 8)");
+    // Conditional `Other` templates are an ABI 7 shape; the factored
+    // expansion needs no ABI 8 features.
+    assert_eq!(program.manifest.minimum_runtime_abi, 7);
+    let conditionals: Vec<_> = program.templates[0]
+        .nodes
+        .iter()
+        .filter(|node| node.kind == BuiltinNodeKind::Other)
+        .collect();
+    assert_eq!(
+        conditionals.len(),
+        1,
+        "factored when lowers to one conditional Other node"
+    );
+    assert_eq!(conditionals[0].child_slots.len(), 2, "case/else slots");
+    let encoded = program.encode().expect("encodes");
+    assert_eq!(
+        PortableProgram::decode(&encoded)
+            .expect("decodes")
+            .encode()
+            .expect("re-encodes"),
+        encoded
+    );
 }
-
 #[test]
-fn contains_membership_matches_oracle_over_lists() {
-    // Oracle (testing.rs Expr::Contains): Array membership by equality.
-    let source = r#"
-app ContainsDemo {
-    state names: Array<String> = ["ada", "grace"]
-    state found: Bool = false
-    Column {
-        Text("x")
-        Button("Check") { found = "grace" in names }
-        Button("Miss") { found = "linus" in names }
-    }
-}
-"#;
-    let program = compile_portable(source).expect("contains lowers");
-    let vm = VerifiedProgram::verify(program.clone(), VmLimits::default()).expect("verifies");
-    let buttons = button_functions(&program);
-    // slots: names(0), found(1)
-    let mut state = VerifiedProgram::initial_state(&program);
-    vm.execute(buttons[0], &[], &mut state, &mut NoCapabilities)
-        .expect("hit executes");
-    assert_eq!(state_value(&vm, &program, &state, 1), Value::Bool(true));
-    let mut state = VerifiedProgram::initial_state(&program);
-    vm.execute(buttons[1], &[], &mut state, &mut NoCapabilities)
-        .expect("miss executes");
-    assert_eq!(state_value(&vm, &program, &state, 1), Value::Bool(false));
-}
-
-#[test]
-fn unsupported_composite_forms_fail_with_precise_diagnostics() {
-    // Set/Map/range/transform values have no portable register mapping;
-    // each must fail closed with a named construct, never miscompile.
-    for (source, needle) in [
-        (
-            r#"
+fn set_and_range_forms_lower_and_execute() {
+    // ABI 8: Set literals carry set semantics through `MakeSet` (the
+    // register representation is a deduplicated list), and ranges
+    // materialize through `MakeRange`; both execute in the VM.
+    let set_source = r#"
 fn pick() -> Int32 {
-    let values: Set<Int32> = [1, 2]
+    let values: Set<Int32> = [1, 2, 2, 3]
     return values.count
 }
 app SetDemo {
@@ -471,11 +458,17 @@ app SetDemo {
         Button("B") { x = pick() }
     }
 }
-"#,
-            "outside the portable subset",
-        ),
-        (
-            r#"
+"#;
+    let program = compile_portable(set_source).expect("set form lowers (ABI 8)");
+    assert_eq!(program.manifest.minimum_runtime_abi, 8);
+    let vm = VerifiedProgram::verify(program.clone(), VmLimits::default()).expect("verifies");
+    let buttons = button_functions(&program);
+    let mut state = VerifiedProgram::initial_state(&program);
+    vm.execute(buttons[0], &[], &mut state, &mut NoCapabilities)
+        .expect("set count executes");
+    assert_eq!(state_value(&vm, &program, &state, 0), Value::I32(3));
+
+    let range_source = r#"
 app RangeDemo {
     state x: Int32 = 0
     Column {
@@ -487,22 +480,16 @@ app RangeDemo {
         }
     }
 }
-"#,
-            "range expression",
-        ),
-    ] {
-        let error = compile_portable(source).expect_err("unsupported form fails closed");
-        match error {
-            nexa_compiler::PortableCompileError::Unsupported(item) => {
-                let combined = format!("{}: {}", item.construct, item.reason);
-                assert!(
-                    combined.contains(needle),
-                    "expected {needle:?} diagnostic, got {item:?}"
-                );
-            }
-            other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-        }
-    }
+"#;
+    let program = compile_portable(range_source).expect("range form lowers (ABI 8)");
+    assert_eq!(program.manifest.minimum_runtime_abi, 8);
+    let vm = VerifiedProgram::verify(program.clone(), VmLimits::default()).expect("verifies");
+    let buttons = button_functions(&program);
+    let mut state = VerifiedProgram::initial_state(&program);
+    vm.execute(buttons[0], &[], &mut state, &mut NoCapabilities)
+        .expect("range loop executes");
+    // Nexa `..` ranges are inclusive (oracle `inclusive: true`).
+    assert_eq!(state_value(&vm, &program, &state, 0), Value::I32(10));
     // Register-shape validation: ConcatString on non-String registers and
     // Less with mismatched operand types are rejected by the verifier.
     let bad_concat = nexa_bytecode::FunctionBody {

@@ -6,12 +6,20 @@ internal sealed interface NexaPortableExtractionStep {
     data class Index(val index: UInt) : NexaPortableExtractionStep
     data object ListLength : NexaPortableExtractionStep
     data class EnumPayload(val variant: UInt) : NexaPortableExtractionStep
+
+    /** ABI 8 (wire tag 5): the enclosing collection row's element. */
+    data object RowItemElement : NexaPortableExtractionStep
+
+    /** ABI 8 (wire tag 6): the enclosing section row's element. */
+    data object SectionRowElement : NexaPortableExtractionStep
 }
 
 /**
  * Typed source for an extraction binding: base state declaration plus the
  * path/mode walked on every snapshot replace. Row-indexed sources key by
  * the enclosing FastList row item and fall back to the canonical entry.
+ * ABI 8 [mode]: 0 canonical, 1 row-indexed instance, 2 collection row
+ * element, 3 section row element, 4 row index value, 5 section index.
  */
 internal data class NexaPortableExtractionSource(
     val key: NexaBindingKey,
@@ -21,6 +29,36 @@ internal data class NexaPortableExtractionSource(
     val rowIndexed: Boolean,
     val path: List<NexaPortableExtractionStep>,
     val fallbackValue: NexaPortableValue?,
+    val mode: Int = 0,
+)
+
+/**
+ * A runtime-evaluated typed value source (ABI 8), re-resolved against
+ * the binding state on every recomposition. Used by conditional branch
+ * selectors, dynamic style fields, navigation arguments, and plugin
+ * adapter arguments.
+ */
+internal sealed interface NexaPortableValueSource {
+    data class ConstantValue(val value: NexaPortableValue) : NexaPortableValueSource
+    data class BindingValue(
+        val key: NexaBindingKey,
+        val fallback: NexaPortableValue?,
+    ) : NexaPortableValueSource
+    data class ExtractionValue(val source: NexaPortableExtractionSource) : NexaPortableValueSource
+
+    /** ABI 8 `when` selector: matching case index, or -1 for else. */
+    data class ChoiceValue(
+        val selector: NexaPortableValueSource,
+        val cases: List<NexaPortableValueSource>,
+    ) : NexaPortableValueSource
+}
+
+/** One ABI 8 dynamic style field (section-4 tag 8). Codes 200+ are
+ * host-recognition payloads (plugin adapter id/handlers/arguments and
+ * navigation arguments) that do not mutate the visual style. */
+internal data class NexaPortableStyleFieldValue(
+    val field: Int,
+    val source: NexaPortableValueSource,
 )
 
 /** One evaluated argument of an interpolated localized text. */
@@ -131,6 +169,8 @@ internal data class NexaPortableStyleSpec(
     val buttonShape: NexaPortableStyleButtonShape? = null,
     val tint: NexaPortableStyleColor? = null,
     val glass: Boolean = false,
+    /** ABI 8 runtime-evaluated fields applied over this static spec. */
+    val dynamicFields: List<NexaPortableStyleFieldValue> = emptyList(),
 )
 
 /** Count for a virtualized row template, resolved without expanding rows. */
@@ -206,9 +246,17 @@ internal sealed interface NexaPortableNode {
         val style: NexaPortableStyleSpec? = null,
     ) : NexaPortableNode
 
+    /**
+     * ABI 8 conditional/lifecycle branch (wire kind 255 Other). A Bool
+     * source selects between the child's first two stack children (or
+     * renders the child when true), a [NexaPortableValueSource.ChoiceValue]
+     * selects one stack child by matching case index, and a constant
+     * I64 source is a lifecycle marker encoding
+     * `(tag shl 32) or hookFunctionId` that always renders its child.
+     */
     data class BranchNode(
         override val id: Long,
-        val isVisible: Boolean,
+        val source: NexaPortableValueSource,
         val child: NexaPortableNode,
     ) : NexaPortableNode
 }

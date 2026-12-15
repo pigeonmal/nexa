@@ -35,6 +35,9 @@ struct NexaPortableNodeHost: View {
     /// Enclosing count-FastList row index for row-keyed extraction
     /// resolution; `nil` outside rows (canonical resolution).
     var rowIndex: Int? = nil
+    /// Enclosing section index for ABI 8 section-item extraction
+    /// resolution (sectioned lists); `nil` outside sections.
+    var sectionIndex: Int? = nil
     @Environment(\.nexaPortableResourceResolver) private var resourceResolver
     @Environment(\.nexaPortableContentCatalogs) private var contentCatalogs
 
@@ -42,24 +45,25 @@ struct NexaPortableNodeHost: View {
     var body: some View {
         switch node {
         case let .styled(_, style, child):
+            let resolved = resolvedStyle(style)
             Group {
                 switch child {
                 case let .column(_, spacing, children):
                     NexaPortableNativePrimitives.column(
-                        spacing: spacing,
-                        alignment: nexaHorizontalAlignment(style.alignment)
+                        spacing: gapValue(style, fallback: spacing),
+                        alignment: nexaHorizontalAlignment(resolved.alignment)
                     ) {
                         ForEach(children) { grandchild in
-                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
+                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
                         }
                     }
                 case let .row(_, spacing, children):
                     NexaPortableNativePrimitives.row(
-                        spacing: spacing,
-                        alignment: nexaVerticalAlignment(style.alignment)
+                        spacing: gapValue(style, fallback: spacing),
+                        alignment: nexaVerticalAlignment(resolved.alignment)
                     ) {
                         ForEach(children) { grandchild in
-                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
+                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
                         }
                     }
                 case let .stack(_, children):
@@ -72,7 +76,7 @@ struct NexaPortableNodeHost: View {
                     NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
                 }
             }
-            .modifier(NexaPortableStyleModifier(style: style, catalogs: contentCatalogs))
+            .modifier(NexaPortableStyleModifier(style: resolved, catalogs: contentCatalogs))
         case let .text(_, source):
             switch source {
             case let .extraction(extraction, fallback):
@@ -138,10 +142,8 @@ struct NexaPortableNodeHost: View {
                     NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
                 }
             }
-        case let .branch(_, isVisible, child):
-            if isVisible {
-                NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex)
-            }
+        case let .branch(_, source, child):
+            branchContent(source: source, child: child)
         case let .navigate(_, title, destination):
             NavigationLink(value: destination) {
                 switch title {
@@ -191,7 +193,7 @@ struct NexaPortableNodeHost: View {
             return contentCatalogs?.localizedText(value, fallback: value) ?? value
         case let .extraction(extractionSource, fallback):
             return nexaPortableFormat(
-                bindings.extractedValue(for: extractionSource, rowIndex: rowIndex),
+                hostExtractedValue(extractionSource),
                 fallback: fallback
             )
         case let .binding(key, fallback):
@@ -209,12 +211,174 @@ struct NexaPortableNodeHost: View {
                     return nexaPortableFormat(bindings.value(for: bindingKey), fallback: fallback)
                 case let .extraction(extractionSource, fallback):
                     return nexaPortableFormat(
-                        bindings.extractedValue(for: extractionSource, rowIndex: rowIndex),
+                        hostExtractedValue(extractionSource),
                         fallback: fallback
                     )
                 }
             }
             return nexaPortableFormatInterpolated(template, arguments: resolvedArguments)
+        }
+    }
+
+    /// ABI 8-aware extraction resolution: modes 0/1 delegate to the
+    /// binding store; mode 2/3 walk the canonical collection value with
+    /// row/section element steps; modes 4/5 are the live indices.
+    private func hostExtractedValue(_ source: NexaPortableExtractionSource) -> NexaPortableBindingValue? {
+        switch source.mode {
+        case 4:
+            return .i32(Int32(rowIndex ?? 0))
+        case 5:
+            return .i32(Int32(sectionIndex ?? 0))
+        case 2, 3:
+            guard let box = bindings.stateBox(for: source, rowIndex: nil) else {
+                return source.fallbackValue
+            }
+            return nexaPortableHostApplyExtraction(
+                box.entry.value,
+                path: source.path,
+                rowIndex: rowIndex ?? 0,
+                sectionIndex: sectionIndex ?? 0
+            ) ?? source.fallbackValue
+        default:
+            return bindings.extractedValue(for: source, rowIndex: rowIndex)
+        }
+    }
+
+    private func value(for source: NexaPortableValueSource) -> NexaPortableBindingValue? {
+        switch source {
+        case let .constant(value):
+            return value
+        case let .binding(key, fallback):
+            return bindings.value(for: key) ?? fallback
+        case let .extraction(extractionSource):
+            return hostExtractedValue(extractionSource)
+        case .choice:
+            return nil
+        }
+    }
+
+    private func boolValue(_ value: NexaPortableBindingValue?) -> Bool {
+        if case let .bool(flag) = value { return flag }
+        return false
+    }
+
+    private func stackChildren(of node: NexaPortableNode) -> [NexaPortableNode]? {
+        if case let .stack(_, children) = node { return children }
+        return nil
+    }
+
+    @ViewBuilder
+    private func branchContent(source: NexaPortableValueSource, child: NexaPortableNode) -> some View {
+        switch source {
+        case let .choice(selector, cases):
+            let selected = value(for: selector)
+            let children = stackChildren(of: child) ?? [child]
+            let matchIndex = cases.firstIndex { value(for: $0) == selected } ?? cases.count
+            if children.indices.contains(matchIndex) {
+                NexaPortableNodeHost(
+                    node: children[matchIndex], bindings: bindings, dispatch: dispatch,
+                    rowIndex: rowIndex, sectionIndex: sectionIndex)
+            }
+        case .constant(.i64):
+            // Lifecycle marker: always render the wrapped child (empty
+            // for node-level markers); hosts dispatch the hook itself.
+            NexaPortableNodeHost(
+                node: child, bindings: bindings, dispatch: dispatch,
+                rowIndex: rowIndex, sectionIndex: sectionIndex)
+        default:
+            let flag = boolValue(value(for: source))
+            if let children = stackChildren(of: child), children.count == 2 {
+                NexaPortableNodeHost(
+                    node: flag ? children[0] : children[1], bindings: bindings,
+                    dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+            } else if flag {
+                NexaPortableNodeHost(
+                    node: child, bindings: bindings, dispatch: dispatch,
+                    rowIndex: rowIndex, sectionIndex: sectionIndex)
+            }
+        }
+    }
+
+    /// Resolve ABI 8 dynamic style fields over a static spec for this
+    /// render. Recognition fields (200+) and animation-family fields
+    /// (50...60) do not mutate the visual spec here; hosts that
+    /// implement those effects read them from the decoded spec.
+    private func resolvedStyle(_ style: NexaPortableStyleSpec) -> NexaPortableStyleSpec {
+        guard !style.dynamicFields.isEmpty else { return style }
+        var resolved = style
+        resolved.dynamicFields = []
+        func number(_ field: UInt8) -> Double? {
+            guard let entry = style.dynamicFields.first(where: { $0.field == field }),
+                  let raw = value(for: entry.source) else { return nil }
+            switch raw {
+            case let .i32(v): return Double(v)
+            case let .i64(v): return Double(v)
+            case let .f32(v): return Double(v)
+            case let .f64(v): return v.isFinite ? v : nil
+            default: return nil
+            }
+        }
+        func color(_ field: UInt8) -> NexaPortableStyleColor? {
+            guard let entry = style.dynamicFields.first(where: { $0.field == field }),
+                  case let .utf8(text) = value(for: entry.source) else { return nil }
+            return nexaPortableStyleColorFromString(text)
+        }
+        func edge(_ base: UInt8, _ current: [Double]?) -> [Double]? {
+            var edges = current ?? [0, 0, 0, 0]
+            var changed = false
+            for offset in 0...3 {
+                if let v = number(base + UInt8(offset)) {
+                    edges[offset] = v
+                    changed = true
+                }
+            }
+            return changed || current != nil ? edges : nil
+        }
+        if let v = number(1) { resolved.width = v }
+        if let v = number(2) { resolved.height = v }
+        if let v = number(3) { resolved.minWidth = v }
+        if let v = number(4) { resolved.maxWidth = v }
+        if let v = number(5) { resolved.minHeight = v }
+        if let v = number(6) { resolved.maxHeight = v }
+        if let v = color(7) { resolved.background = v }
+        if let v = color(8) { resolved.borderColor = v }
+        if let v = number(9) { resolved.borderWidth = v }
+        if let v = number(10) { resolved.cornerRadius = v }
+        if let v = number(11) { resolved.cornerRadiusBottom = v }
+        if let v = number(12) { resolved.opacity = v }
+        if let v = number(13) { resolved.fontSize = v }
+        if let v = number(14) { resolved.lineHeight = v }
+        if let v = number(15) { resolved.letterSpacing = v }
+        if let v = color(16) { resolved.textColor = v }
+        if let v = color(17) { resolved.tint = v }
+        if let v = number(18) { resolved.zIndex = Int32(v) }
+        if let v = number(19) { resolved.lineLimit = Int32(v) }
+        if let v = number(20) { resolved.scale = v }
+        if let v = number(21) { resolved.scaleY = v }
+        if let v = number(22) { resolved.offsetY = v }
+        if let v = number(23) { resolved.rotation = v }
+        if let v = number(24) { resolved.blur = v }
+        resolved.padding = edge(25, resolved.padding)
+        resolved.margin = edge(29, resolved.margin)
+        for (field, target) in [(33 as UInt8, \NexaPortableStyleSpec.italic), (34 as UInt8, \NexaPortableStyleSpec.underline), (35 as UInt8, \NexaPortableStyleSpec.strikethrough)] {
+            if let entry = style.dynamicFields.first(where: { $0.field == field }),
+               case let .bool(flag) = value(for: entry.source) {
+                resolved[keyPath: target] = flag
+            }
+        }
+        if let v = color(41) { resolved.tint = v; resolved.glass = true }
+        return resolved
+    }
+
+    private func gapValue(_ style: NexaPortableStyleSpec, fallback: CGFloat) -> CGFloat {
+        guard let entry = style.dynamicFields.first(where: { $0.field == 40 }),
+              let raw = value(for: entry.source) else { return fallback }
+        switch raw {
+        case let .i32(v): return CGFloat(max(0, v))
+        case let .i64(v): return CGFloat(max(0, v))
+        case let .f32(v): return CGFloat(max(0, v))
+        case let .f64(v): return v.isFinite ? CGFloat(max(0, v)) : fallback
+        default: return fallback
         }
     }
 
@@ -224,10 +388,7 @@ struct NexaPortableNodeHost: View {
             return source.resolvedCount(currentValue: nil)
         case let .extraction(extractionSource, _):
             return source.resolvedCount(
-                currentValue: bindings.extractedValue(
-                    for: extractionSource,
-                    rowIndex: rowIndex
-                )
+                currentValue: hostExtractedValue(extractionSource)
             )
         case let .binding(key, _):
             return source.resolvedCount(currentValue: bindings.value(for: key))
@@ -556,20 +717,107 @@ private struct NexaPortableExtractionReader<Content: View>: View {
 
     var body: some View {
         if let box = bindings.stateBox(for: source, rowIndex: rowIndex) {
-            NexaPortableStateBoxReader(box: box, source: source, content: content)
+            NexaPortableStateBoxReader(box: box, source: source, rowIndex: rowIndex, content: content)
         } else {
             content(nil)
         }
     }
 }
 
+/// ABI 8-aware extraction application for the node host: mirrors the
+/// decoder's row-aware walk (row/section element steps included).
+private func nexaPortableHostApplyExtraction(
+    _ value: NexaPortableBindingValue,
+    path: [NexaPortableExtractionStep],
+    rowIndex: Int,
+    sectionIndex: Int
+) -> NexaPortableBindingValue? {
+    var current: NexaPortableCompositeValue?
+    switch value {
+    case let .composite(composite): current = composite
+    case .bool, .i32, .i64, .f32, .f64, .utf8, .bytes, .null:
+        guard path.isEmpty else { return nil }
+        return value
+    }
+    for (position, step) in path.enumerated() {
+        guard let composite = current else { return nil }
+        switch (step, composite) {
+        case let (.field(index), .record(_, fields)):
+            guard fields.indices.contains(Int(index)) else { return nil }
+            current = fields[Int(index)]
+        case let (.index(index), .list(items)):
+            guard items.indices.contains(Int(index)) else { return nil }
+            current = items[Int(index)]
+        case (.listLength, .list(let items)):
+            guard position == path.count - 1,
+                  let count = Int32(exactly: items.count) else { return nil }
+            return .i32(count)
+        case let (.enumPayload(variant), .enumValue(_, actual, payload)):
+            guard actual == variant, let payload else { return nil }
+            current = payload
+        case (.rowItemElement, .list(let items)):
+            guard items.indices.contains(rowIndex) else { return nil }
+            current = items[rowIndex]
+        case (.sectionRowElement, .list(let sections)):
+            guard sections.indices.contains(sectionIndex),
+                  case let .list(rows) = sections[sectionIndex],
+                  rows.indices.contains(rowIndex) else { return nil }
+            current = rows[rowIndex]
+        default:
+            return nil
+        }
+    }
+    guard let current else { return nil }
+    switch current {
+    case let .bool(value): return .bool(value)
+    case let .i32(value): return .i32(value)
+    case let .i64(value): return .i64(value)
+    case let .f64(value): return value.isFinite ? .f64(value) : nil
+    case let .utf8(value): return .utf8(value)
+    case let .bytes(value): return .bytes(value)
+    case .record, .enumValue, .list: return nil
+    }
+}
+
+/// Parse a runtime color string (hex or theme-token name) into a style
+/// color, mirroring the compiler's `style_color_from_text`.
+private func nexaPortableStyleColorFromString(_ text: String) -> NexaPortableStyleColor? {
+    if text.hasPrefix("#") {
+        let hex = String(text.dropFirst())
+        guard hex.count == 6 || hex.count == 8 else { return nil }
+        func component(_ start: String.Index) -> UInt8? {
+            UInt8(hex[start..<hex.index(start, offsetBy: 2)], radix: 16)
+        }
+        let start0 = hex.startIndex
+        let start2 = hex.index(start0, offsetBy: 2)
+        let start4 = hex.index(start0, offsetBy: 4)
+        let start6 = hex.index(start0, offsetBy: 6)
+        guard let r = component(start0), let g = component(start2), let b = component(start4) else {
+            return nil
+        }
+        let a: UInt8 = hex.count == 8 ? (component(start6) ?? 255) : 255
+        return .rgba(r, g, b, a)
+    }
+    guard !text.isEmpty, text.count <= 256,
+          text.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_" || $0 == ":" }) else {
+        return nil
+    }
+    return .token(text)
+}
+
 private struct NexaPortableStateBoxReader<Content: View>: View {
     @ObservedObject var box: NexaPortableStateBox
     let source: NexaPortableExtractionSource
+    let rowIndex: Int?
     let content: (NexaPortableBindingValue?) -> Content
 
     var body: some View {
-        content(nexaPortableApplyExtraction(box.entry.value, path: source.path) ?? source.fallbackValue)
+        content(
+            nexaPortableHostApplyExtraction(
+                box.entry.value, path: source.path,
+                rowIndex: rowIndex ?? 0, sectionIndex: 0
+            ) ?? source.fallbackValue
+        )
     }
 }
 

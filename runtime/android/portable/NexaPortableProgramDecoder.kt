@@ -12,7 +12,7 @@ private const val NXB_MAX_POOL_ITEMS = 1_000_000
 private const val NXB_MAX_RECORD_ITEMS = 65_536
 private const val NXB_MAX_CONSTANT_DEPTH = 16
 private const val NXB_MAX_RENDER_DEPTH = 256
-private const val NEXA_PORTABLE_RUNTIME_ABI = 7u
+private const val NEXA_PORTABLE_RUNTIME_ABI = 8u
 private const val NEXA_PORTABLE_MAX_LIST_COUNT = 100_000
 
 internal data class NexaPortableDecodedProgram(
@@ -324,6 +324,14 @@ internal sealed interface NxbTypeKind {
     data class ListType(val elementTypeId: UInt) : NxbTypeKind
     data class RecordType(val fieldTypeIds: List<UInt>) : NxbTypeKind
     data class EnumType(val variantPayloadTypeIds: List<UInt?>) : NxbTypeKind
+    // ABI 8 descriptor tags 11/12/13.
+    data object TaskHandleType : NxbTypeKind
+    data class SetType(val elementTypeId: UInt) : NxbTypeKind
+    data class MapType(
+        val keyTypeId: UInt,
+        val valueTypeId: UInt,
+        val pairTypeId: UInt,
+    ) : NxbTypeKind
 }
 
 private sealed interface NxbRegisterType {
@@ -365,6 +373,18 @@ internal sealed interface NxbTypedValue {
         val rowIndexed: Boolean,
         val path: List<NexaPortableExtractionStep>,
         val fallback: UInt?,
+    ) : NxbTypedValue
+    // ABI 8 extraction modes 2...5.
+    data class ExtractionModeRef(
+        val bindingId: UInt,
+        val mode: Int,
+        val path: List<NexaPortableExtractionStep>,
+        val fallback: UInt?,
+    ) : NxbTypedValue
+    // ABI 8 dynamic style field (wire tag 8).
+    data class StyleFieldRef(
+        val field: Int,
+        val value: NxbTypedValue,
     ) : NxbTypedValue
 }
 internal data class NxbRenderNode(
@@ -480,6 +500,12 @@ internal fun probeExtractionWireRecords(
                     is NxbTypedValue.ExtractionRef -> NexaPortableExtractionWireRecord(
                         argument.bindingId,
                         argument.rowIndexed,
+                        argument.path,
+                        argument.fallback,
+                    )
+                    is NxbTypedValue.ExtractionModeRef -> NexaPortableExtractionWireRecord(
+                        argument.bindingId,
+                        false,
                         argument.path,
                         argument.fallback,
                     )
@@ -655,6 +681,9 @@ private fun decodeTypesPart(reader: CheckedReader): Map<UInt, NxbTypeKind> {
                     }
                 })
             }
+            11 -> NxbTypeKind.TaskHandleType
+            12 -> NxbTypeKind.SetType(reader.u32())
+            13 -> NxbTypeKind.MapType(reader.u32(), reader.u32(), reader.u32())
             else -> throw IllegalArgumentException("unknown type kind $type")
         }
         typesById[typeId] = kind
@@ -1167,6 +1196,11 @@ private fun descriptorRegisterType(
             descriptorRegisterType(kind.elementTypeId, typesById, depth + 1)?.let(NxbRegisterType::ListType)
         is NxbTypeKind.OptionalType ->
             descriptorRegisterType(kind.innerTypeId, typesById, depth + 1)?.let(NxbRegisterType::OptionalType)
+        // ABI 8 representations mirror the Rust validator.
+        is NxbTypeKind.TaskHandleType -> NxbRegisterType.I64Type
+        is NxbTypeKind.SetType ->
+            descriptorRegisterType(kind.elementTypeId, typesById, depth + 1)?.let(NxbRegisterType::ListType)
+        is NxbTypeKind.MapType -> NxbRegisterType.ListType(NxbRegisterType.ValueType(kind.pairTypeId))
     }
 }
 
@@ -1341,6 +1375,88 @@ private fun decodeStateSchema(section: ByteBuffer): NxbStateSchema {
     return NxbStateSchema(slots, bindings)
 }
 
+private fun decodeTypedValue(
+    reader: CheckedReader,
+    constants: List<NxbConstant>,
+    minimumRuntimeAbi: UInt,
+): NxbTypedValue {
+    val tag = reader.u8()
+    return when (tag) {
+                    1 -> NxbTypedValue.ConstantRef(reader.u32())
+                    2 -> NxbTypedValue.BindingRef(reader.u32())
+                    3 -> NxbTypedValue.FunctionRef(reader.u32())
+                    4 -> NxbTypedValue.TypeRef(reader.u32())
+                    5 -> when (val bool = reader.u8()) {
+                        0 -> NxbTypedValue.BoolValue(false)
+                        1 -> NxbTypedValue.BoolValue(true)
+                        else -> throw IllegalArgumentException("invalid typed node bool $bool")
+                    }
+                    6 -> NxbTypedValue.I64Value(reader.i64())
+                    7 -> {
+                        require(minimumRuntimeAbi >= 6u) {
+                            "extraction binding requires minimum runtime ABI 6"
+                        }
+                        val bindingId = reader.u32()
+                        val mode = reader.u8()
+                        val rowIndexed = when (mode) {
+                            0 -> false
+                            1 -> true
+                            in 2..5 -> {
+                                require(minimumRuntimeAbi >= 8u) {
+                                    "ABI 8 extraction mode requires minimum runtime ABI 8"
+                                }
+                                false
+                            }
+                            else -> throw IllegalArgumentException("invalid extraction binding mode")
+                        }
+                        val fallback = when (reader.u8()) {
+                            0 -> null
+                            1 -> reader.u32()
+                            else -> throw IllegalArgumentException("invalid extraction fallback tag")
+                        }
+                        val stepCount = reader.count(64, "extraction path step count")
+                        val path = List(stepCount) {
+                            when (reader.u8()) {
+                                1 -> NexaPortableExtractionStep.Field(reader.u32())
+                                2 -> NexaPortableExtractionStep.Index(reader.u32())
+                                3 -> NexaPortableExtractionStep.ListLength
+                                4 -> NexaPortableExtractionStep.EnumPayload(reader.u32())
+                                5 -> {
+                                    require(minimumRuntimeAbi >= 8u) {
+                                        "row element extraction step requires minimum runtime ABI 8"
+                                    }
+                                    NexaPortableExtractionStep.RowItemElement
+                                }
+                                6 -> {
+                                    require(minimumRuntimeAbi >= 8u) {
+                                        "section row extraction step requires minimum runtime ABI 8"
+                                    }
+                                    NexaPortableExtractionStep.SectionRowElement
+                                }
+                                else -> throw IllegalArgumentException("unknown extraction step tag")
+                            }
+                        }
+                        if (mode >= 2) {
+                            NxbTypedValue.ExtractionModeRef(bindingId, mode, path, fallback)
+                        } else {
+                            NxbTypedValue.ExtractionRef(bindingId, rowIndexed, path, fallback)
+                        }
+                    }
+                    8 -> {
+                        require(minimumRuntimeAbi >= 8u) {
+                            "dynamic style field requires minimum runtime ABI 8"
+                        }
+                        val field = reader.u8()
+                        // Nested value reuses tag dispatch via a one-shot
+                        // recursive decode of the next typed value: the
+                        // inline when below is duplicated by reading the
+                        // tag here through decodeTypedValueAt.
+                        NxbTypedValue.StyleFieldRef(field, decodeTypedValue(reader, constants, minimumRuntimeAbi))
+                    }
+                    else -> throw IllegalArgumentException("unknown typed node value tag")
+                }
+}
+
 private fun decodeTemplates(
     section: ByteBuffer,
     constants: List<NxbConstant>,
@@ -1361,51 +1477,16 @@ private fun decodeTemplates(
             val argumentCount = reader.count(NXB_MAX_RECORD_ITEMS, "node argument count")
             val arguments = ArrayList<NxbTypedValue>(argumentCount)
             repeat(argumentCount) {
-                val tag = reader.u8()
-                val value = when (tag) {
-                    1 -> NxbTypedValue.ConstantRef(reader.u32())
-                    2 -> NxbTypedValue.BindingRef(reader.u32())
-                    3 -> NxbTypedValue.FunctionRef(reader.u32())
-                    4 -> NxbTypedValue.TypeRef(reader.u32())
-                    5 -> when (val bool = reader.u8()) {
-                        0 -> NxbTypedValue.BoolValue(false)
-                        1 -> NxbTypedValue.BoolValue(true)
-                        else -> throw IllegalArgumentException("invalid typed node bool $bool")
-                    }
-                    6 -> NxbTypedValue.I64Value(reader.i64())
-                    7 -> {
-                        require(minimumRuntimeAbi >= 6u) {
-                            "extraction binding requires minimum runtime ABI 6"
-                        }
-                        val bindingId = reader.u32()
-                        val rowIndexed = when (reader.u8()) {
-                            0 -> false
-                            1 -> true
-                            else -> throw IllegalArgumentException("invalid extraction binding mode")
-                        }
-                        val fallback = when (reader.u8()) {
-                            0 -> null
-                            1 -> reader.u32()
-                            else -> throw IllegalArgumentException("invalid extraction fallback tag")
-                        }
-                        val stepCount = reader.count(64, "extraction path step count")
-                        val path = List(stepCount) {
-                            when (reader.u8()) {
-                                1 -> NexaPortableExtractionStep.Field(reader.u32())
-                                2 -> NexaPortableExtractionStep.Index(reader.u32())
-                                3 -> NexaPortableExtractionStep.ListLength
-                                4 -> NexaPortableExtractionStep.EnumPayload(reader.u32())
-                                else -> throw IllegalArgumentException("unknown extraction step tag")
-                            }
-                        }
-                        NxbTypedValue.ExtractionRef(bindingId, rowIndexed, path, fallback)
-                    }
-                    else -> throw IllegalArgumentException("unknown typed node value tag")
-                }
+                val value = decodeTypedValue(reader, constants, minimumRuntimeAbi)
                 if (value is NxbTypedValue.ConstantRef) {
                     require(value.index < constants.size.toUInt()) { "constant index out of bounds" }
                 }
                 if (value is NxbTypedValue.ExtractionRef && value.fallback != null) {
+                    require(value.fallback < constants.size.toUInt()) {
+                        "extraction fallback constant index out of bounds"
+                    }
+                }
+                if (value is NxbTypedValue.ExtractionModeRef && value.fallback != null) {
                     require(value.fallback < constants.size.toUInt()) {
                         "extraction fallback constant index out of bounds"
                     }
@@ -1433,6 +1514,8 @@ private fun decodeTemplates(
 private class NodeArgumentSplit(
     val values: List<NxbTypedValue>,
     val style: NexaPortableStyleSpec?,
+    /** ABI 8 trailing StyleField arguments (field code, nested value). */
+    val dynamicFields: List<Pair<Int, NxbTypedValue>> = emptyList(),
 )
 
 /**
@@ -1450,13 +1533,20 @@ private fun splitStyleArgument(
         val reference = value as? NxbTypedValue.ConstantRef ?: return null
         return (constants[reference.index.toInt()] as? NxbConstant.StyleValue)?.spec
     }
-    val first = styleOf(node.arguments.firstOrNull())
-    val last = if (node.arguments.size > 1) styleOf(node.arguments.lastOrNull()) else null
+    var arguments = node.arguments
+    val dynamicFields = mutableListOf<Pair<Int, NxbTypedValue>>()
+    while (true) {
+        val lastValue = arguments.lastOrNull() as? NxbTypedValue.StyleFieldRef ?: break
+        dynamicFields.add(0, lastValue.field to lastValue.value)
+        arguments = arguments.dropLast(1)
+    }
+    val first = styleOf(arguments.firstOrNull())
+    val last = if (arguments.size > 1) styleOf(arguments.lastOrNull()) else null
     require(first == null || last == null) { "node carries two style arguments" }
     return when {
-        first != null -> NodeArgumentSplit(node.arguments.drop(1), first)
-        last != null -> NodeArgumentSplit(node.arguments.dropLast(1), last)
-        else -> NodeArgumentSplit(node.arguments, null)
+        first != null -> NodeArgumentSplit(arguments.drop(1), first, dynamicFields)
+        last != null -> NodeArgumentSplit(arguments.dropLast(1), last, dynamicFields)
+        else -> NodeArgumentSplit(arguments, null, dynamicFields)
     }
 }
 
@@ -1492,59 +1582,309 @@ private fun buildRenderTree(
             1 -> decodeText(node, constants, slotById, bindingById, valuesByState, rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings, rowIndexed)
             2 -> decodeButton(node, constants, slotById, bindingById, valuesByState, rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings, rowIndexed)
             3 -> {
-                val (spacing, style) = spacing(node, constants)
-                NexaPortableNode.ColumnNode(node.id, spacing, children(), style)
+                val (spacing, rawStyle, split) = spacing(node, constants)
+                NexaPortableNode.ColumnNode(
+                    node.id, spacing, children(),
+                    rawStyle.withDynamicFields(
+                        split, node, constants, slotById, bindingById, valuesByState,
+                        rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                    ),
+                )
             }
             4 -> {
-                val (spacing, style) = spacing(node, constants)
-                NexaPortableNode.RowNode(node.id, spacing, children(), style)
+                val (spacing, rawStyle, split) = spacing(node, constants)
+                NexaPortableNode.RowNode(
+                    node.id, spacing, children(),
+                    rawStyle.withDynamicFields(
+                        split, node, constants, slotById, bindingById, valuesByState,
+                        rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                    ),
+                )
             }
             5 -> {
-                val (spacing, style) = spacing(node, constants)
+                val (spacing, rawStyle, split) = spacing(node, constants)
                 require(spacing == 0f) { "nonzero Stack spacing is unsupported" }
-                NexaPortableNode.StackNode(node.id, children(), style)
+                NexaPortableNode.StackNode(
+                    node.id,
+                    children(),
+                    rawStyle.withDynamicFields(
+                        split, node, constants, slotById, bindingById, valuesByState,
+                        rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                    ),
+                )
             }
-            6 -> decodeImage(node, constants, resourceDescriptors)
+            6 -> decodeImage(
+                node, constants, slotById, bindingById, valuesByState,
+                rowZeroValuesByState, initialBindings, stateBindings, resourceDescriptors,
+            )
             8 -> {
                 require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
                     "FastList requires one row-template root"
                 }
                 val split = splitStyleArgument(node, constants)
-                val count = decodeListCount(
-                    node = node,
-                    arguments = split.values,
-                    constants = constants,
-                    slotById = slotById,
-                    bindingById = bindingById,
-                    valuesByState = valuesByState,
-                    rowZeroValuesByState = rowZeroValuesByState,
-                    stateIdsWithEntries = stateIdsWithEntries,
-                    initialBindings = initialBindings,
-                    stateBindings = stateBindings,
-                    rowIndexed = rowIndexed,
-                )
-                NexaPortableNode.VirtualizedCountNode(
-                    node.id,
-                    count,
-                    build(node.childSlots.single().single(), depth + 1, rowIndexed = true),
-                    split.style,
-                )
+                val abi8Tag = (split.values.getOrNull(1) as? NxbTypedValue.I64Value)?.value
+                if (abi8Tag == 13L) {
+                    throw IllegalArgumentException(
+                        "sectioned FastList (ABI 8 tag 13) native rendering pending host section support",
+                    )
+                }
+                if (abi8Tag == 12L) {
+                    require(split.values.size == 2 && node.functions.isEmpty()) {
+                        "FastList items requires one collection extraction and one row template"
+                    }
+                    val collection = split.values[0] as? NxbTypedValue.ExtractionRef
+                        ?: throw IllegalArgumentException("FastList items collection must be an extraction")
+                    require(node.bindings == listOf(collection.bindingId)) {
+                        "FastList items collection binding references disagree"
+                    }
+                    val (countSource, extractedCount) = resolveExtractionMode(
+                        node = node,
+                        argument = NxbTypedValue.ExtractionModeRef(
+                            collection.bindingId, 0,
+                            collection.path + NexaPortableExtractionStep.ListLength, null,
+                        ),
+                        constants = constants,
+                        slotById = slotById,
+                        bindingById = bindingById,
+                        valuesByState = valuesByState,
+                        initialBindings = initialBindings,
+                        stateBindings = stateBindings,
+                        expectedBindings = node.bindings,
+                        allowCompositeFingerprint = true,
+                    )
+                    val itemCount = (extractedCount as? NexaPortableValue.IntValue)?.value
+                        ?: throw IllegalArgumentException("FastList items count must be I32")
+                    require(itemCount in 0..NEXA_PORTABLE_MAX_LIST_COUNT) {
+                        "FastList items count is outside 0..100000"
+                    }
+                    NexaPortableNode.VirtualizedCountNode(
+                        node.id,
+                        NexaPortableListCount.Extraction(countSource, itemCount),
+                        build(node.childSlots.single().single(), depth + 1, rowIndexed = true),
+                        split.style.withDynamicFields(
+                            split, node, constants, slotById, bindingById, valuesByState,
+                            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                        ),
+                    )
+                } else {
+                    val count = decodeListCount(
+                        node = node,
+                        arguments = split.values,
+                        constants = constants,
+                        slotById = slotById,
+                        bindingById = bindingById,
+                        valuesByState = valuesByState,
+                        rowZeroValuesByState = rowZeroValuesByState,
+                        stateIdsWithEntries = stateIdsWithEntries,
+                        initialBindings = initialBindings,
+                        stateBindings = stateBindings,
+                        rowIndexed = rowIndexed,
+                    )
+                    NexaPortableNode.VirtualizedCountNode(
+                        node.id,
+                        count,
+                        build(node.childSlots.single().single(), depth + 1, rowIndexed = true),
+                        split.style.withDynamicFields(
+                            split, node, constants, slotById, bindingById, valuesByState,
+                            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                        ),
+                    )
+                }
             }
             9 -> {
                 val split = splitStyleArgument(node, constants)
-                require(split.values.size == 1) { "NavigationLink requires one destination template id" }
+                require(split.values.isNotEmpty()) { "NavigationLink requires one destination template id" }
                 require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
                     "NavigationLink requires one Text label child"
                 }
-                require(node.bindings.isEmpty() && node.functions.isEmpty()) {
-                    "NavigationLink has unsupported binding or function references"
+                require(node.functions.isEmpty()) {
+                    "NavigationLink has unsupported function references"
                 }
-                val destination = (split.values.single() as? NxbTypedValue.I64Value)?.value
+                // ABI 8: bindings may belong to navigation arguments
+                // (trailing values after the destination).
+                val destination = (split.values.first() as? NxbTypedValue.I64Value)?.value
                     ?: throw IllegalArgumentException("NavigationLink destination must be I64")
                 require(destination >= 0L) { "NavigationLink destination template id is invalid" }
                 val label = build(node.childSlots.single().single(), depth + 1, rowIndexed) as? NexaPortableNode.TextNode
                     ?: throw IllegalArgumentException("NavigationLink label must be one Text node")
-                NexaPortableNode.NavigateNode(node.id, label.value, destination, split.style)
+                val baseStyle = split.style.withDynamicFields(
+                    split, node, constants, slotById, bindingById, valuesByState,
+                    rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                )
+                val navStyle = if (split.values.size > 1) {
+                    val navFields = split.values.drop(1).mapIndexed { offset, argument ->
+                        NexaPortableStyleFieldValue(
+                            220 + offset,
+                            resolveValueSource(
+                                node, argument, constants, slotById, bindingById, valuesByState,
+                                rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                            ),
+                        )
+                    }
+                    (baseStyle ?: NexaPortableStyleSpec()).copy(
+                        dynamicFields = (baseStyle?.dynamicFields ?: emptyList()) + navFields,
+                    )
+                } else {
+                    baseStyle
+                }
+                NexaPortableNode.NavigateNode(node.id, label.value, destination, navStyle)
+            }
+            255 -> {
+                // ABI 8 `Other` shapes (see BranchNode docs in
+                // NexaPortableNode.kt): conditional templates, ForEach
+                // (tag 10), plugin adapters (tag 11), lifecycle markers
+                // (tags 20...27), and plain wrapper groups.
+                val split = splitStyleArgument(node, constants)
+                val values = split.values
+                fun syntheticId(salt: Long): Long = node.id xor Long.MIN_VALUE xor (salt * 0x100000001b3L)
+                fun buildSlot(slot: List<Long>): List<NexaPortableNode> =
+                    slot.map { child -> build(child, depth + 1, rowIndexed) }
+                val tags = values.filterIsInstance<NxbTypedValue.I64Value>().map { it.value }
+                when {
+                    values.isEmpty() -> {
+                        require(node.childSlots.size == 1) { "Other wrapper requires one child slot" }
+                        NexaPortableNode.StackNode(
+                            node.id,
+                            buildSlot(node.childSlots.single()),
+                            split.style.withDynamicFields(
+                                split, node, constants, slotById, bindingById, valuesByState,
+                                rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                            ),
+                        )
+                    }
+                    tags.contains(10L) -> {
+                        require(values.size == 2 && node.childSlots.size == 1 && node.functions.isEmpty()) {
+                            "ForEach requires one collection extraction"
+                        }
+                        val collection = values[0] as? NxbTypedValue.ExtractionRef
+                            ?: throw IllegalArgumentException("ForEach collection must be an extraction")
+                        require(node.bindings == listOf(collection.bindingId)) {
+                            "ForEach collection binding references disagree"
+                        }
+                        val (countSource, extractedCount) = resolveExtractionMode(
+                            node = node,
+                            argument = NxbTypedValue.ExtractionModeRef(
+                                collection.bindingId, 0,
+                                collection.path + NexaPortableExtractionStep.ListLength, null,
+                            ),
+                            constants = constants,
+                            slotById = slotById,
+                            bindingById = bindingById,
+                            valuesByState = valuesByState,
+                            initialBindings = initialBindings,
+                            stateBindings = stateBindings,
+                            expectedBindings = node.bindings,
+                            allowCompositeFingerprint = true,
+                        )
+                        val itemCount = (extractedCount as? NexaPortableValue.IntValue)?.value
+                            ?: throw IllegalArgumentException("ForEach count must be I32")
+                        require(itemCount in 0..NEXA_PORTABLE_MAX_LIST_COUNT) {
+                            "ForEach count is outside 0..100000"
+                        }
+                        val rows = buildSlot(node.childSlots.single())
+                        val rowTemplate = if (rows.size == 1) {
+                            rows.single()
+                        } else {
+                            NexaPortableNode.StackNode(syntheticId(10), rows)
+                        }
+                        NexaPortableNode.VirtualizedCountNode(
+                            node.id,
+                            NexaPortableListCount.Extraction(countSource, itemCount),
+                            rowTemplate,
+                            split.style.withDynamicFields(
+                                split, node, constants, slotById, bindingById, valuesByState,
+                                rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                            ),
+                        )
+                    }
+                    tags.contains(11L) -> {
+                        require(values.size >= 2 && node.childSlots.size == 1) {
+                            "plugin adapter requires [adapter id, tag 11, arguments...]"
+                        }
+                        val adapterIndex = (values[0] as? NxbTypedValue.ConstantRef)?.index
+                            ?: throw IllegalArgumentException("plugin adapter id must be a string constant")
+                        val adapterId = (constants[adapterIndex.toInt()] as? NxbConstant.Utf8Value)?.value
+                            ?: throw IllegalArgumentException("plugin adapter id must be a string constant")
+                        val fields = mutableListOf<NexaPortableStyleFieldValue>()
+                        fields += NexaPortableStyleFieldValue(
+                            200, NexaPortableValueSource.ConstantValue(NexaPortableValue.StringValue(adapterId)),
+                        )
+                        node.functions.forEachIndexed { offset, functionId ->
+                            fields += NexaPortableStyleFieldValue(
+                                201 + offset,
+                                NexaPortableValueSource.ConstantValue(NexaPortableValue.LongValue(functionId.toLong())),
+                            )
+                        }
+                        values.drop(2).forEachIndexed { offset, argument ->
+                            fields += NexaPortableStyleFieldValue(
+                                210 + offset,
+                                resolveValueSource(
+                                    node, argument, constants, slotById, bindingById, valuesByState,
+                                    rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                                ),
+                            )
+                        }
+                        NexaPortableNode.StackNode(
+                            node.id,
+                            buildSlot(node.childSlots.single()),
+                            NexaPortableStyleSpec(dynamicFields = fields),
+                        )
+                    }
+                    tags.any { it in 20L..27L } -> {
+                        val tag = tags.first { it in 20L..27L }
+                        require(node.functions.size == 1) { "lifecycle marker requires one hook function" }
+                        val child = node.childSlots.firstOrNull()?.firstOrNull()?.let { childId ->
+                            build(childId, depth + 1, rowIndexed)
+                        } ?: NexaPortableNode.StackNode(syntheticId(20), emptyList())
+                        NexaPortableNode.BranchNode(
+                            node.id,
+                            NexaPortableValueSource.ConstantValue(
+                                NexaPortableValue.LongValue((tag shl 32) or node.functions.single().toLong()),
+                            ),
+                            child,
+                        )
+                    }
+                    values.size == 1 && node.childSlots.size == 2 -> {
+                        val condition = resolveValueSource(
+                            node, values.single(), constants, slotById, bindingById, valuesByState,
+                            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                        )
+                        NexaPortableNode.BranchNode(
+                            node.id,
+                            condition,
+                            NexaPortableNode.StackNode(
+                                syntheticId(30),
+                                listOf(
+                                    NexaPortableNode.StackNode(syntheticId(31), buildSlot(node.childSlots[0])),
+                                    NexaPortableNode.StackNode(syntheticId(32), buildSlot(node.childSlots[1])),
+                                ),
+                            ),
+                        )
+                    }
+                    else -> {
+                        require(values.size >= 2 && node.childSlots.size == values.size) {
+                            "conditional Other requires a selector with matching case slots"
+                        }
+                        val selector = resolveValueSource(
+                            node, values.first(), constants, slotById, bindingById, valuesByState,
+                            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                        )
+                        val cases = values.drop(1).map { caseValue ->
+                            resolveValueSource(
+                                node, caseValue, constants, slotById, bindingById, valuesByState,
+                                rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                            )
+                        }
+                        val branchStacks = node.childSlots.mapIndexed { offset, slot ->
+                            NexaPortableNode.StackNode(syntheticId(40L + offset), buildSlot(slot))
+                        }
+                        NexaPortableNode.BranchNode(
+                            node.id,
+                            NexaPortableValueSource.ChoiceValue(selector, cases),
+                            NexaPortableNode.StackNode(syntheticId(33), branchStacks),
+                        )
+                    }
+                }
             }
             else -> throw IllegalArgumentException("unsupported portable node kind ${node.kind}")
         }
@@ -1567,12 +1907,18 @@ private fun buildRenderTree(
 private fun decodeImage(
     node: NxbRenderNode,
     constants: List<NxbConstant>,
+    slotById: Map<UInt, NxbStateSlot>,
+    bindingById: Map<UInt, NxbBinding>,
+    valuesByState: Map<UInt, NexaVmStateEntry>,
+    rowZeroValuesByState: Map<UInt, NexaVmStateEntry>,
+    initialBindings: MutableList<NexaPortableUpdate>,
+    stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
     resourceDescriptors: Map<String, NexaPortableResourceDescriptor>,
 ): NexaPortableNode.ImageNode {
     val split = splitStyleArgument(node, constants)
     require(split.values.size == 3) { "Image requires asset, fill, and accessibility description arguments" }
     require(node.childSlots.isEmpty()) { "Image cannot have children" }
-    require(node.bindings.isEmpty()) { "Image cannot have bindings" }
+    // ABI 8: bindings may belong to dynamic style fields.
     require(node.functions.isEmpty()) { "Image cannot have functions" }
     val asset = (split.values[0] as? NxbTypedValue.ConstantRef)?.index
         ?.let { constants[it.toInt()] as? NxbConstant.Utf8Value }
@@ -1599,7 +1945,17 @@ private fun decodeImage(
         ?.let { constants[it.toInt()] as? NxbConstant.Utf8Value }
         ?.value
         ?: throw IllegalArgumentException("Image accessibility description must be a constant string")
-    return NexaPortableNode.ImageNode(node.id, asset, fill, accessibilityDescription, split.style)
+    return NexaPortableNode.ImageNode(
+        node.id,
+        asset,
+        fill,
+        accessibilityDescription,
+        split.style.withDynamicFields(
+            split, node, constants, slotById, bindingById, valuesByState,
+            // decodeImage has no row context; style fields resolve canonically.
+            rowZeroValuesByState, initialBindings, stateBindings, false,
+        ),
+    )
 }
 
 /**
@@ -1671,6 +2027,205 @@ private fun resolveExtraction(
     ) to extracted
 }
 
+/** ABI 8 extraction application with row-element steps. */
+private fun nexaPortableApplyExtractionWithRow(
+    value: NexaPortableValue,
+    path: List<NexaPortableExtractionStep>,
+    rowIndex: Int,
+    sectionIndex: Int,
+): NexaPortableValue? {
+    var current: NexaPortableValue = value
+    for ((position, step) in path.withIndex()) {
+        current = when (step) {
+            is NexaPortableExtractionStep.Field -> {
+                val record = current as? NexaPortableValue.RecordValue ?: return null
+                record.fields.getOrNull(step.index.toInt()) ?: return null
+            }
+            is NexaPortableExtractionStep.Index -> {
+                val list = current as? NexaPortableValue.ListValue ?: return null
+                list.items.getOrNull(step.index.toInt()) ?: return null
+            }
+            NexaPortableExtractionStep.ListLength -> {
+                if (position != path.lastIndex) return null
+                val list = current as? NexaPortableValue.ListValue ?: return null
+                NexaPortableValue.IntValue(list.items.size)
+            }
+            is NexaPortableExtractionStep.EnumPayload -> {
+                val enumValue = current as? NexaPortableValue.EnumValue ?: return null
+                if (enumValue.variant != step.variant) return null
+                enumValue.payload ?: return null
+            }
+            NexaPortableExtractionStep.RowItemElement -> {
+                val list = current as? NexaPortableValue.ListValue ?: return null
+                list.items.getOrNull(rowIndex) ?: return null
+            }
+            NexaPortableExtractionStep.SectionRowElement -> {
+                val sections = current as? NexaPortableValue.ListValue ?: return null
+                val section = sections.items.getOrNull(sectionIndex) as? NexaPortableValue.ListValue ?: return null
+                section.items.getOrNull(rowIndex) ?: return null
+            }
+        }
+    }
+    return when (current) {
+        is NexaPortableValue.RecordValue,
+        is NexaPortableValue.EnumValue,
+        is NexaPortableValue.ListValue -> null
+        else -> current
+    }
+}
+
+/**
+ * ABI 8 extraction-mode resolution (modes 2...5, plus mode 0 with a
+ * composite fingerprint for collection-count sources). Mirrors
+ * [resolveExtraction] against the canonical entry; row-element steps
+ * resolve against row 0 for the decode-time seed value.
+ */
+private fun resolveExtractionMode(
+    node: NxbRenderNode,
+    argument: NxbTypedValue.ExtractionModeRef,
+    constants: List<NxbConstant>,
+    slotById: Map<UInt, NxbStateSlot>,
+    bindingById: Map<UInt, NxbBinding>,
+    valuesByState: Map<UInt, NexaVmStateEntry>,
+    initialBindings: MutableList<NexaPortableUpdate>,
+    stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
+    expectedBindings: List<UInt> = listOf(argument.bindingId),
+    allowCompositeFingerprint: Boolean = false,
+): Pair<NexaPortableExtractionSource, NexaPortableValue> {
+    require(node.bindings == expectedBindings) { "extraction binding references disagree" }
+    val binding = bindingById[argument.bindingId]
+        ?: throw IllegalArgumentException("unknown extraction binding")
+    require(binding.dependencies.size == 1) { "extraction binding must depend on one base state" }
+    val stateId = binding.dependencies.single()
+    val slot = slotById[stateId]
+        ?: throw IllegalArgumentException("extraction binding references missing state")
+    require(argument.bindingId in slot.dependencies) { "state and binding dependency edges disagree" }
+    if (!allowCompositeFingerprint) {
+        val fingerprint = binding.fingerprint
+        require(
+            fingerprint.size == 32 &&
+                fingerprint.all { it == fingerprint[0] } &&
+                fingerprint[0].toInt() in 1..5,
+        ) { "extraction binding fingerprint is not a scalar type fingerprint" }
+    }
+    val fallbackValue = argument.fallback?.let { constants[it.toInt()].toPortableValue() }
+    val baseValue = valuesByState[stateId]?.value
+        ?: slot.initializer?.let { constants[it.toInt()].toPortableValue() }
+    val extracted = when (argument.mode) {
+        4, 5 -> NexaPortableValue.IntValue(0)
+        else -> baseValue?.let {
+            nexaPortableApplyExtractionWithRow(it, argument.path, rowIndex = 0, sectionIndex = 0)
+        } ?: fallbackValue
+    } ?: throw IllegalArgumentException("extraction binding cannot resolve a scalar from its base state")
+    val key = NexaBindingKey(node.id, argument.bindingId.toInt())
+    stateBindings.getOrPut(stateId) { mutableListOf() } += key
+    initialBindings += NexaPortableUpdate(key, extracted)
+    return NexaPortableExtractionSource(
+        key = key,
+        stateId = stateId,
+        owner = slot.declarationOwner,
+        fingerprint = slot.fingerprint,
+        rowIndexed = false,
+        path = argument.path,
+        fallbackValue = fallbackValue,
+        mode = argument.mode,
+    ) to extracted
+}
+
+/** Resolves one typed node value to a runtime value source (ABI 8). */
+private fun resolveValueSource(
+    node: NxbRenderNode,
+    value: NxbTypedValue,
+    constants: List<NxbConstant>,
+    slotById: Map<UInt, NxbStateSlot>,
+    bindingById: Map<UInt, NxbBinding>,
+    valuesByState: Map<UInt, NexaVmStateEntry>,
+    rowZeroValuesByState: Map<UInt, NexaVmStateEntry>,
+    initialBindings: MutableList<NexaPortableUpdate>,
+    stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
+    rowIndexed: Boolean,
+): NexaPortableValueSource = when (value) {
+    is NxbTypedValue.ConstantRef ->
+        NexaPortableValueSource.ConstantValue(constants[value.index.toInt()].toPortableValue())
+    is NxbTypedValue.BoolValue ->
+        NexaPortableValueSource.ConstantValue(NexaPortableValue.BooleanValue(value.value))
+    is NxbTypedValue.I64Value ->
+        NexaPortableValueSource.ConstantValue(NexaPortableValue.LongValue(value.value))
+    is NxbTypedValue.BindingRef -> {
+        val binding = bindingById[value.id]
+            ?: throw IllegalArgumentException("unknown render binding")
+        require(binding.dependencies.size == 1) { "value-source binding must depend on one base state" }
+        val stateId = binding.dependencies.single()
+        val slot = slotById[stateId]
+            ?: throw IllegalArgumentException("value-source binding references missing state")
+        require(value.id in slot.dependencies) { "state and binding dependency edges disagree" }
+        require(binding.fingerprint.contentEquals(slot.fingerprint)) { "value-source binding state type mismatch" }
+        val key = NexaBindingKey(node.id, value.id.toInt())
+        stateBindings.getOrPut(stateId) { mutableListOf() } += key
+        val current = valuesByState[stateId]?.value
+            ?: slot.initializer?.let { constants[it.toInt()].toPortableValue() }
+        if (current != null) initialBindings += NexaPortableUpdate(key, current)
+        NexaPortableValueSource.BindingValue(key, current)
+    }
+    is NxbTypedValue.ExtractionRef -> {
+        val (source, _) = resolveExtraction(
+            node = node,
+            argument = value,
+            rowIndexed = rowIndexed,
+            constants = constants,
+            slotById = slotById,
+            bindingById = bindingById,
+            valuesByState = valuesByState,
+            rowZeroValuesByState = rowZeroValuesByState,
+            initialBindings = initialBindings,
+            stateBindings = stateBindings,
+            expectedBindings = node.bindings,
+        )
+        NexaPortableValueSource.ExtractionValue(source)
+    }
+    is NxbTypedValue.ExtractionModeRef -> {
+        val (source, _) = resolveExtractionMode(
+            node = node,
+            argument = value,
+            constants = constants,
+            slotById = slotById,
+            bindingById = bindingById,
+            valuesByState = valuesByState,
+            initialBindings = initialBindings,
+            stateBindings = stateBindings,
+            expectedBindings = node.bindings,
+        )
+        NexaPortableValueSource.ExtractionValue(source)
+    }
+    else -> throw IllegalArgumentException("value source must be a scalar constant, binding, or extraction")
+}
+
+/** Attaches resolved ABI 8 dynamic fields to a decoded static style. */
+private fun NexaPortableStyleSpec?.withDynamicFields(
+    split: NodeArgumentSplit,
+    node: NxbRenderNode,
+    constants: List<NxbConstant>,
+    slotById: Map<UInt, NxbStateSlot>,
+    bindingById: Map<UInt, NxbBinding>,
+    valuesByState: Map<UInt, NexaVmStateEntry>,
+    rowZeroValuesByState: Map<UInt, NexaVmStateEntry>,
+    initialBindings: MutableList<NexaPortableUpdate>,
+    stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
+    rowIndexed: Boolean,
+): NexaPortableStyleSpec? {
+    if (split.dynamicFields.isEmpty()) return this
+    val resolved = split.dynamicFields.map { (field, value) ->
+        NexaPortableStyleFieldValue(
+            field,
+            resolveValueSource(
+                node, value, constants, slotById, bindingById, valuesByState,
+                rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+            ),
+        )
+    }
+    return (this ?: NexaPortableStyleSpec()).copy(dynamicFields = resolved)
+}
+
 private fun decodeListCount(
     node: NxbRenderNode,
     arguments: List<NxbTypedValue>,
@@ -1695,7 +2250,7 @@ private fun decodeListCount(
             NexaPortableListCount.Constant(count)
         }
         is NxbTypedValue.BindingRef -> {
-            require(node.bindings == listOf(argument.id)) { "FastList count binding references disagree" }
+            require(argument.id in node.bindings) { "FastList count binding references disagree" }
             val binding = bindingById[argument.id] ?: throw IllegalArgumentException("unknown FastList count binding")
             require(binding.dependencies.size == 1) { "FastList count must be a direct state binding" }
             val stateId = binding.dependencies.single()
@@ -1740,6 +2295,26 @@ private fun decodeListCount(
                 rowZeroValuesByState = rowZeroValuesByState,
                 initialBindings = initialBindings,
                 stateBindings = stateBindings,
+                expectedBindings = node.bindings,
+            )
+            val count = (extracted as? NexaPortableValue.IntValue)?.value
+                ?: throw IllegalArgumentException("FastList count extraction must be I32")
+            require(count in 0..NEXA_PORTABLE_MAX_LIST_COUNT) {
+                "FastList count extraction is outside 0..100000"
+            }
+            NexaPortableListCount.Extraction(source, count)
+        }
+        is NxbTypedValue.ExtractionModeRef -> {
+            val (source, extracted) = resolveExtractionMode(
+                node = node,
+                argument = argument,
+                constants = constants,
+                slotById = slotById,
+                bindingById = bindingById,
+                valuesByState = valuesByState,
+                initialBindings = initialBindings,
+                stateBindings = stateBindings,
+                expectedBindings = node.bindings,
             )
             val count = (extracted as? NexaPortableValue.IntValue)?.value
                 ?: throw IllegalArgumentException("FastList count extraction must be I32")
@@ -1769,10 +2344,11 @@ private fun validateNavigationDestinations(node: NexaPortableNode, screenIds: Se
 private fun spacing(
     node: NxbRenderNode,
     constants: List<NxbConstant>,
-): Pair<Float, NexaPortableStyleSpec?> {
+): Triple<Float, NexaPortableStyleSpec?, NodeArgumentSplit> {
     val split = splitStyleArgument(node, constants)
     require(split.values.size == 1) { "layout requires a spacing constant" }
-    require(node.bindings.isEmpty() && node.functions.isEmpty()) { "dynamic layout values are unsupported" }
+    require(node.functions.isEmpty()) { "layout function bindings are unsupported" }
+    // ABI 8: node bindings may belong to the GAP dynamic field.
     val argument = split.values.single() as? NxbTypedValue.ConstantRef
         ?: throw IllegalArgumentException("layout spacing must be a constant")
     val constant = constants[argument.index.toInt()] as? NxbConstant.F64Value
@@ -1780,7 +2356,7 @@ private fun spacing(
     require(constant.value.isFinite() && constant.value >= 0.0) { "invalid layout spacing" }
     val spacing = constant.value.toFloat()
     require(spacing.isFinite()) { "layout spacing exceeds native range" }
-    return spacing to split.style
+    return Triple(spacing, split.style, split)
 }
 
 private fun decodeText(
@@ -1812,7 +2388,14 @@ private fun decodeText(
         stateBindings,
         rowIndexed = rowIndexed,
     )
-    return NexaPortableNode.TextNode(node.id, value, split.style)
+    return NexaPortableNode.TextNode(
+        node.id,
+        value,
+        split.style.withDynamicFields(
+            split, node, constants, slotById, bindingById, valuesByState,
+            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+        ),
+    )
 }
 
 private fun decodeTextValue(
@@ -1845,12 +2428,27 @@ private fun decodeTextValue(
             rowZeroValuesByState = rowZeroValuesByState,
             initialBindings = initialBindings,
             stateBindings = stateBindings,
+            expectedBindings = node.bindings,
+        )
+        return NexaPortableText.Extraction(source, portableValueText(extracted, stringOnly))
+    }
+    if (value is NxbTypedValue.ExtractionModeRef) {
+        val (source, extracted) = resolveExtractionMode(
+            node = node,
+            argument = value,
+            constants = constants,
+            slotById = slotById,
+            bindingById = bindingById,
+            valuesByState = valuesByState,
+            initialBindings = initialBindings,
+            stateBindings = stateBindings,
+            expectedBindings = node.bindings,
         )
         return NexaPortableText.Extraction(source, portableValueText(extracted, stringOnly))
     }
     val bindingId = (value as? NxbTypedValue.BindingRef)?.id
         ?: throw IllegalArgumentException("only scalar constants and direct state bindings are supported")
-    require(node.bindings == listOf(bindingId)) { "render binding references disagree" }
+    require(bindingId in node.bindings) { "render binding references disagree" }
     return decodeDirectBindingText(
         node = node,
         bindingId = bindingId,
@@ -1911,10 +2509,11 @@ private fun decodeTextValues(
         when (argument) {
             is NxbTypedValue.BindingRef -> argument.id
             is NxbTypedValue.ExtractionRef -> argument.bindingId
+            is NxbTypedValue.ExtractionModeRef -> argument.bindingId
             else -> null
         }
     }
-    require(node.bindings == expectedBindings) { "render binding references disagree" }
+    require(expectedBindings.all { it in node.bindings }) { "render binding references disagree" }
     val arguments = values.drop(1).map { argument ->
         when (argument) {
             is NxbTypedValue.ConstantRef -> NexaPortableTextArgument.ConstantArg(
@@ -1932,7 +2531,24 @@ private fun decodeTextValues(
                     rowZeroValuesByState = rowZeroValuesByState,
                     initialBindings = initialBindings,
                     stateBindings = stateBindings,
-                    expectedBindings = expectedBindings,
+                    expectedBindings = node.bindings,
+                )
+                NexaPortableTextArgument.ExtractionArg(
+                    source,
+                    portableValueText(extracted, stringOnly),
+                )
+            }
+            is NxbTypedValue.ExtractionModeRef -> {
+                val (source, extracted) = resolveExtractionMode(
+                    node = node,
+                    argument = argument,
+                    constants = constants,
+                    slotById = slotById,
+                    bindingById = bindingById,
+                    valuesByState = valuesByState,
+                    initialBindings = initialBindings,
+                    stateBindings = stateBindings,
+                    expectedBindings = node.bindings,
                 )
                 NexaPortableTextArgument.ExtractionArg(
                     source,
@@ -2056,7 +2672,15 @@ private fun decodeButton(
         stringOnly = true,
         rowIndexed = rowIndexed,
     )
-    return NexaPortableNode.ButtonNode(node.id, title, node.functions.single(), split.style)
+    return NexaPortableNode.ButtonNode(
+        node.id,
+        title,
+        node.functions.single(),
+        split.style.withDynamicFields(
+            split, node, constants, slotById, bindingById, valuesByState,
+            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------

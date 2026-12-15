@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nexa_bytecode::{
@@ -114,6 +115,29 @@ impl Value {
                 .iter()
                 .fold(items.len().saturating_mul(8), |total, item| {
                     total.saturating_add(item.byte_len())
+                }),
+            _ => 0,
+        }
+    }
+    /// `byte_len` of `from_constant(value)` without converting: measuring
+    /// a cloned string/record per constant on every verify (each fork)
+    /// was pure waste.
+    fn constant_byte_len(value: &Constant) -> usize {
+        match value {
+            Constant::String(v) => v.len(),
+            Constant::Bytes(v) => v.len(),
+            Constant::Record { fields, .. } => fields
+                .iter()
+                .fold(fields.len().saturating_mul(8), |total, field| {
+                    total.saturating_add(Self::constant_byte_len(field))
+                }),
+            Constant::Enum { payload, .. } => payload.as_ref().map_or(8, |payload| {
+                8usize.saturating_add(Self::constant_byte_len(payload))
+            }),
+            Constant::List(items) => items
+                .iter()
+                .fold(items.len().saturating_mul(8), |total, item| {
+                    total.saturating_add(Self::constant_byte_len(item))
                 }),
             _ => 0,
         }
@@ -410,6 +434,19 @@ impl fmt::Debug for AsyncEffect {
     }
 }
 
+/// One suspended caller frame below the frame that yielded the pending
+/// host effect (ABI 8 call-stack suspension): when the callee frame
+/// completes, its return value is written to `result_dst` in this frame
+/// and execution resumes at `resume_pc`.
+#[derive(Clone)]
+struct CallerFrame {
+    function: FunctionId,
+    registers: Vec<Option<Value>>,
+    resume_pc: usize,
+    result_dst: Option<Register>,
+    result_type: Option<RegisterType>,
+}
+
 /// An opaque, single-use continuation returned by [`AsyncOutcome::Pending`].
 /// It is intentionally not `Clone`; resume consumes it.
 pub struct AsyncTask {
@@ -422,6 +459,60 @@ pub struct AsyncTask {
     capability: CapabilityId,
     request_id: u64,
     next_request_id: u64,
+    /// Suspended caller frames, immediate caller first (ABI 8).
+    callers: Vec<CallerFrame>,
+}
+
+/// A spawned task retained in the VM spawn registry (ABI 8 `SpawnTask`):
+/// the host drives it with [`VerifiedProgram::take_spawned`] /
+/// [`VerifiedProgram::resume_spawned`] and cancels it with
+/// [`VerifiedProgram::cancel_spawned`] or the `CancelTask` opcode.
+pub struct SpawnedTask {
+    pub handle: u64,
+    pub effect: AsyncEffect,
+    task: AsyncTask,
+}
+
+impl fmt::Debug for SpawnedTask {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SpawnedTask")
+            .field("handle", &self.handle)
+            .field("effect", &self.effect)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome of resuming one spawned task.
+pub enum SpawnedOutcome {
+    Complete { handle: u64, value: Option<Value> },
+    Pending { handle: u64, effect: AsyncEffect },
+}
+
+impl fmt::Debug for SpawnedOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Complete { handle, .. } => formatter
+                .debug_struct("SpawnedOutcome::Complete")
+                .field("handle", handle)
+                .finish_non_exhaustive(),
+            Self::Pending { handle, effect } => formatter
+                .debug_struct("SpawnedOutcome::Pending")
+                .field("handle", handle)
+                .field("effect", effect)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+struct StoredSpawn {
+    task: AsyncTask,
+    effect: AsyncEffect,
+}
+
+struct PendingSpawn {
+    handle: u64,
+    frame: SuspendedFrame,
 }
 
 impl fmt::Debug for AsyncTask {
@@ -540,6 +631,12 @@ pub struct VerifiedProgram {
     /// Host-supplied content catalogs for this artifact only. Empty by
     /// default; never consulted by bytecode execution.
     content_catalogs: ContentCatalogs,
+    /// Spawned-task continuations keyed by handle token (ABI 8). Spawned
+    /// children commit here only when the spawning execution commits, so
+    /// a rolled-back execution never leaks a live continuation.
+    spawn_registry: Mutex<BTreeMap<u64, StoredSpawn>>,
+    next_spawn_handle: AtomicU64,
+    next_spawn_request_id: AtomicU64,
 }
 
 static NEXT_PROGRAM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -552,6 +649,11 @@ struct ExecutionContext<'a, H: CapabilityHost> {
     capabilities: &'a BTreeMap<CapabilityId, CapabilityDescriptor>,
     meter: &'a mut Meter,
     frames: &'a mut usize,
+    /// Spawned child continuations produced during this execution; they
+    /// commit to the spawn registry only when the execution commits.
+    spawned: Vec<PendingSpawn>,
+    /// Handle tokens cancelled during this execution.
+    cancelled: Vec<u64>,
 }
 
 enum FrameOutcome {
@@ -560,6 +662,7 @@ enum FrameOutcome {
 }
 
 struct SuspendedFrame {
+    function: FunctionId,
     resume_pc: usize,
     registers: Vec<Option<Value>>,
     result_dst: Option<Register>,
@@ -568,6 +671,9 @@ struct SuspendedFrame {
     suspension_id: u32,
     request_id: u64,
     arguments: Vec<Value>,
+    /// Suspended caller frames below this frame, immediate caller first
+    /// (ABI 8 call-stack suspension through `Call`).
+    callers: Vec<CallerFrame>,
 }
 
 impl VerifiedProgram {
@@ -576,20 +682,22 @@ impl VerifiedProgram {
         program
             .validate()
             .map_err(|error| VmError::InvalidProgram(error.to_string()))?;
+        // Move (do not clone) the descriptor tables: `verify` owns the
+        // program, and every fork candidate re-verifies a cloned program
+        // through this path, so per-descriptor clones dominated fork cost.
         let capabilities: BTreeMap<_, _> = program
             .capabilities
-            .iter()
-            .cloned()
+            .into_iter()
             .map(|descriptor| (descriptor.id, descriptor))
             .collect();
         let types: BTreeMap<u32, TypeKind> = program
             .types_and_constants
             .types
-            .iter()
-            .map(|descriptor| (descriptor.id, descriptor.kind.clone()))
+            .into_iter()
+            .map(|descriptor| (descriptor.id, descriptor.kind))
             .collect();
         let mut functions = BTreeMap::new();
-        let mut async_entries = BTreeSet::new();
+        let mut direct_async = BTreeSet::new();
         for function in program.functions {
             function
                 .validate()
@@ -598,8 +706,8 @@ impl VerifiedProgram {
                 .instructions
                 .iter()
                 .any(|instruction| matches!(instruction, Instruction::CallHostAsync { .. }));
-            if is_async_entry && function_result_type(&function)?.is_some() {
-                return Err(VmError::AsyncResultMustBeVoid(function.id));
+            if is_async_entry {
+                direct_async.insert(function.id);
             }
             if function.registers.len() > limits.max_registers_per_function {
                 return Err(VmError::RegisterLimitExceeded(function.id));
@@ -623,11 +731,57 @@ impl VerifiedProgram {
                     function.id
                 )));
             }
-            if functions.insert(function.id, function.clone()).is_some() {
-                return Err(VmError::DuplicateFunction(function.id));
+            // `function` is already owned (moved out of the program), so
+            // inserting it directly avoids a deep clone of every function
+            // body on each verify/fork.
+            let function_id = function.id;
+            if functions.insert(function_id, function).is_some() {
+                return Err(VmError::DuplicateFunction(function_id));
             }
-            if is_async_entry {
-                async_entries.insert(function.id);
+        }
+        // ABI 8 async-capability fixpoint: a function is async-capable
+        // when it suspends directly (`CallHostAsync`) or calls an
+        // async-capable function. Awaited async helpers may return
+        // values (their caller receives the resume value); the Void
+        // requirement applies precisely to functions nobody calls —
+        // the startable entries hosts launch directly.
+        let mut called_by_call: BTreeSet<FunctionId> = BTreeSet::new();
+        for function in functions.values() {
+            for instruction in &function.instructions {
+                if let Instruction::Call {
+                    function: callee, ..
+                } = instruction
+                {
+                    called_by_call.insert(*callee);
+                }
+            }
+        }
+        for function_id in &direct_async {
+            let function = &functions[function_id];
+            if function_result_type(function)?.is_some() && !called_by_call.contains(function_id) {
+                return Err(VmError::AsyncResultMustBeVoid(*function_id));
+            }
+        }
+        let mut async_entries = direct_async.clone();
+        loop {
+            let mut grew = false;
+            for function in functions.values() {
+                if async_entries.contains(&function.id) {
+                    continue;
+                }
+                let calls_async = function.instructions.iter().any(|instruction| {
+                    matches!(
+                        instruction,
+                        Instruction::Call { function: callee, .. } if async_entries.contains(callee)
+                    )
+                });
+                if calls_async {
+                    async_entries.insert(function.id);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
             }
         }
         let mut signatures = BTreeMap::new();
@@ -674,11 +828,14 @@ impl VerifiedProgram {
                     ..
                 } = instruction
                 {
-                    // Async entries are externally scheduled. In particular,
-                    // a sync helper may not suspend transitively; rejecting
-                    // every direct edge into an async entry also rejects such
-                    // transitive paths at the first edge that reaches one.
-                    if async_entries.contains(callee_id) {
+                    // ABI 8: an async-capable callee may be awaited only
+                    // from an async-capable caller (the call-stack
+                    // suspension carries the caller frame). A purely
+                    // synchronous caller may not suspend transitively;
+                    // rejecting the first synchronous edge into the
+                    // async-capable subgraph also rejects transitive
+                    // paths at that edge.
+                    if async_entries.contains(callee_id) && !async_entries.contains(&function.id) {
                         return Err(VmError::UnsupportedAsyncCall);
                     }
                     let callee = functions
@@ -743,6 +900,32 @@ impl VerifiedProgram {
                 {
                     return Err(VmError::ArgumentLimitExceeded);
                 }
+                if let Instruction::SpawnTask {
+                    function: callee_id,
+                    args,
+                    ..
+                } = instruction
+                {
+                    let callee = functions
+                        .get(callee_id)
+                        .ok_or(VmError::UnknownFunction(*callee_id))?;
+                    if args.len() != function_arities.get(callee_id).copied().unwrap_or(0)
+                        || args.len() > limits.max_arguments
+                    {
+                        return Err(VmError::CallSignatureMismatch(*callee_id));
+                    }
+                    for (register, expected) in args.iter().zip(&callee.registers) {
+                        let actual =
+                            function.registers.get(register.0 as usize).ok_or_else(|| {
+                                VmError::InvalidProgram(
+                                    "spawn argument register out of bounds".into(),
+                                )
+                            })?;
+                        if actual != expected {
+                            return Err(VmError::CallSignatureMismatch(*callee_id));
+                        }
+                    }
+                }
                 verify_aggregate_instruction(function, instruction, &types)?;
             }
         }
@@ -786,7 +969,7 @@ impl VerifiedProgram {
             }
         }
         for constant in &program.types_and_constants.constants {
-            if Value::from_constant(constant).byte_len() > limits.max_value_bytes {
+            if Value::constant_byte_len(constant) > limits.max_value_bytes {
                 return Err(VmError::ValueLimitExceeded);
             }
         }
@@ -810,6 +993,9 @@ impl VerifiedProgram {
             types,
             limits,
             content_catalogs: ContentCatalogs::empty(),
+            spawn_registry: Mutex::new(BTreeMap::new()),
+            next_spawn_handle: AtomicU64::new(1),
+            next_spawn_request_id: AtomicU64::new(1 << 32),
         })
     }
 
@@ -879,17 +1065,21 @@ impl VerifiedProgram {
                     .capabilities
                     .get(&capability)
                     .ok_or(VmError::UnknownCapability(capability))?;
-                let signature = if let Some(signature) = host_signatures.get(&capability) {
-                    signature.clone()
-                } else {
-                    let signature = catch_unwind(AssertUnwindSafe(|| host.signature(descriptor)))
-                        .map_err(|_| VmError::HostPanicked)?
-                        .ok_or(VmError::UnsupportedCapability(capability))?;
-                    if signature.abi_version != descriptor.abi_version {
-                        return Err(VmError::UnsupportedCapability(capability));
+                let signature = match host_signatures.get(&capability) {
+                    Some(signature) => signature,
+                    None => {
+                        let signature =
+                            catch_unwind(AssertUnwindSafe(|| host.signature(descriptor)))
+                                .map_err(|_| VmError::HostPanicked)?
+                                .ok_or(VmError::UnsupportedCapability(capability))?;
+                        if signature.abi_version != descriptor.abi_version {
+                            return Err(VmError::UnsupportedCapability(capability));
+                        }
+                        host_signatures.insert(capability, signature);
+                        host_signatures
+                            .get(&capability)
+                            .ok_or(VmError::UnsupportedCapability(capability))?
                     }
-                    host_signatures.insert(capability, signature.clone());
-                    signature
                 };
                 if args.len() != signature.arguments.len() {
                     return Err(VmError::UnsupportedCapability(capability));
@@ -1040,9 +1230,15 @@ impl VerifiedProgram {
             capabilities: &self.capabilities,
             meter: &mut meter,
             frames: &mut frames,
+            spawned: Vec::new(),
+            cancelled: Vec::new(),
         };
         let value = self.run_function(entry, arguments, &mut context)?;
+        let spawned = std::mem::take(&mut context.spawned);
+        let cancelled = std::mem::take(&mut context.cancelled);
+        drop(context);
         self.check_state(&working_state)?;
+        self.commit_spawned(spawned, cancelled);
         *state = working_state;
         Ok(value)
     }
@@ -1064,6 +1260,12 @@ impl VerifiedProgram {
             .functions
             .get(&entry)
             .ok_or(VmError::UnknownFunction(entry))?;
+        // Startable entries must return Void (ABI 8): value-returning
+        // async functions are awaited helpers, reachable only through a
+        // caller frame, never started directly by a host.
+        if function_result_type(function)?.is_some() {
+            return Err(VmError::AsyncResultMustBeVoid(entry));
+        }
         self.validate_entry_arguments(entry, arguments, function)?;
         let host_signatures = self.collect_capability_signatures(host)?;
         let mut working_state = self.begin_state_transaction(state)?;
@@ -1081,9 +1283,16 @@ impl VerifiedProgram {
             capabilities: &self.capabilities,
             meter: &mut meter,
             frames: &mut frames,
+            spawned: Vec::new(),
+            cancelled: Vec::new(),
         };
         let outcome = self.run_frame_from(entry, 0, registers, true, 1, &mut context)?;
-        self.commit_async_outcome(entry, outcome, working_state, state)
+        let spawned = std::mem::take(&mut context.spawned);
+        let cancelled = std::mem::take(&mut context.cancelled);
+        drop(context);
+        let outcome = self.commit_async_outcome(entry, outcome, working_state, state)?;
+        self.commit_spawned(spawned, cancelled);
+        Ok(outcome)
     }
 
     /// Consume one pending continuation with a host completion and run the
@@ -1148,16 +1357,197 @@ impl VerifiedProgram {
             capabilities: &self.capabilities,
             meter: &mut meter,
             frames: &mut frames,
+            spawned: Vec::new(),
+            cancelled: Vec::new(),
         };
-        let outcome = self.run_frame_from(
-            task.entry,
-            task.resume_pc,
-            registers,
-            true,
-            task.next_request_id,
-            &mut context,
-        )?;
-        self.commit_async_outcome(task.entry, outcome, working_state, state)
+        // ABI 8 call-stack resume: run the top frame; when it completes
+        // and caller frames remain, deliver its return value into the
+        // immediate caller's result register and continue there. A new
+        // suspension re-attaches the remaining caller queue below the
+        // suspending frame's own callers.
+        let mut below: Vec<CallerFrame> = task.callers;
+        let mut current_function = task.entry;
+        let mut current_pc = task.resume_pc;
+        let mut current_registers = registers;
+        let outcome = loop {
+            match self.run_frame_from(
+                current_function,
+                current_pc,
+                current_registers,
+                true,
+                task.next_request_id,
+                &mut context,
+            )? {
+                FrameOutcome::Pending(mut frame) => {
+                    frame.callers.extend(below);
+                    break FrameOutcome::Pending(frame);
+                }
+                FrameOutcome::Complete(value) => {
+                    if below.is_empty() {
+                        break FrameOutcome::Complete(value);
+                    }
+                    let caller = below.remove(0);
+                    let caller_body = self
+                        .functions
+                        .get(&caller.function)
+                        .ok_or(VmError::UnknownFunction(caller.function))?;
+                    let mut caller_registers = caller.registers;
+                    match (caller.result_dst, value) {
+                        (Some(dst), Some(returned)) => {
+                            self.write_register(
+                                caller.function,
+                                dst,
+                                returned,
+                                caller_body,
+                                &mut caller_registers,
+                            )?;
+                        }
+                        (None, None) => {}
+                        _ => return Err(VmError::ReturnTypeMismatch(caller.function)),
+                    }
+                    current_function = caller.function;
+                    current_pc = caller.resume_pc;
+                    current_registers = caller_registers;
+                }
+            }
+        };
+        let spawned = std::mem::take(&mut context.spawned);
+        let cancelled = std::mem::take(&mut context.cancelled);
+        let entry = task.entry;
+        drop(context);
+        let outcome = self.commit_async_outcome(entry, outcome, working_state, state)?;
+        self.commit_spawned(spawned, cancelled);
+        Ok(outcome)
+    }
+
+    /// Convert a suspended frame into a resumable task plus its pending
+    /// effect (shared by top-level entries and spawned children).
+    fn frame_to_task(&self, frame: SuspendedFrame) -> Result<(AsyncTask, AsyncEffect), VmError> {
+        let next_request_id = frame
+            .request_id
+            .checked_add(1)
+            .ok_or(VmError::RequestIdExhausted)?;
+        let effect = AsyncEffect {
+            request_id: frame.request_id,
+            capability: frame.capability,
+            suspension_id: frame.suspension_id,
+            arguments: frame.arguments,
+        };
+        let task = AsyncTask {
+            program_instance_id: self.instance_id,
+            entry: frame.function,
+            resume_pc: frame.resume_pc,
+            registers: frame.registers,
+            result_dst: frame.result_dst,
+            result_type: frame.result_type,
+            capability: frame.capability,
+            request_id: frame.request_id,
+            next_request_id,
+            callers: frame.callers,
+        };
+        Ok((task, effect))
+    }
+
+    /// Commit spawned children and cancellations produced by one
+    /// execution whose state transaction succeeded.
+    fn commit_spawned(&self, spawned: Vec<PendingSpawn>, cancelled: Vec<u64>) {
+        let mut registry = self
+            .spawn_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in &cancelled {
+            registry.remove(handle);
+        }
+        for pending in spawned {
+            if cancelled.contains(&pending.handle) {
+                continue;
+            }
+            if let Ok((task, effect)) = self.frame_to_task(pending.frame) {
+                registry.insert(pending.handle, StoredSpawn { task, effect });
+            }
+        }
+    }
+
+    fn allocate_spawn_handle(&self) -> u64 {
+        loop {
+            let handle = self.next_spawn_handle.fetch_add(1, Ordering::Relaxed);
+            if handle != 0 && handle != u64::MAX {
+                return handle;
+            }
+        }
+    }
+
+    /// Handle tokens with a live spawned continuation.
+    pub fn spawned_handles(&self) -> Vec<u64> {
+        let registry = self
+            .spawn_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.keys().copied().collect()
+    }
+
+    /// Take one live spawned continuation out of the registry. The
+    /// caller must resume it with [`VerifiedProgram::resume_spawned`]
+    /// (or drop it to abandon the task).
+    pub fn take_spawned(&self, handle: u64) -> Option<SpawnedTask> {
+        let mut registry = self
+            .spawn_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.remove(&handle).map(|stored| SpawnedTask {
+            handle,
+            effect: stored.effect,
+            task: stored.task,
+        })
+    }
+
+    /// Cancel one live spawned task; returns whether one was live.
+    pub fn cancel_spawned(&self, handle: u64) -> bool {
+        let mut registry = self
+            .spawn_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.remove(&handle).is_some()
+    }
+
+    /// Resume one spawned task with its pending effect's result. A task
+    /// that suspends again is re-registered under the same handle.
+    pub fn resume_spawned(
+        &self,
+        spawned: SpawnedTask,
+        request_id: u64,
+        result: Result<Option<Value>, String>,
+        state: &mut VmState,
+        host: &mut impl CapabilityHost,
+    ) -> Result<SpawnedOutcome, VmError> {
+        let SpawnedTask {
+            handle,
+            effect,
+            task,
+        } = spawned;
+        if request_id != effect.request_id {
+            return Err(VmError::AsyncRequestMismatch {
+                expected: effect.request_id,
+                actual: request_id,
+            });
+        }
+        match self.resume_async(task, request_id, result, state, host)? {
+            AsyncOutcome::Complete { value } => Ok(SpawnedOutcome::Complete { handle, value }),
+            AsyncOutcome::Pending { task, effect } => {
+                let mut registry = self
+                    .spawn_registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                registry.insert(
+                    handle,
+                    StoredSpawn {
+                        task,
+                        effect: effect.clone(),
+                    },
+                );
+                Ok(SpawnedOutcome::Pending { handle, effect })
+            }
+        }
     }
 
     fn commit_async_outcome(
@@ -1176,30 +1566,11 @@ impl VerifiedProgram {
             FrameOutcome::Pending(frame) => {
                 let function = self
                     .functions
-                    .get(&entry)
-                    .ok_or(VmError::UnknownFunction(entry))?;
+                    .get(&frame.function)
+                    .ok_or(VmError::UnknownFunction(frame.function))?;
                 self.check_suspended_frame(function, &frame)?;
-                let next_request_id = frame
-                    .request_id
-                    .checked_add(1)
-                    .ok_or(VmError::RequestIdExhausted)?;
-                let task = AsyncTask {
-                    program_instance_id: self.instance_id,
-                    entry,
-                    resume_pc: frame.resume_pc,
-                    registers: frame.registers,
-                    result_dst: frame.result_dst,
-                    result_type: frame.result_type,
-                    capability: frame.capability,
-                    request_id: frame.request_id,
-                    next_request_id,
-                };
-                let effect = AsyncEffect {
-                    request_id: frame.request_id,
-                    capability: frame.capability,
-                    suspension_id: frame.suspension_id,
-                    arguments: frame.arguments,
-                };
+                let _ = entry;
+                let (task, effect) = self.frame_to_task(frame)?;
                 // The caller observes both together. The state commit occurs
                 // only after every continuation/effect bound has been checked.
                 *state = std::mem::take(&mut working_state);
@@ -1342,6 +1713,61 @@ impl VerifiedProgram {
                 .checked_add(value.byte_len())
                 .ok_or(VmError::TotalValueLimitExceeded)?;
         }
+        // Suspended caller frames (ABI 8): bound the whole stack by the
+        // same continuation/value limits as the top frame.
+        if frame.callers.len() > self.limits.max_call_depth {
+            return Err(VmError::ContinuationLimitExceeded);
+        }
+        for caller in &frame.callers {
+            let caller_body = self
+                .functions
+                .get(&caller.function)
+                .ok_or(VmError::UnknownFunction(caller.function))?;
+            if caller.registers.len() != caller_body.registers.len()
+                || caller.resume_pc >= caller_body.instructions.len()
+            {
+                return Err(VmError::ContinuationLimitExceeded);
+            }
+            frame_bytes = frame_bytes
+                .checked_add(
+                    caller
+                        .registers
+                        .len()
+                        .checked_mul(std::mem::size_of::<Option<Value>>())
+                        .ok_or(VmError::ContinuationLimitExceeded)?,
+                )
+                .ok_or(VmError::ContinuationLimitExceeded)?;
+            for (index, value) in caller.registers.iter().enumerate() {
+                if let Some(value) = value {
+                    let expected = &caller_body.registers[index];
+                    if !value.matches_register_type(expected) {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: caller.function,
+                            register: Register(index as u16),
+                        });
+                    }
+                    self.check_value(value)?;
+                    frame_bytes = frame_bytes
+                        .checked_add(value.byte_len())
+                        .ok_or(VmError::ContinuationLimitExceeded)?;
+                    total_value_bytes = total_value_bytes
+                        .checked_add(value.byte_len())
+                        .ok_or(VmError::TotalValueLimitExceeded)?;
+                }
+            }
+            match (caller.result_dst, &caller.result_type) {
+                (Some(dst), Some(result_type)) => {
+                    if caller_body.registers.get(dst.0 as usize) != Some(result_type) {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: caller.function,
+                            register: dst,
+                        });
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(VmError::ReturnTypeMismatch(caller.function)),
+            }
+        }
         if total_value_bytes > self.limits.max_total_value_bytes {
             return Err(VmError::TotalValueLimitExceeded);
         }
@@ -1357,6 +1783,21 @@ impl VerifiedProgram {
         arguments: &[Value],
         context: &mut ExecutionContext<'_, impl CapabilityHost>,
     ) -> Result<Option<Value>, VmError> {
+        match self.run_function_outcome(id, arguments, context, false)? {
+            FrameOutcome::Complete(value) => Ok(value),
+            FrameOutcome::Pending(_) => Err(VmError::UnsupportedAsyncCall),
+        }
+    }
+
+    /// Run a callee and surface a suspension instead of discarding it
+    /// (ABI 8): the caller frame is appended by the `Call` site.
+    fn run_function_outcome(
+        &self,
+        id: FunctionId,
+        arguments: &[Value],
+        context: &mut ExecutionContext<'_, impl CapabilityHost>,
+        allow_suspension: bool,
+    ) -> Result<FrameOutcome, VmError> {
         *context.frames = context
             .frames
             .checked_add(1)
@@ -1365,26 +1806,29 @@ impl VerifiedProgram {
             *context.frames -= 1;
             return Err(VmError::CallDepthExceeded);
         }
-        let result = self.run_frame(id, arguments, context);
+        let result = self.run_frame_outcome(id, arguments, context, allow_suspension);
         *context.frames -= 1;
         result
     }
 
-    fn run_frame(
+    fn run_frame_outcome(
         &self,
         id: FunctionId,
         arguments: &[Value],
         context: &mut ExecutionContext<'_, impl CapabilityHost>,
-    ) -> Result<Option<Value>, VmError> {
+        allow_suspension: bool,
+    ) -> Result<FrameOutcome, VmError> {
         let function = self
             .functions
             .get(&id)
             .ok_or(VmError::UnknownFunction(id))?;
         let registers = self.make_registers(id, arguments, function)?;
-        match self.run_frame_from(id, 0, registers, false, 0, context)? {
-            FrameOutcome::Complete(value) => Ok(value),
-            FrameOutcome::Pending(_) => Err(VmError::UnsupportedAsyncCall),
-        }
+        let request_id = if allow_suspension {
+            self.next_spawn_request_id.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        self.run_frame_from(id, 0, registers, allow_suspension, request_id, context)
     }
 
     fn run_frame_from(
@@ -1646,11 +2090,43 @@ impl VerifiedProgram {
                     args,
                 } => {
                     let values = self.read_arguments(id, args, function, &registers)?;
-                    let returned = self.run_function(*callee, &values, context)?;
-                    if let (Some(dst), Some(value)) = (dst, returned) {
-                        self.write_register(id, *dst, value, function, &mut registers)?;
-                    } else if dst.is_some() {
-                        return Err(VmError::ReturnTypeMismatch(*callee));
+                    match self.run_function_outcome(*callee, &values, context, allow_suspension)? {
+                        FrameOutcome::Complete(returned) => {
+                            if let (Some(dst), Some(value)) = (dst, returned) {
+                                self.write_register(id, *dst, value, function, &mut registers)?;
+                            } else if dst.is_some() {
+                                return Err(VmError::ReturnTypeMismatch(*callee));
+                            }
+                        }
+                        FrameOutcome::Pending(mut frame) => {
+                            // ABI 8: suspend the caller below the callee
+                            // frame; resume delivers the callee's return
+                            // value into `dst` (see `resume_async`).
+                            let resume_pc = pc
+                                .checked_add(1)
+                                .ok_or(VmError::InvalidProgramCounter { function: id, pc })?;
+                            let result_type = match dst {
+                                Some(register) => Some(
+                                    function
+                                        .registers
+                                        .get(register.0 as usize)
+                                        .ok_or(VmError::RegisterTypeMismatch {
+                                            function: id,
+                                            register: *register,
+                                        })?
+                                        .clone(),
+                                ),
+                                None => None,
+                            };
+                            frame.callers.push(CallerFrame {
+                                function: id,
+                                registers,
+                                resume_pc,
+                                result_dst: *dst,
+                                result_type,
+                            });
+                            return Ok(FrameOutcome::Pending(frame));
+                        }
                     }
                 }
                 Instruction::CallHost {
@@ -1727,6 +2203,7 @@ impl VerifiedProgram {
                         .checked_add(1)
                         .ok_or(VmError::InvalidProgramCounter { function: id, pc })?;
                     let frame = SuspendedFrame {
+                        function: id,
                         resume_pc,
                         registers,
                         result_dst: *dst,
@@ -1735,6 +2212,7 @@ impl VerifiedProgram {
                         suspension_id: *suspension_id,
                         request_id,
                         arguments: values,
+                        callers: Vec::new(),
                     };
                     self.check_suspended_frame(function, &frame)?;
                     return Ok(FrameOutcome::Pending(frame));
@@ -1893,6 +2371,128 @@ impl VerifiedProgram {
                         }
                     };
                     self.write_register(id, *dst, payload, function, &mut registers)?;
+                }
+                Instruction::MakeRange {
+                    dst,
+                    start,
+                    end,
+                    step,
+                    inclusive,
+                } => {
+                    let start_value = self
+                        .read_register(id, *start, function, &registers)?
+                        .clone();
+                    let end_value = self.read_register(id, *end, function, &registers)?.clone();
+                    let step_value = match step {
+                        Some(step) => {
+                            Some(self.read_register(id, *step, function, &registers)?.clone())
+                        }
+                        None => None,
+                    };
+                    let items = make_range_values(start_value, end_value, step_value, *inclusive)?;
+                    self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
+                }
+                Instruction::MakeSet { dst, items } => {
+                    let mut values: Vec<Value> = Vec::with_capacity(items.len());
+                    for item in items {
+                        let value = self.read_register(id, *item, function, &registers)?.clone();
+                        if !values.contains(&value) {
+                            values.push(value);
+                        }
+                    }
+                    self.write_register(id, *dst, Value::List(values), function, &mut registers)?;
+                }
+                Instruction::MakeMap { dst, pairs } => {
+                    let mut entries: Vec<Value> = Vec::with_capacity(pairs.len());
+                    for pair in pairs {
+                        let value = self.read_register(id, *pair, function, &registers)?.clone();
+                        let Value::Record { fields, .. } = &value else {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *pair,
+                            });
+                        };
+                        if fields.len() != 2 {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *pair,
+                            });
+                        }
+                        if let Some(existing) = entries.iter_mut().find(|existing| {
+                            matches!(existing, Value::Record{fields: f, ..} if f[0] == fields[0])
+                        }) {
+                            *existing = value;
+                        } else {
+                            entries.push(value);
+                        }
+                    }
+                    self.write_register(id, *dst, Value::List(entries), function, &mut registers)?;
+                }
+                Instruction::MapGet { dst, map, key } => {
+                    let key_value = self.read_register(id, *key, function, &registers)?.clone();
+                    let found = match self.read_register(id, *map, function, &registers)? {
+                        Value::List(pairs) => pairs.iter().find_map(|pair| match pair {
+                            Value::Record { fields, .. }
+                                if fields.len() == 2 && fields[0] == key_value =>
+                            {
+                                Some(fields[1].clone())
+                            }
+                            _ => None,
+                        }),
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *map,
+                            });
+                        }
+                    };
+                    let value = found.ok_or(VmError::IndexOutOfBounds)?;
+                    self.write_register(id, *dst, value, function, &mut registers)?;
+                }
+                Instruction::SpawnTask {
+                    dst,
+                    function: callee,
+                    args,
+                } => {
+                    let values = self.read_arguments(id, args, function, &registers)?;
+                    let handle = self.allocate_spawn_handle();
+                    match self.run_function_outcome(*callee, &values, context, true)? {
+                        FrameOutcome::Complete(_) => {}
+                        FrameOutcome::Pending(frame) => {
+                            let frame_function = self
+                                .functions
+                                .get(&frame.function)
+                                .ok_or(VmError::UnknownFunction(frame.function))?;
+                            self.check_suspended_frame(frame_function, &frame)?;
+                            if frame.request_id.checked_add(1).is_none() {
+                                return Err(VmError::RequestIdExhausted);
+                            }
+                            context.spawned.push(PendingSpawn { handle, frame });
+                        }
+                    }
+                    if let Some(dst) = dst {
+                        self.write_register(
+                            id,
+                            *dst,
+                            Value::I64(i64::try_from(handle).unwrap_or(i64::MAX)),
+                            function,
+                            &mut registers,
+                        )?;
+                    }
+                }
+                Instruction::CancelTask { src } => {
+                    let token = match self.read_register(id, *src, function, &registers)? {
+                        Value::I64(value) => *value,
+                        _ => {
+                            return Err(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *src,
+                            });
+                        }
+                    };
+                    if token > 0 {
+                        context.cancelled.push(token as u64);
+                    }
                 }
             }
             pc = pc
@@ -2063,6 +2663,99 @@ fn descriptor_register_type(
         TypeKind::Optional(inner) => Some(RegisterType::Optional(Box::new(
             descriptor_register_type(*inner, types, depth + 1)?,
         ))),
+        // ABI 8 representations mirror the program validator.
+        TypeKind::TaskHandle => Some(RegisterType::I64),
+        TypeKind::Set(element) => Some(RegisterType::List(Box::new(descriptor_register_type(
+            *element,
+            types,
+            depth + 1,
+        )?))),
+        TypeKind::Map { pair, .. } => {
+            Some(RegisterType::List(Box::new(RegisterType::ValueType(*pair))))
+        }
+    }
+}
+
+/// Materialize a bounded integer range (ABI 8 `MakeRange`). At most
+/// 100,000 elements, matching the FastList count bound.
+fn make_range_values(
+    start: Value,
+    end: Value,
+    step: Option<Value>,
+    inclusive: bool,
+) -> Result<Vec<Value>, VmError> {
+    const MAX_RANGE_ITEMS: usize = 100_000;
+    match (start, end, step) {
+        (Value::I32(start), Value::I32(end), step) => {
+            let step = match step {
+                Some(Value::I32(step)) => step,
+                Some(_) => return Err(VmError::InvalidProgram("range step type".into())),
+                // Oracle default: step toward the end bound.
+                None if start <= end => 1,
+                None => -1,
+            };
+            if step == 0 {
+                return Err(VmError::InvalidProgram(
+                    "range step must be non-zero".into(),
+                ));
+            }
+            let mut items = Vec::new();
+            let mut current = i64::from(start);
+            let end = i64::from(end);
+            loop {
+                let inside = if step > 0 {
+                    current < end || (inclusive && current == end)
+                } else {
+                    current > end || (inclusive && current == end)
+                };
+                if !inside {
+                    break;
+                }
+                if items.len() >= MAX_RANGE_ITEMS {
+                    return Err(VmError::ValueLimitExceeded);
+                }
+                items.push(Value::I32(current as i32));
+                current = current
+                    .checked_add(i64::from(step))
+                    .ok_or(VmError::IntegerOverflow)?;
+            }
+            Ok(items)
+        }
+        (Value::I64(start), Value::I64(end), step) => {
+            let step = match step {
+                Some(Value::I64(step)) => step,
+                Some(_) => return Err(VmError::InvalidProgram("range step type".into())),
+                // Oracle default: step toward the end bound.
+                None if start <= end => 1,
+                None => -1,
+            };
+            if step == 0 {
+                return Err(VmError::InvalidProgram(
+                    "range step must be non-zero".into(),
+                ));
+            }
+            let mut items = Vec::new();
+            let mut current = start;
+            loop {
+                let inside = if step > 0 {
+                    current < end || (inclusive && current == end)
+                } else {
+                    current > end || (inclusive && current == end)
+                };
+                if !inside {
+                    break;
+                }
+                if items.len() >= MAX_RANGE_ITEMS {
+                    return Err(VmError::ValueLimitExceeded);
+                }
+                items.push(Value::I64(current));
+                current = current.checked_add(step).ok_or(VmError::IntegerOverflow)?;
+            }
+            Ok(items)
+        }
+        _ => Err(VmError::InvalidProgram(
+            "range bounds must share I32/I64 type".into(),
+        )),
     }
 }
 
@@ -2197,6 +2890,55 @@ fn verify_aggregate_instruction(
             let expected =
                 descriptor_register_type(payload_type, types, 0).ok_or_else(|| mismatch(*dst))?;
             if register_type(*dst)? != expected {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::MakeMap { dst, pairs } => {
+            let RegisterType::List(element) = register_type(*dst)? else {
+                return Err(mismatch(*dst));
+            };
+            let RegisterType::ValueType(pair_id) = *element else {
+                return Err(mismatch(*dst));
+            };
+            let Some(TypeKind::Record(declared)) = types.get(&pair_id) else {
+                return Err(mismatch(*dst));
+            };
+            if declared.len() != 2 {
+                return Err(VmError::InvalidProgram(format!(
+                    "function {:?} map pair must declare key and value fields",
+                    function.id
+                )));
+            }
+            for pair in pairs {
+                if register_type(*pair)? != RegisterType::ValueType(pair_id) {
+                    return Err(mismatch(*pair));
+                }
+            }
+        }
+        Instruction::MapGet { dst, map, key } => {
+            let RegisterType::List(element) = register_type(*map)? else {
+                return Err(mismatch(*map));
+            };
+            let RegisterType::ValueType(pair_id) = *element else {
+                return Err(mismatch(*map));
+            };
+            let Some(TypeKind::Record(declared)) = types.get(&pair_id) else {
+                return Err(mismatch(*map));
+            };
+            if declared.len() != 2 {
+                return Err(VmError::InvalidProgram(format!(
+                    "function {:?} map pair must declare key and value fields",
+                    function.id
+                )));
+            }
+            let key_expected = descriptor_register_type(declared[0].type_id, types, 0)
+                .ok_or_else(|| mismatch(*key))?;
+            if register_type(*key)? != key_expected {
+                return Err(mismatch(*key));
+            }
+            let value_expected = descriptor_register_type(declared[1].type_id, types, 0)
+                .ok_or_else(|| mismatch(*dst))?;
+            if register_type(*dst)? != value_expected {
                 return Err(mismatch(*dst));
             }
         }
@@ -2374,7 +3116,18 @@ fn read_registers(instruction: &Instruction) -> Vec<Register> {
         Instruction::MakeEnum { payload, .. } => payload.iter().copied().collect(),
         Instruction::GetEnumVariant { source, .. } => vec![*source],
         Instruction::GetEnumPayload { source, .. } => vec![*source],
-        Instruction::MakeList { items, .. } => items.clone(),
+        Instruction::MakeList { items, .. } | Instruction::MakeSet { items, .. } => items.clone(),
+        Instruction::MakeMap { pairs, .. } => pairs.clone(),
+        Instruction::MakeRange {
+            start, end, step, ..
+        } => {
+            let mut reads = vec![*start, *end];
+            reads.extend(step.iter().copied());
+            reads
+        }
+        Instruction::SpawnTask { args, .. } => args.clone(),
+        Instruction::CancelTask { src } => vec![*src],
+        Instruction::MapGet { map, key, .. } => vec![*map, *key],
         Instruction::ListLen { list, .. } => vec![*list],
         Instruction::ListGet { list, index, .. } => vec![*list, *index],
         Instruction::Return { value } => value.iter().copied().collect(),
@@ -2413,11 +3166,17 @@ fn written_registers(instruction: &Instruction) -> Vec<Register> {
         | Instruction::GetEnumVariant { dst, .. }
         | Instruction::GetEnumPayload { dst, .. }
         | Instruction::MakeList { dst, .. }
+        | Instruction::MakeSet { dst, .. }
+        | Instruction::MakeMap { dst, .. }
+        | Instruction::MakeRange { dst, .. }
+        | Instruction::MapGet { dst, .. }
         | Instruction::ListLen { dst, .. }
         | Instruction::ListGet { dst, .. } => vec![*dst],
         Instruction::Call { dst, .. }
         | Instruction::CallHost { dst, .. }
-        | Instruction::CallHostAsync { dst, .. } => dst.iter().copied().collect(),
+        | Instruction::CallHostAsync { dst, .. }
+        | Instruction::SpawnTask { dst, .. } => dst.iter().copied().collect(),
+        Instruction::CancelTask { .. } => vec![],
         Instruction::StoreState { .. }
         | Instruction::Jump { .. }
         | Instruction::JumpIf { .. }
@@ -3131,7 +3890,7 @@ mod tests {
     }
 
     #[test]
-    fn verifier_rejects_sync_calls_into_async_entries_and_async_value_returns() {
+    fn verifier_gates_async_callers_to_start_async_and_rejects_uncalled_value_returns() {
         let async_entry = FunctionBody {
             id: FunctionId(1),
             registers: vec![RegisterType::I32, RegisterType::I64],
@@ -3157,11 +3916,22 @@ mod tests {
                 Instruction::Return { value: None },
             ],
         };
+        // ABI 8: a caller of an async entry becomes async-capable
+        // transitively, so verification accepts it — but synchronous
+        // `execute` refuses it (only `start_async` may run it), which
+        // is where the old blanket rejection now precisely lives.
+        let vm = VerifiedProgram::verify(
+            async_program(vec![async_entry.clone(), sync_caller.clone()], vec![]),
+            VmLimits::default(),
+        )
+        .expect("transitively async caller verifies");
+        assert_eq!(vm.async_entry_kind(FunctionId(3)), Some(true));
+        let mut state = VmState::new();
+        let mut host = AsyncRegistryHost {
+            sync_invocations: 0,
+        };
         assert!(matches!(
-            VerifiedProgram::verify(
-                async_program(vec![async_entry.clone(), sync_caller], vec![]),
-                VmLimits::default()
-            ),
+            vm.execute(FunctionId(3), &[Value::I32(5)], &mut state, &mut host),
             Err(VmError::UnsupportedAsyncCall)
         ));
 

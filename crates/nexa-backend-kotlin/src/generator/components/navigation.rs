@@ -756,6 +756,33 @@ pub(crate) fn render_screen_functions(
         for state in &screen.states {
             render_screen_state(state, &route_state, depth + 1, out);
         }
+        if features.for_ota {
+            let screen_export_slots: Vec<(nexa_ir::State, u32)> = screen
+                .states
+                .iter()
+                .filter(|state| crate::generator::aot_exportable_state(state))
+                .map(|state| {
+                    (
+                        state.clone(),
+                        crate::generator::aot_stable_u32(&format!(
+                            "{}::screen-state::{}::{}",
+                            module.app_name, screen.name, state.name
+                        )),
+                    )
+                })
+                .collect();
+            crate::generator::render_aot_state_registration(
+                out,
+                &"    ".repeat(depth + 1),
+                &format!("screen:{}", screen.name),
+                &module.app_name,
+                crate::generator::aot_stable_u32(&format!(
+                    "{}::owner::screen::{}",
+                    module.app_name, screen.name
+                )),
+                &screen_export_slots,
+            );
+        }
         let mut animated_targets = crate::generator::state::animated_state_targets(&screen.body);
         for actions in [
             screen.on_appear.as_deref(),

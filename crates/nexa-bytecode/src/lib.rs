@@ -485,6 +485,61 @@ pub enum Instruction {
         lhs: Register,
         rhs: Register,
     },
+    /// ABI 8 (opcode 40): materialize `start..end` (or `start..=end` when
+    /// `inclusive`) stepping by `step` (default 1) into a List<I32> or
+    /// List<I64> register. Ranges are the only list producer whose length
+    /// is not known at compile time; the VM bounds the count (100,000).
+    MakeRange {
+        dst: Register,
+        start: Register,
+        end: Register,
+        step: Option<Register>,
+        inclusive: bool,
+    },
+    /// ABI 8 (opcode 41): build a deduplicated list (set semantics:
+    /// first occurrence wins, declaration order preserved) from `items`.
+    /// The destination register is a `List` naming the item register type,
+    /// exactly like `MakeList`; Set<T> source types register as lists of
+    /// their element type and carry set semantics through this opcode.
+    MakeSet {
+        dst: Register,
+        items: Vec<Register>,
+    },
+    /// ABI 8 (opcode 42): build a map value (a list of pair records, see
+    /// `RegisterType` list-of-record representation) from `pairs`
+    /// registers, each a record whose field 0 is the key and field 1 the
+    /// value. Duplicate keys keep the first position with the last value.
+    MakeMap {
+        dst: Register,
+        pairs: Vec<Register>,
+    },
+    /// ABI 8 (opcode 43): spawn `function` as an independent task with the
+    /// given argument registers and write its task-handle token (an I64
+    /// register value; 0 is reserved for "no task") to `dst` when present.
+    /// The child runs until its first suspension; the VM retains the
+    /// continuation in its spawn registry keyed by the token so hosts can
+    /// drive it with `resume_spawned`. Programs using this opcode set
+    /// `minimum_runtime_abi=8`.
+    SpawnTask {
+        dst: Option<Register>,
+        function: FunctionId,
+        args: Vec<Register>,
+    },
+    /// ABI 8 (opcode 44): cancel the spawned task whose handle token is in
+    /// `src` (an I64 register). Unknown or completed handles are a no-op.
+    /// Cancellation is applied when the enclosing execution commits, like
+    /// state writes.
+    CancelTask {
+        src: Register,
+    },
+    /// ABI 8 (opcode 45): read `map[key]` where `map` is a list of pair
+    /// records (field 0 key, field 1 value) built by `MakeMap`. Fails the
+    /// execution when the key is absent.
+    MapGet {
+        dst: Register,
+        map: Register,
+        key: Register,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -785,6 +840,102 @@ impl FunctionBody {
                         RegisterType::ValueType(_)
                     ) {
                         return Err(ValidationError::RegisterTypeMismatch(*source));
+                    }
+                }
+                Instruction::MakeRange {
+                    dst,
+                    start,
+                    end,
+                    step,
+                    ..
+                } => {
+                    check(*dst)?;
+                    check(*start)?;
+                    check(*end)?;
+                    if let Some(step) = step {
+                        check(*step)?;
+                    }
+                    let valid = match &self.registers[dst.0 as usize] {
+                        RegisterType::List(element)
+                            if matches!(**element, RegisterType::I32 | RegisterType::I64) =>
+                        {
+                            self.registers[start.0 as usize] == **element
+                                && self.registers[end.0 as usize] == **element
+                                && step
+                                    .is_none_or(|step| self.registers[step.0 as usize] == **element)
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::MakeSet { dst, items } => {
+                    check(*dst)?;
+                    if items.len() > u16::MAX as usize {
+                        return Err(ValidationError::ArgumentCountTooLarge(items.len()));
+                    }
+                    for item in items {
+                        check(*item)?;
+                    }
+                    let RegisterType::List(element) = &self.registers[dst.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    };
+                    if items
+                        .iter()
+                        .any(|item| &self.registers[item.0 as usize] != element.as_ref())
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::MakeMap { dst, pairs } => {
+                    check(*dst)?;
+                    if pairs.len() > u16::MAX as usize {
+                        return Err(ValidationError::ArgumentCountTooLarge(pairs.len()));
+                    }
+                    for pair in pairs {
+                        check(*pair)?;
+                    }
+                    let RegisterType::List(element) = &self.registers[dst.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    };
+                    if !matches!(**element, RegisterType::ValueType(_))
+                        || pairs
+                            .iter()
+                            .any(|pair| &self.registers[pair.0 as usize] != element.as_ref())
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::SpawnTask { dst, args, .. } => {
+                    if args.len() > u16::MAX as usize {
+                        return Err(ValidationError::ArgumentCountTooLarge(args.len()));
+                    }
+                    if let Some(dst) = dst {
+                        check(*dst)?;
+                        if self.registers[dst.0 as usize] != RegisterType::I64 {
+                            return Err(ValidationError::RegisterTypeMismatch(*dst));
+                        }
+                    }
+                    for arg in args {
+                        check(*arg)?;
+                    }
+                }
+                Instruction::CancelTask { src } => {
+                    check(*src)?;
+                    if self.registers[src.0 as usize] != RegisterType::I64 {
+                        return Err(ValidationError::RegisterTypeMismatch(*src));
+                    }
+                }
+                Instruction::MapGet { dst, map, key } => {
+                    check(*dst)?;
+                    check(*map)?;
+                    check(*key)?;
+                    let RegisterType::List(element) = &self.registers[map.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*map));
+                    };
+                    if !matches!(**element, RegisterType::ValueType(_)) {
+                        return Err(ValidationError::RegisterTypeMismatch(*map));
                     }
                 }
             }

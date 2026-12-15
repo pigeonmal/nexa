@@ -642,10 +642,11 @@ off-main at install/startup and exposed per selected artifact; a malformed
 candidate catalog rejects before activation and leaves the last-known-good
 set untouched.
 Legacy Dev IR remains the explicit fallback for programs outside the
-portable subset (named blockers: collection-backed FastList/ForEach wire,
-scalar selection scopes, task handles, Set/Map/range, plugin native calls and
-adapters, per-instance lifecycle, screen params, dynamic styles, async
-non-Void helpers); every fallback carries a visible diagnostic — silent
+portable subset (named blockers after ABI 8: FastList sections native
+rendering, plugin manifest-ABI/adapters/generic codecs/`ComponentRef`,
+row-action captures, screen returns, throwing bodies,
+transforms/closures/`keys()`/`values()`, triples, optional indexing,
+classes, non-literal dynamic colors, async helper classification edges); every fallback carries a visible diagnostic — silent
 downgrade is a defect. Removal of the Dev IR runtimes is gated on each
 blocker disappearing from portable lowering. Static localized text resolves through the active artifact's
 strings catalog at render/eval time (`catalog[key] ?? compiledConstant` in

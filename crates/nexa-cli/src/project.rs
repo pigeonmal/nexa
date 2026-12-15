@@ -2917,6 +2917,15 @@ fn generate_android(
             module,
             generation.font_catalog.clone(),
         )
+    } else if generation.ota_baseline.is_some() {
+        // OTA hosts include the portable runtime, so their AOT units carry
+        // the NXAH state exporters (compiled out of pure AOT generation).
+        KotlinBackend.generate_ota_project_units(
+            module,
+            generation.font_catalog.clone(),
+            known_drawables.clone(),
+            plugin_requires_network,
+        )
     } else {
         KotlinBackend.generate_project_units(
             module,

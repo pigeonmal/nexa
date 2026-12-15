@@ -50,10 +50,13 @@ struct PublishedModule {
 
 struct PortableBaseline {
     revision: u64,
-    program: nexa_program::PortableProgram,
+    // Behind `Arc` so a publish can clone the (immutable) baseline inputs
+    // under the lock in O(1) and apply/encode the candidate outside it;
+    // identity (`Arc::ptr_eq`) detects a baseline replaced mid-publish.
+    program: Arc<nexa_program::PortableProgram>,
     encoded: Vec<u8>,
     declarations:
-        std::collections::BTreeMap<nexa_program::DeclarationId, nexa_program::Declaration>,
+        Arc<std::collections::BTreeMap<nexa_program::DeclarationId, nexa_program::Declaration>>,
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +236,76 @@ impl DevServer {
         target: TargetPlatform,
         delta: nexa_program::ProgramDelta,
     ) -> Result<(), String> {
+        // Phase 1 (locked, O(1) clones): validate the audience and capture
+        // the immutable baseline inputs.
+        let (baseline_program, baseline_declarations, base_revision) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+            if !state.modules.contains_key(&target) {
+                return Err(format!("no dev session was started for {target:?}"));
+            }
+            if state
+                .clients
+                .values()
+                .any(|client| client.target == target && !client.program_delta_v1)
+            {
+                return Err(format!(
+                    "cannot publish typed ProgramDelta to {target:?}: a connected client did not negotiate {PROGRAM_DELTA_V1}"
+                ));
+            }
+            if !state
+                .clients
+                .values()
+                .any(|client| client.target == target && client.program_delta_v1)
+            {
+                return Err(format!(
+                    "cannot publish typed ProgramDelta to {target:?}: no connected client negotiated {PROGRAM_DELTA_V1}"
+                ));
+            }
+            let baseline = state.portable_baselines.get(&target).ok_or_else(|| {
+                format!(
+                    "cannot publish typed ProgramDelta to {target:?}: no portable baseline is installed"
+                )
+            })?;
+            (
+                Arc::clone(&baseline.program),
+                Arc::clone(&baseline.declarations),
+                baseline.revision,
+            )
+        };
+        // Phase 2 (unlocked): apply, encode the candidate program, validate
+        // the delta encoding, and pre-encode the broadcast frame. None of
+        // this touches shared state; the inputs are immutable snapshots.
+        delta
+            .check_base(base_revision)
+            .map_err(|error| format!("cannot publish typed ProgramDelta: {error:?}"))?;
+        let candidate = delta
+            .apply_to(&baseline_program, base_revision, &baseline_declarations)
+            .map_err(|error| {
+                format!("cannot apply typed ProgramDelta to retained baseline: {error:?}")
+            })?;
+        let encoded = candidate
+            .program
+            .encode()
+            .map_err(|error| format!("cannot encode typed ProgramDelta candidate: {error}"))?;
+        nexa_dev_protocol::encode_program_frame(&ServerMessage::PortableBaseline {
+            revision: candidate.revision,
+            program: encoded.clone(),
+        })?;
+        delta
+            .encode()
+            .map_err(|error| format!("cannot encode typed ProgramDelta: {error}"))?;
+        let next = delta.next_revision;
+        let update = encode_update(&ServerMessage::ProgramDelta {
+            delta: Box::new(delta),
+        })?;
+        // Phase 3 (locked): commit only if the baseline is still the exact
+        // one prepared against and no legacy client joined meanwhile. A
+        // typed client that disconnected meanwhile simply misses the
+        // broadcast; the retained baseline still advances so a reconnect
+        // receives the current program.
         let mut state = self
             .state
             .lock()
@@ -249,54 +322,24 @@ impl DevServer {
                 "cannot publish typed ProgramDelta to {target:?}: a connected client did not negotiate {PROGRAM_DELTA_V1}"
             ));
         }
-        if !state
-            .clients
-            .values()
-            .any(|client| client.target == target && client.program_delta_v1)
-        {
-            return Err(format!(
-                "cannot publish typed ProgramDelta to {target:?}: no connected client negotiated {PROGRAM_DELTA_V1}"
-            ));
-        }
-        let baseline = state.portable_baselines.get(&target).ok_or_else(|| {
+        let current = state.portable_baselines.get(&target).ok_or_else(|| {
             format!(
                 "cannot publish typed ProgramDelta to {target:?}: no portable baseline is installed"
             )
         })?;
-        delta
-            .check_base(baseline.revision)
-            .map_err(|error| format!("cannot publish typed ProgramDelta: {error:?}"))?;
-        let candidate = delta
-            .apply_to(&baseline.program, baseline.revision, &baseline.declarations)
-            .map_err(|error| {
-                format!("cannot apply typed ProgramDelta to retained baseline: {error:?}")
-            })?;
-        let encoded = candidate
-            .program
-            .encode()
-            .map_err(|error| format!("cannot encode typed ProgramDelta candidate: {error}"))?;
-        nexa_dev_protocol::encode_program_frame(&ServerMessage::PortableBaseline {
-            revision: candidate.revision,
-            program: encoded.clone(),
-        })?;
-        delta
-            .encode()
-            .map_err(|error| format!("cannot encode typed ProgramDelta: {error}"))?;
-        let next = delta.next_revision;
-        broadcast(
-            &mut state,
-            Some(target),
-            ServerMessage::ProgramDelta {
-                delta: Box::new(delta),
-            },
-        )?;
+        if current.revision != base_revision || !Arc::ptr_eq(&current.program, &baseline_program) {
+            return Err(format!(
+                "cannot publish typed ProgramDelta to {target:?}: baseline changed while the delta was being prepared"
+            ));
+        }
+        broadcast_encoded(&mut state, Some(target), update);
         state.portable_baselines.insert(
             target,
             PortableBaseline {
                 revision: next,
-                program: candidate.program,
+                program: Arc::new(candidate.program),
                 encoded,
-                declarations: candidate.declarations,
+                declarations: Arc::new(candidate.declarations),
             },
         );
         Ok(())
@@ -345,9 +388,9 @@ impl DevServer {
             target,
             PortableBaseline {
                 revision,
-                program,
+                program: Arc::new(program),
                 encoded,
-                declarations,
+                declarations: Arc::new(declarations),
             },
         );
         Ok(())
@@ -460,6 +503,176 @@ impl DevServer {
     }
 
     fn publish_module_inner(
+        &self,
+        target: TargetPlatform,
+        module: Arc<DevProgram>,
+        reload_timing: Option<ReloadTiming>,
+    ) -> Result<(), String> {
+        if module.protocol_version != nexa_dev_ir::DEV_IR_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported Dev IR format {}; this server supports {}",
+                module.protocol_version,
+                nexa_dev_ir::DEV_IR_FORMAT_VERSION
+            ));
+        }
+        // Optimistic path: capture the previous module under the lock, then
+        // diff + encode outside it (both are pure functions of immutable
+        // inputs). The commit re-verifies that the previous module is still
+        // current and no ProgramDeltaV1 client appeared; on any mismatch
+        // the locked implementation below replays the publish from scratch.
+        let (previous, previous_full_frame_len) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+            if !state.modules.contains_key(&target) {
+                return Err(format!("no dev session was started for {target:?}"));
+            }
+            if state
+                .clients
+                .values()
+                .any(|client| client.target == target && client.program_delta_v1)
+            {
+                return Err(format!(
+                    "cannot publish Dev IR to {target:?} while ProgramDeltaV1 clients are connected"
+                ));
+            }
+            let has_client = state.clients.values().any(|client| client.target == target);
+            if !has_client {
+                // No encode needed on this path; publish inline.
+                state.portable_baselines.remove(&target);
+                state.modules.insert(
+                    target,
+                    PublishedModule {
+                        module,
+                        full_frame_len: None,
+                    },
+                );
+                state.diagnostics.remove(&target);
+                return Ok(());
+            }
+            let previous = state
+                .modules
+                .get(&target)
+                .map(|published| Arc::clone(&published.module));
+            let previous_full_frame_len = state
+                .modules
+                .get(&target)
+                .and_then(|published| published.full_frame_len);
+            (previous, previous_full_frame_len)
+        };
+        let Some(previous) = previous else {
+            return self.publish_module_locked(target, module, reload_timing);
+        };
+        let delta = nexa_dev_ir::diff(&previous, &module);
+        let is_empty_delta = delta.as_ref().is_some_and(|delta| {
+            delta.replacements.is_empty()
+                && delta.removals.is_empty()
+                && delta.orderings.is_empty()
+                && delta.module_updates.is_empty()
+                && delta.function_bodies.is_empty()
+                && delta.resource_replacements.is_empty()
+                && delta.resource_removals.is_empty()
+                && delta.identities.is_none()
+        });
+        let revision = module.revision.clone();
+        // Pre-encode everything the commit needs, outside the lock.
+        let prepared = if is_empty_delta {
+            None
+        } else {
+            let delta_message = delta
+                .map(|delta| {
+                    encode_update(&ServerMessage::Delta {
+                        delta: Box::new(delta),
+                    })
+                })
+                .transpose()?;
+            let delta_is_clearly_smaller = delta_message.as_ref().is_some_and(|delta| {
+                previous_full_frame_len.is_some_and(|full_len| delta.frame.len() < full_len / 2)
+            });
+            let (update, full_frame_len) = if delta_is_clearly_smaller {
+                (
+                    delta_message.ok_or_else(|| "missing encoded Nexa dev delta".to_owned())?,
+                    previous_full_frame_len,
+                )
+            } else {
+                let full_update = encode_snapshot(&module)?;
+                let full_frame_len = full_update.frame.len();
+                (full_update, Some(full_frame_len))
+            };
+            let reload_update = encode_update(&ServerMessage::Reload {
+                revision: revision.clone(),
+            })?;
+            Some((update, full_frame_len, reload_update))
+        };
+        let empty_diagnostics_update = if is_empty_delta {
+            Some(encode_update(&ServerMessage::Diagnostics {
+                diagnostics: Vec::new(),
+            })?)
+        } else {
+            None
+        };
+        // Commit under the lock, guarded by identity checks.
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Nexa dev server state is unavailable".to_owned())?;
+        let still_current = state
+            .modules
+            .get(&target)
+            .is_some_and(|published| Arc::ptr_eq(&published.module, &previous))
+            && !state
+                .clients
+                .values()
+                .any(|client| client.target == target && client.program_delta_v1);
+        if !still_current {
+            drop(state);
+            return self.publish_module_locked(target, module, reload_timing);
+        }
+        // A Dev IR publication advances a separate revision stream. Drop any
+        // portable baseline so a later typed client cannot attach to stale
+        // bytecode after the source watcher has published newer IR.
+        state.portable_baselines.remove(&target);
+        if is_empty_delta {
+            if state.diagnostics.remove(&target).is_some() {
+                broadcast_encoded(
+                    &mut state,
+                    Some(target),
+                    empty_diagnostics_update.expect("empty-delta diagnostics pre-encoded"),
+                );
+            }
+            return Ok(());
+        }
+        let (update, full_frame_len, reload_update) =
+            prepared.expect("non-empty delta prepared above");
+        if let Some(reload_timing) = reload_timing {
+            let key = (target, revision.clone());
+            if !state.reload_timings.contains_key(&key) {
+                state.reload_timing_order.push_back(key.clone());
+            }
+            state.reload_timings.insert(key, reload_timing);
+            if state.reload_timing_order.len() > 128
+                && let Some(expired) = state.reload_timing_order.pop_front()
+            {
+                state.reload_timings.remove(&expired);
+            }
+        }
+        state.modules.insert(
+            target,
+            PublishedModule {
+                module,
+                full_frame_len,
+            },
+        );
+        state.diagnostics.remove(&target);
+        broadcast_encoded(&mut state, Some(target), update);
+        broadcast_encoded(&mut state, Some(target), reload_update);
+        Ok(())
+    }
+
+    /// Locked Dev IR publish. Fallback for the optimistic path when shared
+    /// state changed mid-preparation; semantically identical.
+    fn publish_module_locked(
         &self,
         target: TargetPlatform,
         module: Arc<DevProgram>,

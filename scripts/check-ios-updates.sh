@@ -116,6 +116,7 @@ portable_sources=(
   runtime/ios/bindings/NexaPortableBindingStore.swift
   runtime/ios/portable/NexaPortableProgramDecoder.swift
   runtime/ios/portable/NexaPortableNode.swift
+  runtime/ios/portable/NexaAotStateHandoff.swift
   runtime/ios/portable/NexaPortableContentCatalogs.swift
   runtime/ios/portable/NexaPortableNodeHost.swift
   runtime/ios/portable/NexaPortableRuntimeSession.swift
@@ -185,7 +186,6 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   runtime/ios/updates/NexaOTAResourceInstaller.swift \
   runtime/ios/updates/NexaOTAHostBootstrap.swift \
   "${portable_sources[@]}" \
-  runtime/ios/portable/NexaAotStateHandoff.swift \
   runtime/ios/updates/tests/NexaLiveHandoffHarness.swift \
   -o "$scratch/nexa-live-handoff-harness"
 "$scratch/nexa-live-handoff-harness"
@@ -230,7 +230,6 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   runtime/ios/updates/NexaOTAResourceInstaller.swift \
   runtime/ios/updates/NexaOTAHostBootstrap.swift \
   "${portable_sources[@]}" \
-  runtime/ios/portable/NexaAotStateHandoff.swift \
   runtime/ios/updates/tests/NexaOTALiveHandoffHarness.swift \
   -o "$scratch/nexa-ota-live-handoff-harness"
 "$scratch/nexa-ota-live-handoff-harness" \
@@ -254,7 +253,6 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   runtime/ios/updates/NexaOTAResourceInstaller.swift \
   runtime/ios/updates/NexaOTAHostBootstrap.swift \
   "${portable_sources[@]}" \
-  runtime/ios/portable/NexaAotStateHandoff.swift \
   runtime/ios/updates/tests/NexaOTAPhase7ClosureHarness.swift \
   -o "$scratch/nexa-ota-phase7-closure-harness"
 "$scratch/nexa-ota-phase7-closure-harness" \

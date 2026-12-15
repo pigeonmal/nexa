@@ -927,18 +927,19 @@ mod portable_watcher_tests {
         compiler.pending_portable.insert(TARGET, Ok(first_portable));
         compiler.install_initial_portable_baselines(&server);
 
-        // Screen-local state now lowers portably; a range loop still fails
-        // closed (ranges have no portable register type), so it exercises
-        // the same Dev IR fallback path.
+        // Screen-local state and range loops now lower portably; a
+        // collection transform still fails closed (no portable closure
+        // invocation opcodes), so it exercises the same Dev IR fallback
+        // path.
         let unsupported = compilation(
-            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { for i in 1..4 { count = count + i } } } }",
+            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { let doubled: Array<Int32> = [1, 2, 3].map { value -> value * 2 } count = doubled[0] } } }",
         );
         let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
-            .expect_err("range loops are outside the portable subset")
+            .expect_err("collection transforms are outside the portable subset")
             .to_string();
         assert!(
-            portable_error.contains("range"),
-            "expected the range blocker, got: {portable_error}"
+            portable_error.contains("collection transform"),
+            "expected the collection-transform blocker, got: {portable_error}"
         );
         let dev_program = Arc::new(nexa_dev_ir::lower(&unsupported.module, "dev-1"));
         compiler

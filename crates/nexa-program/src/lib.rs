@@ -144,6 +144,23 @@ pub enum TypeKind {
     List(u32),
     Record(Vec<TypeField>),
     Enum(Vec<EnumVariant>),
+    /// ABI 8 (wire tag 11): a native task-cancellation handle. Values ride
+    /// in I64 registers as VM-issued spawn tokens (0 = no task); the
+    /// descriptor exists so state fingerprints distinguish handle slots
+    /// from plain Int64 slots.
+    TaskHandle,
+    /// ABI 8 (wire tag 12): a set of the element descriptor. Values ride
+    /// in List registers (deduplicated by `MakeSet`).
+    Set(u32),
+    /// ABI 8 (wire tag 13): a map from `key` to `value` descriptors.
+    /// Values ride in List<ValueType(pair)> registers: a list of pair
+    /// records (fields `key`, `value`) built by `MakeMap`; `pair` names
+    /// that synthetic record descriptor.
+    Map {
+        key: u32,
+        value: u32,
+        pair: u32,
+    },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeField {
@@ -220,6 +237,83 @@ pub enum TypedNodeValue {
         path: Vec<ExtractionStep>,
         fallback: Option<u32>,
     },
+    /// ABI 8 (wire tag 8): one runtime-evaluated style field carried as a
+    /// trailing argument of a styled render node, after the optional
+    /// static `Constant::Style` argument. `field` codes follow
+    /// `STYLE_FIELD_*` constants below; `value` is the nested scalar
+    /// render value (constant/binding/extraction) the host substitutes
+    /// into that style field on every render. Static-field programs are
+    /// byte-identical to ABI 7 (no tag 8 values are emitted).
+    StyleField {
+        field: u8,
+        value: Box<TypedNodeValue>,
+    },
+}
+
+/// ABI 8 dynamic style-field codes carried by
+/// [`TypedNodeValue::StyleField`]. Numeric fields accept I32/I64/F64
+/// binding values; color fields accept String binding values containing a
+/// hex color or theme-token name; Bool fields accept Bool bindings.
+pub mod style_fields {
+    pub const WIDTH: u8 = 1;
+    pub const HEIGHT: u8 = 2;
+    pub const MIN_WIDTH: u8 = 3;
+    pub const MAX_WIDTH: u8 = 4;
+    pub const MIN_HEIGHT: u8 = 5;
+    pub const MAX_HEIGHT: u8 = 6;
+    pub const BACKGROUND: u8 = 7;
+    pub const BORDER_COLOR: u8 = 8;
+    pub const BORDER_WIDTH: u8 = 9;
+    pub const CORNER_RADIUS: u8 = 10;
+    pub const CORNER_RADIUS_BOTTOM: u8 = 11;
+    pub const OPACITY: u8 = 12;
+    pub const FONT_SIZE: u8 = 13;
+    pub const LINE_HEIGHT: u8 = 14;
+    pub const LETTER_SPACING: u8 = 15;
+    pub const TEXT_COLOR: u8 = 16;
+    pub const TINT: u8 = 17;
+    pub const Z_INDEX: u8 = 18;
+    pub const LINE_LIMIT: u8 = 19;
+    pub const SCALE: u8 = 20;
+    pub const SCALE_Y: u8 = 21;
+    pub const OFFSET_Y: u8 = 22;
+    pub const ROTATION: u8 = 23;
+    pub const BLUR: u8 = 24;
+    pub const PADDING_TOP: u8 = 25;
+    pub const PADDING_BOTTOM: u8 = 26;
+    pub const PADDING_LEADING: u8 = 27;
+    pub const PADDING_TRAILING: u8 = 28;
+    pub const MARGIN_TOP: u8 = 29;
+    pub const MARGIN_BOTTOM: u8 = 30;
+    pub const MARGIN_LEADING: u8 = 31;
+    pub const MARGIN_TRAILING: u8 = 32;
+    pub const ITALIC: u8 = 33;
+    pub const UNDERLINE: u8 = 34;
+    pub const STRIKETHROUGH: u8 = 35;
+    /// Layout gap override (trailing argument of a Layout node).
+    pub const GAP: u8 = 40;
+    /// Glass effect tint color (String binding); presence also sets the
+    /// static `glass` flag consumption on hosts that support it.
+    pub const GLASS_TINT: u8 = 41;
+    /// Animation/marquee/reveal/number-flow specifications ride as
+    /// String constants in the nested value (pinned textual encodings
+    /// documented at the compiler lowering sites); hosts parse them into
+    /// native animation parameters.
+    pub const ANIMATION: u8 = 50;
+    pub const MARQUEE: u8 = 51;
+    pub const TEXT_REVEAL: u8 = 52;
+    pub const NUMBER_FLOW: u8 = 53;
+    /// Marquee `playing` Bool binding (constants ride in code 51).
+    pub const MARQUEE_PLAYING: u8 = 54;
+    /// Text-reveal runtime state bindings (constants ride in code 52):
+    /// active flag, playing flag, enabled flag, segments, position,
+    /// seek revision.
+    pub const REVEAL_ACTIVE: u8 = 55;
+    pub const REVEAL_PLAYING: u8 = 56;
+    pub const REVEAL_ENABLED: u8 = 57;
+    pub const REVEAL_SEGMENTS: u8 = 58;
+    pub const REVEAL_POSITION: u8 = 59;
+    pub const REVEAL_SEEK_REVISION: u8 = 60;
 }
 
 /// Which state instance an extraction binding resolves against.
@@ -232,6 +326,20 @@ pub enum BindingMode {
     /// (`collection_item_key = I64(row_index)`), falling back to canonical
     /// when no item-keyed entry exists.
     RowIndex = 1,
+    /// ABI 8: the element at the enclosing collection row index of the
+    /// base list value (FastList `items:` / ForEach rows). The host takes
+    /// `base[row_index]` first, then applies `path`. Requires ABI 8.
+    Item = 2,
+    /// ABI 8: the element at `[section_index][row_index]` of the base
+    /// list-of-lists value (FastList `sections:` rows). Requires ABI 8.
+    SectionItem = 3,
+    /// ABI 8: the enclosing collection row index itself (FastList/ForEach
+    /// `index` binding), as an I32 value at `[0]`-element decode fallback.
+    /// The `path` must be empty; hosts substitute the live row index.
+    RowIndexValue = 4,
+    /// ABI 8: the enclosing section index itself (FastList `sections:`
+    /// section binding). The `path` must be empty.
+    SectionIndexValue = 5,
 }
 
 impl BindingMode {
@@ -239,6 +347,10 @@ impl BindingMode {
         Some(match value {
             0 => Self::Canonical,
             1 => Self::RowIndex,
+            2 => Self::Item,
+            3 => Self::SectionItem,
+            4 => Self::RowIndexValue,
+            5 => Self::SectionIndexValue,
             _ => return None,
         })
     }
@@ -258,6 +370,14 @@ pub enum ExtractionStep {
     /// Payload of the given enum variant; fails when the value's variant
     /// differs (the extraction `fallback` then applies).
     EnumPayload(u32),
+    /// ABI 8 (wire tag 5): the current collection row's element —
+    /// `current[row_index]` where `current` is the list reached by the
+    /// preceding steps. Compilers pin row-item extractions as
+    /// `collectionSteps + [RowItemElement] + suffix`.
+    RowItemElement,
+    /// ABI 8 (wire tag 6): the current section row's element —
+    /// `current[section_index][row_index]`.
+    SectionRowElement,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RenderNode {
@@ -1227,6 +1347,74 @@ impl PortableProgram {
                 "minimum runtime ABI is too low for style constants or ABI 7 bytecode",
             ));
         }
+        // ABI 8 adds range/set/map construction and access opcodes
+        // (40..=45), spawn/cancel task opcodes, TaskHandle/Set/Map
+        // section-2 descriptors, dynamic `StyleField` node values
+        // (tag 8), item/section-item extraction modes, and the ABI 8
+        // `Other`-node shapes (ForEach tag 10, plugin component tag 11,
+        // FastList items/sections tags 12/13, lifecycle tags 20..=25)
+        // plus FastList collection-binding shapes. The container stays
+        // .nxb v1.0 and the manifest ABI gates, following ABI 7.
+        fn node_value_uses_abi8(value: &TypedNodeValue) -> bool {
+            match value {
+                TypedNodeValue::StyleField { .. } => true,
+                TypedNodeValue::Extraction { mode, .. } => {
+                    matches!(
+                        mode,
+                        BindingMode::Item
+                            | BindingMode::SectionItem
+                            | BindingMode::RowIndexValue
+                            | BindingMode::SectionIndexValue
+                    )
+                }
+                _ => false,
+            }
+        }
+        fn abi8_other_tag(node: &RenderNode) -> bool {
+            let tagged = |value: &i64| (10..=13).contains(value) || (20..=27).contains(value);
+            match node.kind {
+                BuiltinNodeKind::Other => node
+                    .arguments
+                    .iter()
+                    .any(|arg| matches!(arg, TypedNodeValue::I64(tag) if tagged(tag))),
+                BuiltinNodeKind::FastList => node.arguments.get(1).is_some_and(
+                    |arg| matches!(arg, TypedNodeValue::I64(tag) if *tag == 12 || *tag == 13),
+                ),
+                _ => false,
+            }
+        }
+        let requires_runtime_abi8 = tc.types.iter().any(|descriptor| {
+            matches!(
+                descriptor.kind,
+                TypeKind::TaskHandle | TypeKind::Set(_) | TypeKind::Map { .. }
+            )
+        }) || self
+            .capabilities
+            .iter()
+            .any(|capability| capability.stable_id.starts_with("plugin."))
+            || self.functions.iter().any(|function| {
+                function.instructions.iter().any(|instruction| {
+                    matches!(
+                        instruction,
+                        Instruction::MakeRange { .. }
+                            | Instruction::MakeSet { .. }
+                            | Instruction::MakeMap { .. }
+                            | Instruction::SpawnTask { .. }
+                            | Instruction::CancelTask { .. }
+                            | Instruction::MapGet { .. }
+                    )
+                })
+            })
+            || self.templates.iter().any(|template| {
+                template.nodes.iter().any(|node| {
+                    abi8_other_tag(node) || node.arguments.iter().any(node_value_uses_abi8)
+                })
+            });
+        if requires_runtime_abi8 && self.manifest.minimum_runtime_abi < 8 {
+            return Err(ProgramError::InvalidPayload(
+                "minimum runtime ABI is too low for ABI 8 collections, task handles, dynamic styles, or collection bindings",
+            ));
+        }
         for template in &self.templates {
             validate_template(
                 template,
@@ -1426,8 +1614,13 @@ fn validate_constant(
 
 fn validate_type(kind: &TypeKind, ids: &BTreeSet<u32>) -> Result<(), ProgramError> {
     match kind {
-        TypeKind::Optional(i) | TypeKind::List(i) => {
+        TypeKind::Optional(i) | TypeKind::List(i) | TypeKind::Set(i) => {
             if !ids.contains(i) {
+                return Err(ProgramError::InvalidPayload("unknown referenced type"));
+            }
+        }
+        TypeKind::Map { key, value, pair } => {
+            if !ids.contains(key) || !ids.contains(value) || !ids.contains(pair) {
                 return Err(ProgramError::InvalidPayload("unknown referenced type"));
             }
         }
@@ -1560,6 +1753,57 @@ fn validate_function_indexes(
                 // FunctionBody::validate; descriptor consistency for nested
                 // value types is enforced by the VM verifier.
             }
+            Instruction::SpawnTask { function, .. } if !functions.contains(function) => {
+                return Err(ProgramError::InvalidPayload("spawn function index"));
+            }
+            Instruction::MakeMap { dst, pairs } => {
+                let RegisterType::List(element) = register_type(*dst)? else {
+                    return Err(ProgramError::InvalidPayload("map destination type"));
+                };
+                let RegisterType::ValueType(pair_id) = **element else {
+                    return Err(ProgramError::InvalidPayload("map pair type"));
+                };
+                let Some(TypeKind::Record(declared)) = types_by_id.get(&pair_id) else {
+                    return Err(ProgramError::InvalidPayload("map pair descriptor"));
+                };
+                if declared.len() != 2 {
+                    return Err(ProgramError::InvalidPayload("map pair field count"));
+                }
+                for pair_register in pairs {
+                    if register_type(*pair_register)? != &RegisterType::ValueType(pair_id) {
+                        return Err(ProgramError::InvalidPayload("map pair register type"));
+                    }
+                }
+            }
+            Instruction::MapGet { dst, map, key } => {
+                let RegisterType::List(element) = register_type(*map)? else {
+                    return Err(ProgramError::InvalidPayload("map source type"));
+                };
+                let RegisterType::ValueType(pair_id) = **element else {
+                    return Err(ProgramError::InvalidPayload("map pair type"));
+                };
+                let Some(TypeKind::Record(declared)) = types_by_id.get(&pair_id) else {
+                    return Err(ProgramError::InvalidPayload("map pair descriptor"));
+                };
+                if declared.len() != 2 {
+                    return Err(ProgramError::InvalidPayload("map pair field count"));
+                }
+                let key_expected = descriptor_register_type(declared[0].type_id, types_by_id, 0)
+                    .ok_or(ProgramError::InvalidPayload("map key type"))?;
+                if register_type(*key)? != &key_expected {
+                    return Err(ProgramError::InvalidPayload("map key type"));
+                }
+                let value_expected = descriptor_register_type(declared[1].type_id, types_by_id, 0)
+                    .ok_or(ProgramError::InvalidPayload("map value type"))?;
+                if register_type(*dst)? != &value_expected {
+                    return Err(ProgramError::InvalidPayload("map value type"));
+                }
+            }
+            Instruction::MakeRange { .. }
+            | Instruction::MakeSet { .. }
+            | Instruction::CancelTask { .. } => {
+                // Register shapes are enforced by FunctionBody::validate.
+            }
             Instruction::GetEnumVariant { dst, source } => {
                 let RegisterType::ValueType(type_id) = register_type(*source)? else {
                     return Err(ProgramError::InvalidPayload("enum variant source type"));
@@ -1638,8 +1882,61 @@ fn descriptor_register_type(
         TypeKind::Optional(inner) => Some(RegisterType::Optional(Box::new(
             descriptor_register_type(*inner, types_by_id, depth + 1)?,
         ))),
+        // ABI 8 representations: handles ride I64 registers, sets ride
+        // List registers, maps ride List<ValueType(pair)> registers.
+        TypeKind::TaskHandle => Some(RegisterType::I64),
+        TypeKind::Set(element) => Some(RegisterType::List(Box::new(descriptor_register_type(
+            *element,
+            types_by_id,
+            depth + 1,
+        )?))),
+        TypeKind::Map { pair, .. } => {
+            Some(RegisterType::List(Box::new(RegisterType::ValueType(*pair))))
+        }
     }
 }
+fn validate_node_value(
+    arg: &TypedNodeValue,
+    constants: &[Constant],
+    functions: &BTreeSet<FunctionId>,
+    bindings: &BTreeSet<BindingId>,
+) -> Result<(), ProgramError> {
+    match arg {
+        TypedNodeValue::Constant(i) if *i as usize >= constants.len() => {
+            Err(ProgramError::InvalidPayload("render constant index"))
+        }
+        TypedNodeValue::Binding(b) if !bindings.contains(b) => {
+            Err(ProgramError::InvalidPayload("render binding index"))
+        }
+        TypedNodeValue::Extraction {
+            binding,
+            path,
+            fallback,
+            ..
+        } => {
+            if !bindings.contains(binding) {
+                return Err(ProgramError::InvalidPayload("render binding index"));
+            }
+            if path.len() > MAX_EXTRACTION_PATH_STEPS {
+                return Err(ProgramError::InvalidPayload("extraction path length"));
+            }
+            if fallback.is_some_and(|i| i as usize >= constants.len()) {
+                return Err(ProgramError::InvalidPayload(
+                    "extraction fallback constant index",
+                ));
+            }
+            Ok(())
+        }
+        TypedNodeValue::Function(f) if !functions.contains(f) => {
+            Err(ProgramError::InvalidPayload("render function index"))
+        }
+        TypedNodeValue::StyleField { value, .. } => {
+            validate_node_value(value, constants, functions, bindings)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_template(
     t: &RenderTemplate,
     constants: &[Constant],
@@ -1671,36 +1968,7 @@ fn validate_template(
             }
         }
         for arg in &node.arguments {
-            match arg {
-                TypedNodeValue::Constant(i) if *i as usize >= constants.len() => {
-                    return Err(ProgramError::InvalidPayload("render constant index"));
-                }
-                TypedNodeValue::Binding(b) if !bindings.contains(b) => {
-                    return Err(ProgramError::InvalidPayload("render binding index"));
-                }
-                TypedNodeValue::Extraction {
-                    binding,
-                    path,
-                    fallback,
-                    ..
-                } => {
-                    if !bindings.contains(binding) {
-                        return Err(ProgramError::InvalidPayload("render binding index"));
-                    }
-                    if path.len() > MAX_EXTRACTION_PATH_STEPS {
-                        return Err(ProgramError::InvalidPayload("extraction path length"));
-                    }
-                    if fallback.is_some_and(|i| i as usize >= constants.len()) {
-                        return Err(ProgramError::InvalidPayload(
-                            "extraction fallback constant index",
-                        ));
-                    }
-                }
-                TypedNodeValue::Function(f) if !functions.contains(f) => {
-                    return Err(ProgramError::InvalidPayload("render function index"));
-                }
-                _ => {}
-            }
+            validate_node_value(arg, constants, functions, bindings)?;
         }
         for f in &node.functions {
             if !functions.contains(f) {
@@ -1752,23 +2020,30 @@ fn validate_image_render_node(
     resources: &BTreeMap<ResourceId, &ResourceDescriptor>,
 ) -> Result<(), ProgramError> {
     // ABI 7: an optional fourth argument carries a Style constant.
-    if !(node.arguments.len() == 3 || node.arguments.len() == 4)
+    // ABI 8: trailing StyleField arguments may follow it.
+    let trailing_start = if node.arguments.len() > 3
+        && matches!(
+            &node.arguments[3],
+            TypedNodeValue::Constant(style_index)
+                if matches!(constants.get(*style_index as usize), Some(Constant::Style(_)))
+        ) {
+        4
+    } else {
+        3
+    };
+    if node.arguments.len() < 3
         || !node.child_slots.is_empty()
-        || !node.bindings.is_empty()
         || !node.functions.is_empty()
+        || node
+            .arguments
+            .iter()
+            .skip(trailing_start)
+            .any(|arg| !matches!(arg, TypedNodeValue::StyleField { .. }))
+        || node.arguments.len() > 3
+            && trailing_start == 3
+            && !matches!(&node.arguments[3], TypedNodeValue::StyleField { .. })
     {
         return Err(ProgramError::InvalidPayload("packaged Image node shape"));
-    }
-    if node.arguments.len() == 4
-        && !matches!(
-            node.arguments[3],
-            TypedNodeValue::Constant(style_index)
-                if matches!(constants.get(style_index as usize), Some(Constant::Style(_)))
-        )
-    {
-        return Err(ProgramError::InvalidPayload(
-            "packaged Image style argument must be a style constant",
-        ));
     }
     let [
         TypedNodeValue::Constant(resource_index),
@@ -2478,6 +2753,18 @@ fn write_type(w: &mut Writer, t: &TypeKind) -> Result<(), ProgramError> {
                 }
             }
         }
+        // ABI 8 descriptor tags.
+        TypeKind::TaskHandle => w.u8(11),
+        TypeKind::Set(i) => {
+            w.u8(12);
+            w.u32(*i)
+        }
+        TypeKind::Map { key, value, pair } => {
+            w.u8(13);
+            w.u32(*key);
+            w.u32(*value);
+            w.u32(*pair)
+        }
     }
     Ok(())
 }
@@ -2515,6 +2802,15 @@ fn read_type(r: &mut Reader<'_>) -> Result<TypeKind, ProgramError> {
                 v.push(EnumVariant { name, payload_type })
             }
             TypeKind::Enum(v)
+        }
+        // ABI 8 descriptor tags.
+        11 => TypeKind::TaskHandle,
+        12 => TypeKind::Set(r.u32()?),
+        13 => {
+            let key = r.u32()?;
+            let value = r.u32()?;
+            let pair = r.u32()?;
+            TypeKind::Map { key, value, pair }
         }
         _ => return Err(ProgramError::InvalidPayload("unknown type kind")),
     })
@@ -3195,8 +3491,17 @@ fn write_node_value(w: &mut Writer, v: &TypedNodeValue) {
                         w.u8(4);
                         w.u32(*variant)
                     }
+                    ExtractionStep::RowItemElement => w.u8(5),
+                    ExtractionStep::SectionRowElement => w.u8(6),
                 }
             }
+        }
+        // ABI 8 dynamic style field (tag 8): field code u8, then the
+        // nested node value recursively.
+        TypedNodeValue::StyleField { field, value } => {
+            w.u8(8);
+            w.u8(*field);
+            write_node_value(w, value);
         }
     }
 }
@@ -3232,6 +3537,8 @@ fn read_node_value(r: &mut Reader<'_>) -> Result<TypedNodeValue, ProgramError> {
                     2 => ExtractionStep::Index(r.u32()?),
                     3 => ExtractionStep::ListLength,
                     4 => ExtractionStep::EnumPayload(r.u32()?),
+                    5 => ExtractionStep::RowItemElement,
+                    6 => ExtractionStep::SectionRowElement,
                     _ => return Err(ProgramError::InvalidPayload("extraction step tag")),
                 });
             }
@@ -3240,6 +3547,15 @@ fn read_node_value(r: &mut Reader<'_>) -> Result<TypedNodeValue, ProgramError> {
                 mode,
                 path,
                 fallback,
+            }
+        }
+        // ABI 8 dynamic style field (tag 8).
+        8 => {
+            let field = r.u8()?;
+            let value = read_node_value(r)?;
+            TypedNodeValue::StyleField {
+                field,
+                value: Box::new(value),
             }
         }
         _ => return Err(ProgramError::InvalidPayload("node value kind")),
@@ -3546,6 +3862,49 @@ fn write_instruction(w: &mut Writer, i: &Instruction) -> Result<(), ProgramError
             w.u8(39);
             three_reg(w, *dst, *lhs, *rhs)
         }
+        // ABI 8 opcodes (40..=45).
+        Instruction::MakeRange {
+            dst,
+            start,
+            end,
+            step,
+            inclusive,
+        } => {
+            w.u8(40);
+            reg(w, *dst);
+            reg(w, *start);
+            reg(w, *end);
+            w.u8(*inclusive as u8);
+            opt_reg(w, *step);
+        }
+        Instruction::MakeSet { dst, items } => {
+            w.u8(41);
+            reg(w, *dst);
+            write_regs(w, items)?
+        }
+        Instruction::MakeMap { dst, pairs } => {
+            w.u8(42);
+            reg(w, *dst);
+            write_regs(w, pairs)?
+        }
+        Instruction::SpawnTask {
+            dst,
+            function,
+            args,
+        } => {
+            w.u8(43);
+            opt_reg(w, *dst);
+            w.u32(function.0);
+            write_regs(w, args)?
+        }
+        Instruction::CancelTask { src } => {
+            w.u8(44);
+            reg(w, *src)
+        }
+        Instruction::MapGet { dst, map, key } => {
+            w.u8(45);
+            three_reg(w, *dst, *map, *key)
+        }
     }
     Ok(())
 }
@@ -3665,6 +4024,44 @@ fn read_instruction(r: &mut Reader<'_>) -> Result<Instruction, ProgramError> {
                 38 => Instruction::RemI64 { dst, lhs, rhs },
                 _ => Instruction::RemF64 { dst, lhs, rhs },
             }
+        }
+        // ABI 8 opcodes (40..=45).
+        40 => {
+            let dst = read_reg(r)?;
+            let start = read_reg(r)?;
+            let end = read_reg(r)?;
+            let inclusive = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(ProgramError::InvalidPayload("range inclusive tag")),
+            };
+            Instruction::MakeRange {
+                dst,
+                start,
+                end,
+                step: read_opt_reg(r)?,
+                inclusive,
+            }
+        }
+        41 => Instruction::MakeSet {
+            dst: read_reg(r)?,
+            items: read_regs(r)?,
+        },
+        42 => Instruction::MakeMap {
+            dst: read_reg(r)?,
+            pairs: read_regs(r)?,
+        },
+        43 => Instruction::SpawnTask {
+            dst: read_opt_reg(r)?,
+            function: FunctionId(r.u32()?),
+            args: read_regs(r)?,
+        },
+        44 => Instruction::CancelTask { src: read_reg(r)? },
+        45 => {
+            let dst = read_reg(r)?;
+            let map = read_reg(r)?;
+            let key = read_reg(r)?;
+            Instruction::MapGet { dst, map, key }
         }
         _ => return Err(ProgramError::InvalidPayload("instruction opcode")),
     })

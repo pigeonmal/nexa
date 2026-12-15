@@ -13,6 +13,12 @@ additionally exercises the Wave-1 portable constructs:
   on layout, fontSize/fontWeight/color on Text)
 - string concatenation (ConcatString in actions and in probeValue)
   and interpolation ("Hello, \\(greeting)!") in Text
+- Wave-2 additions (ABI 8): FastList over a collection
+  (FastList(names) { item, index in ... }), a Bool `when` UI branch
+  (enum `when` still fails portable lowering — probed 2026-12-15:
+  "optimizer-factored conditional (SelectionScope) cannot lower"),
+  and interpolated localized text (Text with comment: and
+  Locale.localized("Hello, \\(greeting)!"))
 
 Verify portability before benchmarking with `nexa ota build`
 (success = no portable-subset fallback). Markers must stay literal:
@@ -66,12 +72,23 @@ def generate(project):
         '        ProbeLabel(label: "Property 0")\n'
         "        ProbeCounter()\n"
         '        Text("Hello, \\(greeting)!", fontSize: 16, color: "#003300")\n'
+        '        Text("Welcome, \\(greeting)!", comment: "Greeting shown at the top of the screen")\n'
+        '        Text(Locale.localized("Hello, \\(greeting)!"))\n'
+        "        when flag {\n"
+        '            true: { Text("Flag on") }\n'
+        '            false: { Text("Flag off") }\n'
+        "        }\n"
+        "        FastList(names) {\n"
+        "            item, index in\n"
+        "            Text(item)\n"
+        "        }\n"
         "        Text(label)\n"
         '        Button("Go") { label = probeValue() }\n'
         '        Button("Join") { label = greeting + ", " + "world" }\n'
         "        Text(count)\n"
         "        Text(screenCount)\n"
         '        Button("ScreenBump") { screenCount = screenCount + 1 }\n'
+        '        Button("Toggle flag") { flag = !flag }\n'
         '        NavigationLink(destination: LoadMenu) { Text("Open load") }\n'
         "    }\n"
         "}\n"
@@ -120,6 +137,8 @@ def generate(project):
         + "    state count: Int32 = 0\n"
         + '    state label: String = "Function 0"\n'
         + '    state greeting: String = "Hello"\n'
+        + "    state flag: Bool = true\n"
+        + '    state names: Array<String> = ["ada", "grace", "linus"]\n'
         + "    NavigationStack(root: Probe)\n"
         + "}\n"
     )

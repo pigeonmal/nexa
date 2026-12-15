@@ -4,6 +4,11 @@ use nexa_ir::{Module, Permission};
 
 #[derive(Default)]
 pub(crate) struct Features {
+    /// OTA host generation: emit NXAH AOT state exporters. Kotlin has no
+    /// conditional compilation, so this is opt-in via the OTA generate APIs
+    /// (pure AOT generation never sets it and stays free of portable
+    /// runtime references).
+    pub(crate) for_ota: bool,
     pub(crate) uses_status_bar: bool,
     pub(crate) uses_bottom_sheet: bool,
     pub(crate) uses_modal_navigation: bool,

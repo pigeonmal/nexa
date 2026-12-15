@@ -6,12 +6,20 @@ enum NexaPortableExtractionStep: Equatable {
     case index(UInt32)
     case listLength
     case enumPayload(variant: UInt32)
+    /// ABI 8 (wire tag 5): the enclosing collection row's element.
+    case rowItemElement
+    /// ABI 8 (wire tag 6): the enclosing section row's element.
+    case sectionRowElement
 }
 
 /// Typed source for an extraction binding: the base state declaration plus
 /// the path/mode the host walks on every snapshot replace. `rowIndexed`
 /// keys resolution by the enclosing FastList row item; canonical entries
 /// remain the fallback when no item-keyed entry exists.
+///
+/// ABI 8 `mode` refines resolution: 0 canonical, 1 row-indexed instance,
+/// 2 collection row element (path contains `.rowItemElement`), 3 section
+/// row element, 4 the row index value itself, 5 the section index value.
 struct NexaPortableExtractionSource: Equatable {
     let key: NexaPortableBindingKey
     let stateID: UInt32
@@ -22,6 +30,33 @@ struct NexaPortableExtractionSource: Equatable {
     /// Scalar fallback constant converted to a binding value, when the
     /// template carries one (enum-variant mismatch / index miss).
     let fallbackValue: NexaPortableBindingValue?
+    /// ABI 8 extraction mode (wire mode byte); 0/1 mirror `rowIndexed`.
+    var mode: UInt8 = 0
+}
+
+/// A runtime-evaluated typed value source decoded from a section-4 node
+/// value (ABI 8). Used by conditional branch selectors, dynamic style
+/// fields, navigation arguments, and plugin adapter arguments, where
+/// the value must be re-resolved against the binding store on every
+/// render rather than baked at decode time.
+indirect enum NexaPortableValueSource: Equatable {
+    case constant(NexaPortableBindingValue)
+    case binding(NexaPortableBindingKey, fallback: NexaPortableBindingValue?)
+    case extraction(NexaPortableExtractionSource)
+    /// ABI 8 `when` selector: the evaluated selector's index into
+    /// `cases` (or -1 for no match) selects the branch child.
+    case choice(selector: NexaPortableValueSource, cases: [NexaPortableValueSource])
+}
+
+/// One ABI 8 dynamic style field: a `style_fields` code plus the value
+/// source the host substitutes into the style spec on every render.
+/// Codes 200+ are host-recognition payloads (200 plugin adapter id,
+/// 201.. plugin handler function ids, 210.. plugin adapter arguments,
+/// 220.. navigation arguments) carried on styled wrappers; they do not
+/// mutate the visual style itself.
+struct NexaPortableStyleFieldValue: Equatable {
+    let field: UInt8
+    let source: NexaPortableValueSource
 }
 
 /// One evaluated argument of an interpolated localized text.
@@ -111,6 +146,9 @@ struct NexaPortableStyleSpec: Equatable {
     var buttonShape: NexaPortableStyleButtonShape? = nil
     var tint: NexaPortableStyleColor? = nil
     var glass: Bool = false
+    /// ABI 8 runtime-evaluated fields (section-4 tag 8) applied over
+    /// this static spec on every render by the node host.
+    var dynamicFields: [NexaPortableStyleFieldValue] = []
 }
 
 enum NexaPortableCount: Equatable {
@@ -148,7 +186,14 @@ indirect enum NexaPortableNode: Identifiable {
     case row(id: UInt64, spacing: CGFloat, children: [NexaPortableNode])
     case button(id: UInt64, title: NexaPortableText, functionID: UInt32)
     case stack(id: UInt64, children: [NexaPortableNode])
-    case branch(id: UInt64, isVisible: Bool, child: NexaPortableNode)
+    /// ABI 8 conditional/lifecycle branch (wire kind 255 Other). The
+    /// source drives visibility at render time: a Bool source selects
+    /// between the child's first two stack children (or renders the
+    /// child when true), a `.choice` source selects one stack child by
+    /// matching case index, and a constant I64 source is a lifecycle
+    /// marker encoding `(tag << 32) | hookFunctionID` that always
+    /// renders its child (hosts dispatch the hook at transitions).
+    case branch(id: UInt64, source: NexaPortableValueSource, child: NexaPortableNode)
     case navigate(id: UInt64, title: NexaPortableText, destination: UInt64)
     case virtualizedCount(id: UInt64, count: NexaPortableCount, rowTemplate: NexaPortableNode)
     /// ABI 7 styled node: the trailing style-constant argument of `child`

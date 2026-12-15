@@ -61,6 +61,26 @@ if grep -Fq "portable dev baseline unavailable" "$HR_LOG"; then
     echo "ERROR: portable baseline unavailable; Dev IR fallback would invalidate this run" >&2
     exit 1
 fi
+# Wave-2 v2: zero Dev IR *fallback* lines required (the server's
+# "compile phases: ..., Dev IR X ms" accounting line is not a fallback
+# and is excluded). Baseline must mount portable ("applied module 0").
+hr_assert_no_dev_ir_fallback() {
+    local pattern='No portable baseline is installed|portable dev baseline unavailable|Using the Dev IR runtime|using the Dev IR runtime|portable runtime rejected|not supported by the portable runtime|did not negotiate program_delta_v1'
+    local hits
+    hits=$(grep -Ec "$pattern" "$HR_LOG" || true)
+    echo "Dev IR fallback lines in dev.log: $hits (required 0)"
+    if [[ "$hits" != "0" ]]; then
+        grep -En "$pattern" "$HR_LOG" | head -20 || true
+        echo "ERROR: Dev IR fallback detected; portable run invalid" >&2
+        return 1
+    fi
+}
+if ! grep -Fq "Nexa $label dev runtime applied module 0" "$HR_LOG"; then
+    echo "ERROR: portable baseline module 0 not applied; refusing to benchmark a fallback/Dev IR session" >&2
+    grep -Ei "portable|program_delta|Dev IR|baseline" "$HR_LOG" | tail -20 || true
+    exit 1
+fi
+hr_assert_no_dev_ir_fallback
 
 # Substring variant of hr_wait_for_visible_text for the function case
 # ("Function 55!" rendered from "Function 55" + "!").
@@ -139,6 +159,8 @@ PY
         echo "WARNING: post-case visible check missed for $edit ($visible); latency JSON already recorded" >&2
     fi
 done
+
+hr_assert_no_dev_ir_fallback
 
 python3 - "$project" "${NEXA_RELOAD_BUDGET_MS:-10000}" <<'PY'
 import json

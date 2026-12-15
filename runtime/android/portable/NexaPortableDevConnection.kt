@@ -412,9 +412,28 @@ internal class NexaPortableDevConnection(
         }
     }
 
+    // Masking keys only need per-connection uniqueness on this loopback dev
+    // socket. Seeding one SplitMix64 stream from SecureRandom once avoids a
+    // SecureRandom call (and its occasional native seeding stall) on every
+    // frame — including the ack the server times hot reload by.
+    private val maskSeed = AtomicLong(
+        java.nio.ByteBuffer.wrap(ByteArray(8).also(SecureRandom()::nextBytes))
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN).long,
+    )
+
+    private fun nextMask(): ByteArray {
+        var z = maskSeed.addAndGet(0x9E3779B97F4A7C15uL.toLong())
+        z = (z xor (z ushr 30)) * 0xBF58476D1CE4E5B9uL.toLong()
+        z = (z xor (z ushr 27)) * 0x94D049BB133111EBuL.toLong()
+        z = z xor (z ushr 31)
+        return byteArrayOf(
+            (z ushr 24).toByte(), (z ushr 16).toByte(), (z ushr 8).toByte(), z.toByte(),
+        )
+    }
+
     private fun writeWebSocketFrame(output: BufferedOutputStream, opcode: Int, payload: ByteArray) {
         synchronized(output) {
-            val mask = ByteArray(4).also(SecureRandom()::nextBytes)
+            val mask = nextMask()
             output.write(0x80 or opcode)
             when {
                 payload.size < 126 -> output.write(0x80 or payload.size)
@@ -568,7 +587,12 @@ internal fun NexaPortableDevHost(
                 if (previous?.revision != pendingRevision) {
                     val next = NexaPortableMountSchedule(pendingRevision)
                     if (scheduledRevision.compareAndSet(previous, next)) {
-                        actionScope.launch(Dispatchers.Default) {
+                        // Launch on the composition scope (Main): confirm
+                        // suspends into its own IO/Default hops for the
+                        // commit, so landing on Dispatchers.Default here
+                        // only added emulator scheduling variance between
+                        // the draw fence and the ack.
+                        actionScope.launch {
                             if (!connection.confirmMountedCandidate(pendingRevision)) {
                                 scheduledRevision.compareAndSet(next, null)
                             }

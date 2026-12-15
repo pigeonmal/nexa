@@ -202,6 +202,11 @@ internal fun nexaPortableApplyExtraction(
                 if (enumValue.variant != step.variant) return null
                 enumValue.payload ?: return null
             }
+            // ABI 8 row-element steps are resolved by the row-aware
+            // appliers in the decoder/node host, which know the live
+            // row index; the plain scalar apply fails closed here.
+            NexaPortableExtractionStep.RowItemElement,
+            NexaPortableExtractionStep.SectionRowElement -> return null
         }
     }
     return when (current) {

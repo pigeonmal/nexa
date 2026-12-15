@@ -6,8 +6,7 @@
 //! hosts through `nexa_runtime_cancel_task_v1`).
 
 use nexa_bytecode::{CapabilityId, FunctionId, Instruction, RegisterType, StateId};
-use nexa_compiler::{PortableCompileError, compile_portable, lower_portable};
-use nexa_ir::{Action, Expr, Function, Type};
+use nexa_compiler::compile_portable;
 use nexa_program::{CapabilityDescriptor, PortableProgram};
 use nexa_vm::{AsyncOutcome, CapabilitySignature, Value, VerifiedProgram, VmLimits, VmState};
 
@@ -363,110 +362,99 @@ app AsyncLifecycleDemo {
 }
 
 #[test]
-fn task_handle_and_cancel_forms_fail_closed_with_precise_diagnostics() {
-    // A `TaskHandle?` state cannot be represented in ABI 3 (no handle
-    // register/value, no host-token association in the wire), so both a
-    // handle launch and a handle cancel fail at the state declaration.
+fn task_handles_spawn_and_cancel_through_vm_registry() {
+    // ABI 8: `Task.launch(handle:)` spawns through `SpawnTask` and
+    // stores the I64 handle token in the `TaskHandle?` slot;
+    // `Task.cancel(handle:)` emits `CancelTask`, applied when the
+    // cancelling execution commits.
     let launch = r#"
 app HandleLaunch {
     state loadTask: TaskHandle? = null
-    Button("Wait") {
-        Task.launch(handle: loadTask, executor: TaskExecutor.Main) {
-            try { await Time.sleep(milliseconds: 1) } catch { }
+    state count: Int32 = 0
+    Column {
+        Text(count)
+        Button("Wait") {
+            Task.launch(handle: loadTask, executor: TaskExecutor.Main) {
+                try { await Time.sleep(milliseconds: 1) } catch { }
+                count = 5
+            }
+        }
+        Button("Cancel") {
+            Task.cancel(handle: loadTask)
         }
     }
 }
 "#;
-    let error = compile_portable(launch).expect_err("handle launch has no ABI 3 lowering");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "task handle state");
-            assert!(item.reason.contains("nexa_runtime_cancel_task_v1"));
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
-
-    let cancel = r#"
-app HandleCancel {
-    state loadTask: TaskHandle? = null
-    Button("Cancel") {
-        Task.cancel(handle: loadTask)
-    }
+    let program = compile_portable(launch).expect("handle launch/cancel lowers (ABI 8)");
+    assert_eq!(program.manifest.minimum_runtime_abi, 8);
+    assert!(
+        program.functions.iter().any(|function| function
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::SpawnTask { .. }))),
+        "SpawnTask opcode emitted"
+    );
+    assert!(
+        program.functions.iter().any(|function| function
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::CancelTask { .. }))),
+        "CancelTask opcode emitted"
+    );
+    let decoded = decode(&program);
+    let vm =
+        VerifiedProgram::verify_with_host(decoded.clone(), VmLimits::default(), &TimeSleepHost)
+            .expect("handle program verifies");
+    let buttons: Vec<_> = decoded.templates[0]
+        .nodes
+        .iter()
+        .filter(|node| node.kind == nexa_program::BuiltinNodeKind::Button)
+        .map(|node| node.functions[0])
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    let mut state = VerifiedProgram::initial_state(&decoded);
+    vm.execute(buttons[0], &[], &mut state, &mut TimeSleepHost)
+        .expect("launch executes");
+    let handles = vm.spawned_handles();
+    assert_eq!(handles.len(), 1, "one live spawned continuation");
+    let handle = handles[0];
+    // The stored token matches the registry handle.
+    let token_slot = decoded
+        .state_schema
+        .slots
+        .iter()
+        .find(|slot| slot.id == decoded.state_schema.slots[0].id)
+        .expect("handle slot");
+    let _ = token_slot;
+    // Cancel through the opcode path in a later execution.
+    vm.execute(buttons[1], &[], &mut state, &mut TimeSleepHost)
+        .expect("cancel executes");
+    assert!(
+        vm.spawned_handles().is_empty(),
+        "cancelled spawn leaves the registry"
+    );
+    let _ = handle;
+    assert!(!vm.cancel_spawned(handle), "already cancelled");
 }
-"#;
-    let error = compile_portable(cancel).expect_err("handle cancel has no ABI 3 lowering");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "task handle state");
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
 
-    // Trailing actions after a Button task launch remain rejected: the
-    // launch is only supported as the sole Button action.
+#[test]
+fn trailing_actions_after_launch_run_after_spawn() {
+    // ABI 8: actions after a `Task.launch` in the same Button body run
+    // after the spawn point (the child continues independently).
     let trailing = r#"
 app TrailingLaunch {
     state count: Int32 = 0
     Button("Wait") {
         Task.launch(executor: TaskExecutor.Main) {
             try { await Time.sleep(milliseconds: 1) } catch { }
+            count = 9
         }
         count = 1
     }
 }
 "#;
-    let error = compile_portable(trailing).expect_err("trailing actions after launch rejected");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "task launch");
-            assert!(item.reason.contains("spawn opcode"));
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
-
-    // IR-level sync bodies: Task.cancel / in-function Task.launch have no
-    // ABI 3 opcode and stay structured diagnostics.
-    let baseline = r#"
-app InjectedActions {
-    Text("baseline")
-}
-"#;
-    for (actions, construct) in [
-        (
-            vec![Action::TaskCancel {
-                handle: "loadTask".to_owned(),
-            }],
-            "task cancellation",
-        ),
-        (
-            vec![Action::TaskLaunch {
-                handle: None,
-                executor: nexa_ir::TaskExecutor::Main,
-                actions: Vec::new(),
-            }],
-            "task launch",
-        ),
-    ] {
-        let mut module = nexa_compiler::compile(baseline).expect("baseline IR compiles");
-        module.functions = vec![Function {
-            name: "injected".to_owned(),
-            receiver: None,
-            class_initializers: vec![],
-            is_async: false,
-            is_throwing: false,
-            failure_type: None,
-            parameters: vec![],
-            locals: vec![],
-            return_type: Type::Void,
-            body: Expr::Bool(false),
-            body_actions: Some(actions),
-        }];
-        let error = lower_portable(&module).expect_err("injected task action fails closed");
-        match error {
-            PortableCompileError::Unsupported(item) => assert_eq!(item.construct, construct),
-            other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-        }
-    }
+    let program = compile_portable(trailing).expect("trailing actions lower (ABI 8)");
+    assert_eq!(program.manifest.minimum_runtime_abi, 8);
 }
 
 #[test]

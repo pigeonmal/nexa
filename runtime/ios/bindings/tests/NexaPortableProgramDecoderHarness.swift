@@ -297,10 +297,10 @@ struct NexaPortableProgramDecoderHarness {
                     nodes: [node(id: 200, kind: 1, arguments: [.constant(0)])]
                 )]
             ),
-            // Above the ABI 7 host ceiling.
+            // Above the ABI 8 host ceiling.
             try makeSnapshot(
                 nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
-                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 8
+                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 9
             ),
         ]
         for snapshot in invalid {
@@ -922,13 +922,13 @@ struct NexaPortableProgramDecoderHarness {
     }
 
     private static func rejectsABI7Programs() throws {
-        // ABI 7 is now the host ceiling (style constants, interpolated
-        // text); ABI 8 programs fail closed as unsupported.
+        // ABI 8 is now the host ceiling (dynamic styles, collection
+        // bindings, task handles); ABI 9 programs fail closed.
         let snapshot = try makeSnapshot(
             nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
             roots: [100],
             constants: [.string("Root")],
-            minimumRuntimeABI: 8
+            minimumRuntimeABI: 9
         )
         do {
             _ = try NexaPortableProgramDecoder.decode(snapshot)

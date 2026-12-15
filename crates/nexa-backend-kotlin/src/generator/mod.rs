@@ -159,6 +159,134 @@ pub(super) fn generate_widget_units(
     widget::generate(module)
 }
 
+/// FNV-1a-64 truncated to `u32`, mirroring `stable_u32` in the portable
+/// compiler so generated exporter identities match the portable schema.
+pub(crate) fn aot_stable_u32(text: &str) -> u32 {
+    let mut value = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        value ^= u64::from(*byte);
+        value = value.wrapping_mul(0x100_0000_01b3);
+    }
+    value as u32
+}
+
+/// Portable section-2 descriptor ID for a scalar state type
+/// (1 String, 2 Bool, 3 Int32, 4 Int64, 5 Float64); the portable type
+/// fingerprint is `[type_id as u8; 32]`.
+pub(crate) fn aot_export_type_id(ty: &nexa_ir::Type) -> Option<u32> {
+    match ty {
+        nexa_ir::Type::String => Some(1),
+        nexa_ir::Type::Bool => Some(2),
+        nexa_ir::Type::Numeric(nexa_ir::NumericType::Int32) => Some(3),
+        nexa_ir::Type::Numeric(nexa_ir::NumericType::Int64) => Some(4),
+        nexa_ir::Type::Numeric(nexa_ir::NumericType::Float64) => Some(5),
+        _ => None,
+    }
+}
+
+/// Whether a state slot can be exported into an NXAH entry with an exact
+/// portable identity + fingerprint. Only mutable scalar slots qualify:
+/// record/enum/list fingerprints depend on portable descriptor allocation
+/// order during lowering, `Signal`/native/component-ref slots have no
+/// portable value form, and derived slots are computed, not stored.
+pub(crate) fn aot_exportable_state(state: &nexa_ir::State) -> bool {
+    state.mutable
+        && !state.derived
+        && !state.is_native_class_constructor_binding()
+        && !matches!(
+            state.ty,
+            nexa_ir::Type::Signal(_)
+                | nexa_ir::Type::ComponentRef { .. }
+                | nexa_ir::Type::ComponentRefError(_)
+        )
+        && aot_export_type_id(&state.ty).is_some()
+}
+
+/// Renders the OTA-only registration of one composable scope's live scalar
+/// state into `NexaAotStateExportRegistry` (emitted in the types unit for
+/// OTA generation). `SideEffect` re-registers after every successful
+/// composition; the provider closure reads the current delegated state
+/// values whenever the host asks (Live handoff), and `DisposableEffect`
+/// unregisters when the scope leaves composition.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_aot_state_registration(
+    out: &mut nexa_codegen::SourceWriter,
+    indent: &str,
+    key: &str,
+    app_identity: &str,
+    declaration_owner: u32,
+    slots: &[(nexa_ir::State, u32)],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "{indent}androidx.compose.runtime.SideEffect {{\n{indent}    NexaAotStateExportRegistry.register({key:?}) {{\n{indent}        listOf(\n"
+    ));
+    for (state, state_id) in slots {
+        let name = nexa_codegen::names::state_name(&state.name);
+        let type_id = aot_export_type_id(&state.ty).expect("eligible slot");
+        let fingerprint = vec![type_id.to_string(); 32].join(", ");
+        let value = match &state.ty {
+            nexa_ir::Type::String => {
+                format!("dev.nexa.runtime.portable.NexaAotStateValue.StringValue({name})")
+            }
+            nexa_ir::Type::Bool => {
+                format!("dev.nexa.runtime.portable.NexaAotStateValue.Bool({name})")
+            }
+            nexa_ir::Type::Numeric(nexa_ir::NumericType::Int32) => {
+                format!("dev.nexa.runtime.portable.NexaAotStateValue.I32({name})")
+            }
+            nexa_ir::Type::Numeric(nexa_ir::NumericType::Int64) => {
+                format!("dev.nexa.runtime.portable.NexaAotStateValue.I64({name})")
+            }
+            _ => format!("dev.nexa.runtime.portable.NexaAotStateValue.F64({name})"),
+        };
+        out.push_str(&format!(
+            "{indent}            dev.nexa.runtime.portable.NexaAotStateEntry(identity = dev.nexa.runtime.portable.NexaAotStateIdentity(appIdentity = {app_identity:?}, declarationOwner = {declaration_owner}u, mountedInstance = 0uL, collectionItemKey = null, stateDeclaration = {state_id}u), typeFingerprint = byteArrayOf({fingerprint}), value = {value}),\n"
+        ));
+    }
+    out.push_str(&format!(
+        "{indent}        )\n{indent}    }}\n{indent}}}\n{indent}androidx.compose.runtime.DisposableEffect(Unit) {{\n{indent}    onDispose {{ NexaAotStateExportRegistry.unregister({key:?}) }}\n{indent}}}\n"
+    ));
+}
+
+/// Registry emitted (OTA generation only) beside the generated types.
+/// Providers are registered by app/screen composables via `SideEffect`;
+/// the OTA host aggregates `entries()` at Live-handoff time.
+pub(crate) const NEXA_AOT_STATE_EXPORT_REGISTRY: &str = "internal object NexaAotStateExportRegistry {\n    private val providers = mutableMapOf<String, () -> List<dev.nexa.runtime.portable.NexaAotStateEntry>>()\n\n    fun register(key: String, provider: () -> List<dev.nexa.runtime.portable.NexaAotStateEntry>) {\n        synchronized(providers) { providers[key] = provider }\n    }\n\n    fun unregister(key: String) {\n        synchronized(providers) { providers.remove(key) }\n    }\n\n    fun entries(): List<dev.nexa.runtime.portable.NexaAotStateEntry> =\n        synchronized(providers) { providers.values.toList() }.flatMap { it() }\n}\n\n";
+
+/// Generates OTA host units with NXAH AOT state exporters emitted.
+pub(super) fn generate_ota_units_with_project_features(
+    module: &Module,
+) -> (GeneratedSources, crate::KotlinProjectFeatures) {
+    generate_ota_project_units(
+        module,
+        nexa_codegen::FontCatalog::default(),
+        Default::default(),
+        false,
+    )
+}
+
+/// OTA project units: the full `generate_project_units` surface (font
+/// catalog, known drawables, plugin networking) plus NXAH AOT state
+/// exporters. Used by the CLI when staging an OTA host.
+pub(super) fn generate_ota_project_units(
+    module: &Module,
+    font_catalog: nexa_codegen::FontCatalog,
+    known_drawables: std::collections::BTreeSet<String>,
+    plugin_requires_network: bool,
+) -> (GeneratedSources, crate::KotlinProjectFeatures) {
+    let mut features = features::Features::analyze_with_font_catalog(module, font_catalog);
+    features.for_ota = true;
+    features.known_drawables = known_drawables;
+    features.uses_network_api |= plugin_requires_network;
+    features.uses_native_library |= plugin_requires_network;
+    let project_features = project_features_from_analysis(module, &features);
+    let generated = generate_units(module, &features);
+    (generated, project_features)
+}
+
 pub(super) fn generate_units_with_project_features(
     module: &Module,
 ) -> (GeneratedSources, crate::KotlinProjectFeatures) {
@@ -2564,6 +2692,7 @@ internal val LocalNexaTabActive =
 internal val LocalNexaNavigationStackDepth =
     androidx.compose.runtime.staticCompositionLocalOf<Int> { 0 }
 
+// nexa-codegen: LocalNexaModalRoute
 internal data class NexaPresentedModalRoute(
     val route: String,
     val presentation: String,
@@ -5429,6 +5558,9 @@ public class NexaBottomSheetRef {
         // Value codecs live in the types file: app structs and enums are
         // file-private, and a codec for one has to construct and read it.
         value::render(&value_codecs, out);
+        if features.for_ota {
+            out.push_str(NEXA_AOT_STATE_EXPORT_REGISTRY);
+        }
         if has_collection_state(module) {
             // A collection state is a snapshot-state collection, so assigning a
             // new value replaces the contents. One overload per collection kind
@@ -5565,6 +5697,30 @@ public class NexaBottomSheetRef {
                         expressions::expression(&state.initial)
                     ));
                 }
+            }
+            if features.for_ota {
+                let app_export_slots: Vec<(nexa_ir::State, u32)> = module
+                    .states
+                    .iter()
+                    .filter(|state| aot_exportable_state(state))
+                    .map(|state| {
+                        (
+                            state.clone(),
+                            aot_stable_u32(&format!(
+                                "{}::state::{}",
+                                module.app_name, state.name
+                            )),
+                        )
+                    })
+                    .collect();
+                render_aot_state_registration(
+                    out,
+                    "    ",
+                    "app",
+                    &module.app_name,
+                    aot_stable_u32(&format!("{}::owner::app", module.app_name)),
+                    &app_export_slots,
+                );
             }
             let animated_targets = state::app_animated_state_targets(module);
             state::render_animated_state_aliases(
@@ -5774,9 +5930,10 @@ public class NexaBottomSheetRef {
 mod tests {
     use super::{
         NEXA_APP_BOTTOM_BAR_PRIMITIVE, NEXA_NATIVE_LIST_PRIMITIVES,
-        NEXA_SHARED_COMPONENT_PRIMITIVES, fast_list_reorder_primitive_body, generate,
+        NEXA_SHARED_COMPONENT_PRIMITIVES, aot_stable_u32, fast_list_reorder_primitive_body,
+        generate, generate_ota_units_with_project_features,
         generate_units_with_network_and_project_features, generate_units_with_project_features,
-        shared_component_primitives, shared_component_primitives_with_wave,
+        join_units, shared_component_primitives, shared_component_primitives_with_wave,
     };
     use nexa_ir::{
         Action, AnimationSpec, CollectionTransform, Component, Expr, Function, IconSpec,
@@ -9327,6 +9484,85 @@ mod tests {
         let generated = generate(&module);
         assert!(generated.contains("fontSize = 15.sp"));
         assert!(!generated.contains("fontWeight = FontWeight.Normal"));
+    }
+
+    #[test]
+    fn ota_generation_emits_aot_state_exporter_aot_does_not() {
+        let module = Module {
+            widgets: Vec::new(),
+            app_name: "ExportApp".to_owned(),
+            plugins: Vec::new(),
+            plugin_assets: Vec::new(),
+            background_tasks: Vec::new(),
+            enums: Vec::new(),
+            structs: Vec::new(),
+            functions: Vec::new(),
+            globals: Vec::new(),
+            states: vec![
+                nexa_ir::State {
+                    name: "counter".to_owned(),
+                    ty: Type::Numeric(NumericType::Int32),
+                    initial: Expr::Number {
+                        raw: "0".to_owned(),
+                        ty: NumericType::Int32,
+                    },
+                    mutable: true,
+                    derived: false,
+                },
+                nexa_ir::State {
+                    name: "items".to_owned(),
+                    ty: Type::Array(Box::new(Type::String)),
+                    initial: Expr::Array(vec![]),
+                    mutable: true,
+                    derived: false,
+                },
+            ],
+            screens: Vec::new(),
+            components: Vec::new(),
+            body: vec![Node::Text {
+                value: Expr::String("Ready".to_owned()),
+                style: TextStyle::default(),
+            }],
+            status_bar: None,
+            direction: None,
+            on_appear: None,
+            on_appear_async: false,
+            on_disappear: None,
+            on_active: None,
+            on_inactive: None,
+            on_background: None,
+        };
+        let (aot_units, _) = generate_units_with_project_features(&module);
+        let aot = join_units(aot_units.into_files(&[], ""));
+        assert!(
+            !aot.contains("NexaAotStateExportRegistry") && !aot.contains("NexaAotStateEntry"),
+            "pure AOT generation must stay free of portable-runtime references"
+        );
+        let (ota_units, _) = generate_ota_units_with_project_features(&module);
+        let ota = join_units(ota_units.into_files(&[], ""));
+        let owner = aot_stable_u32("ExportApp::owner::app");
+        let counter_id = aot_stable_u32("ExportApp::state::counter");
+        assert!(
+            ota.contains("internal object NexaAotStateExportRegistry"),
+            "OTA generation must emit the export registry"
+        );
+        assert!(
+            ota.contains(&format!(
+                "declarationOwner = {owner}u, mountedInstance = 0uL, collectionItemKey = null, stateDeclaration = {counter_id}u"
+            )),
+            "counter identity must follow the portable scheme: {ota}"
+        );
+        assert!(
+            ota.contains(&format!(
+                "typeFingerprint = byteArrayOf({}), value = dev.nexa.runtime.portable.NexaAotStateValue.I32(nexa_counter)",
+                vec!["3"; 32].join(", ")
+            )),
+            "Int32 slot must export with fingerprint [3; 32]"
+        );
+        assert!(
+            !ota.contains("I32(nexa_items)"),
+            "list slots are not exportable (allocation-order fingerprint)"
+        );
     }
 
     #[test]

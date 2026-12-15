@@ -114,6 +114,19 @@ internal class NexaPortableRuntimeSession private constructor(
     override val generation: ULong get() = generationValue.toULong()
 
     /**
+     * Latest decoded snapshot's full-identity entries and state revision,
+     * retained for the generated OTA host's Live handoff export. Updated
+     * inside the same snapshot transactions that publish [bindings], so
+     * the export always matches a published projection.
+     */
+    private var latestStateEntries: List<NexaVmStateEntry> = decoded.stateEntries
+    private var latestStateRevision: ULong = decoded.stateRevision
+
+    /** Snapshot entries + revision for NXAH Live export (host wiring). */
+    internal fun liveExportSnapshot(): Pair<List<NexaVmStateEntry>, ULong> =
+        latestStateEntries to latestStateRevision
+
+    /**
      * Decoded-program cache of the currently committed program, used to
      * patch candidate deltas incrementally. Replaced only inside the same
      * snapshot transaction that swaps [program] (Live activation commit,
@@ -264,6 +277,8 @@ internal class NexaPortableRuntimeSession private constructor(
                         stateBindings = refreshed.value.stateBindings
                         decodeCache = refreshed.value.decodeCache
                         bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
+                        latestStateEntries = refreshed.value.stateEntries
+                        latestStateRevision = refreshed.value.stateRevision
                         lastFailure = null
                     }
                 }
@@ -618,6 +633,8 @@ internal class NexaPortableRuntimeSession private constructor(
                             // Promote the candidate cache atomically with the
                             // program swap; a failed commit never reaches here.
                             decodeCache = preparation.decoded.decodeCache
+                            latestStateEntries = preparation.decoded.stateEntries
+                            latestStateRevision = preparation.decoded.stateRevision
                             lastFailure = null
                         }
                         committed = true
@@ -714,6 +731,8 @@ internal class NexaPortableRuntimeSession private constructor(
                         bindings = rollbackBindings
                         stateBindings = rollbackProgram.stateBindings
                         decodeCache = rollbackProgram.decodeCache
+                        latestStateEntries = rollbackProgram.stateEntries
+                        latestStateRevision = rollbackProgram.stateRevision
                         lastFailure = null
                     }
                     rolledBack = true
@@ -776,6 +795,8 @@ internal class NexaPortableRuntimeSession private constructor(
                     stateBindings = refreshed.value.stateBindings
                     decodeCache = refreshed.value.decodeCache
                     bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
+                    latestStateEntries = refreshed.value.stateEntries
+                    latestStateRevision = refreshed.value.stateRevision
                     lastFailure = null
                 }
             }
