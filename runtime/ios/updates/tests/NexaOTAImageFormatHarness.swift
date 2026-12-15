@@ -168,6 +168,35 @@ struct NexaOTAImageFormatHarness {
             throw HarnessError.contentOnlyScoping
         }
 
+        // Multi-catalog locale preference: exact beats language-prefix
+        // beats sorted-first fallback, in both the set and its resolver.
+        let frCaJSON = Data(##"{"format":1,"kind":"strings","locale":"fr-CA","entries":{"hello":"Allo"}}"##.utf8)
+        let multiDescriptors: [String: NexaOTAContentCatalogDescriptor] = [
+            "resource-11": descriptor(stringsMedia, enJSON),
+            "resource-12": descriptor(stringsMedia, frJSON),
+            "resource-13": descriptor(stringsMedia, frCaJSON),
+        ]
+        let multiResources = [
+            NexaUpdateResource(id: "resource-11", data: enJSON),
+            NexaUpdateResource(id: "resource-12", data: frJSON),
+            NexaUpdateResource(id: "resource-13", data: frCaJSON),
+        ]
+        func multiResolved(_ hostLocale: String) throws -> String? {
+            try NexaOTAContentCatalogValidator.validatedCatalogs(
+                artifactDigest: Data(repeating: 4, count: 32),
+                descriptors: multiDescriptors,
+                resources: multiResources,
+                hostLocale: hostLocale
+            ).portableResolver.localizedText("hello", fallback: "hello")
+        }
+        guard try multiResolved("fr-CA") == "Allo",
+              try multiResolved("fr-FR") == "Bonjour",
+              try multiResolved("en-US") == "Hello",
+              try multiResolved("de-DE") == "Hello",
+              try multiResolved("") == "Hello" else {
+            throw HarnessError.contentOnlyScoping
+        }
+
         // Rejection path (the same validator the bootstrap gates on): a
         // candidate whose frame is missing a descriptor rejects outright,
         // and the LKG resolver keeps resolving its own catalog.

@@ -7,7 +7,10 @@ private const val MAX_PORTABLE_WIRE_FRAME_BYTES = 32 * 1024 * 1024
 private const val NXPF_HEADER_BYTES = 16
 private const val NXPD_HEADER_BYTES = 12
 private const val NXPD_REVISION_FIELDS_BYTES = 16
+// Codec v2 adds the optional full type/constant-pool replacement that
+// ordinary literal edits require; both versions share this envelope.
 private const val NXPD_CODEC_VERSION = 1
+private const val NXPD_CODEC_VERSION_V2 = 2
 
 /** Typed development WebSocket frames. Program validation remains in the Rust FFI. */
 internal sealed interface NexaPortableWireFrame {
@@ -57,7 +60,9 @@ internal sealed interface NexaPortableWireFrame {
             }
             val header = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN)
             val version = header.getShort(4).toInt() and 0xffff
-            require(version == NXPD_CODEC_VERSION) { "unsupported Nexa program delta version" }
+            require(
+                version == NXPD_CODEC_VERSION || version == NXPD_CODEC_VERSION_V2,
+            ) { "unsupported Nexa program delta version" }
             require(header.getShort(6).toInt() == 0) { "invalid Nexa program delta flags" }
             val payloadLength = header.getInt(8).toUInt().toLong()
             require(payloadLength == encoded.size.toLong() - NXPD_HEADER_BYTES) {

@@ -564,9 +564,9 @@ fn dev_module_round_trips_as_a_typed_json_payload() {
         &module(vec![text("Hello")], Type::Numeric(NumericType::Int32)),
         "r1",
     );
-    let encoded = serde_json::to_string(&dev_module).expect("serialize DevModule");
-    let decoded: nexa_dev_ir::DevModule =
-        serde_json::from_str(&encoded).expect("deserialize DevModule");
+    let encoded = serde_json::to_string(&dev_module).expect("serialize DevProgram");
+    let decoded: nexa_dev_ir::DevProgram =
+        serde_json::from_str(&encoded).expect("deserialize DevProgram");
 
     assert_eq!(decoded.revision, "r1");
     assert_eq!(decoded.identities, dev_module.identities);

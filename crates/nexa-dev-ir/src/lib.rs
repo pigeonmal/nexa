@@ -4,6 +4,23 @@
 //! adds stable, deterministic identities for state and tree elements so a
 //! connected native development renderer can replace the complete module and
 //! preserve compatible values across later revisions.
+//!
+//! Dev IR is the explicit fallback for programs outside the portable
+//! subset: generated dev hosts mount the portable root first, and only a
+//! portable rejection (server not negotiating `program_delta_v1`, a
+//! baseline rejection with nothing mounted, or a rebuild request) selects
+//! this runtime, always with a visible reason. The portable compiler
+//! (`nexa-compiler/src/portable.rs`) still rejects, among others:
+//! collection/section FastList plans and collection-backed ForEach rows
+//! (no collection-binding wire), optimizer-factored scalar
+//! `SelectionScope`, `Task.launch`/`cancel` handles (no opcode),
+//! Set/Map/range values (no register types), plugin `NativeCall` and
+//! plugin component adapters (no stable capability IDs / wire shape),
+//! per-instance component lifecycle, screen parameters/returns,
+//! `onFocus`/`onBlur`, and dynamic style values/animation/marquee/glass.
+//! Removing any piece below is gated on the corresponding portable
+//! rejection disappearing; `dev_ir_format_version` in the handshake is
+//! additionally shared with portable clients and must stay.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -297,9 +314,6 @@ pub struct DevProgram {
     #[serde(skip)]
     pub change_hint: Option<DevModuleChangeHint>,
 }
-
-/// Compatibility name retained for existing CLI integrations.
-pub type DevModule = DevProgram;
 
 #[derive(Clone, Debug, Default)]
 pub struct DevModuleChangeHint {

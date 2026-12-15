@@ -1241,6 +1241,11 @@ fn constant_to_portable(
             }
             PortableStateValue::List(converted)
         }
+        // Style constants are template decoration, never state values:
+        // a candidate schema declaring one as an initializer is invalid.
+        nexa_bytecode::Constant::Style(_) => {
+            return Err(NexaUpdateStatusV1::InvalidBundle);
+        }
     })
 }
 

@@ -5,6 +5,7 @@ use std::fmt;
 
 pub use nexa_bytecode::{
     CapabilityId, Constant, FunctionBody, FunctionId, Instruction, Register, RegisterType, StateId,
+    StyleButtonShape, StyleColor, StyleShadow, StyleSpec, canonical_style_f64,
 };
 use sha2::{Digest, Sha256};
 
@@ -1016,6 +1017,14 @@ impl PortableProgram {
                     "state initializer constant index",
                 ));
             }
+            if slot
+                .initializer_constant
+                .is_some_and(|i| matches!(tc.constants.get(i as usize), Some(Constant::Style(_))))
+            {
+                return Err(ProgramError::InvalidPayload(
+                    "state initializer must not be a style constant",
+                ));
+            }
         }
         let binding_ids: BTreeSet<_> = self.state_schema.bindings.iter().map(|b| b.id).collect();
         if binding_ids.len() != self.state_schema.bindings.len() {
@@ -1172,6 +1181,50 @@ impl PortableProgram {
         if requires_runtime_abi6 && self.manifest.minimum_runtime_abi < 6 {
             return Err(ProgramError::InvalidPayload(
                 "minimum runtime ABI is too low for aggregate constants or payload-enum extraction",
+            ));
+        }
+        // ABI 7 adds Style section-2 constants (tag 10), the ConcatString /
+        // ordered-comparison / extended-arithmetic opcodes (23..=39), and
+        // `Other`-kind conditional template nodes. The container stays
+        // .nxb v1.0 and the manifest ABI gates, following the ABI 5/6
+        // precedent.
+        let requires_runtime_abi7 = tc
+            .constants
+            .iter()
+            .any(|constant| matches!(constant, Constant::Style(_)))
+            || self.functions.iter().any(|function| {
+                function.instructions.iter().any(|instruction| {
+                    matches!(
+                        instruction,
+                        Instruction::ConcatString { .. }
+                            | Instruction::Less { .. }
+                            | Instruction::LessEqual { .. }
+                            | Instruction::Greater { .. }
+                            | Instruction::GreaterEqual { .. }
+                            | Instruction::SubI32 { .. }
+                            | Instruction::SubI64 { .. }
+                            | Instruction::SubF64 { .. }
+                            | Instruction::MulI32 { .. }
+                            | Instruction::MulI64 { .. }
+                            | Instruction::MulF64 { .. }
+                            | Instruction::DivI32 { .. }
+                            | Instruction::DivI64 { .. }
+                            | Instruction::DivF64 { .. }
+                            | Instruction::RemI32 { .. }
+                            | Instruction::RemI64 { .. }
+                            | Instruction::RemF64 { .. }
+                    )
+                })
+            })
+            || self.templates.iter().any(|template| {
+                template
+                    .nodes
+                    .iter()
+                    .any(|node| node.kind == BuiltinNodeKind::Other)
+            });
+        if requires_runtime_abi7 && self.manifest.minimum_runtime_abi < 7 {
+            return Err(ProgramError::InvalidPayload(
+                "minimum runtime ABI is too low for style constants or ABI 7 bytecode",
             ));
         }
         for template in &self.templates {
@@ -1362,6 +1415,9 @@ fn validate_constant(
             for item in items {
                 validate_constant(item, types_by_id, depth + 1)?;
             }
+        }
+        Constant::Style(spec) => {
+            spec.validate().map_err(ProgramError::InvalidPayload)?;
         }
         _ => {}
     }
@@ -1695,17 +1751,30 @@ fn validate_image_render_node(
     constants: &[Constant],
     resources: &BTreeMap<ResourceId, &ResourceDescriptor>,
 ) -> Result<(), ProgramError> {
-    if node.arguments.len() != 3
+    // ABI 7: an optional fourth argument carries a Style constant.
+    if !(node.arguments.len() == 3 || node.arguments.len() == 4)
         || !node.child_slots.is_empty()
         || !node.bindings.is_empty()
         || !node.functions.is_empty()
     {
         return Err(ProgramError::InvalidPayload("packaged Image node shape"));
     }
+    if node.arguments.len() == 4
+        && !matches!(
+            node.arguments[3],
+            TypedNodeValue::Constant(style_index)
+                if matches!(constants.get(style_index as usize), Some(Constant::Style(_)))
+        )
+    {
+        return Err(ProgramError::InvalidPayload(
+            "packaged Image style argument must be a style constant",
+        ));
+    }
     let [
         TypedNodeValue::Constant(resource_index),
         TypedNodeValue::Bool(_),
         TypedNodeValue::Constant(description_index),
+        ..,
     ] = node.arguments.as_slice()
     else {
         return Err(ProgramError::InvalidPayload(
@@ -2517,8 +2586,321 @@ fn write_constant_depth(w: &mut Writer, c: &Constant, depth: u8) -> Result<(), P
                 write_constant_depth(w, item, depth + 1)?;
             }
         }
+        // ABI 7 style constant (tag 10). Encoding is canonical (see
+        // `StyleSpec`): fields in declaration order, presence bytes,
+        // `-0.0` normalized to `0.0`.
+        Constant::Style(spec) => {
+            w.u8(10);
+            write_style_spec(w, spec)?;
+        }
     }
     Ok(())
+}
+
+fn write_style_f64(w: &mut Writer, value: Option<f64>) {
+    match value {
+        None => w.u8(0),
+        Some(v) => {
+            w.u8(1);
+            w.f64(canonical_style_f64(v));
+        }
+    }
+}
+
+fn write_style_color(w: &mut Writer, value: &Option<StyleColor>) -> Result<(), ProgramError> {
+    match value {
+        None => w.u8(0),
+        Some(StyleColor::Rgba(rgba)) => {
+            w.u8(1);
+            w.u8(1);
+            w.raw(rgba);
+        }
+        Some(StyleColor::Adaptive { light, dark }) => {
+            w.u8(1);
+            w.u8(2);
+            w.raw(light);
+            w.raw(dark);
+        }
+        Some(StyleColor::Token(token)) => {
+            w.u8(1);
+            w.u8(3);
+            w.string(token)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_style_spec(w: &mut Writer, spec: &StyleSpec) -> Result<(), ProgramError> {
+    fn edge(w: &mut Writer, value: &Option<[f64; 4]>) {
+        match value {
+            None => w.u8(0),
+            Some(v) => {
+                w.u8(1);
+                for n in v {
+                    w.f64(canonical_style_f64(*n));
+                }
+            }
+        }
+    }
+    fn opt_u8(w: &mut Writer, value: Option<u8>) {
+        match value {
+            None => w.u8(0),
+            Some(v) => {
+                w.u8(1);
+                w.u8(v);
+            }
+        }
+    }
+    fn opt_i32(w: &mut Writer, value: Option<i32>) {
+        match value {
+            None => w.u8(0),
+            Some(v) => {
+                w.u8(1);
+                w.i32(v);
+            }
+        }
+    }
+    edge(w, &spec.padding);
+    edge(w, &spec.margin);
+    write_style_f64(w, spec.width);
+    write_style_f64(w, spec.height);
+    write_style_f64(w, spec.min_width);
+    write_style_f64(w, spec.max_width);
+    write_style_f64(w, spec.min_height);
+    write_style_f64(w, spec.max_height);
+    write_style_color(w, &spec.background)?;
+    write_style_color(w, &spec.border_color)?;
+    write_style_f64(w, spec.border_width);
+    write_style_f64(w, spec.corner_radius);
+    write_style_f64(w, spec.corner_radius_bottom);
+    write_style_f64(w, spec.opacity);
+    opt_u8(w, spec.alignment);
+    opt_u8(w, spec.horizontal_arrangement);
+    match &spec.shadow {
+        None => w.u8(0),
+        Some(shadow) => {
+            w.u8(1);
+            write_style_color(w, &Some(shadow.color.clone()))?;
+            w.f64(canonical_style_f64(shadow.radius));
+            w.f64(canonical_style_f64(shadow.x));
+            w.f64(canonical_style_f64(shadow.y));
+        }
+    }
+    write_style_f64(w, spec.scale);
+    write_style_f64(w, spec.scale_y);
+    write_style_f64(w, spec.offset_y);
+    write_style_f64(w, spec.rotation);
+    write_style_f64(w, spec.blur);
+    write_style_f64(w, spec.clip_rounded);
+    opt_i32(w, spec.z_index);
+    write_style_color(w, &spec.text_color)?;
+    write_style_f64(w, spec.font_size);
+    opt_u8(w, spec.font_weight);
+    opt_u8(w, spec.font_style);
+    opt_u8(w, spec.font_design);
+    match &spec.font_family {
+        None => w.u8(0),
+        Some(family) => {
+            w.u8(1);
+            w.string(family)?;
+        }
+    }
+    opt_i32(w, spec.line_limit);
+    write_style_f64(w, spec.line_height);
+    write_style_f64(w, spec.letter_spacing);
+    w.u8(spec.italic as u8);
+    w.u8(spec.underline as u8);
+    w.u8(spec.strikethrough as u8);
+    w.u8(spec.selectable as u8);
+    opt_u8(w, spec.button_style);
+    opt_u8(w, spec.button_size);
+    match spec.button_shape {
+        None => w.u8(0),
+        Some(StyleButtonShape::Capsule) => {
+            w.u8(1);
+            w.u8(1);
+        }
+        Some(StyleButtonShape::Circle) => {
+            w.u8(1);
+            w.u8(2);
+        }
+        Some(StyleButtonShape::Rounded(radius)) => {
+            w.u8(1);
+            w.u8(3);
+            w.f64(canonical_style_f64(radius));
+        }
+    }
+    write_style_color(w, &spec.tint)?;
+    w.u8(spec.glass as u8);
+    Ok(())
+}
+
+fn read_style_f64(r: &mut Reader<'_>) -> Result<Option<f64>, ProgramError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => {
+            let v = r.f64()?;
+            if !v.is_finite() || (v == 0.0 && v.is_sign_negative()) {
+                return Err(ProgramError::InvalidPayload("non-canonical style float"));
+            }
+            Ok(Some(v))
+        }
+        _ => Err(ProgramError::InvalidPayload("style option tag")),
+    }
+}
+
+fn read_style_color(r: &mut Reader<'_>) -> Result<Option<StyleColor>, ProgramError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(match r.u8()? {
+            1 => {
+                let b = r.take(4)?;
+                StyleColor::Rgba([b[0], b[1], b[2], b[3]])
+            }
+            2 => {
+                let light = r.take(4)?;
+                let dark = r.take(4)?;
+                StyleColor::Adaptive {
+                    light: [light[0], light[1], light[2], light[3]],
+                    dark: [dark[0], dark[1], dark[2], dark[3]],
+                }
+            }
+            3 => {
+                let token = r.string()?;
+                if token.is_empty() || token.len() > 256 {
+                    return Err(ProgramError::InvalidPayload("style color token length"));
+                }
+                StyleColor::Token(token)
+            }
+            _ => return Err(ProgramError::InvalidPayload("style color tag")),
+        })),
+        _ => Err(ProgramError::InvalidPayload("style color option tag")),
+    }
+}
+
+fn read_style_spec(r: &mut Reader<'_>) -> Result<StyleSpec, ProgramError> {
+    fn edge(r: &mut Reader<'_>) -> Result<Option<[f64; 4]>, ProgramError> {
+        match r.u8()? {
+            0 => Ok(None),
+            1 => {
+                let mut out = [0.0f64; 4];
+                for slot in &mut out {
+                    let v = r.f64()?;
+                    if !v.is_finite() || (v == 0.0 && v.is_sign_negative()) {
+                        return Err(ProgramError::InvalidPayload("non-canonical style float"));
+                    }
+                    *slot = v;
+                }
+                Ok(Some(out))
+            }
+            _ => Err(ProgramError::InvalidPayload("style option tag")),
+        }
+    }
+    fn opt_u8(r: &mut Reader<'_>) -> Result<Option<u8>, ProgramError> {
+        match r.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(r.u8()?)),
+            _ => Err(ProgramError::InvalidPayload("style option tag")),
+        }
+    }
+    fn opt_i32(r: &mut Reader<'_>) -> Result<Option<i32>, ProgramError> {
+        match r.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(r.i32()?)),
+            _ => Err(ProgramError::InvalidPayload("style option tag")),
+        }
+    }
+    fn bool_byte(r: &mut Reader<'_>) -> Result<bool, ProgramError> {
+        match r.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ProgramError::InvalidPayload("style bool tag")),
+        }
+    }
+    fn plain_f64(r: &mut Reader<'_>) -> Result<f64, ProgramError> {
+        let v = r.f64()?;
+        if !v.is_finite() || (v == 0.0 && v.is_sign_negative()) {
+            return Err(ProgramError::InvalidPayload("non-canonical style float"));
+        }
+        Ok(v)
+    }
+    let padding = edge(r)?;
+    let margin = edge(r)?;
+    let spec = StyleSpec {
+        padding,
+        margin,
+        width: read_style_f64(r)?,
+        height: read_style_f64(r)?,
+        min_width: read_style_f64(r)?,
+        max_width: read_style_f64(r)?,
+        min_height: read_style_f64(r)?,
+        max_height: read_style_f64(r)?,
+        background: read_style_color(r)?,
+        border_color: read_style_color(r)?,
+        border_width: read_style_f64(r)?,
+        corner_radius: read_style_f64(r)?,
+        corner_radius_bottom: read_style_f64(r)?,
+        opacity: read_style_f64(r)?,
+        alignment: opt_u8(r)?,
+        horizontal_arrangement: opt_u8(r)?,
+        shadow: match r.u8()? {
+            0 => None,
+            1 => Some(Box::new(StyleShadow {
+                color: read_style_color(r)?
+                    .ok_or(ProgramError::InvalidPayload("style shadow color"))?,
+                radius: plain_f64(r)?,
+                x: plain_f64(r)?,
+                y: plain_f64(r)?,
+            })),
+            _ => return Err(ProgramError::InvalidPayload("style option tag")),
+        },
+        scale: read_style_f64(r)?,
+        scale_y: read_style_f64(r)?,
+        offset_y: read_style_f64(r)?,
+        rotation: read_style_f64(r)?,
+        blur: read_style_f64(r)?,
+        clip_rounded: read_style_f64(r)?,
+        z_index: opt_i32(r)?,
+        text_color: read_style_color(r)?,
+        font_size: read_style_f64(r)?,
+        font_weight: opt_u8(r)?,
+        font_style: opt_u8(r)?,
+        font_design: opt_u8(r)?,
+        font_family: match r.u8()? {
+            0 => None,
+            1 => {
+                let family = r.string()?;
+                if family.is_empty() || family.len() > 256 {
+                    return Err(ProgramError::InvalidPayload("style font family length"));
+                }
+                Some(family)
+            }
+            _ => return Err(ProgramError::InvalidPayload("style option tag")),
+        },
+        line_limit: opt_i32(r)?,
+        line_height: read_style_f64(r)?,
+        letter_spacing: read_style_f64(r)?,
+        italic: bool_byte(r)?,
+        underline: bool_byte(r)?,
+        strikethrough: bool_byte(r)?,
+        selectable: bool_byte(r)?,
+        button_style: opt_u8(r)?,
+        button_size: opt_u8(r)?,
+        button_shape: match r.u8()? {
+            0 => None,
+            1 => Some(match r.u8()? {
+                1 => StyleButtonShape::Capsule,
+                2 => StyleButtonShape::Circle,
+                3 => StyleButtonShape::Rounded(plain_f64(r)?),
+                _ => return Err(ProgramError::InvalidPayload("style button shape tag")),
+            }),
+            _ => return Err(ProgramError::InvalidPayload("style option tag")),
+        },
+        tint: read_style_color(r)?,
+        glass: bool_byte(r)?,
+    };
+    spec.validate().map_err(ProgramError::InvalidPayload)?;
+    Ok(spec)
 }
 fn read_constant(r: &mut Reader<'_>) -> Result<Constant, ProgramError> {
     read_constant_depth(r, 0)
@@ -2572,6 +2954,7 @@ fn read_constant_depth(r: &mut Reader<'_>, depth: u8) -> Result<Constant, Progra
             }
             Constant::List(items)
         }
+        10 => Constant::Style(read_style_spec(r)?),
         _ => return Err(ProgramError::InvalidPayload("constant kind")),
     })
 }
@@ -3094,6 +3477,75 @@ fn write_instruction(w: &mut Writer, i: &Instruction) -> Result<(), ProgramError
             reg(w, *source);
             w.u32(*variant)
         }
+        // ABI 7 opcodes (23..=39): three-register shapes like Add/Equal.
+        Instruction::ConcatString { dst, lhs, rhs } => {
+            w.u8(23);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::Less { dst, lhs, rhs } => {
+            w.u8(24);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::LessEqual { dst, lhs, rhs } => {
+            w.u8(25);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::Greater { dst, lhs, rhs } => {
+            w.u8(26);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::GreaterEqual { dst, lhs, rhs } => {
+            w.u8(27);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::SubI32 { dst, lhs, rhs } => {
+            w.u8(28);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::SubI64 { dst, lhs, rhs } => {
+            w.u8(29);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::SubF64 { dst, lhs, rhs } => {
+            w.u8(30);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::MulI32 { dst, lhs, rhs } => {
+            w.u8(31);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::MulI64 { dst, lhs, rhs } => {
+            w.u8(32);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::MulF64 { dst, lhs, rhs } => {
+            w.u8(33);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::DivI32 { dst, lhs, rhs } => {
+            w.u8(34);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::DivI64 { dst, lhs, rhs } => {
+            w.u8(35);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::DivF64 { dst, lhs, rhs } => {
+            w.u8(36);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::RemI32 { dst, lhs, rhs } => {
+            w.u8(37);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::RemI64 { dst, lhs, rhs } => {
+            w.u8(38);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
+        Instruction::RemF64 { dst, lhs, rhs } => {
+            w.u8(39);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
     }
     Ok(())
 }
@@ -3187,6 +3639,33 @@ fn read_instruction(r: &mut Reader<'_>) -> Result<Instruction, ProgramError> {
             source: read_reg(r)?,
             variant: r.u32()?,
         },
+        // ABI 7 three-register opcodes (23..=39). Tags 5..=8 use the same
+        // shape above; keep this arm explicit so the mapping stays auditable.
+        23..=39 => {
+            let tag = r.b[r.p - 1];
+            let dst = read_reg(r)?;
+            let lhs = read_reg(r)?;
+            let rhs = read_reg(r)?;
+            match tag {
+                23 => Instruction::ConcatString { dst, lhs, rhs },
+                24 => Instruction::Less { dst, lhs, rhs },
+                25 => Instruction::LessEqual { dst, lhs, rhs },
+                26 => Instruction::Greater { dst, lhs, rhs },
+                27 => Instruction::GreaterEqual { dst, lhs, rhs },
+                28 => Instruction::SubI32 { dst, lhs, rhs },
+                29 => Instruction::SubI64 { dst, lhs, rhs },
+                30 => Instruction::SubF64 { dst, lhs, rhs },
+                31 => Instruction::MulI32 { dst, lhs, rhs },
+                32 => Instruction::MulI64 { dst, lhs, rhs },
+                33 => Instruction::MulF64 { dst, lhs, rhs },
+                34 => Instruction::DivI32 { dst, lhs, rhs },
+                35 => Instruction::DivI64 { dst, lhs, rhs },
+                36 => Instruction::DivF64 { dst, lhs, rhs },
+                37 => Instruction::RemI32 { dst, lhs, rhs },
+                38 => Instruction::RemI64 { dst, lhs, rhs },
+                _ => Instruction::RemF64 { dst, lhs, rhs },
+            }
+        }
         _ => return Err(ProgramError::InvalidPayload("instruction opcode")),
     })
 }

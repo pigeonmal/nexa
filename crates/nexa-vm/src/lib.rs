@@ -142,6 +142,11 @@ impl Value {
                     .map(|payload| Box::new(Self::from_constant(payload))),
             },
             Constant::List(items) => Self::List(items.iter().map(Self::from_constant).collect()),
+            // Style constants are template-only (ABI 7) and never inhabit
+            // registers; program validation rejects `Const` uses, so this
+            // arm is unreachable for verified programs. Map to empty bytes
+            // instead of panicking so defensive callers stay total.
+            Constant::Style(_) => Self::Bytes(Vec::new()),
         }
     }
 }
@@ -497,6 +502,8 @@ pub enum VmError {
     ValueLimitExceeded,
     TotalValueLimitExceeded,
     IntegerOverflow,
+    DivisionByZero,
+    ComparisonUndefined,
     IndexOutOfBounds,
     EnumVariantMismatch,
     MissingReturn(FunctionId),
@@ -1482,6 +1489,145 @@ impl VerifiedProgram {
                     let b = self.read_register(id, *rhs, function, &registers)?;
                     self.write_register(id, *dst, Value::Bool(a == b), function, &mut registers)?;
                 }
+                Instruction::ConcatString { dst, lhs, rhs } => {
+                    let Value::String(a) = self.read_register(id, *lhs, function, &registers)?
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *lhs,
+                        });
+                    };
+                    let Value::String(b) = self.read_register(id, *rhs, function, &registers)?
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *rhs,
+                        });
+                    };
+                    if a.len()
+                        .checked_add(b.len())
+                        .is_none_or(|total| total > self.limits.max_value_bytes)
+                    {
+                        return Err(VmError::ValueLimitExceeded);
+                    }
+                    let mut joined = String::with_capacity(a.len() + b.len());
+                    joined.push_str(a);
+                    joined.push_str(b);
+                    self.write_register(id, *dst, Value::String(joined), function, &mut registers)?;
+                }
+                Instruction::Less { dst, lhs, rhs }
+                | Instruction::LessEqual { dst, lhs, rhs }
+                | Instruction::Greater { dst, lhs, rhs }
+                | Instruction::GreaterEqual { dst, lhs, rhs } => {
+                    let op = match instruction {
+                        Instruction::Less { .. } => 0,
+                        Instruction::LessEqual { .. } => 1,
+                        Instruction::Greater { .. } => 2,
+                        _ => 3,
+                    };
+                    let a = self.read_register(id, *lhs, function, &registers)?.clone();
+                    let b = self.read_register(id, *rhs, function, &registers)?.clone();
+                    let ordering = match (&a, &b) {
+                        (Value::I32(x), Value::I32(y)) => Some(x.cmp(y)),
+                        (Value::I64(x), Value::I64(y)) => Some(x.cmp(y)),
+                        (Value::F64(x), Value::F64(y)) => x.partial_cmp(y),
+                        (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
+                        _ => None,
+                    }
+                    .ok_or(VmError::ComparisonUndefined)?;
+                    let result = match op {
+                        0 => ordering.is_lt(),
+                        1 => !ordering.is_gt(),
+                        2 => ordering.is_gt(),
+                        _ => !ordering.is_lt(),
+                    };
+                    self.write_register(id, *dst, Value::Bool(result), function, &mut registers)?;
+                }
+                Instruction::SubI32 { dst, lhs, rhs }
+                | Instruction::SubI64 { dst, lhs, rhs }
+                | Instruction::SubF64 { dst, lhs, rhs }
+                | Instruction::MulI32 { dst, lhs, rhs }
+                | Instruction::MulI64 { dst, lhs, rhs }
+                | Instruction::MulF64 { dst, lhs, rhs }
+                | Instruction::DivI32 { dst, lhs, rhs }
+                | Instruction::DivI64 { dst, lhs, rhs }
+                | Instruction::DivF64 { dst, lhs, rhs }
+                | Instruction::RemI32 { dst, lhs, rhs }
+                | Instruction::RemI64 { dst, lhs, rhs }
+                | Instruction::RemF64 { dst, lhs, rhs } => {
+                    let (kind, dst, lhs, rhs) = match instruction {
+                        Instruction::SubI32 { dst, lhs, rhs } => (0, *dst, *lhs, *rhs),
+                        Instruction::SubI64 { dst, lhs, rhs } => (1, *dst, *lhs, *rhs),
+                        Instruction::SubF64 { dst, lhs, rhs } => (2, *dst, *lhs, *rhs),
+                        Instruction::MulI32 { dst, lhs, rhs } => (3, *dst, *lhs, *rhs),
+                        Instruction::MulI64 { dst, lhs, rhs } => (4, *dst, *lhs, *rhs),
+                        Instruction::MulF64 { dst, lhs, rhs } => (5, *dst, *lhs, *rhs),
+                        Instruction::DivI32 { dst, lhs, rhs } => (6, *dst, *lhs, *rhs),
+                        Instruction::DivI64 { dst, lhs, rhs } => (7, *dst, *lhs, *rhs),
+                        Instruction::DivF64 { dst, lhs, rhs } => (8, *dst, *lhs, *rhs),
+                        Instruction::RemI32 { dst, lhs, rhs } => (9, *dst, *lhs, *rhs),
+                        Instruction::RemI64 { dst, lhs, rhs } => (10, *dst, *lhs, *rhs),
+                        _ => (11, *dst, *lhs, *rhs),
+                    };
+                    let _ = (dst, lhs, rhs);
+                    let value = match kind {
+                        0 | 3 | 6 | 9 => {
+                            let a = as_i32(self.read_register(id, lhs, function, &registers)?)?;
+                            let b = as_i32(self.read_register(id, rhs, function, &registers)?)?;
+                            let r = match kind {
+                                0 => a.checked_sub(b),
+                                3 => a.checked_mul(b),
+                                6 => {
+                                    if b == 0 {
+                                        return Err(VmError::DivisionByZero);
+                                    }
+                                    a.checked_div(b)
+                                }
+                                _ => {
+                                    if b == 0 {
+                                        return Err(VmError::DivisionByZero);
+                                    }
+                                    a.checked_rem(b)
+                                }
+                            }
+                            .ok_or(VmError::IntegerOverflow)?;
+                            Value::I32(r)
+                        }
+                        2 | 5 | 8 | 11 => {
+                            let a = as_f64(self.read_register(id, lhs, function, &registers)?)?;
+                            let b = as_f64(self.read_register(id, rhs, function, &registers)?)?;
+                            Value::F64(match kind {
+                                2 => a - b,
+                                5 => a * b,
+                                8 => a / b,
+                                _ => a % b,
+                            })
+                        }
+                        _ => {
+                            let a = as_i64(self.read_register(id, lhs, function, &registers)?)?;
+                            let b = as_i64(self.read_register(id, rhs, function, &registers)?)?;
+                            let r = match kind {
+                                1 => a.checked_sub(b),
+                                4 => a.checked_mul(b),
+                                7 => {
+                                    if b == 0 {
+                                        return Err(VmError::DivisionByZero);
+                                    }
+                                    a.checked_div(b)
+                                }
+                                _ => {
+                                    if b == 0 {
+                                        return Err(VmError::DivisionByZero);
+                                    }
+                                    a.checked_rem(b)
+                                }
+                            }
+                            .ok_or(VmError::IntegerOverflow)?;
+                            Value::I64(r)
+                        }
+                    };
+                    self.write_register(id, dst, value, function, &mut registers)?;
+                }
                 Instruction::Jump { target } => {
                     pc = *target as usize;
                     continue;
@@ -2201,6 +2347,23 @@ fn read_registers(instruction: &Instruction) -> Vec<Register> {
         Instruction::AddI32 { lhs, rhs, .. }
         | Instruction::AddI64 { lhs, rhs, .. }
         | Instruction::AddF64 { lhs, rhs, .. }
+        | Instruction::SubI32 { lhs, rhs, .. }
+        | Instruction::SubI64 { lhs, rhs, .. }
+        | Instruction::SubF64 { lhs, rhs, .. }
+        | Instruction::MulI32 { lhs, rhs, .. }
+        | Instruction::MulI64 { lhs, rhs, .. }
+        | Instruction::MulF64 { lhs, rhs, .. }
+        | Instruction::DivI32 { lhs, rhs, .. }
+        | Instruction::DivI64 { lhs, rhs, .. }
+        | Instruction::DivF64 { lhs, rhs, .. }
+        | Instruction::RemI32 { lhs, rhs, .. }
+        | Instruction::RemI64 { lhs, rhs, .. }
+        | Instruction::RemF64 { lhs, rhs, .. }
+        | Instruction::ConcatString { lhs, rhs, .. }
+        | Instruction::Less { lhs, rhs, .. }
+        | Instruction::LessEqual { lhs, rhs, .. }
+        | Instruction::Greater { lhs, rhs, .. }
+        | Instruction::GreaterEqual { lhs, rhs, .. }
         | Instruction::Equal { lhs, rhs, .. } => vec![*lhs, *rhs],
         Instruction::JumpIf { condition, .. } => vec![*condition],
         Instruction::Call { args, .. }
@@ -2226,6 +2389,23 @@ fn written_registers(instruction: &Instruction) -> Vec<Register> {
         | Instruction::AddI32 { dst, .. }
         | Instruction::AddI64 { dst, .. }
         | Instruction::AddF64 { dst, .. }
+        | Instruction::SubI32 { dst, .. }
+        | Instruction::SubI64 { dst, .. }
+        | Instruction::SubF64 { dst, .. }
+        | Instruction::MulI32 { dst, .. }
+        | Instruction::MulI64 { dst, .. }
+        | Instruction::MulF64 { dst, .. }
+        | Instruction::DivI32 { dst, .. }
+        | Instruction::DivI64 { dst, .. }
+        | Instruction::DivF64 { dst, .. }
+        | Instruction::RemI32 { dst, .. }
+        | Instruction::RemI64 { dst, .. }
+        | Instruction::RemF64 { dst, .. }
+        | Instruction::ConcatString { dst, .. }
+        | Instruction::Less { dst, .. }
+        | Instruction::LessEqual { dst, .. }
+        | Instruction::Greater { dst, .. }
+        | Instruction::GreaterEqual { dst, .. }
         | Instruction::Equal { dst, .. }
         | Instruction::MakeRecord { dst, .. }
         | Instruction::GetField { dst, .. }

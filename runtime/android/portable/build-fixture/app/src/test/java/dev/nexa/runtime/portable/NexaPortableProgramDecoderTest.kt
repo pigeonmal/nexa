@@ -143,9 +143,11 @@ class NexaPortableProgramDecoderTest {
 
     @Test
     fun acceptsRuntimeAbi6AndRejectsAbi7() {
+        // ABI 7 host support: manifests up to ABI 7 mount; ABI 8 fails closed.
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 6u))
+        decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 7u))
         assertThrows(IllegalArgumentException::class.java) {
-            decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 7u))
+            decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 8u))
         }
     }
 
@@ -927,7 +929,10 @@ class NexaPortableProgramDecoderTest {
         }
 
         // Tag-7 records parse, then the fixture's two-argument Text node is
-        // rejected by the mount subset before any tree is committed.
+        // rejected by the mount subset before any tree is committed: a
+        // multi-argument Text must be interpolated localization whose first
+        // argument is the constant key, and the fixture's leading extraction
+        // argument fails closed with that diagnostic.
         val failure = assertThrows(IllegalArgumentException::class.java) {
             decodeNexaPortableProgram(
                 NexaPortableRuntimeSnapshot(
@@ -938,7 +943,7 @@ class NexaPortableProgramDecoderTest {
                 ),
             )
         }
-        assertEquals("Text requires one value", failure.message)
+        assertEquals("interpolated text requires a constant localization key", failure.message)
     }
 
     @Test
@@ -1229,6 +1234,343 @@ class NexaPortableProgramDecoderTest {
     fun rejectsExcessivelyDeepRenderTreeWithoutRecursingUnboundedly() {
         val snapshot = snapshotFor(strings = listOf("First"), wrapperDepth = 257)
         assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(snapshot) }
+    }
+
+    /** Encodes one ABI 7 style constant (tag 10) with padding/fontSize/italic set. */
+    private fun styleConstant(
+        padding: List<Double>? = listOf(1.0, 2.0, 3.0, 4.0),
+        fontSize: Double? = 20.0,
+        italic: Boolean = true,
+        alignmentCode: Int? = null,
+    ): ByteArray = section {
+        u8(10)
+        fun edge(values: List<Double>?) {
+            if (values == null) u8(0) else {
+                u8(1)
+                values.forEach { f64(it) }
+            }
+        }
+        fun optF64(value: Double?) {
+            if (value == null) u8(0) else { u8(1); f64(value) }
+        }
+        fun optColor() { u8(0) }
+        edge(padding) // padding
+        edge(null) // margin
+        optF64(null); optF64(null); optF64(null); optF64(null); optF64(null); optF64(null) // frame
+        optColor(); optColor() // background, border color
+        optF64(null); optF64(null); optF64(null); optF64(null) // border width/corner/opacity
+        if (alignmentCode == null) u8(0) else { u8(1); u8(alignmentCode) }
+        u8(0) // horizontal arrangement
+        u8(0) // shadow
+        optF64(null); optF64(null); optF64(null); optF64(null); optF64(null); optF64(null) // effects
+        u8(0) // z-index
+        optColor() // text color
+        optF64(fontSize)
+        u8(0); u8(0); u8(0) // weight/style/design
+        u8(0) // font family
+        u8(0) // line limit
+        optF64(null); optF64(null) // line height/letter spacing
+        u8(if (italic) 1 else 0); u8(0); u8(0); u8(0) // italic/underline/strikethrough/selectable
+        u8(0); u8(0) // button style/size
+        u8(0) // button shape
+        optColor() // tint
+        u8(0) // glass
+    }
+
+    @Test
+    fun decodesAbi7StyleConstantAsTrailingTextArgument() {
+        val constantsSection = typesAndConstantsSection(
+            emptyList(),
+            listOf(stringConstant("Hello"), styleConstant()),
+        )
+        val snapshot = snapshotFor(
+            strings = emptyList(),
+            minimumRuntimeAbi = 7u,
+            constantsSection = constantsSection,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ConstantRef(0u),
+                                TypedValueFixture.ConstantRef(1u),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val text = decodeNexaPortableProgram(snapshot).app.screens.single().content
+            as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("Hello"), text.value)
+        val style = text.style ?: error("missing decoded style")
+        assertEquals(listOf(1.0, 2.0, 3.0, 4.0), style.padding)
+        assertEquals(20.0, style.fontSize)
+        assertEquals(true, style.italic)
+        assertEquals(null, style.margin)
+        assertEquals(null, style.background)
+    }
+
+    @Test
+    fun rejectsStyleConstantBelowAbi7AndUnknownEnumCodes() {
+        val constantsSection = typesAndConstantsSection(
+            emptyList(),
+            listOf(stringConstant("Hello"), styleConstant()),
+        )
+        val abi6 = snapshotFor(
+            strings = emptyList(),
+            minimumRuntimeAbi = 6u,
+            constantsSection = constantsSection,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(TypedValueFixture.ConstantRef(0u)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertThrows(IllegalArgumentException::class.java) { decodeNexaPortableProgram(abi6) }
+
+        // Direct section decode: unknown alignment code (9 > End=2) fails closed.
+        val badStyle = typesAndConstantsSection(
+            emptyList(),
+            listOf(styleConstant(alignmentCode = 9)),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeConstantsSection(badStyle, minimumRuntimeAbi = 7u)
+        }
+        // And a well-formed style-only pool decodes at ABI 7.
+        val goodStyle = typesAndConstantsSection(emptyList(), listOf(styleConstant()))
+        val decoded = decodeConstantsSection(goodStyle, minimumRuntimeAbi = 7u)
+        assertTrue(decoded.single() is NxbConstant.StyleValue)
+    }
+
+    @Test
+    fun decodesInterpolatedLocalizedTextKeyAndBindingArg() {
+        val fingerprint = ByteArray(32) { 1 }
+        val snapshot = snapshotFor(
+            strings = listOf("Hello, {name}", "Ada"),
+            minimumRuntimeAbi = 7u,
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, 1u, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
+            stateEntries = listOf(
+                NexaVmStateEntry(5u, 2u, fingerprint, NexaPortableValue.StringValue("Ada")),
+            ),
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ConstantRef(0u),
+                                TypedValueFixture.BindingRef(7u),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val decoded = decodeNexaPortableProgram(snapshot)
+        val text = decoded.app.screens.single().content as NexaPortableNode.TextNode
+        assertEquals(
+            NexaPortableText.Interpolated(
+                "Hello, {name}",
+                listOf(
+                    NexaPortableTextArgument.BindingArg(NexaBindingKey(100L, 7), "Ada"),
+                ),
+            ),
+            text.value,
+        )
+        val bindings = NexaPortableBindingState()
+        bindings.replaceAll(decoded.initialBindings, decoded.stateEntries)
+        // Absent catalog key: compiled interpolation rendering.
+        assertEquals("Hello, Ada", resolveText(text.value, bindings))
+        // Catalog-present: substitute into the localized format string.
+        val catalogs = NexaPortableContentCatalogSet(
+            artifactDigest = "test",
+            catalogsById = mapOf(
+                "resource-3" to NexaPortableContentCatalog(
+                    "resource-3",
+                    NexaPortableContentKind.STRINGS,
+                    "fr",
+                    mapOf("Hello, {name}" to "Bonjour, {name}"),
+                ),
+            ),
+        )
+        assertEquals("Bonjour, Ada", resolveText(text.value, bindings, contentCatalogs = catalogs))
+        // Formatter: {} sequential, {n} indexed (independent of the
+        // sequential counter, which only {} and {name} advance).
+        assertEquals("a-b-b", formatPortableInterpolated("{}-{1}-{}", listOf("a", "b")))
+        assertEquals("x {}", formatPortableInterpolated("{name} {}", listOf("x")))
+    }
+
+    private fun twoTextTemplatesSnapshot(first: UInt, second: UInt): NexaPortableRuntimeSnapshot =
+        snapshotFor(
+            strings = listOf("First", "Second"),
+            minimumRuntimeAbi = 2u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(TypedValueFixture.ConstantRef(first)),
+                        ),
+                    ),
+                ),
+                TemplateFixture(
+                    8u,
+                    listOf(200L),
+                    listOf(
+                        RenderNodeFixture(
+                            200L,
+                            1,
+                            listOf(TypedValueFixture.ConstantRef(second)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    @Test
+    fun incrementalPatchRebuildsOnlyTemplateReferencingChangedConstant() {
+        val base = decodeNexaPortableProgram(twoTextTemplatesSnapshot(0u, 1u))
+        val baseCache = base.decodeCache ?: error("missing decode cache")
+        // Candidate: same templates wire, pool entry 0 changed in place.
+        val candidateSnapshot = snapshotFor(
+            strings = listOf("First changed", "Second"),
+            minimumRuntimeAbi = 2u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(TypedValueFixture.ConstantRef(0u)),
+                        ),
+                    ),
+                ),
+                TemplateFixture(
+                    8u,
+                    listOf(200L),
+                    listOf(
+                        RenderNodeFixture(
+                            200L,
+                            1,
+                            listOf(TypedValueFixture.ConstantRef(1u)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val incremental = decodeNexaPortableProgramIncremental(candidateSnapshot, baseCache, null)
+            ?: error("incremental decode returned null")
+        val full = decodeNexaPortableProgram(candidateSnapshot)
+        assertEquals(full.app.screens, incremental.app.screens)
+        assertEquals(full.initialBindings, incremental.initialBindings)
+        assertEquals(full.stateBindings, incremental.stateBindings)
+        // The untouched template's built screen is reused by identity.
+        assertTrue(incremental.app.screens[1] === base.app.screens[1])
+        assertTrue(incremental.app.screens[0] !== base.app.screens[0])
+        val firstText = incremental.app.screens[0].content as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("First changed"), firstText.value)
+    }
+
+    @Test
+    fun incrementalPatchAppliesDeltaTemplateMapFromNxpd() {
+        val base = decodeNexaPortableProgram(twoTextTemplatesSnapshot(0u, 1u))
+        val baseCache = base.decodeCache ?: error("missing decode cache")
+        // Candidate swaps template 7's text to constant 1 ("Second").
+        val candidateSnapshot = twoTextTemplatesSnapshot(1u, 1u)
+        // NXPD v1 delta carrying exactly that one replacement template.
+        val templateBytes = section {
+            u32(1u)
+            u32(7u)
+            u32(1u); u64(100L)
+            u32(1u)
+            u64(100L); u16(1); u32(1u); u8(1); u32(1u); u32(0u); u32(0u); u32(0u)
+        }
+        val body = section {
+            u64(1L); u64(2L)
+            u32(0u) // functions map
+            u32(1u); u32(7u); u8(1); u32(templateBytes.size.toUInt()); bytes(templateBytes)
+            u32(0u) // declarations
+            u32(8u); bytes(ByteArray(8)) // empty upsert schema
+            u32(0u); u32(0u) // state removals
+            u32(0u) // resources map
+            u32(0u) // required capabilities
+        }
+        val cleanDelta = section {
+            bytes(byteArrayOf('N'.code.toByte(), 'X'.code.toByte(), 'P'.code.toByte(), 'D'.code.toByte()))
+            u16(1); u16(0); u32(body.size.toUInt())
+            bytes(body)
+        }
+        val parsed = parseNexaPortableDeltaTemplates(cleanDelta)
+        assertEquals(setOf(7u), parsed.keys)
+        val incremental = decodeNexaPortableProgramIncremental(candidateSnapshot, baseCache, cleanDelta)
+            ?: error("incremental delta decode returned null")
+        val full = decodeNexaPortableProgram(candidateSnapshot)
+        assertEquals(full.app.screens, incremental.app.screens)
+        assertTrue(incremental.app.screens[1] === base.app.screens[1])
+        val firstText = incremental.app.screens[0].content as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("Second"), firstText.value)
+    }
+
+    @Test
+    fun incrementalPatchFallsBackWhenStateSchemaChanges() {
+        val base = decodeNexaPortableProgram(twoTextTemplatesSnapshot(0u, 1u))
+        val baseCache = base.decodeCache ?: error("missing decode cache")
+        val fingerprint = ByteArray(32) { 3 }
+        val candidate = snapshotFor(
+            strings = listOf("First", "Second"),
+            minimumRuntimeAbi = 2u,
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, null, emptyList())),
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(TypedValueFixture.ConstantRef(0u)),
+                        ),
+                    ),
+                ),
+                TemplateFixture(
+                    8u,
+                    listOf(200L),
+                    listOf(
+                        RenderNodeFixture(
+                            200L,
+                            1,
+                            listOf(TypedValueFixture.ConstantRef(1u)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(null, decodeNexaPortableProgramIncremental(candidate, baseCache, null))
+        // The full decoder still handles the schema-changed candidate.
+        decodeNexaPortableProgram(candidate)
     }
 
     private fun snapshotFor(

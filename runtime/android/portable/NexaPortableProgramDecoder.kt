@@ -2,7 +2,6 @@ package dev.nexa.runtime.portable
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 
 private const val NXB_HEADER_BYTES = 32
@@ -13,7 +12,7 @@ private const val NXB_MAX_POOL_ITEMS = 1_000_000
 private const val NXB_MAX_RECORD_ITEMS = 65_536
 private const val NXB_MAX_CONSTANT_DEPTH = 16
 private const val NXB_MAX_RENDER_DEPTH = 256
-private const val NEXA_PORTABLE_RUNTIME_ABI = 6u
+private const val NEXA_PORTABLE_RUNTIME_ABI = 7u
 private const val NEXA_PORTABLE_MAX_LIST_COUNT = 100_000
 
 internal data class NexaPortableDecodedProgram(
@@ -32,6 +31,48 @@ internal data class NexaPortableDecodedProgram(
     val stateEntries: List<NexaVmStateEntry> = emptyList(),
     /** Section-7 descriptors keyed `resource-<id>`; empty when absent. */
     val resourceDescriptors: Map<String, NexaPortableResourceDescriptor> = emptyMap(),
+    /**
+     * Raw decoded sections plus per-template screens/contributions of this
+     * exact decode, retained by the owning session as the base for the next
+     * incremental delta patch. Null only for hand-built test values; the
+     * owning session promotes a candidate's cache atomically with its
+     * program, so a rollback leaves the confirmed cache untouched.
+     */
+    val decodeCache: NexaPortableProgramDecodeCache? = null,
+)
+
+/** One template's contribution to a decoded program's binding projections. */
+internal data class NexaPortableTemplateContribution(
+    val initialBindings: List<NexaPortableUpdate>,
+    val stateBindings: Map<UInt, List<NexaBindingKey>>,
+)
+
+/**
+ * Immutable decoded-program cache: section digests, decoded constants /
+ * state schema / render templates / resource descriptors, the built screen
+ * per template id, each template's binding contribution, and the effective
+ * VM state entries the contributions were seeded from. Incremental delta
+ * decoding reuses every entry whose inputs provably did not change and
+ * rebuilds only the affected templates.
+ */
+internal class NexaPortableProgramDecodeCache(
+    val appIdentity: String,
+    val minimumRuntimeAbi: UInt,
+    val sectionDigests: Map<Int, ByteArray>,
+    val constants: List<NxbConstant>,
+    val stateSchema: NxbStateSchema,
+    val templates: List<NxbTemplate>,
+    val resourceDescriptors: Map<String, NexaPortableResourceDescriptor>,
+    val screensByTemplateId: Map<UInt, NexaPortableScreen>,
+    val contributionsByTemplateId: Map<UInt, NexaPortableTemplateContribution>,
+    val stateEntries: List<NexaVmStateEntry>,
+    /**
+     * Raw section-2 bytes of this decode. The incremental pool patch scans
+     * entry ranges in old vs new bytes and materializes only the entries
+     * whose bytes actually changed, instead of decoding ~20k strings to
+     * find the one literal an edit touched.
+     */
+    val constantsSectionBytes: ByteArray,
 )
 
 /**
@@ -91,39 +132,22 @@ internal fun decodeNexaPortableProgram(
     // Bindings consume the canonical entry (mounted instance 0, no item key);
     // a v1-upgraded entry carries an empty app and resolves to the manifest
     // identity. Every entry must belong to this program's schema.
-    val effectiveEntries = snapshot.state.entries.map { entry ->
-        val app = entry.app.ifEmpty { manifest.appIdentity }
-        require(app == manifest.appIdentity) { "VM state app identity mismatch" }
-        if (app == entry.app) entry else entry.copy(app = app)
-    }
-    require(effectiveEntries.map { it.identity }.toSet().size == effectiveEntries.size) {
-        "duplicate VM state identity"
-    }
-    effectiveEntries.forEach { value ->
-        val slot = slotById[value.stateId]
-            ?: throw IllegalArgumentException("VM state references missing schema slot")
-        require(value.declarationOwner == slot.declarationOwner) { "VM state owner mismatch" }
-        require(value.typeFingerprint.contentEquals(slot.fingerprint)) { "VM state type fingerprint mismatch" }
-    }
+    val effectiveEntries = effectiveStateEntries(snapshot, manifest.appIdentity, slotById)
     val entriesByState = effectiveEntries.groupBy { it.stateId }
-    val valuesByState = linkedMapOf<UInt, NexaVmStateEntry>()
-    // Row 0 item-keyed entries seed row-indexed extraction resolution at
-    // mount; later rows resolve from the identity-keyed binding store.
-    val rowZeroValuesByState = linkedMapOf<UInt, NexaVmStateEntry>()
-    entriesByState.forEach { (stateId, entriesForSlot) ->
-        val canonical = entriesForSlot.filter { it.identity.isCanonical }
-        require(canonical.size <= 1) { "duplicate canonical VM state entry" }
-        canonical.singleOrNull()?.let { valuesByState[stateId] = it }
-        entriesForSlot.firstOrNull {
-            it.identity.collectionItemKey == NexaCollectionItemKey.I64(0L)
-        }?.let { rowZeroValuesByState[stateId] = it }
-    }
+    val (valuesByState, rowZeroValuesByState) = canonicalStateValues(effectiveEntries)
 
     val initialBindings = mutableListOf<NexaPortableUpdate>()
     val stateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
+    val screensByTemplateId = linkedMapOf<UInt, NexaPortableScreen>()
+    val contributionsByTemplateId = linkedMapOf<UInt, NexaPortableTemplateContribution>()
     val screens = templates.map { template ->
         require(template.roots.isNotEmpty()) { "portable template has no roots" }
-        NexaPortableScreen(
+        // Per-template contributions let the incremental delta path rebuild
+        // exactly one template's screen and bindings while reusing every
+        // other template's built tree verbatim.
+        val templateInitialBindings = mutableListOf<NexaPortableUpdate>()
+        val templateStateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
+        val screen = NexaPortableScreen(
             id = template.id.toLong(),
             title = manifest.appIdentity,
             content = buildRenderTree(
@@ -134,11 +158,21 @@ internal fun decodeNexaPortableProgram(
                 valuesByState = valuesByState,
                 rowZeroValuesByState = rowZeroValuesByState,
                 stateIdsWithEntries = entriesByState.keys,
-                initialBindings = initialBindings,
-                stateBindings = stateBindings,
+                initialBindings = templateInitialBindings,
+                stateBindings = templateStateBindings,
                 resourceDescriptors = resourceDescriptors,
             ),
         )
+        initialBindings += templateInitialBindings
+        templateStateBindings.forEach { (stateId, keys) ->
+            stateBindings.getOrPut(stateId) { mutableListOf() } += keys
+        }
+        screensByTemplateId[template.id] = screen
+        contributionsByTemplateId[template.id] = NexaPortableTemplateContribution(
+            initialBindings = templateInitialBindings.toList(),
+            stateBindings = templateStateBindings.mapValues { (_, keys) -> keys.toList() },
+        )
+        screen
     }
     val screenIds = screens.map { it.id }.toSet()
     screens.forEach { screen -> validateNavigationDestinations(screen.content, screenIds) }
@@ -155,7 +189,70 @@ internal fun decodeNexaPortableProgram(
         },
         stateEntries = effectiveEntries,
         resourceDescriptors = resourceDescriptors,
+        decodeCache = NexaPortableProgramDecodeCache(
+            appIdentity = manifest.appIdentity,
+            minimumRuntimeAbi = manifest.minimumRuntimeAbi,
+            sectionDigests = manifest.digests,
+            constants = constants,
+            stateSchema = stateSchema,
+            templates = templates,
+            resourceDescriptors = resourceDescriptors,
+            screensByTemplateId = screensByTemplateId,
+            contributionsByTemplateId = contributionsByTemplateId,
+            stateEntries = effectiveEntries,
+            constantsSectionBytes = container.sectionBytes(2),
+        ),
     )
+}
+
+/**
+ * Binds snapshot entries to the manifest app identity (v1-upgraded records)
+ * and validates every entry against the schema slots. Shared by the full
+ * decoder and the incremental delta path so both enforce identical rules.
+ */
+private fun effectiveStateEntries(
+    snapshot: NexaPortableRuntimeSnapshot,
+    appIdentity: String,
+    slotById: Map<UInt, NxbStateSlot>,
+): List<NexaVmStateEntry> {
+    val effectiveEntries = snapshot.state.entries.map { entry ->
+        val app = entry.app.ifEmpty { appIdentity }
+        require(app == appIdentity) { "VM state app identity mismatch" }
+        if (app == entry.app) entry else entry.copy(app = app)
+    }
+    require(effectiveEntries.map { it.identity }.toSet().size == effectiveEntries.size) {
+        "duplicate VM state identity"
+    }
+    effectiveEntries.forEach { value ->
+        val slot = slotById[value.stateId]
+            ?: throw IllegalArgumentException("VM state references missing schema slot")
+        require(value.declarationOwner == slot.declarationOwner) { "VM state owner mismatch" }
+        require(value.typeFingerprint.contentEquals(slot.fingerprint)) { "VM state type fingerprint mismatch" }
+    }
+    return effectiveEntries
+}
+
+/**
+ * Canonical (mounted instance 0, no item key) and row-0 item-keyed entries
+ * per state id, as consumed by direct bindings and extraction seeding.
+ */
+private fun canonicalStateValues(
+    effectiveEntries: List<NexaVmStateEntry>,
+): Pair<Map<UInt, NexaVmStateEntry>, Map<UInt, NexaVmStateEntry>> {
+    val entriesByState = effectiveEntries.groupBy { it.stateId }
+    val valuesByState = linkedMapOf<UInt, NexaVmStateEntry>()
+    // Row 0 item-keyed entries seed row-indexed extraction resolution at
+    // mount; later rows resolve from the identity-keyed binding store.
+    val rowZeroValuesByState = linkedMapOf<UInt, NexaVmStateEntry>()
+    entriesByState.forEach { (stateId, entriesForSlot) ->
+        val canonical = entriesForSlot.filter { it.identity.isCanonical }
+        require(canonical.size <= 1) { "duplicate canonical VM state entry" }
+        canonical.singleOrNull()?.let { valuesByState[stateId] = it }
+        entriesForSlot.firstOrNull {
+            it.identity.collectionItemKey == NexaCollectionItemKey.I64(0L)
+        }?.let { rowZeroValuesByState[stateId] = it }
+    }
+    return valuesByState to rowZeroValuesByState
 }
 
 private data class NxbContainer(
@@ -167,6 +264,11 @@ private data class NxbContainer(
         return ByteBuffer.wrap(bytes, section.offset, section.length)
             .slice()
             .order(ByteOrder.LITTLE_ENDIAN)
+    }
+
+    fun sectionBytes(kind: Int): ByteArray {
+        val section = sections[kind] ?: throw IllegalArgumentException("missing .nxb section $kind")
+        return bytes.copyOfRange(section.offset, section.offset + section.length)
     }
 
     fun optionalSection(kind: Int): ByteBuffer? {
@@ -206,9 +308,12 @@ internal sealed interface NxbConstant {
         val payload: NxbConstant?,
     ) : NxbConstant
     data class ListValue(val items: List<NxbConstant>) : NxbConstant
+
+    /** ABI 7 style constant (section-2 tag 10); see [NexaPortableStyleSpec]. */
+    data class StyleValue(val spec: NexaPortableStyleSpec) : NxbConstant
 }
 
-private sealed interface NxbTypeKind {
+internal sealed interface NxbTypeKind {
     data object BoolType : NxbTypeKind
     data object I32Type : NxbTypeKind
     data object I64Type : NxbTypeKind
@@ -232,23 +337,23 @@ private sealed interface NxbRegisterType {
     data class OptionalType(val inner: NxbRegisterType) : NxbRegisterType
     data class ListType(val element: NxbRegisterType) : NxbRegisterType
 }
-private data class NxbStateSlot(
+internal data class NxbStateSlot(
     val id: UInt,
     val declarationOwner: UInt,
     val fingerprint: ByteArray,
     val initializer: UInt?,
     val dependencies: List<UInt>,
 )
-private data class NxbBinding(
+internal data class NxbBinding(
     val id: UInt,
     val fingerprint: ByteArray,
     val dependencies: List<UInt>,
 )
-private data class NxbStateSchema(
+internal data class NxbStateSchema(
     val slots: List<NxbStateSlot>,
     val bindings: List<NxbBinding>,
 )
-private sealed interface NxbTypedValue {
+internal sealed interface NxbTypedValue {
     data class ConstantRef(val index: UInt) : NxbTypedValue
     data class BindingRef(val id: UInt) : NxbTypedValue
     data class FunctionRef(val id: UInt) : NxbTypedValue
@@ -262,7 +367,7 @@ private sealed interface NxbTypedValue {
         val fallback: UInt?,
     ) : NxbTypedValue
 }
-private data class NxbRenderNode(
+internal data class NxbRenderNode(
     val id: Long,
     val kind: Int,
     val arguments: List<NxbTypedValue>,
@@ -270,7 +375,7 @@ private data class NxbRenderNode(
     val bindings: List<UInt>,
     val functions: List<UInt>,
 )
-private data class NxbTemplate(
+internal data class NxbTemplate(
     val id: UInt,
     val roots: List<Long>,
     val nodes: List<NxbRenderNode>,
@@ -303,6 +408,12 @@ private class CheckedReader(buffer: ByteBuffer) {
         return output
     }
 
+    /** Advances without copying; used by the incremental pool range scan. */
+    fun skipBytes(length: Int) {
+        require(length >= 0 && length <= remaining) { "truncated .nxb payload" }
+        input.position(input.position() + length)
+    }
+
     fun lengthPrefixedBytes(maximum: Int = NXB_MAX_BYTES): ByteArray {
         val length = count(maximum, "byte string")
         return bytes(length)
@@ -310,10 +421,18 @@ private class CheckedReader(buffer: ByteBuffer) {
 
     fun utf8(maximum: Int = NXB_MAX_BYTES): String {
         val raw = lengthPrefixedBytes(maximum)
-        val decoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-        return decoder.decode(ByteBuffer.wrap(raw)).toString()
+        // Fast strict decode: String(bytes, UTF_8) replaces malformed
+        // input with U+FFFD, which triggers the strict round-trip check
+        // below (malformed sequences never re-encode to the original
+        // bytes; overlong forms re-encode shorter). Strings without a
+        // replacement char skip the re-encode allocation entirely, which
+        // matters at ~10k pool strings on the delta path. A literal
+        // U+FFFD in valid source takes the strict path and round-trips.
+        val value = String(raw, Charsets.UTF_8)
+        if ('\uFFFD' in value) {
+            require(value.encodeToByteArray().contentEquals(raw)) { "invalid UTF-8 string" }
+        }
+        return value
     }
 
     fun finish() {
@@ -488,6 +607,20 @@ private fun verifySectionDigests(container: NxbContainer, expected: Map<Int, Byt
 // Internal (not private) so JVM unit tests can decode pool sections directly.
 internal fun decodeConstants(section: ByteBuffer, minimumRuntimeAbi: UInt): List<NxbConstant> {
     val reader = CheckedReader(section)
+    val typesById = decodeTypesPart(reader)
+    val count = reader.count(NXB_MAX_POOL_ITEMS, "constant count")
+    val constants = ArrayList<NxbConstant>(count)
+    repeat(count) {
+        val value = readConstant(reader, depth = 0, minimumRuntimeAbi)
+        validateConstant(value, typesById, depth = 0)
+        constants += value
+    }
+    reader.finish()
+    return constants
+}
+
+/** Reads and reference-validates the type-descriptor prefix of section 2. */
+private fun decodeTypesPart(reader: CheckedReader): Map<UInt, NxbTypeKind> {
     val typeCount = reader.count(NXB_MAX_POOL_ITEMS, "type count")
     val typesById = linkedMapOf<UInt, NxbTypeKind>()
     repeat(typeCount) {
@@ -527,15 +660,229 @@ internal fun decodeConstants(section: ByteBuffer, minimumRuntimeAbi: UInt): List
         typesById[typeId] = kind
     }
     validateTypeReferences(typesById)
-    val count = reader.count(NXB_MAX_POOL_ITEMS, "constant count")
-    val constants = ArrayList<NxbConstant>(count)
+    return typesById
+}
+
+/**
+ * Byte-range layout of one section-2 pool: the type-prefix end offset and
+ * one `(offset, length)` range per constant entry, found by skipping
+ * payloads without materializing strings. The incremental patch compares
+ * old vs new ranges so only the handful of entries an edit actually
+ * changed get decoded; the candidate bytes already passed Rust
+ * validation in the fork, and any scan failure falls back to the full
+ * decoder, which revalidates strictly.
+ */
+private class ConstantsSectionLayout(
+    val typesEndOffset: Int,
+    val entryRanges: List<Pair<Int, Int>>,
+    val typesById: Map<UInt, NxbTypeKind>,
+)
+
+private fun scanConstantsSection(bytes: ByteArray): ConstantsSectionLayout {
+    val reader = CheckedReader(ByteBuffer.wrap(bytes))
+    val typesById = decodeTypesPart(reader)
+    val typesEnd = reader.position
+    // Entry scanning runs on a raw-array cursor: ByteBuffer.get per field
+    // measured ~80 ms for ~20k entries on device, vs a few ms indexed.
+    val cursor = ConstantsByteCursor(bytes, typesEnd)
+    val count = cursor.count(NXB_MAX_POOL_ITEMS)
+    val ranges = ArrayList<Pair<Int, Int>>(count)
     repeat(count) {
-        val value = readConstant(reader, depth = 0, minimumRuntimeAbi)
-        validateConstant(value, typesById, depth = 0)
-        constants += value
+        val start = cursor.pos
+        skipConstantEntry(cursor, depth = 0)
+        ranges += start to (cursor.pos - start)
     }
-    reader.finish()
-    return constants
+    require(cursor.pos == bytes.size) { "trailing bytes in .nxb section" }
+    return ConstantsSectionLayout(typesEnd, ranges, typesById)
+}
+
+private class ConstantsByteCursor(
+    private val bytes: ByteArray,
+    var pos: Int,
+) {
+    fun u8(): Int {
+        require(pos < bytes.size) { "truncated .nxb payload" }
+        return bytes[pos++].toInt() and 0xff
+    }
+
+    fun u32(): UInt {
+        require(bytes.size - pos >= 4) { "truncated .nxb payload" }
+        val value = (bytes[pos].toInt() and 0xff) or
+            ((bytes[pos + 1].toInt() and 0xff) shl 8) or
+            ((bytes[pos + 2].toInt() and 0xff) shl 16) or
+            ((bytes[pos + 3].toInt() and 0xff) shl 24)
+        pos += 4
+        return value.toUInt()
+    }
+
+    fun count(maximum: Int): Int {
+        val value = u32()
+        require(value <= maximum.toUInt()) { "constant count exceeds its bound" }
+        return value.toInt()
+    }
+
+    fun skip(length: Int) {
+        require(length >= 0 && length <= bytes.size - pos) { "truncated .nxb payload" }
+        pos += length
+    }
+
+    val remaining: Int get() = bytes.size - pos
+}
+
+/**
+ * Patches a changed constant pool by entry ranges: entries whose raw
+ * bytes are identical to the cached pool reuse the already-decoded
+ * [NxbConstant] objects; only changed entries are decoded (and validated
+ * against the new type descriptors). Returns null when the type prefix
+ * changed — a shape the full decoder owns.
+ */
+private fun patchConstantsFromRanges(
+    cache: NexaPortableProgramDecodeCache,
+    newBytes: ByteArray,
+    minimumRuntimeAbi: UInt,
+): Pair<List<NxbConstant>, Set<Int>>? {
+    val oldLayout = scanConstantsSection(cache.constantsSectionBytes)
+    val newLayout = scanConstantsSection(newBytes)
+    if (oldLayout.typesEndOffset != newLayout.typesEndOffset) return null
+    val oldBytes = cache.constantsSectionBytes
+    for (index in 0 until oldLayout.typesEndOffset) {
+        if (oldBytes[index] != newBytes[index]) return null
+    }
+    fun rangeEquals(oldRange: Pair<Int, Int>, newRange: Pair<Int, Int>): Boolean {
+        if (oldRange.second != newRange.second) return false
+        val oldStart = oldRange.first
+        val newStart = newRange.first
+        for (offset in 0 until oldRange.second) {
+            if (oldBytes[oldStart + offset] != newBytes[newStart + offset]) return false
+        }
+        return true
+    }
+    val changed = HashSet<Int>()
+    val shared = minOf(oldLayout.entryRanges.size, newLayout.entryRanges.size)
+    for (index in 0 until shared) {
+        if (!rangeEquals(oldLayout.entryRanges[index], newLayout.entryRanges[index])) {
+            changed += index
+        }
+    }
+    for (index in shared until maxOf(oldLayout.entryRanges.size, newLayout.entryRanges.size)) {
+        changed += index
+    }
+    val constants = newLayout.entryRanges.indices.map { index ->
+        if (index !in changed) {
+            cache.constants[index]
+        } else {
+            val (offset, length) = newLayout.entryRanges[index]
+            val reader = CheckedReader(ByteBuffer.wrap(newBytes, offset, length))
+            val value = readConstant(reader, depth = 0, minimumRuntimeAbi)
+            reader.finish()
+            validateConstant(value, newLayout.typesById, depth = 0)
+            value
+        }
+    }
+    return constants to changed
+}
+
+private fun skipLengthPrefixed(cursor: ConstantsByteCursor) {
+    val length = cursor.count(NXB_MAX_BYTES)
+    cursor.skip(length)
+}
+
+private fun skipConstantEntry(cursor: ConstantsByteCursor, depth: Int) {
+    require(depth <= NXB_MAX_CONSTANT_DEPTH) { "constant depth exceeds maximum" }
+    when (val tag = cursor.u8()) {
+        1 -> cursor.skip(1)
+        2 -> cursor.skip(4)
+        3, 4 -> cursor.skip(8)
+        5, 6 -> skipLengthPrefixed(cursor)
+        7 -> {
+            cursor.skip(4)
+            val fieldCount = cursor.count(NXB_MAX_RECORD_ITEMS)
+            require(fieldCount <= cursor.remaining) { "record constant field count exceeds remaining bytes" }
+            repeat(fieldCount) { skipConstantEntry(cursor, depth + 1) }
+        }
+        8 -> {
+            cursor.skip(8)
+            when (val payloadTag = cursor.u8()) {
+                0 -> Unit
+                1 -> skipConstantEntry(cursor, depth + 1)
+                else -> throw IllegalArgumentException("invalid enum constant payload tag $payloadTag")
+            }
+        }
+        9 -> {
+            val itemCount = cursor.count(NXB_MAX_RECORD_ITEMS)
+            require(itemCount <= cursor.remaining) { "list constant element count exceeds remaining bytes" }
+            repeat(itemCount) { skipConstantEntry(cursor, depth + 1) }
+        }
+        10 -> skipStyleSpec(cursor)
+        else -> throw IllegalArgumentException("unknown constant kind $tag")
+    }
+}
+
+private fun skipStyleSpec(cursor: ConstantsByteCursor) {
+    fun optBytes(fixed: Int) {
+        when (val tag = cursor.u8()) {
+            0 -> Unit
+            1 -> cursor.skip(fixed)
+            else -> throw IllegalArgumentException("invalid style option tag $tag")
+        }
+    }
+    fun edge() {
+        when (val tag = cursor.u8()) {
+            0 -> Unit
+            1 -> repeat(4) { cursor.skip(8) }
+            else -> throw IllegalArgumentException("invalid style option tag $tag")
+        }
+    }
+    fun color() {
+        when (val tag = cursor.u8()) {
+            0 -> Unit
+            1 -> when (val kind = cursor.u8()) {
+                1 -> cursor.skip(4)
+                2 -> cursor.skip(8)
+                3 -> skipLengthPrefixed(cursor)
+                else -> throw IllegalArgumentException("unknown style color tag $kind")
+            }
+            else -> throw IllegalArgumentException("invalid style color option tag $tag")
+        }
+    }
+    edge(); edge()
+    repeat(6) { optBytes(8) }
+    color(); color()
+    repeat(4) { optBytes(8) }
+    optBytes(1); optBytes(1)
+    when (val tag = cursor.u8()) {
+        0 -> Unit
+        1 -> {
+            color()
+            cursor.skip(24)
+        }
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    repeat(6) { optBytes(8) }
+    optBytes(4)
+    color()
+    optBytes(8)
+    optBytes(1); optBytes(1); optBytes(1)
+    when (val tag = cursor.u8()) {
+        0 -> Unit
+        1 -> skipLengthPrefixed(cursor)
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    optBytes(4)
+    optBytes(8); optBytes(8)
+    repeat(4) { cursor.skip(1) }
+    optBytes(1); optBytes(1)
+    when (val tag = cursor.u8()) {
+        0 -> Unit
+        1 -> when (val kind = cursor.u8()) {
+            1, 2 -> Unit
+            3 -> cursor.skip(8)
+            else -> throw IllegalArgumentException("unknown style button shape tag $kind")
+        }
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    color()
+    cursor.skip(1)
 }
 
 /**
@@ -587,8 +934,200 @@ private fun readConstant(reader: CheckedReader, depth: Int, minimumRuntimeAbi: U
             repeat(itemCount) { items += readConstant(reader, depth + 1, minimumRuntimeAbi) }
             NxbConstant.ListValue(items)
         }
+        10 -> {
+            // ABI 7 style constant (Rust `read_style_spec`): canonical
+            // bounded payload; unknown tags and non-canonical floats fail
+            // closed here exactly as in the Rust decoder.
+            require(minimumRuntimeAbi >= 7u) { "style constant requires minimum runtime ABI 7" }
+            NxbConstant.StyleValue(readStyleSpec(reader))
+        }
         else -> throw IllegalArgumentException("unknown constant kind $tag")
     }
+}
+
+private const val NXB_MAX_STYLE_NUMBER = 1_000_000.0
+private const val NXB_MAX_STYLE_STRING_BYTES = 256
+
+/**
+ * Reads one ABI 7 style spec in Rust declaration order. Mirrors
+ * `read_style_spec`: presence bytes are 0/1 only, style floats must be
+ * finite, non-`-0.0`, and |v| <= 1e6 (Rust `StyleSpec::validate`), color
+ * tokens and font family are non-empty and <= 256 bytes, and enum codes
+ * are range-checked here so unknown style fields fail closed at decode.
+ */
+private fun readStyleSpec(reader: CheckedReader): NexaPortableStyleSpec {
+    fun canonicalF64(): Double {
+        val value = reader.f64()
+        require(
+            value.isFinite() &&
+                !(value == 0.0 && java.lang.Double.doubleToRawLongBits(value) < 0),
+        ) {
+            "non-canonical style float"
+        }
+        require(kotlin.math.abs(value) <= NXB_MAX_STYLE_NUMBER) { "style number out of bounds" }
+        return value
+    }
+    fun optF64(): Double? = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> canonicalF64()
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    fun edge(): List<Double>? = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> List(4) { canonicalF64() }
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    fun optCode(maximum: Int): Int? = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> reader.u8().also {
+            require(it in 0..maximum) { "style enum code out of range" }
+        }
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    fun optI32(): Int? = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> reader.i32()
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    fun boolByte(): Boolean = when (val tag = reader.u8()) {
+        0 -> false
+        1 -> true
+        else -> throw IllegalArgumentException("invalid style bool tag $tag")
+    }
+    fun boundedStyleString(): String {
+        val value = reader.utf8(NXB_MAX_STYLE_STRING_BYTES)
+        require(value.isNotEmpty() && value.encodeToByteArray().size <= NXB_MAX_STYLE_STRING_BYTES) {
+            "style string length out of bounds"
+        }
+        return value
+    }
+    fun rgba(): NexaPortableStyleColor.Rgba = NexaPortableStyleColor.Rgba(
+        reader.u8(), reader.u8(), reader.u8(), reader.u8(),
+    )
+    fun color(): NexaPortableStyleColor? = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> when (val kind = reader.u8()) {
+            1 -> rgba()
+            2 -> NexaPortableStyleColor.Adaptive(rgba(), rgba())
+            3 -> NexaPortableStyleColor.Token(boundedStyleString())
+            else -> throw IllegalArgumentException("unknown style color tag $kind")
+        }
+        else -> throw IllegalArgumentException("invalid style color option tag $tag")
+    }
+
+    val padding = edge()
+    val margin = edge()
+    val width = optF64()
+    val height = optF64()
+    val minWidth = optF64()
+    val maxWidth = optF64()
+    val minHeight = optF64()
+    val maxHeight = optF64()
+    val background = color()
+    val borderColor = color()
+    val borderWidth = optF64()
+    val cornerRadius = optF64()
+    val cornerRadiusBottom = optF64()
+    val opacity = optF64()
+    // Alignment and horizontal arrangement share Start/Center/End codes.
+    val alignment = optCode(2)
+    val horizontalArrangement = optCode(2)
+    val shadow = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> {
+            val shadowColor = color()
+                ?: throw IllegalArgumentException("style shadow color is required")
+            NexaPortableStyleShadow(shadowColor, canonicalF64(), canonicalF64(), canonicalF64())
+        }
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    val scale = optF64()
+    val scaleY = optF64()
+    val offsetY = optF64()
+    val rotation = optF64()
+    val blur = optF64()
+    val clipRounded = optF64()
+    val zIndex = optI32()
+    val textColor = color()
+    val fontSize = optF64()
+    val fontWeight = optCode(3)
+    // TextFontStyle: LargeTitle, Title, Title2, Title3, Headline,
+    // Subheadline, Body, Callout, Footnote, Caption, Caption2.
+    val fontStyle = optCode(10)
+    // TextFontDesign: Default, Serif, Rounded, Monospaced.
+    val fontDesign = optCode(3)
+    val fontFamily = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> boundedStyleString()
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    val lineLimit = optI32()
+    val lineHeight = optF64()
+    val letterSpacing = optF64()
+    val italic = boolByte()
+    val underline = boolByte()
+    val strikethrough = boolByte()
+    val selectable = boolByte()
+    // ButtonStyle: BorderedProminent, Bordered, Borderless, Plain.
+    val buttonStyle = optCode(3)
+    // ButtonSize: Small, Regular, Large.
+    val buttonSize = optCode(2)
+    val buttonShape = when (val tag = reader.u8()) {
+        0 -> null
+        1 -> when (val kind = reader.u8()) {
+            1 -> NexaPortableStyleButtonShape.Capsule
+            2 -> NexaPortableStyleButtonShape.Circle
+            3 -> NexaPortableStyleButtonShape.Rounded(canonicalF64())
+            else -> throw IllegalArgumentException("unknown style button shape tag $kind")
+        }
+        else -> throw IllegalArgumentException("invalid style option tag $tag")
+    }
+    val tint = color()
+    val glass = boolByte()
+    return NexaPortableStyleSpec(
+        padding = padding,
+        margin = margin,
+        width = width,
+        height = height,
+        minWidth = minWidth,
+        maxWidth = maxWidth,
+        minHeight = minHeight,
+        maxHeight = maxHeight,
+        background = background,
+        borderColor = borderColor,
+        borderWidth = borderWidth,
+        cornerRadius = cornerRadius,
+        cornerRadiusBottom = cornerRadiusBottom,
+        opacity = opacity,
+        alignment = alignment,
+        horizontalArrangement = horizontalArrangement,
+        shadow = shadow,
+        scale = scale,
+        scaleY = scaleY,
+        offsetY = offsetY,
+        rotation = rotation,
+        blur = blur,
+        clipRounded = clipRounded,
+        zIndex = zIndex,
+        textColor = textColor,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        fontStyle = fontStyle,
+        fontDesign = fontDesign,
+        fontFamily = fontFamily,
+        lineLimit = lineLimit,
+        lineHeight = lineHeight,
+        letterSpacing = letterSpacing,
+        italic = italic,
+        underline = underline,
+        strikethrough = strikethrough,
+        selectable = selectable,
+        buttonStyle = buttonStyle,
+        buttonSize = buttonSize,
+        buttonShape = buttonShape,
+        tint = tint,
+        glass = glass,
+    )
 }
 
 private fun validateTypeReferences(typesById: Map<UInt, NxbTypeKind>) {
@@ -765,6 +1304,11 @@ internal fun NxbConstant.toPortableValue(): NexaPortableValue = when (this) {
         NexaPortableValue.EnumValue(typeId, variant, payload?.toPortableValue())
     is NxbConstant.ListValue ->
         NexaPortableValue.ListValue(items.map { it.toPortableValue() })
+    // Styles never materialize as portable values: Rust rejects style
+    // state initializers and `Const` register uses at program validation,
+    // so reaching materialization here fails closed.
+    is NxbConstant.StyleValue ->
+        throw IllegalArgumentException("style constant cannot materialize as a portable value")
 }
 
 private fun decodeStateSchema(section: ByteBuffer): NxbStateSchema {
@@ -886,6 +1430,36 @@ private fun decodeTemplates(
     return templates
 }
 
+private class NodeArgumentSplit(
+    val values: List<NxbTypedValue>,
+    val style: NexaPortableStyleSpec?,
+)
+
+/**
+ * Splits the optional ABI 7 style argument off a node's argument list. A
+ * style argument is a constant reference to a tag-10 style constant and
+ * is accepted in either trailing (canonical appended) or leading position;
+ * any other shape leaves the arguments untouched for the node's own exact
+ * arity checks to reject. Two style arguments are always invalid.
+ */
+private fun splitStyleArgument(
+    node: NxbRenderNode,
+    constants: List<NxbConstant>,
+): NodeArgumentSplit {
+    fun styleOf(value: NxbTypedValue?): NexaPortableStyleSpec? {
+        val reference = value as? NxbTypedValue.ConstantRef ?: return null
+        return (constants[reference.index.toInt()] as? NxbConstant.StyleValue)?.spec
+    }
+    val first = styleOf(node.arguments.firstOrNull())
+    val last = if (node.arguments.size > 1) styleOf(node.arguments.lastOrNull()) else null
+    require(first == null || last == null) { "node carries two style arguments" }
+    return when {
+        first != null -> NodeArgumentSplit(node.arguments.drop(1), first)
+        last != null -> NodeArgumentSplit(node.arguments.dropLast(1), last)
+        else -> NodeArgumentSplit(node.arguments, null)
+    }
+}
+
 private fun buildRenderTree(
     template: NxbTemplate,
     constants: List<NxbConstant>,
@@ -917,19 +1491,28 @@ private fun buildRenderTree(
         val result = when (node.kind) {
             1 -> decodeText(node, constants, slotById, bindingById, valuesByState, rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings, rowIndexed)
             2 -> decodeButton(node, constants, slotById, bindingById, valuesByState, rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings, rowIndexed)
-            3 -> NexaPortableNode.ColumnNode(node.id, spacing(node, constants), children())
-            4 -> NexaPortableNode.RowNode(node.id, spacing(node, constants), children())
+            3 -> {
+                val (spacing, style) = spacing(node, constants)
+                NexaPortableNode.ColumnNode(node.id, spacing, children(), style)
+            }
+            4 -> {
+                val (spacing, style) = spacing(node, constants)
+                NexaPortableNode.RowNode(node.id, spacing, children(), style)
+            }
             5 -> {
-                require(spacing(node, constants) == 0f) { "nonzero Stack spacing is unsupported" }
-                NexaPortableNode.StackNode(node.id, children())
+                val (spacing, style) = spacing(node, constants)
+                require(spacing == 0f) { "nonzero Stack spacing is unsupported" }
+                NexaPortableNode.StackNode(node.id, children(), style)
             }
             6 -> decodeImage(node, constants, resourceDescriptors)
             8 -> {
                 require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
                     "FastList requires one row-template root"
                 }
+                val split = splitStyleArgument(node, constants)
                 val count = decodeListCount(
                     node = node,
+                    arguments = split.values,
                     constants = constants,
                     slotById = slotById,
                     bindingById = bindingById,
@@ -944,22 +1527,24 @@ private fun buildRenderTree(
                     node.id,
                     count,
                     build(node.childSlots.single().single(), depth + 1, rowIndexed = true),
+                    split.style,
                 )
             }
             9 -> {
-                require(node.arguments.size == 1) { "NavigationLink requires one destination template id" }
+                val split = splitStyleArgument(node, constants)
+                require(split.values.size == 1) { "NavigationLink requires one destination template id" }
                 require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
                     "NavigationLink requires one Text label child"
                 }
                 require(node.bindings.isEmpty() && node.functions.isEmpty()) {
                     "NavigationLink has unsupported binding or function references"
                 }
-                val destination = (node.arguments.single() as? NxbTypedValue.I64Value)?.value
+                val destination = (split.values.single() as? NxbTypedValue.I64Value)?.value
                     ?: throw IllegalArgumentException("NavigationLink destination must be I64")
                 require(destination >= 0L) { "NavigationLink destination template id is invalid" }
                 val label = build(node.childSlots.single().single(), depth + 1, rowIndexed) as? NexaPortableNode.TextNode
                     ?: throw IllegalArgumentException("NavigationLink label must be one Text node")
-                NexaPortableNode.NavigateNode(node.id, label.value, destination)
+                NexaPortableNode.NavigateNode(node.id, label.value, destination, split.style)
             }
             else -> throw IllegalArgumentException("unsupported portable node kind ${node.kind}")
         }
@@ -984,11 +1569,12 @@ private fun decodeImage(
     constants: List<NxbConstant>,
     resourceDescriptors: Map<String, NexaPortableResourceDescriptor>,
 ): NexaPortableNode.ImageNode {
-    require(node.arguments.size == 3) { "Image requires asset, fill, and accessibility description arguments" }
+    val split = splitStyleArgument(node, constants)
+    require(split.values.size == 3) { "Image requires asset, fill, and accessibility description arguments" }
     require(node.childSlots.isEmpty()) { "Image cannot have children" }
     require(node.bindings.isEmpty()) { "Image cannot have bindings" }
     require(node.functions.isEmpty()) { "Image cannot have functions" }
-    val asset = (node.arguments[0] as? NxbTypedValue.ConstantRef)?.index
+    val asset = (split.values[0] as? NxbTypedValue.ConstantRef)?.index
         ?.let { constants[it.toInt()] as? NxbConstant.Utf8Value }
         ?.value
         ?: throw IllegalArgumentException("Image asset must be a constant string")
@@ -1007,13 +1593,13 @@ private fun decodeImage(
     ) {
         "Image asset descriptor must be a bounded PNG, JPEG, or WebP resource"
     }
-    val fill = (node.arguments[1] as? NxbTypedValue.BoolValue)?.value
+    val fill = (split.values[1] as? NxbTypedValue.BoolValue)?.value
         ?: throw IllegalArgumentException("Image fill argument must be a constant bool")
-    val accessibilityDescription = (node.arguments[2] as? NxbTypedValue.ConstantRef)?.index
+    val accessibilityDescription = (split.values[2] as? NxbTypedValue.ConstantRef)?.index
         ?.let { constants[it.toInt()] as? NxbConstant.Utf8Value }
         ?.value
         ?: throw IllegalArgumentException("Image accessibility description must be a constant string")
-    return NexaPortableNode.ImageNode(node.id, asset, fill, accessibilityDescription)
+    return NexaPortableNode.ImageNode(node.id, asset, fill, accessibilityDescription, split.style)
 }
 
 /**
@@ -1035,8 +1621,9 @@ private fun resolveExtraction(
     rowZeroValuesByState: Map<UInt, NexaVmStateEntry>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
+    expectedBindings: List<UInt> = listOf(argument.bindingId),
 ): Pair<NexaPortableExtractionSource, NexaPortableValue> {
-    require(node.bindings == listOf(argument.bindingId)) { "extraction binding references disagree" }
+    require(node.bindings == expectedBindings) { "extraction binding references disagree" }
     require(argument.rowIndexed == rowIndexed) { "extraction mode disagrees with FastList row nesting" }
     val binding = bindingById[argument.bindingId]
         ?: throw IllegalArgumentException("unknown extraction binding")
@@ -1086,6 +1673,7 @@ private fun resolveExtraction(
 
 private fun decodeListCount(
     node: NxbRenderNode,
+    arguments: List<NxbTypedValue>,
     constants: List<NxbConstant>,
     slotById: Map<UInt, NxbStateSlot>,
     bindingById: Map<UInt, NxbBinding>,
@@ -1096,9 +1684,9 @@ private fun decodeListCount(
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
     rowIndexed: Boolean,
 ): NexaPortableListCount {
-    require(node.arguments.size == 1) { "FastList requires one I32 count argument" }
+    require(arguments.size == 1) { "FastList requires one I32 count argument" }
     require(node.functions.isEmpty()) { "FastList actions are unsupported in the portable subset" }
-    return when (val argument = node.arguments.single()) {
+    return when (val argument = arguments.single()) {
         is NxbTypedValue.ConstantRef -> {
             require(node.bindings.isEmpty()) { "constant FastList count has unexpected binding references" }
             val count = (constants[argument.index.toInt()] as? NxbConstant.I32Value)?.value
@@ -1178,17 +1766,21 @@ private fun validateNavigationDestinations(node: NexaPortableNode, screenIds: Se
     }
 }
 
-private fun spacing(node: NxbRenderNode, constants: List<NxbConstant>): Float {
-    require(node.arguments.size == 1) { "layout requires a spacing constant" }
+private fun spacing(
+    node: NxbRenderNode,
+    constants: List<NxbConstant>,
+): Pair<Float, NexaPortableStyleSpec?> {
+    val split = splitStyleArgument(node, constants)
+    require(split.values.size == 1) { "layout requires a spacing constant" }
     require(node.bindings.isEmpty() && node.functions.isEmpty()) { "dynamic layout values are unsupported" }
-    val argument = node.arguments.single() as? NxbTypedValue.ConstantRef
+    val argument = split.values.single() as? NxbTypedValue.ConstantRef
         ?: throw IllegalArgumentException("layout spacing must be a constant")
     val constant = constants[argument.index.toInt()] as? NxbConstant.F64Value
         ?: throw IllegalArgumentException("layout spacing must be Float64")
     require(constant.value.isFinite() && constant.value >= 0.0) { "invalid layout spacing" }
     val spacing = constant.value.toFloat()
     require(spacing.isFinite()) { "layout spacing exceeds native range" }
-    return spacing
+    return spacing to split.style
 }
 
 private fun decodeText(
@@ -1205,10 +1797,11 @@ private fun decodeText(
 ): NexaPortableNode {
     require(node.childSlots.isEmpty()) { "Text cannot have children" }
     require(node.functions.isEmpty()) { "Text function bindings are unsupported" }
-    require(node.arguments.size == 1) { "Text requires one value" }
-    val value = decodeTextValue(
+    val split = splitStyleArgument(node, constants)
+    require(split.values.isNotEmpty()) { "Text requires one value" }
+    val value = decodeTextValues(
         node,
-        node.arguments.single(),
+        split.values,
         constants,
         slotById,
         bindingById,
@@ -1219,7 +1812,7 @@ private fun decodeText(
         stateBindings,
         rowIndexed = rowIndexed,
     )
-    return NexaPortableNode.TextNode(node.id, value)
+    return NexaPortableNode.TextNode(node.id, value, split.style)
 }
 
 private fun decodeTextValue(
@@ -1258,6 +1851,130 @@ private fun decodeTextValue(
     val bindingId = (value as? NxbTypedValue.BindingRef)?.id
         ?: throw IllegalArgumentException("only scalar constants and direct state bindings are supported")
     require(node.bindings == listOf(bindingId)) { "render binding references disagree" }
+    return decodeDirectBindingText(
+        node = node,
+        bindingId = bindingId,
+        constants = constants,
+        slotById = slotById,
+        bindingById = bindingById,
+        valuesByState = valuesByState,
+        stateIdsWithEntries = stateIdsWithEntries,
+        initialBindings = initialBindings,
+        stateBindings = stateBindings,
+        stringOnly = stringOnly,
+    )
+}
+
+/**
+ * Decodes a multi-argument text value. One argument defers to the single
+ * value path; two or more arguments are ABI 7 interpolated localization:
+ * the first argument is the localization-key string constant and every
+ * following argument is a constant or binding evaluated into a `{}`
+ * placeholder. The node's binding list must name exactly the binding
+ * arguments, in order.
+ */
+private fun decodeTextValues(
+    node: NxbRenderNode,
+    values: List<NxbTypedValue>,
+    constants: List<NxbConstant>,
+    slotById: Map<UInt, NxbStateSlot>,
+    bindingById: Map<UInt, NxbBinding>,
+    valuesByState: Map<UInt, NexaVmStateEntry>,
+    rowZeroValuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
+    initialBindings: MutableList<NexaPortableUpdate>,
+    stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
+    stringOnly: Boolean = false,
+    rowIndexed: Boolean = false,
+): NexaPortableText {
+    if (values.size == 1) {
+        return decodeTextValue(
+            node = node,
+            value = values.single(),
+            constants = constants,
+            slotById = slotById,
+            bindingById = bindingById,
+            valuesByState = valuesByState,
+            rowZeroValuesByState = rowZeroValuesByState,
+            stateIdsWithEntries = stateIdsWithEntries,
+            initialBindings = initialBindings,
+            stateBindings = stateBindings,
+            stringOnly = stringOnly,
+            rowIndexed = rowIndexed,
+        )
+    }
+    val keyReference = values.first() as? NxbTypedValue.ConstantRef
+        ?: throw IllegalArgumentException("interpolated text requires a constant localization key")
+    val key = (constants[keyReference.index.toInt()] as? NxbConstant.Utf8Value)?.value
+        ?: throw IllegalArgumentException("interpolated text key must be a string constant")
+    val expectedBindings = values.drop(1).mapNotNull { argument ->
+        when (argument) {
+            is NxbTypedValue.BindingRef -> argument.id
+            is NxbTypedValue.ExtractionRef -> argument.bindingId
+            else -> null
+        }
+    }
+    require(node.bindings == expectedBindings) { "render binding references disagree" }
+    val arguments = values.drop(1).map { argument ->
+        when (argument) {
+            is NxbTypedValue.ConstantRef -> NexaPortableTextArgument.ConstantArg(
+                portableValueText(constants[argument.index.toInt()].toPortableValue(), stringOnly),
+            )
+            is NxbTypedValue.ExtractionRef -> {
+                val (source, extracted) = resolveExtraction(
+                    node = node,
+                    argument = argument,
+                    rowIndexed = rowIndexed,
+                    constants = constants,
+                    slotById = slotById,
+                    bindingById = bindingById,
+                    valuesByState = valuesByState,
+                    rowZeroValuesByState = rowZeroValuesByState,
+                    initialBindings = initialBindings,
+                    stateBindings = stateBindings,
+                    expectedBindings = expectedBindings,
+                )
+                NexaPortableTextArgument.ExtractionArg(
+                    source,
+                    portableValueText(extracted, stringOnly),
+                )
+            }
+            is NxbTypedValue.BindingRef -> {
+                val binding = decodeDirectBindingText(
+                    node = node,
+                    bindingId = argument.id,
+                    constants = constants,
+                    slotById = slotById,
+                    bindingById = bindingById,
+                    valuesByState = valuesByState,
+                    stateIdsWithEntries = stateIdsWithEntries,
+                    initialBindings = initialBindings,
+                    stateBindings = stateBindings,
+                    stringOnly = stringOnly,
+                )
+                NexaPortableTextArgument.BindingArg(binding.key, binding.fallback)
+            }
+            else -> throw IllegalArgumentException(
+                "interpolated text arguments must be constants or bindings",
+            )
+        }
+    }
+    return NexaPortableText.Interpolated(key, arguments)
+}
+
+/** Direct scalar state binding as a text source; callers validate [NxbRenderNode.bindings]. */
+private fun decodeDirectBindingText(
+    node: NxbRenderNode,
+    bindingId: UInt,
+    constants: List<NxbConstant>,
+    slotById: Map<UInt, NxbStateSlot>,
+    bindingById: Map<UInt, NxbBinding>,
+    valuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
+    initialBindings: MutableList<NexaPortableUpdate>,
+    stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
+    stringOnly: Boolean,
+): NexaPortableText.Binding {
     val binding = bindingById[bindingId] ?: throw IllegalArgumentException("unknown render binding")
     require(binding.dependencies.size == 1) { "composite Text bindings are unsupported" }
     val stateId = binding.dependencies.single()
@@ -1322,11 +2039,12 @@ private fun decodeButton(
     rowIndexed: Boolean,
 ): NexaPortableNode {
     require(node.childSlots.isEmpty()) { "button child data is unsupported" }
-    require(node.arguments.size == 1) { "Button requires one label argument; optional arguments must use defaults" }
+    val split = splitStyleArgument(node, constants)
+    require(split.values.isNotEmpty()) { "Button requires one label argument; optional arguments must use defaults" }
     require(node.functions.size == 1) { "Button requires exactly one action function" }
-    val title = decodeTextValue(
+    val title = decodeTextValues(
         node,
-        node.arguments.single(),
+        split.values,
         constants,
         slotById,
         bindingById,
@@ -1338,5 +2056,430 @@ private fun decodeButton(
         stringOnly = true,
         rowIndexed = rowIndexed,
     )
-    return NexaPortableNode.ButtonNode(node.id, title, node.functions.single())
+    return NexaPortableNode.ButtonNode(node.id, title, node.functions.single(), split.style)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental delta patching (NXPD -> cached decoded program).
+//
+// The dev connection already receives every edit as an NXPD ProgramDelta
+// whose template map carries exactly the changed templates. The Rust fork
+// remains authoritative for generation/revision/state-schema validation
+// and produces the candidate snapshot; this path then patches the cached
+// decoded program instead of decoding the whole candidate on every edit:
+//
+// * a section whose manifest digest matches the cache is reused verbatim
+//   (constants, templates, resources);
+// * changed templates come from the NXPD delta map (decoded from their
+//   length-prefixed wire bytes), never from re-reading section 4;
+// * a changed constant pool reuses the decoded pool but rebuilds only the
+//   templates whose nodes reference a changed constant index (a literal
+//   text edit changes one pool entry and one template's rendering);
+// * changed VM state entries rebuild only templates bound to those state
+//   ids, and slot initializers that point at changed constants rebuild
+//   their bound templates;
+// * a state-schema change (section 3 digest) or any patch-shape mismatch
+//   falls back to the full decoder, which revalidates everything.
+//
+// The cache is immutable: the candidate gets a fresh cache object and the
+// session promotes it only on commit, so a rollback leaves the confirmed
+// cache untouched.
+// ---------------------------------------------------------------------------
+
+/**
+ * Parses the template map of one NXPD `ProgramDelta` frame (codec v1/v2),
+ * returning template id -> singleton `encode_templates` bytes, or null for
+ * a removal, in wire order. Mirrors Rust `ProgramDelta::decode` field
+ * order; functions/declarations/state/resources maps are skipped by shape.
+ * The native fork has already validated the frame, so any parse failure
+ * here simply routes the caller to the full decoder.
+ */
+internal fun parseNexaPortableDeltaTemplates(
+    encoded: ByteArray,
+): LinkedHashMap<UInt, ByteArray?> {
+    require(encoded.size >= 12) { "truncated NXPD delta" }
+    require(
+        encoded[0] == 'N'.code.toByte() && encoded[1] == 'X'.code.toByte() &&
+            encoded[2] == 'P'.code.toByte() && encoded[3] == 'D'.code.toByte(),
+    ) { "bad NXPD magic" }
+    val header = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN)
+    val version = header.getShort(4).toInt() and 0xffff
+    require(version == 1 || version == 2) { "unsupported NXPD codec version $version" }
+    require(header.getShort(6).toInt() == 0) { "invalid NXPD flags" }
+    val bodyLength = header.getInt(8).toUInt()
+    require(bodyLength == (encoded.size - 12).toUInt()) { "NXPD length mismatch" }
+    val reader = CheckedReader(ByteBuffer.wrap(encoded, 12, bodyLength.toInt()))
+    reader.u64Bits() // base revision
+    reader.u64Bits() // next revision
+
+    fun skipDeltaMap(label: String) {
+        val count = reader.count(NXB_MAX_RECORD_ITEMS, label)
+        repeat(count) {
+            reader.u32()
+            when (val tag = reader.u8()) {
+                0 -> Unit
+                1 -> reader.lengthPrefixedBytes()
+                else -> throw IllegalArgumentException("invalid delta entry tag $tag")
+            }
+        }
+    }
+
+    skipDeltaMap("delta function count")
+    val templates = linkedMapOf<UInt, ByteArray?>()
+    val templateCount = reader.count(NXB_MAX_RECORD_ITEMS, "delta template count")
+    var previous: UInt? = null
+    repeat(templateCount) {
+        val id = reader.u32()
+        val seen = previous
+        require(seen == null || id > seen) { "delta templates must be sorted and unique" }
+        previous = id
+        templates[id] = when (val tag = reader.u8()) {
+            0 -> null
+            1 -> reader.lengthPrefixedBytes()
+            else -> throw IllegalArgumentException("invalid delta template tag $tag")
+        }
+    }
+    val declarationCount = reader.count(NXB_MAX_RECORD_ITEMS, "delta declaration count")
+    repeat(declarationCount) {
+        reader.u32()
+        when (val tag = reader.u8()) {
+            0 -> Unit
+            1, 2, 3 -> reader.u32()
+            else -> throw IllegalArgumentException("invalid delta declaration kind $tag")
+        }
+    }
+    reader.lengthPrefixedBytes() // state-schema upserts (section-3 shape)
+    val stateRemoveCount = reader.count(NXB_MAX_RECORD_ITEMS, "delta state remove count")
+    repeat(stateRemoveCount) { reader.u32() }
+    val bindingRemoveCount = reader.count(NXB_MAX_RECORD_ITEMS, "delta binding remove count")
+    repeat(bindingRemoveCount) { reader.u32() }
+    skipDeltaMap("delta resource count")
+    val capabilityCount = reader.count(NXB_MAX_RECORD_ITEMS, "delta capability count")
+    repeat(capabilityCount) { reader.u32() }
+    if (version == 2) {
+        when (val tag = reader.u8()) {
+            0 -> Unit
+            1 -> reader.lengthPrefixedBytes()
+            else -> throw IllegalArgumentException("invalid delta constants tag $tag")
+        }
+    }
+    reader.finish()
+    return templates
+}
+
+private fun nxbConstantEquals(left: NxbConstant, right: NxbConstant): Boolean = when {
+    left is NxbConstant.BytesValue && right is NxbConstant.BytesValue ->
+        left.value.contentEquals(right.value)
+    left is NxbConstant.RecordValue && right is NxbConstant.RecordValue ->
+        left.typeId == right.typeId && left.fields.size == right.fields.size &&
+            left.fields.zip(right.fields).all { (a, b) -> nxbConstantEquals(a, b) }
+    left is NxbConstant.EnumValue && right is NxbConstant.EnumValue ->
+        left.typeId == right.typeId && left.variant == right.variant &&
+            when {
+                left.payload == null && right.payload == null -> true
+                left.payload != null && right.payload != null ->
+                    nxbConstantEquals(left.payload, right.payload)
+                else -> false
+            }
+    left is NxbConstant.ListValue && right is NxbConstant.ListValue ->
+        left.items.size == right.items.size &&
+            left.items.zip(right.items).all { (a, b) -> nxbConstantEquals(a, b) }
+    else -> left == right
+}
+
+private fun portableValueEquals(left: NexaPortableValue, right: NexaPortableValue): Boolean = when {
+    left is NexaPortableValue.BytesValue && right is NexaPortableValue.BytesValue ->
+        left.value.contentEquals(right.value)
+    left is NexaPortableValue.RecordValue && right is NexaPortableValue.RecordValue ->
+        left.typeId == right.typeId && left.fields.size == right.fields.size &&
+            left.fields.zip(right.fields).all { (a, b) -> portableValueEquals(a, b) }
+    left is NexaPortableValue.EnumValue && right is NexaPortableValue.EnumValue ->
+        left.typeId == right.typeId && left.variant == right.variant &&
+            when {
+                left.payload == null && right.payload == null -> true
+                left.payload != null && right.payload != null ->
+                    portableValueEquals(left.payload, right.payload)
+                else -> false
+            }
+    left is NexaPortableValue.ListValue && right is NexaPortableValue.ListValue ->
+        left.items.size == right.items.size &&
+            left.items.zip(right.items).all { (a, b) -> portableValueEquals(a, b) }
+    else -> left == right
+}
+
+private fun vmStateEntryEquals(left: NexaVmStateEntry, right: NexaVmStateEntry): Boolean =
+    left.stateId == right.stateId &&
+        left.declarationOwner == right.declarationOwner &&
+        left.mountedInstance == right.mountedInstance &&
+        left.collectionItemKey == right.collectionItemKey &&
+        left.typeFingerprint.contentEquals(right.typeFingerprint) &&
+        portableValueEquals(left.value, right.value)
+
+/**
+ * Incremental candidate decode against [baseCache]; returns null when the
+ * candidate cannot be patched from the cache (identity or schema change,
+ * delta shape mismatch) and the caller must run the full decoder. See the
+ * section comment above for the reuse rules. [encodedDelta] is the NXPD
+ * frame the dev connection received (null on the OTA Live path, where
+ * section digests plus a full section-4 wire decode still identify the
+ * changed templates without rebuilding their screens).
+ */
+internal fun decodeNexaPortableProgramIncremental(
+    snapshot: NexaPortableRuntimeSnapshot,
+    baseCache: NexaPortableProgramDecodeCache?,
+    encodedDelta: ByteArray?,
+): NexaPortableDecodedProgram? {
+    val cache = baseCache ?: return null
+    require(snapshot.generation == snapshot.state.generation &&
+        snapshot.stateRevision == snapshot.state.stateRevision) { "program and VM state snapshot tokens differ" }
+    val container = decodeNxbContainer(snapshot.programBytes)
+    val manifest = decodeManifest(container.section(1))
+    require(manifest.minimumRuntimeAbi <= NEXA_PORTABLE_RUNTIME_ABI) { "portable program requires a newer runtime ABI" }
+    require(manifest.semanticContractVersion == 1u) { "unsupported component contract version" }
+    verifySectionDigests(container, manifest.digests)
+    if (manifest.appIdentity != cache.appIdentity ||
+        manifest.minimumRuntimeAbi != cache.minimumRuntimeAbi
+    ) {
+        return null
+    }
+    val digests = manifest.digests
+    fun unchanged(kind: Int): Boolean {
+        val expected = cache.sectionDigests[kind] ?: return digests[kind] == null
+        val actual = digests[kind] ?: return false
+        return actual.contentEquals(expected)
+    }
+
+    // A state-schema change rebinds fallbacks and fingerprints across the
+    // whole program; the full decoder owns that (rare, non-benchmark) path.
+    if (!unchanged(3)) return null
+    val stateSchema = cache.stateSchema
+    val slotById = stateSchema.slots.associateBy { it.id }
+    val bindingById = stateSchema.bindings.associateBy { it.id }
+
+    val constantsReused = unchanged(2)
+    val constantsSectionBytes: ByteArray
+    val constants: List<NxbConstant>
+    val changedConstantIndices: Set<Int>
+    if (constantsReused) {
+        constantsSectionBytes = cache.constantsSectionBytes
+        constants = cache.constants
+        changedConstantIndices = emptySet()
+    } else {
+        // Range-patch the pool: an ordinary literal edit changes one
+        // entry's bytes, and decoding all ~20k pool strings to find it
+        // cost ~100 ms on device. Unchanged entries reuse the cached
+        // decoded objects; only changed ranges are decoded/validated.
+        val newConstantsBytes = container.sectionBytes(2)
+        constantsSectionBytes = newConstantsBytes
+        val patched = try {
+            patchConstantsFromRanges(cache, newConstantsBytes, manifest.minimumRuntimeAbi)
+        } catch (_: IllegalArgumentException) {
+            null
+        } ?: return null
+        constants = patched.first
+        changedConstantIndices = patched.second
+    }
+
+    val resourcesReused = unchanged(7)
+    val resourceDescriptors = if (resourcesReused) {
+        cache.resourceDescriptors
+    } else {
+        decodeResourceDescriptors(container.optionalSection(7))
+    }
+
+    val cachedTemplatesById = cache.templates.associateBy { it.id }
+    val (templates, changedTemplateIds) = when {
+        unchanged(4) -> cache.templates to emptySet<UInt>()
+        encodedDelta != null -> {
+            val patched = try {
+                val deltaTemplates = parseNexaPortableDeltaTemplates(encodedDelta)
+                val replacements = linkedMapOf<UInt, NxbTemplate>()
+                for ((id, bytes) in deltaTemplates) {
+                    if (bytes == null) continue
+                    val decoded = decodeTemplates(
+                        ByteBuffer.wrap(bytes),
+                        constants,
+                        manifest.minimumRuntimeAbi,
+                    )
+                    require(decoded.size == 1 && decoded.single().id == id) {
+                        "delta template payload cardinality or identity mismatch"
+                    }
+                    replacements[id] = decoded.single()
+                }
+                val merged = ArrayList<NxbTemplate>(cache.templates.size)
+                for (template in cache.templates) {
+                    when {
+                        template.id in deltaTemplates && deltaTemplates[template.id] == null -> Unit
+                        template.id in replacements -> merged += replacements.getValue(template.id)
+                        else -> merged += template
+                    }
+                }
+                for ((id, template) in replacements) {
+                    if (id !in cachedTemplatesById) merged += template
+                }
+                val candidateCount = container.section(4).getInt(0).toUInt()
+                require(candidateCount == merged.size.toUInt()) {
+                    "patched template count disagrees with candidate section 4"
+                }
+                merged to replacements.keys.toSet()
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            patched
+        }
+        else -> {
+            val decoded = decodeTemplates(container.section(4), constants, manifest.minimumRuntimeAbi)
+            val changed = HashSet<UInt>()
+            for (template in decoded) {
+                if (cachedTemplatesById[template.id] != template) changed += template.id
+            }
+            for (id in cachedTemplatesById.keys) {
+                if (decoded.none { it.id == id }) changed += id
+            }
+            decoded to changed
+        }
+    }
+    require(templates.isNotEmpty()) { "portable program has no render templates" }
+    require(templates.map { it.id }.toSet().size == templates.size) { "duplicate screen template id" }
+    val usesAbi2RenderFeatures = templates.size > 1 || templates.any { template ->
+        template.nodes.any { node -> node.kind == 8 || node.kind == 9 }
+    }
+    require(!usesAbi2RenderFeatures || manifest.minimumRuntimeAbi >= 2u) {
+        "ABI 2 render features require minimum runtime ABI 2"
+    }
+    val usesAbi4ImageFeature = templates.any { template -> template.nodes.any { node -> node.kind == 6 } }
+    require(!usesAbi4ImageFeature || manifest.minimumRuntimeAbi >= 4u) {
+        "ABI 4 Image requires minimum runtime ABI 4"
+    }
+
+    val effectiveEntries = effectiveStateEntries(snapshot, manifest.appIdentity, slotById)
+    val (valuesByState, rowZeroValuesByState) = canonicalStateValues(effectiveEntries)
+    val stateIdsWithEntries = effectiveEntries.map { it.stateId }.toSet()
+
+    // Templates bound to state ids whose entry changed, or whose slot
+    // initializer points at a changed constant, rebuild so their seeded
+    // fallbacks and initial bindings track the candidate snapshot.
+    val changedStateIds = HashSet<UInt>()
+    val oldEntriesByIdentity = cache.stateEntries.associateBy { it.identity }
+    val newEntriesByIdentity = effectiveEntries.associateBy { it.identity }
+    for ((identity, entry) in newEntriesByIdentity) {
+        val old = oldEntriesByIdentity[identity]
+        if (old == null || !vmStateEntryEquals(old, entry)) changedStateIds += entry.stateId
+    }
+    for ((identity, entry) in oldEntriesByIdentity) {
+        if (identity !in newEntriesByIdentity) changedStateIds += entry.stateId
+    }
+    for (slot in stateSchema.slots) {
+        val initializer = slot.initializer
+        if (initializer != null && initializer.toInt() in changedConstantIndices) {
+            changedStateIds += slot.id
+        }
+    }
+
+    fun templateAffected(template: NxbTemplate): Boolean {
+        if (template.id in changedTemplateIds) return true
+        if (template.id !in cache.screensByTemplateId) return true
+        if (changedConstantIndices.isNotEmpty() || !resourcesReused || changedStateIds.isNotEmpty()) {
+            var referencesChangedConstant = false
+            var hasImage = false
+            for (node in template.nodes) {
+                if (node.kind == 6) hasImage = true
+                for (argument in node.arguments) {
+                    when (argument) {
+                        is NxbTypedValue.ConstantRef ->
+                            if (argument.index.toInt() in changedConstantIndices) {
+                                referencesChangedConstant = true
+                            }
+                        is NxbTypedValue.ExtractionRef ->
+                            if (argument.fallback?.toInt() in changedConstantIndices) {
+                                referencesChangedConstant = true
+                            }
+                        else -> Unit
+                    }
+                }
+            }
+            if (referencesChangedConstant) return true
+            if (!resourcesReused && hasImage) return true
+        }
+        val contribution = cache.contributionsByTemplateId[template.id] ?: return true
+        if (contribution.stateBindings.keys.any { it in changedStateIds }) return true
+        return false
+    }
+
+    val initialBindings = mutableListOf<NexaPortableUpdate>()
+    val stateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
+    val screensByTemplateId = linkedMapOf<UInt, NexaPortableScreen>()
+    val contributionsByTemplateId = linkedMapOf<UInt, NexaPortableTemplateContribution>()
+    val screens = templates.map { template ->
+        val cachedScreen = cache.screensByTemplateId[template.id]
+        val cachedContribution = cache.contributionsByTemplateId[template.id]
+        if (!templateAffected(template) && cachedScreen != null && cachedContribution != null) {
+            initialBindings += cachedContribution.initialBindings
+            cachedContribution.stateBindings.forEach { (stateId, keys) ->
+                stateBindings.getOrPut(stateId) { mutableListOf() } += keys
+            }
+            screensByTemplateId[template.id] = cachedScreen
+            contributionsByTemplateId[template.id] = cachedContribution
+            cachedScreen
+        } else {
+            require(template.roots.isNotEmpty()) { "portable template has no roots" }
+            val templateInitialBindings = mutableListOf<NexaPortableUpdate>()
+            val templateStateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
+            val screen = NexaPortableScreen(
+                id = template.id.toLong(),
+                title = manifest.appIdentity,
+                content = buildRenderTree(
+                    template = template,
+                    constants = constants,
+                    slotById = slotById,
+                    bindingById = bindingById,
+                    valuesByState = valuesByState,
+                    rowZeroValuesByState = rowZeroValuesByState,
+                    stateIdsWithEntries = stateIdsWithEntries,
+                    initialBindings = templateInitialBindings,
+                    stateBindings = templateStateBindings,
+                    resourceDescriptors = resourceDescriptors,
+                ),
+            )
+            initialBindings += templateInitialBindings
+            templateStateBindings.forEach { (stateId, keys) ->
+                stateBindings.getOrPut(stateId) { mutableListOf() } += keys
+            }
+            screensByTemplateId[template.id] = screen
+            contributionsByTemplateId[template.id] = NexaPortableTemplateContribution(
+                initialBindings = templateInitialBindings.toList(),
+                stateBindings = templateStateBindings.mapValues { (_, keys) -> keys.toList() },
+            )
+            screen
+        }
+    }
+    val screenIds = screens.map { it.id }.toSet()
+    screens.forEach { screen -> validateNavigationDestinations(screen.content, screenIds) }
+    return NexaPortableDecodedProgram(
+        generation = snapshot.generation,
+        stateRevision = snapshot.stateRevision,
+        app = NexaPortableAppProgram(
+            initialScreen = screens.first().id,
+            screens = screens,
+        ),
+        initialBindings = initialBindings,
+        stateBindings = stateBindings.mapValues { (_, keys) ->
+            keys.sortedWith(compareBy(NexaBindingKey::nodeId, NexaBindingKey::bindingId))
+        },
+        stateEntries = effectiveEntries,
+        resourceDescriptors = resourceDescriptors,
+        decodeCache = NexaPortableProgramDecodeCache(
+            appIdentity = manifest.appIdentity,
+            minimumRuntimeAbi = manifest.minimumRuntimeAbi,
+            sectionDigests = digests,
+            constants = constants,
+            stateSchema = stateSchema,
+            templates = templates,
+            resourceDescriptors = resourceDescriptors,
+            screensByTemplateId = screensByTemplateId,
+            contributionsByTemplateId = contributionsByTemplateId,
+            stateEntries = effectiveEntries,
+            constantsSectionBytes = constantsSectionBytes,
+        ),
+    )
 }

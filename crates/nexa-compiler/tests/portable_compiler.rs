@@ -560,39 +560,70 @@ app SupportedAsyncLifecycle {
         })
     }));
 
+    // ABI 7: module onActive/onInactive/onBackground lower to sync entry
+    // functions like onAppear/onDisappear.
     let active = r#"
-app UnsupportedActiveLifecycle {
-    onActive { }
-    Text("unsupported")
+app SupportedActiveLifecycle {
+    state seen: Bool = false
+    onActive { seen = true }
+    onInactive { seen = false }
+    onBackground { seen = false }
+    Text("supported")
 }
 "#;
-    let error = compile_portable(active).expect_err("onActive remains unsupported");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "application lifecycle hooks");
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
+    let program = compile_portable(active).expect("module lifecycle hooks lower");
+    assert!(
+        program
+            .functions
+            .iter()
+            .any(
+                |function| function.instructions.iter().any(|instruction| matches!(
+                    instruction,
+                    nexa_bytecode::Instruction::StoreState { .. }
+                ))
+            ),
+        "onActive body lowers to a state-writing entry function"
+    );
 }
 
 #[test]
 fn reports_unsupported_render_construct_instead_of_dropping_it() {
+    // ABI 7 encodes Button presentation (style/size/shape/tint/glass)
+    // into a trailing StyleSpec argument instead of rejecting it.
     let source = r#"
-app UnsupportedPortable {
+app StyledButtonPortable {
     Column {
         Button("Save", style: Bordered) { }
     }
 }
 
 "#;
-    let error = compile_portable(source).expect_err("custom Button styles aren't represented yet");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert!(item.path.contains("module.body"));
-            assert!(item.reason.contains("default Button appearance"));
+    let program = compile_portable(source).expect("styled Button lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 7);
+    let button = program.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.kind == BuiltinNodeKind::Button)
+        .expect("Button node emitted");
+    let Some(TypedNodeValue::Constant(style_index)) = button.arguments.get(1) else {
+        panic!(
+            "styled Button carries a trailing style constant, got {:?}",
+            button.arguments
+        );
+    };
+    match &program.types_and_constants.constants[*style_index as usize] {
+        nexa_bytecode::Constant::Style(spec) => {
+            assert_eq!(
+                spec.button_style,
+                Some(1),
+                "Bordered encodes as style code 1"
+            )
         }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
+        other => panic!("expected Style constant, got {other:?}"),
     }
+    let encoded = program.encode().expect("ABI 7 program encodes");
+    let decoded = PortableProgram::decode(&encoded).expect("ABI 7 program decodes");
+    assert_eq!(decoded.encode().expect("re-encodes"), encoded);
 }
 
 #[test]
@@ -912,18 +943,6 @@ app ScreenParameters {
 }
 "#,
             "screen parameters",
-        ),
-        (
-            r#"
-app ScreenState {
-    screen Home {
-        state localCount: Int32 = 0
-        Text(localCount)
-    }
-    NavigationStack(root: Home)
-}
-"#,
-            "screen-local state",
         ),
         (
             r#"

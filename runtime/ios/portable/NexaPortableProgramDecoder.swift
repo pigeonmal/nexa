@@ -46,7 +46,7 @@ enum NexaPortableProgramDecoder {
     ) throws -> NexaPortableDecodedProgram {
         let sections = try decodeContainer(snapshot.program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
-        guard manifest.minimumRuntimeABI <= 6, manifest.semanticContractVersion == 1 else {
+        guard manifest.minimumRuntimeABI <= 7, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let constants = try decodeConstants(
@@ -212,7 +212,7 @@ enum NexaPortableProgramDecoder {
         let sections = try decodeContainer(program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
         let abi = minimumRuntimeABI ?? manifest.minimumRuntimeABI
-        guard abi <= 6, manifest.semanticContractVersion == 1 else {
+        guard abi <= 7, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let templates = try decodeTemplates(sections[4], minimumRuntimeABI: abi)
@@ -250,6 +250,8 @@ enum NexaPortableProgramDecoder {
         case record(typeID: UInt32, fields: [Constant])
         case enumValue(typeID: UInt32, variant: UInt32, payload: Constant?)
         case list([Constant])
+        // ABI 7 style constant (section-2 wire tag 10).
+        case style(NexaPortableStyleSpec)
     }
 
     private struct StateSlot {
@@ -531,9 +533,158 @@ enum NexaPortableProgramDecoder {
                 items.append(try readConstant(&reader, depth: depth + 1, minimumRuntimeABI: minimumRuntimeABI))
             }
             return .list(items)
+        case 10:
+            // ABI 7 style constant (Rust `read_style_spec`): canonical
+            // bounded payload; unknown tags fail closed at decode.
+            guard minimumRuntimeABI >= 7 else {
+                throw NexaPortableProgramDecodeError.unsupportedVersion
+            }
+            return .style(try readStyleSpec(&reader))
         default:
             throw NexaPortableProgramDecodeError.invalidPayload
         }
+    }
+
+    /// Reads one ABI 7 style spec in Rust declaration order, mirroring
+    /// `read_style_spec` bounds (finite, non-`-0.0`, |v| <= 1e6, token and
+    /// family strings <= 256 bytes, enum codes range-checked).
+    private static func readStyleSpec(_ reader: inout Reader) throws -> NexaPortableStyleSpec {
+        func canonicalF64(_ reader: inout Reader) throws -> Double {
+            let value = try reader.readDouble()
+            guard value.isFinite, !(value == 0 && value.sign == .minus),
+                  value.magnitude <= 1_000_000 else {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            return value
+        }
+        func optF64(_ reader: inout Reader) throws -> Double? {
+            switch try reader.readUInt8() {
+            case 0: return nil
+            case 1: return try canonicalF64(&reader)
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+        func edge(_ reader: inout Reader) throws -> [Double]? {
+            switch try reader.readUInt8() {
+            case 0: return nil
+            case 1:
+                return try [canonicalF64(&reader), canonicalF64(&reader), canonicalF64(&reader), canonicalF64(&reader)]
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+        func optCode(_ reader: inout Reader, maximum: UInt8) throws -> UInt8? {
+            switch try reader.readUInt8() {
+            case 0: return nil
+            case 1:
+                let code = try reader.readUInt8()
+                guard code <= maximum else { throw NexaPortableProgramDecodeError.invalidPayload }
+                return code
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+        func optI32(_ reader: inout Reader) throws -> Int32? {
+            switch try reader.readUInt8() {
+            case 0: return nil
+            case 1: return try reader.readInt32()
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+        func boolByte(_ reader: inout Reader) throws -> Bool {
+            switch try reader.readUInt8() {
+            case 0: return false
+            case 1: return true
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+        func boundedString(_ reader: inout Reader) throws -> String {
+            let value = try reader.readString(maximum: 256)
+            guard !value.isEmpty else { throw NexaPortableProgramDecodeError.invalidPayload }
+            return value
+        }
+        func rgba(_ reader: inout Reader) throws -> [UInt8] {
+            [try reader.readUInt8(), try reader.readUInt8(), try reader.readUInt8(), try reader.readUInt8()]
+        }
+        func color(_ reader: inout Reader) throws -> NexaPortableStyleColor? {
+            switch try reader.readUInt8() {
+            case 0: return nil
+            case 1:
+                switch try reader.readUInt8() {
+                case 1:
+                    let b = try rgba(&reader)
+                    return .rgba(b[0], b[1], b[2], b[3])
+                case 2:
+                    return .adaptive(light: try rgba(&reader), dark: try rgba(&reader))
+                case 3:
+                    return .token(try boundedString(&reader))
+                default:
+                    throw NexaPortableProgramDecodeError.invalidPayload
+                }
+            default:
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        }
+
+        var spec = NexaPortableStyleSpec()
+        spec.padding = try edge(&reader)
+        spec.margin = try edge(&reader)
+        spec.width = try optF64(&reader); spec.height = try optF64(&reader)
+        spec.minWidth = try optF64(&reader); spec.maxWidth = try optF64(&reader)
+        spec.minHeight = try optF64(&reader); spec.maxHeight = try optF64(&reader)
+        spec.background = try color(&reader)
+        spec.borderColor = try color(&reader)
+        spec.borderWidth = try optF64(&reader); spec.cornerRadius = try optF64(&reader)
+        spec.cornerRadiusBottom = try optF64(&reader); spec.opacity = try optF64(&reader)
+        spec.alignment = try optCode(&reader, maximum: 2)
+        spec.horizontalArrangement = try optCode(&reader, maximum: 2)
+        switch try reader.readUInt8() {
+        case 0: break
+        case 1:
+            guard let shadowColor = try color(&reader) else {
+                throw NexaPortableProgramDecodeError.invalidPayload
+            }
+            spec.shadow = NexaPortableStyleShadow(
+                color: shadowColor,
+                radius: try canonicalF64(&reader),
+                x: try canonicalF64(&reader),
+                y: try canonicalF64(&reader)
+            )
+        default:
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        spec.scale = try optF64(&reader); spec.scaleY = try optF64(&reader); spec.offsetY = try optF64(&reader)
+        spec.rotation = try optF64(&reader); spec.blur = try optF64(&reader); spec.clipRounded = try optF64(&reader)
+        spec.zIndex = try optI32(&reader)
+        spec.textColor = try color(&reader)
+        spec.fontSize = try optF64(&reader)
+        spec.fontWeight = try optCode(&reader, maximum: 3)
+        spec.fontStyle = try optCode(&reader, maximum: 10)
+        spec.fontDesign = try optCode(&reader, maximum: 3)
+        switch try reader.readUInt8() {
+        case 0: break
+        case 1: spec.fontFamily = try boundedString(&reader)
+        default: throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        spec.lineLimit = try optI32(&reader)
+        spec.lineHeight = try optF64(&reader); spec.letterSpacing = try optF64(&reader)
+        spec.italic = try boolByte(&reader); spec.underline = try boolByte(&reader)
+        spec.strikethrough = try boolByte(&reader); spec.selectable = try boolByte(&reader)
+        spec.buttonStyle = try optCode(&reader, maximum: 3)
+        spec.buttonSize = try optCode(&reader, maximum: 2)
+        switch try reader.readUInt8() {
+        case 0: break
+        case 1:
+            switch try reader.readUInt8() {
+            case 1: spec.buttonShape = .capsule
+            case 2: spec.buttonShape = .circle
+            case 3: spec.buttonShape = .rounded(try canonicalF64(&reader))
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
+        default:
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        spec.tint = try color(&reader)
+        spec.glass = try boolByte(&reader)
+        return spec
     }
 
     private static func decodeResourceKeys(_ data: Data?) throws -> [String: NexaPortableResourceDescriptor] {
@@ -827,6 +978,10 @@ enum NexaPortableProgramDecoder {
         case .bytes(let value): return .bytes(value)
         case .record, .enumValue, .list:
             return .composite(try compositeValue(value))
+        case .style:
+            // Styles never inhabit registers/state (Rust validation rejects
+            // style initializers and `Const` uses); materializing fails closed.
+            throw NexaPortableProgramDecodeError.invalidPayload
         }
     }
 
@@ -848,7 +1003,37 @@ enum NexaPortableProgramDecoder {
             )
         case .list(let items):
             return .list(try items.map(compositeValue))
+        case .style:
+            throw NexaPortableProgramDecodeError.invalidPayload
         }
+    }
+
+    /// Splits the optional ABI 7 trailing style argument (a constant
+    /// reference to a tag-10 style constant; leading position is also
+    /// accepted) off a node's arguments. Two style arguments are invalid.
+    private static func splitStyleArgument(
+        _ node: RenderNode,
+        constants: [Constant]
+    ) throws -> (values: [NodeValue], style: NexaPortableStyleSpec?) {
+        func styleOf(_ value: NodeValue?) -> NexaPortableStyleSpec? {
+            guard let value, case .constant(let index) = value,
+                  case .style(let spec) = constants[safe: Int(index)] ?? .bytes(Data()) else {
+                return nil
+            }
+            return spec
+        }
+        let first = styleOf(node.arguments.first)
+        let last = node.arguments.count > 1 ? styleOf(node.arguments.last) : nil
+        guard first == nil || last == nil else {
+            throw NexaPortableProgramDecodeError.invalidPayload
+        }
+        if let first {
+            return (Array(node.arguments.dropFirst()), first)
+        }
+        if let last {
+            return (Array(node.arguments.dropLast()), last)
+        }
+        return (node.arguments, nil)
     }
 
     private static func buildTree(
@@ -1021,15 +1206,74 @@ enum NexaPortableProgramDecoder {
                     return child
                 }
             }
-            let output: NexaPortableNode
+            let styleSplit = try splitStyleArgument(node, constants: constants)
+            let values = styleSplit.values
+            var output: NexaPortableNode
             switch node.kind {
             case 1:
-                guard node.arguments.count == 1,
+                guard !values.isEmpty,
                       node.childSlots.isEmpty,
                       node.functions.isEmpty else {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape("Text node payload")
                 }
-                switch node.arguments[0] {
+                if values.count > 1 {
+                    // ABI 7 interpolated localized text: first constant is
+                    // the localization key (template), followed by binding
+                    // arguments substituted into its placeholders.
+                    guard case .constant(let keyID) = values[0],
+                          let keyConstant = constants[safe: Int(keyID)],
+                          case .string(let key) = keyConstant else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "interpolated text requires a constant localization key"
+                        )
+                    }
+                    let expectedBindings: [UInt32] = values.dropFirst().compactMap { argument in
+                        switch argument {
+                        case .binding(let bindingID): return bindingID
+                        case let .extraction(bindingID, _, _, _): return bindingID
+                        default: return nil
+                        }
+                    }
+                    guard node.bindings == expectedBindings else {
+                        throw NexaPortableProgramDecodeError.invalidPayload
+                    }
+                    var textArguments: [NexaPortableTextArgument] = []
+                    textArguments.reserveCapacity(values.count - 1)
+                    for argument in values.dropFirst() {
+                        switch argument {
+                        case .constant(let constantID):
+                            guard let value = constants[safe: Int(constantID)] else {
+                                throw NexaPortableProgramDecodeError.invalidPayload
+                            }
+                            textArguments.append(.constant(try textValue(value)))
+                        case .binding(let bindingID):
+                            guard let direct = directBindings[bindingID],
+                                  bindingsByID[bindingID]?.dependencies == [direct.stateID] else {
+                                throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
+                            }
+                            let key = NexaPortableBindingKey(nodeID: id, bindingID: bindingID)
+                            stateBindings[direct.stateID, default: []].append(key)
+                            initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
+                            textArguments.append(.binding(key, fallback: try textValue(direct.value)))
+                        case let .extraction(bindingID, rowIndexed, path, fallback):
+                            let (source, extracted) = try resolveExtraction(
+                                bindingID: bindingID,
+                                rowIndexed: rowIndexed,
+                                path: path,
+                                fallback: fallback,
+                                nodeID: id
+                            )
+                            textArguments.append(.extraction(source, fallback: try textValue(extracted)))
+                        default:
+                            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                                "interpolated text arguments must be constants or bindings"
+                            )
+                        }
+                    }
+                    output = .text(id: id, value: .interpolated(key: key, arguments: textArguments))
+                    break
+                }
+                switch values[0] {
                 case .constant(let constantID):
                     guard node.bindings.isEmpty,
                           let value = constants[safe: Int(constantID)] else {
@@ -1070,13 +1314,13 @@ enum NexaPortableProgramDecoder {
                 guard minimumRuntimeABI >= 4 else {
                     throw NexaPortableProgramDecodeError.unsupportedVersion
                 }
-                guard node.arguments.count == 3,
+                guard values.count == 3,
                       node.childSlots.isEmpty,
                       node.bindings.isEmpty,
                       node.functions.isEmpty,
-                      case .constant(let resourceConstantID) = node.arguments[0],
-                      case .bool(let fill) = node.arguments[1],
-                      case .constant(let descriptionConstantID) = node.arguments[2],
+                      case .constant(let resourceConstantID) = values[0],
+                      case .bool(let fill) = values[1],
+                      case .constant(let descriptionConstantID) = values[2],
                       let resourceValue = constants[safe: Int(resourceConstantID)],
                       let descriptionValue = constants[safe: Int(descriptionConstantID)],
                       case .string(let resourceKey) = resourceValue,
@@ -1097,7 +1341,7 @@ enum NexaPortableProgramDecoder {
                     accessibilityDescription: description
                 )
             case 2:
-                guard node.arguments.count == 1,
+                guard values.count == 1,
                       node.childSlots.isEmpty,
                       node.functions.count == 1 else {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape(
@@ -1105,7 +1349,7 @@ enum NexaPortableProgramDecoder {
                     )
                 }
                 let title: NexaPortableText
-                switch node.arguments[0] {
+                switch values[0] {
                 case .constant(let constantID):
                     guard node.bindings.isEmpty,
                           let value = constants[safe: Int(constantID)] else {
@@ -1144,11 +1388,11 @@ enum NexaPortableProgramDecoder {
                 }
                 output = .button(id: id, title: title, functionID: node.functions[0])
             case 3, 4, 5:
-                guard node.arguments.count == 1,
+                guard values.count == 1,
                       node.childSlots.count == 1,
                       node.bindings.isEmpty,
                       node.functions.isEmpty,
-                      case .constant(let spacingIndex) = node.arguments[0],
+                      case .constant(let spacingIndex) = values[0],
                       let spacingConstant = constants[safe: Int(spacingIndex)],
                       case .f64(let spacing) = spacingConstant,
                       spacing.isFinite, spacing >= 0 else {
@@ -1170,7 +1414,7 @@ enum NexaPortableProgramDecoder {
                 guard minimumRuntimeABI >= 2 else {
                     throw NexaPortableProgramDecodeError.unsupportedVersion
                 }
-                guard node.arguments.count == 1,
+                guard values.count == 1,
                       node.childSlots.count == 1,
                       childSlots.count == 1,
                       childSlots[0].count == 1,
@@ -1179,7 +1423,7 @@ enum NexaPortableProgramDecoder {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList requires one count and one row template")
                 }
                 let count: NexaPortableCount
-                switch node.arguments[0] {
+                switch values[0] {
                 case .constant(let constantID):
                     guard node.bindings.isEmpty,
                           let value = constants[safe: Int(constantID)],
@@ -1229,21 +1473,42 @@ enum NexaPortableProgramDecoder {
                 guard minimumRuntimeABI >= 2 else {
                     throw NexaPortableProgramDecodeError.unsupportedVersion
                 }
-                guard node.arguments.count == 1,
+                // The label child may itself be styled (ABI 7 wrapper).
+                let labelTitle: NexaPortableText?
+                if childSlots.count == 1, childSlots[0].count == 1 {
+                    switch childSlots[0][0] {
+                    case let .text(_, title):
+                        labelTitle = title
+                    case let .styled(_, _, child):
+                        if case let .text(_, title) = child {
+                            labelTitle = title
+                        } else {
+                            labelTitle = nil
+                        }
+                    default:
+                        labelTitle = nil
+                    }
+                } else {
+                    labelTitle = nil
+                }
+                guard values.count == 1,
                       node.childSlots.count == 1,
                       childSlots.count == 1,
                       childSlots[0].count == 1,
                       node.bindings.isEmpty,
                       node.functions.isEmpty,
-                      case .i64(let rawDestination) = node.arguments[0],
+                      case .i64(let rawDestination) = values[0],
                       let destination = UInt32(exactly: rawDestination),
                       templateIDs.contains(destination),
-                      case let .text(_, title) = childSlots[0][0] else {
+                      let title = labelTitle else {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape("NavigationLink requires one valid I64 screen destination and one Text label")
                 }
                 output = .navigate(id: id, title: title, destination: UInt64(destination))
             default:
                 throw NexaPortableProgramDecodeError.unsupportedNodeKind(node.kind)
+            }
+            if let style = styleSplit.style {
+                output = .styled(id: id, style: style, child: output)
             }
             built[id] = output
         }
@@ -1272,6 +1537,10 @@ enum NexaPortableProgramDecoder {
         case .record, .enumValue, .list:
             throw NexaPortableProgramDecodeError.unsupportedProgramShape(
                 "aggregate constants cannot render as Text"
+            )
+        case .style:
+            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                "style constants cannot render as Text"
             )
         }
     }

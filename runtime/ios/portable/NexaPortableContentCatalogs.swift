@@ -1,5 +1,27 @@
 import Foundation
 
+/// Deterministic multi-catalog locale preference, shared by the OTA
+/// catalog set and the portable resolver merge.
+enum NexaPortableLocalePreference {
+    static func normalized(_ locale: String) -> String {
+        locale.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+            .lowercased()
+    }
+
+    /// 0 = exact locale match, 1 = language-prefix match (same language
+    /// subtag), 2 = first-wins fallback.
+    static func rank(catalogLocale: String, preferredLocale: String) -> Int {
+        let catalog = normalized(catalogLocale)
+        let preferred = normalized(preferredLocale)
+        guard !catalog.isEmpty, !preferred.isEmpty else { return 2 }
+        if catalog == preferred { return 0 }
+        let catalogLanguage = catalog.split(separator: "-", maxSplits: 1).first ?? ""
+        let preferredLanguage = preferred.split(separator: "-", maxSplits: 1).first ?? ""
+        return !catalogLanguage.isEmpty && catalogLanguage == preferredLanguage ? 1 : 2
+    }
+}
+
 /// One `#rrggbb` / `#rrggbbaa` theme color token value, parsed off-main at
 /// catalog install/startup time (never per frame).
 struct NexaPortableThemeColor: Sendable, Equatable {

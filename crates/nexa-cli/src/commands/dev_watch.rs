@@ -927,12 +927,19 @@ mod portable_watcher_tests {
         compiler.pending_portable.insert(TARGET, Ok(first_portable));
         compiler.install_initial_portable_baselines(&server);
 
+        // Screen-local state now lowers portably; a range loop still fails
+        // closed (ranges have no portable register type), so it exercises
+        // the same Dev IR fallback path.
         let unsupported = compilation(
-            "app Watcher { screen Home { state localCount: Int32 = 0 Text(localCount) } NavigationStack(root: Home) }",
+            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { for i in 1..4 { count = count + i } } } }",
         );
         let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
-            .expect_err("screen-local state is outside the portable subset")
+            .expect_err("range loops are outside the portable subset")
             .to_string();
+        assert!(
+            portable_error.contains("range"),
+            "expected the range blocker, got: {portable_error}"
+        );
         let dev_program = Arc::new(nexa_dev_ir::lower(&unsupported.module, "dev-1"));
         compiler
             .pending_portable

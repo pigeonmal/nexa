@@ -271,6 +271,43 @@ class NexaPortableContentCatalogResolverTest {
     }
 
     @Test
+    fun stringCatalogPreferenceIsExactThenLanguageThenFirstWins() {
+        // Pure rank function: exact=0, language-prefix=1, fallback=2.
+        assertEquals(0, nexaPortableLocalePreferenceRank("en-US", "en-us"))
+        assertEquals(0, nexaPortableLocalePreferenceRank("en_US", "en-US"))
+        assertEquals(1, nexaPortableLocalePreferenceRank("en", "en-US"))
+        assertEquals(1, nexaPortableLocalePreferenceRank("en-GB", "en"))
+        assertEquals(2, nexaPortableLocalePreferenceRank("fr", "en-US"))
+        assertEquals(2, nexaPortableLocalePreferenceRank("en", ""))
+        assertEquals(2, nexaPortableLocalePreferenceRank("", "en"))
+
+        fun catalogBytes(locale: String, value: String) =
+            """{"format":1,"kind":"strings","locale":"$locale","entries":{"hello":"$value"}}""".encodeToByteArray()
+        val en = catalogBytes("en", "Hello")
+        val fr = catalogBytes("fr", "Bonjour")
+        val frCa = catalogBytes("fr-CA", "Allo")
+        val descriptors = mapOf(
+            "resource-11" to descriptor(STRINGS_MEDIA, en),
+            "resource-12" to descriptor(STRINGS_MEDIA, fr),
+            "resource-13" to descriptor(STRINGS_MEDIA, frCa),
+        )
+        val resources = listOf(
+            NexaPortableResource("resource-11", en),
+            NexaPortableResource("resource-12", fr),
+            NexaPortableResource("resource-13", frCa),
+        )
+        fun resolved(hostLocale: String) =
+            validateNexaPortableContentCatalogs(digest(9), descriptors, resources, hostLocale = hostLocale)
+                ?.stringValue("hello")
+
+        assertEquals("Allo", resolved("fr-CA")) // exact beats language-prefix
+        assertEquals("Bonjour", resolved("fr-FR")) // language prefix, not sorted-first en
+        assertEquals("Hello", resolved("en-US"))
+        assertEquals("Hello", resolved("de-DE")) // fallback: first by sorted resource id
+        assertEquals("Hello", resolved("")) // no host locale: historical first-wins
+    }
+
+    @Test
     fun decodesSection7DescriptorsWithContentCap() {
         fun section(entries: List<Triple<UInt, String, ByteArray>>): ByteBuffer {
             val total = 4 + entries.sumOf { 4 + 4 + it.second.encodeToByteArray().size + 8 + 32 }

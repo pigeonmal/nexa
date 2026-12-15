@@ -116,7 +116,7 @@ enum NexaLiveNavigationMapping {
             return [destination]
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             return children.flatMap(navigateDestinations(in:))
-        case let .branch(_, _, child):
+        case let .branch(_, _, child), let .styled(_, _, child):
             return navigateDestinations(in: child)
         case let .virtualizedCount(_, _, rowTemplate):
             return navigateDestinations(in: rowTemplate)
@@ -435,7 +435,8 @@ enum NexaOTAHostBootstrap {
             }
         }
         return try? NexaOTAContentCatalogValidator.validatedCatalogs(
-            artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
+            artifactDigest: artifactDigest, descriptors: descriptors, resources: resources,
+            hostLocale: Locale.current.identifier)
     }
 
     nonisolated static func resourcesMatchDescriptorsAndCatalogs(

@@ -16,17 +16,19 @@ enum NexaPortableNativePrimitives {
     @ViewBuilder
     static func column<Content: View>(
         spacing: CGFloat,
+        alignment: HorizontalAlignment = .center,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(spacing: spacing, content: content)
+        VStack(alignment: alignment, spacing: spacing, content: content)
     }
 
     @ViewBuilder
     static func row<Content: View>(
         spacing: CGFloat,
+        alignment: VerticalAlignment = .center,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        HStack(spacing: spacing, content: content)
+        HStack(alignment: alignment, spacing: spacing, content: content)
     }
 
     @ViewBuilder

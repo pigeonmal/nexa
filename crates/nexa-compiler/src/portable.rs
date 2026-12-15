@@ -7,17 +7,19 @@ use nexa_bytecode::{
 };
 use nexa_diagnostics::CompileError;
 use nexa_ir::{
-    Action, ArithmeticOp, BinaryOp, Expr, Function, ImageScale, ImageSource, LayoutKind, ListAxis,
-    ListPlan, MemberKind, Module, NavigationPresentation, NavigationTitleAlignment,
-    NavigationTitleMode, Node, NodeKind, NumberExpression, NumericType, Screen, TaskExecutor,
-    TextStyle, TimeMethod, Type, ViewStyle, ui_semantics::component_contract,
+    Action, Alignment, ArithmeticOp, BinaryOp, ButtonShape, ButtonSize, ButtonStyle, ColorValue,
+    Component, Dimension, Expr, FontWeight, Function, HorizontalArrangement, ImageScale,
+    ImageSource, InterpolatedPart, LayoutKind, ListAxis, ListPlan, MemberKind, Module,
+    NavigationPresentation, NavigationTitleAlignment, NavigationTitleMode, Node, NodeKind,
+    NumberExpression, NumericType, PropertyValue, Screen, TaskExecutor, TextAlignment, TextStyle,
+    TimeMethod, Type, ViewEffects, ViewStyle, ui_semantics::component_contract,
 };
 use nexa_program::{
     BindingDescriptor, BindingId, BindingMode, BuiltinNodeKind, CapabilityDescriptor, Declaration,
     DeclarationId, EnumVariant, ExtractionStep, MAX_CONTENT_CATALOG_BYTES, MAX_POOL_ENTRIES,
     Manifest, NodeId, PortableProgram, RenderNode, RenderTemplate, ResourceDescriptor, ResourceId,
-    StateSchema, StateSlot, TemplateId, TypeDescriptor, TypeField, TypeKind, TypedNodeValue,
-    TypesAndConstants,
+    StateSchema, StateSlot, StyleButtonShape, StyleColor, StyleShadow, StyleSpec, TemplateId,
+    TypeDescriptor, TypeField, TypeKind, TypedNodeValue, TypesAndConstants,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -396,6 +398,42 @@ struct StateInfo {
     type_id: u32,
 }
 
+/// Compile-time inline scope for render lowering (custom components and
+/// screen-local state).
+///
+/// * `props`: component parameter name -> call-site expression, with direct
+///   outer-prop reads already substituted by the enclosing component's
+///   props. Deeper references inside compound expressions are not rewritten
+///   and fail closed when they cannot resolve in the inner scope.
+/// * `locals`: screen-local and per-instance component-local states by
+///   source name. These resolve before app-global states of the same name.
+/// * `content`: caller children for `Node::Content`, cloned with the
+///   caller's scope so they evaluate in the caller's environment.
+/// * `depth`: component inlining depth (bounded at 32).
+///
+/// Per-instance identity scheme: every component instance site mints one
+/// section-3 `StateSlot` per declared local state. The slot ID is
+/// `stable_u32("{app}::component-state::{instance render path}::{component}::{state}")`,
+/// its `declaration_owner` is
+/// `stable_u32("{app}::owner::component::{component}")`, and its canonical
+/// snapshot identity (`mounted_instance=0`) is therefore distinct per site
+/// through `state_declaration`. Screen-local slots analogously use
+/// `"{app}::screen-state::{screen}::{state}"` with owner
+/// `"{app}::owner::screen::{screen}"`.
+#[derive(Clone, Default)]
+struct RenderScope {
+    props: BTreeMap<String, Expr>,
+    locals: BTreeMap<String, StateInfo>,
+    content: Option<Box<ContentScope>>,
+    depth: u32,
+}
+
+#[derive(Clone)]
+struct ContentScope {
+    nodes: Vec<Node>,
+    scope: RenderScope,
+}
+
 /// Registry for ABI 6 extraction bindings minted during render lowering.
 /// Each distinct `(base state, mode, path, fallback)` gets one stable
 /// section-3 binding descriptor whose fingerprint is the extracted scalar
@@ -703,6 +741,52 @@ pub fn lower_portable_with_declarations_and_all_resources(
         );
     }
 
+    // Screen-local states: one scoped slot per declared screen state,
+    // owned by the screen declaration (see `RenderScope`).
+    let mut screen_states: BTreeMap<String, BTreeMap<String, StateInfo>> = BTreeMap::new();
+    let mut used_binding_ids: BTreeSet<BindingId> =
+        bindings.iter().map(|binding| binding.id).collect();
+    if let Some(screen_list) = screens.as_deref() {
+        for screen in screen_list {
+            let owner = stable_u32(&format!(
+                "{}::owner::screen::{}",
+                module.app_name, screen.name
+            ));
+            let mut locals = BTreeMap::new();
+            for state in &screen.states {
+                let path = format!("screen `{}` state `{}`", screen.name, state.name);
+                if locals.contains_key(&state.name) {
+                    return Err(unsupported(
+                        &path,
+                        "screen-local state",
+                        "duplicate screen state name",
+                    ));
+                }
+                let info = allocate_scoped_state(
+                    state,
+                    owner,
+                    &format!(
+                        "{}::screen-state::{}::{}",
+                        module.app_name, screen.name, state.name
+                    ),
+                    &format!(
+                        "{}::screen-binding::{}::{}",
+                        module.app_name, screen.name, state.name
+                    ),
+                    &mut portable_types,
+                    &mut constants,
+                    &mut state_slots,
+                    &mut bindings,
+                    &mut state_ids,
+                    &mut used_binding_ids,
+                    &path,
+                )?;
+                locals.insert(state.name.clone(), info);
+            }
+            screen_states.insert(screen.name.clone(), locals);
+        }
+    }
+
     let mut functions = Vec::with_capacity(module.functions.len() + hook_functions.len());
     for function in module.functions.iter().chain(hook_functions.iter()) {
         let info = function_infos.get(&function.name).ok_or_else(|| {
@@ -721,10 +805,25 @@ pub fn lower_portable_with_declarations_and_all_resources(
             &mut constants,
             &mut portable_types,
         )?;
+        // Screen lifecycle hooks resolve screen-local state by source name.
+        if let Some(rest) = function.name.strip_prefix("__portable_screen_") {
+            for (screen_name, locals) in &screen_states {
+                if rest.starts_with(&format!("{screen_name}_on_")) {
+                    lowerer.scoped_states = locals.clone();
+                    break;
+                }
+            }
+        }
         functions.push(lowerer.lower()?);
     }
 
-    let mut extractions = ExtractionRegistry::new(states.values().map(|state| state.binding));
+    let mut extractions = ExtractionRegistry::new(
+        states.values().map(|state| state.binding).chain(
+            screen_states
+                .values()
+                .flat_map(|locals| locals.values().map(|state| state.binding)),
+        ),
+    );
     let mut requires_abi2 = screens.is_some();
     let mut templates = Vec::new();
     let mut node_ids = BTreeSet::new();
@@ -759,6 +858,15 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     &mut portable_types,
                     &mut extractions,
                     false,
+                    &module.components,
+                    &RenderScope {
+                        locals: screen_states.get(&screen.name).cloned().unwrap_or_default(),
+                        ..RenderScope::default()
+                    },
+                    &mut state_slots,
+                    &mut bindings,
+                    &mut state_ids,
+                    &mut used_binding_ids,
                 )?);
             }
             templates.push(RenderTemplate {
@@ -790,6 +898,12 @@ pub fn lower_portable_with_declarations_and_all_resources(
                 &mut portable_types,
                 &mut extractions,
                 false,
+                &module.components,
+                &RenderScope::default(),
+                &mut state_slots,
+                &mut bindings,
+                &mut state_ids,
+                &mut used_binding_ids,
             )?);
         }
         templates.push(RenderTemplate {
@@ -889,6 +1003,41 @@ pub fn lower_portable_with_declarations_and_all_resources(
         }
     }
     bindings.extend(extractions.descriptors);
+    // ABI 7: Style constants, ConcatString/comparison/extended-arithmetic
+    // opcodes, and `Other`-kind conditional/component wrapper nodes.
+    let requires_abi7 = constants
+        .iter()
+        .any(|constant| matches!(constant, Constant::Style(_)))
+        || functions.iter().any(|function| {
+            function.instructions.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::ConcatString { .. }
+                        | Instruction::Less { .. }
+                        | Instruction::LessEqual { .. }
+                        | Instruction::Greater { .. }
+                        | Instruction::GreaterEqual { .. }
+                        | Instruction::SubI32 { .. }
+                        | Instruction::SubI64 { .. }
+                        | Instruction::SubF64 { .. }
+                        | Instruction::MulI32 { .. }
+                        | Instruction::MulI64 { .. }
+                        | Instruction::MulF64 { .. }
+                        | Instruction::DivI32 { .. }
+                        | Instruction::DivI64 { .. }
+                        | Instruction::DivF64 { .. }
+                        | Instruction::RemI32 { .. }
+                        | Instruction::RemI64 { .. }
+                        | Instruction::RemF64 { .. }
+                )
+            })
+        })
+        || templates.iter().any(|template| {
+            template
+                .nodes
+                .iter()
+                .any(|node| node.kind == BuiltinNodeKind::Other)
+        });
     let types_and_constants = TypesAndConstants {
         types: std::mem::take(&mut portable_types.descriptors),
         constants,
@@ -896,7 +1045,9 @@ pub fn lower_portable_with_declarations_and_all_resources(
     let program = PortableProgram {
         manifest: Manifest {
             app_identity: module.app_name.clone(),
-            minimum_runtime_abi: if requires_abi6 {
+            minimum_runtime_abi: if requires_abi7 {
+                7
+            } else if requires_abi6 {
                 6
             } else if requires_abi5 {
                 5
@@ -934,6 +1085,91 @@ pub fn lower_portable_with_declarations_and_all_resources(
     Ok(PortableCompilation {
         program,
         declarations,
+    })
+}
+
+/// Allocate one screen-local or component-instance-local state slot.
+/// `id_key`/`binding_key` are the full stable-hash inputs documented on
+/// [`RenderScope`]; `owner` is the declaration-owner hash shared by every
+/// instance of the declaring screen/component.
+#[allow(clippy::too_many_arguments)]
+fn allocate_scoped_state(
+    state: &nexa_ir::State,
+    owner: u32,
+    id_key: &str,
+    binding_key: &str,
+    types: &mut PortableTypes,
+    constants: &mut Vec<Constant>,
+    slots: &mut Vec<StateSlot>,
+    bindings: &mut Vec<BindingDescriptor>,
+    used_state_ids: &mut BTreeSet<StateId>,
+    used_binding_ids: &mut BTreeSet<BindingId>,
+    path: &str,
+) -> Result<StateInfo, PortableCompileError> {
+    let type_id = types.descriptor_id(&state.ty).ok_or_else(|| {
+        unsupported(
+            path,
+            "scoped state type",
+            "only Bool, String, Int32, Int64, Float64, record, enum, and list state slots are supported",
+        )
+    })?;
+    let register_type = types.register_type(&state.ty).ok_or_else(|| {
+        unsupported(
+            path,
+            "scoped state type",
+            "state type is outside the portable subset",
+        )
+    })?;
+    let id = StateId(stable_u32(id_key));
+    if !used_state_ids.insert(id) {
+        return Err(unsupported(
+            path,
+            "scoped state identity",
+            "stable scoped state ID collision",
+        ));
+    }
+    let binding = BindingId(stable_u32(binding_key));
+    if binding.0 == 0 || !used_binding_ids.insert(binding) {
+        return Err(unsupported(
+            path,
+            "scoped state identity",
+            "stable scoped binding ID collision",
+        ));
+    }
+    let initializer = lower_constant_expr(&state.initial, types, &state.ty)
+        .map_err(|why| unsupported(path, "scoped state initializer", &why))?;
+    if initializer
+        .as_ref()
+        .is_some_and(|(_, ty)| ty != &register_type)
+    {
+        return Err(unsupported(
+            path,
+            "scoped state initializer",
+            "initializer type does not match the state type",
+        ));
+    }
+    let initializer_constant = match initializer {
+        Some((constant, _)) => Some(push_constant(constants, constant, path)?),
+        None => None,
+    };
+    let type_fingerprint = fingerprint(type_id);
+    slots.push(StateSlot {
+        id,
+        declaration_owner: owner,
+        type_fingerprint,
+        initializer_constant,
+        dependencies: vec![binding],
+    });
+    bindings.push(BindingDescriptor {
+        id: binding,
+        type_fingerprint,
+        dependencies: vec![id],
+    });
+    Ok(StateInfo {
+        id,
+        binding,
+        register_type,
+        type_id,
     })
 }
 
@@ -998,6 +1234,28 @@ fn declaration_registry(
         )?;
     }
 
+    // Screen-local states (component-instance states are site-minted during
+    // render lowering and are identified by their section-3 slots; the
+    // dev registry only carries declaration-stable identities).
+    for screen in &module.screens {
+        for state in &screen.states {
+            let state_id = StateId(stable_u32(&format!(
+                "{app}::screen-state::{}::{}",
+                screen.name, state.name
+            )));
+            let declaration_id = DeclarationId(stable_u32(&format!(
+                "{app}::declaration::state::screen::{}::{}",
+                screen.name, state.name
+            )));
+            insert_declaration(
+                &mut declarations,
+                declaration_id,
+                Declaration::State(state_id),
+                format!("screen `{}` state `{}`", screen.name, state.name),
+            )?;
+        }
+    }
+
     Ok(declarations)
 }
 
@@ -1018,20 +1276,18 @@ fn insert_declaration(
 }
 
 fn validate_module_scope(module: &Module) -> Result<(), PortableCompileError> {
+    // Plugin declarations/assets, custom components, and module lifecycle
+    // hooks are in scope for portable lowering: plugin *capability calls*
+    // and plugin *component* nodes still fail closed at their exact use
+    // sites (see `Expr::NativeCall` and `Node::NativeComponentCall`
+    // diagnostics), and component lifecycle hooks fail at the instance
+    // site. Declaring a plugin without calling it portably is therefore
+    // accepted, matching app-global programs that never use the plugin.
     for (active, construct) in [
-        (!module.plugins.is_empty(), "native plugin declarations"),
-        (!module.plugin_assets.is_empty(), "plugin assets"),
         (!module.background_tasks.is_empty(), "background tasks"),
         (!module.widgets.is_empty(), "widgets"),
-        (!module.components.is_empty(), "custom components"),
         (module.status_bar.is_some(), "status bar configuration"),
         (module.direction.is_some(), "layout direction configuration"),
-        (
-            module.on_active.is_some()
-                || module.on_inactive.is_some()
-                || module.on_background.is_some(),
-            "application lifecycle hooks",
-        ),
     ] {
         if active {
             return Err(unsupported(
@@ -1106,13 +1362,8 @@ fn portable_screen_order(module: &Module) -> Result<Option<Vec<&Screen>>, Portab
                 "screen return values are not represented in the portable render ABI",
             ));
         }
-        if !screen.states.is_empty() {
-            return Err(unsupported(
-                &path,
-                "screen-local state",
-                "only shared app state is represented in the portable render ABI",
-            ));
-        }
+        // Screen-local states lower to per-screen section-3 slots owned by
+        // the screen declaration (see `RenderScope` identity scheme).
         if screen.on_focus.is_some() || screen.on_blur.is_some() {
             return Err(unsupported(
                 &path,
@@ -1200,6 +1451,27 @@ fn synthetic_hook_functions(
     if let Some(actions) = &module.on_disappear {
         out.push(hook(
             "__portable_app_on_disappear".to_owned(),
+            false,
+            actions,
+        ));
+    }
+    // Module lifecycle hooks lower to ordinary synchronous entry functions
+    // invoked by the host at the corresponding app-lifecycle transition,
+    // exactly like onAppear/onDisappear above. Their actions are bounded
+    // by the same sync action subset and fail closed outside it.
+    if let Some(actions) = &module.on_active {
+        out.push(hook("__portable_app_on_active".to_owned(), false, actions));
+    }
+    if let Some(actions) = &module.on_inactive {
+        out.push(hook(
+            "__portable_app_on_inactive".to_owned(),
+            false,
+            actions,
+        ));
+    }
+    if let Some(actions) = &module.on_background {
+        out.push(hook(
+            "__portable_app_on_background".to_owned(),
             false,
             actions,
         ));
@@ -1528,6 +1800,12 @@ struct FunctionLowerer<'a> {
     /// cannot leak into sibling action lists.
     scopes: Vec<BTreeMap<String, (Register, RegisterType)>>,
     loop_stack: Vec<LoopContext>,
+    /// Screen-local / component-instance-local states by source name,
+    /// resolved after parameters and before app-global states.
+    scoped_states: BTreeMap<String, StateInfo>,
+    /// Component props by source name (call-site expressions). Reads
+    /// substitute the prop expression; assignments are rejected.
+    props: BTreeMap<String, Expr>,
 }
 
 #[derive(Default)]
@@ -1596,6 +1874,8 @@ impl<'a> FunctionLowerer<'a> {
             used_parameters: BTreeSet::new(),
             scopes: vec![BTreeMap::new()],
             loop_stack: Vec::new(),
+            scoped_states: BTreeMap::new(),
+            props: BTreeMap::new(),
         })
     }
 
@@ -1830,11 +2110,19 @@ impl<'a> FunctionLowerer<'a> {
             self.instructions.push(Instruction::Move { dst, src });
             return Ok(());
         }
-        let Some(state) = self.states.get(name) else {
+        if self.props.contains_key(name) {
             return Err(unsupported(
                 path,
                 "assignment",
-                "only app state and local assignment are supported in portable functions",
+                &format!("component prop `{name}` is immutable and cannot be assigned"),
+            ));
+        }
+        let scoped = self.scoped_states.get(name).cloned();
+        let Some(state) = scoped.as_ref().or_else(|| self.states.get(name)) else {
+            return Err(unsupported(
+                path,
+                "assignment",
+                "only app state, scoped (screen/component-local) state, and local assignment are supported in portable functions",
             ));
         };
         let (src, ty) = self.lower_expr(value, path)?;
@@ -2244,6 +2532,9 @@ impl<'a> FunctionLowerer<'a> {
                     }
                     return Ok((register, local_ty));
                 }
+                if let Some(prop) = self.props.get(name).cloned() {
+                    return self.lower_expr(&prop, path);
+                }
                 let Some(register) = self.parameters.get(name).copied() else {
                     return Err(unsupported(
                         path,
@@ -2304,6 +2595,26 @@ impl<'a> FunctionLowerer<'a> {
                     self.used_parameters.insert(name.clone());
                     return Ok((register, register_type));
                 }
+                if let Some(prop) = self.props.get(name).cloned()
+                    && !matches!(&prop, Expr::State(prop_name, _) if prop_name == name)
+                {
+                    return self.lower_expr(&prop, path);
+                }
+                if let Some(state) = self.scoped_states.get(name).cloned() {
+                    if self.types.register_type(ty).as_ref() != Some(&state.register_type) {
+                        return Err(unsupported(
+                            path,
+                            "scoped state read",
+                            "state expression type does not match its declaration",
+                        ));
+                    }
+                    let register = self.allocate(state.register_type.clone(), path)?;
+                    self.instructions.push(Instruction::LoadState {
+                        dst: register,
+                        state: state.id,
+                    });
+                    return Ok((register, state.register_type));
+                }
                 let Some(state) = self.states.get(name) else {
                     return Err(unsupported(
                         path,
@@ -2357,20 +2668,124 @@ impl<'a> FunctionLowerer<'a> {
                 });
                 Ok((dst, register_type))
             }
-            Expr::Binary {
-                op: BinaryOp::Equal,
-                left,
-                right,
-            } => {
-                let (lhs, lhs_type) = self.lower_expr(left, path)?;
-                let (rhs, rhs_type) = self.lower_expr(right, path)?;
-                if lhs_type != rhs_type {
-                    return Err(unsupported(path, "equality", "operand types do not match"));
+            Expr::Binary { op, left, right } => self.lower_binary(*op, left, right, path),
+            Expr::Not(value) => {
+                let (inner, inner_ty) = self.lower_expr(value, path)?;
+                if inner_ty != RegisterType::Bool {
+                    return Err(unsupported(
+                        path,
+                        "logical negation",
+                        "operand must have Bool type",
+                    ));
                 }
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
                 let dst = self.allocate(RegisterType::Bool, path)?;
-                self.instructions.push(Instruction::Equal { dst, lhs, rhs });
+                self.instructions.push(Instruction::Equal {
+                    dst,
+                    lhs: inner,
+                    rhs: false_reg,
+                });
                 Ok((dst, RegisterType::Bool))
             }
+            Expr::Negate { value, ty } => {
+                let register_type = numeric_register_type(*ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "negation",
+                        "only Int32, Int64, and Float64 negation is representable",
+                    )
+                })?;
+                let (inner, inner_ty) = self.lower_expr(value, path)?;
+                if inner_ty != register_type {
+                    return Err(unsupported(
+                        path,
+                        "negation",
+                        "operand type does not match the typed IR negation",
+                    ));
+                }
+                let zero = self
+                    .emit_constant(zero_constant(*ty), register_type.clone())?
+                    .0;
+                let dst = self.allocate(register_type.clone(), path)?;
+                self.instructions.push(match ty {
+                    NumericType::Int32 => Instruction::SubI32 {
+                        dst,
+                        lhs: zero,
+                        rhs: inner,
+                    },
+                    NumericType::Int64 => Instruction::SubI64 {
+                        dst,
+                        lhs: zero,
+                        rhs: inner,
+                    },
+                    _ => Instruction::SubF64 {
+                        dst,
+                        lhs: zero,
+                        rhs: inner,
+                    },
+                });
+                Ok((dst, register_type))
+            }
+            Expr::LocalizedText { value, .. } => self.lower_expr(value, path),
+            Expr::Interpolation(parts) => self.lower_interpolation(parts, path),
+            Expr::AnimatedState(name, ty) => {
+                self.lower_expr(&Expr::State(name.clone(), ty.clone()), path)
+            }
+            Expr::Contains {
+                value,
+                collection,
+                collection_type,
+                ..
+            } => self.lower_contains(value, collection, collection_type, path),
+            Expr::NativeCall {
+                namespace, name, ..
+            } => Err(unsupported(
+                path,
+                "plugin capability call",
+                &format!(
+                    "`{namespace}.{name}` has no portable capability metadata in IR: `Expr::NativeCall` carries namespace/name only and `CoreApiDefinition.portable_capability` is declared only for `Time.sleep`, so no stable capability ID/ABI can be assigned (plugin dispatch gap, Wave 2)"
+                ),
+            )),
+            Expr::Range { .. } => Err(unsupported(
+                path,
+                "range expression",
+                "ranges have no portable register type and no list-materialization opcode; iterate by index or use a list literal",
+            )),
+            Expr::Set(_) => Err(unsupported(
+                path,
+                "set expression",
+                "Set values have no portable register type or descriptor kind (Bool/String/Int32/Int64/Float64/Array/records/enums only)",
+            )),
+            Expr::Map(_) => Err(unsupported(
+                path,
+                "map expression",
+                "Map values have no portable register type or descriptor kind (Bool/String/Int32/Int64/Float64/Array/records/enums only)",
+            )),
+            Expr::Pair(_, _) | Expr::Triple(_, _, _) => Err(unsupported(
+                path,
+                "tuple expression",
+                "tuple values have no portable register type; use a declared record instead",
+            )),
+            Expr::CollectionTransform { .. } => Err(unsupported(
+                path,
+                "collection transform",
+                "collection transforms need closure invocation and list materialization, which the portable bytecode has no opcodes for",
+            )),
+            Expr::CollectionUtility { .. } => Err(unsupported(
+                path,
+                "collection utility",
+                "collection utilities (first/last/slice/take/append/reverse) have no portable opcodes; only count/isEmpty/index reads lower",
+            )),
+            Expr::Closure { .. } => Err(unsupported(
+                path,
+                "closure expression",
+                "first-class closures have no portable function-value representation",
+            )),
             Expr::Conditional {
                 condition,
                 then_value,
@@ -2671,23 +3086,92 @@ impl<'a> FunctionLowerer<'a> {
                 else_value,
                 value_type,
             } => self.lower_selection(value, cases, else_value.as_deref(), value_type, path),
-            Expr::Concat(_, _) => Err(unsupported(
-                path,
-                "string concatenation",
-                "the current bytecode has no string concatenation instruction",
-            )),
+            Expr::Concat(lhs, rhs) => {
+                let (lhs, lhs_ty) = self.lower_expr(lhs, path)?;
+                let (rhs, rhs_ty) = self.lower_expr(rhs, path)?;
+                if lhs_ty != RegisterType::String || rhs_ty != RegisterType::String {
+                    return Err(unsupported(
+                        path,
+                        "string concatenation",
+                        "both operands must have String type",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::String, path)?;
+                self.instructions
+                    .push(Instruction::ConcatString { dst, lhs, rhs });
+                Ok((dst, RegisterType::String))
+            }
             Expr::Arithmetic {
-                op:
-                    ArithmeticOp::Subtract
-                    | ArithmeticOp::Multiply
-                    | ArithmeticOp::Divide
-                    | ArithmeticOp::Remainder,
-                ..
-            } => Err(unsupported(
-                path,
-                "arithmetic expression",
-                "only addition is represented by the current bytecode",
-            )),
+                op,
+                left,
+                right,
+                ty,
+            } => {
+                let register_type = numeric_register_type(*ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "arithmetic expression",
+                        "only Int32, Int64, and Float64 arithmetic is representable",
+                    )
+                })?;
+                let (lhs, lhs_ty) = self.lower_expr(left, path)?;
+                let (rhs, rhs_ty) = self.lower_expr(right, path)?;
+                if lhs_ty != register_type || rhs_ty != register_type {
+                    return Err(unsupported(
+                        path,
+                        "arithmetic expression",
+                        "operand types do not match the typed IR arithmetic",
+                    ));
+                }
+                let dst = self.allocate(register_type.clone(), path)?;
+                let instruction = match (op, ty) {
+                    (ArithmeticOp::Subtract, NumericType::Int32) => {
+                        Instruction::SubI32 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Subtract, NumericType::Int64) => {
+                        Instruction::SubI64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Subtract, NumericType::Float64) => {
+                        Instruction::SubF64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Multiply, NumericType::Int32) => {
+                        Instruction::MulI32 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Multiply, NumericType::Int64) => {
+                        Instruction::MulI64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Multiply, NumericType::Float64) => {
+                        Instruction::MulF64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Divide, NumericType::Int32) => {
+                        Instruction::DivI32 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Divide, NumericType::Int64) => {
+                        Instruction::DivI64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Divide, NumericType::Float64) => {
+                        Instruction::DivF64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Remainder, NumericType::Int32) => {
+                        Instruction::RemI32 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Remainder, NumericType::Int64) => {
+                        Instruction::RemI64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Remainder, NumericType::Float64) => {
+                        Instruction::RemF64 { dst, lhs, rhs }
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            path,
+                            "arithmetic expression",
+                            "numeric type is not represented by the current bytecode",
+                        ));
+                    }
+                };
+                self.instructions.push(instruction);
+                Ok((dst, register_type))
+            }
             _ => Err(unsupported(
                 path,
                 expression_name(expression),
@@ -3106,6 +3590,282 @@ impl<'a> FunctionLowerer<'a> {
         Ok((dst, expected))
     }
 
+    fn lower_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        match op {
+            BinaryOp::And => {
+                let (lhs, lhs_ty) = self.lower_expr(left, path)?;
+                if lhs_ty != RegisterType::Bool {
+                    return Err(unsupported(
+                        path,
+                        "logical and",
+                        "left operand must have Bool type",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::Bool, path)?;
+                let (false_reg, _) =
+                    self.emit_constant(Constant::Bool(false), RegisterType::Bool)?;
+                self.instructions.push(Instruction::Move {
+                    dst,
+                    src: false_reg,
+                });
+                let rhs_branch = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: lhs,
+                    target: 0,
+                });
+                let end_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let rhs_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(rhs_branch, rhs_target, path)?;
+                let (rhs, rhs_ty) = self.lower_expr(right, path)?;
+                if rhs_ty != RegisterType::Bool {
+                    return Err(unsupported(
+                        path,
+                        "logical and",
+                        "right operand must have Bool type",
+                    ));
+                }
+                self.instructions.push(Instruction::Move { dst, src: rhs });
+                let end_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(end_jump, end_target, path)?;
+                Ok((dst, RegisterType::Bool))
+            }
+            BinaryOp::Or => {
+                let (lhs, lhs_ty) = self.lower_expr(left, path)?;
+                if lhs_ty != RegisterType::Bool {
+                    return Err(unsupported(
+                        path,
+                        "logical or",
+                        "left operand must have Bool type",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::Bool, path)?;
+                let (true_reg, _) = self.emit_constant(Constant::Bool(true), RegisterType::Bool)?;
+                self.instructions
+                    .push(Instruction::Move { dst, src: true_reg });
+                let end_branch = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: lhs,
+                    target: 0,
+                });
+                let (rhs, rhs_ty) = self.lower_expr(right, path)?;
+                if rhs_ty != RegisterType::Bool {
+                    return Err(unsupported(
+                        path,
+                        "logical or",
+                        "right operand must have Bool type",
+                    ));
+                }
+                self.instructions.push(Instruction::Move { dst, src: rhs });
+                let end_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(end_branch, end_target, path)?;
+                Ok((dst, RegisterType::Bool))
+            }
+            BinaryOp::Equal | BinaryOp::NotEqual => {
+                let (lhs, lhs_ty) = self.lower_expr(left, path)?;
+                let (rhs, rhs_ty) = self.lower_expr(right, path)?;
+                if lhs_ty != rhs_ty {
+                    return Err(unsupported(path, "equality", "operand types do not match"));
+                }
+                let equal = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: equal,
+                    lhs,
+                    rhs,
+                });
+                if op == BinaryOp::Equal {
+                    return Ok((equal, RegisterType::Bool));
+                }
+                let (false_reg, _) =
+                    self.emit_constant(Constant::Bool(false), RegisterType::Bool)?;
+                let dst = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst,
+                    lhs: equal,
+                    rhs: false_reg,
+                });
+                Ok((dst, RegisterType::Bool))
+            }
+            BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
+                let (lhs, lhs_ty) = self.lower_expr(left, path)?;
+                let (rhs, rhs_ty) = self.lower_expr(right, path)?;
+                let orderable = matches!(
+                    lhs_ty,
+                    RegisterType::I32
+                        | RegisterType::I64
+                        | RegisterType::F64
+                        | RegisterType::String
+                );
+                if lhs_ty != rhs_ty || !orderable {
+                    return Err(unsupported(
+                        path,
+                        "ordered comparison",
+                        "operands must share one orderable type (Int32, Int64, Float64, or String)",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(match op {
+                    BinaryOp::Less => Instruction::Less { dst, lhs, rhs },
+                    BinaryOp::LessEqual => Instruction::LessEqual { dst, lhs, rhs },
+                    BinaryOp::Greater => Instruction::Greater { dst, lhs, rhs },
+                    _ => Instruction::GreaterEqual { dst, lhs, rhs },
+                });
+                Ok((dst, RegisterType::Bool))
+            }
+            BinaryOp::Contains => Err(unsupported(
+                path,
+                "membership operator",
+                "the infix membership form has no portable mapping; use list `contains` membership (`Expr::Contains`), which lowers to a bounded scan",
+            )),
+        }
+    }
+
+    fn lower_interpolation(
+        &mut self,
+        parts: &[InterpolatedPart],
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        let (mut acc, _) =
+            self.emit_constant(Constant::String(String::new()), RegisterType::String)?;
+        for part in parts {
+            let part_reg = match part {
+                InterpolatedPart::Literal(text) => {
+                    self.emit_constant(Constant::String(text.clone()), RegisterType::String)?
+                        .0
+                }
+                InterpolatedPart::Value(expr) => {
+                    let (register, ty) = self.lower_expr(expr, path)?;
+                    if ty != RegisterType::String {
+                        return Err(unsupported(
+                            path,
+                            "interpolated value",
+                            "portable interpolation values must have String type; numeric/boolean display conversion has no ConcatString-compatible opcode",
+                        ));
+                    }
+                    register
+                }
+            };
+            let dst = self.allocate(RegisterType::String, path)?;
+            self.instructions.push(Instruction::ConcatString {
+                dst,
+                lhs: acc,
+                rhs: part_reg,
+            });
+            acc = dst;
+        }
+        Ok((acc, RegisterType::String))
+    }
+
+    fn lower_contains(
+        &mut self,
+        value: &Expr,
+        collection: &Expr,
+        collection_type: &Type,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        let expected_element = self.types.register_type(collection_type).and_then(|ty| {
+            if let RegisterType::List(element) = ty {
+                Some((*element).clone())
+            } else {
+                None
+            }
+        });
+        let Some(element_ty) = expected_element else {
+            return Err(unsupported(
+                path,
+                "contains membership",
+                "portable contains membership reads list values only; String/Set/Map membership has no portable mapping",
+            ));
+        };
+        let (list, list_ty) = self.lower_expr(collection, path)?;
+        if list_ty != RegisterType::List(Box::new(element_ty.clone())) {
+            return Err(unsupported(
+                path,
+                "contains membership",
+                "collection type does not match the declared list type",
+            ));
+        }
+        let (needle, needle_ty) = self.lower_expr(value, path)?;
+        if needle_ty != element_ty {
+            return Err(unsupported(
+                path,
+                "contains membership",
+                "value type does not match the list element type",
+            ));
+        }
+        let dst = self.allocate(RegisterType::Bool, path)?;
+        let (false_reg, _) = self.emit_constant(Constant::Bool(false), RegisterType::Bool)?;
+        self.instructions.push(Instruction::Move {
+            dst,
+            src: false_reg,
+        });
+        let index = self.allocate(RegisterType::I32, path)?;
+        let zero = push_constant(self.constants, Constant::I32(0), path)?;
+        self.instructions.push(Instruction::Const {
+            dst: index,
+            value: zero,
+        });
+        let one = self.allocate(RegisterType::I32, path)?;
+        let one_index = push_constant(self.constants, Constant::I32(1), path)?;
+        self.instructions.push(Instruction::Const {
+            dst: one,
+            value: one_index,
+        });
+        let len = self.allocate(RegisterType::I32, path)?;
+        self.instructions
+            .push(Instruction::ListLen { dst: len, list });
+        let loop_head = instruction_target(self.instructions.len(), path)?;
+        let at_end = self.allocate(RegisterType::Bool, path)?;
+        self.instructions.push(Instruction::Equal {
+            dst: at_end,
+            lhs: index,
+            rhs: len,
+        });
+        let exit_branch = self.instructions.len();
+        self.instructions.push(Instruction::JumpIf {
+            condition: at_end,
+            target: 0,
+        });
+        let item = self.allocate(element_ty, path)?;
+        self.instructions.push(Instruction::ListGet {
+            dst: item,
+            list,
+            index,
+        });
+        let hit = self.allocate(RegisterType::Bool, path)?;
+        self.instructions.push(Instruction::Equal {
+            dst: hit,
+            lhs: item,
+            rhs: needle,
+        });
+        let found_branch = self.instructions.len();
+        self.instructions.push(Instruction::JumpIf {
+            condition: hit,
+            target: 0,
+        });
+        self.instructions.push(Instruction::AddI32 {
+            dst: index,
+            lhs: index,
+            rhs: one,
+        });
+        self.instructions
+            .push(Instruction::Jump { target: loop_head });
+        let found_target = instruction_target(self.instructions.len(), path)?;
+        self.patch_jump_if(found_branch, found_target, path)?;
+        let (true_reg, _) = self.emit_constant(Constant::Bool(true), RegisterType::Bool)?;
+        self.instructions
+            .push(Instruction::Move { dst, src: true_reg });
+        let end_target = instruction_target(self.instructions.len(), path)?;
+        self.patch_jump_if(exit_branch, end_target, path)?;
+        Ok((dst, RegisterType::Bool))
+    }
+
     fn emit_constant(
         &mut self,
         constant: Constant,
@@ -3133,6 +3893,399 @@ impl<'a> FunctionLowerer<'a> {
     }
 }
 
+// ---- ABI 7 style-spec lowering -------------------------------------------
+//
+// Authored style/modifier values become section-2 `Constant::Style`
+// entries referenced as the trailing argument of the styled render node
+// (Layout: after gap; Text: after value arguments; Button: after label;
+// Image: after description). Only static values encode; dynamic
+// (state-driven) style values fail closed with a precise diagnostic
+// because StyleSpec carries canonical static values only. Theme-token
+// references appear as `StyleColor::Token` for non-hex dynamic string
+// literals; static colors are already resolved values in IR.
+
+fn style_number(
+    value: &NumberExpression,
+    path: &str,
+    what: &str,
+) -> Result<f64, PortableCompileError> {
+    match value {
+        PropertyValue::Static(v) if v.is_finite() && v.abs() <= 1_000_000.0 => Ok(f64::from(*v)),
+        PropertyValue::Static(_) => Err(unsupported(
+            path,
+            what,
+            "style number must be finite and within portable bounds",
+        )),
+        PropertyValue::Dynamic(_) => Err(unsupported(
+            path,
+            what,
+            "dynamic style values are not represented in StyleSpec; only static values encode",
+        )),
+    }
+}
+
+fn style_dimension(
+    value: &nexa_ir::DimensionExpression,
+    path: &str,
+    what: &str,
+) -> Result<f64, PortableCompileError> {
+    match value {
+        PropertyValue::Static(Dimension::Fixed(v)) if v.is_finite() => Ok(f64::from(*v)),
+        PropertyValue::Static(_) => Err(unsupported(
+            path,
+            what,
+            "only fixed dimensions encode into StyleSpec; fill/fraction dimensions need runtime measurement",
+        )),
+        PropertyValue::Dynamic(_) => Err(unsupported(
+            path,
+            what,
+            "dynamic style values are not represented in StyleSpec; only static values encode",
+        )),
+    }
+}
+
+fn style_bool(
+    value: &nexa_ir::BoolExpression,
+    path: &str,
+    what: &str,
+) -> Result<bool, PortableCompileError> {
+    match value {
+        PropertyValue::Static(v) => Ok(*v),
+        PropertyValue::Dynamic(_) => Err(unsupported(
+            path,
+            what,
+            "dynamic style values are not represented in StyleSpec; only static values encode",
+        )),
+    }
+}
+
+fn style_color(
+    value: &nexa_ir::ColorExpression,
+    path: &str,
+    what: &str,
+) -> Result<StyleColor, PortableCompileError> {
+    match value {
+        PropertyValue::Static(ColorValue::Static(color)) => Ok(StyleColor::Rgba([
+            color.red,
+            color.green,
+            color.blue,
+            color.alpha,
+        ])),
+        PropertyValue::Static(ColorValue::Adaptive { light, dark }) => Ok(StyleColor::Adaptive {
+            light: [light.red, light.green, light.blue, light.alpha],
+            dark: [dark.red, dark.green, dark.blue, dark.alpha],
+        }),
+        PropertyValue::Dynamic(expr) => match expr.as_ref() {
+            Expr::String(text) => match style_color_from_text(text) {
+                Some(color) => Ok(color),
+                None => Err(unsupported(
+                    path,
+                    what,
+                    &format!(
+                        "dynamic color literal `{text}` is neither a hex color nor a theme-token name"
+                    ),
+                )),
+            },
+            _ => Err(unsupported(
+                path,
+                what,
+                "dynamic style colors are not represented in StyleSpec; only static colors and literal hex/theme-token strings encode",
+            )),
+        },
+    }
+}
+
+fn style_color_from_text(text: &str) -> Option<StyleColor> {
+    if let Some(hex) = text.strip_prefix('#') {
+        if hex.len() != 6 && hex.len() != 8 {
+            return None;
+        }
+        let component = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
+        let rgba = [
+            component(0)?,
+            component(2)?,
+            component(4)?,
+            if hex.len() == 8 { component(6)? } else { 0xff },
+        ];
+        return Some(StyleColor::Rgba(rgba));
+    }
+    if !text.is_empty()
+        && text.len() <= 256
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return Some(StyleColor::Token(text.to_owned()));
+    }
+    None
+}
+
+fn style_effects(
+    spec: &mut StyleSpec,
+    effects: &ViewEffects,
+    path: &str,
+) -> Result<(), PortableCompileError> {
+    if let Some(v) = &effects.scale {
+        spec.scale = Some(style_number(v, path, "scale")?);
+    }
+    if let Some(v) = &effects.scale_y {
+        spec.scale_y = Some(style_number(v, path, "scale_y")?);
+    }
+    if let Some(v) = &effects.offset_y {
+        spec.offset_y = Some(style_number(v, path, "offset_y")?);
+    }
+    if let Some(v) = &effects.rotation {
+        spec.rotation = Some(style_number(v, path, "rotation")?);
+    }
+    if let Some(v) = &effects.blur {
+        spec.blur = Some(style_number(v, path, "blur")?);
+    }
+    if let Some(v) = effects.clip_rounded {
+        if !v.is_finite() {
+            return Err(unsupported(
+                path,
+                "clip rounded",
+                "clip radius must be finite",
+            ));
+        }
+        spec.clip_rounded = Some(f64::from(v));
+    }
+    if let Some(v) = &effects.z_index {
+        match v {
+            PropertyValue::Static(index) => spec.z_index = Some(*index),
+            PropertyValue::Dynamic(_) => {
+                return Err(unsupported(
+                    path,
+                    "z-index",
+                    "dynamic style values are not represented in StyleSpec",
+                ));
+            }
+        }
+    }
+    if let Some(shadow) = &effects.shadow {
+        spec.shadow = Some(Box::new(StyleShadow {
+            color: style_color(&shadow.color, path, "shadow color")?,
+            radius: style_number(&shadow.radius, path, "shadow radius")?,
+            x: style_number(&shadow.x, path, "shadow x")?,
+            y: style_number(&shadow.y, path, "shadow y")?,
+        }));
+    }
+    if effects.glass.is_some() {
+        return Err(unsupported(
+            path,
+            "glass effect",
+            "glass specifications have no StyleSpec encoding in this wave",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::field_reassign_with_default)]
+fn view_style_spec(style: &ViewStyle, path: &str) -> Result<StyleSpec, PortableCompileError> {
+    let mut spec = StyleSpec::default();
+    spec.alignment = style.alignment.map(|a| match a {
+        Alignment::Start => 0,
+        Alignment::Center => 1,
+        Alignment::End => 2,
+    });
+    spec.horizontal_arrangement = style.horizontal_arrangement.map(|a| match a {
+        HorizontalArrangement::Start => 0,
+        HorizontalArrangement::Center => 1,
+        HorizontalArrangement::End => 2,
+    });
+    if let Some(v) = &style.width {
+        spec.width = Some(style_dimension(v, path, "width")?);
+    }
+    if let Some(v) = &style.height {
+        spec.height = Some(style_dimension(v, path, "height")?);
+    }
+    if let Some(v) = &style.min_width {
+        spec.min_width = Some(style_dimension(v, path, "min width")?);
+    }
+    if let Some(v) = &style.max_width {
+        spec.max_width = Some(style_dimension(v, path, "max width")?);
+    }
+    if let Some(v) = &style.min_height {
+        spec.min_height = Some(style_dimension(v, path, "min height")?);
+    }
+    if let Some(v) = &style.max_height {
+        spec.max_height = Some(style_dimension(v, path, "max height")?);
+    }
+    if let Some(v) = &style.background {
+        spec.background = Some(style_color(v, path, "background color")?);
+    }
+    if let Some(v) = &style.corner_radius {
+        spec.corner_radius = Some(style_number(v, path, "corner radius")?);
+    }
+    if let Some(v) = &style.corner_radius_bottom {
+        spec.corner_radius_bottom = Some(style_number(v, path, "bottom corner radius")?);
+    }
+    if let Some(v) = &style.border_color {
+        spec.border_color = Some(style_color(v, path, "border color")?);
+    }
+    if let Some(v) = &style.border_width {
+        spec.border_width = Some(style_number(v, path, "border width")?);
+    }
+    if let Some(v) = &style.opacity {
+        spec.opacity = Some(style_number(v, path, "opacity")?);
+    }
+    style_effects(&mut spec, &style.effects, path)?;
+    if style.animation.is_some() {
+        return Err(unsupported(
+            path,
+            "style animation",
+            "animated style transitions have no StyleSpec encoding in this wave",
+        ));
+    }
+    if style.marquee.is_some() {
+        return Err(unsupported(
+            path,
+            "marquee",
+            "marquee animation has no StyleSpec encoding in this wave",
+        ));
+    }
+    Ok(spec)
+}
+
+#[allow(clippy::field_reassign_with_default)]
+fn text_style_spec(style: &TextStyle, path: &str) -> Result<StyleSpec, PortableCompileError> {
+    let mut spec = StyleSpec::default();
+    spec.alignment = style.alignment.map(|a| match a {
+        TextAlignment::Leading => 0,
+        TextAlignment::Center => 1,
+        TextAlignment::Trailing => 2,
+    });
+    if let Some(v) = &style.color {
+        spec.text_color = Some(style_color(v, path, "text color")?);
+    }
+    if let Some(v) = &style.font_size {
+        spec.font_size = Some(style_number(v, path, "font size")?);
+    }
+    spec.font_style = style.font_style.map(|f| f as u8);
+    spec.font_design = style.font_design.map(|d| d as u8);
+    spec.font_family = style.font_family.clone();
+    spec.font_weight = style.font_weight.map(|w| match w {
+        FontWeight::Normal => 0,
+        FontWeight::Medium => 1,
+        FontWeight::Semibold => 2,
+        FontWeight::Bold => 3,
+    });
+    if let Some(v) = &style.opacity {
+        spec.opacity = Some(style_number(v, path, "opacity")?);
+    }
+    if let Some(v) = &style.line_limit {
+        match v {
+            PropertyValue::Static(n) => spec.line_limit = Some(*n),
+            PropertyValue::Dynamic(_) => {
+                return Err(unsupported(
+                    path,
+                    "line limit",
+                    "dynamic style values are not represented in StyleSpec",
+                ));
+            }
+        }
+    }
+    if let Some(v) = &style.line_height {
+        spec.line_height = Some(style_number(v, path, "line height")?);
+    }
+    if let Some(v) = &style.letter_spacing {
+        spec.letter_spacing = Some(style_number(v, path, "letter spacing")?);
+    }
+    spec.strikethrough = style_bool(&style.strikethrough, path, "strikethrough")?;
+    spec.italic = style_bool(&style.italic, path, "italic")?;
+    spec.underline = style_bool(&style.underline, path, "underline")?;
+    spec.selectable = style.selectable;
+    style_effects(&mut spec, &style.effects, path)?;
+    if style.reveal.is_some() {
+        return Err(unsupported(
+            path,
+            "text reveal",
+            "timed word reveal has no StyleSpec encoding in this wave",
+        ));
+    }
+    if style.number_flow.is_some() {
+        return Err(unsupported(
+            path,
+            "number flow",
+            "digit-roll presentation has no StyleSpec encoding in this wave",
+        ));
+    }
+    Ok(spec)
+}
+
+/// Push a style constant when `spec` is non-default; returns its pool index.
+fn style_argument(
+    spec: &StyleSpec,
+    constants: &mut Vec<Constant>,
+    path: &str,
+) -> Result<Option<TypedNodeValue>, PortableCompileError> {
+    if spec.is_default() {
+        return Ok(None);
+    }
+    spec.validate()
+        .map_err(|why| unsupported(path, "style", why))?;
+    Ok(Some(TypedNodeValue::Constant(push_constant(
+        constants,
+        Constant::Style(spec.clone()),
+        path,
+    )?)))
+}
+
+fn merged_states(
+    states: &BTreeMap<String, StateInfo>,
+    scope: &RenderScope,
+) -> BTreeMap<String, StateInfo> {
+    let mut merged = states.clone();
+    merged.extend(
+        scope
+            .locals
+            .iter()
+            .map(|(name, info)| (name.clone(), info.clone())),
+    );
+    merged
+}
+
+/// Substitute a direct outer-prop read (possibly `Located`-wrapped) with
+/// the outer prop's call-site expression. Compound expressions are cloned
+/// unchanged and fail closed at their inner use site if unresolved.
+fn substitute_outer_prop(expression: &Expr, scope: &RenderScope) -> Expr {
+    match expression {
+        Expr::State(name, _) => match scope.props.get(name) {
+            Some(prop) if !matches!(prop, Expr::State(p, _) if p == name) => prop.clone(),
+            _ => expression.clone(),
+        },
+        Expr::Located {
+            source_file,
+            source_span,
+            expression: inner,
+        } => Expr::Located {
+            source_file: source_file.clone(),
+            source_span: *source_span,
+            expression: Box::new(substitute_outer_prop(inner, scope)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn edge_insets(insets: &nexa_ir::EdgeInsets, path: &str) -> Result<[f64; 4], PortableCompileError> {
+    fn edge(
+        value: &Option<NumberExpression>,
+        path: &str,
+        what: &str,
+    ) -> Result<f64, PortableCompileError> {
+        match value {
+            Some(v) => style_number(v, path, what),
+            None => Ok(0.0),
+        }
+    }
+    Ok([
+        edge(&insets.top, path, "padding top")?,
+        edge(&insets.bottom, path, "padding bottom")?,
+        edge(&insets.leading, path, "padding leading")?,
+        edge(&insets.trailing, path, "padding trailing")?,
+    ])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_render_node(
     node: &Node,
@@ -3152,6 +4305,12 @@ fn lower_render_node(
     types: &mut PortableTypes,
     extractions: &mut ExtractionRegistry,
     row_indexed: bool,
+    components: &[Component],
+    scope: &RenderScope,
+    slot_sink: &mut Vec<StateSlot>,
+    binding_sink: &mut Vec<BindingDescriptor>,
+    used_state_ids: &mut BTreeSet<StateId>,
+    used_binding_ids: &mut BTreeSet<BindingId>,
 ) -> Result<NodeId, PortableCompileError> {
     let mode = if row_indexed {
         BindingMode::RowIndex
@@ -3173,13 +4332,7 @@ fn lower_render_node(
             style,
             children,
         } => {
-            if style != &ViewStyle::default() {
-                return Err(unsupported(
-                    path,
-                    "layout style",
-                    "only unstyled layout containers are supported",
-                ));
-            }
+            let style_spec = view_style_spec(style, path)?;
             // Both native AOT backends ignore Stack spacing. Preserve that
             // canonical behavior in .nxb instead of emitting a value that the
             // portable host cannot represent.
@@ -3229,9 +4382,19 @@ fn lower_render_node(
                         types,
                         extractions,
                         row_indexed,
+                        components,
+                        scope,
+                        slot_sink,
+                        binding_sink,
+                        used_state_ids,
+                        used_binding_ids,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut arguments = vec![TypedNodeValue::Constant(constant)];
+            if let Some(style_arg) = style_argument(&style_spec, constants, path)? {
+                arguments.push(style_arg);
+            }
             RenderNode {
                 id: node_id,
                 kind: match kind {
@@ -3239,21 +4402,15 @@ fn lower_render_node(
                     LayoutKind::Row => BuiltinNodeKind::Row,
                     LayoutKind::Stack => BuiltinNodeKind::Stack,
                 },
-                arguments: vec![TypedNodeValue::Constant(constant)],
+                arguments,
                 child_slots: vec![child_path_ids],
                 bindings: vec![],
                 functions: vec![],
             }
         }
         Node::Text { value, style } => {
-            if style != &TextStyle::default() {
-                return Err(unsupported(
-                    path,
-                    "text style",
-                    "only default Text styling is represented in this portable slice",
-                ));
-            }
-            let (arguments, bindings, functions) = lower_render_value(
+            let style_spec = text_style_spec(style, path)?;
+            let (mut arguments, bindings, functions) = lower_render_value(
                 value,
                 path,
                 states,
@@ -3262,7 +4419,11 @@ fn lower_render_node(
                 types,
                 extractions,
                 mode,
+                scope,
             )?;
+            if let Some(style_arg) = style_argument(&style_spec, constants, path)? {
+                arguments.push(style_arg);
+            }
             RenderNode {
                 id: node_id,
                 kind: BuiltinNodeKind::Text,
@@ -3288,19 +4449,39 @@ fn lower_render_node(
             if icon.is_some()
                 || loading.is_some()
                 || disabled.is_some()
-                || style.is_some()
-                || size.is_some()
-                || shape.is_some()
-                || tint.is_some()
-                || *glass
                 || accessibility_label.is_some()
             {
                 return Err(unsupported(
                     path,
                     "Button arguments",
-                    "only the required label and native default Button appearance are represented in this portable slice",
+                    "icon, loading, disabled, and accessibility-label Button arguments have no portable render encoding; style/size/shape/tint/glass encode into StyleSpec",
                 ));
             }
+            let button_tint = match tint {
+                Some(tint_color) => Some(style_color(tint_color, path, "Button tint")?),
+                None => None,
+            };
+            let button_spec = StyleSpec {
+                button_style: style.map(|s| match s {
+                    ButtonStyle::BorderedProminent => 0,
+                    ButtonStyle::Bordered => 1,
+                    ButtonStyle::Borderless => 2,
+                    ButtonStyle::Plain => 3,
+                }),
+                button_size: size.map(|s| match s {
+                    ButtonSize::Small => 0,
+                    ButtonSize::Regular => 1,
+                    ButtonSize::Large => 2,
+                }),
+                button_shape: shape.map(|s| match s {
+                    ButtonShape::Capsule => StyleButtonShape::Capsule,
+                    ButtonShape::Circle => StyleButtonShape::Circle,
+                    ButtonShape::Rounded(radius) => StyleButtonShape::Rounded(f64::from(radius)),
+                }),
+                tint: button_tint,
+                glass: *glass,
+                ..StyleSpec::default()
+            };
             let contract = component_contract(NodeKind::Button);
             if contract.arguments.first().map(|argument| argument.name) != Some("label")
                 || contract.bindings.len() != 1
@@ -3314,7 +4495,7 @@ fn lower_render_node(
                     "Button contract must declare `label` first and its zero-argument `actions` event binding".to_owned(),
                 ));
             }
-            let (arguments, bindings, _) = lower_render_value(
+            let (mut arguments, bindings, _) = lower_render_value(
                 label,
                 path,
                 states,
@@ -3323,12 +4504,14 @@ fn lower_render_node(
                 types,
                 extractions,
                 mode,
+                scope,
             )?;
+            let merged = merged_states(states, scope);
             if arguments.len() != 1
                 || !render_value_matches(
                     &arguments[0],
                     &RegisterType::String,
-                    states,
+                    &merged,
                     constants,
                     extractions,
                 )
@@ -3338,6 +4521,9 @@ fn lower_render_node(
                     "Button label",
                     "label must be a String constant, direct String app-state binding, or scalar extraction binding",
                 ));
+            }
+            if let Some(style_arg) = style_argument(&button_spec, constants, path)? {
+                arguments.push(style_arg);
             }
 
             let action_name = format!("{app_name}::button-action::{path}");
@@ -3407,7 +4593,7 @@ fn lower_render_node(
                 arguments: Vec::new(),
                 result: None,
             };
-            let body = FunctionLowerer::new(
+            let mut action_lowerer = FunctionLowerer::new(
                 &action_function,
                 &action_info,
                 function_infos,
@@ -3415,8 +4601,10 @@ fn lower_render_node(
                 app_name,
                 constants,
                 types,
-            )?
-            .lower()?;
+            )?;
+            action_lowerer.scoped_states = scope.locals.clone();
+            action_lowerer.props = scope.props.clone();
+            let body = action_lowerer.lower()?;
             functions.push(body);
             RenderNode {
                 id: node_id,
@@ -3493,6 +4681,12 @@ fn lower_render_node(
                 types,
                 extractions,
                 row_indexed,
+                components,
+                scope,
+                slot_sink,
+                binding_sink,
+                used_state_ids,
+                used_binding_ids,
             )?;
             RenderNode {
                 id: node_id,
@@ -3509,7 +4703,7 @@ fn lower_render_node(
                 return Err(unsupported(
                     path,
                     "FastList plan",
-                    "only count-based FastList is supported; collection and section plans are unsupported",
+                    "only count-based FastList is supported; collection (`items:`) and section (`sections:`) plans need a pinned collection-binding/item-key wire encoding that does not exist in ABI 7 (the count plan row-index extraction cannot key item identity), so they fail closed",
                 ));
             };
             validate_count_list_common(common, path)?;
@@ -3529,12 +4723,14 @@ fn lower_render_node(
                 types,
                 extractions,
                 mode,
+                scope,
             )?;
+            let merged = merged_states(states, scope);
             if arguments.len() != 1
                 || !render_value_matches(
                     &arguments[0],
                     &RegisterType::I32,
-                    states,
+                    &merged,
                     constants,
                     extractions,
                 )
@@ -3580,6 +4776,12 @@ fn lower_render_node(
                 types,
                 extractions,
                 true,
+                components,
+                scope,
+                slot_sink,
+                binding_sink,
+                used_state_ids,
+                used_binding_ids,
             )?;
             RenderNode {
                 id: node_id,
@@ -3607,17 +4809,14 @@ fn lower_render_node(
                     "portable images require a packaged static `asset`; URLs and local files are unsupported",
                 ));
             };
-            if style != &ViewStyle::default()
-                || placeholder.is_some()
-                || *show_loading_indicator
-                || shared_element.is_some()
-            {
+            if placeholder.is_some() || *show_loading_indicator || shared_element.is_some() {
                 return Err(unsupported(
                     path,
                     "Image options",
-                    "portable images require default style without placeholder, loading indicator, or shared-element transition",
+                    "portable images reject placeholder, loading indicator, and shared-element transition; authored style encodes into StyleSpec",
                 ));
             }
+            let style_spec = view_style_spec(style, path)?;
             let media_type = image_media_type(asset).ok_or_else(|| {
                 unsupported(
                     path,
@@ -3664,24 +4863,644 @@ fn lower_render_node(
             let fit = *fit == ImageScale::Fill;
             let description =
                 push_constant(constants, Constant::String(description.clone()), path)?;
+            let mut arguments = vec![
+                TypedNodeValue::Constant(resource_key),
+                TypedNodeValue::Bool(fit),
+                TypedNodeValue::Constant(description),
+            ];
+            if let Some(style_arg) = style_argument(&style_spec, constants, path)? {
+                arguments.push(style_arg);
+            }
             RenderNode {
                 id: node_id,
                 kind: BuiltinNodeKind::Image,
-                arguments: vec![
-                    TypedNodeValue::Constant(resource_key),
-                    TypedNodeValue::Bool(fit),
-                    TypedNodeValue::Constant(description),
-                ],
+                arguments,
                 child_slots: vec![],
                 bindings: vec![],
                 functions: vec![],
             }
         }
+        Node::ComponentCall {
+            name,
+            arguments,
+            component_ref,
+            children,
+        } => {
+            if scope.depth >= 32 {
+                return Err(unsupported(
+                    path,
+                    "custom component",
+                    "component inlining depth exceeded (32)",
+                ));
+            }
+            if component_ref.is_some() {
+                return Err(unsupported(
+                    path,
+                    "custom component",
+                    "typed component handles (`ComponentRef`) have no portable representation; ref-method invocation needs per-instance host handles",
+                ));
+            }
+            let Some(component) = components.iter().find(|c| &c.name == name) else {
+                return Err(unsupported(
+                    path,
+                    "custom component",
+                    &format!("component `{name}` is not declared in this module"),
+                ));
+            };
+            if component.on_appear.is_some() || component.on_disappear.is_some() {
+                return Err(unsupported(
+                    path,
+                    "custom component lifecycle",
+                    &format!(
+                        "component `{name}` declares onAppear/onDisappear hooks; per-instance lifecycle invocation has no portable mount slot (blocker: template wire has no per-instance lifecycle entry)"
+                    ),
+                ));
+            }
+            let mut props = BTreeMap::new();
+            for parameter in &component.parameters {
+                let Some((_, arg_expr)) = arguments.iter().find(|(n, _)| n == &parameter.name)
+                else {
+                    return Err(unsupported(
+                        path,
+                        "custom component",
+                        &format!(
+                            "component `{name}` is missing argument `{}`",
+                            parameter.name
+                        ),
+                    ));
+                };
+                if types.register_type(&parameter.ty).is_none() {
+                    return Err(unsupported(
+                        path,
+                        "custom component",
+                        &format!(
+                            "component parameter `{}` type is outside the portable subset",
+                            parameter.name
+                        ),
+                    ));
+                }
+                props.insert(
+                    parameter.name.clone(),
+                    substitute_outer_prop(arg_expr, scope),
+                );
+            }
+            for (arg_name, _) in arguments {
+                if !component
+                    .parameters
+                    .iter()
+                    .any(|parameter| &parameter.name == arg_name)
+                {
+                    return Err(unsupported(
+                        path,
+                        "custom component",
+                        &format!("component `{name}` has no parameter `{arg_name}`"),
+                    ));
+                }
+            }
+            // Per-instance local state slots (see `RenderScope` scheme).
+            let mut locals = scope.locals.clone();
+            let owner = stable_u32(&format!("{app_name}::owner::component::{name}"));
+            for state in &component.states {
+                let info = allocate_scoped_state(
+                    state,
+                    owner,
+                    &format!(
+                        "{app_name}::component-state::{path}::{name}::{}",
+                        state.name
+                    ),
+                    &format!(
+                        "{app_name}::component-binding::{path}::{name}::{}",
+                        state.name
+                    ),
+                    types,
+                    constants,
+                    slot_sink,
+                    binding_sink,
+                    used_state_ids,
+                    used_binding_ids,
+                    path,
+                )?;
+                extractions.used_ids.insert(info.binding);
+                locals.insert(state.name.clone(), info);
+            }
+            let inner_scope = RenderScope {
+                props,
+                locals,
+                content: children.as_ref().map(|nodes| {
+                    Box::new(ContentScope {
+                        nodes: nodes.clone(),
+                        scope: scope.clone(),
+                    })
+                }),
+                depth: scope.depth + 1,
+            };
+            let mut ids = Vec::new();
+            for (index, child) in component.body.iter().enumerate() {
+                ids.push(lower_render_node(
+                    child,
+                    &format!("{path}.component[{index}]"),
+                    app_name,
+                    states,
+                    function_infos,
+                    constants,
+                    functions,
+                    output,
+                    node_ids,
+                    requires_abi2,
+                    requires_abi4,
+                    image_resources,
+                    resource_descriptors,
+                    screens,
+                    types,
+                    extractions,
+                    row_indexed,
+                    components,
+                    &inner_scope,
+                    slot_sink,
+                    binding_sink,
+                    used_state_ids,
+                    used_binding_ids,
+                )?);
+            }
+            match ids.as_slice() {
+                [single] => return Ok(*single),
+                _ => RenderNode {
+                    id: node_id,
+                    kind: BuiltinNodeKind::Other,
+                    arguments: vec![],
+                    child_slots: vec![ids],
+                    bindings: vec![],
+                    functions: vec![],
+                },
+            }
+        }
+        Node::Content => {
+            let Some(content) = &scope.content else {
+                return Err(unsupported(
+                    path,
+                    "component content slot",
+                    "`Content` appeared outside a component call's children",
+                ));
+            };
+            let content_scope = content.scope.clone();
+            let mut ids = Vec::new();
+            for (index, child) in content.nodes.iter().enumerate() {
+                ids.push(lower_render_node(
+                    child,
+                    &format!("{path}.content[{index}]"),
+                    app_name,
+                    states,
+                    function_infos,
+                    constants,
+                    functions,
+                    output,
+                    node_ids,
+                    requires_abi2,
+                    requires_abi4,
+                    image_resources,
+                    resource_descriptors,
+                    screens,
+                    types,
+                    extractions,
+                    row_indexed,
+                    components,
+                    &content_scope,
+                    slot_sink,
+                    binding_sink,
+                    used_state_ids,
+                    used_binding_ids,
+                )?);
+            }
+            match ids.as_slice() {
+                [single] => return Ok(*single),
+                _ => RenderNode {
+                    id: node_id,
+                    kind: BuiltinNodeKind::Other,
+                    arguments: vec![],
+                    child_slots: vec![ids],
+                    bindings: vec![],
+                    functions: vec![],
+                },
+            }
+        }
+        Node::If {
+            condition,
+            then_body,
+            else_body,
+            transition,
+            transition_animation,
+        } => {
+            if transition.is_some() || transition_animation.is_some() {
+                return Err(unsupported(
+                    path,
+                    "conditional transition",
+                    "view transitions/animations on conditional templates have no portable encoding",
+                ));
+            }
+            // ABI 7 `Other` conditional node: arguments are the condition
+            // render value(s); child_slots[0] is the then branch,
+            // child_slots[1] the else branch (empty when absent).
+            let (arguments, bindings, _) = lower_render_value(
+                condition,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+                scope,
+            )?;
+            let mut then_ids = Vec::new();
+            for (index, child) in then_body.iter().enumerate() {
+                then_ids.push(lower_render_node(
+                    child,
+                    &format!("{path}.then[{index}]"),
+                    app_name,
+                    states,
+                    function_infos,
+                    constants,
+                    functions,
+                    output,
+                    node_ids,
+                    requires_abi2,
+                    requires_abi4,
+                    image_resources,
+                    resource_descriptors,
+                    screens,
+                    types,
+                    extractions,
+                    row_indexed,
+                    components,
+                    scope,
+                    slot_sink,
+                    binding_sink,
+                    used_state_ids,
+                    used_binding_ids,
+                )?);
+            }
+            let mut else_ids = Vec::new();
+            if let Some(else_body) = else_body {
+                for (index, child) in else_body.iter().enumerate() {
+                    else_ids.push(lower_render_node(
+                        child,
+                        &format!("{path}.else[{index}]"),
+                        app_name,
+                        states,
+                        function_infos,
+                        constants,
+                        functions,
+                        output,
+                        node_ids,
+                        requires_abi2,
+                        requires_abi4,
+                        image_resources,
+                        resource_descriptors,
+                        screens,
+                        types,
+                        extractions,
+                        row_indexed,
+                        components,
+                        scope,
+                        slot_sink,
+                        binding_sink,
+                        used_state_ids,
+                        used_binding_ids,
+                    )?);
+                }
+            }
+            RenderNode {
+                id: node_id,
+                kind: BuiltinNodeKind::Other,
+                arguments,
+                child_slots: vec![then_ids, else_ids],
+                bindings,
+                functions: vec![],
+            }
+        }
+        Node::When {
+            value,
+            cases,
+            else_body,
+            transition,
+            transition_animation,
+        } => {
+            if transition.is_some() || transition_animation.is_some() {
+                return Err(unsupported(
+                    path,
+                    "conditional transition",
+                    "view transitions/animations on conditional templates have no portable encoding",
+                ));
+            }
+            // ABI 7 `Other` conditional node: arguments are
+            // [selector render value(s), case0 value, case1 value, ...];
+            // child_slots[i] is case i's body and the final slot is the
+            // else body (empty when absent).
+            let (mut arguments, mut bindings, _) = lower_render_value(
+                value,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+                scope,
+            )?;
+            let mut child_slots = Vec::with_capacity(cases.len() + 1);
+            for (case_index, case) in cases.iter().enumerate() {
+                let (case_args, case_bindings, _) = lower_render_value(
+                    &case.value,
+                    &format!("{path}.case[{case_index}]"),
+                    states,
+                    function_infos,
+                    constants,
+                    types,
+                    extractions,
+                    mode,
+                    scope,
+                )?;
+                arguments.extend(case_args);
+                for binding in case_bindings {
+                    if !bindings.contains(&binding) {
+                        bindings.push(binding);
+                    }
+                }
+                let mut ids = Vec::new();
+                for (index, child) in case.body.iter().enumerate() {
+                    ids.push(lower_render_node(
+                        child,
+                        &format!("{path}.case[{case_index}][{index}]"),
+                        app_name,
+                        states,
+                        function_infos,
+                        constants,
+                        functions,
+                        output,
+                        node_ids,
+                        requires_abi2,
+                        requires_abi4,
+                        image_resources,
+                        resource_descriptors,
+                        screens,
+                        types,
+                        extractions,
+                        row_indexed,
+                        components,
+                        scope,
+                        slot_sink,
+                        binding_sink,
+                        used_state_ids,
+                        used_binding_ids,
+                    )?);
+                }
+                child_slots.push(ids);
+            }
+            let mut else_ids = Vec::new();
+            if let Some(else_body) = else_body {
+                for (index, child) in else_body.iter().enumerate() {
+                    else_ids.push(lower_render_node(
+                        child,
+                        &format!("{path}.else[{index}]"),
+                        app_name,
+                        states,
+                        function_infos,
+                        constants,
+                        functions,
+                        output,
+                        node_ids,
+                        requires_abi2,
+                        requires_abi4,
+                        image_resources,
+                        resource_descriptors,
+                        screens,
+                        types,
+                        extractions,
+                        row_indexed,
+                        components,
+                        scope,
+                        slot_sink,
+                        binding_sink,
+                        used_state_ids,
+                        used_binding_ids,
+                    )?);
+                }
+            }
+            child_slots.push(else_ids);
+            RenderNode {
+                id: node_id,
+                kind: BuiltinNodeKind::Other,
+                arguments,
+                child_slots,
+                bindings,
+                functions: vec![],
+            }
+        }
+        Node::ViewInsets {
+            padding,
+            margin,
+            child,
+        } => {
+            let child_id = lower_render_node(
+                child,
+                &format!("{path}.child"),
+                app_name,
+                states,
+                function_infos,
+                constants,
+                functions,
+                output,
+                node_ids,
+                requires_abi2,
+                requires_abi4,
+                image_resources,
+                resource_descriptors,
+                screens,
+                types,
+                extractions,
+                row_indexed,
+                components,
+                scope,
+                slot_sink,
+                binding_sink,
+                used_state_ids,
+                used_binding_ids,
+            )?;
+            let mut insets = StyleSpec::default();
+            if let Some(padding) = padding {
+                insets.padding = Some(edge_insets(padding, path)?);
+            }
+            if let Some(margin) = margin {
+                insets.margin = Some(edge_insets(margin, path)?);
+            }
+            if !insets.is_default() {
+                let target = output
+                    .iter_mut()
+                    .find(|candidate| candidate.id == child_id)
+                    .ok_or_else(|| {
+                        PortableCompileError::InvalidProgram(
+                            "ViewInsets child node vanished during lowering".to_owned(),
+                        )
+                    })?;
+                if matches!(
+                    target.kind,
+                    BuiltinNodeKind::FastList | BuiltinNodeKind::NavigationLink
+                ) {
+                    return Err(unsupported(
+                        path,
+                        "ViewInsets",
+                        "insets around FastList/NavigationLink cannot merge into a style argument",
+                    ));
+                }
+                let existing = target.arguments.last().and_then(|arg| {
+                    if let TypedNodeValue::Constant(index) = arg {
+                        constants.get(*index as usize).and_then(|c| {
+                            if let Constant::Style(spec) = c {
+                                Some((*index, spec.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                });
+                let mut merged = existing
+                    .as_ref()
+                    .map(|(_, spec)| spec.clone())
+                    .unwrap_or_default();
+                if insets.padding.is_some() {
+                    if merged.padding.is_some() {
+                        return Err(unsupported(
+                            path,
+                            "ViewInsets",
+                            "duplicate padding from nested ViewInsets",
+                        ));
+                    }
+                    merged.padding = insets.padding;
+                }
+                if insets.margin.is_some() {
+                    if merged.margin.is_some() {
+                        return Err(unsupported(
+                            path,
+                            "ViewInsets",
+                            "duplicate margin from nested ViewInsets",
+                        ));
+                    }
+                    merged.margin = insets.margin;
+                }
+                merged
+                    .validate()
+                    .map_err(|why| unsupported(path, "style", why))?;
+                match existing {
+                    Some((index, _)) => {
+                        constants[index as usize] = Constant::Style(merged);
+                    }
+                    None => {
+                        let index = push_constant(constants, Constant::Style(merged), path)?;
+                        target.arguments.push(TypedNodeValue::Constant(index));
+                    }
+                }
+            }
+            return Ok(child_id);
+        }
+        Node::SelectionScope {
+            binding,
+            selector,
+            children,
+            ..
+        } => {
+            let mut inner_scope = scope.clone();
+            if let Some(binding) = binding {
+                inner_scope
+                    .props
+                    .insert(binding.clone(), substitute_outer_prop(selector, scope));
+            }
+            let mut ids = Vec::new();
+            for (index, child) in children.iter().enumerate() {
+                let lowered = lower_render_node(
+                    child,
+                    &format!("{path}.selection[{index}]"),
+                    app_name,
+                    states,
+                    function_infos,
+                    constants,
+                    functions,
+                    output,
+                    node_ids,
+                    requires_abi2,
+                    requires_abi4,
+                    image_resources,
+                    resource_descriptors,
+                    screens,
+                    types,
+                    extractions,
+                    row_indexed,
+                    components,
+                    &inner_scope,
+                    slot_sink,
+                    binding_sink,
+                    used_state_ids,
+                    used_binding_ids,
+                );
+                ids.push(lowered.map_err(|error| {
+                    unsupported(
+                        path,
+                        "selection scope",
+                        &format!(
+                            "optimizer-factored conditional (SelectionScope) cannot lower in the portable render subset: {error}; blocker: leaf `Selection` values over a factored local selector are only supported for enum-payload state paths, not scalar selectors"
+                        ),
+                    )
+                })?);
+            }
+            match ids.as_slice() {
+                [single] => return Ok(*single),
+                _ => RenderNode {
+                    id: node_id,
+                    kind: BuiltinNodeKind::Other,
+                    arguments: vec![],
+                    child_slots: vec![ids],
+                    bindings: vec![],
+                    functions: vec![],
+                },
+            }
+        }
+        Node::NativeComponentCall {
+            namespace, name, ..
+        } => {
+            return Err(unsupported(
+                path,
+                "plugin component",
+                &format!(
+                    "plugin component `{namespace}.{name}` adapters have no portable lowering: no pinned wire shape exists for native view adapters or their event handlers (Wave 2 gap; capability *calls* via `Expr::NativeCall` are separately diagnosed)"
+                ),
+            ));
+        }
+        Node::OnAppear { .. }
+        | Node::OnDisappear { .. }
+        | Node::OnFocus { .. }
+        | Node::OnBlur { .. }
+        | Node::OnActive { .. }
+        | Node::OnInactive { .. }
+        | Node::OnBackground { .. } => {
+            return Err(unsupported(
+                path,
+                "lifecycle node",
+                "node-level lifecycle hooks have no template slot in the portable render ABI; module-level onAppear/onDisappear/onActive/onInactive/onBackground (and screen onAppear/onDisappear) lower to host-invoked entry functions",
+            ));
+        }
+        Node::ForEach { .. } => {
+            return Err(unsupported(
+                path,
+                "ForEach",
+                "collection-backed ForEach row items need item-keyed extraction bindings (only count-FastList row-index extraction exists), so item-referencing rows fail closed",
+            ));
+        }
         _ => {
             return Err(unsupported(
                 path,
                 node_name(node),
-                "only Column/Row/Stack, Text, and default Button render nodes are supported",
+                "only Layout, Text, Button, Image, NavigationLink, count FastList, If/When, ViewInsets, SelectionScope, and inlined custom components are supported render nodes",
             ));
         }
     };
@@ -3733,6 +5552,7 @@ fn lower_render_value(
     types: &mut PortableTypes,
     extractions: &mut ExtractionRegistry,
     mode: BindingMode,
+    scope: &RenderScope,
 ) -> Result<(Vec<TypedNodeValue>, Vec<BindingId>, Vec<FunctionId>), PortableCompileError> {
     match expression {
         Expr::Located { expression, .. } => lower_render_value(
@@ -3744,17 +5564,128 @@ fn lower_render_value(
             types,
             extractions,
             mode,
+            scope,
         ),
-        Expr::LocalizedText { value, .. } => lower_render_value(
-            value,
-            path,
-            states,
-            _function_infos,
-            constants,
-            types,
-            extractions,
-            mode,
-        ),
+        Expr::LocalizedText { key, value, .. } => {
+            if matches!(value.as_ref(), Expr::Interpolation(_)) {
+                // Interpolated localized text (pinned ABI 7 shape): first
+                // constant argument is the localization key (template),
+                // followed by the interpolation binding arguments. Static
+                // localized text below keeps the historical single-arg shape.
+                let mut arguments = vec![TypedNodeValue::Constant(push_constant(
+                    constants,
+                    Constant::String(key.clone()),
+                    path,
+                )?)];
+                let mut bindings = Vec::new();
+                if let Expr::Interpolation(parts) = value.as_ref() {
+                    for part in parts {
+                        if let InterpolatedPart::Value(arg) = part {
+                            let (arg_values, arg_bindings, _) = lower_render_value(
+                                arg,
+                                path,
+                                states,
+                                _function_infos,
+                                constants,
+                                types,
+                                extractions,
+                                mode,
+                                scope,
+                            )?;
+                            arguments.extend(arg_values);
+                            bindings.extend(arg_bindings);
+                        }
+                    }
+                }
+                Ok((arguments, bindings, vec![]))
+            } else {
+                lower_render_value(
+                    value,
+                    path,
+                    states,
+                    _function_infos,
+                    constants,
+                    types,
+                    extractions,
+                    mode,
+                    scope,
+                )
+            }
+        }
+        Expr::Interpolation(parts) => {
+            // Plain interpolation in a render value follows the same
+            // template shape, with the source-derived key as template.
+            let key = nexa_ir::localization::source_key(expression).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "interpolated text",
+                    "interpolation has no derivable localization template key",
+                )
+            })?;
+            let mut arguments = vec![TypedNodeValue::Constant(push_constant(
+                constants,
+                Constant::String(key),
+                path,
+            )?)];
+            let mut bindings = Vec::new();
+            for part in parts {
+                if let InterpolatedPart::Value(arg) = part {
+                    let (arg_values, arg_bindings, _) = lower_render_value(
+                        arg,
+                        path,
+                        states,
+                        _function_infos,
+                        constants,
+                        types,
+                        extractions,
+                        mode,
+                        scope,
+                    )?;
+                    arguments.extend(arg_values);
+                    bindings.extend(arg_bindings);
+                }
+            }
+            Ok((arguments, bindings, vec![]))
+        }
+        Expr::Concat(lhs, rhs) => match (scalar_constant(lhs), scalar_constant(rhs)) {
+            (Some(Constant::String(a)), Some(Constant::String(b))) => Ok((
+                vec![TypedNodeValue::Constant(push_constant(
+                    constants,
+                    Constant::String(a + &b),
+                    path,
+                )?)],
+                vec![],
+                vec![],
+            )),
+            _ => Err(unsupported(
+                path,
+                "string concatenation render value",
+                "only constant string concatenation folds in render values; binding concatenation needs a template interpolation shape (use an interpolated localized string)",
+            )),
+        },
+        Expr::Local(name, ty) => {
+            if scope.props.contains_key(name) || scope.locals.contains_key(name) {
+                lower_render_value(
+                    &Expr::State(name.clone(), ty.clone()),
+                    path,
+                    states,
+                    _function_infos,
+                    constants,
+                    types,
+                    extractions,
+                    mode,
+                    scope,
+                )
+            } else {
+                Err(unsupported(
+                    path,
+                    "local render value",
+                    &format!(
+                        "local `{name}` is not a component prop or scoped state in this render scope"
+                    ),
+                ))
+            }
+        }
         Expr::String(value) => Ok((
             vec![TypedNodeValue::Constant(push_constant(
                 constants,
@@ -3814,13 +5745,34 @@ fn lower_render_value(
             ))
         }
         Expr::State(name, ty) => {
-            let Some(state) = states.get(name) else {
+            if let Some(prop) = scope.props.get(name).cloned()
+                && !matches!(&prop, Expr::State(p, _) if p == name)
+            {
+                return lower_render_value(
+                    &prop,
+                    path,
+                    states,
+                    _function_infos,
+                    constants,
+                    types,
+                    extractions,
+                    mode,
+                    scope,
+                );
+            }
+            let owned_state = scope
+                .locals
+                .get(name)
+                .cloned()
+                .or_else(|| states.get(name).cloned());
+            let Some(owned_state) = owned_state else {
                 return Err(unsupported(
                     path,
                     "text state binding",
                     &format!("state `{name}` is not a portable app state"),
                 ));
             };
+            let state = &owned_state;
             if portable_type(ty)
                 .as_ref()
                 .map(|(register_type, _)| register_type)
@@ -3863,6 +5815,7 @@ fn lower_render_value(
                 types,
                 extractions,
                 mode,
+                scope,
             )
         }
         Expr::Call { .. } => Err(unsupported(
@@ -3918,8 +5871,9 @@ fn lower_extraction_value(
     types: &mut PortableTypes,
     extractions: &mut ExtractionRegistry,
     mode: BindingMode,
+    scope: &RenderScope,
 ) -> Result<(Vec<TypedNodeValue>, Vec<BindingId>, Vec<FunctionId>), PortableCompileError> {
-    let Some(resolved) = resolve_state_path(expression, states, types, path)? else {
+    let Some(resolved) = resolve_state_path(expression, states, types, path, scope)? else {
         return Err(unsupported(
             path,
             expression_name(expression),
@@ -3959,12 +5913,50 @@ fn resolve_state_path(
     states: &BTreeMap<String, StateInfo>,
     types: &mut PortableTypes,
     path: &str,
+    scope: &RenderScope,
 ) -> Result<Option<ResolvedStatePath>, PortableCompileError> {
     match expression {
-        Expr::Located { expression, .. } => resolve_state_path(expression, states, types, path),
-        Expr::LocalizedText { value, .. } => resolve_state_path(value, states, types, path),
+        Expr::Located { expression, .. } => {
+            resolve_state_path(expression, states, types, path, scope)
+        }
+        Expr::LocalizedText { value, .. } => resolve_state_path(value, states, types, path, scope),
+        Expr::Local(name, ty) => {
+            if let Some(prop) = scope.props.get(name).cloned()
+                && !matches!(&prop, Expr::Local(p, _) if p == name)
+            {
+                return resolve_state_path(&prop, states, types, path, scope);
+            }
+            if let Some(state) = scope.locals.get(name).cloned() {
+                if types.register_type(ty).as_ref() != Some(&state.register_type) {
+                    return Err(unsupported(
+                        path,
+                        "aggregate extraction",
+                        "local expression type does not match its declaration",
+                    ));
+                }
+                return Ok(Some(ResolvedStatePath {
+                    state: state.clone(),
+                    steps: vec![],
+                    result_type: state.register_type,
+                    result_type_id: state.type_id,
+                    fallback: None,
+                }));
+            }
+            Ok(None)
+        }
         Expr::State(name, ty) => {
-            let Some(state) = states.get(name).cloned() else {
+            if let Some(prop) = scope.props.get(name)
+                && !matches!(prop, Expr::State(p, _) if p == name)
+            {
+                let prop = prop.clone();
+                return resolve_state_path(&prop, states, types, path, scope);
+            }
+            let Some(state) = scope
+                .locals
+                .get(name)
+                .cloned()
+                .or_else(|| states.get(name).cloned())
+            else {
                 return Ok(None);
             };
             if types.register_type(ty).as_ref() != Some(&state.register_type) {
@@ -3989,7 +5981,7 @@ fn resolve_state_path(
             field_type,
             ..
         } => {
-            let Some(mut resolved) = resolve_state_path(base, states, types, path)? else {
+            let Some(mut resolved) = resolve_state_path(base, states, types, path, scope)? else {
                 return Ok(None);
             };
             let (step, result_type, result_type_id) =
@@ -4013,7 +6005,8 @@ fn resolve_state_path(
                     "optional-indexed reads are outside the portable extraction subset",
                 ));
             }
-            let Some(mut resolved) = resolve_state_path(collection, states, types, path)? else {
+            let Some(mut resolved) = resolve_state_path(collection, states, types, path, scope)?
+            else {
                 return Ok(None);
             };
             let (step, result_type, result_type_id) =
@@ -4029,7 +6022,7 @@ fn resolve_state_path(
             else_value,
             value_type,
         } => {
-            let Some(selector) = resolve_state_path(value, states, types, path)? else {
+            let Some(selector) = resolve_state_path(value, states, types, path, scope)? else {
                 return Ok(None);
             };
             resolve_selection_path(
@@ -4600,6 +6593,44 @@ fn lower_constant_expr(
                 RegisterType::ValueType(type_id),
             )
         }
+        Expr::Concat(lhs, rhs) => {
+            let (left, _) = lower_constant_expr(lhs, types, &Type::String)?
+                .ok_or_else(|| "concatenated initializer is not a constant".to_owned())?;
+            let (right, _) = lower_constant_expr(rhs, types, &Type::String)?
+                .ok_or_else(|| "concatenated initializer is not a constant".to_owned())?;
+            match (left, right) {
+                (Constant::String(a), Constant::String(b)) => {
+                    (Constant::String(a + &b), RegisterType::String)
+                }
+                _ => return Err("concatenated initializer is not a string constant".to_owned()),
+            }
+        }
+        Expr::Interpolation(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    InterpolatedPart::Literal(literal) => text.push_str(literal),
+                    InterpolatedPart::Value(expr) => {
+                        let (value, _) = lower_constant_expr(expr, types, &Type::String)?
+                            .ok_or_else(|| {
+                                "interpolated initializer is not a constant".to_owned()
+                            })?;
+                        match value {
+                            Constant::String(part) => text.push_str(&part),
+                            _ => {
+                                return Err(
+                                    "interpolated initializer is not a string constant".to_owned()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            (Constant::String(text), RegisterType::String)
+        }
+        Expr::LocalizedText { value, .. } => {
+            return lower_constant_expr(value, types, expected);
+        }
         _ => {
             return Err(
                 "state initializers must be scalar, record, enum, or list constants".to_owned(),
@@ -4639,6 +6670,14 @@ fn portable_type(ty: &Type) -> Option<(RegisterType, u32)> {
     }
 }
 
+fn zero_constant(ty: NumericType) -> Constant {
+    match ty {
+        NumericType::Int32 => Constant::I32(0),
+        NumericType::Int64 => Constant::I64(0),
+        _ => Constant::F64(0.0),
+    }
+}
+
 fn numeric_register_type(ty: NumericType) -> Option<RegisterType> {
     match ty {
         NumericType::Int32 => Some(RegisterType::I32),
@@ -4664,6 +6703,9 @@ fn value_type(value: &Constant) -> RegisterType {
         Constant::List(items) => RegisterType::List(Box::new(
             items.first().map_or(RegisterType::Bool, value_type),
         )),
+        // Styles are template-only and never inhabit registers; this
+        // placeholder simply never matches a scalar expectation.
+        Constant::Style(_) => RegisterType::Bytes,
     }
 }
 
@@ -4888,13 +6930,53 @@ fn expression_name(expression: &Expr) -> &'static str {
         Expr::State(_, _) => "state expression",
         Expr::Local(_, _) => "local expression",
         Expr::AnimatedState(_, _) => "animated state expression",
-        Expr::Array(_) | Expr::Set(_) | Expr::Map(_) => "collection expression",
+        Expr::Array(_) => "array expression",
+        Expr::Set(_) => "set expression",
+        Expr::Map(_) => "map expression",
         Expr::Call { .. } => "function call",
         Expr::Arithmetic { .. } => "arithmetic expression",
         Expr::Conditional { .. } => "conditional expression",
         Expr::Binary { .. } => "binary expression",
         Expr::Concat(_, _) => "string concatenation",
         Expr::Await(_) | Expr::TryAwait(_) => "async expression",
+        Expr::NativeCall { .. } => "plugin capability call",
+        Expr::NetworkFetch(_) | Expr::NetworkDownload { .. } => "network call",
+        Expr::PathJoin { .. } => "Path.join call",
+        Expr::FileExists { .. } => "File.exists call",
+        Expr::FileReadText { .. } => "File.readText call",
+        Expr::FileReadBytes { .. } => "File.readBytes call",
+        Expr::FileWriteText { .. } => "File.writeText call",
+        Expr::FileWriteBytes { .. } => "File.writeBytes call",
+        Expr::FileDelete { .. } => "File.delete call",
+        Expr::BytesFromText { .. } => "Bytes.fromText call",
+        Expr::BytesFromArray { .. } => "Bytes.fromArray call",
+        Expr::BytesCount { .. } => "Bytes.count call",
+        Expr::TimeCall { .. } => "Time API call",
+        Expr::LogCall { .. } => "log call",
+        Expr::PermissionOp { .. } => "permission operation",
+        Expr::ResultOk { .. } | Expr::ResultErr { .. } | Expr::Try { .. } => "Result expression",
+        Expr::Coalesce(_, _) => "coalesce expression",
+        Expr::Null(_) => "null literal",
+        Expr::PluginEnumValue { .. } | Expr::PluginEnumConstructor { .. } => "plugin enum value",
+        Expr::PluginEnumOptionalConstructor { .. } => "plugin optional enum constructor",
+        Expr::ComponentRefCreate { .. } => "component handle creation",
+        Expr::Icon(_) | Expr::IconWith { .. } => "icon expression",
+        Expr::Range { .. } => "range expression",
+        Expr::Pair(_, _) => "pair expression",
+        Expr::Triple(_, _, _) => "triple expression",
+        Expr::Closure { .. } => "closure expression",
+        Expr::CollectionTransform { .. } => "collection transform",
+        Expr::CollectionUtility { .. } => "collection utility",
+        Expr::Contains { .. } => "contains membership",
+        Expr::IsRegularWidth
+        | Expr::IsCompactWidth
+        | Expr::IsRegularHeight
+        | Expr::IsCompactHeight
+        | Expr::ScreenWidth
+        | Expr::ScreenHeight
+        | Expr::SystemInset(_)
+        | Expr::NavigationCanGoBack => "adaptive layout query",
+        Expr::NavigationPushForResult { .. } => "navigation push for result",
         _ => "expression",
     }
 }

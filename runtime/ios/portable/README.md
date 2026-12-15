@@ -101,10 +101,13 @@ identities. The separate generated OTA root selects and health-checks the
 portable baseline, then can stage a configured TUF target; generated signed
 candidate delivery remains unverified.
 `NexaPortableProgramDecoder` validates copied `.nxb` v1 sections and the NXVS
-snapshot, then reconstructs supported ABI 1–4 templates into an in-memory
+snapshot, then reconstructs supported ABI 1–7 templates into an in-memory
 native app tree. It handles scalar Text, default Button labels/actions,
 Column/Row/Stack, navigation links, visibility branches, count-based
-virtualized lists, and ABI 4 static packaged images. Image kind 6 requires
+virtualized lists, and ABI 4 static packaged images. ABI 7 nodes may carry a
+trailing style constant (section-2 tag 10) applied in canonical order, and
+`Text` may use the interpolated-localization shape (key constant first,
+binding args after). Image kind 6 requires
 constant resource-key and accessibility strings, a direct constant fit Bool,
 no children, bindings, or functions, and a matching section-7 image descriptor.
 The node retains the descriptor length and SHA-256 for resolver matching.

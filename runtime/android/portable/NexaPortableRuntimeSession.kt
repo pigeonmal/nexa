@@ -113,6 +113,15 @@ internal class NexaPortableRuntimeSession private constructor(
     private var generationValue by mutableLongStateOf(decoded.generation.toLong())
     override val generation: ULong get() = generationValue.toULong()
 
+    /**
+     * Decoded-program cache of the currently committed program, used to
+     * patch candidate deltas incrementally. Replaced only inside the same
+     * snapshot transaction that swaps [program] (Live activation commit,
+     * rollback restore, post-invoke refresh), so a rejected or rolled-back
+     * candidate never disturbs the confirmed cache.
+     */
+    private var decodeCache: NexaPortableProgramDecodeCache? = decoded.decodeCache
+
     /** Last structured VM, FFI, or decoder failure; cleared after recovery. */
     var lastFailure by mutableStateOf<NexaPortableProgramResult?>(null)
         private set
@@ -253,6 +262,7 @@ internal class NexaPortableRuntimeSession private constructor(
                         program = refreshed.value.app
                         resourceDescriptors = refreshed.value.resourceDescriptors
                         stateBindings = refreshed.value.stateBindings
+                        decodeCache = refreshed.value.decodeCache
                         bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
                         lastFailure = null
                     }
@@ -572,6 +582,7 @@ internal class NexaPortableRuntimeSession private constructor(
                 prepareLiveCandidate(
                     NexaPortableBindings.forkProgramDelta(activeHandle, directDelta, activeGeneration),
                     activeGeneration,
+                    ownedDelta,
                 ).also { result ->
                     if (result is LiveCandidatePreparation.Ready) {
                         preparedCandidate = result.candidate
@@ -604,6 +615,9 @@ internal class NexaPortableRuntimeSession private constructor(
                             resourceDescriptors = preparation.decoded.resourceDescriptors
                             bindings = candidateBindings
                             stateBindings = preparation.decoded.stateBindings
+                            // Promote the candidate cache atomically with the
+                            // program swap; a failed commit never reaches here.
+                            decodeCache = preparation.decoded.decodeCache
                             lastFailure = null
                         }
                         committed = true
@@ -699,6 +713,7 @@ internal class NexaPortableRuntimeSession private constructor(
                         resourceDescriptors = rollbackProgram.resourceDescriptors
                         bindings = rollbackBindings
                         stateBindings = rollbackProgram.stateBindings
+                        decodeCache = rollbackProgram.decodeCache
                         lastFailure = null
                     }
                     rolledBack = true
@@ -759,6 +774,7 @@ internal class NexaPortableRuntimeSession private constructor(
                     program = refreshed.value.app
                     resourceDescriptors = refreshed.value.resourceDescriptors
                     stateBindings = refreshed.value.stateBindings
+                    decodeCache = refreshed.value.decodeCache
                     bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
                     lastFailure = null
                 }
@@ -790,6 +806,7 @@ internal class NexaPortableRuntimeSession private constructor(
     private fun prepareLiveCandidate(
         fork: NexaPortableForkResult,
         expectedGeneration: ULong,
+        encodedDelta: ByteArray? = null,
     ): LiveCandidatePreparation = when (fork) {
         is NexaPortableForkResult.NativeFailure -> LiveCandidatePreparation.Failed(
             NexaPortableProgramResult.NativeFailure(fork.status),
@@ -800,7 +817,19 @@ internal class NexaPortableRuntimeSession private constructor(
         is NexaPortableForkResult.Prepared -> {
             val candidate = fork.candidate
             try {
-                val decoded = decodeNexaPortableProgram(candidate.snapshot)
+                // Warm path: patch the cached decoded program from the NXPD
+                // delta (changed templates only) instead of decoding the
+                // whole candidate snapshot. Any incremental failure falls
+                // back to the authoritative full decode below-by-catch.
+                val decoded = try {
+                    decodeNexaPortableProgramIncremental(
+                        candidate.snapshot,
+                        decodeCache,
+                        encodedDelta,
+                    ) ?: decodeNexaPortableProgram(candidate.snapshot)
+                } catch (_: Exception) {
+                    decodeNexaPortableProgram(candidate.snapshot)
+                }
                 val expectedNextGeneration = expectedGeneration + 1uL
                 if (decoded.generation != expectedNextGeneration ||
                     decoded.generation != candidate.snapshot.generation ||

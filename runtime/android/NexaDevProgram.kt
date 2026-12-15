@@ -143,16 +143,6 @@ private data class NexaDevStateExpression(
     }
 }
 
-private data class NexaDevLocalExpression(
-    val name: String,
-    val slot: Int? = null,
-) : NexaDevExpressionProgram {
-    override fun evaluate(store: NexaDevStateStore, locals: Map<String, Any>, scope: String): Any {
-        if (slot != null && locals is NexaDevProgramLocals) return locals.read(slot)
-        return locals[name] ?: JSONObject.NULL
-    }
-}
-
 private data class NexaDevLocatedExpression(
     val fields: NexaDevValue.ObjectValue,
     val expression: NexaDevExpressionProgram,

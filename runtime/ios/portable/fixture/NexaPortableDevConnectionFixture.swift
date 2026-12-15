@@ -189,7 +189,7 @@ enum NexaPortableDevConnectionFixture {
                 break
             case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
                 children.forEach(visit)
-            case let .branch(_, _, child):
+            case let .branch(_, _, child), let .styled(_, _, child):
                 visit(child)
             case let .virtualizedCount(_, _, rowTemplate):
                 visit(rowTemplate)

@@ -28,6 +28,10 @@ struct NexaPortableProgramDecoderHarness {
             ("rejectsExtractionPathAboveBound", rejectsExtractionPathAboveBound),
             ("decodesExtractionWireFixture", decodesExtractionWireFixture),
             ("rejectsExtractionBelowABI6", rejectsExtractionBelowABI6),
+            ("decodesAbi7StyleConstant", decodesAbi7StyleConstantOnText),
+            ("rejectsStyleBelowABI7", rejectsStyleConstantBelowABI7),
+            ("decodesInterpolatedLocalizedText", decodesInterpolatedLocalizedText),
+            ("localePreferenceRanks", localePreferenceRanks),
         ]
         for (name, check) in checks {
             do {
@@ -293,10 +297,10 @@ struct NexaPortableProgramDecoderHarness {
                     nodes: [node(id: 200, kind: 1, arguments: [.constant(0)])]
                 )]
             ),
-            // Above the ABI 6 host ceiling.
+            // Above the ABI 7 host ceiling.
             try makeSnapshot(
                 nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
-                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 7
+                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 8
             ),
         ]
         for snapshot in invalid {
@@ -782,7 +786,10 @@ struct NexaPortableProgramDecoderHarness {
         }
 
         // Tag-7 records parse, then the fixture's two-argument Text node is
-        // rejected by the mount subset before any tree is committed.
+        // rejected by the mount subset before any tree is committed: a
+        // multi-argument Text must be interpolated localization whose first
+        // argument is the constant key, and the leading extraction fails
+        // closed with that diagnostic.
         let emptyState = NexaPortableStateSnapshot(generation: 1, stateRevision: 0, values: [])
         let snapshot = NexaPortableRuntimeSnapshot(
             generation: 1,
@@ -793,7 +800,8 @@ struct NexaPortableProgramDecoderHarness {
         do {
             _ = try NexaPortableProgramDecoder.decode(snapshot)
             throw HarnessError.expectation
-        } catch NexaPortableProgramDecodeError.unsupportedProgramShape("Text node payload") {
+        } catch NexaPortableProgramDecodeError.unsupportedProgramShape(
+            "interpolated text requires a constant localization key") {
         }
     }
 
@@ -812,12 +820,115 @@ struct NexaPortableProgramDecoderHarness {
         }
     }
 
+    private static func decodesAbi7StyleConstantOnText() throws {
+        let snapshot = try makeSnapshot(
+            nodes: [
+                node(id: 100, kind: 1, arguments: [.constant(0), .constant(1)]),
+            ],
+            roots: [100],
+            constants: [
+                .string("Hello"),
+                .style(padding: [1, 2, 3, 4], fontSize: 20, italic: true, alignmentCode: nil),
+            ],
+            minimumRuntimeABI: 7
+        )
+        let decoded = try NexaPortableProgramDecoder.decode(snapshot)
+        guard case let .styled(id, style, child) = decoded.app.screens[0].content,
+              id == 100,
+              style.padding == [1, 2, 3, 4],
+              style.fontSize == 20,
+              style.italic,
+              style.margin == nil,
+              style.background == nil,
+              case let .text(_, .constant(value)) = child,
+              value == "Hello" else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func rejectsStyleConstantBelowABI7() throws {
+        let snapshot = try makeSnapshot(
+            nodes: [
+                node(id: 100, kind: 1, arguments: [.constant(0)]),
+            ],
+            roots: [100],
+            constants: [
+                .string("Hello"),
+                .style(padding: nil, fontSize: nil, italic: false, alignmentCode: nil),
+            ],
+            minimumRuntimeABI: 6
+        )
+        do {
+            _ = try NexaPortableProgramDecoder.decode(snapshot)
+            throw HarnessError.expectation
+        } catch NexaPortableProgramDecodeError.unsupportedVersion {
+            return
+        }
+    }
+
+    private static func decodesInterpolatedLocalizedText() throws {
+        let state = NexaPortableStateSnapshot(
+            generation: 1,
+            stateRevision: 3,
+            values: [
+                NexaPortableStateValue(
+                    stateID: 5,
+                    declarationOwner: 2,
+                    typeFingerprint: Data(repeating: 1, count: 32),
+                    value: .utf8("Ada")
+                ),
+            ]
+        )
+        let snapshot = try makeSnapshot(
+            nodes: [
+                node(
+                    id: 100, kind: 1,
+                    arguments: [.constant(0), .binding(7)],
+                    bindings: [7]
+                ),
+            ],
+            roots: [100],
+            constants: [.string("Hello, {name}"), .string("Ada")],
+            stateSchema: (
+                [StateFixture(id: 5, owner: 2, fingerprint: Data(repeating: 1, count: 32), initializer: 1, dependencies: [7])],
+                [BindingFixture(id: 7, fingerprint: Data(repeating: 1, count: 32), dependencies: [5])]
+            ),
+            state: state,
+            minimumRuntimeABI: 7
+        )
+        let decoded = try NexaPortableProgramDecoder.decode(snapshot)
+        guard case let .text(_, .interpolated(key, arguments)) = decoded.app.screens[0].content,
+              key == "Hello, {name}",
+              arguments.count == 1,
+              case .binding = arguments[0] else {
+            throw HarnessError.expectation
+        }
+        // Formatter: named hole sequential, positional indexed.
+        guard nexaPortableFormatInterpolated("Hello, {name}", arguments: ["Ada"]) == "Hello, Ada",
+              nexaPortableFormatInterpolated("{}-{1}-{}", arguments: ["a", "b"]) == "a-b-b" else {
+            throw HarnessError.expectation
+        }
+    }
+
+    private static func localePreferenceRanks() throws {
+        guard NexaPortableLocalePreference.rank(catalogLocale: "en-US", preferredLocale: "en-us") == 0,
+              NexaPortableLocalePreference.rank(catalogLocale: "en_US", preferredLocale: "en-US") == 0,
+              NexaPortableLocalePreference.rank(catalogLocale: "en", preferredLocale: "en-US") == 1,
+              NexaPortableLocalePreference.rank(catalogLocale: "en-GB", preferredLocale: "en") == 1,
+              NexaPortableLocalePreference.rank(catalogLocale: "fr", preferredLocale: "en-US") == 2,
+              NexaPortableLocalePreference.rank(catalogLocale: "en", preferredLocale: "") == 2 else {
+            throw HarnessError.expectation
+        }
+    }
+
     private static func rejectsABI7Programs() throws {
+        // ABI 7 is now the host ceiling (style constants, interpolated
+        // text); ABI 8 programs fail closed as unsupported.
         let snapshot = try makeSnapshot(
             nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
             roots: [100],
             constants: [.string("Root")],
-            minimumRuntimeABI: 7
+            minimumRuntimeABI: 8
         )
         do {
             _ = try NexaPortableProgramDecoder.decode(snapshot)
@@ -927,6 +1038,50 @@ struct NexaPortableProgramDecoderHarness {
             case .f64(let value):
                 typesAndConstants.u8(4)
                 typesAndConstants.double(value)
+            case let .style(padding, fontSize, italic, alignmentCode):
+                typesAndConstants.u8(10)
+                func edge(_ values: [Double]?) {
+                    if let values {
+                        typesAndConstants.u8(1)
+                        for value in values { typesAndConstants.double(value) }
+                    } else {
+                        typesAndConstants.u8(0)
+                    }
+                }
+                func optF64(_ value: Double?) {
+                    if let value {
+                        typesAndConstants.u8(1)
+                        typesAndConstants.double(value)
+                    } else {
+                        typesAndConstants.u8(0)
+                    }
+                }
+                edge(padding)
+                edge(nil)
+                for _ in 0..<6 { optF64(nil) }
+                typesAndConstants.u8(0); typesAndConstants.u8(0)
+                for _ in 0..<4 { optF64(nil) }
+                if let alignmentCode {
+                    typesAndConstants.u8(1); typesAndConstants.u8(alignmentCode)
+                } else {
+                    typesAndConstants.u8(0)
+                }
+                typesAndConstants.u8(0)
+                typesAndConstants.u8(0)
+                for _ in 0..<6 { optF64(nil) }
+                typesAndConstants.u8(0)
+                typesAndConstants.u8(0)
+                optF64(fontSize)
+                typesAndConstants.u8(0); typesAndConstants.u8(0); typesAndConstants.u8(0)
+                typesAndConstants.u8(0)
+                typesAndConstants.u8(0)
+                optF64(nil); optF64(nil)
+                typesAndConstants.u8(italic ? 1 : 0)
+                typesAndConstants.u8(0); typesAndConstants.u8(0); typesAndConstants.u8(0)
+                typesAndConstants.u8(0); typesAndConstants.u8(0)
+                typesAndConstants.u8(0)
+                typesAndConstants.u8(0)
+                typesAndConstants.u8(0)
             }
         }
 
@@ -1046,6 +1201,7 @@ struct NexaPortableProgramDecoderHarness {
         case i32(Int32)
         case i64(Int64)
         case f64(Double)
+        case style(padding: [Double]?, fontSize: Double?, italic: Bool, alignmentCode: UInt8?)
     }
 
     private static func encodeContainer(_ payloads: [UInt16: Data]) throws -> Data {

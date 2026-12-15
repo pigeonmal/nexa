@@ -236,10 +236,48 @@ internal data class NexaPortableContentCatalog(
     operator fun get(key: String): String? = entries[key]
 }
 
+/** Normalizes a locale tag for preference matching (case/underscore-insensitive). */
+internal fun normalizeNexaPortableLocale(locale: String): String =
+    locale.trim().replace('_', '-').lowercase()
+
+/**
+ * Deterministic multi-catalog preference rank: 0 = exact locale match,
+ * 1 = language-prefix match (same language subtag, e.g. catalog `en` for
+ * host `en-US`), 2 = fallback. Pure function of the two tags.
+ */
+internal fun nexaPortableLocalePreferenceRank(catalogLocale: String, preferredLocale: String): Int {
+    val catalog = normalizeNexaPortableLocale(catalogLocale)
+    val preferred = normalizeNexaPortableLocale(preferredLocale)
+    if (catalog.isEmpty() || preferred.isEmpty()) return 2
+    if (catalog == preferred) return 0
+    val catalogLanguage = catalog.substringBefore('-')
+    val preferredLanguage = preferred.substringBefore('-')
+    return if (catalogLanguage.isNotEmpty() && catalogLanguage == preferredLanguage) 1 else 2
+}
+
+/**
+ * String catalogs in resolution order: exact locale match first, then
+ * language-prefix matches, then first-wins fallback; resource id breaks
+ * ties inside each rank so resolution stays deterministic.
+ */
+internal fun nexaPortableOrderedStringCatalogs(
+    catalogs: Collection<NexaPortableContentCatalog>,
+    preferredLocale: String,
+): List<NexaPortableContentCatalog> =
+    catalogs
+        .filter { it.kind == NexaPortableContentKind.STRINGS }
+        .sortedWith(
+            compareBy<NexaPortableContentCatalog> { catalog ->
+                nexaPortableLocalePreferenceRank(catalog.qualifier, preferredLocale)
+            }.thenBy { it.resourceIdentifier },
+        )
+
 /** Immutable catalog set for exactly one selected artifact. */
 internal class NexaPortableContentCatalogSet internal constructor(
     val artifactDigest: String,
     private val catalogsById: Map<String, NexaPortableContentCatalog>,
+    /** Session host locale (BCP-47-ish tag); empty means plain first-wins. */
+    val preferredLocale: String = "",
 ) {
     val identifiers: Set<String> get() = catalogsById.keys
 
@@ -249,12 +287,11 @@ internal class NexaPortableContentCatalogSet internal constructor(
     fun value(resourceIdentifier: String, key: String): String? =
         catalogsById[resourceIdentifier]?.entries?.get(key)
 
-    /** Kind-scoped lookups across this artifact's catalogs only, in sorted
-     *  resource-id order (first hit wins) for deterministic resolution. */
+    /** Kind-scoped lookups across this artifact's catalogs only:
+     *  exact-locale, then language-prefix, then sorted resource-id
+     *  first-wins fallback for deterministic resolution. */
     fun stringValue(key: String): String? {
-        for (identifier in identifiers.sorted()) {
-            val catalog = catalogsById[identifier] ?: continue
-            if (catalog.kind != NexaPortableContentKind.STRINGS) continue
+        for (catalog in nexaPortableOrderedStringCatalogs(catalogsById.values, preferredLocale)) {
             catalog.entries[key]?.let { return it }
         }
         return null
@@ -587,6 +624,7 @@ internal fun validateNexaPortableContentCatalogs(
     artifactDigest: ByteArray,
     descriptors: Map<String, NexaPortableResourceDescriptor>,
     resources: List<NexaPortableResource>,
+    hostLocale: String = "",
 ): NexaPortableContentCatalogSet? {
     val byId = resources.associateBy { it.identifier }
     if (byId.size != resources.size) return null
@@ -607,6 +645,7 @@ internal fun validateNexaPortableContentCatalogs(
     return NexaPortableContentCatalogSet(
         artifactDigest = artifactDigest.toCatalogHex(),
         catalogsById = catalogs,
+        preferredLocale = hostLocale,
     )
 }
 

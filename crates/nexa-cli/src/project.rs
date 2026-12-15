@@ -1632,10 +1632,13 @@ fn ios_ota_runtime_files() -> impl Iterator<Item = (&'static str, &'static str)>
         .copied()
 }
 
-/// Opt-in portable Dev socket/receiver sources. Generated Dev hosts stage
-/// these alongside the shared portable runtime so a host can negotiate
-/// `program_delta_v1`, mount an NXPF baseline, and apply NXPD deltas. The
-/// generated Dev IR root remains the default selection.
+/// Portable Dev socket/receiver sources. Generated Dev hosts stage these
+/// alongside the shared portable runtime and mount the portable root by
+/// default: it negotiates `program_delta_v1`, mounts an NXPF baseline, and
+/// applies NXPD deltas. The Dev IR runtime is staged as the explicit
+/// fallback for programs the portable subset rejects (see
+/// `IOS_DEV_RUNTIME_FILES`); the portable root renders it with a visible
+/// fallback reason, never silently.
 const IOS_PORTABLE_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaPortableDevBaselineSlot.swift",
@@ -1730,8 +1733,11 @@ const ANDROID_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Opt-in portable Dev receiver/connection sources staged with the shared
-/// portable runtime in generated Dev hosts. The Dev IR root remains default.
+/// Portable Dev receiver/connection sources staged with the shared
+/// portable runtime in generated Dev hosts, whose root mounts the portable
+/// session by default. The Dev IR runtime files below are the explicit
+/// fallback (rendered with the fallback reason) for programs outside the
+/// portable subset.
 const ANDROID_PORTABLE_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaPortableDevReceiver.kt",

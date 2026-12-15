@@ -41,7 +41,7 @@ Dev-only widget set.
   existing Compose host, invokes VM actions off the UI thread, and publishes
   the refreshed tree and binding projection in one Compose snapshot. This is
   an opt-in portable host adapter; generated AOT and DevRuntime project hosts
-  do not select it yet. The bounded `.nxb` v1 decoder supports runtime ABIs 1–4
+  do not select it yet. The bounded `.nxb` v1 decoder supports runtime ABIs 1–7
   and maps the current subset into `Text`, default `Button`, `Column`, `Row`,
   zero-spacing `Stack`, screen declarations, navigation links, visibility
   branches, count-based `FastList`, and ABI 4 packaged `Image`. Image nodes
@@ -49,8 +49,11 @@ Dev-only widget set.
   for Fit, `true` for Fill), and constant string accessibility description;
   they reject children, bindings,
   functions, and non-packaged sources. Only PNG, JPEG, and WebP packaged assets
-  with default style and no placeholder, loading indicator, or shared-element
-  transition are supported. It seeds direct scalar bindings with typed values
+  with no placeholder, loading indicator, or shared-element
+  transition are supported. ABI 7 nodes may carry a trailing style constant
+  (section-2 tag 10) applied in canonical order, and `Text` may use the
+  interpolated-localization shape (key constant first, binding args after).
+  It seeds direct scalar bindings with typed values
   and fallback formatting. Button labels remain String-only. Unsupported
   shapes fail before the DTO is constructed; the full component contract is
   not yet covered. `decodedProgramSnapshot` combines the consistent Rust

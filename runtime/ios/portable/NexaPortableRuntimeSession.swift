@@ -511,6 +511,8 @@ final class NexaPortableRuntimeSession: ObservableObject {
             return
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             for child in children { try validateNode(child) }
+        case let .styled(_, _, child):
+            try validateNode(child)
         case let .branch(_, _, child):
             try validateNode(child)
         case let .virtualizedCount(_, _, rowTemplate):

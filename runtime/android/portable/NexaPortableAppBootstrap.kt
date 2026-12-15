@@ -141,6 +141,7 @@ internal object NexaPortableAppBootstrap {
                                 artifactDigest = selection.artifactDigest,
                                 descriptors = descriptors,
                                 resources = frameResources,
+                                hostLocale = java.util.Locale.getDefault().toLanguageTag(),
                             )
                         }
                     } else {

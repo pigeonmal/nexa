@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nexa_dev_ir::{DevModule, lower};
+use nexa_dev_ir::{DevProgram, lower};
 use nexa_dev_protocol::{
     ClientMessage, Diagnostic, PROTOCOL_VERSION, ServerMessage, Severity, TargetPlatform,
     decode_program_frame, decode_server, encode_client,
@@ -13,7 +13,7 @@ use nexa_dev_server::DevServer;
 use nexa_ir::Module;
 use tungstenite::{ClientRequestBuilder, Message, WebSocket, client};
 
-fn module(revision: &str, label: &str) -> DevModule {
+fn module(revision: &str, label: &str) -> DevProgram {
     let module = Module {
         widgets: Vec::new(),
         app_name: "Demo".to_owned(),

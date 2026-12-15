@@ -29,6 +29,7 @@ pub enum RegisterType {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // ABI 7 Style(StyleSpec) is pinned unboxed; pool entries are cold.
 pub enum Constant {
     Bool(bool),
     I32(i32),
@@ -53,6 +54,192 @@ pub enum Constant {
     },
     /// ABI 6 aggregate constant: list elements in order.
     List(Vec<Constant>),
+    /// ABI 7 style constant (section-2 tag 10): a canonical, bounded
+    /// [`StyleSpec`] referenced from render-node arguments. Styles never
+    /// inhabit registers; program validation rejects `Const` uses.
+    Style(StyleSpec),
+}
+
+/// One color value inside a [`StyleSpec`]. Inline tag: 1 = Rgba,
+/// 2 = Adaptive (light then dark), 3 = theme token name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StyleColor {
+    Rgba([u8; 4]),
+    Adaptive {
+        light: [u8; 4],
+        dark: [u8; 4],
+    },
+    /// A theme-token reference (for example `color.primary`), resolved by
+    /// the host content catalog. Bounded to 256 bytes on decode.
+    Token(String),
+}
+
+/// Button corner shape inside a [`StyleSpec`]. Tags: 1 Capsule, 2 Circle,
+/// 3 Rounded(f64 radius).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StyleButtonShape {
+    Capsule,
+    Circle,
+    Rounded(f64),
+}
+
+/// A bounded shadow inside a [`StyleSpec`], in field order
+/// color, radius, x-offset, y-offset (matching IR `ViewShadow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleShadow {
+    pub color: StyleColor,
+    pub radius: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Canonical ABI 7 style payload (section-2 constant tag 10).
+///
+/// Fields are encoded in exactly the declaration order below, which is the
+/// ComponentContract v2 modifier order applied to IR `ViewStyle` /
+/// `TextStyle` fields: padding/margin, frame, background, border/corner,
+/// opacity, alignment, shadow, effects (scale/offset/rotation/blur/clip/
+/// z-index), typography, then Button presentation. Every `Option` field is
+/// a presence byte followed by its value; `f64` values are canonicalized
+/// (`-0.0` encodes as `0.0`, NaN/infinity are rejected on decode and on
+/// program validation). Enum-code fields use declaration order of the IR
+/// enums: alignment Start=0,Center=1,End=2 (also horizontal arrangement);
+/// font weight Normal=0,Medium=1,Semibold=2,Bold=3; font style and design
+/// follow `TextFontStyle`/`TextFontDesign` declaration order; button style
+/// BorderedProminent=0,Bordered=1,Borderless=2,Plain=3; button size
+/// Small=0,Regular=1,Large=2.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StyleSpec {
+    /// [top, bottom, leading, trailing] in IR `EdgeInsets` order.
+    pub padding: Option<[f64; 4]>,
+    /// [top, bottom, leading, trailing].
+    pub margin: Option<[f64; 4]>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub min_width: Option<f64>,
+    pub max_width: Option<f64>,
+    pub min_height: Option<f64>,
+    pub max_height: Option<f64>,
+    pub background: Option<StyleColor>,
+    pub border_color: Option<StyleColor>,
+    pub border_width: Option<f64>,
+    pub corner_radius: Option<f64>,
+    pub corner_radius_bottom: Option<f64>,
+    pub opacity: Option<f64>,
+    pub alignment: Option<u8>,
+    pub horizontal_arrangement: Option<u8>,
+    pub shadow: Option<Box<StyleShadow>>,
+    pub scale: Option<f64>,
+    pub scale_y: Option<f64>,
+    pub offset_y: Option<f64>,
+    pub rotation: Option<f64>,
+    pub blur: Option<f64>,
+    pub clip_rounded: Option<f64>,
+    pub z_index: Option<i32>,
+    pub text_color: Option<StyleColor>,
+    pub font_size: Option<f64>,
+    pub font_weight: Option<u8>,
+    pub font_style: Option<u8>,
+    pub font_design: Option<u8>,
+    pub font_family: Option<String>,
+    pub line_limit: Option<i32>,
+    pub line_height: Option<f64>,
+    pub letter_spacing: Option<f64>,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub selectable: bool,
+    pub button_style: Option<u8>,
+    pub button_size: Option<u8>,
+    pub button_shape: Option<StyleButtonShape>,
+    pub tint: Option<StyleColor>,
+    pub glass: bool,
+}
+
+/// Canonicalize a style `f64` for encoding: `-0.0` becomes `0.0`.
+pub fn canonical_style_f64(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+impl StyleSpec {
+    /// Bounds every numeric field and string: finite, `|v| <= 1e6`, token
+    /// and font-family strings at most 256 bytes. Returns `Err(code)` with
+    /// a stable short reason used by program validation.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        fn num(value: Option<f64>) -> Result<(), &'static str> {
+            match value {
+                Some(v) if !v.is_finite() || v.abs() > 1_000_000.0 => {
+                    Err("style number out of bounds")
+                }
+                _ => Ok(()),
+            }
+        }
+        fn edge(value: &Option<[f64; 4]>) -> Result<(), &'static str> {
+            match value {
+                Some(v) => v.iter().try_for_each(|n| num(Some(*n))),
+                None => Ok(()),
+            }
+        }
+        fn color(value: &Option<StyleColor>) -> Result<(), &'static str> {
+            match value {
+                Some(StyleColor::Token(t)) if t.is_empty() || t.len() > 256 => {
+                    Err("style color token length")
+                }
+                _ => Ok(()),
+            }
+        }
+        edge(&self.padding)?;
+        edge(&self.margin)?;
+        for v in [
+            self.width,
+            self.height,
+            self.min_width,
+            self.max_width,
+            self.min_height,
+            self.max_height,
+            self.border_width,
+            self.corner_radius,
+            self.corner_radius_bottom,
+            self.opacity,
+            self.scale,
+            self.scale_y,
+            self.offset_y,
+            self.rotation,
+            self.blur,
+            self.clip_rounded,
+            self.font_size,
+            self.line_height,
+            self.letter_spacing,
+        ] {
+            num(v)?;
+        }
+        if let Some(shadow) = &self.shadow {
+            color(&Some(shadow.color.clone()))?;
+            num(Some(shadow.radius))?;
+            num(Some(shadow.x))?;
+            num(Some(shadow.y))?;
+        }
+        color(&self.background)?;
+        color(&self.border_color)?;
+        color(&self.text_color)?;
+        color(&self.tint)?;
+        if let Some(shape) = self.button_shape
+            && let StyleButtonShape::Rounded(r) = shape
+        {
+            num(Some(r))?;
+        }
+        if let Some(family) = &self.font_family
+            && (family.is_empty() || family.len() > 256)
+        {
+            return Err("style font family length");
+        }
+        Ok(())
+    }
+
+    /// Whether every field is at its default (no style argument needed).
+    pub fn is_default(&self) -> bool {
+        self == &StyleSpec::default()
+    }
 }
 
 impl Constant {
@@ -66,7 +253,8 @@ impl Constant {
             | Constant::I64(_)
             | Constant::F64(_)
             | Constant::String(_)
-            | Constant::Bytes(_) => false,
+            | Constant::Bytes(_)
+            | Constant::Style(_) => false,
         }
     }
 }
@@ -190,6 +378,112 @@ pub enum Instruction {
         dst: Register,
         source: Register,
         variant: u32,
+    },
+    /// ABI 7 (opcode 23): concatenate two String registers. The VM bounds
+    /// the total length by its existing per-value limits.
+    ConcatString {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 24): `dst = lhs < rhs` for equally typed I32/I64/F64/
+    /// String registers; `dst` is Bool.
+    Less {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 25): `dst = lhs <= rhs`; see [`Instruction::Less`].
+    LessEqual {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 26): `dst = lhs > rhs`; see [`Instruction::Less`].
+    Greater {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 27): `dst = lhs >= rhs`; see [`Instruction::Less`].
+    GreaterEqual {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 28): checked `dst = lhs - rhs` on I32 registers.
+    SubI32 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 29): checked `dst = lhs - rhs` on I64 registers.
+    SubI64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 30): `dst = lhs - rhs` on F64 registers.
+    SubF64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 31): checked `dst = lhs * rhs` on I32 registers.
+    MulI32 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 32): checked `dst = lhs * rhs` on I64 registers.
+    MulI64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 33): `dst = lhs * rhs` on F64 registers.
+    MulF64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 34): `dst = lhs / rhs` on I32 registers; division by
+    /// zero and `MIN / -1` fail in the VM instead of wrapping.
+    DivI32 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 35): `dst = lhs / rhs` on I64 registers; see `DivI32`.
+    DivI64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 36): `dst = lhs / rhs` on F64 registers.
+    DivF64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 37): `dst = lhs % rhs` on I32 registers; remainder by
+    /// zero and `MIN % -1` fail in the VM instead of wrapping.
+    RemI32 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 38): `dst = lhs % rhs` on I64 registers; see `RemI32`.
+    RemI64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 7 (opcode 39): `dst = lhs % rhs` on F64 registers.
+    RemF64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
     },
 }
 
@@ -393,6 +687,80 @@ impl FunctionBody {
                     };
                     if self.registers[index.0 as usize] != RegisterType::I32
                         || &self.registers[dst.0 as usize] != element.as_ref()
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::ConcatString { dst, lhs, rhs } => {
+                    check(*dst)?;
+                    check(*lhs)?;
+                    check(*rhs)?;
+                    if self.registers[dst.0 as usize] != RegisterType::String
+                        || self.registers[lhs.0 as usize] != RegisterType::String
+                        || self.registers[rhs.0 as usize] != RegisterType::String
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::Less { dst, lhs, rhs }
+                | Instruction::LessEqual { dst, lhs, rhs }
+                | Instruction::Greater { dst, lhs, rhs }
+                | Instruction::GreaterEqual { dst, lhs, rhs } => {
+                    check(*dst)?;
+                    check(*lhs)?;
+                    check(*rhs)?;
+                    let orderable = matches!(
+                        self.registers[lhs.0 as usize],
+                        RegisterType::I32
+                            | RegisterType::I64
+                            | RegisterType::F64
+                            | RegisterType::String
+                    );
+                    if self.registers[dst.0 as usize] != RegisterType::Bool
+                        || !orderable
+                        || self.registers[lhs.0 as usize] != self.registers[rhs.0 as usize]
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::SubI32 { dst, lhs, rhs }
+                | Instruction::MulI32 { dst, lhs, rhs }
+                | Instruction::DivI32 { dst, lhs, rhs }
+                | Instruction::RemI32 { dst, lhs, rhs } => {
+                    check(*dst)?;
+                    check(*lhs)?;
+                    check(*rhs)?;
+                    if self.registers[dst.0 as usize] != RegisterType::I32
+                        || self.registers[lhs.0 as usize] != RegisterType::I32
+                        || self.registers[rhs.0 as usize] != RegisterType::I32
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::SubI64 { dst, lhs, rhs }
+                | Instruction::MulI64 { dst, lhs, rhs }
+                | Instruction::DivI64 { dst, lhs, rhs }
+                | Instruction::RemI64 { dst, lhs, rhs } => {
+                    check(*dst)?;
+                    check(*lhs)?;
+                    check(*rhs)?;
+                    if self.registers[dst.0 as usize] != RegisterType::I64
+                        || self.registers[lhs.0 as usize] != RegisterType::I64
+                        || self.registers[rhs.0 as usize] != RegisterType::I64
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::SubF64 { dst, lhs, rhs }
+                | Instruction::MulF64 { dst, lhs, rhs }
+                | Instruction::DivF64 { dst, lhs, rhs }
+                | Instruction::RemF64 { dst, lhs, rhs } => {
+                    check(*dst)?;
+                    check(*lhs)?;
+                    check(*rhs)?;
+                    if self.registers[dst.0 as usize] != RegisterType::F64
+                        || self.registers[lhs.0 as usize] != RegisterType::F64
+                        || self.registers[rhs.0 as usize] != RegisterType::F64
                     {
                         return Err(ValidationError::RegisterTypeMismatch(*dst));
                     }

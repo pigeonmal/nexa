@@ -5150,11 +5150,16 @@ const NEXA_APP_BOTTOM_BAR_PRIMITIVE: &str = r#"struct NexaAppBottomBarPrimitive:
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *), adaptiveStyle {
+            // Apply tabBarMinimizeBehavior on the TabView itself, inside
+            // the tabViewStyle chain: applying it outside
+            // .tabViewStyle(.sidebarAdaptable) is ignored by the
+            // sidebar-adaptable style on iOS 26+ (bar still minimizes
+            // on scroll with minimizeOnScroll == false).
             if #available(iOS 26.0, *), activatesSearchTab {
-                applyMinimize(applyTint(content.tabViewStyle(.sidebarAdaptable)
-                    .tabViewSearchActivation(.searchTabSelection)))
+                applyTint(applyMinimize(content).tabViewStyle(.sidebarAdaptable)
+                    .tabViewSearchActivation(.searchTabSelection))
             } else {
-                applyMinimize(applyTint(content.tabViewStyle(.sidebarAdaptable)))
+                applyTint(applyMinimize(content).tabViewStyle(.sidebarAdaptable))
             }
         } else {
             applyMinimize(applyTint(content))

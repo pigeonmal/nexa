@@ -307,7 +307,11 @@ MiB and checked before allocation. The payload's `.nxb` decoder independently
 applies the format's 64 MiB container limit. Incremental updates use the `NXPD` `ProgramDelta` frame (codec v2 adds an
 optional full type/constant-pool replacement section — ordinary literal
 edits change the pool, and v1 frames without it remain byte-identical and
-decodable; source maps are not carried by deltas); this envelope does not change `ProgramDelta`
+decodable; source maps are not carried by deltas). The portable program ABI
+is additive: `minimum_runtime_abi` gates features (ABI 7 adds
+`ConcatString`/comparison/arithmetic opcodes and the `Constant::Style(StyleSpec)`
+section-2 tag carried as a trailing template argument; hosts reject programs
+above their supported ABI fail-closed). This envelope does not change `ProgramDelta`
 or `.nxb` v1. Declaration ownership metadata remains server-side because it is
 development update metadata, not part of the production program container.
 
@@ -636,7 +640,14 @@ bounded JSON catalogs — `application/x-nexa-strings+json` and
 duplicate-key-rejecting parsers (mirrored Rust/Swift/Kotlin) validated
 off-main at install/startup and exposed per selected artifact; a malformed
 candidate catalog rejects before activation and leaves the last-known-good
-set untouched. Static localized text resolves through the active artifact's
+set untouched.
+Legacy Dev IR remains the explicit fallback for programs outside the
+portable subset (named blockers: collection-backed FastList/ForEach wire,
+scalar selection scopes, task handles, Set/Map/range, plugin native calls and
+adapters, per-instance lifecycle, screen params, dynamic styles, async
+non-Void helpers); every fallback carries a visible diagnostic — silent
+downgrade is a defect. Removal of the Dev IR runtimes is gated on each
+blocker disappearing from portable lowering. Static localized text resolves through the active artifact's
 strings catalog at render/eval time (`catalog[key] ?? compiledConstant` in
 `nexa-vm` and both native hosts; content-only deltas leave bytecode sections
 byte-identical), and theme tokens resolve through the same artifact-scoped

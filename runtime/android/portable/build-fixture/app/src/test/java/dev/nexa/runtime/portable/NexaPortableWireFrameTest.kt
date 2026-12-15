@@ -5,6 +5,7 @@ import java.nio.ByteOrder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NexaPortableWireFrameTest {
@@ -50,7 +51,11 @@ class NexaPortableWireFrameTest {
 
     @Test
     fun rejectsUnknownDeltaVersionAndNonzeroFlags() {
-        val unsupportedVersion = deltaFrame(baseRevision = 1uL, nextRevision = 2uL, version = 2)
+        // Codec v2 (full constant-pool replacement, required by ordinary
+        // literal edits) is accepted; v3+ and nonzero flags fail closed.
+        val v2 = deltaFrame(baseRevision = 1uL, nextRevision = 2uL, version = 2)
+        assertTrue(NexaPortableWireFrame.decode(v2) is NexaPortableWireFrame.Delta)
+        val unsupportedVersion = deltaFrame(baseRevision = 1uL, nextRevision = 2uL, version = 3)
         val nonzeroFlags = deltaFrame(baseRevision = 1uL, nextRevision = 2uL, flags = 1)
 
         assertThrows(IllegalArgumentException::class.java) {

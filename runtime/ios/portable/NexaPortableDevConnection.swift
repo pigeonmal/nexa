@@ -146,12 +146,22 @@ final class NexaPortableDevConnection: ObservableObject {
         if let socket {
             do {
                 try await sendAcknowledge(revision, on: socket)
-                if frameFenceEnabled {
-                    try await sendFramePresented(revision, on: socket)
-                }
             } catch {
                 statusMessage = "Portable program mounted; acknowledgement will retry after reconnect."
             }
+            // Release the socket loop as soon as the acknowledge is on the
+            // wire: the frame-presented fence is diagnostic and must not
+            // delay receiving the next delta. Both messages are token-keyed
+            // by revision, so a later frame send cannot alias the next ack.
+            finishMountConfirmation(true)
+            if frameFenceEnabled {
+                do {
+                    try await sendFramePresented(revision, on: socket)
+                } catch {
+                    statusMessage = "Portable program mounted; acknowledgement will retry after reconnect."
+                }
+            }
+            return true
         }
         finishMountConfirmation(true)
         return true
@@ -341,19 +351,15 @@ final class NexaPortableDevConnection: ObservableObject {
     private func sendFramePresented(_ revision: UInt64, on connection: NexaPortableDevSocket) async throws {
         let frameId = nextFrameId
         nextFrameId &+= 1
-        let message: [String: Any] = [
-            "type": "frame_presented",
-            "payload": ["revision": String(revision), "frame_id": frameId],
-        ]
-        try await connection.send(.string(try encode(message)))
+        // Static wire shape (revision/frame id are numeric): avoids
+        // JSONSerialization + dictionary boxing on the hot ack path.
+        let message = "{\"type\":\"frame_presented\",\"payload\":{\"revision\":\"\(revision)\",\"frame_id\":\(frameId)}}"
+        try await connection.send(.string(message))
     }
 
     private func sendAcknowledge(_ revision: UInt64, on connection: NexaPortableDevSocket) async throws {
-        let message: [String: Any] = [
-            "type": "acknowledge",
-            "payload": ["revision": String(revision)],
-        ]
-        try await connection.send(.string(try encode(message)))
+        let message = "{\"type\":\"acknowledge\",\"payload\":{\"revision\":\"\(revision)\"}}"
+        try await connection.send(.string(message))
     }
 
     private func encode(_ message: [String: Any]) throws -> String {

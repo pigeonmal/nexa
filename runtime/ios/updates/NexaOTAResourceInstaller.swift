@@ -332,10 +332,14 @@ struct NexaOTAContentCatalog: Sendable, Equatable {
 struct NexaOTAContentCatalogSet: Sendable {
     let artifactDigest: Data
     private let catalogsByID: [String: NexaOTAContentCatalog]
+    /// Session host locale for deterministic string-catalog preference
+    /// (exact, then language-prefix, then first-wins). Empty = first-wins.
+    let preferredLocale: String
 
-    init(artifactDigest: Data, catalogsByID: [String: NexaOTAContentCatalog]) {
+    init(artifactDigest: Data, catalogsByID: [String: NexaOTAContentCatalog], preferredLocale: String = "") {
         self.artifactDigest = artifactDigest
         self.catalogsByID = catalogsByID
+        self.preferredLocale = preferredLocale
     }
 
     static let empty = NexaOTAContentCatalogSet(artifactDigest: Data(), catalogsByID: [:])
@@ -345,12 +349,27 @@ struct NexaOTAContentCatalogSet: Sendable {
         catalogsByID[resourceID]?.entries[key]
     }
 
-    /// Kind-scoped lookups across this artifact's catalogs only. Catalogs are
-    /// visited in sorted resource-id order and the first hit wins, so
+    /// String catalogs in resolution order: exact locale match first, then
+    /// language-prefix matches, then first-wins fallback; resource id
+    /// breaks ties inside each rank.
+    var orderedStringCatalogIDs: [String] {
+        resourceIDs
+            .filter { catalogsByID[$0]?.kind == .strings }
+            .sorted {
+                let leftRank = NexaPortableLocalePreference.rank(
+                    catalogLocale: catalogsByID[$0]?.qualifier ?? "", preferredLocale: preferredLocale)
+                let rightRank = NexaPortableLocalePreference.rank(
+                    catalogLocale: catalogsByID[$1]?.qualifier ?? "", preferredLocale: preferredLocale)
+                return leftRank != rightRank ? leftRank < rightRank : $0 < $1
+            }
+    }
+
+    /// Kind-scoped lookups across this artifact's catalogs only, in
+    /// locale-preference order (see `orderedStringCatalogIDs`), so
     /// resolution is deterministic regardless of dictionary order.
     func stringValue(forKey key: String) -> String? {
-        for resourceID in resourceIDs {
-            guard let catalog = catalogsByID[resourceID], catalog.kind == .strings,
+        for resourceID in orderedStringCatalogIDs {
+            guard let catalog = catalogsByID[resourceID],
                   let value = catalog.entries[key] else { continue }
             return value
         }
@@ -383,13 +402,15 @@ extension NexaOTAContentCatalogSet {
     var portableResolver: NexaPortableContentCatalogResolver {
         var strings: [String: String] = [:]
         var theme: [String: String] = [:]
-        for resourceID in resourceIDs {
+        // Strings merge first-wins in locale-preference order; theme keeps
+        // sorted resource-id order (theme names are not locales).
+        for resourceID in orderedStringCatalogIDs {
             guard let catalog = catalog(for: resourceID) else { continue }
-            if catalog.kind == .strings {
-                for (key, value) in catalog.entries where strings[key] == nil { strings[key] = value }
-            } else if catalog.kind == .theme {
-                for (key, value) in catalog.entries where theme[key] == nil { theme[key] = value }
-            }
+            for (key, value) in catalog.entries where strings[key] == nil { strings[key] = value }
+        }
+        for resourceID in resourceIDs {
+            guard let catalog = catalog(for: resourceID), catalog.kind == .theme else { continue }
+            for (key, value) in catalog.entries where theme[key] == nil { theme[key] = value }
         }
         return NexaPortableContentCatalogResolver(
             artifactDigest: artifactDigest, stringsByKey: strings, themeByToken: theme)
@@ -653,7 +674,8 @@ enum NexaOTAContentCatalogValidator {
     static func validatedCatalogs(
         artifactDigest: Data,
         descriptors: [String: NexaOTAContentCatalogDescriptor],
-        resources: [NexaUpdateResource]
+        resources: [NexaUpdateResource],
+        hostLocale: String = ""
     ) throws -> NexaOTAContentCatalogSet {
         var byID: [String: NexaUpdateResource] = [:]
         for resource in resources {
@@ -685,7 +707,8 @@ enum NexaOTAContentCatalogValidator {
             }
             catalogs[identifier] = catalog
         }
-        return NexaOTAContentCatalogSet(artifactDigest: artifactDigest, catalogsByID: catalogs)
+        return NexaOTAContentCatalogSet(
+            artifactDigest: artifactDigest, catalogsByID: catalogs, preferredLocale: hostLocale)
     }
 }
 
@@ -694,7 +717,8 @@ extension NexaOTAInstalledResourceSet {
     /// files. Call off the main actor (the installer already publishes via
     /// a detached utility task); throws on any descriptor/file mismatch.
     func contentCatalogs(
-        descriptors: [String: NexaOTAContentCatalogDescriptor]
+        descriptors: [String: NexaOTAContentCatalogDescriptor],
+        hostLocale: String = ""
     ) throws -> NexaOTAContentCatalogSet {
         var resources: [NexaUpdateResource] = []
         resources.reserveCapacity(descriptors.count)
@@ -709,7 +733,8 @@ extension NexaOTAInstalledResourceSet {
             resources.append(NexaUpdateResource(id: identifier, data: data))
         }
         return try NexaOTAContentCatalogValidator.validatedCatalogs(
-            artifactDigest: artifactDigest, descriptors: descriptors, resources: resources)
+            artifactDigest: artifactDigest, descriptors: descriptors, resources: resources,
+            hostLocale: hostLocale)
     }
 
     private func digestsCheck(identifier: String, byteLength: UInt64, sha256: Data) -> Bool {

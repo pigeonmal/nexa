@@ -24,10 +24,93 @@ struct NexaPortableExtractionSource: Equatable {
     let fallbackValue: NexaPortableBindingValue?
 }
 
+/// One evaluated argument of an interpolated localized text.
+enum NexaPortableTextArgument: Equatable {
+    case constant(String)
+    case binding(NexaPortableBindingKey, fallback: String)
+    case extraction(NexaPortableExtractionSource, fallback: String)
+}
+
 indirect enum NexaPortableText: Equatable {
     case constant(String)
     case binding(NexaPortableBindingKey, fallback: String)
     case extraction(NexaPortableExtractionSource, fallback: String)
+    /// ABI 7 interpolated localized text: `key` is the leading string
+    /// constant (localization key and, when absent from the active
+    /// catalog, the compiled format template); `arguments` are the binding
+    /// args substituted sequentially into `{}`/`{name}` placeholders.
+    case interpolated(key: String, arguments: [NexaPortableTextArgument])
+}
+
+/// One color inside a portable style spec (section-2 tag 10 payload).
+enum NexaPortableStyleColor: Equatable {
+    case rgba(UInt8, UInt8, UInt8, UInt8)
+    case adaptive(light: [UInt8], dark: [UInt8])
+    case token(String)
+}
+
+/// Bounded shadow inside a style spec: color, radius, x/y offsets.
+struct NexaPortableStyleShadow: Equatable {
+    let color: NexaPortableStyleColor
+    let radius: Double
+    let x: Double
+    let y: Double
+}
+
+/// Button corner shape inside a style spec.
+enum NexaPortableStyleButtonShape: Equatable {
+    case capsule
+    case circle
+    case rounded(Double)
+}
+
+/// Canonical decoded ABI 7 `Constant::Style` payload. Every field is
+/// optional (absent = native default); enum codes follow IR declaration
+/// order. Edge insets are [top, bottom, leading, trailing]. Hosts apply
+/// present fields in declaration order via the `.styled` node wrapper.
+struct NexaPortableStyleSpec: Equatable {
+    var padding: [Double]? = nil
+    var margin: [Double]? = nil
+    var width: Double? = nil
+    var height: Double? = nil
+    var minWidth: Double? = nil
+    var maxWidth: Double? = nil
+    var minHeight: Double? = nil
+    var maxHeight: Double? = nil
+    var background: NexaPortableStyleColor? = nil
+    var borderColor: NexaPortableStyleColor? = nil
+    var borderWidth: Double? = nil
+    var cornerRadius: Double? = nil
+    var cornerRadiusBottom: Double? = nil
+    var opacity: Double? = nil
+    var alignment: UInt8? = nil
+    var horizontalArrangement: UInt8? = nil
+    var shadow: NexaPortableStyleShadow? = nil
+    var scale: Double? = nil
+    var scaleY: Double? = nil
+    var offsetY: Double? = nil
+    var rotation: Double? = nil
+    var blur: Double? = nil
+    var clipRounded: Double? = nil
+    var zIndex: Int32? = nil
+    var textColor: NexaPortableStyleColor? = nil
+    var fontSize: Double? = nil
+    var fontWeight: UInt8? = nil
+    var fontStyle: UInt8? = nil
+    var fontDesign: UInt8? = nil
+    var fontFamily: String? = nil
+    var lineLimit: Int32? = nil
+    var lineHeight: Double? = nil
+    var letterSpacing: Double? = nil
+    var italic: Bool = false
+    var underline: Bool = false
+    var strikethrough: Bool = false
+    var selectable: Bool = false
+    var buttonStyle: UInt8? = nil
+    var buttonSize: UInt8? = nil
+    var buttonShape: NexaPortableStyleButtonShape? = nil
+    var tint: NexaPortableStyleColor? = nil
+    var glass: Bool = false
 }
 
 enum NexaPortableCount: Equatable {
@@ -68,13 +151,17 @@ indirect enum NexaPortableNode: Identifiable {
     case branch(id: UInt64, isVisible: Bool, child: NexaPortableNode)
     case navigate(id: UInt64, title: NexaPortableText, destination: UInt64)
     case virtualizedCount(id: UInt64, count: NexaPortableCount, rowTemplate: NexaPortableNode)
+    /// ABI 7 styled node: the trailing style-constant argument of `child`
+    /// (same node id), applied by the host in canonical order.
+    case styled(id: UInt64, style: NexaPortableStyleSpec, child: NexaPortableNode)
 
     var id: UInt64 {
         switch self {
         case let .text(id, _), let .column(id, _, _), let .row(id, _, _),
              let .image(id, _, _, _, _, _),
              let .button(id, _, _), let .stack(id, _), let .branch(id, _, _),
-             let .navigate(id, _, _), let .virtualizedCount(id, _, _): id
+             let .navigate(id, _, _), let .virtualizedCount(id, _, _),
+             let .styled(id, _, _): id
         }
     }
 }
@@ -127,4 +214,41 @@ struct NexaPortableScreen: Identifiable {
 struct NexaPortableAppProgram {
     let initialScreen: UInt64
     let screens: [NexaPortableScreen]
+}
+
+/// Substitutes placeholders in `template` with `arguments` in order:
+/// `{}` (sequential), `{name}` (named holes from the source key, also
+/// sequential — the wire carries arguments positionally), and `{n}`
+/// (indexed, does not advance the sequential counter). Placeholders
+/// without a corresponding argument stay literal.
+func nexaPortableFormatInterpolated(_ template: String, arguments: [String]) -> String {
+    var output = ""
+    output.reserveCapacity(template.utf8.count)
+    var index = template.startIndex
+    var nextSequential = 0
+    while index < template.endIndex {
+        let character = template[index]
+        if character == "{",
+           let close = template[index...].firstIndex(of: "}") {
+            let inside = template[template.index(after: index)..<close]
+            if let positional = Int(inside), arguments.indices.contains(positional) {
+                output += arguments[positional]
+                index = template.index(after: close)
+                continue
+            }
+            if Int(inside) == nil {
+                if nextSequential < arguments.count {
+                    output += arguments[nextSequential]
+                    nextSequential += 1
+                } else {
+                    output += template[index...close]
+                }
+                index = template.index(after: close)
+                continue
+            }
+        }
+        output.append(character)
+        index = template.index(after: index)
+    }
+    return output
 }

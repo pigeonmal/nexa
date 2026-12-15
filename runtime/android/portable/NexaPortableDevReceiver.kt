@@ -5,8 +5,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -79,6 +82,17 @@ internal class NexaPortableDevReceiver(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
     private val operationMutex = Mutex()
+
+    /**
+     * Closes superseded sessions off the confirm path: destroying the
+     * previous Rust runtime (Main snapshot hop + native drop) measured
+     * 10–35 ms on device and was delaying the mount acknowledgement.
+     * The swapped-out session is no longer reachable from [session] /
+     * [presentedSession], its handle is independent of the confirmed
+     * candidate's, and [close] remains idempotent, so completing the
+     * destroy asynchronously after the swap is safe.
+     */
+    private val supersededCloseScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** Last host-confirmed portable session. */
     var session: NexaPortableDevSession? by mutableStateOf(null)
@@ -299,7 +313,7 @@ internal class NexaPortableDevReceiver(
                 pendingCandidateKind = null
             }
             if (previousSession != null && previousSession !== candidateSession) {
-                previousSession.close()
+                supersededCloseScope.launch { previousSession.close() }
             }
         }
         return NexaPortableReceiverResult.CandidateConfirmed(candidateRevision, candidateKind)
