@@ -97,10 +97,29 @@ impl Module {
 /// permissions, manifests) live in the CLI's `PluginPackage` model, not in
 /// semantic IR: lowering only needs to know *which* plugins exist, while
 /// scaffolding decides *what* to copy, link, and declare from their manifests.
+fn default_plugin_abi() -> u16 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plugin {
     pub namespace: String,
     pub idl_path: String,
+    /// Capability ABI version declared by the plugin manifest (`abi:`);
+    /// 1 when absent. Portable capability minting uses this instead of a
+    /// pinned constant.
+    #[serde(default = "default_plugin_abi")]
+    pub abi: u16,
+}
+
+impl Plugin {
+    pub fn new(namespace: String, idl_path: String) -> Self {
+        Self {
+            namespace,
+            idl_path,
+            abi: default_plugin_abi(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3083,7 +3102,25 @@ impl Expr {
 
 #[cfg(test)]
 mod state_tests {
-    use super::{Expr, State, Type};
+    use super::{Expr, Plugin, State, Type};
+
+    #[test]
+    fn plugin_abi_defaults_to_one_without_the_field() {
+        let legacy: Plugin = serde_json::from_value(
+            serde_json::json!({"namespace": "Video", "idl_path": "video.nxid"}),
+        )
+        .expect("legacy plugin JSON without abi deserializes");
+        assert_eq!(legacy.abi, 1);
+        let declared: Plugin = serde_json::from_value(
+            serde_json::json!({"namespace": "Video", "idl_path": "video.nxid", "abi": 3}),
+        )
+        .expect("plugin JSON with abi deserializes");
+        assert_eq!(declared.abi, 3);
+        assert_eq!(
+            Plugin::new("Video".to_owned(), "video.nxid".to_owned()).abi,
+            1
+        );
+    }
 
     #[test]
     fn recognizes_immutable_native_class_instances_for_view_storage() {

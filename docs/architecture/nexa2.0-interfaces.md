@@ -5,6 +5,42 @@ version bump and coordinated updates to the compiler, VM, native adapters, and
 update tooling. `ComponentContract` v2 is host mapping metadata; it does not
 change the portable semantic contract version carried by `.nxb` v1.
 
+## Step 1 + Hot-Path Optimization checkpoint (2026-12-15)
+
+The following ABI 10 additions supersede earlier runtime ceilings. NXB v1,
+NXVS v2, NXEF and the NXAH v1 handoff format keep their envelopes.
+
+- Class descriptors use tag 14 with record fields. Constant 11 uses a
+  strict presence byte and, when present, one recursive constant. State schema
+  tags 10 and 11 denote Optional and HeapObject. Opcodes 50–59 cover optional
+  operations, stable sort, first-seen grouping, closures and objects.
+- NXVS outer tag 8 accepts inner roots 8–13. Inner 11 carries optional presence
+  and a nested value, 12 carries type ID, nonzero 64-bit object ID and fields,
+  and 13 carries function ID and up to 256 captures. The first object definition
+  wins within a snapshot. NXAH v1 cannot convey the new composite kinds.
+- The [C header](../../crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h)
+  defines typed grants, generic completion kinds 0–3 and FIFO navigation
+  events. VM scalar descriptors use 1, 2, 3, 5, 6 and 7. Tag 4 is binding-only
+  F32. List and Optional prefix an inner descriptor with 8 and 10. ValueType
+  and Object use 9 and 11 followed by a little-endian u32 ID.
+- Hosts opt into ABI 1 navigation before load. Rust validates stable IDs,
+  call shapes and paired result types. A push retains the full NXEF token,
+  destination template ID and parameters. NXNE v1 has a 32-byte header,
+  UTF-8 stable ID and optional payload. A sizing probe preserves the event.
+  A matched return resumes with Some(value), plain back with None.
+- Adapter field 200 identifies the registered native factory. Fields 201–209
+  carry handler function IDs. Fields 210–255 carry arguments followed by an
+  optional I64 ComponentRef token. The registered arity distinguishes the
+  token from an I64 property. Missing factories render children.
+- ABI 9 row handlers receive the live item and index, plus section for
+  sectioned rows. Conditional colors use tag 9. The host resolves bindings
+  at render or dispatch time.
+- The [semantic expression pass](../../crates/nexa-compiler/src/semantic/expressions.rs)
+  rejects standalone closure expressions before typed IR with
+  `closures are only valid as collection transformation callbacks`.
+  Collection callbacks remain supported. VM closure instructions do not
+  extend standalone source syntax.
+
 ## Component contract
 
 `nexa_ir::ui_semantics::component_contract(NodeKind)` remains the single

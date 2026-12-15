@@ -376,6 +376,26 @@ fn mutate(
                 .as_ref()
                 .map(|p| Box::new(mutate(p, seed, pad, list_target))),
         },
+        PortableStateValue::Optional(value) => PortableStateValue::Optional(
+            value
+                .as_ref()
+                .map(|p| Box::new(mutate(p, seed, pad, list_target))),
+        ),
+        PortableStateValue::HeapObject {
+            type_id,
+            id,
+            fields,
+        } => PortableStateValue::HeapObject {
+            type_id: *type_id,
+            id: *id,
+            fields: fields
+                .iter()
+                .map(|field| PortableStateField {
+                    field_id: field.field_id,
+                    value: mutate(&field.value, seed + field.field_id as i64, pad, list_target),
+                })
+                .collect(),
+        },
     }
 }
 

@@ -130,7 +130,53 @@ final class NexaPortableRuntimeSession: ObservableObject {
     /// baseline/NextLaunch sessions (root only). Set by the Live bootstrap
     /// before the session is handed to the host mount callback, so the
     /// first render already carries the restored stack.
-    var initialNavigationPath: [UInt64] = []
+    var initialNavigationPath: [UInt64] = [] { didSet { navigationPath = initialNavigationPath } }
+    @Published private(set) var navigationPath: [UInt64] = []
+    private struct AwaitingScreen {
+        let token: NexaPortableAsyncEffectToken
+        let returnID: UInt32
+        let depth: Int
+        let parameters: ArraySlice<NexaPortableAsyncValue>
+    }
+    private var awaitingScreens: [AwaitingScreen] = []
+    var currentScreenParameters: ArraySlice<NexaPortableAsyncValue> {
+        guard let top = awaitingScreens.last, top.depth == navigationPath.count else { return [] }
+        return top.parameters
+    }
+
+    func replaceNavigationPath(_ path: [UInt64]) {
+        navigationPath = path
+        guard let last = awaitingScreens.last, last.depth > path.count else { return }
+        while let top = awaitingScreens.last, top.depth > path.count {
+            guard finishScreen(top, result: nil) else { return }
+        }
+        _ = refresh()
+    }
+
+    private func finishScreen(_ top: AwaitingScreen, result: NexaPortableTLV?) -> Bool {
+        let (status, done) = runtime.resumeGeneric(top.token, .value(.optional(result)))
+        guard status == NEXA_FFI_OK else { publishFailure(.runtime(status)); return false }
+        awaitingScreens.removeLast()
+        if done { asyncTasks.remove(taskToken(for: top.token)) }
+        else { startAsyncEffectPumpIfNeeded() }
+        return true
+    }
+
+    private func drainNavigation() -> Bool {
+        while true {
+            let (status, event) = runtime.pollNavigation()
+            if status == NEXA_FFI_QUEUE_EMPTY { return true }
+            guard let event else { publishFailure(.runtime(status)); return false }
+            if let top = awaitingScreens.last, top.depth == navigationPath.count {
+                guard event.result == nil || event.returnID == top.returnID else {
+                    publishFailure(.runtime(NEXA_FFI_INVALID_TOKEN))
+                    return false
+                }
+                guard finishScreen(top, result: event.result) else { return false }
+            }
+            if !navigationPath.isEmpty { navigationPath.removeLast() }
+        }
+    }
 
     var hasPendingLiveActivation: Bool { pendingLiveActivation != nil }
 
@@ -144,10 +190,22 @@ final class NexaPortableRuntimeSession: ObservableObject {
     /// Runs one verified VM action and refreshes the render tree and binding
     /// values from one consistent program/state snapshot. A failed invocation
     /// or decode leaves the last successfully published tree intact.
+    ///
+    /// `arguments` carries the ABI 9 hidden row-action parameters
+    /// (`[item, index]` / `[item, index, section]`) supplied by the
+    /// node host at tap time. They forward into the async entry
+    /// invocation (`nexa_runtime_start_async_v1`), the existing
+    /// invoke-with-arguments FFI shape. The synchronous FFI invoke
+    /// (`nexa_runtime_invoke_v1`) is zero-argument only, so a
+    /// synchronous entry addressed with row arguments cannot be
+    /// invoked through it and fails closed with
+    /// `NEXA_FFI_INVALID_VALUE` rather than dispatching misaligned
+    /// (empty) arguments into a row-action handler.
     func dispatch(
         functionID: UInt32,
         mountedInstance: UInt64 = 0,
-        cancellationScope: UInt64 = 0
+        cancellationScope: UInt64 = 0,
+        arguments: [NexaPortableAsyncValue] = []
     ) {
         guard state.mountedProgram != nil else { return }
         let owner = NexaPortableTaskOwner(
@@ -157,7 +215,7 @@ final class NexaPortableRuntimeSession: ObservableObject {
         )
         let (asyncStatus, start) = startAsync(
             functionID: functionID,
-            arguments: [],
+            arguments: arguments,
             owner: owner
         )
         if asyncStatus == NEXA_FFI_OK {
@@ -170,6 +228,10 @@ final class NexaPortableRuntimeSession: ObservableObject {
         }
         guard asyncStatus == NEXA_FFI_NOT_ASYNC else {
             publishFailure(.runtime(asyncStatus))
+            return
+        }
+        guard arguments.isEmpty else {
+            publishFailure(.runtime(NEXA_FFI_INVALID_VALUE))
             return
         }
 
@@ -220,7 +282,7 @@ final class NexaPortableRuntimeSession: ObservableObject {
             case .resumed, .cancelled:
                 continue
             case .empty:
-                if !asyncTasks.isEmpty {
+                if asyncTasks.count > awaitingScreens.count {
                     // A suspended task without a queued host effect cannot
                     // make progress; retire it instead of leaving the runtime
                     // permanently busy and blocking future activation.
@@ -263,6 +325,17 @@ final class NexaPortableRuntimeSession: ObservableObject {
         case .invalidRecord:
             return .failed(NEXA_FFI_INVALID_VALUE)
         case let .effect(effect):
+            let returnID = nexa_runtime_navigation_return_id_v1(runtime.bindingHandle, effect.capabilityID)
+            if returnID != 0 {
+                guard case let .i64(id)? = effect.arguments.first, let destination = UInt64(exactly: id),
+                      state.mountedProgram?.app.screens.contains(where: { $0.id == destination }) == true else {
+                    return .failed(NEXA_FFI_INVALID_VALUE)
+                }
+                awaitingScreens.append(AwaitingScreen(token: effect.token, returnID: returnID,
+                    depth: navigationPath.count + 1, parameters: effect.arguments.dropFirst()))
+                navigationPath.append(destination)
+                return .resumed(taskCompleted: false)
+            }
             let grant = NexaPortableCapabilityGrant.timeSleep
             guard effect.capabilityID == grant.capabilityID,
                   effect.interruptible == grant.interruptible,
@@ -337,6 +410,7 @@ final class NexaPortableRuntimeSession: ObservableObject {
         let status = runtime.cancelAsync(task: task)
         if status == NEXA_FFI_OK {
             asyncTasks.remove(task)
+            awaitingScreens.removeAll { taskToken(for: $0.token) == task }
             hostSleepTasks.removeValue(forKey: task)?.cancel()
         } else {
             publishFailure(.runtime(status))
@@ -367,6 +441,16 @@ final class NexaPortableRuntimeSession: ObservableObject {
     /// identities keep their boxes and only changed entries publish.
     @discardableResult
     func refresh() -> Bool {
+        guard drainNavigation() else { return false }
+        if let mounted = state.mountedProgram, mounted.generation == runtime.generation,
+           mounted.bindings.isOwned(by: runtime), let snapshot = runtime.stateSnapshot(),
+           mounted.bindings.updateState(snapshot.values, keys: mounted.stateBindings) {
+            state = .init(mountedProgram: .init(app: mounted.app, generation: mounted.generation,
+                stateRevision: snapshot.stateRevision, bindings: mounted.bindings, stateBindings: mounted.stateBindings,
+                stateIdentityBindings: mounted.stateIdentityBindings, stateValues: snapshot.values,
+                resourceDescriptors: mounted.resourceDescriptors), failure: nil)
+            return true
+        }
         switch runtime.decodedProgramSnapshot() {
         case let .decoded(decoded):
             let bindings = activeBindings.flatMap { $0.isOwned(by: runtime) ? $0 : nil }
@@ -621,11 +705,20 @@ struct NexaPortableRuntimeHost: View {
                 program: mounted.app,
                 bindings: mounted.bindings,
                 initialPath: session.initialNavigationPath,
+                sessionPath: Binding(get: { session.navigationPath }, set: session.replaceNavigationPath),
                 dispatch: { functionID, mountedInstance, cancellationScope in
                     session.dispatch(
                         functionID: functionID,
                         mountedInstance: mountedInstance,
                         cancellationScope: cancellationScope
+                    )
+                },
+                dispatchWithArguments: { functionID, mountedInstance, cancellationScope, arguments in
+                    session.dispatch(
+                        functionID: functionID,
+                        mountedInstance: mountedInstance,
+                        cancellationScope: cancellationScope,
+                        arguments: arguments
                     )
                 }
             )

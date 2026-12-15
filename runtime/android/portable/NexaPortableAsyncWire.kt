@@ -404,7 +404,8 @@ internal object NexaPortableAsyncWire {
                 tag = TAG_BYTES
                 payload = value.value.copyOf()
             }
-            is NexaPortableValue.RecordValue,
+            is NexaPortableValue.OptionalValue, is NexaPortableValue.ObjectValue,
+            is NexaPortableValue.ClosureValue, is NexaPortableValue.RecordValue,
             is NexaPortableValue.EnumValue,
             is NexaPortableValue.ListValue ->
                 throw IllegalArgumentException("composite values are not ABI 3 effect values")
@@ -439,6 +440,7 @@ internal object NexaPortableAsyncWire {
         }
         TAG_UTF8 -> NexaPortableValue.StringValue(decodeUtf8(payload))
         TAG_BYTES -> NexaPortableValue.BytesValue(payload)
+        8 -> NexaVmStateSnapshotCodec.decodeValue(tag, payload)
         else -> throw IllegalArgumentException("unsupported ABI 3 effect value tag $tag")
     }
 
@@ -478,5 +480,65 @@ internal object NexaPortableAsyncWire {
             limit(requiredLength)
         }.get(bytes)
         return bytes
+    }
+}
+
+internal sealed interface NexaRegisterType {
+    data class Scalar(val type: NexaPortableAsyncValueType) : NexaRegisterType
+    data class ListType(val element: NexaRegisterType) : NexaRegisterType
+    data class Optional(val inner: NexaRegisterType) : NexaRegisterType
+    data class Nominal(val id: UInt, val isObject: Boolean = false) : NexaRegisterType
+
+    fun encode(out: ByteBuffer, depth: Int = 0) {
+        require(depth <= 16)
+        when (this) {
+            is Scalar -> out.put(type.tag.toByte())
+            is ListType -> element.encode(out.put(8), depth + 1)
+            is Optional -> inner.encode(out.put(10), depth + 1)
+            is Nominal -> out.put(if (isObject) 11.toByte() else 9.toByte()).putInt(id.toInt())
+        }
+    }
+}
+
+internal data class NexaPortableTLV(val tag: Int, val bytes: ByteArray) {
+    companion object {
+        fun optional(value: NexaPortableTLV?): NexaPortableTLV {
+            if (value == null) return NexaPortableTLV(8, byteArrayOf(11, 0))
+            val prefix = when (value.tag) { 8 -> 2; 6, 7 -> 7; else -> 3 }
+            val out = ByteBuffer.allocate(prefix + value.bytes.size).order(ByteOrder.LITTLE_ENDIAN)
+            out.put(11).put(1)
+            if (value.tag != 8) out.put(value.tag.toByte())
+            if (prefix == 7) out.putInt(value.bytes.size)
+            return NexaPortableTLV(8, out.put(value.bytes).array())
+        }
+    }
+}
+
+internal sealed class NexaGenericCompletion(val kind: Int, val wire: NexaPortableTLV) {
+    class Value(value: NexaPortableTLV) : NexaGenericCompletion(0, value)
+    object Void : NexaGenericCompletion(1, NexaPortableTLV(0, byteArrayOf()))
+    class Failure(message: String) : NexaGenericCompletion(2, NexaPortableTLV(0, message.encodeToByteArray()))
+    class TypedFailure(value: NexaPortableTLV) : NexaGenericCompletion(3, value)
+}
+
+internal data class NexaNavigationEvent(val stableId: String, val result: NexaPortableTLV?) {
+    val returnId: UInt get() = stableId.fold(0x84222325u) { hash, c -> (hash xor c.code.toUInt()) * 0x1b3u }
+
+    companion object {
+        fun decode(input: ByteBuffer): NexaNavigationEvent {
+            val data = input.slice().order(ByteOrder.LITTLE_ENDIAN)
+            require(data.remaining() >= 32 && data.int == 0x454e584e && data.int == 1 && data.int == 32 && data.int == 0)
+            val count = data.int
+            val tag = data.int
+            val size = data.int
+            require(count in 1..128 && size in 0..1_048_576 && data.int == 0 && data.remaining() == count + size)
+            val name = ByteArray(count).also { data.get(it) }.decodeToString(throwOnInvalidSequence = true)
+            if (name == "navigation.back" && tag == 0 && size == 0) return NexaNavigationEvent(name, null)
+            val prefix = "navigation.back-with-result."
+            require(name.startsWith(prefix) && name.length > prefix.length)
+            val payload = ByteArray(size).also { data.get(it) }
+            NexaVmStateSnapshotCodec.decodeValue(tag, payload)
+            return NexaNavigationEvent(name, NexaPortableTLV(tag, payload))
+        }
     }
 }

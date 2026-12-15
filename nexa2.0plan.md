@@ -1,5 +1,22 @@
 # Nexa 2.0 — Unified AOT, Hot Reload and OTA Architecture
 
+## Step 1 + Hot-Path Optimization checkpoint (2026-12-15)
+
+Track 1 covers live row arguments and colors, portable ABI 10 values and
+collections, class aliases, suspended exception handlers, screen result
+channels, plugin ABI grants and adapter factories on SwiftUI and Compose.
+The [interface ledger](docs/architecture/nexa2.0-interfaces.md) records
+the formats and the [baseline ledger](docs/architecture/nexa2.0-phase0.md)
+records the hot-path changes. Standalone closures stop before IR with
+`closures are only valid as collection transformation callbacks`. Collection
+callbacks continue to lower normally.
+
+Regression gates include the portable compiler fixtures, VM and FFI tests,
+`release_artifact_verifier`, release cold start, NXAH import and warm edit,
+`scripts/check-ios-portable.sh`, `scripts/check-ios-updates.sh` and
+`scripts/check-android-portable-jvm.sh`. Native verification uses host
+harnesses and SDK compilation without launching simulators or emulators.
+
 ## 1. Executive summary
 
 I recommend evolving Nexa into a **dual-execution framework with a single semantic architecture**, retaining native SwiftUI and Jetpack Compose rendering.

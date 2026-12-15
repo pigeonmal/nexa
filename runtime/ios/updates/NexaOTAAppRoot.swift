@@ -70,7 +70,7 @@ struct NexaOTAAppRoot: View {
             appID: "__NEXA_OTA_APP_ID__",
             channel: "__NEXA_OTA_CHANNEL__",
             hostID: "__NEXA_OTA_HOST_ID__",
-            vmABI: 9,
+            vmABI: 10,
             renderContract: 1,
             bytecodeMajor: 1,
             bytecodeMinor: 0,
@@ -211,7 +211,7 @@ struct NexaOTAAppRoot: View {
                     candidateArtifactDigest: Data(SHA256.hash(data: candidateArtifact.program))
                 ),
                 navigationPath: [],
-                entries: mounted.stateValues.map { entry in
+                entries: try mounted.stateValues.map { entry in
                     NexaAotStateEntry(
                         identity: NexaAotStateIdentity(
                             appIdentity: entry.identity.app.isEmpty
@@ -228,7 +228,7 @@ struct NexaOTAAppRoot: View {
                             stateDeclaration: entry.identity.stateID
                         ),
                         typeFingerprint: entry.typeFingerprint,
-                        value: Self.aotValue(entry.value)
+                        value: try Self.aotValue(entry.value)
                     )
                 }
             )
@@ -294,7 +294,7 @@ struct NexaOTAAppRoot: View {
     /// Typed portable value → NXAH value. Composites map record fields by
     /// declaration index and enum variants by case index, matching the
     /// portable snapshot TLV the receiver reconstructs from.
-    private static func aotValue(_ value: NexaPortableBindingValue) -> NexaAotStateValue {
+    private static func aotValue(_ value: NexaPortableBindingValue) throws -> NexaAotStateValue {
         switch value {
         case .null: .null
         case let .bool(flag): .bool(flag)
@@ -304,11 +304,11 @@ struct NexaOTAAppRoot: View {
         case let .f64(number): .f64(number)
         case let .utf8(text): .string(text)
         case let .bytes(data): .bytes(data)
-        case let .composite(composite): aotCompositeValue(composite)
+        case let .composite(composite): try aotCompositeValue(composite)
         }
     }
 
-    private static func aotCompositeValue(_ value: NexaPortableCompositeValue) -> NexaAotStateValue {
+    private static func aotCompositeValue(_ value: NexaPortableCompositeValue) throws -> NexaAotStateValue {
         switch value {
         case let .bool(flag): .bool(flag)
         case let .i32(number): .i32(number)
@@ -317,13 +317,15 @@ struct NexaOTAAppRoot: View {
         case let .utf8(text): .string(text)
         case let .bytes(data): .bytes(data)
         case let .record(_, fields):
-            .record(fields.enumerated().map { index, field in
-                NexaAotStateField(fieldID: UInt32(index), value: aotCompositeValue(field))
+            .record(try fields.enumerated().map { index, field in
+                NexaAotStateField(fieldID: UInt32(index), value: try aotCompositeValue(field))
             })
         case let .enumValue(_, variant, payload):
-            .enumeration(variantID: variant, payload: payload.map(aotCompositeValue))
+            .enumeration(variantID: variant, payload: try payload.map(aotCompositeValue))
         case let .list(items):
-            .list(items.map(aotCompositeValue))
+            .list(try items.map(aotCompositeValue))
+        case .optional, .object, .closure:
+            throw CocoaError(.coderInvalidValue)
         }
     }
 }

@@ -461,6 +461,60 @@ NexaFfiStatus nexa_runtime_resume_async_v1(
 NexaFfiStatus nexa_runtime_cancel_task_v1(
     NexaRuntime *runtime,
     const NexaTaskTokenV1 *task);
+/* Copy just NXVS with exact length and tokens from program_snapshot_info_v1. */
+NexaFfiStatus nexa_runtime_copy_state_snapshot_v1(NexaRuntime *runtime, uint64_t generation, uint64_t revision, uint8_t *output, uint32_t length);
+
+/* Opt in to the built-in ABI 1 navigation channels before program load.
+ * Query returns zero for non-push effects, otherwise the paired back ID. */
+NexaFfiStatus nexa_runtime_enable_navigation_v1(NexaRuntime *runtime);
+uint32_t nexa_runtime_navigation_return_id_v1(NexaRuntime *runtime, uint32_t capability_id);
+
+/* Typed-grant variant of nexa_runtime_define_capability_v1: argument and
+ * result register types travel in the byte encoding decoded by the host
+ * runtime (scalar value tags plus 8=List, 9=ValueType(u32), 10=Optional,
+ * 11=Object(u32)). An empty result encoding means void. The ID, stable name,
+ * and ABI version match contract is unchanged. */
+NexaFfiStatus nexa_runtime_define_capability_typed_v1(
+    NexaRuntime *runtime,
+    uint32_t capability_id,
+    const uint8_t *stable_id,
+    uint32_t stable_len,
+    uint32_t abi_version,
+    const uint8_t *argument_types,
+    uint32_t argument_len,
+    const uint8_t *result_type,
+    uint32_t result_len,
+    uint8_t effect_flags);
+
+/* Generic typed completion for a previously polled effect token. Values and
+ * typed failure payloads travel as portable TLV bytes (tag + payload).
+ * completion_kind: 0 = value, 1 = void, 2 = failure message (UTF-8 bytes),
+ * 3 = typed failure. A bad token or malformed payload does not consume the
+ * pending request. */
+NexaFfiStatus nexa_runtime_resume_async_generic_v1(
+    NexaRuntime *runtime,
+    const NexaEffectTokenV1 *effect,
+    uint8_t completion_kind,
+    uint8_t value_tag,
+    const uint8_t *value_bytes,
+    uint32_t value_len,
+    uint8_t failure_tag,
+    const uint8_t *failure_bytes,
+    uint32_t failure_len,
+    uint8_t *out_completed);
+
+/* Returns one queued navigation-back event in canonical pointer-free NXNE v1
+ * form: a 32-byte header (magic NXNE, version 1, header size 32, flags 0,
+ * stable-id length, result value tag (0 when absent), result payload length,
+ * reserved 0), followed by the stable-id UTF-8 bytes and the value's portable
+ * TLV payload. A short buffer reports the required length and leaves the
+ * event queued; a successful full copy consumes it. NEXA_FFI_QUEUE_EMPTY when
+ * no event is pending. */
+NexaFfiStatus nexa_runtime_poll_navigation_event_v1(
+    NexaRuntime *runtime,
+    uint8_t *output,
+    uint32_t output_capacity,
+    uint32_t *required_length);
 
 /* Define the compiled contract for a binding before updates are applied.
  * `value_tag` must be one of BOOL through BYTES. NULL updates are accepted

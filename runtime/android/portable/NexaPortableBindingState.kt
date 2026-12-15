@@ -19,6 +19,9 @@ internal class NexaPortableStateBox(initial: NexaPortableValue) {
  * batch. Snapshot transactions publish all rows and bindings together.
  */
 internal class NexaPortableBindingState : NexaPortableBindingSink {
+    private data class Lookup(val state: UInt, val owner: UInt, val item: NexaCollectionItemKey?)
+    private val index = mutableStateMapOf<Lookup, NexaVmStateIdentity>()
+    private val extractions = mutableStateMapOf<NexaBindingKey, NexaPortableExtractionSource>()
     private val values = mutableStateMapOf<NexaBindingKey, NexaPortableValue>()
     private val valuesByIdentity = mutableStateMapOf<NexaVmStateIdentity, NexaPortableStateBox>()
     private val fingerprintsByIdentity = mutableStateMapOf<NexaVmStateIdentity, ByteArray>()
@@ -52,18 +55,48 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
         fingerprint: ByteArray,
         rowIndex: Int?,
     ): NexaPortableValue? {
-        fun matches(identity: NexaVmStateIdentity): Boolean =
-            identity.stateId == stateId &&
-                identity.declarationOwner == owner &&
-                fingerprintsByIdentity[identity]?.contentEquals(fingerprint) == true
-        val canonical = valuesByIdentity.entries.firstOrNull { (identity, _) ->
-            identity.isCanonical && matches(identity)
-        }?.value
-        if (rowIndex == null) return canonical?.value
-        val wanted = NexaCollectionItemKey.I64(rowIndex.toLong())
-        return valuesByIdentity.entries.firstOrNull { (identity, _) ->
-            identity.collectionItemKey == wanted && matches(identity)
-        }?.value?.value ?: canonical?.value
+        fun indexed(item: NexaCollectionItemKey?): NexaPortableValue? {
+            val identity = index[Lookup(stateId, owner, item)] ?: return null
+            if (fingerprintsByIdentity[identity]?.contentEquals(fingerprint) != true) return null
+            return valuesByIdentity[identity]?.value
+        }
+        return rowIndex?.let { indexed(NexaCollectionItemKey.I64(it.toLong())) } ?: indexed(null)
+    }
+
+    /** Validate and project only changed slots off the UI thread, then publish as one batch. */
+    internal fun changes(entries: List<NexaVmStateEntry>, keys: Map<UInt, List<NexaBindingKey>>): Changes? {
+        if (entries.size != valuesByIdentity.size) return null
+        val changed = ArrayList<NexaVmStateEntry>()
+        val updates = ArrayList<NexaPortableUpdate>()
+        for (entry in entries) {
+            val identity = entry.identity
+            val old = valuesByIdentity[identity] ?: return null
+            if (fingerprintsByIdentity[identity]?.contentEquals(entry.typeFingerprint) != true) return null
+            if (portableValueEquals(old.value, entry.value)) continue
+            changed.add(entry)
+            for (key in keys[entry.stateId].orEmpty()) {
+                val source = extractions[key]
+                val value = if (source != null) {
+                    val first = if (source.rowIndexed) index[Lookup(entry.stateId, entry.declarationOwner,
+                        NexaCollectionItemKey.I64(0))] else null
+                    if (first?.let { it != identity } ?: !identity.isCanonical) continue
+                    if (source.mode == 4 || source.mode == 5) continue
+                    nexaPortableApplyExtractionWithRow(entry.value, source.path, 0, 0) ?: source.fallbackValue ?: return null
+                } else {
+                    if (!identity.isCanonical) continue
+                    entry.value
+                }
+                updates.add(NexaPortableUpdate(key, value))
+            }
+        }
+        return Changes(changed, updates)
+    }
+
+    internal class Changes(val entries: List<NexaVmStateEntry>, val updates: List<NexaPortableUpdate>)
+
+    internal fun publish(changes: Changes) {
+        for (entry in changes.entries) valuesByIdentity.getValue(entry.identity).value = entry.value
+        for (update in changes.updates) values[update.key] = update.value
     }
 
     /**
@@ -111,13 +144,13 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
         previous: NexaPortableBindingState,
         stateEntries: List<NexaVmStateEntry>,
     ) {
-        val incoming = LinkedHashMap<NexaVmStateIdentity, NexaVmStateEntry>()
+        val incoming = LinkedHashMap<NexaVmStateIdentity, NexaVmStateEntry>(stateEntries.size)
         stateEntries.forEach { entry ->
             if (!incoming.containsKey(entry.identity)) incoming[entry.identity] = entry
         }
         incoming.forEach { (identity, entry) ->
             val box = previous.valuesByIdentity[identity] ?: return@forEach
-            if (box.value == entry.value &&
+            if (portableValueEquals(box.value, entry.value) &&
                 previous.fingerprintsByIdentity[identity]?.contentEquals(entry.typeFingerprint) == true
             ) {
                 valuesByIdentity[identity] = box
@@ -136,13 +169,16 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
         updates: List<NexaPortableUpdate>,
         stateEntries: List<NexaVmStateEntry> = emptyList(),
     ) {
-        val incomingKeys = updates.mapTo(HashSet()) { update -> update.key }
+        index.clear()
+        extractions.clear()
+        for (update in updates) update.extraction?.let { extractions[update.key] = it }
+        val incomingKeys = updates.mapTo(HashSet(updates.size)) { update -> update.key }
         values.keys.filter { key -> key !in incomingKeys }.forEach { key -> values.remove(key) }
         updates.forEach { update ->
             if (values[update.key] != update.value) values[update.key] = update.value
         }
 
-        val incoming = LinkedHashMap<NexaVmStateIdentity, NexaVmStateEntry>()
+        val incoming = LinkedHashMap<NexaVmStateIdentity, NexaVmStateEntry>(stateEntries.size)
         stateEntries.forEach { entry ->
             if (!incoming.containsKey(entry.identity)) incoming[entry.identity] = entry
         }
@@ -151,10 +187,14 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
             fingerprintsByIdentity.remove(identity)
         }
         incoming.forEach { (identity, entry) ->
+            if (identity.isCanonical || identity.collectionItemKey != null) {
+                val key = Lookup(identity.stateId, identity.declarationOwner, identity.collectionItemKey)
+                if (key !in index) index[key] = identity
+            }
             val box = valuesByIdentity[identity]
             if (box == null) {
                 valuesByIdentity[identity] = NexaPortableStateBox(entry.value)
-            } else if (box.value != entry.value) {
+            } else if (!portableValueEquals(box.value, entry.value)) {
                 box.value = entry.value
             }
             if (fingerprintsByIdentity[identity]?.contentEquals(entry.typeFingerprint) != true) {
@@ -210,7 +250,8 @@ internal fun nexaPortableApplyExtraction(
         }
     }
     return when (current) {
-        is NexaPortableValue.RecordValue,
+        is NexaPortableValue.OptionalValue, is NexaPortableValue.ObjectValue,
+        is NexaPortableValue.ClosureValue, is NexaPortableValue.RecordValue,
         is NexaPortableValue.EnumValue,
         is NexaPortableValue.ListValue -> null
         else -> current

@@ -49,6 +49,25 @@ mod warnings;
 
 pub(crate) use core_api::render_reference as render_core_api_reference;
 
+/// Capability ABI declared by the plugin package beside its IDL
+/// (`plugin.config.nx` in the IDL's directory). Absent or unreadable
+/// manifests default to ABI 1 (the pre-ABI-field behavior); package
+/// validation elsewhere reports malformed manifests precisely.
+fn plugin_manifest_abi(idl_path: &str) -> u16 {
+    let Some(dir) = Path::new(idl_path).parent() else {
+        return nexa_plugin_idl::manifest::DEFAULT_PLUGIN_ABI;
+    };
+    let candidate = dir.join("plugin.config.nx");
+    if !candidate.is_file() {
+        return nexa_plugin_idl::manifest::DEFAULT_PLUGIN_ABI;
+    }
+    match nexa_plugin_idl::manifest::parse_file(&candidate) {
+        Ok(manifest) => u16::try_from(manifest.capability_abi())
+            .unwrap_or(nexa_plugin_idl::manifest::DEFAULT_PLUGIN_ABI),
+        Err(_) => nexa_plugin_idl::manifest::DEFAULT_PLUGIN_ABI,
+    }
+}
+
 fn with_screen_source(error: CompileError, source_file: Option<&str>) -> CompileError {
     match source_file {
         Some(file) => error.with_file(file),
@@ -2184,6 +2203,7 @@ fn lower_with_warnings_in_mode(
         .map(|plugin| nexa_ir::Plugin {
             namespace: plugin.namespace.clone(),
             idl_path: plugin.path.clone(),
+            abi: plugin_manifest_abi(&plugin.path),
         })
         .collect();
     let plugin_assets = app

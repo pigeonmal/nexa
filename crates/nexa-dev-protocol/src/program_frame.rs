@@ -12,21 +12,38 @@ pub fn encode_program_frame(message: &ServerMessage) -> Result<Option<Vec<u8>>, 
             delta.encode().map(Some).map_err(|error| error.to_string())
         }
         ServerMessage::PortableBaseline { revision, program } => {
-            let frame_len = 16usize
-                .checked_add(program.len())
-                .ok_or_else(|| "portable baseline frame length overflow".to_owned())?;
-            if frame_len > MAX_FRAME_SIZE || program.len() > u32::MAX as usize {
+            if program.len() > MAX_FRAME_SIZE - 16 {
                 return Err("Nexa portable baseline frame exceeds 32 MiB".to_owned());
             }
-            let mut frame = Vec::with_capacity(frame_len);
-            frame.extend_from_slice(PORTABLE_BASELINE_MAGIC);
-            frame.extend_from_slice(&revision.to_le_bytes());
-            frame.extend_from_slice(&(program.len() as u32).to_le_bytes());
+            let mut frame = Vec::with_capacity(16 + program.len());
+            frame.resize(16, 0);
             frame.extend_from_slice(program);
-            Ok(Some(frame))
+            finish_baseline(*revision, frame).map(Some)
         }
         _ => Ok(None),
     }
+}
+
+/// Encode a validated program directly behind the NXPF header.
+pub fn encode_validated_baseline(
+    revision: u64,
+    program: &nexa_program::PortableProgram,
+) -> Result<Vec<u8>, String> {
+    let frame = program
+        .encode_validated_with_prefix(16)
+        .map_err(|error| error.to_string())?;
+    finish_baseline(revision, frame)
+}
+
+fn finish_baseline(revision: u64, mut frame: Vec<u8>) -> Result<Vec<u8>, String> {
+    if frame.len() > MAX_FRAME_SIZE {
+        return Err("Nexa portable baseline frame exceeds 32 MiB".to_owned());
+    }
+    let length = (frame.len() - 16) as u32;
+    frame[..4].copy_from_slice(PORTABLE_BASELINE_MAGIC);
+    frame[4..12].copy_from_slice(&revision.to_le_bytes());
+    frame[12..16].copy_from_slice(&length.to_le_bytes());
+    Ok(frame)
 }
 
 /// Decode a binary program update. Only portable frames (NXPD deltas and

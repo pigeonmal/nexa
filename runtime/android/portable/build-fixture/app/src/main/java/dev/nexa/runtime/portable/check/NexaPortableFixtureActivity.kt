@@ -99,9 +99,15 @@ private fun PortableFixtureContent(
             NexaPortableAppHost(
                 program = session.program,
                 bindings = session.bindingState,
+                navigation = session.navigation,
                 dispatch = { functionId, mountedInstance, cancellationScope ->
                     actionScope.launch {
                         session.dispatch(functionId, mountedInstance, cancellationScope)
+                    }
+                },
+                dispatchWithArguments = { functionId, mountedInstance, cancellationScope, arguments ->
+                    actionScope.launch {
+                        session.dispatch(functionId, mountedInstance, cancellationScope, arguments)
                     }
                 },
             )

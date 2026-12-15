@@ -21,9 +21,11 @@ use std::ptr;
 use nexa_bytecode::{
     CapabilityId, Constant, FunctionBody, FunctionId, Instruction, Register, RegisterType, StateId,
 };
+#[cfg(feature = "ota-store")]
+use nexa_program::DeclarationId;
 use nexa_program::{
-    BindingDescriptor, BindingId, CapabilityDescriptor, DeclarationId, Manifest, PortableProgram,
-    StateSchema, StateSlot, TemplateId, TypeDescriptor, TypesAndConstants,
+    BindingDescriptor, BindingId, CapabilityDescriptor, Manifest, PortableProgram, StateSchema,
+    StateSlot, TemplateId, TypeDescriptor, TypesAndConstants,
 };
 use nexa_runtime_ffi::{
     NexaByteSlice, NexaCapabilityGrantV1, NexaEffectTokenV1, NexaFfiStatus, NexaRuntime,

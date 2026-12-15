@@ -2,6 +2,42 @@
 
 Date: 2026-12-14. Scope follows Phases 0–9 in [`nexa2.0plan.md`](../../nexa2.0plan.md).
 
+## Step 1 + Hot-Path Optimization checkpoint (2026-12-15)
+
+Track 1 follows the deletion pass at `225df09c`. The inventory below is
+historical. See the [interface checkpoint](nexa2.0-interfaces.md) for wire
+details. The semantic pass accepts collection callbacks and diagnoses a
+standalone closure before IR with `closures are only valid as collection transformation callbacks`.
+
+| Path | Change and structural impact |
+|---|---|
+| Compiler and VM | Shared screen/parameter lookup, borrowed candidate verification and Arc reuse for unchanged code, analyses, types, capabilities and constants. VM transactions share state and heap until mutation. Empty heaps skip collection. |
+| Collections and suspension | Validate registers on entry and write. Reuse an in-place list accumulator and its byte budget. Borrow sort keys and map probes, hash groups in first-seen order and unwind suspended callers without repeated front removal. |
+| Program and dev transport | Borrow section slices, source maps and extensions. Emit digests into the manifest and encode directly behind the NXPF header. Reconnects share the retained binary frame. |
+| FFI | Cache NXB by generation and NXVS by revision. Append TLV payloads into output buffers, borrow input slices, stage navigation events until success and release locks before copying immutable output. |
+| Native sessions | Reuse the mounted tree and indexed extraction paths. Read state-only NXVS on a stable generation. Swift reads Data slices and Android reads a direct buffer. Compare entries once, publish changed bindings and fall back to full decode on structural changes. |
+
+The state-only transfer still visits the NXVS entries. It avoids transferring
+the program and traversing its templates on each action. No device performance
+measurements were taken. Host gates use the real Rust FFI with macOS Swift and
+JVM/JNI fixtures in addition to the portable and OTA script checks.
+
+The locked workspace passed 2,048 tests. The two ignored tests passed
+separately. Workspace Clippy reported zero warnings. Both iOS host scripts
+and all 136 Android JVM tests passed.
+
+| Release host check | Median | Budget |
+|---|---:|---:|
+| OTA cold start | 9.200 ms | 15 ms |
+| NXAH handoff | 0.514 ms | 16 ms |
+| NXAH FFI import | 0.547 ms | 16 ms |
+| Warm edit with state preservation | 0.147 ms | 100 ms |
+
+The 300-iteration release microbenchmark with 200 functions averaged
+370.3 µs for clone plus full verification, 168.7 µs for an unchanged fork
+and 172.7 µs for a fork with one changed function. All three measurements
+include the candidate clone. The runtime FFI borrows the candidate.
+
 ## Repository inventory
 
 - The workspace contains 21 crates: the 16-crate baseline plus

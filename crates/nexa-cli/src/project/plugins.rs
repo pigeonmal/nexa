@@ -2325,6 +2325,7 @@ mod tests {
             plugins: vec![nexa_ir::Plugin {
                 namespace: "Video".to_owned(),
                 idl_path: idl.display().to_string(),
+                abi: 1,
             }],
             plugin_assets: Vec::new(),
             enums: Vec::new(),

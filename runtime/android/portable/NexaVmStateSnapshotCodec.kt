@@ -59,10 +59,19 @@ internal object NexaVmStateSnapshotCodec {
         expectedStateRevision: ULong,
         v1AppIdentity: String,
     ): NexaVmStateSnapshot {
-        if (bytes.size > MAX_TOTAL_BYTES) {
+        return decode(ByteBuffer.wrap(bytes), expectedGeneration, expectedStateRevision, v1AppIdentity)
+    }
+
+    fun decode(
+        bytes: ByteBuffer,
+        expectedGeneration: ULong,
+        expectedStateRevision: ULong,
+        v1AppIdentity: String,
+    ): NexaVmStateSnapshot {
+        if (bytes.remaining() > MAX_TOTAL_BYTES) {
             fail(NexaVmStateSnapshotCodecException.Kind.Limit, "snapshot total bytes")
         }
-        val reader = Reader(bytes, bytes.size)
+        val reader = Reader(bytes.slice().order(ByteOrder.LITTLE_ENDIAN))
         if (!reader.take(4).contentEquals(byteArrayOf('N'.code.toByte(), 'X'.code.toByte(), 'V'.code.toByte(), 'S'.code.toByte()))) {
             fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "magic")
         }
@@ -75,7 +84,7 @@ internal object NexaVmStateSnapshotCodec {
         val stateRevision = reader.u64()
         val entryCount = reader.u32()
         if (entryCount > MAX_SLOTS.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "snapshot slot count")
-        if (reader.u32() != bytes.size.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "total length")
+        if (reader.u32() != bytes.remaining().toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "total length")
         if (generation != expectedGeneration || stateRevision != expectedStateRevision) {
             fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "snapshot tokens do not match runtime snapshot info")
         }
@@ -90,8 +99,7 @@ internal object NexaVmStateSnapshotCodec {
                 val fingerprint = reader.take(32)
                 val tag = reader.u8()
                 requireReserved(reader)
-                val payload = reader.takePayload()
-                val value = decodeValue(tag, payload, allowComposite = false)
+                val value = reader.payload(tag, false)
                 previousV1?.let { previous ->
                     if (previous >= stateId) fail(NexaVmStateSnapshotCodecException.Kind.RecordsOutOfOrder, "v1 records not strictly sorted by state id")
                 }
@@ -121,8 +129,7 @@ internal object NexaVmStateSnapshotCodec {
                 val fingerprint = reader.take(32)
                 val tag = reader.u8()
                 requireReserved(reader)
-                val payload = reader.takePayload()
-                val value = decodeValue(tag, payload, allowComposite = true)
+                val value = reader.payload(tag, true)
                 val identity = NexaVmStateIdentity(app, owner, mountedInstance, itemKey, stateId)
                 previousV2?.let { previous ->
                     val compared = previous.compareTo(identity)
@@ -146,48 +153,28 @@ internal object NexaVmStateSnapshotCodec {
     }
 
     private fun requireReserved(reader: Reader) {
-        if (!reader.take(3).contentEquals(byteArrayOf(0, 0, 0))) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "reserved bytes")
+        if (reader.u16() != 0 || reader.u8() != 0) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "reserved bytes")
     }
 
-    private fun Reader.takePayload(): ByteArray {
-        val length = u32()
-        if (length > MAX_VALUE_BYTES.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "single state value bytes")
-        return take(length.toInt())
-    }
+    internal fun decodeValue(
+        tag: Int, payload: ByteArray, allowComposite: Boolean = true,
+        objects: MutableMap<ULong, NexaPortableValue.ObjectValue> = HashMap(),
+    ): NexaPortableValue =
+        Reader(ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN), objects).value(tag, allowComposite)
 
-    private fun decodeValue(tag: Int, payload: ByteArray, allowComposite: Boolean): NexaPortableValue =
-        when (tag) {
-            TAG_BOOL -> when {
-                payload.size == 1 && payload[0].toInt() == 0 -> NexaPortableValue.BooleanValue(false)
-                payload.size == 1 && payload[0].toInt() == 1 -> NexaPortableValue.BooleanValue(true)
-                else -> fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "bool payload")
+    private fun Reader.value(tag: Int, allowComposite: Boolean): NexaPortableValue {
+        val value = when (tag) {
+            TAG_BOOL, TAG_I32, TAG_I64, TAG_F64 -> decodeInner(tag, this, 0)
+            TAG_UTF8 -> NexaPortableValue.StringValue(text(remaining(), "utf8 payload"))
+            TAG_BYTES -> NexaPortableValue.BytesValue(take(remaining()))
+            TAG_COMPOSITE if allowComposite -> {
+                val root = u8()
+                if (root !in INNER_TAG_RECORD..13) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "composite payload root tag")
+                decodeInner(root, this, 0)
             }
-            TAG_I32 -> {
-                if (payload.size != 4) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "i32 payload length")
-                NexaPortableValue.IntValue(ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).int)
-            }
-            TAG_I64 -> {
-                if (payload.size != 8) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "i64 payload length")
-                NexaPortableValue.LongValue(ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).long)
-            }
-            TAG_F64 -> {
-                if (payload.size != 8) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "f64 payload length")
-                NexaPortableValue.DoubleValue(ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).double)
-            }
-            TAG_UTF8 -> NexaPortableValue.StringValue(decodeUtf8(payload, "utf8 payload"))
-            TAG_BYTES -> NexaPortableValue.BytesValue(payload)
-            TAG_COMPOSITE if allowComposite -> decodeComposite(payload)
             else -> fail(NexaVmStateSnapshotCodecException.Kind.UnsupportedValueTag, "unsupported NXVS value tag $tag")
         }
-
-    private fun decodeComposite(payload: ByteArray): NexaPortableValue {
-        val reader = Reader(payload, payload.size)
-        val rootTag = reader.u8()
-        if (rootTag != INNER_TAG_RECORD && rootTag != INNER_TAG_ENUM && rootTag != INNER_TAG_LIST) {
-            fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "composite payload root tag")
-        }
-        val value = decodeInner(rootTag, reader, depth = 0)
-        if (!reader.done()) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "composite payload trailing bytes")
+        if (!done()) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "value payload trailing bytes")
         return value
     }
 
@@ -199,38 +186,40 @@ internal object NexaVmStateSnapshotCodec {
                 1 -> NexaPortableValue.BooleanValue(true)
                 else -> fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "bool payload")
             }
-            TAG_I32 -> {
-                val bytes = reader.take(4)
-                NexaPortableValue.IntValue(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int)
-            }
-            TAG_I64 -> {
-                val bytes = reader.take(8)
-                NexaPortableValue.LongValue(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).long)
-            }
-            TAG_F64 -> {
-                val bytes = reader.take(8)
-                NexaPortableValue.DoubleValue(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).double)
-            }
+            TAG_I32 -> NexaPortableValue.IntValue(reader.u32().toInt())
+            TAG_I64 -> NexaPortableValue.LongValue(reader.i64())
+            TAG_F64 -> NexaPortableValue.DoubleValue(Double.fromBits(reader.i64()))
             TAG_UTF8 -> {
                 val length = reader.u32()
                 if (length > MAX_VALUE_BYTES.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "single state value bytes")
-                NexaPortableValue.StringValue(decodeUtf8(reader.take(length.toInt()), "utf8 payload"))
+                NexaPortableValue.StringValue(reader.text(length.toInt(), "utf8 payload"))
             }
             TAG_BYTES -> {
                 val length = reader.u32()
                 if (length > MAX_VALUE_BYTES.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "single state value bytes")
                 NexaPortableValue.BytesValue(reader.take(length.toInt()))
             }
-            INNER_TAG_RECORD -> {
+            11 -> NexaPortableValue.OptionalValue(when (reader.u8()) {
+                0 -> null
+                1 -> decodeInner(reader.u8(), reader, depth + 1)
+                else -> fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "optional presence")
+            })
+            INNER_TAG_RECORD, 12, 13 -> {
                 val typeId = reader.u32()
+                val id = if (tag == 12) reader.u64() else null
+                if (id == 0uL) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "zero object id")
                 val count = reader.u32()
-                if (count > MAX_COLLECTION_ITEMS.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "state record field count")
+                if (count > MAX_COLLECTION_ITEMS.toUInt() || (tag == 13 && count > 256u)) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "state field count")
                 if (count > reader.remaining().toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "record field count exceeds payload")
                 val fields = ArrayList<NexaPortableValue>(count.toInt())
                 repeat(count.toInt()) {
                     fields += decodeInner(reader.u8(), reader, depth + 1)
                 }
-                NexaPortableValue.RecordValue(typeId, fields)
+                when {
+                    tag == 13 -> NexaPortableValue.ClosureValue(typeId, fields)
+                    id != null -> reader.objects.getOrPut(id) { NexaPortableValue.ObjectValue(typeId, id, fields) }
+                    else -> NexaPortableValue.RecordValue(typeId, fields)
+                }
             }
             INNER_TAG_ENUM -> {
                 val typeId = reader.u32()
@@ -256,61 +245,71 @@ internal object NexaVmStateSnapshotCodec {
         }
     }
 
-    private fun decodeUtf8(bytes: ByteArray, label: String): String = try {
-        val decoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-        decoder.decode(ByteBuffer.wrap(bytes)).toString()
-    } catch (_: CharacterCodingException) {
-        fail(NexaVmStateSnapshotCodecException.Kind.Invalid, label)
-    }
-
     private fun fail(kind: NexaVmStateSnapshotCodecException.Kind, message: String): Nothing =
         throw NexaVmStateSnapshotCodecException(kind, message)
 
     /** Bounds-checked little-endian cursor; every read validates before copying. */
     private class Reader(
-        private val bytes: ByteArray,
-        private val end: Int,
+        private val buffer: ByteBuffer,
+        val objects: MutableMap<ULong, NexaPortableValue.ObjectValue> = HashMap(),
     ) {
-        private var offset: Int = 0
+        private var offset = 0
+        private var end = buffer.limit()
+        private val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
 
         fun remaining(): Int = end - offset
         fun done(): Boolean = offset == end
 
         fun take(count: Int): ByteArray {
-            if (count < 0 || count > remaining()) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "truncated snapshot")
-            val result = bytes.copyOfRange(offset, offset + count)
-            offset += count
+            val start = claim(count)
+            val result = ByteArray(count)
+            buffer.position(start)
+            buffer.get(result)
             return result
         }
 
-        fun u8(): Int = take(1)[0].toInt() and 0xff
-
-        fun u16(): Int {
-            val raw = take(2)
-            return ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xffff
+        fun text(count: Int, label: String): String {
+            val start = claim(count)
+            buffer.position(start)
+            buffer.limit(offset)
+            return try {
+                decoder.decode(buffer).toString()
+            } catch (_: CharacterCodingException) {
+                fail(NexaVmStateSnapshotCodecException.Kind.Invalid, label)
+            } finally {
+                buffer.limit(buffer.capacity())
+            }
         }
 
-        fun u32(): UInt {
-            val raw = take(4)
-            return ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).int.toUInt()
+        fun payload(tag: Int, allowComposite: Boolean): NexaPortableValue {
+            val length = u32()
+            if (length > MAX_VALUE_BYTES.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "single state value bytes")
+            if (length.toInt() > remaining()) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "truncated snapshot")
+            val previous = end
+            end = offset + length.toInt()
+            val result = value(tag, allowComposite)
+            end = previous
+            return result
         }
 
-        fun u64(): ULong {
-            val raw = take(8)
-            return ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).long.toULong()
+        private fun claim(size: Int): Int {
+            if (size < 0 || remaining() < size) fail(NexaVmStateSnapshotCodecException.Kind.Invalid, "truncated snapshot")
+            offset += size
+            return offset - size
         }
 
-        fun i64(): Long {
-            val raw = take(8)
-            return ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).long
-        }
+        fun u8(): Int = buffer.get(claim(1)).toInt() and 0xff
+        fun u16(): Int = buffer.getShort(claim(2)).toInt() and 0xffff
+        fun u32(): UInt = buffer.getInt(claim(4)).toUInt()
+        fun u64(): ULong = i64().toULong()
+        fun i64(): Long = buffer.getLong(claim(8))
 
         fun utf8(maximumBytes: Int, label: String): String {
             val length = u32()
             if (length > maximumBytes.toUInt()) fail(NexaVmStateSnapshotCodecException.Kind.Limit, "identity string bytes")
-            return decodeUtf8(take(length.toInt()), label)
+            return text(length.toInt(), label)
         }
     }
 }

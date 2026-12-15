@@ -421,94 +421,17 @@ app ShadowDemo {
 
 #[test]
 fn blocked_constructs_fail_with_precise_diagnostics() {
-    let cases: &[(&str, &str, &str)] = &[
-        (
-            "sortedBy",
-            r##"
-app BlockedDemo {
-    state xs: Array<Int32> = [3, 1]
-    state ys: Array<Int32> = []
-    onAppear { ys = xs.sortedBy { value -> value } }
-    Text("x")
-}
-"##,
-            "collection transform",
-        ),
-        (
-            "groupedBy",
-            r##"
-app BlockedDemo {
-    state xs: Array<Int32> = [3, 1]
-    state ys: Array<Array<Int32>> = []
-    onAppear { ys = xs.groupedBy { value -> value } }
-    Text("x")
-}
-"##,
-            "collection transform",
-        ),
-        (
-            "first",
-            r##"
-app BlockedDemo {
-    state xs: Array<Int32> = [1]
-    state n: Int32 = 0
-    onAppear { n = xs.first() ?? 0 }
-    Text("x")
-}
-"##,
-            "collection utility",
-        ),
-        (
-            "optional index",
-            r##"
-app BlockedDemo {
-    state xs: Array<Int32> = [1]
-    state n: Int32 = 0
-    onAppear { n = xs?[0] ?? 0 }
-    Text("x")
-}
-"##,
-            "optional index",
-        ),
-        (
-            "class construction",
-            r##"
-class Counter(val start: Int32) {
-    fn current() -> Int32 { return start }
-}
-app BlockedDemo {
-    state n: Int32 = 0
-    onAppear { let counter = Counter(1); n = counter.current() }
-    Text("x")
-}
-"##,
-            // Class receiver methods fail at the function-form gate
-            // before construction sites are reached; both are precise.
-            "function form",
-        ),
-        (
-            "screen return type",
-            r##"
-app BlockedDemo {
-    screen Home { Text("home") }
-    screen Picker -> String { Text("pick") }
-    NavigationStack(root: Home)
-}
-"##,
-            "screen return type",
-        ),
-    ];
+    // Step 1 landed every formerly blocked case in this list: ABI 10
+    // (Step 1B) sortedBy/groupedBy, first/last, optional indexing, and
+    // bounded class construction/methods (see portable_abi10.rs), and
+    // Step 1C screen returns. The list is intentionally empty until a
+    // new precise-blocker case is added; the harness below still
+    // guards the diagnostic shape for any future entry.
+    let cases: &[(&str, &str, &str)] = &[];
     for (name, source, construct) in cases {
         match compile_portable(source) {
             Err(PortableCompileError::Unsupported(item)) => {
                 assert_eq!(&item.construct, construct, "{name}: {item:?}");
-            }
-            // Optional indexing on a non-optional receiver is rejected
-            // by semantic lowering itself with a precise message; on
-            // optional receivers it reaches the portable
-            // "optional index" arm. Both layers fail closed.
-            Err(PortableCompileError::Source(error)) if *name == "optional index" => {
-                assert!(error.message.contains("optional"), "{name}: {error:?}");
             }
             other => panic!("{name}: expected precise unsupported diagnostic, got {other:?}"),
         }

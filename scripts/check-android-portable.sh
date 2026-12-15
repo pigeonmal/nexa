@@ -256,6 +256,46 @@ NexaFfiStatus nexa_runtime_copy_app_identity_v1(NexaRuntime *runtime, uint8_t *o
 NexaFfiStatus nexa_runtime_invoke_v1(NexaRuntime *runtime, uint32_t function_id, NexaVmResult *value, uint8_t *output, uint32_t capacity, uint32_t *required) {
     (void) runtime; (void) function_id; (void) value; (void) output; (void) capacity; (void) required; return NEXA_FFI_INVALID_PROGRAM;
 }
+NexaFfiStatus nexa_runtime_copy_state_snapshot_v1(NexaRuntime *runtime, uint64_t generation, uint64_t revision, uint8_t *output, uint32_t length) { return NEXA_FFI_INVALID_PROGRAM; }
+NexaFfiStatus nexa_runtime_enable_navigation_v1(NexaRuntime *runtime) {
+    return NEXA_FFI_INVALID_PROGRAM;
+}
+uint32_t nexa_runtime_navigation_return_id_v1(NexaRuntime *runtime, uint32_t capability_id) {
+    return 0;
+}
+NexaFfiStatus nexa_runtime_define_capability_typed_v1(
+    NexaRuntime *runtime,
+    uint32_t capability_id,
+    const uint8_t *stable_id,
+    uint32_t stable_len,
+    uint32_t abi_version,
+    const uint8_t *argument_types,
+    uint32_t argument_len,
+    const uint8_t *result_type,
+    uint32_t result_len,
+    uint8_t effect_flags) {
+    return NEXA_FFI_INVALID_PROGRAM;
+}
+NexaFfiStatus nexa_runtime_resume_async_generic_v1(
+    NexaRuntime *runtime,
+    const NexaEffectTokenV1 *effect,
+    uint8_t completion_kind,
+    uint8_t value_tag,
+    const uint8_t *value_bytes,
+    uint32_t value_len,
+    uint8_t failure_tag,
+    const uint8_t *failure_bytes,
+    uint32_t failure_len,
+    uint8_t *out_completed) {
+    return NEXA_FFI_INVALID_PROGRAM;
+}
+NexaFfiStatus nexa_runtime_poll_navigation_event_v1(
+    NexaRuntime *runtime,
+    uint8_t *output,
+    uint32_t output_capacity,
+    uint32_t *required_length) {
+    return NEXA_FFI_QUEUE_EMPTY;
+}
 NexaFfiStatus nexa_runtime_define_capability_v1(NexaRuntime *runtime, const NexaCapabilityGrantV1 *grant) {
     (void) runtime; (void) grant; return NEXA_FFI_INVALID_PROGRAM;
 }

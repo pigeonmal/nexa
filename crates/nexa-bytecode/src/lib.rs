@@ -26,6 +26,13 @@ pub enum RegisterType {
     ValueType(u32),
     Optional(Box<RegisterType>),
     List(Box<RegisterType>),
+    /// ABI 10: a managed-heap object handle naming a class descriptor
+    /// (section-2 `TypeKind::Class` ID). Values compare by heap identity.
+    Object(u32),
+    /// ABI 10: a first-class closure value referencing the synthesized
+    /// function it invokes; capture registers are copied into the value
+    /// at `MakeClosure` time.
+    Closure(FunctionId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +61,9 @@ pub enum Constant {
     },
     /// ABI 6 aggregate constant: list elements in order.
     List(Vec<Constant>),
+    /// ABI 10 aggregate constant (section-2 tag 11): an optional value;
+    /// `None` is the nil optional, `Some` wraps one payload constant.
+    Optional(Option<Box<Constant>>),
     /// ABI 7 style constant (section-2 tag 10): a canonical, bounded
     /// [`StyleSpec`] referenced from render-node arguments. Styles never
     /// inhabit registers; program validation rejects `Const` uses.
@@ -247,7 +257,10 @@ impl Constant {
     /// constant rather than a scalar.
     pub fn is_aggregate(&self) -> bool {
         match self {
-            Constant::Record { .. } | Constant::Enum { .. } | Constant::List(_) => true,
+            Constant::Record { .. }
+            | Constant::Enum { .. }
+            | Constant::List(_)
+            | Constant::Optional(_) => true,
             Constant::Bool(_)
             | Constant::I32(_)
             | Constant::I64(_)
@@ -571,6 +584,81 @@ pub enum Instruction {
     /// failure at encode time and a `VmError::InvalidProgram` at
     /// runtime for hand-built bodies.
     ExitTry,
+    /// ABI 10 (opcode 50): wrap `src` (or nil when absent) into the
+    /// `Optional` register `dst`. Programs using ABI 10 opcodes set
+    /// `minimum_runtime_abi=10`.
+    MakeOptional {
+        dst: Register,
+        src: Option<Register>,
+    },
+    /// ABI 10 (opcode 51): unwrap the optional in `src` into `dst`;
+    /// executing a nil optional fails the execution.
+    UnwrapOptional {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 10 (opcode 52): write whether the optional in `src` is
+    /// present (`Some`) as a Bool into `dst`.
+    OptionalIsSome {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 10 (opcode 53): stably sort `list` ascending by the parallel
+    /// `keys` list (String/I32/I64/F64 keys; NaN keys fail). The two
+    /// lists must have equal length (bounded at 100,000 elements);
+    /// equal keys keep their original relative order. `dst` and `list`
+    /// share one List register type; `keys` is a List of the key type.
+    SortList {
+        dst: Register,
+        list: Register,
+        keys: Register,
+    },
+    /// ABI 10 (opcode 54): group `list` by the parallel `keys` list
+    /// (equal lengths, bounded at 100,000 elements). Groups appear in
+    /// first-key-seen order and keep element order within each group,
+    /// matching the headless oracle exactly. `dst` is List(List(elem)).
+    GroupList {
+        dst: Register,
+        list: Register,
+        keys: Register,
+    },
+    /// ABI 10 (opcode 55): build a closure value for `function`
+    /// capturing copies of `captures` registers (bounded at 256).
+    /// `dst` must be a `Closure` register naming `function`.
+    MakeClosure {
+        dst: Register,
+        function: FunctionId,
+        captures: Vec<Register>,
+    },
+    /// ABI 10 (opcode 56): invoke the closure in `closure` with
+    /// `args`; captured values are prepended to the argument registers
+    /// of the synthesized function.
+    CallClosure {
+        dst: Option<Register>,
+        closure: Register,
+        args: Vec<Register>,
+    },
+    /// ABI 10 (opcode 57): allocate a managed-heap object of the class
+    /// descriptor named by `dst` (`Object(type_id)`) with `fields` in
+    /// declaration order and write its handle to `dst`.
+    MakeObject {
+        dst: Register,
+        fields: Vec<Register>,
+    },
+    /// ABI 10 (opcode 58): read field `field` of the heap object in
+    /// `object` into `dst`. Aliases observe the same current value.
+    GetObjectField {
+        dst: Register,
+        object: Register,
+        field: u16,
+    },
+    /// ABI 10 (opcode 59): write `src` into field `field` of the heap
+    /// object in `object`; the mutation is visible through every alias.
+    SetObjectField {
+        object: Register,
+        field: u16,
+        src: Register,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -994,6 +1082,123 @@ impl FunctionBody {
                     check_jump(*catch_target, self.instructions.len())?;
                 }
                 Instruction::ExitTry => {}
+                // ABI 10 opcodes (50..=59).
+                Instruction::MakeOptional { dst, src } => {
+                    check(*dst)?;
+                    let RegisterType::Optional(inner) = &self.registers[dst.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    };
+                    if let Some(src) = src {
+                        check(*src)?;
+                        if &self.registers[src.0 as usize] != inner.as_ref() {
+                            return Err(ValidationError::RegisterTypeMismatch(*src));
+                        }
+                    }
+                }
+                Instruction::UnwrapOptional { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    let RegisterType::Optional(inner) = &self.registers[src.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*src));
+                    };
+                    if &self.registers[dst.0 as usize] != inner.as_ref() {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::OptionalIsSome { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::Bool
+                        || !matches!(self.registers[src.0 as usize], RegisterType::Optional(_))
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::SortList { dst, list, keys }
+                | Instruction::GroupList { dst, list, keys } => {
+                    check(*dst)?;
+                    check(*list)?;
+                    check(*keys)?;
+                    let RegisterType::List(element) = &self.registers[list.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*list));
+                    };
+                    let RegisterType::List(key_ty) = &self.registers[keys.0 as usize] else {
+                        return Err(ValidationError::RegisterTypeMismatch(*keys));
+                    };
+                    if matches!(instruction, Instruction::SortList { .. })
+                        && !matches!(
+                            **key_ty,
+                            RegisterType::I32
+                                | RegisterType::I64
+                                | RegisterType::F64
+                                | RegisterType::String
+                        )
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*keys));
+                    }
+                    let expected_dst = if matches!(instruction, Instruction::SortList { .. }) {
+                        self.registers[list.0 as usize].clone()
+                    } else {
+                        RegisterType::List(Box::new(self.registers[list.0 as usize].clone()))
+                    };
+                    let _ = element;
+                    if self.registers[dst.0 as usize] != expected_dst {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::MakeClosure { dst, captures, .. } => {
+                    check(*dst)?;
+                    if captures.len() > 256 {
+                        return Err(ValidationError::ArgumentCountTooLarge(captures.len()));
+                    }
+                    for capture in captures {
+                        check(*capture)?;
+                    }
+                    if !matches!(self.registers[dst.0 as usize], RegisterType::Closure(_)) {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::CallClosure { dst, closure, args } => {
+                    check(*closure)?;
+                    if args.len() > u16::MAX as usize {
+                        return Err(ValidationError::ArgumentCountTooLarge(args.len()));
+                    }
+                    if let Some(dst) = dst {
+                        check(*dst)?;
+                    }
+                    for arg in args {
+                        check(*arg)?;
+                    }
+                    if !matches!(self.registers[closure.0 as usize], RegisterType::Closure(_)) {
+                        return Err(ValidationError::RegisterTypeMismatch(*closure));
+                    }
+                }
+                Instruction::MakeObject { dst, fields } => {
+                    check(*dst)?;
+                    if fields.len() > u16::MAX as usize {
+                        return Err(ValidationError::ArgumentCountTooLarge(fields.len()));
+                    }
+                    for field in fields {
+                        check(*field)?;
+                    }
+                    if !matches!(self.registers[dst.0 as usize], RegisterType::Object(_)) {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::GetObjectField { dst, object, .. } => {
+                    check(*dst)?;
+                    check(*object)?;
+                    if !matches!(self.registers[object.0 as usize], RegisterType::Object(_)) {
+                        return Err(ValidationError::RegisterTypeMismatch(*object));
+                    }
+                }
+                Instruction::SetObjectField { object, src, .. } => {
+                    check(*object)?;
+                    check(*src)?;
+                    if !matches!(self.registers[object.0 as usize], RegisterType::Object(_)) {
+                        return Err(ValidationError::RegisterTypeMismatch(*object));
+                    }
+                }
             }
             // Every non-terminal instruction has an implicit successor at
             // `pc + 1`. Reject a function that can fall off its end here,

@@ -69,6 +69,8 @@ private fun NexaPortableValue.toAotStateValue(): NexaAotStateValue = when (this)
         variant,
         payload?.toAotStateValue(),
     )
+    is NexaPortableValue.OptionalValue, is NexaPortableValue.ObjectValue,
+    is NexaPortableValue.ClosureValue -> error("NXAH cannot represent ABI 10 heap or optional values")
     is NexaPortableValue.ListValue -> NexaAotStateValue.ListValue(
         items.map { it.toAotStateValue() },
     )
@@ -111,7 +113,7 @@ internal fun NexaOTAAppRoot() {
             appId = "__NEXA_OTA_APP_ID__",
             channel = "__NEXA_OTA_CHANNEL__",
             hostId = "__NEXA_OTA_HOST_ID__",
-            vmAbi = 9u,
+            vmAbi = 10u,
             renderContract = 1,
             bytecodeMajor = 1,
             bytecodeMinor = 0,
@@ -165,7 +167,7 @@ internal fun NexaOTAAppRoot() {
             // store handle; only close the store when the replacement does
             // not own it.
             if (ownedHost != null && currentHost?.store !== ownedHost.store) {
-                ownedHost.store?.close()
+                ownedHost.store.close()
             }
             ownedHost?.startup?.let { active -> scope.launch { active.session.close() } }
         }
@@ -234,7 +236,7 @@ internal fun NexaOTAAppRoot() {
                             stateDeclaration = entry.identity.stateId,
                         ),
                         typeFingerprint = entry.typeFingerprint,
-                        value = liveValue.toAotStateValue(),
+                        value = try { liveValue.toAotStateValue() } catch (_: IllegalStateException) { return@withContext null },
                     )
                 },
             )
@@ -289,7 +291,7 @@ internal fun NexaOTAAppRoot() {
             }
             return
         }
-        val selection = staged.selection!!
+        val selection = staged.selection
         val program = staged.program!!
         val resourcesBuffer = staged.resources!!
         // Seeded open (validates + seeds before first render).
@@ -389,7 +391,7 @@ internal fun NexaOTAAppRoot() {
                                             // or failure leaves this root
                                             // mounted. See attemptLive above.
                                             (result as? NexaPortableUpdateStoreResult.Sequence)?.let { staged ->
-                                                activeStore?.let { store -> attemptLive(active, store, staged.value) }
+                                                attemptLive(active, activeStore, staged.value)
                                             }
                                         } catch (cancelled: CancellationException) {
                                             throw cancelled

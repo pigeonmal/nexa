@@ -35,8 +35,14 @@
 //! RECORD=8 (`type_id:u32`, `field_count:u32`, then that many nodes in
 //! declaration order), ENUM=9 (`type_id:u32`, `variant:u32`,
 //! `has_payload:u8` 0/1, then the payload node when present), LIST=10
-//! (`count:u32`, then that many nodes). The root inner tag must be
-//! RECORD/ENUM/LIST and it must consume the payload exactly. Bounds mirror
+//! (`count:u32`, then that many nodes). ABI 10 adds OPTIONAL=11
+//! (`has_payload:u8` 0/1 then the payload node), OBJECT=12
+//! (`type_id:u32`, `id:u64`, `field_count:u32`, then field nodes; the
+//! object is adopted into the decoded heap under its identity so
+//! aliases sharing one id in the snapshot share one object again), and
+//! CLOSURE=13 (`function:u32`, `capture_count:u32`, then capture nodes).
+//! The root inner tag must be RECORD/ENUM/LIST/OPTIONAL/OBJECT/CLOSURE
+//! and it must consume the payload exactly. Bounds mirror
 //! `nexa-program` portable validation: depth ≤64 (root is depth 0),
 //! ≤65,536 elements/fields per collection, counts checked against the
 //! remaining payload before allocation, per-value payload ≤1 MiB, total
@@ -54,7 +60,7 @@ use nexa_program::{
     StateIdentity, StateSchemaEntry, StateSnapshotEntry, TypeFingerprint, TypeKind,
 };
 
-use crate::{Value, VerifiedProgram, VmError, VmState};
+use crate::{HeapObject, Value, VerifiedProgram, VmError, VmState};
 
 pub const SNAPSHOT_HEADER_BYTES: usize = 40;
 pub const SNAPSHOT_V1_MAJOR: u16 = 1;
@@ -74,6 +80,10 @@ const TAG_COMPOSITE: u8 = 8;
 const INNER_TAG_RECORD: u8 = 8;
 const INNER_TAG_ENUM: u8 = 9;
 const INNER_TAG_LIST: u8 = 10;
+/// ABI 10 inner tags (additive; v1/v2 scalar roots unchanged).
+const INNER_TAG_OPTIONAL: u8 = 11;
+const INNER_TAG_OBJECT: u8 = 12;
+const INNER_TAG_CLOSURE: u8 = 13;
 
 /// Maximum nesting depth of a composite state value (root = depth 0),
 /// matching `MAX_VALUE_DEPTH` in `nexa-program` portable validation.
@@ -161,7 +171,12 @@ impl From<nexa_program::StateTransferError> for SnapshotCodecError {
     }
 }
 
-fn encode_inner(value: &Value, depth: usize, out: &mut Vec<u8>) -> Result<(), SnapshotCodecError> {
+fn encode_inner(
+    value: &Value,
+    depth: usize,
+    out: &mut Vec<u8>,
+    heap: &BTreeMap<u64, HeapObject>,
+) -> Result<(), SnapshotCodecError> {
     if depth > MAX_SNAPSHOT_VALUE_DEPTH {
         return Err(SnapshotCodecError::Limit("state value nesting depth"));
     }
@@ -204,7 +219,7 @@ fn encode_inner(value: &Value, depth: usize, out: &mut Vec<u8>) -> Result<(), Sn
             out.extend_from_slice(&type_id.to_le_bytes());
             out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
             for field in fields {
-                encode_inner(field, depth + 1, out)?;
+                encode_inner(field, depth + 1, out, heap)?;
             }
         }
         Value::Enum {
@@ -219,7 +234,7 @@ fn encode_inner(value: &Value, depth: usize, out: &mut Vec<u8>) -> Result<(), Sn
                 None => out.push(0),
                 Some(payload) => {
                     out.push(1);
-                    encode_inner(payload, depth + 1, out)?;
+                    encode_inner(payload, depth + 1, out, heap)?;
                 }
             }
         }
@@ -230,35 +245,104 @@ fn encode_inner(value: &Value, depth: usize, out: &mut Vec<u8>) -> Result<(), Sn
             out.push(INNER_TAG_LIST);
             out.extend_from_slice(&(items.len() as u32).to_le_bytes());
             for item in items {
-                encode_inner(item, depth + 1, out)?;
+                encode_inner(item, depth + 1, out, heap)?;
+            }
+        }
+        Value::Optional(payload) => {
+            out.push(INNER_TAG_OPTIONAL);
+            match payload {
+                None => out.push(0),
+                Some(payload) => {
+                    out.push(1);
+                    encode_inner(payload, depth + 1, out, heap)?;
+                }
+            }
+        }
+        Value::Object { type_id, id } => {
+            // Heap objects expand inline (identity + fields). Cyclic
+            // graphs fail closed at the depth bound below.
+            let object = heap
+                .get(id)
+                .ok_or(SnapshotCodecError::Invalid("dangling heap object"))?;
+            if object.type_id != *type_id {
+                return Err(SnapshotCodecError::Invalid(
+                    "heap object type does not match its handle",
+                ));
+            }
+            if object.fields.len() > MAX_SNAPSHOT_COLLECTION_ITEMS {
+                return Err(SnapshotCodecError::Limit("state object field count"));
+            }
+            out.push(INNER_TAG_OBJECT);
+            out.extend_from_slice(&type_id.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(object.fields.len() as u32).to_le_bytes());
+            for field in &object.fields {
+                encode_inner(field, depth + 1, out, heap)?;
+            }
+        }
+        Value::Closure { function, captures } => {
+            if captures.len() > MAX_SNAPSHOT_COLLECTION_ITEMS {
+                return Err(SnapshotCodecError::Limit("closure capture count"));
+            }
+            out.push(INNER_TAG_CLOSURE);
+            out.extend_from_slice(&function.0.to_le_bytes());
+            out.extend_from_slice(&(captures.len() as u32).to_le_bytes());
+            for capture in captures {
+                encode_inner(capture, depth + 1, out, heap)?;
             }
         }
     }
     Ok(())
 }
 
-fn value_payload(value: &Value) -> Result<(u8, Vec<u8>), SnapshotCodecError> {
-    // Scalar payloads keep the exact v1/v2 bytes. Composites use the
-    // payload-internal recursive encoding under `TAG_COMPOSITE` (v2 only).
-    match value {
-        Value::Bool(v) => Ok((TAG_BOOL, vec![u8::from(*v)])),
-        Value::I32(v) => Ok((TAG_I32, v.to_le_bytes().to_vec())),
-        Value::I64(v) => Ok((TAG_I64, v.to_le_bytes().to_vec())),
-        Value::F64(v) => Ok((TAG_F64, v.to_le_bytes().to_vec())),
-        Value::String(v) => Ok((TAG_UTF8, v.as_bytes().to_vec())),
-        Value::Bytes(v) => Ok((TAG_BYTES, v.clone())),
-        Value::Record { .. } | Value::Enum { .. } | Value::List(_) => {
-            let mut payload = Vec::new();
-            encode_inner(value, 0, &mut payload)?;
-            Ok((TAG_COMPOSITE, payload))
+fn append_payload(
+    value: &Value,
+    heap: &BTreeMap<u64, HeapObject>,
+    out: &mut Vec<u8>,
+) -> Result<u8, SnapshotCodecError> {
+    let tag = match value {
+        Value::Bool(v) => {
+            out.push(u8::from(*v));
+            TAG_BOOL
         }
-    }
+        Value::I32(v) => {
+            out.extend_from_slice(&v.to_le_bytes());
+            TAG_I32
+        }
+        Value::I64(v) => {
+            out.extend_from_slice(&v.to_le_bytes());
+            TAG_I64
+        }
+        Value::F64(v) => {
+            out.extend_from_slice(&v.to_le_bytes());
+            TAG_F64
+        }
+        Value::String(v) => {
+            out.extend_from_slice(v.as_bytes());
+            TAG_UTF8
+        }
+        Value::Bytes(v) => {
+            out.extend_from_slice(v);
+            TAG_BYTES
+        }
+        _ => {
+            encode_inner(value, 0, out, heap)?;
+            TAG_COMPOSITE
+        }
+    };
+    Ok(tag)
+}
+
+/// Append the payload to a caller-owned frame, returning the outer value tag.
+pub fn append_portable_value(value: &Value, out: &mut Vec<u8>) -> Result<u8, SnapshotCodecError> {
+    append_payload(value, &BTreeMap::new(), out)
 }
 
 fn decode_inner(
     tag: u8,
     reader: &mut Reader<'_>,
     depth: usize,
+    heap: &mut BTreeMap<u64, HeapObject>,
 ) -> Result<Value, SnapshotCodecError> {
     if depth > MAX_SNAPSHOT_VALUE_DEPTH {
         return Err(SnapshotCodecError::Limit("state value nesting depth"));
@@ -313,7 +397,7 @@ fn decode_inner(
             let mut fields = Vec::with_capacity(count);
             for _ in 0..count {
                 let field_tag = reader.u8()?;
-                fields.push(decode_inner(field_tag, reader, depth + 1)?);
+                fields.push(decode_inner(field_tag, reader, depth + 1, heap)?);
             }
             Ok(Value::Record { type_id, fields })
         }
@@ -324,7 +408,12 @@ fn decode_inner(
                 0 => None,
                 1 => {
                     let payload_tag = reader.u8()?;
-                    Some(Box::new(decode_inner(payload_tag, reader, depth + 1)?))
+                    Some(Box::new(decode_inner(
+                        payload_tag,
+                        reader,
+                        depth + 1,
+                        heap,
+                    )?))
                 }
                 _ => return Err(SnapshotCodecError::Invalid("enum payload tag")),
             };
@@ -345,9 +434,74 @@ fn decode_inner(
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
                 let item_tag = reader.u8()?;
-                items.push(decode_inner(item_tag, reader, depth + 1)?);
+                items.push(decode_inner(item_tag, reader, depth + 1, heap)?);
             }
             Ok(Value::List(items))
+        }
+        INNER_TAG_OPTIONAL => {
+            let payload = match reader.u8()? {
+                0 => None,
+                1 => {
+                    let payload_tag = reader.u8()?;
+                    Some(Box::new(decode_inner(
+                        payload_tag,
+                        reader,
+                        depth + 1,
+                        heap,
+                    )?))
+                }
+                _ => return Err(SnapshotCodecError::Invalid("optional payload tag")),
+            };
+            Ok(Value::Optional(payload))
+        }
+        INNER_TAG_OBJECT => {
+            let type_id = reader.u32()?;
+            let id = reader.u64()?;
+            let count = reader.u32()? as usize;
+            if id == 0 {
+                return Err(SnapshotCodecError::Invalid("heap object identity zero"));
+            }
+            if count > MAX_SNAPSHOT_COLLECTION_ITEMS {
+                return Err(SnapshotCodecError::Limit("state object field count"));
+            }
+            if count > reader.remaining() {
+                return Err(SnapshotCodecError::Invalid(
+                    "object field count exceeds payload",
+                ));
+            }
+            let mut fields = Vec::with_capacity(count);
+            for _ in 0..count {
+                let field_tag = reader.u8()?;
+                fields.push(decode_inner(field_tag, reader, depth + 1, heap)?);
+            }
+            // Aliasing: the first encoding of an identity wins; later
+            // repeats decode their fields (to stay in frame) but do
+            // not replace the adopted object.
+            if !heap.contains_key(&id) {
+                if heap.len() >= crate::MAX_HEAP_OBJECTS {
+                    return Err(SnapshotCodecError::Limit("snapshot heap object count"));
+                }
+                heap.insert(id, HeapObject { type_id, fields });
+            }
+            Ok(Value::Object { type_id, id })
+        }
+        INNER_TAG_CLOSURE => {
+            let function = nexa_bytecode::FunctionId(reader.u32()?);
+            let count = reader.u32()? as usize;
+            if count > crate::MAX_CLOSURE_CAPTURES {
+                return Err(SnapshotCodecError::Limit("closure capture count"));
+            }
+            if count > reader.remaining() {
+                return Err(SnapshotCodecError::Invalid(
+                    "closure capture count exceeds payload",
+                ));
+            }
+            let mut captures = Vec::with_capacity(count);
+            for _ in 0..count {
+                let capture_tag = reader.u8()?;
+                captures.push(decode_inner(capture_tag, reader, depth + 1, heap)?);
+            }
+            Ok(Value::Closure { function, captures })
         }
         other => Err(SnapshotCodecError::UnsupportedValueTag(other)),
     }
@@ -357,6 +511,7 @@ fn decode_value(
     tag: u8,
     payload: &[u8],
     allow_composite: bool,
+    heap: &mut BTreeMap<u64, HeapObject>,
 ) -> Result<Value, SnapshotCodecError> {
     match tag {
         TAG_BOOL => match payload {
@@ -397,10 +552,18 @@ fn decode_value(
             // Canonical composite payloads root at a composite node and
             // consume the payload exactly; scalar roots belong under
             // their scalar outer tags.
-            if !matches!(root_tag, INNER_TAG_RECORD | INNER_TAG_ENUM | INNER_TAG_LIST) {
+            if !matches!(
+                root_tag,
+                INNER_TAG_RECORD
+                    | INNER_TAG_ENUM
+                    | INNER_TAG_LIST
+                    | INNER_TAG_OPTIONAL
+                    | INNER_TAG_OBJECT
+                    | INNER_TAG_CLOSURE
+            ) {
                 return Err(SnapshotCodecError::Invalid("composite payload root tag"));
             }
-            let value = decode_inner(root_tag, &mut reader, 0)?;
+            let value = decode_inner(root_tag, &mut reader, 0, heap)?;
             if !reader.done() {
                 return Err(SnapshotCodecError::Invalid(
                     "composite payload trailing bytes",
@@ -410,6 +573,21 @@ fn decode_value(
         }
         other => Err(SnapshotCodecError::UnsupportedValueTag(other)),
     }
+}
+
+/// Encode one value with the generic portable TLV codec (scalar tags
+/// plus the composite extension), for FFI/native marshalling of typed
+/// plugin arguments, results, and failure payloads. Heap objects and
+/// closures cannot cross this boundary (no heap store is supplied).
+pub fn encode_portable_value(value: &Value) -> Result<(u8, Vec<u8>), SnapshotCodecError> {
+    let mut out = Vec::new();
+    let tag = append_portable_value(value, &mut out)?;
+    Ok((tag, out))
+}
+
+/// Decode one value encoded by [`encode_portable_value`].
+pub fn decode_portable_value(tag: u8, payload: &[u8]) -> Result<Value, SnapshotCodecError> {
+    decode_value(tag, payload, true, &mut BTreeMap::new())
 }
 
 /// Encode the current VM state as NXVS v2. Every entry must belong to a
@@ -425,7 +603,7 @@ pub fn encode_state_snapshot(
     if state.len() > MAX_PORTABLE_SNAPSHOT_SLOTS {
         return Err(SnapshotCodecError::Limit("snapshot slot count"));
     }
-    let mut out = Vec::with_capacity(SNAPSHOT_HEADER_BYTES);
+    let mut out = Vec::with_capacity(SNAPSHOT_HEADER_BYTES + state.len() * 61);
     out.extend_from_slice(b"NXVS");
     out.extend_from_slice(&SNAPSHOT_V2_MAJOR.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -446,10 +624,6 @@ pub fn encode_state_snapshot(
                 identity.state_declaration,
             ));
         };
-        let (tag, payload) = value_payload(value)?;
-        if payload.len() > MAX_STATE_VALUE_BYTES {
-            return Err(SnapshotCodecError::Limit("single state value bytes"));
-        }
         fn checked_len(current: usize, extra: usize) -> Result<(), SnapshotCodecError> {
             let next = current
                 .checked_add(extra)
@@ -482,12 +656,18 @@ pub fn encode_state_snapshot(
         checked_len(out.len(), 4 + identity.app.len())?;
         out.extend_from_slice(&(identity.app.len() as u32).to_le_bytes());
         out.extend_from_slice(identity.app.as_bytes());
-        checked_len(out.len(), 32 + 1 + 3 + 4 + payload.len())?;
+        checked_len(out.len(), 40)?;
         out.extend_from_slice(&fingerprint.0);
-        out.push(tag);
-        out.extend_from_slice(&[0; 3]);
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&payload);
+        let start = out.len();
+        out.extend_from_slice(&[0; 8]);
+        let tag = append_payload(value, state.heap_map(), &mut out)?;
+        let len = out.len() - start - 8;
+        if len > MAX_STATE_VALUE_BYTES {
+            return Err(SnapshotCodecError::Limit("single state value bytes"));
+        }
+        checked_len(out.len(), 0)?;
+        out[start] = tag;
+        out[start + 4..start + 8].copy_from_slice(&(len as u32).to_le_bytes());
     }
     if out.len() > MAX_SNAPSHOT_TOTAL_BYTES {
         return Err(SnapshotCodecError::Limit("snapshot total bytes"));
@@ -591,6 +771,9 @@ pub fn decode_state_snapshot(
     }
 
     let mut state = VmState::new();
+    // ABI 10 heap objects decoded from records adopt into the restored
+    // store after the loop (identities preserved for aliasing).
+    let mut decoded_heap: BTreeMap<u64, HeapObject> = BTreeMap::new();
     let mut fingerprints = BTreeMap::new();
     let mut previous_v1: Option<nexa_bytecode::StateId> = None;
     let mut previous_v2: Option<StateIdentity> = None;
@@ -607,7 +790,7 @@ pub fn decode_state_snapshot(
             if payload_length > MAX_STATE_VALUE_BYTES {
                 return Err(SnapshotCodecError::Limit("single state value bytes"));
             }
-            let value = decode_value(tag, reader.take(payload_length)?, false)?;
+            let value = decode_value(tag, reader.take(payload_length)?, false, &mut decoded_heap)?;
             if previous_v1.is_some_and(|prev| prev >= state_declaration) {
                 return Err(SnapshotCodecError::RecordsOutOfOrder);
             }
@@ -644,7 +827,7 @@ pub fn decode_state_snapshot(
             if payload_length > MAX_STATE_VALUE_BYTES {
                 return Err(SnapshotCodecError::Limit("single state value bytes"));
             }
-            let value = decode_value(tag, reader.take(payload_length)?, true)?;
+            let value = decode_value(tag, reader.take(payload_length)?, true, &mut decoded_heap)?;
             let identity = StateIdentity {
                 app,
                 declaration_owner,
@@ -673,6 +856,9 @@ pub fn decode_state_snapshot(
     if !reader.done() {
         return Err(SnapshotCodecError::Invalid("trailing bytes"));
     }
+    for (id, object) in decoded_heap {
+        state.heap_adopt(id, object);
+    }
     Ok(DecodedStateSnapshot {
         generation,
         state_revision,
@@ -684,7 +870,11 @@ pub fn decode_state_snapshot(
 /// Mirrors the failure conditions of [`value_to_portable_inner`] (nesting
 /// depth and record field count) without converting, so the reconcile fast
 /// path can prove the portable round-trip would have succeeded.
-fn portable_conversion_within_limits(value: &Value, depth: usize) -> bool {
+fn portable_conversion_within_limits(
+    value: &Value,
+    depth: usize,
+    heap: &BTreeMap<u64, HeapObject>,
+) -> bool {
     if depth > MAX_SNAPSHOT_VALUE_DEPTH {
         return false;
     }
@@ -693,14 +883,27 @@ fn portable_conversion_within_limits(value: &Value, depth: usize) -> bool {
             u32::try_from(fields.len()).is_ok()
                 && fields
                     .iter()
-                    .all(|field| portable_conversion_within_limits(field, depth + 1))
+                    .all(|field| portable_conversion_within_limits(field, depth + 1, heap))
         }
         Value::Enum { payload, .. } => payload
             .as_ref()
-            .is_none_or(|payload| portable_conversion_within_limits(payload, depth + 1)),
+            .is_none_or(|payload| portable_conversion_within_limits(payload, depth + 1, heap)),
         Value::List(items) => items
             .iter()
-            .all(|item| portable_conversion_within_limits(item, depth + 1)),
+            .all(|item| portable_conversion_within_limits(item, depth + 1, heap)),
+        Value::Optional(inner) => inner
+            .as_ref()
+            .is_none_or(|inner| portable_conversion_within_limits(inner, depth + 1, heap)),
+        Value::Object { id, .. } => heap.get(id).is_some_and(|object| {
+            u32::try_from(object.fields.len()).is_ok()
+                && object
+                    .fields
+                    .iter()
+                    .all(|field| portable_conversion_within_limits(field, depth + 1, heap))
+        }),
+        // Closures have no portable representation; the round-trip
+        // would fail, so the fast path must not claim identity.
+        Value::Closure { .. } => false,
         _ => true,
     }
 }
@@ -708,6 +911,7 @@ fn portable_conversion_within_limits(value: &Value, depth: usize) -> bool {
 fn value_to_portable_inner(
     value: &Value,
     depth: usize,
+    heap: &BTreeMap<u64, HeapObject>,
 ) -> Result<PortableStateValue, SnapshotCodecError> {
     // `PortableStateValue` identifies record/enum types by the slot's type
     // fingerprint plus declaration-order field/variant indexes, not by the
@@ -734,7 +938,7 @@ fn value_to_portable_inner(
                     .map_err(|_| SnapshotCodecError::Limit("state record field count"))?;
                 portable.push(PortableStateField {
                     field_id,
-                    value: value_to_portable_inner(field, depth + 1)?,
+                    value: value_to_portable_inner(field, depth + 1, heap)?,
                 });
             }
             Ok(PortableStateValue::Record(portable))
@@ -743,30 +947,64 @@ fn value_to_portable_inner(
             variant, payload, ..
         } => Ok(PortableStateValue::Enum {
             variant_id: *variant,
-            payload: portable_payload(payload, depth)?,
+            payload: portable_payload(payload, depth, heap)?,
         }),
         Value::List(items) => {
             let mut portable = Vec::with_capacity(items.len());
             for item in items {
-                portable.push(value_to_portable_inner(item, depth + 1)?);
+                portable.push(value_to_portable_inner(item, depth + 1, heap)?);
             }
             Ok(PortableStateValue::List(portable))
         }
+        Value::Optional(inner) => Ok(PortableStateValue::Optional(match inner {
+            None => None,
+            Some(inner) => Some(Box::new(value_to_portable_inner(inner, depth + 1, heap)?)),
+        })),
+        Value::Object { type_id, id } => {
+            let object = heap
+                .get(id)
+                .ok_or(SnapshotCodecError::UnsupportedPortableValue)?;
+            let mut fields = Vec::with_capacity(object.fields.len());
+            for (index, field) in object.fields.iter().enumerate() {
+                let field_id = u32::try_from(index)
+                    .map_err(|_| SnapshotCodecError::Limit("state object field count"))?;
+                fields.push(PortableStateField {
+                    field_id,
+                    value: value_to_portable_inner(field, depth + 1, heap)?,
+                });
+            }
+            Ok(PortableStateValue::HeapObject {
+                type_id: *type_id,
+                id: *id,
+                fields,
+            })
+        }
+        // Closures deliberately have no portable snapshot form (they
+        // capture host-program functions); NXVS carries them instead.
+        Value::Closure { .. } => Err(SnapshotCodecError::UnsupportedPortableValue),
     }
 }
 
 fn portable_payload(
     payload: &Option<Box<Value>>,
     depth: usize,
+    heap: &BTreeMap<u64, HeapObject>,
 ) -> Result<Option<Box<PortableStateValue>>, SnapshotCodecError> {
     match payload {
         None => Ok(None),
-        Some(payload) => Ok(Some(Box::new(value_to_portable_inner(payload, depth + 1)?))),
+        Some(payload) => Ok(Some(Box::new(value_to_portable_inner(
+            payload,
+            depth + 1,
+            heap,
+        )?))),
     }
 }
 
-fn value_to_portable(value: &Value) -> Result<PortableStateValue, SnapshotCodecError> {
-    value_to_portable_inner(value, 0)
+fn value_to_portable(
+    value: &Value,
+    heap: &BTreeMap<u64, HeapObject>,
+) -> Result<PortableStateValue, SnapshotCodecError> {
+    value_to_portable_inner(value, 0, heap)
 }
 
 fn check_scalar_expected(
@@ -786,13 +1024,82 @@ fn value_from_portable_typed(
     expected: Option<&RegisterType>,
     types: &std::collections::BTreeMap<u32, TypeKind>,
     depth: usize,
+    heap: &mut BTreeMap<u64, HeapObject>,
 ) -> Result<Value, SnapshotCodecError> {
     if depth > MAX_SNAPSHOT_VALUE_DEPTH {
         return Err(SnapshotCodecError::Limit("state value nesting depth"));
     }
     match value {
-        // The VM has no Null/Optional value representation.
-        PortableStateValue::Null => Err(SnapshotCodecError::UnsupportedPortableValue),
+        // Legacy nulls restore only as nil optionals; bare nulls have
+        // no VM representation and fail closed as before.
+        PortableStateValue::Null => match expected {
+            Some(RegisterType::Optional(_)) => Ok(Value::Optional(None)),
+            _ => Err(SnapshotCodecError::UnsupportedPortableValue),
+        },
+        PortableStateValue::Optional(payload) => {
+            let inner_expected: Option<RegisterType> = match expected {
+                Some(RegisterType::Optional(inner)) => Some((**inner).clone()),
+                Some(_) => {
+                    return Err(SnapshotCodecError::Invalid("portable value type mismatch"));
+                }
+                None => None,
+            };
+            match payload {
+                None => Ok(Value::Optional(None)),
+                Some(payload) => Ok(Value::Optional(Some(Box::new(value_from_portable_typed(
+                    payload,
+                    inner_expected.as_ref(),
+                    types,
+                    depth + 1,
+                    heap,
+                )?)))),
+            }
+        }
+        PortableStateValue::HeapObject { id, fields, .. } => {
+            // The receiving program's class descriptor (from the slot's
+            // expected type) is authoritative for the handle's type_id;
+            // the encoding program's id is not trusted across programs.
+            let Some(RegisterType::Object(type_id)) = expected else {
+                return match expected {
+                    Some(RegisterType::Optional(_)) => {
+                        Err(SnapshotCodecError::UnsupportedPortableValue)
+                    }
+                    Some(_) => Err(SnapshotCodecError::Invalid("portable value type mismatch")),
+                    None => Err(SnapshotCodecError::UnsupportedPortableValue),
+                };
+            };
+            if *id == 0 {
+                return Err(SnapshotCodecError::Invalid("heap object identity zero"));
+            }
+            let Some(TypeKind::Class(declared)) = types.get(type_id) else {
+                return Err(SnapshotCodecError::UnsupportedPortableValue);
+            };
+            if fields.len() != declared.len() {
+                return Err(SnapshotCodecError::Invalid("object field count mismatch"));
+            }
+            let mut converted = Vec::with_capacity(fields.len());
+            for (field, declared_field) in fields.iter().zip(declared.iter()) {
+                let field_expected =
+                    crate::descriptor_register_type(declared_field.type_id, types, 0)
+                        .ok_or(SnapshotCodecError::UnsupportedPortableValue)?;
+                converted.push(value_from_portable_typed(
+                    &field.value,
+                    Some(&field_expected),
+                    types,
+                    depth + 1,
+                    heap,
+                )?);
+            }
+            // Aliasing: first adoption of an identity wins.
+            heap.entry(*id).or_insert(HeapObject {
+                type_id: *type_id,
+                fields: converted,
+            });
+            Ok(Value::Object {
+                type_id: *type_id,
+                id: *id,
+            })
+        }
         PortableStateValue::Bool(v) => {
             check_scalar_expected(expected, RegisterType::Bool)?;
             Ok(Value::Bool(*v))
@@ -835,6 +1142,7 @@ fn value_from_portable_typed(
                     element_expected,
                     types,
                     depth + 1,
+                    heap,
                 )?);
             }
             Ok(Value::List(converted))
@@ -868,6 +1176,7 @@ fn value_from_portable_typed(
                     Some(&field_expected),
                     types,
                     depth + 1,
+                    heap,
                 )?);
             }
             Ok(Value::Record {
@@ -904,6 +1213,7 @@ fn value_from_portable_typed(
                         Some(&payload_expected),
                         types,
                         depth + 1,
+                        heap,
                     )?))
                 }
                 _ => return Err(SnapshotCodecError::Invalid("enum payload mismatch")),
@@ -933,7 +1243,7 @@ impl VerifiedProgram {
             entries.push(StateSnapshotEntry {
                 identity: identity.clone(),
                 type_fingerprint: fingerprint,
-                value: value_to_portable(value)?,
+                value: value_to_portable(value, state.heap_map())?,
             });
         }
         Ok(PortableStateSnapshot::new(entries)?)
@@ -944,18 +1254,25 @@ impl VerifiedProgram {
     /// this program's descriptors for the slot's declared type (the
     /// portable form carries declaration-order field/variant indexes,
     /// not program-local descriptor IDs). Composite entries whose slot
-    /// type is unknown to this program, and `Null`/optional values (the
-    /// VM has no representation for them), fail closed with
-    /// `UnsupportedPortableValue`.
+    /// type is unknown to this program, and bare `Null` values outside
+    /// optional slots, fail closed with `UnsupportedPortableValue`.
+    /// ABI 10 optional and heap-object values convert type-awarely;
+    /// heap objects adopt into the restored store under their encoded
+    /// identities so snapshot aliases stay aliases.
     pub fn state_from_portable(
         &self,
         snapshot: &PortableStateSnapshot,
     ) -> Result<VmState, SnapshotCodecError> {
         let mut state = VmState::new();
+        let mut heap: BTreeMap<u64, HeapObject> = BTreeMap::new();
         for entry in snapshot.entries() {
             let expected = self.state_types.get(&entry.identity.state_declaration);
-            let value = value_from_portable_typed(&entry.value, expected, &self.types, 0)?;
+            let value =
+                value_from_portable_typed(&entry.value, expected, &self.types, 0, &mut heap)?;
             state.set(entry.identity, value);
+        }
+        for (id, object) in heap {
+            state.heap_adopt(id, object);
         }
         Ok(state)
     }
@@ -987,9 +1304,14 @@ impl VerifiedProgram {
             && self.types == previous.types
             && active
                 .iter()
-                .all(|(_, value)| portable_conversion_within_limits(value, 0))
+                .all(|(_, value)| portable_conversion_within_limits(value, 0, active.heap_map()))
         {
             let mut state = VmState::new();
+            // ABI 10: carry the heap across identity-guarded forks and
+            // reclaim whatever the transferred roots no longer reach.
+            for (id, object) in active.heap_map().iter() {
+                state.heap_adopt(*id, object.clone());
+            }
             for identity in self.state_identities.values() {
                 match active.get(identity) {
                     Some(value) => state.set(identity.clone(), value.clone()),
@@ -1011,6 +1333,7 @@ impl VerifiedProgram {
                     state.set(identity.clone(), value.clone());
                 }
             }
+            state.collect_garbage();
             return Ok(state);
         }
         let active_snapshot = previous.portable_snapshot(active)?;
@@ -1064,7 +1387,7 @@ impl VerifiedProgram {
             entries.push(StateSnapshotEntry {
                 identity: identity.clone(),
                 type_fingerprint: *fingerprint,
-                value: value_to_portable(value)?,
+                value: value_to_portable(value, decoded.state.heap_map())?,
             });
         }
         let source = PortableStateSnapshot::new(entries)?;
@@ -1106,7 +1429,9 @@ impl VerifiedProgram {
         for (identity, fingerprint) in self.state_schema_identities() {
             declared_fingerprints.insert(identity.state_declaration, fingerprint);
             let initializer = match self.initializers().get(identity) {
-                Some(value) => Some(value_to_portable(value)?),
+                // Declared initializers come from section-2 constants,
+                // which cannot reference heap objects.
+                Some(value) => Some(value_to_portable(value, &BTreeMap::new())?),
                 None => None,
             };
             schema.push(StateSchemaEntry {
@@ -2024,5 +2349,190 @@ mod tests {
                 | Err(SnapshotCodecError::Limit("state value nesting depth"))
                 | Err(SnapshotCodecError::Reconciliation(_))
         ));
+    }
+
+    fn abi10_snapshot_program() -> PortableProgram {
+        PortableProgram {
+            manifest: Manifest {
+                app_identity: "snapshot.test".into(),
+                minimum_runtime_abi: 10,
+                semantic_contract_version: 1,
+                section_digests: vec![],
+            },
+            types_and_constants: TypesAndConstants {
+                types: vec![
+                    TypeDescriptor {
+                        id: 3,
+                        kind: nexa_program::TypeKind::I32,
+                    },
+                    TypeDescriptor {
+                        id: 6,
+                        kind: nexa_program::TypeKind::Class(vec![TypeField {
+                            name: "n".into(),
+                            type_id: 3,
+                        }]),
+                    },
+                    TypeDescriptor {
+                        id: 7,
+                        kind: nexa_program::TypeKind::Optional(3),
+                    },
+                ],
+                constants: vec![],
+            },
+            state_schema: StateSchema {
+                slots: vec![
+                    StateSlot {
+                        id: StateId(5),
+                        declaration_owner: 1,
+                        type_fingerprint: [1; 32],
+                        initializer_constant: None,
+                        dependencies: vec![],
+                    },
+                    StateSlot {
+                        id: StateId(6),
+                        declaration_owner: 1,
+                        type_fingerprint: [2; 32],
+                        initializer_constant: None,
+                        dependencies: vec![],
+                    },
+                    StateSlot {
+                        id: StateId(7),
+                        declaration_owner: 1,
+                        type_fingerprint: [2; 32],
+                        initializer_constant: None,
+                        dependencies: vec![],
+                    },
+                ],
+                bindings: vec![],
+            },
+            templates: vec![],
+            // Loads bind the slots' register types for the verifier's
+            // state-type table (portable restore is type-aware).
+            functions: vec![FunctionBody {
+                id: nexa_bytecode::FunctionId(1),
+                registers: vec![
+                    RegisterType::Object(6),
+                    RegisterType::Optional(Box::new(RegisterType::I32)),
+                    RegisterType::Object(6),
+                ],
+                instructions: vec![
+                    Instruction::LoadState {
+                        dst: Register(0),
+                        state: StateId(6),
+                    },
+                    Instruction::LoadState {
+                        dst: Register(1),
+                        state: StateId(5),
+                    },
+                    Instruction::LoadState {
+                        dst: Register(2),
+                        state: StateId(7),
+                    },
+                    Instruction::Return { value: None },
+                ],
+            }],
+            capabilities: vec![],
+            resources: vec![],
+            source_map: None,
+            extensions: vec![],
+        }
+    }
+
+    #[test]
+    fn abi10_optional_and_heap_state_snapshot_round_trip() {
+        let vm = VerifiedProgram::verify(abi10_snapshot_program(), crate::VmLimits::default())
+            .expect("ABI 10 snapshot program verifies");
+        let optional_id = vm.state_identity(StateId(5)).expect("optional slot");
+        let object_id = vm.state_identity(StateId(6)).expect("object slot");
+        let alias_id = vm.state_identity(StateId(7)).expect("alias slot");
+
+        let mut state = VmState::new();
+        state.set(
+            optional_id.clone(),
+            Value::Optional(Some(Box::new(Value::I32(41)))),
+        );
+        state.set(object_id.clone(), Value::Object { type_id: 6, id: 9 });
+        state.set(alias_id.clone(), Value::Object { type_id: 6, id: 9 });
+        assert!(state.heap_adopt(
+            9,
+            HeapObject {
+                type_id: 6,
+                fields: vec![Value::I32(1)],
+            }
+        ));
+
+        // NXVS v2 round-trip: optional payload, heap identity, and
+        // aliasing all survive; the object adopts once.
+        let bytes = encode_state_snapshot(&state, &vm, 7, 3).expect("encode ABI 10 state");
+        let decoded = decode_state_snapshot(&bytes, "snapshot.test").expect("decode NXVS");
+        assert_eq!(
+            decoded.state.get(optional_id),
+            Some(&Value::Optional(Some(Box::new(Value::I32(41)))))
+        );
+        assert_eq!(
+            decoded.state.get(object_id),
+            Some(&Value::Object { type_id: 6, id: 9 })
+        );
+        assert_eq!(
+            decoded.state.get(object_id),
+            decoded.state.get(alias_id),
+            "both slots still alias one heap identity after restore"
+        );
+        assert_eq!(decoded.state.heap_len(), 1);
+        assert_eq!(
+            decoded
+                .state
+                .heap_object(9)
+                .map(|object| object.fields.clone()),
+            Some(vec![Value::I32(1)])
+        );
+
+        // Nil optionals stay nil (distinct from a missing slot).
+        state.set(optional_id.clone(), Value::Optional(None));
+        let bytes = encode_state_snapshot(&state, &vm, 7, 4).expect("encode nil optional");
+        let decoded = decode_state_snapshot(&bytes, "snapshot.test").expect("decode nil");
+        assert_eq!(decoded.state.get(optional_id), Some(&Value::Optional(None)));
+
+        // Portable (NXAH-style) round-trip carries the same values.
+        state.set(
+            optional_id.clone(),
+            Value::Optional(Some(Box::new(Value::I32(41)))),
+        );
+        let snapshot = vm.portable_snapshot(&state).expect("portable snapshot");
+        let restored = vm.state_from_portable(&snapshot).expect("restore portable");
+        assert_eq!(
+            restored.get(optional_id),
+            Some(&Value::Optional(Some(Box::new(Value::I32(41)))))
+        );
+        assert_eq!(restored.get(object_id), restored.get(alias_id));
+        assert_eq!(restored.heap_len(), 1);
+        assert_eq!(
+            restored.heap_object(9).map(|object| object.fields.clone()),
+            Some(vec![Value::I32(1)])
+        );
+    }
+
+    #[test]
+    fn abi10_deep_optionals_fail_closed_at_snapshot_depth_cap() {
+        let vm = VerifiedProgram::verify(abi10_snapshot_program(), crate::VmLimits::default())
+            .expect("ABI 10 snapshot program verifies");
+        let optional_id = vm
+            .state_identity(StateId(5))
+            .expect("optional slot")
+            .clone();
+        // 70 nested optionals exceed MAX_SNAPSHOT_VALUE_DEPTH (64):
+        // encoding must fail closed, never truncate.
+        let mut deep = Value::I32(1);
+        for _ in 0..70 {
+            deep = Value::Optional(Some(Box::new(deep)));
+        }
+        let mut state = VmState::new();
+        state.set(optional_id, deep);
+        assert_eq!(
+            encode_state_snapshot(&state, &vm, 1, 1),
+            Err(SnapshotCodecError::Limit("state value nesting depth"))
+        );
+        // The portable projection enforces the same bound.
+        assert!(vm.portable_snapshot(&state).is_err());
     }
 }

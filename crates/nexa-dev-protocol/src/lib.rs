@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 mod program_frame;
-pub use program_frame::{decode_program_frame, encode_program_frame};
+pub use program_frame::{decode_program_frame, encode_program_frame, encode_validated_baseline};
 
 pub const PROTOCOL_VERSION: u16 = 18;
 

@@ -1,0 +1,25 @@
+class Counter(val count: Int32) {
+    fn current() -> Int32 { return count }
+}
+
+app ReturnDemo {
+    state selected: String = "idle"
+    state counter: Counter? = null
+    screen Home {
+        onAppear async {
+            let picked = await Navigation.pushForResult(Picker)
+            selected = picked ?? "cancelled"
+        }
+        Text(selected)
+    }
+    screen Picker -> String {
+        Column {
+            Button("Pick") {
+                counter = Counter(7)
+                Navigation.back(result: "Alice")
+            }
+            Button("Cancel") { Navigation.back() }
+        }
+    }
+    NavigationStack(root: Home)
+}

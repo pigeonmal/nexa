@@ -76,6 +76,8 @@ final class NexaPortableRuntime {
         generation next: UInt64,
         revision nextRevision: UInt64 = 0
     ) -> NexaPortableBuiltInLoadResult {
+        let navigation = nexa_runtime_enable_navigation_v1(handle)
+        guard navigation == NEXA_FFI_OK else { return .registrationFailed(navigation) }
         let registrationStatus = defineCapability(.timeSleep)
         guard registrationStatus == NEXA_FFI_OK else {
             return .registrationFailed(registrationStatus)
@@ -156,6 +158,52 @@ final class NexaPortableRuntime {
 
     /// Grants one typed native capability before the program is loaded. The
     /// Rust runtime copies the stable ID and argument tags during this call.
+    func defineTypedCapability(id: UInt32, stableID: String, abi: UInt32, arguments: [NexaRegisterType],
+                               result: NexaRegisterType?, flags: UInt8) -> NexaFfiStatus {
+        var args: [UInt8] = [], output: [UInt8] = []
+        guard arguments.count <= 256, stableID.utf8.count <= 128 else { return NEXA_FFI_INVALID_COUNT }
+        for arg in arguments { arg.encode(to: &args) }
+        result?.encode(to: &output)
+        guard args.count <= 1024, output.count <= 256 else { return NEXA_FFI_INVALID_COUNT }
+        return Array(stableID.utf8).withUnsafeBufferPointer { name in
+            args.withUnsafeBufferPointer { input in
+                output.withUnsafeBufferPointer { result in
+                    nexa_runtime_define_capability_typed_v1(handle, id, name.baseAddress, UInt32(name.count), abi,
+                        input.baseAddress, UInt32(input.count), result.baseAddress, UInt32(result.count), flags)
+                }
+            }
+        }
+    }
+
+    func pollNavigation() -> (NexaFfiStatus, NexaNavigationEvent?) {
+        var required: UInt32 = 0
+        let first = nexa_runtime_poll_navigation_event_v1(handle, nil, 0, &required)
+        guard first == NEXA_FFI_BUFFER_TOO_SMALL else { return (first, nil) }
+        guard required > 32, required <= nexaPortableAsyncMaximumPayloadBytes + 160 else { return (NEXA_FFI_INVALID_COUNT, nil) }
+        var bytes = [UInt8](repeating: 0, count: Int(required))
+        let status = bytes.withUnsafeMutableBufferPointer {
+            nexa_runtime_poll_navigation_event_v1(handle, $0.baseAddress, UInt32($0.count), &required)
+        }
+        guard status == NEXA_FFI_OK else { return (status, nil) }
+        guard let event = NexaNavigationEvent.decode(bytes) else { return (NEXA_FFI_INVALID_VALUE, nil) }
+        return (status, event)
+    }
+
+    func resumeGeneric(_ token: NexaPortableAsyncEffectToken, _ completion: NexaGenericCompletion) -> (NexaFfiStatus, Bool) {
+        let (kind, value) = completion.wire
+        guard value.bytes.count <= nexaPortableAsyncMaximumPayloadBytes else { return (NEXA_FFI_INVALID_COUNT, false) }
+        var native = NexaEffectTokenV1(runtime_instance: token.runtimeInstance, generation: token.generation,
+                                      task_id: token.taskID, request_id: token.requestID)
+        var done: UInt8 = 0
+        let status = value.bytes.withUnsafeBufferPointer { bytes in
+            nexa_runtime_resume_async_generic_v1(handle, &native, kind,
+                kind == 0 ? value.tag : 0, kind == 0 ? bytes.baseAddress : nil, kind == 0 ? UInt32(bytes.count) : 0,
+                kind >= 2 ? value.tag : 0, kind >= 2 ? bytes.baseAddress : nil, kind >= 2 ? UInt32(bytes.count) : 0, &done)
+        }
+        if status == NEXA_FFI_OK { stateRevision += 1 }
+        return (status, done == 1)
+    }
+
     func defineCapability(_ grant: NexaPortableCapabilityGrant) -> NexaFfiStatus {
         let stableBytes = Array(grant.stableID.utf8)
         let argumentTags = grant.argumentTypes.map(\.rawValue)
@@ -357,6 +405,21 @@ final class NexaPortableRuntime {
     /// Copies the exact verified program and VM values from one generation and
     /// state revision. If another caller changes either token between the size
     /// and copy calls, the operation retries from a fresh info record.
+    func stateSnapshot() -> NexaPortableStateSnapshot? {
+        var info = NexaRuntimeSnapshotInfo()
+        guard nexa_runtime_program_snapshot_info_v1(handle, &info) == NEXA_FFI_OK,
+              info.generation == generation, info.state_length <= 16 * 1024 * 1024 else { return nil }
+        var data = Data(count: Int(info.state_length))
+        let status = data.withUnsafeMutableBytes {
+            nexa_runtime_copy_state_snapshot_v1(handle, generation, info.state_revision,
+                $0.baseAddress?.assumingMemoryBound(to: UInt8.self), info.state_length)
+        }
+        guard status == NEXA_FFI_OK, let snapshot = NexaPortableStateSnapshot.decode(data),
+              snapshot.generation == generation, snapshot.stateRevision == info.state_revision else { return nil }
+        stateRevision = snapshot.stateRevision
+        return snapshot
+    }
+
     func snapshot() -> (NexaFfiStatus, NexaPortableRuntimeSnapshot?) {
         var lastRetryStatus = NEXA_FFI_BUFFER_TOO_SMALL
         for _ in 0..<4 {

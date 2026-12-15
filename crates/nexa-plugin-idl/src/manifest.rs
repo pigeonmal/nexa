@@ -8,11 +8,20 @@ use std::{fs, path::Path};
 
 pub const MANIFEST_SCHEMA_VERSION: u16 = 2;
 
+/// Default capability ABI version for plugins that declare no `abi`.
+pub const DEFAULT_PLUGIN_ABI: u16 = 1;
+/// Highest capability ABI version this toolchain mints/grants.
+pub const MAX_PLUGIN_ABI: u16 = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
     pub schema: u16,
     pub id: String,
     pub version: String,
+    /// Optional capability ABI version (`abi:`). Absent means
+    /// [`DEFAULT_PLUGIN_ABI`]; schema stays parse-compatible because the
+    /// field is optional and old manifests simply omit it.
+    pub abi: Option<u16>,
     pub nexa: Option<String>,
     pub native: Option<String>,
     pub ios: PlatformManifest,
@@ -138,12 +147,21 @@ pub struct SwiftPackage {
     pub extension_products: Vec<String>,
 }
 
+impl PluginManifest {
+    /// Capability ABI version to mint `plugin.*` descriptors with:
+    /// the declared `abi` when present, otherwise 1.
+    pub fn capability_abi(&self) -> u32 {
+        u32::from(self.abi.unwrap_or(DEFAULT_PLUGIN_ABI))
+    }
+}
+
 impl Default for PluginManifest {
     fn default() -> Self {
         Self {
             schema: MANIFEST_SCHEMA_VERSION,
             id: String::new(),
             version: String::new(),
+            abi: None,
             nexa: None,
             native: None,
             ios: PlatformManifest::default(),
@@ -354,6 +372,7 @@ impl Parser {
             }
             match Some(field).as_deref() {
                 Some("schema") => manifest.schema = self.parse_u16_field("schema")?,
+                Some("abi") => manifest.abi = Some(self.parse_u16_field("abi")?),
                 Some("id") => manifest.id = self.parse_string_field("id")?,
                 Some("version") => manifest.version = self.parse_string_field("version")?,
                 Some("nexa") => manifest.nexa = Some(self.parse_string_field("nexa")?),
@@ -851,6 +870,13 @@ impl Parser {
     }
 
     fn validate(&self, manifest: &PluginManifest) -> Result<(), String> {
+        if let Some(abi) = manifest.abi
+            && !(DEFAULT_PLUGIN_ABI..=MAX_PLUGIN_ABI).contains(&abi)
+        {
+            return Err(format!(
+                "unsupported plugin capability ABI {abi}; expected {DEFAULT_PLUGIN_ABI}..={MAX_PLUGIN_ABI}"
+            ));
+        }
         if manifest.schema != MANIFEST_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported plugin manifest schema {}; expected {}",
@@ -1542,6 +1568,29 @@ fn validate_android_application_metadata(values: &[(String, String)]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abi_defaults_to_one_and_parses_when_declared() {
+        let absent = parse(
+            r#"plugin { schema: 2 id: "dev.nexa.a" version: "1.0.0" sources { native: "native.nxid" } }"#,
+        )
+        .expect("absent abi parses");
+        assert_eq!(absent.abi, None);
+        assert_eq!(absent.capability_abi(), 1);
+        let present = parse(
+            r#"plugin { schema: 2 abi: 3 id: "dev.nexa.a" version: "1.0.0" sources { native: "native.nxid" } }"#,
+        )
+        .expect("declared abi parses");
+        assert_eq!(present.abi, Some(3));
+        assert_eq!(present.capability_abi(), 3);
+        for bad in [0u16, MAX_PLUGIN_ABI + 1] {
+            let err = parse(&format!(
+                r#"plugin {{ schema: 2 abi: {bad} id: "dev.nexa.a" version: "1.0.0" sources {{ native: "native.nxid" }} }}"#
+            ))
+            .expect_err("out-of-bounds abi rejected");
+            assert!(err.contains("capability ABI"), "{err}");
+        }
+    }
 
     #[test]
     fn parses_native_manifest() {

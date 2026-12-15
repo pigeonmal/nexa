@@ -56,20 +56,62 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 
+/** Register before mounting. Arity distinguishes a trailing I64 property from a ComponentRef. */
+internal object NexaPortableAdapters {
+    data class Input(val arguments: List<NexaPortableValue>, val componentRef: Long?, val invoke: (Int) -> Unit)
+    data class Factory(val argumentCount: Int, val render: @Composable (Input) -> Unit)
+    private val factories = java.util.concurrent.ConcurrentHashMap<String, Factory>()
+
+    fun register(id: String, factory: Factory?) {
+        if (factory == null) factories.remove(id) else factories[id] = factory
+    }
+
+    fun resolve(fields: List<NexaPortableStyleFieldValue>, value: (NexaPortableValueSource) -> NexaPortableValue?,
+                dispatch: (UInt) -> Unit): Pair<Factory, Input>? {
+        val first = fields.firstOrNull() ?: return null
+        if (first.field != 200) return null
+        val id = (value(first.source) as? NexaPortableValue.StringValue)?.value ?: return null
+        val factory = factories[id] ?: return null
+        val args = ArrayList<NexaPortableValue>()
+        val handlers = ArrayList<UInt>()
+        for (index in 1 until fields.size) {
+            val field = fields[index]
+            val arg = value(field.source) ?: return null
+            if (field.field < 210) {
+                val raw = (arg as? NexaPortableValue.LongValue)?.value ?: return null
+                if (field.field != 201 + handlers.size || raw !in 0..UInt.MAX_VALUE.toLong()) return null
+                handlers.add(raw.toUInt())
+            } else {
+                if (field.field != 210 + args.size) return null
+                args.add(arg)
+            }
+        }
+        val token = if (args.size > factory.argumentCount) {
+            (args.removeLastOrNull() as? NexaPortableValue.LongValue)?.value?.takeIf { it != 0L } ?: return null
+        } else null
+        if (args.size != factory.argumentCount) return null
+        return factory to Input(args, token) { index -> handlers.getOrNull(index)?.let(dispatch) }
+    }
+}
+
 /** Renders portable templates through native Compose controls and layouts. */
 @Composable
 internal fun NexaPortableNodeHost(
     node: NexaPortableNode,
     bindings: NexaPortableBindingState,
-    dispatch: (UInt, ULong, ULong) -> Unit,
+    // Function id, mounted instance, cancellation scope, and hidden
+    // row arguments (ABI 9: [item, index] / [item, index, section]
+    // inside collection rows, empty elsewhere).
+    dispatch: (UInt, ULong, ULong, List<NexaPortableValue>) -> Unit,
     navigate: (Long) -> Unit,
     rowIndex: Int? = null,
     sectionIndex: Int? = null,
+    rowContext: NexaPortableRowContext? = null,
 ) {
     val contentCatalogs = LocalNexaPortableContentCatalogs.current
     when (node) {
         is NexaPortableNode.TextNode -> {
-            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex)
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs)
             val textStyle = style?.toPortableTextStyle(contentCatalogs)
             val maxLines = style?.lineLimit?.takeIf { it > 0 } ?: Int.MAX_VALUE
             val modifier = Modifier.applyPortableStyle(style, contentCatalogs)
@@ -92,7 +134,7 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.ColumnNode -> {
-            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex)
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs)
             NexaPortableNativePrimitives.column(
                 node.style.gapValue(bindings, rowIndex, node.spacing, sectionIndex),
                 modifier = Modifier.applyPortableStyle(style, contentCatalogs),
@@ -101,13 +143,13 @@ internal fun NexaPortableNodeHost(
             ) {
                 node.children.forEach { child ->
                     key(child.id) {
-                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex, sectionIndex)
+                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex, sectionIndex, rowContext)
                     }
                 }
             }
         }
         is NexaPortableNode.RowNode -> {
-            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex)
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs)
             NexaPortableNativePrimitives.row(
                 node.style.gapValue(bindings, rowIndex, node.spacing, sectionIndex),
                 modifier = Modifier.applyPortableStyle(style, contentCatalogs),
@@ -116,19 +158,26 @@ internal fun NexaPortableNodeHost(
             ) {
                 node.children.forEach { child ->
                     key(child.id) {
-                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex, sectionIndex)
+                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex, sectionIndex, rowContext)
                     }
                 }
             }
         }
         is NexaPortableNode.StackNode -> {
-            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex)
+            val adapter = NexaPortableAdapters.resolve(node.style?.dynamicFields.orEmpty(),
+                { portableValueForSource(it, bindings, rowIndex, sectionIndex) },
+                { dispatch(it, 0uL, node.id.toULong(), emptyList()) })
+            if (adapter != null) {
+                key(adapter.first) { adapter.first.render(adapter.second) }
+                return
+            }
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs)
             NexaPortableNativePrimitives.stack(
                 modifier = Modifier.applyPortableStyle(style, contentCatalogs),
             ) {
                 node.children.forEach { child ->
                     key(child.id) {
-                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex, sectionIndex)
+                        NexaPortableNodeHost(child, bindings, dispatch, navigate, rowIndex, sectionIndex, rowContext)
                     }
                 }
             }
@@ -146,7 +195,7 @@ internal fun NexaPortableNodeHost(
             // historical transparent placeholder.
             val placeholderColor = contentCatalogs.themeColor("color.placeholder")
                 ?.let { androidx.compose.ui.graphics.Color(it.argb) }
-            val styledModifier = Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex), contentCatalogs)
+            val styledModifier = Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs), contentCatalogs)
             val placeholderModifier = styledModifier
                 .semantics {
                     contentDescription = node.accessibilityDescription
@@ -168,7 +217,7 @@ internal fun NexaPortableNodeHost(
             }
         }
         is NexaPortableNode.ButtonNode -> {
-            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex)
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs)
             NexaPortableNativePrimitives.button(
                 resolveText(node.title, bindings, rowIndex, contentCatalogs, sectionIndex),
                 modifier = Modifier.applyPortableStyle(style, contentCatalogs),
@@ -178,11 +227,14 @@ internal fun NexaPortableNodeHost(
                 outlined = style?.buttonStyle == 1,
                 contentPadding = style.buttonContentPadding(),
             ) {
-                dispatch(node.functionId, 0uL, node.id.toULong())
+                dispatch(
+                    node.functionId, 0uL, node.id.toULong(),
+                    portableRowActionArguments(bindings, rowContext),
+                )
             }
         }
         is NexaPortableNode.NavigateNode -> {
-            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex)
+            val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs)
             NexaPortableNativePrimitives.button(
                 resolveText(node.title, bindings, rowIndex, contentCatalogs, sectionIndex),
                 modifier = Modifier.applyPortableStyle(style, contentCatalogs),
@@ -194,12 +246,21 @@ internal fun NexaPortableNodeHost(
             ) { navigate(node.destination) }
         }
         is NexaPortableNode.VirtualizedCountNode -> {
-            Box(Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex), contentCatalogs)) {
-                NexaPortableFastList(node.count, node.rowTemplate, bindings, dispatch, navigate, rowIndex)
+            Box(Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs), contentCatalogs)) {
+                // Field 230 (decoder recognition wrapper) marks
+                // collection rows; count-based rows carry none and
+                // their actions take no hidden arguments.
+                val rowCollection = (node.style?.dynamicFields?.firstOrNull {
+                    it.field == NEXA_PORTABLE_ROW_COLLECTION_FIELD
+                }?.source as? NexaPortableValueSource.ExtractionValue)?.source
+                NexaPortableFastList(
+                    node.count, node.rowTemplate, bindings, dispatch, navigate, rowIndex,
+                    rowCollectionSource = rowCollection,
+                )
             }
         }
         is NexaPortableNode.VirtualizedSectionsNode -> {
-            Box(Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex), contentCatalogs)) {
+            Box(Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs), contentCatalogs)) {
                 NexaPortableSectionsList(
                     node.count,
                     node.collection,
@@ -236,7 +297,7 @@ internal fun NexaPortableNodeHost(
             }
             if (selected != null) {
                 key(selected.id) {
-                    NexaPortableNodeHost(selected, bindings, dispatch, navigate, rowIndex, sectionIndex)
+                    NexaPortableNodeHost(selected, bindings, dispatch, navigate, rowIndex, sectionIndex, rowContext)
                 }
             }
         }
@@ -270,6 +331,12 @@ internal fun NexaPortableAppHost(
     bindings: NexaPortableBindingState,
     dispatch: (UInt, ULong, ULong) -> Unit,
     initialNavigationPath: List<Long> = emptyList(),
+    navigation: NexaResultNavigation? = null,
+    // Argument-carrying dispatch (ABI 9 row actions). When null, the
+    // historical zero-argument `dispatch` serves every action and
+    // row arguments are dropped — external callers keep compiling
+    // and behaving exactly as before.
+    dispatchWithArguments: ((UInt, ULong, ULong, List<NexaPortableValue>) -> Unit)? = null,
 ) {
     val navController = rememberNavController()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -303,8 +370,17 @@ internal fun NexaPortableAppHost(
     LaunchedEffect(navController, initialNavigationPath) {
         for (destination in initialNavigationPath) {
             if (program.screens.any { candidate -> candidate.id == destination }) {
+                navigation?.ordinaryPush()
                 navController.navigate("screen/$destination")
             }
+        }
+    }
+    LaunchedEffect(navController, navigation) {
+        if (navigation != null) for (destination in navigation.commands) {
+            if (destination == null) {
+                if (navController.previousBackStackEntry != null) navController.popBackStack()
+            }
+            else navController.navigate("screen/$destination")
         }
     }
     NavHost(navController = navController, startDestination = "screen/${initial.id}") {
@@ -312,8 +388,20 @@ internal fun NexaPortableAppHost(
             composable(
                 route = "screen/${screen.id}",
             ) {
+                androidx.activity.compose.BackHandler(
+                    enabled = navigation != null && navController.previousBackStackEntry != null,
+                ) {
+                    if (navController.popBackStack()) navigation?.back(NexaNavigationEvent("navigation.back", null), nativePop = true)
+                }
+                // Returning to a suspended caller remounts its composition, not its route.
+                val appeared = androidx.compose.runtime.saveable.rememberSaveable(screen.onAppear) {
+                    androidx.compose.runtime.mutableStateOf(false)
+                }
                 DisposableEffect(screen.id, screen.onAppear, screen.onDisappear) {
-                    screen.onAppear?.let { dispatch(it, screen.id.toULong(), screen.id.toULong()) }
+                    if (!appeared.value) {
+                        appeared.value = true
+                        screen.onAppear?.let { dispatch(it, screen.id.toULong(), screen.id.toULong()) }
+                    }
                     onDispose {
                         screen.onDisappear?.let { dispatch(it, screen.id.toULong(), screen.id.toULong()) }
                     }
@@ -332,11 +420,16 @@ internal fun NexaPortableAppHost(
                         NexaPortableNodeHost(
                             node = screen.content,
                             bindings = bindings,
-                            dispatch = { functionId, _, cancellationScope ->
-                                dispatch(functionId, screen.id.toULong(), cancellationScope)
+                            dispatch = { functionId, _, cancellationScope, arguments ->
+                                if (dispatchWithArguments != null) {
+                                    dispatchWithArguments(functionId, screen.id.toULong(), cancellationScope, arguments)
+                                } else {
+                                    dispatch(functionId, screen.id.toULong(), cancellationScope)
+                                }
                             },
                             navigate = { destination ->
                                 if (program.screens.any { candidate -> candidate.id == destination }) {
+                                    navigation?.ordinaryPush()
                                     navController.navigate("screen/$destination")
                                 }
                             },
@@ -462,7 +555,8 @@ internal fun nexaPortableHostApplyExtraction(
         }
     }
     return when (current) {
-        is NexaPortableValue.RecordValue,
+        is NexaPortableValue.OptionalValue, is NexaPortableValue.ObjectValue,
+        is NexaPortableValue.ClosureValue, is NexaPortableValue.RecordValue,
         is NexaPortableValue.EnumValue,
         is NexaPortableValue.ListValue -> null
         else -> current
@@ -509,7 +603,57 @@ internal fun portableValueForSource(
     is NexaPortableValueSource.ConstantValue -> source.value
     is NexaPortableValueSource.BindingValue -> bindings.valueFor(source.key) ?: source.fallback
     is NexaPortableValueSource.ExtractionValue -> hostExtractedValue(bindings, source.source, rowIndex, sectionIndex)
+    is NexaPortableValueSource.ConditionalValue ->
+        if ((portableValueForSource(source.condition, bindings, rowIndex, sectionIndex)
+            as? NexaPortableValue.BooleanValue)?.value == true) {
+            portableValueForSource(source.thenValue, bindings, rowIndex, sectionIndex)
+        } else {
+            portableValueForSource(source.elseValue, bindings, rowIndex, sectionIndex)
+        }
     is NexaPortableValueSource.ChoiceValue -> null
+}
+
+/**
+ * ABI 9 row-argument supply (compiler-verified convention):
+ * `[item, index]` inside FastList `items:`/ForEach rows and
+ * `[item, index, section]` inside `sections:` rows, indices as I32.
+ * The item is read from the live binding state at tap time, so it
+ * is the row's current element after mutations/reorders. Items with
+ * no scalar async-value form (record/enum/list/null/F32) cannot
+ * cross the FFI argument channel: the dispatch then carries no
+ * arguments and the VM rejects the arity — a loud failure instead
+ * of a misaligned value.
+ */
+internal fun portableRowActionArguments(
+    bindings: NexaPortableBindingState,
+    context: NexaPortableRowContext?,
+): List<NexaPortableValue> {
+    if (context == null) return emptyList()
+    val step = if (context.sectionIndex == null) {
+        NexaPortableExtractionStep.RowItemElement
+    } else {
+        NexaPortableExtractionStep.SectionRowElement
+    }
+    val itemSource = context.collection.copy(
+        path = context.collection.path + step,
+        fallbackValue = null,
+        mode = 2,
+    )
+    val item = hostExtractedValue(bindings, itemSource, context.rowIndex, context.sectionIndex)
+        ?: return emptyList()
+    val convertible = when (item) {
+        is NexaPortableValue.BooleanValue,
+        is NexaPortableValue.IntValue,
+        is NexaPortableValue.LongValue,
+        is NexaPortableValue.StringValue,
+        is NexaPortableValue.BytesValue -> true
+        is NexaPortableValue.DoubleValue -> item.value.isFinite()
+        else -> false
+    }
+    if (!convertible) return emptyList()
+    val arguments = mutableListOf(item, NexaPortableValue.IntValue(context.rowIndex))
+    context.sectionIndex?.let { arguments += NexaPortableValue.IntValue(it) }
+    return arguments
 }
 
 private fun portableStyleColorFromString(text: String): NexaPortableStyleColor? {
@@ -533,6 +677,10 @@ internal fun NexaPortableStyleSpec?.resolvedWithDynamicFields(
     bindings: NexaPortableBindingState,
     rowIndex: Int?,
     sectionIndex: Int? = null,
+    // When supplied, theme-token colors that the catalog cannot
+    // resolve keep the static spec color (static fallback) instead
+    // of erasing it. Null (JVM-only callers) keeps the token as-is.
+    contentCatalogs: NexaPortableContentCatalogSet? = null,
 ): NexaPortableStyleSpec? {
     if (this == null || dynamicFields.isEmpty()) return this
     fun number(field: Int): Double? = when (
@@ -549,7 +697,14 @@ internal fun NexaPortableStyleSpec?.resolvedWithDynamicFields(
         val raw = dynamicFields.firstOrNull { it.field == field }
             ?.let { portableValueForSource(it.source, bindings, rowIndex, sectionIndex) }
         val text = (raw as? NexaPortableValue.StringValue)?.value ?: return null
-        return portableStyleColorFromString(text)
+        val parsed = portableStyleColorFromString(text) ?: return null
+        if (parsed is NexaPortableStyleColor.Token &&
+            contentCatalogs != null &&
+            contentCatalogs.themeColor(parsed.name) == null
+        ) {
+            return null
+        }
+        return parsed
     }
     fun edge(base: Int, current: List<Double>?): List<Double>? {
         val edges = (current ?: listOf(0.0, 0.0, 0.0, 0.0)).toMutableList()

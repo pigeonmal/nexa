@@ -596,9 +596,15 @@ internal fun NexaPortableDevHost(
             NexaPortableAppHost(
                 program = session.program,
                 bindings = session.bindingState,
+                navigation = (session as? NexaPortableRuntimeSession)?.navigation,
                 dispatch = { functionId, mountedInstance, cancellationScope ->
                     actionScope.launch(Dispatchers.Default) {
                         session.dispatch(functionId, mountedInstance, cancellationScope)
+                    }
+                },
+                dispatchWithArguments = { functionId, mountedInstance, cancellationScope, arguments ->
+                    actionScope.launch(Dispatchers.Default) {
+                        session.dispatch(functionId, mountedInstance, cancellationScope, arguments)
                     }
                 },
             )

@@ -161,6 +161,10 @@ pub enum TypeKind {
         value: u32,
         pair: u32,
     },
+    /// ABI 10 (wire tag 14): a user class descriptor; fields in
+    /// declaration order. Values ride `RegisterType::Object(id)`
+    /// managed-heap handles in the VM.
+    Class(Vec<TypeField>),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeField {
@@ -247,6 +251,18 @@ pub enum TypedNodeValue {
     StyleField {
         field: u8,
         value: Box<TypedNodeValue>,
+    },
+    /// ABI 9 (wire tag 9): a Bool-conditioned choice between two nested
+    /// scalar render values (a lowered `Expr::Conditional`), used as the
+    /// nested value of a `StyleField` so hosts evaluate computed dynamic
+    /// colors per render. `condition` must resolve to a Bool binding /
+    /// extraction / constant; `then_value` / `else_value` are the two
+    /// branches in declaration order. Static-field programs never emit
+    /// this tag, so their encoding stays byte-identical.
+    Conditional {
+        condition: Box<TypedNodeValue>,
+        then_value: Box<TypedNodeValue>,
+        else_value: Box<TypedNodeValue>,
     },
 }
 
@@ -1100,17 +1116,32 @@ impl PortableProgram {
     /// returning), skipping the redundant full re-validation `encode`
     /// performs. The produced bytes are identical to [`Self::encode`].
     pub fn encode_validated(&self) -> Result<Vec<u8>, ProgramError> {
-        let mut payloads = BTreeMap::<u16, (u16, Vec<u8>)>::new();
-        payloads.insert(2, (0, encode_types_constants(&self.types_and_constants)?));
-        payloads.insert(3, (0, encode_state_schema(&self.state_schema)?));
-        payloads.insert(4, (0, encode_templates(&self.templates)?));
-        payloads.insert(5, (0, encode_functions(&self.functions)?));
-        payloads.insert(6, (0, encode_capabilities(&self.capabilities)?));
+        self.encode_validated_with_prefix(0)
+    }
+
+    /// Reserve zeroed transport header space without copying the finished
+    /// program. All NXB offsets remain relative to the program start.
+    pub fn encode_validated_with_prefix(&self, prefix: usize) -> Result<Vec<u8>, ProgramError> {
+        if prefix > MAX_PROGRAM_BYTES {
+            return Err(ProgramError::LimitExceeded("transport prefix"));
+        }
+        let mut payloads = SectionPayloads::new();
+        payloads.insert(
+            2,
+            (0, encode_types_constants(&self.types_and_constants)?.into()),
+        );
+        payloads.insert(3, (0, encode_state_schema(&self.state_schema)?.into()));
+        payloads.insert(4, (0, encode_templates(&self.templates)?.into()));
+        payloads.insert(5, (0, encode_functions(&self.functions)?.into()));
+        payloads.insert(6, (0, encode_capabilities(&self.capabilities)?.into()));
         if !self.resources.is_empty() {
-            payloads.insert(7, (SECTION_OPTIONAL, encode_resources(&self.resources)?));
+            payloads.insert(
+                7,
+                (SECTION_OPTIONAL, encode_resources(&self.resources)?.into()),
+            );
         }
         if let Some(map) = &self.source_map {
-            payloads.insert(8, (SECTION_OPTIONAL, map.clone()));
+            payloads.insert(8, (SECTION_OPTIONAL, map.as_slice().into()));
         }
         let mut extension_kinds = BTreeSet::new();
         for extension in &self.extensions {
@@ -1124,23 +1155,12 @@ impl PortableProgram {
             }
             payloads.insert(
                 extension.kind,
-                (SECTION_OPTIONAL, extension.payload.clone()),
+                (SECTION_OPTIONAL, extension.payload.as_slice().into()),
             );
         }
-        let digests = payloads
-            .iter()
-            .map(|(kind, (_, bytes))| SectionDigest {
-                kind: *kind,
-                sha256: sha256(bytes),
-            })
-            .collect();
-        let manifest = Manifest {
-            section_digests: digests,
-            ..self.manifest.clone()
-        };
-        let manifest_payload = encode_manifest(&manifest)?;
-        payloads.insert(1, (0, manifest_payload));
-        encode_container(payloads)
+        let manifest_payload = encode_manifest(&self.manifest, &payloads)?;
+        payloads.insert(1, (0, manifest_payload.into()));
+        encode_container(payloads, prefix)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProgramError> {
@@ -1193,15 +1213,17 @@ impl PortableProgram {
                 .map(|p| decode_resources(p))
                 .transpose()?
                 .unwrap_or_default(),
-            source_map: sections.get(&8).cloned(),
+            source_map: sections.get(&8).map(|p| p.to_vec()),
             extensions: Vec::new(),
         };
         for (kind, payload) in sections {
             if SectionKind::from_raw(kind).is_none() {
-                program.extensions.push(ExtensionSection { kind, payload });
+                program.extensions.push(ExtensionSection {
+                    kind,
+                    payload: payload.to_vec(),
+                });
             }
         }
-        program.extensions.sort_by_key(|s| s.kind);
         program.validate()?;
         Ok(program)
     }
@@ -1528,6 +1550,13 @@ impl PortableProgram {
         // ceiling is 8 (FFI gate, native decoder ceilings) must raise
         // their ceiling to 9 to mount these programs; the gate here is
         // the producer-side mirror of that contract.
+        fn node_value_uses_conditional(value: &TypedNodeValue) -> bool {
+            match value {
+                TypedNodeValue::Conditional { .. } => true,
+                TypedNodeValue::StyleField { value, .. } => node_value_uses_conditional(value),
+                _ => false,
+            }
+        }
         let requires_runtime_abi9 = self.functions.iter().any(|function| {
             function.instructions.iter().any(|instruction| {
                 matches!(
@@ -1538,6 +1567,11 @@ impl PortableProgram {
                         | Instruction::ExitTry
                 )
             })
+        }) || self.templates.iter().any(|template| {
+            template
+                .nodes
+                .iter()
+                .any(|node| node.arguments.iter().any(node_value_uses_conditional))
         });
         if requires_runtime_abi9 && self.manifest.minimum_runtime_abi < 9 {
             return Err(ProgramError::InvalidPayload(
@@ -1591,7 +1625,7 @@ fn validate_register_type_ids(
         return Err(ProgramError::LimitExceeded("register type depth"));
     }
     match register_type {
-        RegisterType::ValueType(id) if !type_ids.contains(id) => {
+        RegisterType::ValueType(id) | RegisterType::Object(id) if !type_ids.contains(id) => {
             return Err(ProgramError::InvalidPayload("unknown register value type"));
         }
         RegisterType::Optional(inner) | RegisterType::List(inner) => {
@@ -1658,6 +1692,10 @@ fn constant_matches_register_depth(
         (Constant::List(items), RegisterType::List(element)) => items
             .iter()
             .all(|item| constant_matches_register_depth(item, element, types_by_id, depth + 1)),
+        (Constant::Optional(None), RegisterType::Optional(_)) => true,
+        (Constant::Optional(Some(payload)), RegisterType::Optional(inner)) => {
+            constant_matches_register_depth(payload, inner, types_by_id, depth + 1)
+        }
         _ => false,
     }
 }
@@ -1736,6 +1774,10 @@ fn validate_constant(
         Constant::Style(spec) => {
             spec.validate().map_err(ProgramError::InvalidPayload)?;
         }
+        Constant::Optional(Some(payload)) => {
+            validate_constant(payload, types_by_id, depth + 1)?;
+        }
+        Constant::Optional(None) => {}
         _ => {}
     }
     Ok(())
@@ -1753,7 +1795,7 @@ fn validate_type(kind: &TypeKind, ids: &BTreeSet<u32>) -> Result<(), ProgramErro
                 return Err(ProgramError::InvalidPayload("unknown referenced type"));
             }
         }
-        TypeKind::Record(fields) => {
+        TypeKind::Record(fields) | TypeKind::Class(fields) => {
             bounded(fields.len(), MAX_RECORD_ITEMS, "record field count")?;
             for f in fields {
                 if !ids.contains(&f.type_id) {
@@ -1934,8 +1976,78 @@ fn validate_function_indexes(
             | Instruction::ListAppend { .. }
             | Instruction::Throw { .. }
             | Instruction::EnterTry { .. }
-            | Instruction::ExitTry => {
+            | Instruction::ExitTry
+            | Instruction::MakeOptional { .. }
+            | Instruction::UnwrapOptional { .. }
+            | Instruction::OptionalIsSome { .. }
+            | Instruction::SortList { .. }
+            | Instruction::GroupList { .. } => {
                 // Register shapes are enforced by FunctionBody::validate.
+            }
+            // ABI 10: closure targets must name declared functions.
+            Instruction::MakeClosure { function, .. } if !functions.contains(function) => {
+                return Err(ProgramError::InvalidPayload("closure function index"));
+            }
+            Instruction::CallClosure { .. } => {}
+            Instruction::MakeClosure { dst, .. } => {
+                let RegisterType::Closure(target) = register_type(*dst)? else {
+                    return Err(ProgramError::InvalidPayload("closure destination type"));
+                };
+                if !functions.contains(target) {
+                    return Err(ProgramError::InvalidPayload("closure function index"));
+                }
+            }
+            Instruction::MakeObject { dst, fields } => {
+                let RegisterType::Object(type_id) = register_type(*dst)? else {
+                    return Err(ProgramError::InvalidPayload("object destination type"));
+                };
+                let Some(TypeKind::Class(declared)) = types_by_id.get(type_id) else {
+                    return Err(ProgramError::InvalidPayload(
+                        "object destination descriptor",
+                    ));
+                };
+                if fields.len() != declared.len() {
+                    return Err(ProgramError::InvalidPayload("object field count"));
+                }
+                for (field_register, declared_field) in fields.iter().zip(declared.iter()) {
+                    let expected = descriptor_register_type(declared_field.type_id, types_by_id, 0)
+                        .ok_or(ProgramError::InvalidPayload("object field type"))?;
+                    if register_type(*field_register)? != &expected {
+                        return Err(ProgramError::InvalidPayload("object field type"));
+                    }
+                }
+            }
+            Instruction::GetObjectField { dst, object, field } => {
+                let RegisterType::Object(type_id) = register_type(*object)? else {
+                    return Err(ProgramError::InvalidPayload("object source type"));
+                };
+                let Some(TypeKind::Class(declared)) = types_by_id.get(type_id) else {
+                    return Err(ProgramError::InvalidPayload("object source descriptor"));
+                };
+                let Some(declared_field) = declared.get(usize::from(*field)) else {
+                    return Err(ProgramError::InvalidPayload("object field index"));
+                };
+                let expected = descriptor_register_type(declared_field.type_id, types_by_id, 0)
+                    .ok_or(ProgramError::InvalidPayload("object field type"))?;
+                if register_type(*dst)? != &expected {
+                    return Err(ProgramError::InvalidPayload("object field type"));
+                }
+            }
+            Instruction::SetObjectField { object, field, src } => {
+                let RegisterType::Object(type_id) = register_type(*object)? else {
+                    return Err(ProgramError::InvalidPayload("object source type"));
+                };
+                let Some(TypeKind::Class(declared)) = types_by_id.get(type_id) else {
+                    return Err(ProgramError::InvalidPayload("object source descriptor"));
+                };
+                let Some(declared_field) = declared.get(usize::from(*field)) else {
+                    return Err(ProgramError::InvalidPayload("object field index"));
+                };
+                let expected = descriptor_register_type(declared_field.type_id, types_by_id, 0)
+                    .ok_or(ProgramError::InvalidPayload("object field type"))?;
+                if register_type(*src)? != &expected {
+                    return Err(ProgramError::InvalidPayload("object field type"));
+                }
             }
             Instruction::GetEnumVariant { dst, source } => {
                 let RegisterType::ValueType(type_id) = register_type(*source)? else {
@@ -2026,6 +2138,8 @@ fn descriptor_register_type(
         TypeKind::Map { pair, .. } => {
             Some(RegisterType::List(Box::new(RegisterType::ValueType(*pair))))
         }
+        // ABI 10: class descriptors ride managed-heap object handles.
+        TypeKind::Class(_) => Some(RegisterType::Object(type_id)),
     }
 }
 fn validate_node_value(
@@ -2065,6 +2179,15 @@ fn validate_node_value(
         }
         TypedNodeValue::StyleField { value, .. } => {
             validate_node_value(value, constants, functions, bindings)
+        }
+        TypedNodeValue::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            validate_node_value(condition, constants, functions, bindings)?;
+            validate_node_value(then_value, constants, functions, bindings)?;
+            validate_node_value(else_value, constants, functions, bindings)
         }
         _ => Ok(()),
     }
@@ -2229,7 +2352,9 @@ struct Section {
     length: usize,
     alignment: u32,
 }
-fn encode_container(payloads: BTreeMap<u16, (u16, Vec<u8>)>) -> Result<Vec<u8>, ProgramError> {
+type SectionPayloads<'a> = BTreeMap<u16, (u16, std::borrow::Cow<'a, [u8]>)>;
+
+fn encode_container(payloads: SectionPayloads<'_>, prefix: usize) -> Result<Vec<u8>, ProgramError> {
     if payloads.len() < 6 || payloads.len() > MAX_SECTIONS {
         return Err(ProgramError::LimitExceeded("section count"));
     }
@@ -2260,30 +2385,31 @@ fn encode_container(payloads: BTreeMap<u16, (u16, Vec<u8>)>) -> Result<Vec<u8>, 
     if cursor > MAX_PROGRAM_BYTES {
         return Err(ProgramError::LimitExceeded("program size"));
     }
-    let mut out = vec![0u8; cursor];
+    let mut frame = vec![0u8; prefix + cursor];
+    let out = &mut frame[prefix..];
     out[0..4].copy_from_slice(b"NXB\0");
-    put_u16(&mut out, 4, FORMAT_MAJOR);
-    put_u16(&mut out, 6, FORMAT_MINOR);
-    put_u32(&mut out, 8, HEADER_SIZE as u32);
-    put_u32(&mut out, 12, entries.len() as u32);
-    put_u32(&mut out, 16, 0);
-    put_u64(&mut out, 20, cursor as u64);
-    put_u32(&mut out, 28, HEADER_SIZE as u32);
+    put_u16(out, 4, FORMAT_MAJOR);
+    put_u16(out, 6, FORMAT_MINOR);
+    put_u32(out, 8, HEADER_SIZE as u32);
+    put_u32(out, 12, entries.len() as u32);
+    put_u32(out, 16, 0);
+    put_u64(out, 20, cursor as u64);
+    put_u32(out, 28, HEADER_SIZE as u32);
     let mut p = HEADER_SIZE;
     for e in &entries {
-        put_u16(&mut out, p, e.kind);
-        put_u16(&mut out, p + 2, e.flags);
-        put_u64(&mut out, p + 4, e.offset as u64);
-        put_u64(&mut out, p + 12, e.length as u64);
-        put_u32(&mut out, p + 20, e.alignment);
+        put_u16(out, p, e.kind);
+        put_u16(out, p + 2, e.flags);
+        put_u64(out, p + 4, e.offset as u64);
+        put_u64(out, p + 12, e.length as u64);
+        put_u32(out, p + 20, e.alignment);
         p += SECTION_TABLE_ENTRY_SIZE;
     }
     for ((_, (_, bytes)), e) in payloads.iter().zip(&entries) {
         out[e.offset..e.offset + e.length].copy_from_slice(bytes);
     }
-    Ok(out)
+    Ok(frame)
 }
-fn decode_container(bytes: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>, ProgramError> {
+fn decode_container(bytes: &[u8]) -> Result<BTreeMap<u16, &[u8]>, ProgramError> {
     if bytes.len() < HEADER_SIZE {
         return Err(ProgramError::Truncated);
     }
@@ -2391,7 +2517,7 @@ fn decode_container(bytes: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>, ProgramError
     }
     let mut out = BTreeMap::new();
     for e in entries {
-        out.insert(e.kind, bytes[e.offset..e.offset + e.length].to_vec());
+        out.insert(e.kind, &bytes[e.offset..e.offset + e.length]);
     }
     Ok(out)
 }
@@ -2773,15 +2899,15 @@ where
     r.finish()?;
     Ok(v)
 }
-fn encode_manifest(m: &Manifest) -> Result<Vec<u8>, ProgramError> {
+fn encode_manifest(m: &Manifest, sections: &SectionPayloads<'_>) -> Result<Vec<u8>, ProgramError> {
     payload(|w| {
         w.string(&m.app_identity)?;
         w.u32(m.minimum_runtime_abi);
         w.u32(m.semantic_contract_version);
-        w.count(m.section_digests.len())?;
-        for d in &m.section_digests {
-            w.u16(d.kind);
-            w.raw(&d.sha256)
+        w.count(sections.len())?;
+        for (kind, (_, bytes)) in sections {
+            w.u16(*kind);
+            w.raw(&sha256(bytes));
         }
         Ok(())
     })
@@ -2898,6 +3024,15 @@ fn write_type(w: &mut Writer, t: &TypeKind) -> Result<(), ProgramError> {
             w.u32(*value);
             w.u32(*pair)
         }
+        // ABI 10 class descriptor (tag 14); same field encoding as Record.
+        TypeKind::Class(fields) => {
+            w.u8(14);
+            w.count(fields.len())?;
+            for f in fields {
+                w.string(&f.name)?;
+                w.u32(f.type_id)
+            }
+        }
     }
     Ok(())
 }
@@ -2944,6 +3079,17 @@ fn read_type(r: &mut Reader<'_>) -> Result<TypeKind, ProgramError> {
             let value = r.u32()?;
             let pair = r.u32()?;
             TypeKind::Map { key, value, pair }
+        }
+        14 => {
+            let n = r.count()?;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(TypeField {
+                    name: r.string()?,
+                    type_id: r.u32()?,
+                })
+            }
+            TypeKind::Class(v)
         }
         _ => return Err(ProgramError::InvalidPayload("unknown type kind")),
     })
@@ -3021,6 +3167,14 @@ fn write_constant_depth(w: &mut Writer, c: &Constant, depth: u8) -> Result<(), P
         Constant::Style(spec) => {
             w.u8(10);
             write_style_spec(w, spec)?;
+        }
+        // ABI 10 optional constant (tag 11).
+        Constant::Optional(payload) => {
+            w.u8(11);
+            w.u8(payload.is_some() as u8);
+            if let Some(payload) = payload {
+                write_constant_depth(w, payload, depth + 1)?;
+            }
         }
     }
     Ok(())
@@ -3384,6 +3538,18 @@ fn read_constant_depth(r: &mut Reader<'_>, depth: u8) -> Result<Constant, Progra
             Constant::List(items)
         }
         10 => Constant::Style(read_style_spec(r)?),
+        11 => {
+            let payload = match r.u8()? {
+                0 => None,
+                1 => Some(Box::new(read_constant_depth(r, depth + 1)?)),
+                _ => {
+                    return Err(ProgramError::InvalidPayload(
+                        "optional constant payload tag",
+                    ));
+                }
+            };
+            Constant::Optional(payload)
+        }
         _ => return Err(ProgramError::InvalidPayload("constant kind")),
     })
 }
@@ -3636,6 +3802,18 @@ fn write_node_value(w: &mut Writer, v: &TypedNodeValue) {
             w.u8(*field);
             write_node_value(w, value);
         }
+        // ABI 9 conditional style-field value (tag 9): condition, then
+        // branch, else branch, each a nested node value recursively.
+        TypedNodeValue::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            w.u8(9);
+            write_node_value(w, condition);
+            write_node_value(w, then_value);
+            write_node_value(w, else_value);
+        }
     }
 }
 fn read_node_value(r: &mut Reader<'_>) -> Result<TypedNodeValue, ProgramError> {
@@ -3691,12 +3869,30 @@ fn read_node_value(r: &mut Reader<'_>) -> Result<TypedNodeValue, ProgramError> {
                 value: Box::new(value),
             }
         }
+        // ABI 9 conditional style-field value (tag 9).
+        9 => {
+            let condition = read_node_value(r)?;
+            let then_value = read_node_value(r)?;
+            let else_value = read_node_value(r)?;
+            TypedNodeValue::Conditional {
+                condition: Box::new(condition),
+                then_value: Box::new(then_value),
+                else_value: Box::new(else_value),
+            }
+        }
         _ => return Err(ProgramError::InvalidPayload("node value kind")),
     })
 }
 
 fn encode_functions(v: &[FunctionBody]) -> Result<Vec<u8>, ProgramError> {
     payload(|w| {
+        // IDs and counts are fixed-width. Each register/instruction needs at least one tag.
+        w.0.reserve(
+            4 + v
+                .iter()
+                .map(|f| 12 + f.registers.len() + f.instructions.len())
+                .sum::<usize>(),
+        );
         w.count(v.len())?;
         for f in v {
             f.validate()
@@ -3768,6 +3964,15 @@ fn write_register_type(w: &mut Writer, t: &RegisterType, depth: u8) -> Result<()
             w.u8(9);
             write_register_type(w, x, depth + 1)?
         }
+        // ABI 10 register types: 10 = Object(type_id), 11 = Closure(function).
+        RegisterType::Object(i) => {
+            w.u8(10);
+            w.u32(*i)
+        }
+        RegisterType::Closure(function) => {
+            w.u8(11);
+            w.u32(function.0)
+        }
     }
     Ok(())
 }
@@ -3785,6 +3990,8 @@ fn read_register_type(r: &mut Reader<'_>, depth: u8) -> Result<RegisterType, Pro
         7 => RegisterType::ValueType(r.u32()?),
         8 => RegisterType::Optional(Box::new(read_register_type(r, depth + 1)?)),
         9 => RegisterType::List(Box::new(read_register_type(r, depth + 1)?)),
+        10 => RegisterType::Object(r.u32()?),
+        11 => RegisterType::Closure(nexa_bytecode::FunctionId(r.u32()?)),
         _ => return Err(ProgramError::InvalidPayload("register type")),
     })
 }
@@ -4060,6 +4267,71 @@ fn write_instruction(w: &mut Writer, i: &Instruction) -> Result<(), ProgramError
         Instruction::ExitTry => {
             w.u8(49);
         }
+        // ABI 10 opcodes (50..=59).
+        Instruction::MakeOptional { dst, src } => {
+            w.u8(50);
+            reg(w, *dst);
+            opt_reg(w, *src);
+        }
+        Instruction::UnwrapOptional { dst, src } | Instruction::OptionalIsSome { dst, src } => {
+            w.u8(if matches!(i, Instruction::UnwrapOptional { .. }) {
+                51
+            } else {
+                52
+            });
+            reg(w, *dst);
+            reg(w, *src)
+        }
+        Instruction::SortList { dst, list, keys } | Instruction::GroupList { dst, list, keys } => {
+            w.u8(if matches!(i, Instruction::SortList { .. }) {
+                53
+            } else {
+                54
+            });
+            three_reg(w, *dst, *list, *keys)
+        }
+        Instruction::MakeClosure {
+            dst,
+            function,
+            captures,
+        } => {
+            w.u8(55);
+            reg(w, *dst);
+            w.u32(function.0);
+            w.count(captures.len())?;
+            for capture in captures {
+                reg(w, *capture);
+            }
+        }
+        Instruction::CallClosure { dst, closure, args } => {
+            w.u8(56);
+            opt_reg(w, *dst);
+            reg(w, *closure);
+            w.count(args.len())?;
+            for arg in args {
+                reg(w, *arg);
+            }
+        }
+        Instruction::MakeObject { dst, fields } => {
+            w.u8(57);
+            reg(w, *dst);
+            w.count(fields.len())?;
+            for field in fields {
+                reg(w, *field);
+            }
+        }
+        Instruction::GetObjectField { dst, object, field } => {
+            w.u8(58);
+            reg(w, *dst);
+            reg(w, *object);
+            w.u16(*field)
+        }
+        Instruction::SetObjectField { object, field, src } => {
+            w.u8(59);
+            reg(w, *object);
+            w.u16(*field);
+            reg(w, *src)
+        }
     }
     Ok(())
 }
@@ -4235,6 +4507,78 @@ fn read_instruction(r: &mut Reader<'_>) -> Result<Instruction, ProgramError> {
             }
         }
         49 => Instruction::ExitTry,
+        // ABI 10 opcodes (50..=59).
+        50 => Instruction::MakeOptional {
+            dst: read_reg(r)?,
+            src: read_opt_reg(r)?,
+        },
+        51 => {
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            Instruction::UnwrapOptional { dst, src }
+        }
+        52 => {
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            Instruction::OptionalIsSome { dst, src }
+        }
+        53 => {
+            let dst = read_reg(r)?;
+            let list = read_reg(r)?;
+            let keys = read_reg(r)?;
+            Instruction::SortList { dst, list, keys }
+        }
+        54 => {
+            let dst = read_reg(r)?;
+            let list = read_reg(r)?;
+            let keys = read_reg(r)?;
+            Instruction::GroupList { dst, list, keys }
+        }
+        55 => {
+            let dst = read_reg(r)?;
+            let function = FunctionId(r.u32()?);
+            let n = r.count()?;
+            let mut captures = Vec::with_capacity(n);
+            for _ in 0..n {
+                captures.push(read_reg(r)?);
+            }
+            Instruction::MakeClosure {
+                dst,
+                function,
+                captures,
+            }
+        }
+        56 => {
+            let dst = read_opt_reg(r)?;
+            let closure = read_reg(r)?;
+            let n = r.count()?;
+            let mut args = Vec::with_capacity(n);
+            for _ in 0..n {
+                args.push(read_reg(r)?);
+            }
+            Instruction::CallClosure { dst, closure, args }
+        }
+        57 => {
+            let dst = read_reg(r)?;
+            let n = r.count()?;
+            let mut fields = Vec::with_capacity(n);
+            for _ in 0..n {
+                fields.push(read_reg(r)?);
+            }
+            Instruction::MakeObject { dst, fields }
+        }
+        58 => {
+            let dst = read_reg(r)?;
+            let object = read_reg(r)?;
+            let field = r.u16()?;
+            Instruction::GetObjectField { dst, object, field }
+        }
+        59 => {
+            let object = read_reg(r)?;
+            let field = r.u16()?;
+            let src = read_reg(r)?;
+            Instruction::SetObjectField { object, field, src }
+        }
         _ => return Err(ProgramError::InvalidPayload("instruction opcode")),
     })
 }

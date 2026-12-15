@@ -28,16 +28,101 @@ extension EnvironmentValues {
     }
 }
 
+#if canImport(UIKit)
+typealias NexaAdapterView = UIView
+#else
+typealias NexaAdapterView = NSView
+#endif
+
+/// Register before mounting. Declared arity disambiguates a final I64
+/// property from the optional trailing ComponentRef token.
+@MainActor
+enum NexaPortableAdapters {
+    struct Input {
+        let arguments: [NexaPortableBindingValue]
+        let componentRef: Int64?
+        let invoke: (Int) -> Void
+    }
+
+    struct Factory {
+        let argumentCount: Int
+        let make: (Input) -> NexaAdapterView
+        let update: (NexaAdapterView, Input) -> Void
+    }
+
+    private static var factories: [String: Factory] = [:]
+
+    static func register(_ id: String, factory: Factory?) { factories[id] = factory }
+
+    static func resolve(_ fields: [NexaPortableStyleFieldValue],
+                        value: (NexaPortableValueSource) -> NexaPortableBindingValue?,
+                        dispatch: @escaping (UInt32) -> Void) -> (String, Factory, Input)? {
+        guard let first = fields.first, first.field == 200,
+              case let .utf8(id)? = value(first.source), let factory = factories[id] else { return nil }
+        var arguments: [NexaPortableBindingValue] = []
+        var handlers: [UInt32] = []
+        for field in fields.dropFirst() {
+            guard let argument = value(field.source) else { return nil }
+            if field.field < 210 {
+                guard Int(field.field) == 201 + handlers.count, case let .i64(raw) = argument,
+                      let function = UInt32(exactly: raw) else { return nil }
+                handlers.append(function)
+            } else {
+                guard Int(field.field) == 210 + arguments.count else { return nil }
+                arguments.append(argument)
+            }
+        }
+        var token: Int64?
+        if arguments.count > factory.argumentCount {
+            guard case let .i64(raw)? = arguments.popLast(), raw != 0 else { return nil }
+            token = raw
+        }
+        guard arguments.count == factory.argumentCount else { return nil }
+        let input = Input(arguments: arguments, componentRef: token) { index in
+            if handlers.indices.contains(index) { dispatch(handlers[index]) }
+        }
+        return (id, factory, input)
+    }
+}
+
+private struct NexaAdapterHost {
+    let factory: NexaPortableAdapters.Factory
+    let input: NexaPortableAdapters.Input
+}
+
+#if canImport(UIKit)
+extension NexaAdapterHost: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView { factory.make(input) }
+    func updateUIView(_ view: UIView, context: Context) { factory.update(view, input) }
+}
+#else
+extension NexaAdapterHost: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { factory.make(input) }
+    func updateNSView(_ view: NSView, context: Context) { factory.update(view, input) }
+}
+#endif
+
 struct NexaPortableNodeHost: View {
     let node: NexaPortableNode
     @ObservedObject var bindings: NexaPortableBindingStore
-    let dispatch: (UInt32, UInt64) -> Void
+    /// Dispatches one VM action: function id, node-id cancellation
+    /// scope, and hidden row arguments (ABI 9: `[item, index]` or
+    /// `[item, index, section]` inside collection rows, empty
+    /// elsewhere).
+    let dispatch: (UInt32, UInt64, [NexaPortableAsyncValue]) -> Void
     /// Enclosing count-FastList row index for row-keyed extraction
     /// resolution; `nil` outside rows (canonical resolution).
     var rowIndex: Int? = nil
     /// Enclosing section index for ABI 8 section-item extraction
     /// resolution (sectioned lists); `nil` outside sections.
     var sectionIndex: Int? = nil
+    /// Enclosing collection-row context for ABI 9 row-action
+    /// dispatch; `nil` outside collection rows (count rows included).
+    var rowContext: NexaPortableRowContext? = nil
+    /// Collection extraction for this node when it is a collection
+    /// list (set by the decoder's recognition wrapper); per-row
+    /// contexts are minted from it by the list hosts.
+    var rowCollectionSource: NexaPortableExtractionSource? = nil
     @Environment(\.nexaPortableResourceResolver) private var resourceResolver
     @Environment(\.nexaPortableContentCatalogs) private var contentCatalogs
 
@@ -46,6 +131,15 @@ struct NexaPortableNodeHost: View {
         switch node {
         case let .styled(_, style, child):
             let resolved = resolvedStyle(style)
+            // Decoder recognition wrapper for collection-row lists:
+            // field 230 carries the collection extraction the row
+            // dispatcher reads live row items from. Any other styled
+            // wrapper inherits the enclosing row context unchanged.
+            let effectiveRowCollectionSource: NexaPortableExtractionSource? =
+                style.dynamicFields.first(where: { $0.field == nexaPortableRowCollectionField }).flatMap { entry in
+                    if case let .extraction(source) = entry.source { return source }
+                    return nil
+                } ?? rowCollectionSource
             Group {
                 switch child {
                 case let .column(_, spacing, children):
@@ -54,7 +148,7 @@ struct NexaPortableNodeHost: View {
                         alignment: nexaHorizontalAlignment(resolved.alignment)
                     ) {
                         ForEach(children) { grandchild in
-                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: effectiveRowCollectionSource)
                         }
                     }
                 case let .row(_, spacing, children):
@@ -63,17 +157,23 @@ struct NexaPortableNodeHost: View {
                         alignment: nexaVerticalAlignment(resolved.alignment)
                     ) {
                         ForEach(children) { grandchild in
-                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: effectiveRowCollectionSource)
                         }
                     }
                 case let .stack(_, children):
-                    NexaPortableNativePrimitives.stack {
-                        ForEach(children) { grandchild in
-                            NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    if let (id, factory, input) = NexaPortableAdapters.resolve(
+                        style.dynamicFields, value: value(for:), dispatch: { dispatch($0, node.id, []) }
+                    ) {
+                        NexaAdapterHost(factory: factory, input: input).id(id)
+                    } else {
+                        NexaPortableNativePrimitives.stack {
+                            ForEach(children) { grandchild in
+                                NexaPortableNodeHost(node: grandchild, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: effectiveRowCollectionSource)
+                            }
                         }
                     }
                 default:
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: effectiveRowCollectionSource)
                 }
             }
             .modifier(NexaPortableStyleModifier(style: resolved, catalogs: contentCatalogs))
@@ -110,13 +210,13 @@ struct NexaPortableNodeHost: View {
         case let .column(_, spacing, children):
             NexaPortableNativePrimitives.column(spacing: spacing) {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: rowCollectionSource)
                 }
             }
         case let .row(_, spacing, children):
             NexaPortableNativePrimitives.row(spacing: spacing) {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: rowCollectionSource)
                 }
             }
         case let .button(_, title, functionID):
@@ -128,18 +228,18 @@ struct NexaPortableNodeHost: View {
                     rowIndex: rowIndex, sectionIndex: sectionIndex
                 ) { value in
                     NexaPortableNativePrimitives.button(nexaPortableFormat(value, fallback: fallback)) {
-                        dispatch(functionID, node.id)
+                        dispatch(functionID, node.id, rowActionArguments())
                     }
                 }
             case .constant, .binding, .interpolated:
                 NexaPortableNativePrimitives.button(text(for: title)) {
-                    dispatch(functionID, node.id)
+                    dispatch(functionID, node.id, rowActionArguments())
                 }
             }
         case let .stack(_, children):
             NexaPortableNativePrimitives.stack {
                 ForEach(children) { child in
-                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: rowCollectionSource)
                 }
             }
         case let .branch(_, source, child):
@@ -171,7 +271,8 @@ struct NexaPortableNodeHost: View {
                         count: count.resolvedCount(currentValue: value),
                         rowTemplate: rowTemplate,
                         bindings: bindings,
-                        dispatch: dispatch
+                        dispatch: dispatch,
+                        rowCollectionSource: rowCollectionSource
                     )
                 }
             case .constant, .binding:
@@ -179,7 +280,8 @@ struct NexaPortableNodeHost: View {
                     count: currentCount(for: count),
                     rowTemplate: rowTemplate,
                     bindings: bindings,
-                    dispatch: dispatch
+                    dispatch: dispatch,
+                    rowCollectionSource: rowCollectionSource
                 )
             }
         case let .virtualizedSections(_, sections, collection, headerTemplates, rowTemplate):
@@ -272,7 +374,22 @@ struct NexaPortableNodeHost: View {
         }
     }
 
-    private func value(for source: NexaPortableValueSource) -> NexaPortableBindingValue? {
+    /// ABI 9 row-argument channel: hidden dispatch arguments for a
+    /// Button inside a collection row, read from the live binding
+    /// store at tap time so the item is the row's current element
+    /// after state updates/reorders (never a render-time capture).
+    /// Convention (compiler-verified): `[item, index]` for
+    /// FastList `items:`/ForEach rows, `[item, index, section]` for
+    /// `sections:` rows, empty outside collection rows. When the
+    /// current item has no scalar async-value form (record/enum/list
+    /// /null/F32 items cannot cross the FFI argument channel), the
+    /// dispatch carries no arguments and the VM rejects the arity —
+    /// a loud failure instead of a misaligned value.
+    func rowActionArguments() -> [NexaPortableAsyncValue] {
+        nexaPortableRowActionArguments(bindings: bindings, context: rowContext)
+    }
+
+    func value(for source: NexaPortableValueSource) -> NexaPortableBindingValue? {
         switch source {
         case let .constant(value):
             return value
@@ -280,6 +397,10 @@ struct NexaPortableNodeHost: View {
             return bindings.value(for: key) ?? fallback
         case let .extraction(extractionSource):
             return hostExtractedValue(extractionSource)
+        case let .conditional(condition, thenValue, elseValue):
+            return boolValue(value(for: condition))
+                ? value(for: thenValue)
+                : value(for: elseValue)
         case .choice:
             return nil
         }
@@ -305,24 +426,24 @@ struct NexaPortableNodeHost: View {
             if children.indices.contains(matchIndex) {
                 NexaPortableNodeHost(
                     node: children[matchIndex], bindings: bindings, dispatch: dispatch,
-                    rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: rowCollectionSource)
             }
         case .constant(.i64):
             // Lifecycle marker: always render the wrapped child (empty
             // for node-level markers); hosts dispatch the hook itself.
             NexaPortableNodeHost(
                 node: child, bindings: bindings, dispatch: dispatch,
-                rowIndex: rowIndex, sectionIndex: sectionIndex)
+                rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: rowCollectionSource)
         default:
             let flag = boolValue(value(for: source))
             if let children = stackChildren(of: child), children.count == 2 {
                 NexaPortableNodeHost(
                     node: flag ? children[0] : children[1], bindings: bindings,
-                    dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: rowCollectionSource)
             } else if flag {
                 NexaPortableNodeHost(
                     node: child, bindings: bindings, dispatch: dispatch,
-                    rowIndex: rowIndex, sectionIndex: sectionIndex)
+                    rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: rowCollectionSource)
             }
         }
     }
@@ -331,7 +452,9 @@ struct NexaPortableNodeHost: View {
     /// render. Recognition fields (200+) and animation-family fields
     /// (50...60) do not mutate the visual spec here; hosts that
     /// implement those effects read them from the decoded spec.
-    private func resolvedStyle(_ style: NexaPortableStyleSpec) -> NexaPortableStyleSpec {
+    /// Internal (not private) so the macOS-host harness can exercise
+    /// dynamic-color evaluation without rendering.
+    func resolvedStyle(_ style: NexaPortableStyleSpec) -> NexaPortableStyleSpec {
         guard !style.dynamicFields.isEmpty else { return style }
         var resolved = style
         resolved.dynamicFields = []
@@ -348,8 +471,16 @@ struct NexaPortableNodeHost: View {
         }
         func color(_ field: UInt8) -> NexaPortableStyleColor? {
             guard let entry = style.dynamicFields.first(where: { $0.field == field }),
-                  case let .utf8(text) = value(for: entry.source) else { return nil }
-            return nexaPortableStyleColorFromString(text)
+                  case let .utf8(text) = value(for: entry.source),
+                  let parsed = nexaPortableStyleColorFromString(text) else { return nil }
+            // Theme tokens resolve through the artifact catalog; an
+            // unresolvable token keeps the static spec color instead
+            // of erasing it to the native default.
+            if case let .token(name) = parsed,
+               contentCatalogs?.themeColor(forToken: name) == nil {
+                return nil
+            }
+            return parsed
         }
         func edge(_ base: UInt8, _ current: [Double]?) -> [Double]? {
             var edges = current ?? [0, 0, 0, 0]
@@ -817,7 +948,7 @@ private func nexaPortableHostApplyExtraction(
     case let .f64(value): return value.isFinite ? .f64(value) : nil
     case let .utf8(value): return .utf8(value)
     case let .bytes(value): return .bytes(value)
-    case .record, .enumValue, .list: return nil
+    case .record, .enumValue, .list, .optional, .object, .closure: return nil
     }
 }
 
@@ -845,6 +976,55 @@ private func nexaPortableStyleColorFromString(_ text: String) -> NexaPortableSty
         return nil
     }
     return .token(text)
+}
+
+/// Converts one scalar row item to the typed async-value channel the
+/// FFI argument records carry. Composite/null/F32 items have no
+/// encoding there and fail closed (`nil`).
+func nexaPortableAsyncValue(fromRowItem value: NexaPortableBindingValue) -> NexaPortableAsyncValue? {
+    switch value {
+    case let .bool(flag): return .bool(flag)
+    case let .i32(number): return .i32(number)
+    case let .i64(number): return .i64(number)
+    case let .f64(number): return number.isFinite ? .f64(number) : nil
+    case let .utf8(text): return .utf8(text)
+    case let .bytes(data): return .bytes(data)
+    case .f32, .null, .composite:
+        return nil
+    }
+}
+
+/// ABI 9 row-argument supply (compiler-verified convention):
+/// `[item, index]` inside FastList `items:`/ForEach rows and
+/// `[item, index, section]` inside `sections:` rows, indices as I32.
+/// The item is read from the live binding store at call time (tap),
+/// so it is the row's current element after mutations/reorders.
+/// Internal so the macOS-host harness can pin the supply semantics
+/// without rendering.
+@MainActor
+func nexaPortableRowActionArguments(
+    bindings: NexaPortableBindingStore,
+    context: NexaPortableRowContext?
+) -> [NexaPortableAsyncValue] {
+    guard let context,
+          let box = bindings.stateBox(for: context.collection, rowIndex: nil),
+          let item = nexaPortableHostApplyExtraction(
+              box.entry.value,
+              path: context.collection.path + [context.sectionIndex == nil ? .rowItemElement : .sectionRowElement],
+              rowIndex: context.rowIndex,
+              sectionIndex: context.sectionIndex ?? 0
+          ),
+          let asyncItem = nexaPortableAsyncValue(fromRowItem: item) else {
+        return []
+    }
+    var arguments: [NexaPortableAsyncValue] = [
+        asyncItem,
+        .i32(Int32(clamping: context.rowIndex)),
+    ]
+    if let sectionIndex = context.sectionIndex {
+        arguments.append(.i32(Int32(clamping: sectionIndex)))
+    }
+    return arguments
 }
 
 /// Composite-preserving extraction walk for sectioned lists: applies
@@ -884,7 +1064,7 @@ private struct NexaPortableSectionsList: View {
     let headerTemplates: [NexaPortableNode]
     let rowTemplate: NexaPortableNode
     let bindings: NexaPortableBindingStore
-    let dispatch: (UInt32, UInt64) -> Void
+    let dispatch: (UInt32, UInt64, [NexaPortableAsyncValue]) -> Void
 
     var body: some View {
         let counts = sectionCounts()
@@ -897,7 +1077,10 @@ private struct NexaPortableSectionsList: View {
                             bindings: bindings,
                             dispatch: dispatch,
                             rowIndex: row,
-                            sectionIndex: section
+                            sectionIndex: section,
+                            // ABI 9 sections convention: [item, index, section].
+                            rowContext: NexaPortableRowContext(
+                                collection: collection, rowIndex: row, sectionIndex: section)
                         )
                         .id("\(section):\(row)")
                     }
@@ -957,7 +1140,8 @@ private func nexaPortableSwiftUIColor(_ color: NexaPortableThemeColor) -> Color 
     )
 }
 
-private struct NexaPortableImageHost: View {    let resourceURL: URL?
+private struct NexaPortableImageHost: View {
+    let resourceURL: URL?
     let fill: Bool
     let accessibilityDescription: String
     var placeholderColor: Color? = nil
@@ -1003,7 +1187,14 @@ struct NexaPortableAppHost: View {
     let program: NexaPortableAppProgram
     let bindings: NexaPortableBindingStore
     let dispatch: (UInt32, UInt64, UInt64) -> Void
+    /// Argument-carrying dispatch (ABI 9 row actions). When nil, the
+    /// historical zero-argument `dispatch` serves every action and
+    /// row arguments are dropped — external callers keep compiling
+    /// and behaving exactly as before.
+    let dispatchWithArguments: ((UInt32, UInt64, UInt64, [NexaPortableAsyncValue]) -> Void)?
     @State private var path: [UInt64]
+    let sessionPath: Binding<[UInt64]>?
+    private let screensByID: [UInt64: NexaPortableScreen]
 
     /// `initialPath` is the restored Live-handoff stack pushed above the
     /// root screen (empty = root only, the historical behavior). The
@@ -1013,20 +1204,21 @@ struct NexaPortableAppHost: View {
         program: NexaPortableAppProgram,
         bindings: NexaPortableBindingStore,
         initialPath: [UInt64] = [],
-        dispatch: @escaping (UInt32, UInt64, UInt64) -> Void
+        sessionPath: Binding<[UInt64]>? = nil,
+        dispatch: @escaping (UInt32, UInt64, UInt64) -> Void,
+        dispatchWithArguments: ((UInt32, UInt64, UInt64, [NexaPortableAsyncValue]) -> Void)? = nil
     ) {
         self.program = program
         self.bindings = bindings
         self.dispatch = dispatch
+        self.dispatchWithArguments = dispatchWithArguments
+        self.sessionPath = sessionPath
         _path = State(initialValue: initialPath)
-    }
-
-    private var screensByID: [UInt64: NexaPortableScreen] {
-        Dictionary(uniqueKeysWithValues: program.screens.map { ($0.id, $0) })
+        screensByID = Dictionary(uniqueKeysWithValues: program.screens.map { ($0.id, $0) })
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack(path: sessionPath ?? $path) {
             Group {
                 if let screen = screensByID[program.initialScreen] {
                     screenView(screen)
@@ -1043,12 +1235,32 @@ struct NexaPortableAppHost: View {
         NexaPortableNodeHost(
             node: screen.content,
             bindings: bindings,
-            dispatch: { functionID, cancellationScope in
-                dispatch(functionID, screen.id, cancellationScope)
+            dispatch: { functionID, cancellationScope, arguments in
+                if let dispatchWithArguments {
+                    dispatchWithArguments(functionID, screen.id, cancellationScope, arguments)
+                } else {
+                    dispatch(functionID, screen.id, cancellationScope)
+                }
             }
         )
             .navigationTitle(screen.title)
-            .onAppear { if let action = screen.onAppear { dispatch(action, screen.id, screen.id) } }
+            .modifier(NexaRouteAppearance(action: screen.onAppear) { dispatch($0, screen.id, screen.id) })
             .onDisappear { if let action = screen.onDisappear { dispatch(action, screen.id, screen.id) } }
+    }
+}
+
+/// A route can reappear when a pushed screen returns. Its original
+/// onAppear task has just resumed and must not push the same screen again.
+private struct NexaRouteAppearance: ViewModifier {
+    let action: UInt32?
+    let dispatch: (UInt32) -> Void
+    @State private var appeared: UInt32?
+
+    func body(content: Content) -> some View {
+        content.onAppear {
+            guard let action, appeared != action else { return }
+            appeared = action
+            dispatch(action)
+        }
     }
 }

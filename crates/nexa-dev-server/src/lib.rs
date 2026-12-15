@@ -50,7 +50,7 @@ struct PortableBaseline {
     // under the lock in O(1) and apply/encode the candidate outside it;
     // identity (`Arc::ptr_eq`) detects a baseline replaced mid-publish.
     program: Arc<nexa_program::PortableProgram>,
-    encoded: Vec<u8>,
+    encoded: Message,
     declarations:
         Arc<std::collections::BTreeMap<nexa_program::DeclarationId, nexa_program::Declaration>>,
 }
@@ -219,22 +219,10 @@ impl DevServer {
             })?;
         // `apply_to` already validated the candidate, so encode without the
         // redundant full re-validation `encode` performs.
-        let encoded = candidate
-            .program
-            .encode_validated()
-            .map_err(|error| format!("cannot encode typed ProgramDelta candidate: {error}"))?;
-        // Frame-size guard replacing the former discarded
-        // `encode_program_frame(PortableBaseline { program: encoded.clone() })`
-        // validation, which copied the whole program into a frame only to
-        // throw it away. `encode_program_frame` fails a baseline frame iff
-        // `16 + program.len()` exceeds its 32 MiB cap, so check the length
-        // directly and keep the bytes for the retained baseline.
-        if encoded.len() > 32 * 1024 * 1024 - 16 {
-            return Err(format!(
-                "cannot publish typed ProgramDelta to {target:?}: portable baseline frame exceeds 32 MiB"
-            ));
-        }
         let next = delta.next_revision;
+        let encoded = Message::Binary(
+            nexa_dev_protocol::encode_validated_baseline(next, &candidate.program)?.into(),
+        );
         let update = encode_update(&ServerMessage::ProgramDelta {
             delta: Box::new(delta),
         })?;
@@ -288,13 +276,12 @@ impl DevServer {
         program
             .validate_declarations(&declarations)
             .map_err(|error| format!("invalid portable baseline declarations: {error}"))?;
-        let encoded = program
-            .encode()
+        program
+            .validate()
             .map_err(|error| format!("cannot encode portable baseline: {error}"))?;
-        nexa_dev_protocol::encode_program_frame(&ServerMessage::PortableBaseline {
-            revision,
-            program: encoded.clone(),
-        })?;
+        let encoded = Message::Binary(
+            nexa_dev_protocol::encode_validated_baseline(revision, &program)?.into(),
+        );
         let mut state = self
             .state
             .lock()
@@ -690,15 +677,7 @@ fn serve_client(
         return;
     }
     let initial_sent_at = Instant::now();
-    let initial_send = send(
-        &mut websocket,
-        &ServerMessage::PortableBaseline {
-            revision: portable_revision,
-            program,
-        },
-    )
-    .map_err(|error| error.to_string());
-    if initial_send.is_err() {
+    if websocket.send(program).is_err() {
         unregister(&state, client_id);
         return;
     }
@@ -818,17 +797,12 @@ fn serve_client(
                         shared
                             .portable_baselines
                             .get(&target)
-                            .map(|baseline| (baseline.revision, baseline.encoded.clone()))
+                            .map(|baseline| baseline.encoded.clone())
                     });
-                    let Some((revision, program)) = baseline else {
+                    let Some(frame) = baseline else {
                         break;
                     };
-                    if send(
-                        &mut websocket,
-                        &ServerMessage::PortableBaseline { revision, program },
-                    )
-                    .is_err()
-                    {
+                    if websocket.send(frame).is_err() {
                         break;
                     }
                     continue;

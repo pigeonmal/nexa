@@ -467,16 +467,10 @@ app UnsupportedBackgroundButtonTask {
 
 #[test]
 fn rejects_async_forms_outside_the_single_empty_catch_sleep_subset() {
+    // Non-empty flat catches around suspensions are supported by the
+    // unified handler lowering (covered in portable_final_constructs);
+    // the remaining cases stay precise blockers.
     let cases = [
-        (
-            r#"
-async fn pause(milliseconds: Int64) -> Void {
-    try { await Time.sleep(milliseconds: milliseconds) } catch { let ignored = 1 }
-}
-app UnsupportedAsyncCatch { Text("unsupported") }
-"#,
-            "async error handling",
-        ),
         (
             r#"
 async fn pause() -> Void {

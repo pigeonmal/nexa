@@ -46,7 +46,7 @@ enum NexaPortableProgramDecoder {
     ) throws -> NexaPortableDecodedProgram {
         let sections = try decodeContainer(snapshot.program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
-        guard manifest.minimumRuntimeABI <= 9, manifest.semanticContractVersion == 1 else {
+        guard manifest.minimumRuntimeABI <= 10, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let constants = try decodeConstants(
@@ -78,6 +78,10 @@ enum NexaPortableProgramDecoder {
         // canonical instance (mounted 0, no item key, this app) feeds direct
         // node bindings. Others stay in `stateValues` (below) — selecting
         // canonically also avoids trapping on duplicate state IDs.
+        var rowZero: [UInt32: NexaPortableStateValue] = [:]
+        for entry in snapshot.state.values where entry.identity.collectionItemKey == .i64(0) && rowZero[entry.stateID] == nil {
+            rowZero[entry.stateID] = entry
+        }
         var stateValues: [UInt32: NexaPortableStateValue] = [:]
         for entry in snapshot.state.values
         where entry.identity.isCanonical
@@ -129,8 +133,7 @@ enum NexaPortableProgramDecoder {
                 resourceKeys: resourceKeys,
                 templateIDs: templateIDs,
                 minimumRuntimeABI: manifest.minimumRuntimeABI,
-                appIdentity: manifest.appIdentity,
-                allStateValues: snapshot.state.values
+                canonical: stateValues, rowZero: rowZero
             )
             let content: NexaPortableNode
             if built.roots.count == 1, let root = built.roots.first {
@@ -146,7 +149,11 @@ enum NexaPortableProgramDecoder {
                 id: UInt64(template.id),
                 title: manifest.appIdentity,
                 content: content,
-                onAppear: nil,
+                onAppear: template.roots.lazy.compactMap { root -> UInt32? in
+                    guard let node = nodeMap[root], node.kind == 255, node.childSlots.isEmpty,
+                          case let .i64(tag)? = node.arguments.first, tag == 20 || tag == 21 else { return nil }
+                    return node.functions.first
+                }.first,
                 onDisappear: nil
             ))
             for (stateID, keys) in built.stateBindings {
@@ -212,7 +219,7 @@ enum NexaPortableProgramDecoder {
         let sections = try decodeContainer(program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
         let abi = minimumRuntimeABI ?? manifest.minimumRuntimeABI
-        guard abi <= 8, manifest.semanticContractVersion == 1 else {
+        guard abi <= 10, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let templates = try decodeTemplates(sections[4], minimumRuntimeABI: abi)
@@ -259,6 +266,7 @@ enum NexaPortableProgramDecoder {
         case record(typeID: UInt32, fields: [Constant])
         case enumValue(typeID: UInt32, variant: UInt32, payload: Constant?)
         case list([Constant])
+        case optional(Constant?)
         // ABI 7 style constant (section-2 wire tag 10).
         case style(NexaPortableStyleSpec)
     }
@@ -304,6 +312,8 @@ enum NexaPortableProgramDecoder {
         )
         // ABI 8 dynamic style field (wire tag 8).
         case styleField(field: UInt8, value: NodeValue)
+        // ABI 9 conditional style-field value (wire tag 9).
+        case conditional(condition: NodeValue, thenValue: NodeValue, elseValue: NodeValue)
     }
 
     private struct RenderNode {
@@ -551,6 +561,12 @@ enum NexaPortableProgramDecoder {
                 items.append(try readConstant(&reader, depth: depth + 1, minimumRuntimeABI: minimumRuntimeABI))
             }
             return .list(items)
+        case 11:
+            switch try reader.readUInt8() {
+            case 0: return .optional(nil)
+            case 1: return .optional(try readConstant(&reader, depth: depth + 1, minimumRuntimeABI: minimumRuntimeABI))
+            default: throw NexaPortableProgramDecodeError.invalidPayload
+            }
         case 10:
             // ABI 7 style constant (Rust `read_style_spec`): canonical
             // bounded payload; unknown tags fail closed at decode.
@@ -742,7 +758,7 @@ enum NexaPortableProgramDecoder {
             _ = try reader.readUInt32()
             _ = try reader.readUInt32()
             _ = try reader.readUInt32()
-        case 9:
+        case 9, 14:
             let count = try reader.readCount(maximum: nexaPortablePoolLimit)
             for _ in 0..<count {
                 _ = try reader.readString(maximum: nexaPortableProgramLimit)
@@ -968,6 +984,16 @@ enum NexaPortableProgramDecoder {
             let field = try reader.readUInt8()
             let value = try readNodeValue(&reader, minimumRuntimeABI: minimumRuntimeABI)
             return .styleField(field: field, value: value)
+        case 9:
+            // ABI 9 conditional style-field value: condition, then
+            // branch, else branch, each a nested node value.
+            guard minimumRuntimeABI >= 9 else {
+                throw NexaPortableProgramDecodeError.unsupportedVersion
+            }
+            let condition = try readNodeValue(&reader, minimumRuntimeABI: minimumRuntimeABI)
+            let thenValue = try readNodeValue(&reader, minimumRuntimeABI: minimumRuntimeABI)
+            let elseValue = try readNodeValue(&reader, minimumRuntimeABI: minimumRuntimeABI)
+            return .conditional(condition: condition, thenValue: thenValue, elseValue: elseValue)
         default: throw NexaPortableProgramDecodeError.invalidPayload
         }
     }
@@ -1031,7 +1057,7 @@ enum NexaPortableProgramDecoder {
         case .f64(let value): return .f64(value)
         case .string(let value): return .utf8(value)
         case .bytes(let value): return .bytes(value)
-        case .record, .enumValue, .list:
+        case .record, .enumValue, .list, .optional:
             return .composite(try compositeValue(value))
         case .style:
             // Styles never inhabit registers/state (Rust validation rejects
@@ -1056,6 +1082,7 @@ enum NexaPortableProgramDecoder {
                 variant: variant,
                 payload: try payload.map(compositeValue)
             )
+        case .optional(let payload): return .optional(try payload.map(compositeValue))
         case .list(let items):
             return .list(try items.map(compositeValue))
         case .style:
@@ -1067,7 +1094,7 @@ enum NexaPortableProgramDecoder {
     /// `nexaPortableApplyExtraction`, plus `.rowItemElement`
     /// (`current[rowIndex]`) and `.sectionRowElement`
     /// (`current[sectionIndex][rowIndex]`).
-    private static func nexaPortableApplyExtractionWithRow(
+    static func nexaPortableApplyExtractionWithRow(
         _ value: NexaPortableBindingValue,
         path: [NexaPortableExtractionStep],
         rowIndex: Int,
@@ -1116,7 +1143,7 @@ enum NexaPortableProgramDecoder {
         case let .f64(value): return value.isFinite ? .f64(value) : nil
         case let .utf8(value): return .utf8(value)
         case let .bytes(value): return .bytes(value)
-        case .record, .enumValue, .list: return nil
+        case .record, .enumValue, .list, .optional, .object, .closure: return nil
         }
     }
 
@@ -1165,8 +1192,7 @@ enum NexaPortableProgramDecoder {
         resourceKeys: [String: NexaPortableResourceDescriptor],
         templateIDs: Set<UInt32>,
         minimumRuntimeABI: UInt32,
-        appIdentity: String,
-        allStateValues: [NexaPortableStateValue]
+        canonical: [UInt32: NexaPortableStateValue], rowZero: [UInt32: NexaPortableStateValue]
     ) throws -> BuiltTree {
         guard template.roots.allSatisfy({ nodeMap[$0] != nil }) else {
             throw NexaPortableProgramDecodeError.invalidRenderGraph
@@ -1267,21 +1293,8 @@ enum NexaPortableProgramDecoder {
             } else {
                 fallbackValue = nil
             }
-            let candidates = allStateValues.filter {
-                $0.stateID == baseStateID && $0.declarationOwner == slot.owner
-            }
-            let entry = (rowIndexed
-                ? candidates.first {
-                    $0.identity.collectionItemKey == .i64(0)
-                  } ?? candidates.first {
-                    $0.identity.isCanonical
-                        && ($0.identity.app.isEmpty || $0.identity.app == appIdentity)
-                  }
-                : candidates.first {
-                    $0.identity.isCanonical
-                        && ($0.identity.app.isEmpty || $0.identity.app == appIdentity)
-                  })
-            if let entry, entry.typeFingerprint != slot.fingerprint {
+            let entry = rowIndexed ? rowZero[baseStateID] ?? canonical[baseStateID] : canonical[baseStateID]
+            if let entry, entry.typeFingerprint != slot.fingerprint || entry.declarationOwner != slot.owner {
                 throw NexaPortableProgramDecodeError.invalidState(baseStateID)
             }
             let baseValue: NexaPortableBindingValue?
@@ -1301,19 +1314,17 @@ enum NexaPortableProgramDecoder {
             }
             let key = NexaPortableBindingKey(nodeID: nodeID, bindingID: bindingID)
             stateBindings[baseStateID, default: []].append(key)
-            initialBindings.append(NexaPortableBindingUpdate(key: key, value: extracted))
-            return (
-                NexaPortableExtractionSource(
-                    key: key,
-                    stateID: baseStateID,
-                    owner: slot.owner,
-                    fingerprint: slot.fingerprint,
-                    rowIndexed: rowIndexed,
-                    path: path,
-                    fallbackValue: fallbackValue
-                ),
-                extracted
+            let source = NexaPortableExtractionSource(
+                key: key,
+                stateID: baseStateID,
+                owner: slot.owner,
+                fingerprint: slot.fingerprint,
+                rowIndexed: rowIndexed,
+                path: path,
+                fallbackValue: fallbackValue
             )
+            initialBindings.append(.init(key: key, value: extracted, extraction: source))
+            return (source, extracted)
         }
         /// ABI 8 extraction resolution for modes 2...5 and for
         /// composite (collection) sources. Modes 4/5 resolve to the
@@ -1353,14 +1364,8 @@ enum NexaPortableProgramDecoder {
             } else {
                 fallbackValue = nil
             }
-            let candidates = allStateValues.filter {
-                $0.stateID == baseStateID && $0.declarationOwner == slot.owner
-            }
-            let entry = candidates.first {
-                $0.identity.isCanonical
-                    && ($0.identity.app.isEmpty || $0.identity.app == appIdentity)
-            }
-            if let entry, entry.typeFingerprint != slot.fingerprint {
+            let entry = canonical[baseStateID]
+            if let entry, entry.typeFingerprint != slot.fingerprint || entry.declarationOwner != slot.owner {
                 throw NexaPortableProgramDecodeError.invalidState(baseStateID)
             }
             let baseValue: NexaPortableBindingValue?
@@ -1387,20 +1392,18 @@ enum NexaPortableProgramDecoder {
             }
             let key = NexaPortableBindingKey(nodeID: nodeID, bindingID: bindingID)
             stateBindings[baseStateID, default: []].append(key)
-            initialBindings.append(NexaPortableBindingUpdate(key: key, value: extracted))
-            return (
-                NexaPortableExtractionSource(
-                    key: key,
-                    stateID: baseStateID,
-                    owner: slot.owner,
-                    fingerprint: slot.fingerprint,
-                    rowIndexed: false,
-                    path: path,
-                    fallbackValue: fallbackValue,
-                    mode: mode
-                ),
-                extracted
+            let source = NexaPortableExtractionSource(
+                key: key,
+                stateID: baseStateID,
+                owner: slot.owner,
+                fingerprint: slot.fingerprint,
+                rowIndexed: false,
+                path: path,
+                fallbackValue: fallbackValue,
+                mode: mode
             )
+            initialBindings.append(.init(key: key, value: extracted, extraction: source))
+            return (source, extracted)
         }
 
         /// Resolve one section-4 node value to a runtime value source
@@ -1436,6 +1439,12 @@ enum NexaPortableProgramDecoder {
                     bindingID: bindingID, mode: mode, path: path, fallback: fallback, nodeID: nodeID
                 )
                 return .extraction(source)
+            case let .conditional(condition, thenValue, elseValue):
+                return .conditional(
+                    condition: try resolveValueSource(condition, nodeID: nodeID),
+                    thenValue: try resolveValueSource(thenValue, nodeID: nodeID),
+                    elseValue: try resolveValueSource(elseValue, nodeID: nodeID)
+                )
             case .function, .type, .styleField:
                 throw NexaPortableProgramDecodeError.unsupportedProgramShape(
                     "value source must be a scalar constant, binding, or extraction"
@@ -1443,8 +1452,66 @@ enum NexaPortableProgramDecoder {
             }
         }
 
+        /// Binding ids referenced by one (possibly conditional)
+        /// dynamic style-field value. The compiler merges these into
+        /// `node.bindings` alongside the node's primary value
+        /// bindings, so per-kind guards accept them as extras
+        /// instead of demanding the primary binding set exactly.
+        func styleFieldBindingIDs(_ value: NodeValue) -> Set<UInt32> {
+            switch value {
+            case let .binding(bindingID):
+                return [bindingID]
+            case let .extraction(bindingID, _, _, _):
+                return [bindingID]
+            case let .extractionMode(bindingID, _, _, _):
+                return [bindingID]
+            case let .styleField(_, nested):
+                return styleFieldBindingIDs(nested)
+            case let .conditional(condition, thenValue, elseValue):
+                return styleFieldBindingIDs(condition)
+                    .union(styleFieldBindingIDs(thenValue))
+                    .union(styleFieldBindingIDs(elseValue))
+            case .constant, .function, .type, .bool, .i64:
+                return []
+            }
+        }
+
         func syntheticChildID(_ nodeID: UInt64, _ salt: UInt64) -> UInt64 {
             nodeID ^ (0xF0E1_0000_0000_0000 &+ salt &* 0x100000001b3)
+        }
+
+        /// Wrap a collection-row list (FastList `items:` tag 12 /
+        /// ForEach tag 10) in a styled recognition wrapper carrying
+        /// the collection extraction (the count source minus its
+        /// trailing list-length step) under
+        /// `nexaPortableRowCollectionField`, so the node host can read
+        /// the live row item at tap time. Count-based lists are never
+        /// wrapped: their row actions take no hidden arguments.
+        func collectionRowWrapper(
+            id: UInt64,
+            countSource: NexaPortableExtractionSource,
+            child: NexaPortableNode
+        ) -> NexaPortableNode {
+            var collectionSteps = countSource.path
+            if collectionSteps.last == .listLength {
+                collectionSteps.removeLast()
+            }
+            let collectionSource = NexaPortableExtractionSource(
+                key: countSource.key,
+                stateID: countSource.stateID,
+                owner: countSource.owner,
+                fingerprint: countSource.fingerprint,
+                rowIndexed: countSource.rowIndexed,
+                path: collectionSteps,
+                fallbackValue: countSource.fallbackValue,
+                mode: 0
+            )
+            var spec = NexaPortableStyleSpec()
+            spec.dynamicFields = [NexaPortableStyleFieldValue(
+                field: nexaPortableRowCollectionField,
+                source: .extraction(collectionSource)
+            )]
+            return .styled(id: id, style: spec, child: child)
         }
 
         for id in postOrder {
@@ -1458,6 +1525,10 @@ enum NexaPortableProgramDecoder {
                 }
             }
             let styleSplit = try splitStyleArgument(node, constants: constants)
+            // Bindings owned by trailing dynamic style fields; the
+            // compiler merges them into `node.bindings` next to the
+            // primary value bindings (see `styleFieldBindingIDs`).
+            let dynamicBindingIDs = Set(styleSplit.dynamicFields.flatMap { styleFieldBindingIDs($0.1) })
             let values = styleSplit.values
             var output: NexaPortableNode
             switch node.kind {
@@ -1486,7 +1557,8 @@ enum NexaPortableProgramDecoder {
                         default: return nil
                         }
                     }
-                    guard node.bindings == expectedBindings else {
+                    guard Set(expectedBindings).allSatisfy({ node.bindings.contains($0) }),
+                          node.bindings.allSatisfy({ expectedBindings.contains($0) || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidPayload
                     }
                     var textArguments: [NexaPortableTextArgument] = []
@@ -1536,13 +1608,14 @@ enum NexaPortableProgramDecoder {
                 }
                 switch values[0] {
                 case .constant(let constantID):
-                    guard node.bindings.isEmpty,
+                    guard node.bindings.allSatisfy({ dynamicBindingIDs.contains($0) }),
                           let value = constants[safe: Int(constantID)] else {
                         throw NexaPortableProgramDecodeError.invalidPayload
                     }
                     output = .text(id: id, value: .constant(try textValue(value)))
                 case .binding(let bindingID):
-                    guard node.bindings == [bindingID],
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }),
                           let direct = directBindings[bindingID],
                           bindingsByID[bindingID]?.dependencies == [direct.stateID] else {
                         throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
@@ -1552,7 +1625,8 @@ enum NexaPortableProgramDecoder {
                     initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
                     output = .text(id: id, value: .binding(key, fallback: try textValue(direct.value)))
                 case let .extraction(bindingID, rowIndexed, path, fallback):
-                    guard node.bindings == [bindingID] else {
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
                     }
                     let (source, extracted) = try resolveExtraction(
@@ -1567,7 +1641,8 @@ enum NexaPortableProgramDecoder {
                         value: .extraction(source, fallback: try textValue(extracted))
                     )
                 case let .extractionMode(bindingID, mode, path, fallback):
-                    guard node.bindings == [bindingID] else {
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
                     }
                     let (source, extracted) = try resolveExtractionMode(
@@ -1592,7 +1667,7 @@ enum NexaPortableProgramDecoder {
                 }
                 guard values.count == 3,
                       node.childSlots.isEmpty,
-                      node.bindings.isEmpty,
+                      node.bindings.allSatisfy({ dynamicBindingIDs.contains($0) }),
                       node.functions.isEmpty,
                       case .constant(let resourceConstantID) = values[0],
                       case .bool(let fill) = values[1],
@@ -1627,13 +1702,14 @@ enum NexaPortableProgramDecoder {
                 let title: NexaPortableText
                 switch values[0] {
                 case .constant(let constantID):
-                    guard node.bindings.isEmpty,
+                    guard node.bindings.allSatisfy({ dynamicBindingIDs.contains($0) }),
                           let value = constants[safe: Int(constantID)] else {
                         throw NexaPortableProgramDecodeError.invalidPayload
                     }
                     title = .constant(try textValue(value))
                 case .binding(let bindingID):
-                    guard node.bindings == [bindingID],
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }),
                           let direct = directBindings[bindingID],
                           bindingsByID[bindingID]?.dependencies == [direct.stateID] else {
                         throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
@@ -1643,7 +1719,8 @@ enum NexaPortableProgramDecoder {
                     initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
                     title = .binding(key, fallback: try textValue(direct.value))
                 case let .extraction(bindingID, rowIndexed, path, fallback):
-                    guard node.bindings == [bindingID] else {
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
                     }
                     let (source, extracted) = try resolveExtraction(
@@ -1658,7 +1735,8 @@ enum NexaPortableProgramDecoder {
                     }
                     title = .extraction(source, fallback: label)
                 case let .extractionMode(bindingID, mode, path, fallback):
-                    guard node.bindings == [bindingID] else {
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
                     }
                     let (source, extracted) = try resolveExtractionMode(
@@ -1681,7 +1759,7 @@ enum NexaPortableProgramDecoder {
             case 3, 4, 5:
                 guard values.count == 1,
                       node.childSlots.count == 1,
-                      node.bindings.isEmpty,
+                      node.bindings.allSatisfy({ dynamicBindingIDs.contains($0) }),
                       node.functions.isEmpty,
                       case .constant(let spacingIndex) = values[0],
                       let spacingConstant = constants[safe: Int(spacingIndex)],
@@ -1723,7 +1801,8 @@ enum NexaPortableProgramDecoder {
                             throw NexaPortableProgramDecodeError.unsupportedProgramShape(
                                 "sectioned FastList requires one collection extraction, header templates, and one row template")
                         }
-                        guard node.bindings == [collectionBinding] else {
+                        guard node.bindings.contains(collectionBinding),
+                              node.bindings.allSatisfy({ $0 == collectionBinding || dynamicBindingIDs.contains($0) }) else {
                             throw NexaPortableProgramDecodeError.invalidBinding(collectionBinding)
                         }
                         let (countSource, extractedCount) = try resolveExtractionMode(
@@ -1775,7 +1854,8 @@ enum NexaPortableProgramDecoder {
                             "FastList items requires one collection extraction and one row template"
                         )
                     }
-                    guard node.bindings == [collectionBinding] else {
+                    guard node.bindings.contains(collectionBinding),
+                              node.bindings.allSatisfy({ $0 == collectionBinding || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(collectionBinding)
                     }
                     let (countSource, extractedCount) = try resolveExtractionMode(
@@ -1790,10 +1870,14 @@ enum NexaPortableProgramDecoder {
                           (0...100_000).contains(itemCount) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(collectionBinding)
                     }
-                    output = .virtualizedCount(
+                    output = collectionRowWrapper(
                         id: id,
-                        count: .extraction(countSource, fallback: Int(itemCount)),
-                        rowTemplate: childSlots[0][0]
+                        countSource: countSource,
+                        child: .virtualizedCount(
+                            id: id,
+                            count: .extraction(countSource, fallback: Int(itemCount)),
+                            rowTemplate: childSlots[0][0]
+                        )
                     )
                     break
                 }
@@ -1801,14 +1885,13 @@ enum NexaPortableProgramDecoder {
                       node.childSlots.count == 1,
                       childSlots.count == 1,
                       childSlots[0].count == 1,
-                      node.bindings.count <= 1,
                       node.functions.isEmpty else {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList requires one count and one row template")
                 }
                 let count: NexaPortableCount
                 switch values[0] {
                 case .constant(let constantID):
-                    guard node.bindings.isEmpty,
+                    guard node.bindings.allSatisfy({ dynamicBindingIDs.contains($0) }),
                           let value = constants[safe: Int(constantID)],
                           case .i32(let constantCount) = value,
                           (0...100_000).contains(constantCount) else {
@@ -1816,7 +1899,8 @@ enum NexaPortableProgramDecoder {
                     }
                     count = .constant(Int(constantCount))
                 case .binding(let bindingID):
-                    guard node.bindings == [bindingID],
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }),
                           let direct = directBindings[bindingID],
                           bindingsByID[bindingID]?.dependencies == [direct.stateID],
                           case .i32(let boundCount) = direct.value else {
@@ -1830,7 +1914,8 @@ enum NexaPortableProgramDecoder {
                     initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
                     count = .binding(key, fallback: Int(boundCount))
                 case let .extraction(bindingID, rowIndexed, path, fallback):
-                    guard node.bindings == [bindingID] else {
+                    guard node.bindings.contains(bindingID),
+                          node.bindings.allSatisfy({ $0 == bindingID || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
                     }
                     let (source, extracted) = try resolveExtraction(
@@ -1917,7 +2002,7 @@ enum NexaPortableProgramDecoder {
                     if case .i64(let tag) = argument { return tag }
                     return nil
                 }
-                if abi8Tags.contains(10) {
+                if values.count == 2, abi8Tags.contains(10) {
                     guard minimumRuntimeABI >= 8,
                           values.count == 2,
                           node.childSlots.count == 1,
@@ -1926,7 +2011,8 @@ enum NexaPortableProgramDecoder {
                         throw NexaPortableProgramDecodeError.unsupportedProgramShape(
                             "ForEach requires one collection extraction")
                     }
-                    guard node.bindings == [collectionBinding] else {
+                    guard node.bindings.contains(collectionBinding),
+                              node.bindings.allSatisfy({ $0 == collectionBinding || dynamicBindingIDs.contains($0) }) else {
                         throw NexaPortableProgramDecodeError.invalidBinding(collectionBinding)
                     }
                     let (countSource, extractedCount) = try resolveExtractionMode(
@@ -1945,16 +2031,20 @@ enum NexaPortableProgramDecoder {
                     let rowTemplate: NexaPortableNode = rows.count == 1
                         ? rows[0]
                         : .stack(id: syntheticChildID(id, 10), children: rows)
-                    output = .virtualizedCount(
+                    output = collectionRowWrapper(
                         id: id,
-                        count: .extraction(countSource, fallback: Int(itemCount)),
-                        rowTemplate: rowTemplate
+                        countSource: countSource,
+                        child: .virtualizedCount(
+                            id: id,
+                            count: .extraction(countSource, fallback: Int(itemCount)),
+                            rowTemplate: rowTemplate
+                        )
                     )
                     break
                 }
                 if abi8Tags.contains(11) {
                     guard minimumRuntimeABI >= 8,
-                          values.count >= 2,
+                          (2...48).contains(values.count), node.functions.count <= 9,
                           case .constant(let adapterIndex) = values[0],
                           case .i64(11) = values[1],
                           let adapterConstant = constants[safe: Int(adapterIndex)],
@@ -2077,7 +2167,7 @@ enum NexaPortableProgramDecoder {
             return String(value)
         case .bytes:
             throw NexaPortableProgramDecodeError.unsupportedProgramShape("byte values cannot render as Text")
-        case .record, .enumValue, .list:
+        case .record, .enumValue, .list, .optional:
             throw NexaPortableProgramDecodeError.unsupportedProgramShape(
                 "aggregate constants cannot render as Text"
             )
@@ -2137,29 +2227,16 @@ private struct Reader {
         return Array(bytes[offset..<end])
     }
 
-    mutating func readUInt8() throws -> UInt8 { try readBytes(count: 1)[0] }
-
-    mutating func readUInt16() throws -> UInt16 {
-        let value = try readBytes(count: 2)
-        return UInt16(value[0]) | (UInt16(value[1]) << 8)
+    private mutating func integer<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
+        guard bytes.count - offset >= MemoryLayout<T>.size else { throw NexaPortableProgramDecodeError.invalidPayload }
+        defer { offset += MemoryLayout<T>.size }
+        return bytes.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: type)) }
     }
 
-    mutating func readUInt32() throws -> UInt32 {
-        let value = try readBytes(count: 4)
-        return UInt32(value[0]) | (UInt32(value[1]) << 8) | (UInt32(value[2]) << 16) | (UInt32(value[3]) << 24)
-    }
-
-    mutating func readUInt64() throws -> UInt64 {
-        let value = try readBytes(count: 8)
-        return UInt64(value[0])
-            | (UInt64(value[1]) << 8)
-            | (UInt64(value[2]) << 16)
-            | (UInt64(value[3]) << 24)
-            | (UInt64(value[4]) << 32)
-            | (UInt64(value[5]) << 40)
-            | (UInt64(value[6]) << 48)
-            | (UInt64(value[7]) << 56)
-    }
+    mutating func readUInt8() throws -> UInt8 { try integer(UInt8.self) }
+    mutating func readUInt16() throws -> UInt16 { try integer(UInt16.self) }
+    mutating func readUInt32() throws -> UInt32 { try integer(UInt32.self) }
+    mutating func readUInt64() throws -> UInt64 { try integer(UInt64.self) }
 
     mutating func readInt32() throws -> Int32 { Int32(bitPattern: try readUInt32()) }
     mutating func readInt64() throws -> Int64 { Int64(bitPattern: try readUInt64()) }

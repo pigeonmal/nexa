@@ -84,6 +84,10 @@ pub enum PortableStateValueTag {
     List = 7,
     Record = 8,
     Enum = 9,
+    /// ABI 10: an optional value (`None` wraps nothing).
+    Optional = 10,
+    /// ABI 10: a managed-heap object snapshot (class fields by ID).
+    HeapObject = 11,
 }
 
 /// Closed portable value set. Platform handles, transactions and opaque tasks
@@ -102,6 +106,19 @@ pub enum PortableStateValue {
     Enum {
         variant_id: u32,
         payload: Option<Box<PortableStateValue>>,
+    },
+    /// ABI 10: an optional value; `None` is the nil optional. Distinct
+    /// from `Null` so snapshot consumers can tell an absent optional
+    /// slot payload from a legacy null.
+    Optional(Option<Box<PortableStateValue>>),
+    /// ABI 10: a managed-heap object: class descriptor ID, heap-local
+    /// identity (stable across snapshot/restore so aliases that shared
+    /// one object before the snapshot share one again), and field
+    /// values in declaration order (field IDs are declaration indexes).
+    HeapObject {
+        type_id: u32,
+        id: u64,
+        fields: Vec<PortableStateField>,
     },
 }
 
@@ -124,6 +141,8 @@ impl PortableStateValue {
             Self::List(_) => PortableStateValueTag::List,
             Self::Record(_) => PortableStateValueTag::Record,
             Self::Enum { .. } => PortableStateValueTag::Enum,
+            Self::Optional(_) => PortableStateValueTag::Optional,
+            Self::HeapObject { .. } => PortableStateValueTag::HeapObject,
         }
     }
 }
@@ -564,6 +583,22 @@ fn validate_value(
         PortableStateValue::Enum { payload, .. } => {
             if let Some(payload) = payload {
                 validate_value(payload, depth + 1, budget)?;
+            }
+        }
+        PortableStateValue::Optional(payload) => {
+            if let Some(payload) = payload {
+                validate_value(payload, depth + 1, budget)?;
+            }
+        }
+        PortableStateValue::HeapObject { fields, .. } => {
+            validate_collection_len(fields.len())?;
+            let mut previous = None;
+            for field in fields {
+                if previous.is_some_and(|id| id >= field.field_id) {
+                    return Err(StateTransferError::InvalidRecordOrder);
+                }
+                previous = Some(field.field_id);
+                validate_value(&field.value, depth + 1, budget)?;
             }
         }
         PortableStateValue::Null

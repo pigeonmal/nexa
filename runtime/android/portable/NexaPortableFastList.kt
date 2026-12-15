@@ -10,9 +10,14 @@ internal fun NexaPortableFastList(
     sourceCount: NexaPortableListCount,
     rowTemplate: NexaPortableNode,
     bindings: NexaPortableBindingState,
-    dispatch: (UInt, ULong, ULong) -> Unit,
+    dispatch: (UInt, ULong, ULong, List<NexaPortableValue>) -> Unit,
     navigate: (Long) -> Unit,
     rowIndex: Int? = null,
+    // Collection extraction for FastList `items:`/ForEach rows
+    // (decoder recognition field 230); null for count-based rows,
+    // whose actions take no hidden arguments. Per-row contexts are
+    // minted here so button taps read the live item at tap time.
+    rowCollectionSource: NexaPortableExtractionSource? = null,
 ) {
     val count = when (sourceCount) {
         is NexaPortableListCount.Constant -> sourceCount.value
@@ -33,7 +38,12 @@ internal fun NexaPortableFastList(
             key = { index -> index.toLong() },
         ) { index ->
             key(index, rowTemplate.id) {
-                NexaPortableNodeHost(rowTemplate, bindings, dispatch, navigate, index)
+                NexaPortableNodeHost(
+                    rowTemplate, bindings, dispatch, navigate, index,
+                    rowContext = rowCollectionSource?.let {
+                        NexaPortableRowContext(it, index, null)
+                    },
+                )
             }
         }
     }
@@ -52,7 +62,7 @@ internal fun NexaPortableSectionsList(
     headerTemplates: List<NexaPortableNode>,
     rowTemplate: NexaPortableNode,
     bindings: NexaPortableBindingState,
-    dispatch: (UInt, ULong, ULong) -> Unit,
+    dispatch: (UInt, ULong, ULong, List<NexaPortableValue>) -> Unit,
     navigate: (Long) -> Unit,
 ) {
     // Recompose when the count extraction's state changes; the
@@ -101,6 +111,8 @@ internal fun NexaPortableSectionsList(
                     NexaPortableNodeHost(
                         rowTemplate, bindings, dispatch, navigate,
                         rowIndex = row, sectionIndex = sectionIndex,
+                        // ABI 9 sections convention: [item, index, section].
+                        rowContext = NexaPortableRowContext(collection, row, sectionIndex),
                     )
                 }
             }

@@ -360,6 +360,7 @@ mod tests {
                 .map(|namespace| nexa_ir::Plugin {
                     namespace: (*namespace).to_owned(),
                     idl_path: format!("/{namespace}/native.nxid"),
+                    abi: 1,
                 })
                 .collect(),
             plugin_assets: Vec::new(),

@@ -131,6 +131,20 @@ struct PortableTypes {
     /// ABI 9 synthetic result-enum descriptors keyed by (ok, err) types.
     result_ids: BTreeMap<(u32, u32), u32>,
     task_handle_id: Option<u32>,
+    /// ComponentRef handle descriptor (one synthetic record shape).
+    component_ref_id: Option<u32>,
+    /// `ComponentRefError<Failure>` enum descriptors keyed by failure
+    /// descriptor ID (0 = payload-less failure).
+    component_ref_error_ids: BTreeMap<u32, u32>,
+    /// Plugin error enum descriptors synthesized from typed catch arms,
+    /// keyed by namespace/type/arm signature.
+    plugin_error_ids: BTreeMap<String, u32>,
+    /// Synthetic record descriptors keyed by (field name, type ID) lists.
+    synthetic_record_ids: BTreeMap<Vec<(String, u32)>, u32>,
+    /// ABI 10 managed-heap class descriptors keyed by class name, plus
+    /// their declared (name, IR type) fields for member lowering.
+    class_ids: BTreeMap<String, u32>,
+    class_fields: BTreeMap<u32, Vec<(String, Type)>>,
     next_id: u32,
 }
 
@@ -150,6 +164,12 @@ impl PortableTypes {
             triple_ids: BTreeMap::new(),
             result_ids: BTreeMap::new(),
             task_handle_id: None,
+            component_ref_id: None,
+            component_ref_error_ids: BTreeMap::new(),
+            plugin_error_ids: BTreeMap::new(),
+            synthetic_record_ids: BTreeMap::new(),
+            class_ids: BTreeMap::new(),
+            class_fields: BTreeMap::new(),
             next_id: 6,
         };
         let mut names = BTreeSet::new();
@@ -317,11 +337,28 @@ impl PortableTypes {
             // pair record). Their register representations are I64
             // tokens / lists / lists of pair records respectively.
             Type::TaskHandle => Some(self.task_handle_descriptor()),
-            Type::Optional(inner) if **inner == Type::TaskHandle => {
-                // `TaskHandle?` is the launch-handle state shape; it
-                // registers as an I64 token (0 = no task) under an
-                // Optional descriptor for fingerprint fidelity.
-                let inner_id = self.task_handle_descriptor();
+            Type::ComponentRef { .. } => Some(self.component_ref_descriptor()),
+            Type::ComponentRefError(inner) => {
+                let failure_id = if **inner == Type::Void {
+                    0
+                } else if let Type::Plugin { namespace, name } = inner.as_ref() {
+                    // Plugin failure enums imported into the module
+                    // resolve to their declared enum descriptor; other
+                    // plugin types get one cached synthetic descriptor
+                    // (the host contract for variant indexes is the
+                    // IDL declaration order, which portable hosts
+                    // construct against the program's type section).
+                    match self.enum_ids.get(name).copied() {
+                        Some(id) => id,
+                        None => self.plugin_type_placeholder(namespace, name),
+                    }
+                } else {
+                    self.descriptor_id(inner)?
+                };
+                Some(self.component_ref_error_descriptor(failure_id))
+            }
+            Type::Optional(inner) => {
+                let inner_id = self.descriptor_id(inner)?;
                 self.optional_descriptor(inner_id)
             }
             Type::Set(element) => {
@@ -374,6 +411,31 @@ impl PortableTypes {
                 let err_id = self.descriptor_id(err)?;
                 Some(self.result_descriptor(ok_id, err_id))
             }
+            // ABI 10: user classes allocate managed-heap descriptors.
+            // The ID is reserved before field types resolve so a
+            // self-referential field type terminates on the cache.
+            Type::Class { name, fields, .. } => {
+                if let Some(existing) = self.class_ids.get(name) {
+                    return Some(*existing);
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                self.class_ids.insert(name.clone(), id);
+                self.class_fields.insert(id, fields.clone());
+                let mut declared = Vec::with_capacity(fields.len());
+                for (field_name, field_ty) in fields {
+                    let field_id = self.descriptor_id(field_ty)?;
+                    declared.push(TypeField {
+                        name: field_name.clone(),
+                        type_id: field_id,
+                    });
+                }
+                self.descriptors.push(TypeDescriptor {
+                    id,
+                    kind: TypeKind::Class(declared),
+                });
+                Some(id)
+            }
             _ => None,
         }
     }
@@ -392,8 +454,147 @@ impl PortableTypes {
         id
     }
 
+    /// ComponentRef handle descriptor: a synthetic one-field record
+    /// (`handle: Int64`). Values ride I64 registers as stable tokens
+    /// derived from the creation identity (see `component_ref_token`);
+    /// 0 is reserved for "no handle". This representation is
+    /// heap-independent: it does not require 1B's managed-heap object
+    /// store, and a future heap-backed handle can migrate the token
+    /// space without changing call sites.
+    fn component_ref_descriptor(&mut self) -> u32 {
+        if let Some(id) = self.component_ref_id {
+            return id;
+        }
+        let fields = vec![("handle".to_owned(), 4u32)];
+        let id = self.synthetic_record(&fields);
+        self.component_ref_id = Some(id);
+        id
+    }
+
+    /// `ComponentRefError<Failure>` enum descriptor: variant 0
+    /// `notAttached` (no payload), variant 1 `failure` (payload is the
+    /// failure descriptor, payload-less for `Void` failures).
+    fn component_ref_error_descriptor(&mut self, failure_id: u32) -> u32 {
+        if let Some(id) = self.component_ref_error_ids.get(&failure_id) {
+            return *id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.component_ref_error_ids.insert(failure_id, id);
+        self.descriptors.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Enum(vec![
+                nexa_program::EnumVariant {
+                    name: "notAttached".to_owned(),
+                    payload_type: None,
+                },
+                nexa_program::EnumVariant {
+                    name: "failure".to_owned(),
+                    payload_type: if failure_id == 0 {
+                        None
+                    } else {
+                        Some(failure_id)
+                    },
+                },
+            ]),
+        });
+        id
+    }
+
+    /// Synthetic record descriptor for `(field name, type ID)` lists,
+    /// allocated once per distinct shape.
+    fn synthetic_record(&mut self, fields: &[(String, u32)]) -> u32 {
+        let key: Vec<(String, u32)> = fields.to_vec();
+        if let Some(id) = self.synthetic_record_ids.get(&key) {
+            return *id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.synthetic_record_ids.insert(key, id);
+        self.descriptors.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Record(
+                fields
+                    .iter()
+                    .map(|(name, type_id)| TypeField {
+                        name: name.clone(),
+                        type_id: *type_id,
+                    })
+                    .collect(),
+            ),
+        });
+        id
+    }
+
+    /// Plugin error enum descriptor synthesized from typed catch arms:
+    /// variants in arm order, each payload the arm's parameter record
+    /// (payload-less when the arm binds no parameters). Cached per
+    /// namespace/type/arm signature so every handler for one logical
+    /// error type shares one descriptor ID; hosts delivering typed
+    /// failures construct enum values against this descriptor (variant
+    /// names and field order are the contract).
+    fn plugin_error_descriptor(
+        &mut self,
+        namespace: &str,
+        error_type: &str,
+        arms: &[(String, Vec<(String, Type)>)],
+    ) -> Option<u32> {
+        let mut resolved: Vec<(String, Option<u32>)> = Vec::with_capacity(arms.len());
+        for (variant, parameters) in arms {
+            if parameters.is_empty() {
+                resolved.push((variant.clone(), None));
+                continue;
+            }
+            let mut fields = Vec::with_capacity(parameters.len());
+            for (name, ty) in parameters {
+                fields.push((name.clone(), self.descriptor_id(ty)?));
+            }
+            resolved.push((variant.clone(), Some(self.synthetic_record(&fields))));
+        }
+        let mut key = format!("{namespace}.{error_type}");
+        for (variant, payload) in &resolved {
+            key.push_str(&format!("|{variant}:{payload:?}"));
+        }
+        if let Some(id) = self.plugin_error_ids.get(&key) {
+            return Some(*id);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.plugin_error_ids.insert(key, id);
+        self.descriptors.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Enum(
+                resolved
+                    .into_iter()
+                    .map(|(name, payload_type)| nexa_program::EnumVariant { name, payload_type })
+                    .collect(),
+            ),
+        });
+        Some(id)
+    }
+
+    /// Cached synthetic descriptor for a plugin type with no module
+    /// enum declaration (single placeholder variant; see the
+    /// `ComponentRefError` resolution note in `descriptor_id`).
+    fn plugin_type_placeholder(&mut self, namespace: &str, name: &str) -> u32 {
+        let key = format!("plugin-type::{namespace}.{name}");
+        if let Some(id) = self.plugin_error_ids.get(&key) {
+            return *id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.plugin_error_ids.insert(key, id);
+        self.descriptors.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Enum(vec![nexa_program::EnumVariant {
+                name: "unknown".to_owned(),
+                payload_type: None,
+            }]),
+        });
+        id
+    }
+
     fn optional_descriptor(&mut self, inner_id: u32) -> Option<u32> {
-        // Only TaskHandle optionals are allocated (see `descriptor_id`).
         let existing = self
             .descriptors
             .iter()
@@ -518,6 +719,13 @@ impl PortableTypes {
             self.descriptor_id(ty)?;
             return Some(RegisterType::I64);
         }
+        // ComponentRef handles ride I64 token registers (see
+        // `component_ref_descriptor`); the descriptor exists for
+        // fingerprint fidelity.
+        if matches!(ty, Type::ComponentRef { .. }) {
+            self.descriptor_id(ty)?;
+            return Some(RegisterType::I64);
+        }
         let id = self.descriptor_id(ty)?;
         descriptor_id_to_register_type(id, &self.descriptors, 0)
     }
@@ -598,9 +806,14 @@ impl PortableTypes {
                 });
                 id
             }
-            // Optionals/bytes are never allocated by this registry; mapping
-            // to an unallocated sentinel keeps callers fail-closed.
-            RegisterType::Optional(_) | RegisterType::Bytes => 0,
+            RegisterType::Object(id) => *id,
+            RegisterType::Optional(inner) => {
+                let inner_id = self.descriptor_id_for_register_type(inner);
+                self.optional_descriptor(inner_id).unwrap_or(0)
+            }
+            // Bytes/closures are never allocated by this registry;
+            // mapping to an unallocated sentinel keeps callers fail-closed.
+            RegisterType::Bytes | RegisterType::Closure(_) => 0,
         }
     }
 }
@@ -632,14 +845,19 @@ fn descriptor_id_to_register_type(
             Some(RegisterType::List(Box::new(RegisterType::ValueType(*pair))))
         }
         TypeKind::Optional(inner) => {
-            // Only `Optional<TaskHandle>` descriptors are allocated; the
-            // handle rides an I64 token register.
+            // `Optional<TaskHandle>` rides an I64 token register; every
+            // other optional maps to the general optional register type
+            // (ABI 10 heap-era optional values).
             match &descriptors.iter().find(|d| d.id == *inner)?.kind {
                 TypeKind::TaskHandle => Some(RegisterType::I64),
-                _ => None,
+                _ => Some(RegisterType::Optional(Box::new(
+                    descriptor_id_to_register_type(*inner, descriptors, depth + 1)?,
+                ))),
             }
         }
         TypeKind::Bytes => None,
+        // ABI 10: class descriptors ride managed-heap object handles.
+        TypeKind::Class(_) => Some(RegisterType::Object(id)),
     }
 }
 
@@ -650,6 +868,13 @@ struct StateInfo {
     register_type: RegisterType,
     /// Section-2 descriptor ID of the declared state type.
     type_id: u32,
+}
+
+#[derive(Default, Debug)]
+struct NavigationTable {
+    names: BTreeMap<u64, String>,
+    returns: BTreeMap<String, Type>,
+    parameters: BTreeMap<u64, Vec<StateId>>,
 }
 
 /// Compile-time inline scope for render lowering (custom components and
@@ -688,6 +913,12 @@ struct RenderScope {
     /// ABI 8 section-header context: reads of this name resolve to the
     /// section index value against the named collection state.
     section_name: Option<(String, StateInfo)>,
+    /// Enclosing screen name for navigation-result lowering
+    /// (`Navigation.back(result:)`), set at screen-template roots.
+    screen_name: Option<String>,
+    /// Screen ID -> screen name for `Navigation.pushForResult`
+    /// destination resolution at every lowering site.
+    navigation: std::sync::Arc<NavigationTable>,
 }
 
 #[derive(Clone)]
@@ -776,6 +1007,9 @@ fn ir_type_for_register_type(types: &PortableTypes, ty: &RegisterType) -> Type {
             }
             Type::Void
         }
+        // Heap/closure registers have no IR name in this best-effort
+        // inverse mapping; fall back to `Void` like unrecognized shapes.
+        RegisterType::Object(_) | RegisterType::Closure(_) => Type::Void,
     }
 }
 
@@ -1063,8 +1297,15 @@ pub fn lower_portable_with_declarations_and_all_resources(
             ));
         }
         let binding = BindingId(raw_id);
-        let initializer = lower_constant_expr(&state.initial, &mut portable_types, &state.ty)
-            .map_err(|why| unsupported(&path, "state initializer", &why))?;
+        let initializer = if matches!(state.ty, Type::ComponentRef { .. }) {
+            Some((
+                Constant::I64(component_ref_state_token(id.0)),
+                RegisterType::I64,
+            ))
+        } else {
+            lower_constant_expr(&state.initial, &mut portable_types, &state.ty)
+                .map_err(|why| unsupported(&path, "state initializer", &why))?
+        };
         // The lowered register type is authoritative: `value_type` cannot
         // recover the element type of an empty list constant.
         if initializer
@@ -1129,6 +1370,19 @@ pub fn lower_portable_with_declarations_and_all_resources(
         bindings.iter().map(|binding| binding.id).collect();
     if let Some(screen_list) = screens.as_deref() {
         for screen in screen_list {
+            // Navigation result channel: the declared return type must
+            // have a portable register representation so
+            // `back(result:)` / `pushForResult` values can ride the
+            // typed capability channel.
+            if let Some(return_type) = &screen.return_type
+                && portable_types.register_type(return_type).is_none()
+            {
+                return Err(unsupported(
+                    &format!("screen `{}`", screen.name),
+                    "screen return type",
+                    "screen return type is outside the portable subset; the navigation result channel carries Bool, String, Int32, Int64, Float64, record, enum, list, and optional values",
+                ));
+            }
             let owner = stable_u32(&format!(
                 "{}::owner::screen::{}",
                 module.app_name, screen.name
@@ -1221,6 +1475,33 @@ pub fn lower_portable_with_declarations_and_all_resources(
         }
     }
 
+    let navigation = std::sync::Arc::new(NavigationTable {
+        names: module
+            .screens
+            .iter()
+            .map(|s| (s.id.0 as u64, s.name.clone()))
+            .collect(),
+        returns: module
+            .screens
+            .iter()
+            .filter_map(|s| s.return_type.clone().map(|t| (s.name.clone(), t)))
+            .collect(),
+        parameters: module
+            .screens
+            .iter()
+            .map(|s| {
+                (
+                    s.id.0 as u64,
+                    s.parameters
+                        .iter()
+                        .filter_map(|p| {
+                            screen_states.get(&s.name)?.get(&p.name).map(|info| info.id)
+                        })
+                        .collect(),
+                )
+            })
+            .collect(),
+    });
     let mut functions = Vec::with_capacity(module.functions.len() + all_hook_functions.len());
     for function in module.functions.iter().chain(all_hook_functions.iter()) {
         let info = function_infos.get(&function.name).ok_or_else(|| {
@@ -1240,10 +1521,12 @@ pub fn lower_portable_with_declarations_and_all_resources(
             &mut portable_types,
         )?;
         // Screen lifecycle hooks resolve screen-local state by source name.
+        lowerer.navigation = navigation.clone();
         if let Some(rest) = function.name.strip_prefix("__portable_screen_") {
             for (screen_name, locals) in &screen_states {
                 if rest.starts_with(&format!("{screen_name}_on_")) {
                     lowerer.scoped_states = locals.clone();
+                    lowerer.current_screen = Some(screen_name.clone());
                     break;
                 }
             }
@@ -1295,6 +1578,8 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     &module.components,
                     &RenderScope {
                         locals: screen_states.get(&screen.name).cloned().unwrap_or_default(),
+                        screen_name: Some(screen.name.clone()),
+                        navigation: navigation.clone(),
                         ..RenderScope::default()
                     },
                     &mut state_slots,
@@ -1302,6 +1587,38 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     &mut state_ids,
                     &mut used_binding_ids,
                 )?);
+            }
+            // Screen hooks use the ABI 8 lifecycle marker without a child
+            // slot, distinct from node/component markers that own a slot.
+            if screen.on_appear.is_some()
+                && capabilities
+                    .iter()
+                    .any(|c| c.stable_id.starts_with("navigation.push-for-result."))
+            {
+                let name = format!("__portable_screen_{}_on_appear", screen.name);
+                let hook = function_infos
+                    .get(&name)
+                    .ok_or_else(|| unsupported(&name, "screen hook", "missing function"))?;
+                let id = NodeId(stable_u64(&format!(
+                    "{}::screen-hook::{name}",
+                    module.app_name
+                )));
+                if !node_ids.insert(id) {
+                    return Err(unsupported(&name, "screen hook", "node identity collision"));
+                }
+                roots.push(id);
+                nodes.push(RenderNode {
+                    id,
+                    kind: BuiltinNodeKind::Other,
+                    arguments: vec![TypedNodeValue::I64(if screen.on_appear_async {
+                        21
+                    } else {
+                        20
+                    })],
+                    child_slots: vec![],
+                    bindings: vec![],
+                    functions: vec![hook.id],
+                });
             }
             templates.push(RenderTemplate {
                 id: TemplateId(screen_id),
@@ -1530,8 +1847,16 @@ pub fn lower_portable_with_declarations_and_all_resources(
         });
     // ABI 9: ListAppend (46) and throw/catch opcodes (47..=49), plus
     // the synthetic triple/result descriptors they ride with (record/
-    // enum machinery is ABI 5/6, so the opcode scan is the gate).
+    // enum machinery is ABI 5/6, so the opcode scan is the gate), and
+    // conditional dynamic style-field values (node-value tag 9).
     // Mirrors the program validator.
+    fn arg_uses_conditional(value: &TypedNodeValue) -> bool {
+        match value {
+            TypedNodeValue::Conditional { .. } => true,
+            TypedNodeValue::StyleField { value, .. } => arg_uses_conditional(value),
+            _ => false,
+        }
+    }
     let requires_abi9 = functions.iter().any(|function| {
         function.instructions.iter().any(|instruction| {
             matches!(
@@ -1542,7 +1867,36 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     | Instruction::ExitTry
             )
         })
+    }) || templates.iter().any(|template| {
+        template
+            .nodes
+            .iter()
+            .any(|node| node.arguments.iter().any(arg_uses_conditional))
     });
+    // ABI 10: optional values, sort/group by parallel keys, closure
+    // values, and managed-heap objects (opcodes 50..=59), plus the
+    // Class descriptors that ride them. Mirrors the program validator.
+    let requires_abi10 = portable_types
+        .descriptors
+        .iter()
+        .any(|descriptor| matches!(descriptor.kind, TypeKind::Class(_)))
+        || functions.iter().any(|function| {
+            function.instructions.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::MakeOptional { .. }
+                        | Instruction::UnwrapOptional { .. }
+                        | Instruction::OptionalIsSome { .. }
+                        | Instruction::SortList { .. }
+                        | Instruction::GroupList { .. }
+                        | Instruction::MakeClosure { .. }
+                        | Instruction::CallClosure { .. }
+                        | Instruction::MakeObject { .. }
+                        | Instruction::GetObjectField { .. }
+                        | Instruction::SetObjectField { .. }
+                )
+            })
+        });
     let types_and_constants = TypesAndConstants {
         types: std::mem::take(&mut portable_types.descriptors),
         constants,
@@ -1550,7 +1904,9 @@ pub fn lower_portable_with_declarations_and_all_resources(
     let program = PortableProgram {
         manifest: Manifest {
             app_identity: module.app_name.clone(),
-            minimum_runtime_abi: if requires_abi9 {
+            minimum_runtime_abi: if requires_abi10 {
+                10
+            } else if requires_abi9 {
                 9
             } else if requires_abi8 {
                 8
@@ -1720,8 +2076,15 @@ fn allocate_scoped_state(
             "stable scoped binding ID collision",
         ));
     }
-    let initializer = lower_constant_expr(&state.initial, types, &state.ty)
-        .map_err(|why| unsupported(path, "scoped state initializer", &why))?;
+    let initializer = if matches!(state.ty, Type::ComponentRef { .. }) {
+        Some((
+            Constant::I64(component_ref_state_token(id.0)),
+            RegisterType::I64,
+        ))
+    } else {
+        lower_constant_expr(&state.initial, types, &state.ty)
+            .map_err(|why| unsupported(path, "scoped state initializer", &why))?
+    };
     if initializer
         .as_ref()
         .is_some_and(|(_, ty)| ty != &register_type)
@@ -1962,13 +2325,15 @@ fn portable_screen_order(module: &Module) -> Result<Option<Vec<&Screen>>, Portab
         // them through the host session before the screen mounts).
         // Screen onFocus/onBlur lower to entry functions alongside
         // onAppear/onDisappear in `synthetic_hook_functions`.
-        if screen.return_type.is_some() {
-            return Err(unsupported(
-                &path,
-                "screen return type",
-                "screen return values are not represented in the portable render ABI (Navigation.back(result:) needs a typed result channel from host session to caller, which the portable ABI does not carry)",
-            ));
-        }
+        // Screen return values ride a typed navigation result channel
+        // (`navigation.push-for-result.<screen>` /
+        // `navigation.back-with-result.<screen>` capabilities, ABI 1):
+        // `Navigation.pushForResult` suspends the caller on the push
+        // capability; `Navigation.back(result:)` on the destination
+        // delivers the typed value through the host session to the
+        // suspended continuation as an `Optional` result. The declared
+        // return type's register representability is validated during
+        // screen-state allocation in `lower_portable_with_declarations_and_all_resources`.
         if screen.status_bar.is_some() || screen.navigation_title.is_some() {
             return Err(unsupported(
                 &path,
@@ -2122,18 +2487,24 @@ fn collect_function_info(
         if function.is_async {
             validate_async_body(function, is_awaited_helper)?;
         }
-        if function.receiver.is_some()
-            || (function.is_throwing && function.is_async)
+        // ABI 10: synchronous user-class methods without extra stored-
+        // property initializers lower with the receiver as register 0
+        // (a managed-heap handle); all other receiver forms remain
+        // precise blockers.
+        let user_class_method = matches!(function.receiver, Some(Type::Class { .. }))
+            && !function.is_async
+            && function.class_initializers.is_empty();
+        if (function.receiver.is_some() && !user_class_method)
             || (function.is_async && !is_awaited_helper && !function.locals.is_empty())
-            || !function.class_initializers.is_empty()
+            || (!function.class_initializers.is_empty() && !user_class_method)
         {
             return Err(unsupported(
                 &path,
                 "function form",
-                "only synchronous functions without receivers or class initialization are supported; synchronous `throws` functions lower through ABI 9 throw/catch, throwing async functions remain blocked (handlers do not persist across suspension), and async entries remain the scalar subset, while awaited async helpers may use the full register types",
+                "only synchronous functions without receivers (or synchronous user-class methods without class initializers, ABI 10) are supported; `throws` functions (sync and async) lower through ABI 9 throw/catch with handlers persisting across suspension, async class methods and classes with stored-property initializers beyond constructor parameters remain blocked, and async entries remain the scalar subset, while awaited async helpers may use the full register types",
             ));
         }
-        // ABI 9: synchronous throwing functions carry a typed failure
+        // Throwing functions (sync and async) carry a typed failure
         // payload register type that catch handlers bind.
         let failure = if function.is_throwing {
             // Untyped `throws` (the free-function form) carries a
@@ -2151,7 +2522,19 @@ fn collect_function_info(
         } else {
             None
         };
-        let mut arguments = Vec::with_capacity(function.parameters.len());
+        let mut arguments = Vec::with_capacity(function.parameters.len() + 1);
+        // ABI 10: a user-class receiver binds register 0; declared
+        // parameters follow it (see `FunctionLowerer::new`).
+        if let Some(receiver) = &function.receiver {
+            let receiver_ty = types.register_type(receiver).ok_or_else(|| {
+                unsupported(
+                    &path,
+                    "receiver type",
+                    "receiver type is outside the portable subset",
+                )
+            })?;
+            arguments.push(receiver_ty);
+        }
         for parameter in &function.parameters {
             // Startable async entries keep the scalar-only parameter
             // subset; synchronous functions and awaited async helpers
@@ -2318,33 +2701,103 @@ fn collect_task_launch_functions(
 /// Deterministic portable capability identity for a receiver-less
 /// plugin `NativeCall` (ABI 8): `plugin.<namespace>.<name>` with each
 /// segment camelCase-normalized to kebab-case and lowercased, matching
-/// the section-6 stable-ID charset. The plugin ABI version is pinned
-/// to 1 because typed IR carries only the plugin namespace and IDL
-/// path (`nexa_ir::Plugin`); threading manifest ABI versions into IR
-/// is the recorded lead integration item.
-fn plugin_capability_stable_id(namespace: &str, name: &str) -> String {
-    fn segment(text: &str) -> String {
-        let mut out = String::new();
-        for ch in text.chars() {
-            if ch.is_ascii_uppercase() {
-                if !out.is_empty() && !out.ends_with('-') {
-                    out.push('-');
-                }
-                out.push(ch.to_ascii_lowercase());
-            } else if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                out.push(ch.to_ascii_lowercase());
-            } else {
+/// the section-6 stable-ID charset. The ABI version comes from the
+/// plugin manifest (`abi:`, threaded through `nexa_ir::Plugin::abi`;
+/// absent means 1).
+fn stable_id_segment(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() && !out.ends_with('-') {
                 out.push('-');
             }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
         }
-        out
     }
-    format!("plugin.{}.{}", segment(namespace), segment(name))
+    out
+}
+
+fn plugin_capability_stable_id(namespace: &str, name: &str) -> String {
+    format!(
+        "plugin.{}.{}",
+        stable_id_segment(namespace),
+        stable_id_segment(name)
+    )
+}
+
+/// Navigation result-channel capabilities (ABI 1). The push capability
+/// suspends the caller (`CallHostAsync`); the back capability is a
+/// synchronous host call on the destination screen delivering the typed
+/// result to the suspended caller's continuation.
+const NAVIGATION_BACK_STABLE_ID: &str = "navigation.back";
+
+fn push_for_result_stable_id(screen_name: &str) -> String {
+    format!(
+        "navigation.push-for-result.{}",
+        stable_id_segment(screen_name)
+    )
+}
+
+fn back_with_result_stable_id(screen_name: &str) -> String {
+    format!(
+        "navigation.back-with-result.{}",
+        stable_id_segment(screen_name)
+    )
+}
+
+fn navigation_capability_descriptor(
+    stable_id: &str,
+    abi_version: u32,
+    path: &str,
+) -> Result<CapabilityDescriptor, PortableCompileError> {
+    if stable_id.len() > 128 {
+        return Err(unsupported(
+            path,
+            "navigation capability identity",
+            &format!("stable capability ID `{stable_id}` exceeds 128 bytes"),
+        ));
+    }
+    let id = CapabilityId(stable_u32(stable_id));
+    if id.0 == 0 {
+        return Err(unsupported(
+            path,
+            "navigation capability identity",
+            "stable capability ID must not be zero",
+        ));
+    }
+    Ok(CapabilityDescriptor {
+        id,
+        stable_id: stable_id.to_owned(),
+        abi_version,
+    })
+}
+
+/// Stable identity token for a `ComponentRef` creation site.
+fn component_ref_token(namespace: &str, name: &str, identity: &str) -> i64 {
+    let raw = stable_u64(&format!("component-ref::{namespace}.{name}::{identity}"));
+    let token = raw as i64;
+    if token == 0 { 1 } else { token }
+}
+
+/// Whether an expression denotes a component handle (the receiver
+/// shape of portable ref-method calls).
+fn is_component_ref_expr(expression: &Expr) -> bool {
+    match expression {
+        Expr::Located { expression, .. } => is_component_ref_expr(expression),
+        Expr::State(_, ty) | Expr::Local(_, ty) => matches!(ty, Type::ComponentRef { .. }),
+        Expr::ComponentRefCreate { .. } => true,
+        _ => false,
+    }
 }
 
 fn plugin_capability_descriptor(
     namespace: &str,
     name: &str,
+    abi_version: u32,
     path: &str,
 ) -> Result<CapabilityDescriptor, PortableCompileError> {
     let stable_id = plugin_capability_stable_id(namespace, name);
@@ -2366,8 +2819,18 @@ fn plugin_capability_descriptor(
     Ok(CapabilityDescriptor {
         id,
         stable_id,
-        abi_version: 1,
+        abi_version,
     })
+}
+
+/// Manifest ABI for one plugin namespace from the module's plugin
+/// table (1 when the namespace is not declared there).
+fn plugin_abi_for(module: &Module, namespace: &str) -> u32 {
+    module
+        .plugins
+        .iter()
+        .find(|plugin| plugin.namespace == namespace)
+        .map_or(1, |plugin| u32::from(plugin.abi))
 }
 
 /// Collect every capability descriptor the program references:
@@ -2410,29 +2873,71 @@ fn collect_capabilities(
         insert(capability, &mut by_id)?;
     }
     let mut plugin_calls: BTreeSet<(String, String)> = BTreeSet::new();
-    let visit = |expr: &Expr, calls: &mut BTreeSet<(String, String)>| {
+    let mut ref_calls: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut push_destinations: BTreeSet<u64> = BTreeSet::new();
+    let mut nav_back_used = false;
+    let visit = |expr: &Expr,
+                 calls: &mut BTreeSet<(String, String)>,
+                 refs: &mut BTreeSet<(String, String)>,
+                 pushes: &mut BTreeSet<u64>| {
         if let Expr::NativeCall {
             namespace,
             name,
             receiver,
-            is_throwing: false,
             ..
         } = expr
-            && receiver.is_none()
             && !namespace.starts_with("__")
         {
-            calls.insert((namespace.clone(), name.clone()));
+            match receiver {
+                None => {
+                    calls.insert((namespace.clone(), name.clone()));
+                }
+                Some(receiver) if is_component_ref_expr(receiver) => {
+                    refs.insert((namespace.clone(), name.clone()));
+                }
+                _ => {}
+            }
+        }
+        if let Expr::NavigationPushForResult { destination, .. } = expr {
+            pushes.insert(destination.0 as u64);
         }
     };
+    let visit_actions_for_nav = |actions: &[Action], used: &mut bool| {
+        nexa_ir::walk::walk_action_tree(actions, &mut |action| {
+            if matches!(action, Action::NavigationBack) {
+                *used = true;
+            }
+        });
+    };
     for function in all_functions {
-        nexa_ir::walk::walk_expression(&function.body, &mut |expr| visit(expr, &mut plugin_calls));
+        nexa_ir::walk::walk_expression(&function.body, &mut |expr| {
+            visit(
+                expr,
+                &mut plugin_calls,
+                &mut ref_calls,
+                &mut push_destinations,
+            )
+        });
         for local in &function.locals {
             nexa_ir::walk::walk_expression(&local.initial, &mut |expr| {
-                visit(expr, &mut plugin_calls)
+                visit(
+                    expr,
+                    &mut plugin_calls,
+                    &mut ref_calls,
+                    &mut push_destinations,
+                )
             });
         }
         if let Some(actions) = &function.body_actions {
-            nexa_ir::walk::walk_actions(actions, &mut |expr| visit(expr, &mut plugin_calls));
+            nexa_ir::walk::walk_actions(actions, &mut |expr| {
+                visit(
+                    expr,
+                    &mut plugin_calls,
+                    &mut ref_calls,
+                    &mut push_destinations,
+                )
+            });
+            visit_actions_for_nav(actions, &mut nav_back_used);
         }
     }
     let mut node_lists: Vec<&[Node]> = vec![&module.body];
@@ -2444,15 +2949,72 @@ fn collect_capabilities(
     }
     for nodes in node_lists {
         nexa_ir::walk::walk_ir(nodes, &mut |_| {}, &mut |expr| {
-            visit(expr, &mut plugin_calls)
+            visit(
+                expr,
+                &mut plugin_calls,
+                &mut ref_calls,
+                &mut push_destinations,
+            )
         });
         nexa_ir::walk::walk_callback_actions(nodes, &mut |actions| {
-            nexa_ir::walk::walk_actions(actions, &mut |expr| visit(expr, &mut plugin_calls));
+            nexa_ir::walk::walk_actions(actions, &mut |expr| {
+                visit(
+                    expr,
+                    &mut plugin_calls,
+                    &mut ref_calls,
+                    &mut push_destinations,
+                )
+            });
+            visit_actions_for_nav(actions, &mut nav_back_used);
         });
     }
     for (namespace, name) in plugin_calls {
         let path = format!("plugin capability `{namespace}.{name}`");
-        let capability = plugin_capability_descriptor(&namespace, &name, &path)?;
+        let abi = plugin_abi_for(module, &namespace);
+        let capability = plugin_capability_descriptor(&namespace, &name, abi, &path)?;
+        insert(capability, &mut by_id)?;
+    }
+    // ComponentRef method capabilities: the handle token rides as the
+    // first argument; hosts resolve token -> attached native view.
+    for (namespace, name) in ref_calls {
+        let stable_id = format!(
+            "component-ref.{}.{}",
+            stable_id_segment(&namespace),
+            stable_id_segment(&name)
+        );
+        let path = format!("component ref capability `{namespace}.{name}`");
+        let abi = plugin_abi_for(module, &namespace);
+        let capability = navigation_capability_descriptor(&stable_id, abi, &path)?;
+        insert(capability, &mut by_id)?;
+    }
+    // Navigation result channel: one back-with-result descriptor per
+    // screen declaring a return type, one push-for-result descriptor
+    // per awaited destination, and the plain back descriptor when a
+    // `Navigation.back()` action appears anywhere.
+    for screen in &module.screens {
+        if screen.return_type.is_some() {
+            let stable_id = back_with_result_stable_id(&screen.name);
+            let path = format!("screen `{}` return channel", screen.name);
+            let capability = navigation_capability_descriptor(&stable_id, 1, &path)?;
+            insert(capability, &mut by_id)?;
+        }
+    }
+    for destination in push_destinations {
+        let Some(screen) = module.screens.iter().find(|s| s.id.0 as u64 == destination) else {
+            return Err(unsupported(
+                "navigation result channel",
+                "pushForResult destination",
+                "destination ScreenId does not identify a declared screen",
+            ));
+        };
+        let stable_id = push_for_result_stable_id(&screen.name);
+        let path = format!("screen `{}` push-for-result channel", screen.name);
+        let capability = navigation_capability_descriptor(&stable_id, 1, &path)?;
+        insert(capability, &mut by_id)?;
+    }
+    if nav_back_used {
+        let capability =
+            navigation_capability_descriptor(NAVIGATION_BACK_STABLE_ID, 1, "navigation back")?;
         insert(capability, &mut by_id)?;
     }
     // Button-action async entries synthesized during render lowering
@@ -2593,6 +3155,7 @@ fn action_tree_has_suspension(actions: &[Action]) -> bool {
                 ..
             }
         ) || matches!(expr, Expr::Call { is_async: true, .. })
+            || matches!(expr, Expr::NavigationPushForResult { .. })
             || matches!(expr, Expr::NativeCall { is_async: true, .. });
     });
     found
@@ -2620,23 +3183,16 @@ fn action_tree_has_sleep(actions: &[Action]) -> bool {
 /// functions, async hooks, sole-action Button launches) must return
 /// Void and contain at least one suspension. Awaited helpers
 /// (`allow_return_value == true`) may return a value and may be pure
-/// (no suspension). Branches and loops around suspension are supported
-/// by the unified action lowering plus the VM's call-stack frames; the
-/// remaining precise restrictions are throwing bodies, non-empty
-/// catches, non-Main task executors, and action kinds outside the
-/// portable subset.
+/// (no suspension). Branches, loops, and try/catch around suspension
+/// are supported by the unified action lowering plus the VM's
+/// handler-persisting call-stack frames; the remaining precise
+/// restrictions are non-Main task executors and action kinds outside
+/// the portable subset.
 fn validate_async_body(
     function: &Function,
     allow_return_value: bool,
 ) -> Result<(), PortableCompileError> {
     let path = format!("function `{}`", function.name);
-    if function.is_throwing {
-        return Err(unsupported(
-            &path,
-            "async error handling",
-            "throwing async functions are unsupported by the portable async subset",
-        ));
-    }
     if function.return_type != Type::Void && !allow_return_value {
         return Err(unsupported(
             &path,
@@ -2671,25 +3227,16 @@ fn validate_async_actions(actions: &[Action], path: &str) -> Result<(), Portable
                 error_catches,
                 catch_body,
             } => {
-                if !error_catches.is_empty() || !matches!(catch_body.as_deref(), Some([])) {
-                    return Err(unsupported(
-                        &action_path,
-                        "async error handling",
-                        "only an explicitly empty catch body without typed error arms is supported for awaited suspensions",
-                    ));
-                }
-                let is_suspension = matches!(
-                    body.as_slice(),
-                    [Action::Expression(Expr::TryAwait(_))] | [Action::Expression(Expr::Await(_))]
-                );
-                if !is_suspension {
-                    return Err(unsupported(
-                        &action_path,
-                        "async function body",
-                        "try bodies in async functions may contain only a single awaited suspension statement",
-                    ));
-                }
+                // General try/catch in async bodies: handlers persist
+                // across suspension in the VM executor, so bodies,
+                // flat catches, and typed arms all recurse freely.
                 validate_async_actions(body, &action_path)?;
+                for arm in error_catches {
+                    validate_async_actions(&arm.body, &action_path)?;
+                }
+                if let Some(catch) = catch_body {
+                    validate_async_actions(catch, &action_path)?;
+                }
             }
             Action::TaskLaunch {
                 executor: TaskExecutor::Main,
@@ -2772,6 +3319,13 @@ struct FunctionLowerer<'a> {
     async_mode: bool,
     /// Per-function suspension-site counter for stable suspension IDs.
     suspension_site: usize,
+    /// Enclosing screen for `Navigation.back(result:)` lowering.
+    current_screen: Option<String>,
+    /// Screen ID -> name for `pushForResult` destination resolution.
+    navigation: std::sync::Arc<NavigationTable>,
+    /// ABI 10: register 0 holds the user-class receiver handle in
+    /// class-method bodies (`Expr::This`); declared parameters follow.
+    receiver_register: Option<Register>,
 }
 
 #[derive(Default)]
@@ -2794,8 +3348,23 @@ impl<'a> FunctionLowerer<'a> {
     ) -> Result<Self, PortableCompileError> {
         let mut registers = Vec::with_capacity(info.arguments.len());
         let mut parameters = BTreeMap::new();
+        // ABI 10: user-class receiver occupies register 0.
+        let receiver_offset = usize::from(function.receiver.is_some());
+        let receiver_register = if receiver_offset == 1 {
+            let receiver_ty = info.arguments.first().cloned().ok_or_else(|| {
+                unsupported(
+                    &format!("function `{}`", function.name),
+                    "parameter list",
+                    "resolved receiver type is missing",
+                )
+            })?;
+            registers.push(receiver_ty);
+            Some(Register(0))
+        } else {
+            None
+        };
         for (index, parameter) in function.parameters.iter().enumerate() {
-            let register_index = u16::try_from(index).map_err(|_| {
+            let register_index = u16::try_from(index + receiver_offset).map_err(|_| {
                 unsupported(
                     &format!("function `{}`", function.name),
                     "parameter list",
@@ -2805,7 +3374,7 @@ impl<'a> FunctionLowerer<'a> {
             let register = Register(register_index);
             let ty = info
                 .arguments
-                .get(index)
+                .get(index + receiver_offset)
                 .ok_or_else(|| {
                     unsupported(
                         &format!("function `{}`", function.name),
@@ -2844,7 +3413,17 @@ impl<'a> FunctionLowerer<'a> {
             props: BTreeMap::new(),
             async_mode: false,
             suspension_site: 0,
+            current_screen: None,
+            navigation: Default::default(),
+            receiver_register,
         })
+    }
+
+    /// Attach navigation metadata from a render scope (screen name and
+    /// the module's screen tables).
+    fn with_scope_navigation(&mut self, scope: &RenderScope) {
+        self.current_screen = scope.screen_name.clone();
+        self.navigation = scope.navigation.clone();
     }
 
     fn lookup_local(&self, name: &str) -> Option<(Register, RegisterType)> {
@@ -3012,6 +3591,90 @@ impl<'a> FunctionLowerer<'a> {
             args: vec![argument],
         });
         Ok(())
+    }
+
+    /// Emit one awaited `Navigation.pushForResult` suspension: the
+    /// caller suspends on the per-destination push capability with the
+    /// destination argument registers; the host session pushes the
+    /// screen and resumes with an `Optional<result>` value (`None` on
+    /// cancel via plain `Navigation.back()`).
+    fn emit_navigation_push_for_result(
+        &mut self,
+        destination: nexa_ir::ScreenId,
+        arguments: &[Expr],
+        result_type: &Type,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        if !self.async_mode {
+            return Err(unsupported(
+                path,
+                "navigation push for result",
+                "`Navigation.pushForResult` must be awaited inside an async portable body",
+            ));
+        }
+        let Some(screen_name) = self.navigation.names.get(&(destination.0 as u64)).cloned() else {
+            return Err(unsupported(
+                path,
+                "navigation push for result",
+                "destination ScreenId does not identify a declared screen",
+            ));
+        };
+        let inner_ty = self.types.register_type(result_type).ok_or_else(|| {
+            unsupported(
+                path,
+                "screen return type",
+                "destination screen return type is outside the portable subset",
+            )
+        })?;
+        // Argument 0 is the destination screen's template ID (the
+        // stable ScreenId), so host sessions can route the push and
+        // match the later back event without reversing the capability
+        // hash; destination parameters follow in declaration order.
+        let destination_id = u32::try_from(destination.0).map_err(|_| {
+            unsupported(
+                path,
+                "navigation push for result",
+                "destination ScreenId cannot be represented as a portable template ID",
+            )
+        })?;
+        let (destination_register, _) =
+            self.emit_constant(Constant::I64(i64::from(destination_id)), RegisterType::I64)?;
+        let mut registers = Vec::with_capacity(arguments.len() + 1);
+        registers.push(destination_register);
+        for argument in arguments {
+            let (register, _) = self.lower_expr(argument, path)?;
+            registers.push(register);
+        }
+        // Publish the evaluated arguments to the destination's typed slots
+        // in the same VM transaction that suspends the caller.
+        let parameters = self
+            .navigation
+            .parameters
+            .get(&(destination.0 as u64))
+            .ok_or_else(|| unsupported(path, "screen parameters", "unknown destination"))?;
+        if parameters.len() != arguments.len() {
+            return Err(unsupported(
+                path,
+                "screen parameters",
+                "destination arity mismatch",
+            ));
+        }
+        for (&state, &src) in parameters.iter().zip(&registers[1..]) {
+            self.instructions
+                .push(Instruction::StoreState { state, src });
+        }
+        let stable_id = push_for_result_stable_id(&screen_name);
+        let descriptor = navigation_capability_descriptor(&stable_id, 1, path)?;
+        let result_ty = RegisterType::Optional(Box::new(inner_ty));
+        let dst = self.allocate(result_ty.clone(), path)?;
+        let suspension_id = self.next_suspension_id(&stable_id);
+        self.instructions.push(Instruction::CallHostAsync {
+            dst: Some(dst),
+            capability: descriptor.id,
+            suspension_id,
+            args: registers,
+        });
+        Ok((dst, result_ty))
     }
 
     /// Lower `Task.launch` (ABI 8): spawn the synthesized body function
@@ -3231,6 +3894,17 @@ impl<'a> FunctionLowerer<'a> {
         if let Some((dst, dst_ty)) = self.lookup_local(name) {
             let (src, ty) = self.lower_expr(value, path)?;
             if ty != dst_ty {
+                // ABI 10: present-value assignment to an optional
+                // local wraps, mirroring the state path below.
+                if let RegisterType::Optional(inner) = &dst_ty
+                    && ty == **inner
+                {
+                    self.instructions.push(Instruction::MakeOptional {
+                        dst,
+                        src: Some(src),
+                    });
+                    return Ok(());
+                }
                 return Err(unsupported(
                     path,
                     "assignment",
@@ -3247,6 +3921,41 @@ impl<'a> FunctionLowerer<'a> {
                 &format!("component prop `{name}` is immutable and cannot be assigned"),
             ));
         }
+        // ABI 10: bare receiver-field assignment inside a class
+        // method mutates the heap object (visible through aliases).
+        if let Some(receiver) = self.receiver_register
+            && let Some(RegisterType::Object(type_id)) =
+                self.registers.get(receiver.0 as usize).cloned()
+            && let Some(declared) = self.types.class_fields.get(&type_id).cloned()
+            && let Some((position, (_, declared_ty))) = declared
+                .iter()
+                .enumerate()
+                .find(|(_, (field, _))| field == name)
+        {
+            let expected_ty = self.types.register_type(declared_ty).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "assignment",
+                    "receiver field type is outside the portable subset",
+                )
+            })?;
+            let (src, ty) = self.lower_expr(value, path)?;
+            if ty != expected_ty {
+                return Err(unsupported(
+                    path,
+                    "assignment",
+                    "assigned value type does not match the receiver field",
+                ));
+            }
+            let field_index = u16::try_from(position)
+                .map_err(|_| unsupported(path, "assignment", "field index limit exceeded"))?;
+            self.instructions.push(Instruction::SetObjectField {
+                object: receiver,
+                field: field_index,
+                src,
+            });
+            return Ok(());
+        }
         let scoped = self.scoped_states.get(name).cloned();
         let Some(state) = scoped.as_ref().or_else(|| self.states.get(name)) else {
             return Err(unsupported(
@@ -3257,6 +3966,22 @@ impl<'a> FunctionLowerer<'a> {
         };
         let (src, ty) = self.lower_expr(value, path)?;
         if ty != state.register_type {
+            // ABI 10: assigning a present value to an optional slot
+            // wraps it (source-level optional assignment semantics).
+            if let RegisterType::Optional(inner) = &state.register_type
+                && ty == **inner
+            {
+                let wrapped = self.allocate(state.register_type.clone(), path)?;
+                self.instructions.push(Instruction::MakeOptional {
+                    dst: wrapped,
+                    src: Some(src),
+                });
+                self.instructions.push(Instruction::StoreState {
+                    state: state.id,
+                    src: wrapped,
+                });
+                return Ok(());
+            }
             return Err(unsupported(
                 path,
                 "assignment",
@@ -4716,21 +5441,108 @@ impl<'a> FunctionLowerer<'a> {
                     error_catches,
                     catch_body,
                 } => {
-                    if !self.async_mode {
-                        // ABI 9 synchronous try/catch: EnterTry/ExitTry
-                        // around the body; a thrown payload lands in
-                        // the catch block. Typed plugin-error arms
-                        // remain a precise blocker (their payloads are
-                        // plugin enum values with no portable register
-                        // representation). Flat catch bodies carry no
-                        // payload binding in IR, so none is bound here.
-                        if !error_catches.is_empty() {
-                            return Err(unsupported(
-                                &action_path,
-                                "try/catch",
-                                "typed error catch arms (plugin error variants) have no portable lowering; use a flat catch body",
-                            ));
+                    // Legacy ABI 3 shape (`try { await <one suspension> }
+                    // catch { }` in async bodies) keeps its historical
+                    // handler-free encoding byte-identically; every other
+                    // try/catch uses the unified handler lowering below.
+                    if self.async_mode
+                        && error_catches.is_empty()
+                        && matches!(catch_body.as_deref(), Some([]))
+                        && matches!(body.as_slice(), [Action::Expression(_)])
+                    {
+                        let [Action::Expression(awaited)] = body.as_slice() else {
+                            unreachable!("legacy shape checked above");
+                        };
+                        let inner = match awaited {
+                            Expr::TryAwait(inner) | Expr::Await(inner) => inner.as_ref(),
+                            other => other,
+                        };
+                        match inner {
+                            Expr::TimeCall {
+                                method: TimeMethod::Sleep,
+                                arguments,
+                                ..
+                            } => {
+                                let [argument] = arguments.as_slice() else {
+                                    return Err(unsupported(
+                                        &action_path,
+                                        "async capability arguments",
+                                        "`Time.sleep` requires exactly one scalar Int64 argument",
+                                    ));
+                                };
+                                self.emit_time_sleep(argument, &action_path)?;
+                            }
+                            _ => {
+                                self.lower_expr(inner, &action_path)?;
+                            }
                         }
+                        true
+                    } else {
+                        // Unified sync/async try/catch (ABI 9 + typed arms):
+                        // EnterTry/ExitTry around the body; a thrown payload
+                        // lands in the catch block. Handlers persist across
+                        // suspension in the VM executor, so async bodies use
+                        // this same lowering. Flat catches bind no payload;
+                        // typed plugin-error arms bind the synthesized error
+                        // enum register and dispatch per variant with
+                        // parameter-field extraction.
+                        let typed_descriptor: Option<u32> = if error_catches.is_empty() {
+                            None
+                        } else {
+                            let first = &error_catches[0];
+                            let mut seen_variants = BTreeSet::new();
+                            for arm in error_catches {
+                                if arm.namespace != first.namespace
+                                    || arm.error_type != first.error_type
+                                {
+                                    return Err(unsupported(
+                                        &action_path,
+                                        "try/catch",
+                                        "typed catch arms must all match one plugin error type",
+                                    ));
+                                }
+                                if !seen_variants.insert(arm.variant.clone()) {
+                                    return Err(unsupported(
+                                        &action_path,
+                                        "try/catch",
+                                        &format!(
+                                            "duplicate typed catch arm for variant `{}`",
+                                            arm.variant
+                                        ),
+                                    ));
+                                }
+                            }
+                            let arms: Vec<(String, Vec<(String, Type)>)> = error_catches
+                                .iter()
+                                .map(|arm| {
+                                    (
+                                        arm.variant.clone(),
+                                        arm.parameters
+                                            .iter()
+                                            .map(|(name, _, ty)| (name.clone(), ty.clone()))
+                                            .collect(),
+                                    )
+                                })
+                                .collect();
+                            Some(
+                            self.types
+                                .plugin_error_descriptor(
+                                    &first.namespace,
+                                    &first.error_type,
+                                    &arms,
+                                )
+                                .ok_or_else(|| {
+                                    unsupported(
+                                        &action_path,
+                                        "try/catch",
+                                        &format!(
+                                            "typed catch arm payload type for `{}.{}` is outside the portable subset",
+                                            first.namespace, first.error_type
+                                        ),
+                                    )
+                                })?,
+                        )
+                        };
                         struct FailureScan<'a> {
                             infos: &'a BTreeMap<String, FunctionInfo>,
                             types: &'a mut PortableTypes,
@@ -4758,6 +5570,19 @@ impl<'a> FunctionLowerer<'a> {
                                             self.failures.push(failure);
                                         }
                                     }
+                                    // Throwing plugin calls and awaited
+                                    // sleeps fail through the message
+                                    // channel: their payload register is
+                                    // String-typed for flat catches.
+                                    Expr::NativeCall {
+                                        is_throwing: true, ..
+                                    }
+                                    | Expr::TimeCall {
+                                        method: TimeMethod::Sleep,
+                                        ..
+                                    } => {
+                                        self.failures.push(RegisterType::String);
+                                    }
                                     _ => {}
                                 }
                                 nexa_ir::walk::walk_expr_children(expr, self);
@@ -4773,20 +5598,25 @@ impl<'a> FunctionLowerer<'a> {
                         for action in body.iter() {
                             scan.visit_action(action);
                         }
-                        let mut failure_ty = RegisterType::I32;
-                        for failure in &scan.failures {
-                            if failure != &failure_ty {
-                                failure_ty = failure.clone();
-                                break;
+                        let failure_ty = if let Some(descriptor_id) = typed_descriptor {
+                            RegisterType::ValueType(descriptor_id)
+                        } else {
+                            let mut failure_ty = RegisterType::I32;
+                            for failure in &scan.failures {
+                                if failure != &failure_ty {
+                                    failure_ty = failure.clone();
+                                    break;
+                                }
                             }
-                        }
-                        if scan.failures.iter().any(|f| f != &failure_ty) {
-                            return Err(unsupported(
-                                &action_path,
-                                "try/catch",
-                                "try body throws more than one failure type; portable catch handlers bind one typed payload register",
-                            ));
-                        }
+                            if scan.failures.iter().any(|f| f != &failure_ty) {
+                                return Err(unsupported(
+                                    &action_path,
+                                    "try/catch",
+                                    "try body throws more than one failure type; portable catch handlers bind one typed payload register",
+                                ));
+                            }
+                            failure_ty
+                        };
                         drop(scan);
                         let error_reg = self.allocate(failure_ty, &action_path)?;
                         let enter_at = self.instructions.len();
@@ -4816,56 +5646,144 @@ impl<'a> FunctionLowerer<'a> {
                                 ));
                             }
                         }
-                        let catch_falls = match catch_body {
-                            Some(actions) => self.lower_actions(actions, &action_path)?,
-                            None => true,
+                        let catch_falls = if let Some(descriptor_id) = typed_descriptor {
+                            // Typed plugin-error arms: dispatch on the
+                            // synthesized enum variant, extract each
+                            // arm's payload record fields into its
+                            // parameter bindings, then run the arm body.
+                            // Unmatched variants fall to the flat catch
+                            // body when present, else rethrow.
+                            let payload_ids: Vec<Option<u32>> = {
+                                let descriptor = self
+                                    .types
+                                    .descriptors
+                                    .iter()
+                                    .find(|d| d.id == descriptor_id)
+                                    .ok_or_else(|| {
+                                        unsupported(
+                                            &action_path,
+                                            "try/catch",
+                                            "synthesized plugin error descriptor is unavailable",
+                                        )
+                                    })?;
+                                match &descriptor.kind {
+                                    TypeKind::Enum(variants) => {
+                                        variants.iter().map(|v| v.payload_type).collect()
+                                    }
+                                    _ => {
+                                        return Err(unsupported(
+                                            &action_path,
+                                            "try/catch",
+                                            "synthesized plugin error descriptor is not an enum",
+                                        ));
+                                    }
+                                }
+                            };
+                            let variant_reg = self.allocate(RegisterType::I32, &action_path)?;
+                            self.instructions.push(Instruction::GetEnumVariant {
+                                dst: variant_reg,
+                                source: error_reg,
+                            });
+                            let mut arm_jumps = Vec::with_capacity(error_catches.len());
+                            for index in 0..error_catches.len() {
+                                let constant = self.const_i32(index as i32, &action_path)?;
+                                let equal = self.allocate(RegisterType::Bool, &action_path)?;
+                                self.instructions.push(Instruction::Equal {
+                                    dst: equal,
+                                    lhs: variant_reg,
+                                    rhs: constant,
+                                });
+                                let at = self.instructions.len();
+                                self.instructions.push(Instruction::JumpIf {
+                                    condition: equal,
+                                    target: 0,
+                                });
+                                arm_jumps.push(at);
+                            }
+                            let mut end_jumps: Vec<usize> = Vec::new();
+                            let fallback_falls = match catch_body {
+                                Some(actions) => self.lower_actions(actions, &action_path)?,
+                                None => {
+                                    self.instructions
+                                        .push(Instruction::Throw { src: error_reg });
+                                    false
+                                }
+                            };
+                            if fallback_falls {
+                                let at = self.instructions.len();
+                                self.instructions.push(Instruction::Jump { target: 0 });
+                                end_jumps.push(at);
+                            }
+                            let mut any_arm_falls = false;
+                            for (index, arm) in error_catches.iter().enumerate() {
+                                let target =
+                                    instruction_target(self.instructions.len(), &action_path)?;
+                                self.patch_jump_if(arm_jumps[index], target, &action_path)?;
+                                self.scopes.push(BTreeMap::new());
+                                if let Some(payload_id) = payload_ids.get(index).copied().flatten()
+                                {
+                                    let payload_reg = self.allocate(
+                                        RegisterType::ValueType(payload_id),
+                                        &action_path,
+                                    )?;
+                                    self.instructions.push(Instruction::GetEnumPayload {
+                                        dst: payload_reg,
+                                        source: error_reg,
+                                        variant: index as u32,
+                                    });
+                                    for (field, (param_name, _, param_ty)) in
+                                        arm.parameters.iter().enumerate()
+                                    {
+                                        let expected =
+                                            self.types.register_type(param_ty).ok_or_else(|| {
+                                                unsupported(
+                                                    &action_path,
+                                                    "try/catch",
+                                                    &format!(
+                                                        "catch parameter `{param_name}` type is outside the portable subset"
+                                                    ),
+                                                )
+                                            })?;
+                                        let field_reg =
+                                            self.allocate(expected.clone(), &action_path)?;
+                                        self.instructions.push(Instruction::GetField {
+                                            dst: field_reg,
+                                            record: payload_reg,
+                                            field: field as u16,
+                                        });
+                                        self.bind_local(
+                                            param_name,
+                                            field_reg,
+                                            expected,
+                                            &action_path,
+                                        )?;
+                                    }
+                                }
+                                let arm_falls = self.lower_actions(&arm.body, &action_path)?;
+                                self.scopes.pop();
+                                any_arm_falls |= arm_falls;
+                                if arm_falls {
+                                    let at = self.instructions.len();
+                                    self.instructions.push(Instruction::Jump { target: 0 });
+                                    end_jumps.push(at);
+                                }
+                            }
+                            let end = instruction_target(self.instructions.len(), &action_path)?;
+                            for at in end_jumps {
+                                self.patch_jump(at, end, &action_path)?;
+                            }
+                            fallback_falls || any_arm_falls
+                        } else {
+                            match catch_body {
+                                Some(actions) => self.lower_actions(actions, &action_path)?,
+                                None => true,
+                            }
                         };
                         if let Some(at) = end_jump {
                             let end = instruction_target(self.instructions.len(), &action_path)?;
                             self.patch_jump(at, end, &action_path)?;
                         }
                         body_falls || catch_falls
-                    } else {
-                        if !error_catches.is_empty() || !matches!(catch_body.as_deref(), Some([])) {
-                            return Err(unsupported(
-                                &action_path,
-                                "async error handling",
-                                "only an explicitly empty catch body without typed error arms is supported for awaited suspensions",
-                            ));
-                        }
-                        let [Action::Expression(awaited)] = body.as_slice() else {
-                            return Err(unsupported(
-                                &action_path,
-                                "async function body",
-                                "try bodies in async functions may contain only a single awaited suspension statement",
-                            ));
-                        };
-                        let inner = match awaited {
-                            Expr::TryAwait(inner) | Expr::Await(inner) => inner.as_ref(),
-                            other => other,
-                        };
-                        match inner {
-                            Expr::TimeCall {
-                                method: TimeMethod::Sleep,
-                                arguments,
-                                ..
-                            } => {
-                                let [argument] = arguments.as_slice() else {
-                                    return Err(unsupported(
-                                        &action_path,
-                                        "async capability arguments",
-                                        "`Time.sleep` requires exactly one scalar Int64 argument",
-                                    ));
-                                };
-                                self.emit_time_sleep(argument, &action_path)?;
-                            }
-                            _ => {
-                                // Awaited helper/plugin call inside try: lower
-                                // the call and discard its value.
-                                self.lower_expr(inner, &action_path)?;
-                            }
-                        }
-                        true
                     }
                 }
                 Action::CollectionMutation {
@@ -4874,6 +5792,126 @@ impl<'a> FunctionLowerer<'a> {
                     arguments,
                 } => {
                     self.lower_collection_mutation(name, *operation, arguments, &action_path)?;
+                    true
+                }
+                Action::NavigationBack => {
+                    // Typed result channel, cancel form: the host pops
+                    // and (for an awaiting caller) resumes it with a
+                    // null optional result.
+                    let descriptor = navigation_capability_descriptor(
+                        NAVIGATION_BACK_STABLE_ID,
+                        1,
+                        &action_path,
+                    )?;
+                    self.instructions.push(Instruction::CallHost {
+                        dst: None,
+                        capability: descriptor.id,
+                        args: vec![],
+                    });
+                    true
+                }
+                Action::NavigationBackWithResult { value } => {
+                    let Some(screen_name) = self.current_screen.clone() else {
+                        return Err(unsupported(
+                            &action_path,
+                            "navigation back with result",
+                            "the enclosing screen could not be resolved for the typed result channel",
+                        ));
+                    };
+                    let Some(expected) = self.navigation.returns.get(&screen_name).cloned() else {
+                        return Err(unsupported(
+                            &action_path,
+                            "navigation back with result",
+                            &format!(
+                                "screen `{screen_name}` does not declare a return type for `Navigation.back(result:)`"
+                            ),
+                        ));
+                    };
+                    let expected_ty = self.types.register_type(&expected).ok_or_else(|| {
+                        unsupported(
+                            &action_path,
+                            "screen return type",
+                            "screen return type is outside the portable subset",
+                        )
+                    })?;
+                    let (register, register_ty) = self.lower_expr(value, &action_path)?;
+                    if register_ty != expected_ty {
+                        return Err(unsupported(
+                            &action_path,
+                            "navigation back with result",
+                            "result value type does not match the enclosing screen's declared return type",
+                        ));
+                    }
+                    let stable_id = back_with_result_stable_id(&screen_name);
+                    let descriptor = navigation_capability_descriptor(&stable_id, 1, &action_path)?;
+                    self.instructions.push(Instruction::CallHost {
+                        dst: None,
+                        capability: descriptor.id,
+                        args: vec![register],
+                    });
+                    true
+                }
+                // ABI 10: heap field mutation through any object alias
+                // (`obj.field = value` on a user class). Plugin/native
+                // property writes stay precise blockers.
+                Action::NativePropertyAssign {
+                    receiver,
+                    property,
+                    value,
+                } => {
+                    let (receiver_reg, receiver_ty) = self.lower_expr(receiver, &action_path)?;
+                    let RegisterType::Object(type_id) = &receiver_ty else {
+                        return Err(unsupported(
+                            &action_path,
+                            "native property assignment",
+                            "portable property assignment requires a user-class heap object; plugin/native property writes remain blocked pending FFI handle exposure",
+                        ));
+                    };
+                    let Some(declared) = self.types.class_fields.get(type_id).cloned() else {
+                        return Err(unsupported(
+                            &action_path,
+                            "native property assignment",
+                            "property assignment requires a declared class value",
+                        ));
+                    };
+                    let Some((position, (_, declared_ty))) = declared
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (field, _))| field == property)
+                    else {
+                        return Err(unsupported(
+                            &action_path,
+                            "native property assignment",
+                            &format!("class has no field `{property}`"),
+                        ));
+                    };
+                    let expected_ty = self.types.register_type(declared_ty).ok_or_else(|| {
+                        unsupported(
+                            &action_path,
+                            "native property assignment",
+                            "field type is outside the portable subset",
+                        )
+                    })?;
+                    let (value_reg, value_ty) = self.lower_expr(value, &action_path)?;
+                    if value_ty != expected_ty {
+                        return Err(unsupported(
+                            &action_path,
+                            "native property assignment",
+                            "assigned value type does not match the declared field",
+                        ));
+                    }
+                    let field_index = u16::try_from(position).map_err(|_| {
+                        unsupported(
+                            &action_path,
+                            "native property assignment",
+                            "field index limit exceeded",
+                        )
+                    })?;
+                    self.instructions.push(Instruction::SetObjectField {
+                        object: receiver_reg,
+                        field: field_index,
+                        src: value_reg,
+                    });
                     true
                 }
                 _ => {
@@ -5058,6 +6096,45 @@ impl<'a> FunctionLowerer<'a> {
                     self.used_parameters.insert(name.clone());
                     return Ok((register, register_type));
                 }
+                // ABI 10: bare receiver-field reads inside class
+                // methods arrive as `State` reads (semantic binds
+                // constructor fields into the method scope); resolve
+                // them against the receiver handle. Parameters and
+                // locals above shadow fields, mirroring semantic.
+                if let Some(receiver) = self.receiver_register
+                    && let Some(RegisterType::Object(type_id)) =
+                        self.registers.get(receiver.0 as usize).cloned()
+                    && let Some(declared) = self.types.class_fields.get(&type_id).cloned()
+                    && let Some((position, (_, declared_ty))) = declared
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (field, _))| field == name)
+                {
+                    let field_ty = self.types.register_type(declared_ty).ok_or_else(|| {
+                        unsupported(
+                            path,
+                            "state read",
+                            "receiver field type is outside the portable subset",
+                        )
+                    })?;
+                    if self.types.register_type(ty).as_ref() != Some(&field_ty) {
+                        return Err(unsupported(
+                            path,
+                            "state read",
+                            "receiver field expression type does not match its declaration",
+                        ));
+                    }
+                    let field_index = u16::try_from(position).map_err(|_| {
+                        unsupported(path, "state read", "field index limit exceeded")
+                    })?;
+                    let dst = self.allocate(field_ty.clone(), path)?;
+                    self.instructions.push(Instruction::GetObjectField {
+                        dst,
+                        object: receiver,
+                        field: field_index,
+                    });
+                    return Ok((dst, field_ty));
+                }
                 if let Some(prop) = self.props.get(name).cloned()
                     && !matches!(&prop, Expr::State(prop_name, _) if prop_name == name)
                 {
@@ -5227,6 +6304,19 @@ impl<'a> FunctionLowerer<'a> {
                     }
                     other => self.lower_expr(other, path),
                 }
+            }
+            Expr::NavigationPushForResult {
+                destination,
+                arguments,
+                result_type,
+            } => self.emit_navigation_push_for_result(*destination, arguments, result_type, path),
+            Expr::ComponentRefCreate {
+                namespace,
+                name,
+                identity,
+            } => {
+                let token = component_ref_token(namespace, name, identity);
+                self.emit_constant(Constant::I64(token), RegisterType::I64)
             }
             Expr::NativeCall {
                 receiver,
@@ -5447,8 +6537,65 @@ impl<'a> FunctionLowerer<'a> {
             Expr::Closure { .. } => Err(unsupported(
                 path,
                 "closure expression",
-                "first-class closure values have no portable function-value representation; collection transforms inline their closures at lowering time (see lower_collection_transform)",
+                "standalone closure values cannot be typed by the current IR (closure parameter types are not carried on Expr::Closure and semantic lowering only admits closures as collection-transform callbacks); ABI 10 closure values (MakeClosure/CallClosure) are supported at the VM level and collection transforms accept closure-valued callbacks — see lower_collection_transform",
             )),
+            // ABI 10: the class-method receiver handle.
+            Expr::This(receiver_ty) => {
+                let Some(receiver) = self.receiver_register else {
+                    return Err(unsupported(
+                        path,
+                        "this expression",
+                        "`this` is only available inside a user-class method body",
+                    ));
+                };
+                let expected = self.types.register_type(receiver_ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "this expression",
+                        "receiver type is outside the portable subset",
+                    )
+                })?;
+                if self.registers[receiver.0 as usize] != expected {
+                    return Err(unsupported(
+                        path,
+                        "this expression",
+                        "receiver register type does not match its declaration",
+                    ));
+                }
+                Ok((receiver, expected))
+            }
+            // ABI 10: nil optional literals (and the legacy TaskHandle
+            // null-token path, which registers as I64 0).
+            Expr::Null(ty) => {
+                if matches!(ty, Type::Optional(inner) if **inner == Type::TaskHandle)
+                    || matches!(ty, Type::TaskHandle)
+                {
+                    // TaskHandle nil rides the I64 token 0 (ABI 8).
+                    let dst = self.allocate(RegisterType::I64, path)?;
+                    let index = push_constant(self.constants, Constant::I64(0), path)?;
+                    self.instructions
+                        .push(Instruction::Const { dst, value: index });
+                    return Ok((dst, RegisterType::I64));
+                }
+                let expected = self.types.register_type(ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "null literal",
+                        "null type is outside the portable subset",
+                    )
+                })?;
+                let RegisterType::Optional(_) = &expected else {
+                    return Err(unsupported(
+                        path,
+                        "null literal",
+                        "only optional null literals have a portable representation",
+                    ));
+                };
+                let dst = self.allocate(expected.clone(), path)?;
+                self.instructions
+                    .push(Instruction::MakeOptional { dst, src: None });
+                Ok((dst, expected))
+            }
             Expr::Coalesce(lhs, rhs) => {
                 // ABI 8 narrow coalesce: non-optional identity, and
                 // map-index optionals (`map[key] ?? default`) lowered
@@ -5505,12 +6652,48 @@ impl<'a> FunctionLowerer<'a> {
                     return Ok((dst, value_ty));
                 }
                 let (lhs_reg, lhs_ty) = self.lower_expr(lhs, path)?;
+                // ABI 10: general optional coalesce — the fallback is
+                // evaluated only on the nil path (oracle laziness).
+                // (TaskHandle optionals ride I64 tokens, so they never
+                // reach this branch and keep the identity path below.)
+                if let RegisterType::Optional(inner) = lhs_ty.clone() {
+                    let dst = self.allocate((*inner).clone(), path)?;
+                    let is_some = self.allocate(RegisterType::Bool, path)?;
+                    self.instructions.push(Instruction::OptionalIsSome {
+                        dst: is_some,
+                        src: lhs_reg,
+                    });
+                    let present_jump = self.instructions.len();
+                    self.instructions.push(Instruction::JumpIf {
+                        condition: is_some,
+                        target: 0,
+                    });
+                    let (rhs_reg, rhs_ty) = self.lower_expr(rhs, path)?;
+                    if rhs_ty != *inner {
+                        return Err(unsupported(
+                            path,
+                            "coalesce",
+                            "coalesce fallback type does not match the optional inner type",
+                        ));
+                    }
+                    self.instructions
+                        .push(Instruction::Move { dst, src: rhs_reg });
+                    let end_jump = self.instructions.len();
+                    self.instructions.push(Instruction::Jump { target: 0 });
+                    let present_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(present_jump, present_target, path)?;
+                    self.instructions
+                        .push(Instruction::UnwrapOptional { dst, src: lhs_reg });
+                    let end_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump(end_jump, end_target, path)?;
+                    return Ok((dst, (*inner).clone()));
+                }
                 let (rhs_reg, rhs_ty) = self.lower_expr(rhs, path)?;
                 if lhs_ty != rhs_ty {
                     return Err(unsupported(
                         path,
                         "coalesce",
-                        "non-optional coalesce operands must share one type; optional propagation beyond map-index coalesce is outside the portable subset",
+                        "non-optional coalesce operands must share one type",
                     ));
                 }
                 let _ = rhs_reg;
@@ -5616,7 +6799,20 @@ impl<'a> FunctionLowerer<'a> {
                 let mut registers = Vec::with_capacity(arguments.len());
                 for (index, argument) in arguments.iter().enumerate() {
                     let (register, register_type) = self.lower_expr(argument, path)?;
-                    if callee.arguments.get(index) != Some(&register_type) {
+                    // ABI 10: present values wrap into optional parameters.
+                    let register = match callee.arguments.get(index) {
+                        Some(expected) => {
+                            self.wrap_present(register, &register_type, expected, path)?
+                        }
+                        None => register,
+                    };
+                    let effective_ty = match callee.arguments.get(index) {
+                        Some(expected) if matches!(expected, RegisterType::Optional(inner) if **inner == register_type) => {
+                            expected.clone()
+                        }
+                        _ => register_type.clone(),
+                    };
+                    if callee.arguments.get(index) != Some(&effective_ty) {
                         return Err(unsupported(
                             path,
                             "function call",
@@ -5873,8 +7069,9 @@ impl<'a> FunctionLowerer<'a> {
                 name,
                 kind,
                 field_type,
+                optional,
                 ..
-            } => self.lower_member(base, name, kind, field_type, path),
+            } => self.lower_member(base, name, kind, field_type, *optional, path),
             Expr::Array(items) => {
                 if items.is_empty() {
                     return Err(unsupported(
@@ -5920,11 +7117,13 @@ impl<'a> FunctionLowerer<'a> {
                 ..
             } => {
                 if *optional {
-                    return Err(unsupported(
+                    return self.lower_optional_index(
+                        collection,
+                        index,
+                        collection_type,
+                        element_type,
                         path,
-                        "optional index",
-                        "optional-indexed reads are outside the portable subset",
-                    ));
+                    );
                 }
                 // ABI 8: `map[key]` lowers to `MapGet` over the pair
                 // list representation.
@@ -6109,6 +7308,32 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
+    /// ABI 10: if `actual_ty` is the present inner type of an optional
+    /// `expected_ty`, wrap `register` into a fresh optional register;
+    /// otherwise return the register unchanged (callers re-check).
+    fn wrap_present(
+        &mut self,
+        register: Register,
+        actual_ty: &RegisterType,
+        expected_ty: &RegisterType,
+        path: &str,
+    ) -> Result<Register, PortableCompileError> {
+        if actual_ty == expected_ty {
+            return Ok(register);
+        }
+        if let RegisterType::Optional(inner) = expected_ty
+            && actual_ty == inner.as_ref()
+        {
+            let wrapped = self.allocate(expected_ty.clone(), path)?;
+            self.instructions.push(Instruction::MakeOptional {
+                dst: wrapped,
+                src: Some(register),
+            });
+            return Ok(wrapped);
+        }
+        Ok(register)
+    }
+
     fn lower_record_construction(
         &mut self,
         name: &str,
@@ -6116,6 +7341,85 @@ impl<'a> FunctionLowerer<'a> {
         return_type: &Type,
         path: &str,
     ) -> Result<(Register, RegisterType), PortableCompileError> {
+        // ABI 10: user-class construction allocates a managed-heap
+        // object. Bounded subset: every declared field is a
+        // constructor parameter (classes with additional stored-
+        // property initializers fail precisely below).
+        if let Type::Class {
+            name: class_name,
+            fields: declared_fields,
+            constructor_parameter_count,
+        } = return_type
+        {
+            if class_name != name {
+                return Err(unsupported(
+                    path,
+                    "class construction",
+                    "constructor name does not match its declared class type",
+                ));
+            }
+            if *constructor_parameter_count != declared_fields.len() {
+                return Err(unsupported(
+                    path,
+                    "class construction",
+                    "classes with stored-property initializers beyond constructor parameters are outside the portable subset",
+                ));
+            }
+            if arguments.len() != declared_fields.len() {
+                return Err(unsupported(
+                    path,
+                    "class construction",
+                    "argument count does not match the class constructor parameters",
+                ));
+            }
+            let type_id = self.types.descriptor_id(return_type).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "class construction",
+                    "class type is outside the portable subset",
+                )
+            })?;
+            let canonical = self
+                .types
+                .class_fields
+                .get(&type_id)
+                .cloned()
+                .unwrap_or_default();
+            if canonical != *declared_fields {
+                return Err(unsupported(
+                    path,
+                    "class construction",
+                    "constructor fields do not match the declared class",
+                ));
+            }
+            let object_ty = RegisterType::Object(type_id);
+            let mut fields = Vec::with_capacity(arguments.len());
+            for (argument, (_, field_ty)) in arguments.iter().zip(canonical.iter()) {
+                let expected = self.types.register_type(field_ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "class construction",
+                        "constructor parameter type is outside the portable subset",
+                    )
+                })?;
+                let (register, register_ty) = self.lower_expr(argument, path)?;
+                let register = self.wrap_present(register, &register_ty, &expected, path)?;
+                if register_ty != expected
+                    && !matches!(&expected, RegisterType::Optional(inner) if **inner == register_ty)
+                {
+                    return Err(unsupported(
+                        path,
+                        "class construction",
+                        "argument type does not match the constructor parameter",
+                    ));
+                }
+                fields.push(register);
+            }
+            let dst = self.allocate(object_ty.clone(), path)?;
+            self.instructions
+                .push(Instruction::MakeObject { dst, fields });
+            return Ok((dst, object_ty));
+        }
         let Type::Struct {
             name: struct_name,
             fields: declared_fields,
@@ -6124,7 +7428,7 @@ impl<'a> FunctionLowerer<'a> {
             return Err(unsupported(
                 path,
                 "constructor call",
-                "only record (struct) construction is portable; class and plugin constructors are unsupported",
+                "only record (struct) and user-class construction are portable; plugin constructors are unsupported",
             ));
         };
         if struct_name != name {
@@ -6171,7 +7475,10 @@ impl<'a> FunctionLowerer<'a> {
                 )
             })?;
             let (register, register_ty) = self.lower_expr(argument, path)?;
-            if register_ty != expected {
+            let register = self.wrap_present(register, &register_ty, &expected, path)?;
+            if register_ty != expected
+                && !matches!(&expected, RegisterType::Optional(inner) if **inner == register_ty)
+            {
                 return Err(unsupported(
                     path,
                     "record construction",
@@ -6186,14 +7493,581 @@ impl<'a> FunctionLowerer<'a> {
         Ok((dst, RegisterType::ValueType(type_id)))
     }
 
+    /// ABI 10 optional indexing (`collection?[index]`): nil on any
+    /// out-of-bounds/negative list index or absent map key, the
+    /// element wrapped otherwise. Result type is `Optional<elem>`.
+    fn lower_optional_index(
+        &mut self,
+        collection: &Expr,
+        index: &Expr,
+        collection_type: &Type,
+        element_type: &Type,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        // The inner element register type, whether the IR element type
+        // already carries the optional layer or not.
+        let inner_from_element_type = |lowerer: &mut Self| -> Option<RegisterType> {
+            match lowerer.types.register_type(element_type) {
+                Some(RegisterType::Optional(inner)) => Some(*inner),
+                other => other,
+            }
+        };
+        if matches!(collection_type, Type::Map(_, _)) {
+            let (mut collection_reg, collection_ty) = self.lower_expr(collection, path)?;
+            // `map?[k]` carries an optional map: unwrap on the present
+            // path (guard emitted after the accumulator init below).
+            let (element, map_is_optional) = match &collection_ty {
+                RegisterType::List(element) => (element.clone(), false),
+                RegisterType::Optional(inner) => match &**inner {
+                    RegisterType::List(element) => (element.clone(), true),
+                    _ => {
+                        return Err(unsupported(
+                            path,
+                            "optional index",
+                            "map optional index requires a portable map value",
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(unsupported(
+                        path,
+                        "optional index",
+                        "map optional index requires a portable map value",
+                    ));
+                }
+            };
+            let RegisterType::ValueType(pair_id) = *element else {
+                return Err(unsupported(
+                    path,
+                    "optional index",
+                    "map optional index requires a portable map value",
+                ));
+            };
+            let (key_ty, value_ty) = self.types.pair_field_types(pair_id).ok_or_else(|| {
+                unsupported(path, "optional index", "map pair descriptor is malformed")
+            })?;
+            let inner_ty = inner_from_element_type(self).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "optional index",
+                    "element type is outside the portable subset",
+                )
+            })?;
+            if inner_ty != value_ty {
+                return Err(unsupported(
+                    path,
+                    "optional index",
+                    "element type does not match the map value type",
+                ));
+            }
+            let (key_reg, key_register_ty) = self.lower_expr(index, path)?;
+            if key_register_ty != key_ty {
+                return Err(unsupported(
+                    path,
+                    "optional index",
+                    "map key type does not match the map key type",
+                ));
+            }
+            let result_ty = RegisterType::Optional(Box::new(value_ty.clone()));
+            let dst = self.allocate(result_ty.clone(), path)?;
+            self.instructions
+                .push(Instruction::MakeOptional { dst, src: None });
+            // Nil optional map: skip the scan (accumulator stays nil).
+            let mut nil_map_jump: Option<usize> = None;
+            if map_is_optional {
+                let is_some = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::OptionalIsSome {
+                    dst: is_some,
+                    src: collection_reg,
+                });
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
+                let is_none = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_none,
+                    lhs: is_some,
+                    rhs: false_reg,
+                });
+                nil_map_jump = Some(self.instructions.len());
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_none,
+                    target: 0,
+                });
+                let list_ty = RegisterType::List(Box::new(RegisterType::ValueType(pair_id)));
+                let inner_list = self.allocate(list_ty, path)?;
+                self.instructions.push(Instruction::UnwrapOptional {
+                    dst: inner_list,
+                    src: collection_reg,
+                });
+                collection_reg = inner_list;
+            }
+            let one = self.const_i32(1, path)?;
+            let pair_reg = self.allocate(RegisterType::ValueType(pair_id), path)?;
+            let pair_key = self.allocate(key_ty.clone(), path)?;
+            let (loop_index, _len, loop_head, exit_jump) =
+                self.emit_list_loop_header(collection_reg, path)?;
+            self.instructions.push(Instruction::ListGet {
+                dst: pair_reg,
+                list: collection_reg,
+                index: loop_index,
+            });
+            self.instructions.push(Instruction::GetField {
+                dst: pair_key,
+                record: pair_reg,
+                field: 0,
+            });
+            let equal = self.allocate(RegisterType::Bool, path)?;
+            self.instructions.push(Instruction::Equal {
+                dst: equal,
+                lhs: pair_key,
+                rhs: key_reg,
+            });
+            let false_reg = self.allocate(RegisterType::Bool, path)?;
+            let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+            self.instructions.push(Instruction::Const {
+                dst: false_reg,
+                value: false_index,
+            });
+            let not_equal = self.allocate(RegisterType::Bool, path)?;
+            self.instructions.push(Instruction::Equal {
+                dst: not_equal,
+                lhs: equal,
+                rhs: false_reg,
+            });
+            let skip_jump = self.instructions.len();
+            self.instructions.push(Instruction::JumpIf {
+                condition: not_equal,
+                target: 0,
+            });
+            // First match wins (mirrors `MapGet`).
+            let already = self.allocate(RegisterType::Bool, path)?;
+            self.instructions.push(Instruction::OptionalIsSome {
+                dst: already,
+                src: dst,
+            });
+            let matched_jump = self.instructions.len();
+            self.instructions.push(Instruction::JumpIf {
+                condition: already,
+                target: 0,
+            });
+            let value_reg = self.allocate(value_ty.clone(), path)?;
+            self.instructions.push(Instruction::GetField {
+                dst: value_reg,
+                record: pair_reg,
+                field: 1,
+            });
+            self.instructions.push(Instruction::MakeOptional {
+                dst,
+                src: Some(value_reg),
+            });
+            let after_match = instruction_target(self.instructions.len(), path)?;
+            self.patch_jump_if(matched_jump, after_match, path)?;
+            self.patch_jump_if(skip_jump, after_match, path)?;
+            self.emit_loop_step(loop_index, one, loop_head, path)?;
+            let end = instruction_target(self.instructions.len(), path)?;
+            self.patch_jump_if(exit_jump, end, path)?;
+            if let Some(jump) = nil_map_jump {
+                self.patch_jump_if(jump, end, path)?;
+            }
+            return Ok((dst, result_ty));
+        }
+        let (mut collection_reg, collection_ty) = self.lower_expr(collection, path)?;
+        // Semantic `?[i]` requires an optional collection: unwrap the
+        // list on the present path, nil when the collection itself is
+        // nil (all nil paths converge on the shared MakeOptional-None
+        // block below). A bare list base is also accepted defensively.
+        let (element_ty, collection_is_optional) = match &collection_ty {
+            RegisterType::List(element) => ((**element).clone(), false),
+            RegisterType::Optional(inner) => match &**inner {
+                RegisterType::List(element) => ((**element).clone(), true),
+                other => {
+                    return Err(unsupported(
+                        path,
+                        "optional index",
+                        &format!(
+                            "portable optional indexing reads list values only, found {other:?}"
+                        ),
+                    ));
+                }
+            },
+            other => {
+                return Err(unsupported(
+                    path,
+                    "optional index",
+                    &format!("portable optional indexing reads list values only, found {other:?}"),
+                ));
+            }
+        };
+        let inner_ty = inner_from_element_type(self).ok_or_else(|| {
+            unsupported(
+                path,
+                "optional index",
+                "element type is outside the portable subset",
+            )
+        })?;
+        if inner_ty != element_ty {
+            return Err(unsupported(
+                path,
+                "optional index",
+                "element type does not match the collection type",
+            ));
+        }
+        let (index_reg, index_ty) = self.lower_expr(index, path)?;
+        if index_ty != RegisterType::I32 {
+            return Err(unsupported(
+                path,
+                "optional index",
+                "list index must have Int32 type",
+            ));
+        }
+        let result_ty = RegisterType::Optional(Box::new(element_ty.clone()));
+        let dst = self.allocate(result_ty.clone(), path)?;
+        let mut nil_jumps: Vec<usize> = Vec::new();
+        if collection_is_optional {
+            let is_some = self.allocate(RegisterType::Bool, path)?;
+            self.instructions.push(Instruction::OptionalIsSome {
+                dst: is_some,
+                src: collection_reg,
+            });
+            let false_reg = self.allocate(RegisterType::Bool, path)?;
+            let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+            self.instructions.push(Instruction::Const {
+                dst: false_reg,
+                value: false_index,
+            });
+            let is_none = self.allocate(RegisterType::Bool, path)?;
+            self.instructions.push(Instruction::Equal {
+                dst: is_none,
+                lhs: is_some,
+                rhs: false_reg,
+            });
+            nil_jumps.push(self.instructions.len());
+            self.instructions.push(Instruction::JumpIf {
+                condition: is_none,
+                target: 0,
+            });
+            let list_ty = RegisterType::List(Box::new(element_ty.clone()));
+            let inner_list = self.allocate(list_ty, path)?;
+            self.instructions.push(Instruction::UnwrapOptional {
+                dst: inner_list,
+                src: collection_reg,
+            });
+            collection_reg = inner_list;
+        }
+        let len = self.allocate(RegisterType::I32, path)?;
+        self.instructions.push(Instruction::ListLen {
+            dst: len,
+            list: collection_reg,
+        });
+        let zero = self.const_i32(0, path)?;
+        let is_negative = self.allocate(RegisterType::Bool, path)?;
+        self.instructions.push(Instruction::Less {
+            dst: is_negative,
+            lhs: index_reg,
+            rhs: zero,
+        });
+        let negative_jump = self.instructions.len();
+        self.instructions.push(Instruction::JumpIf {
+            condition: is_negative,
+            target: 0,
+        });
+        let out_of_bounds = self.allocate(RegisterType::Bool, path)?;
+        self.instructions.push(Instruction::GreaterEqual {
+            dst: out_of_bounds,
+            lhs: index_reg,
+            rhs: len,
+        });
+        let bounds_jump = self.instructions.len();
+        self.instructions.push(Instruction::JumpIf {
+            condition: out_of_bounds,
+            target: 0,
+        });
+        let element_reg = self.allocate(element_ty.clone(), path)?;
+        self.instructions.push(Instruction::ListGet {
+            dst: element_reg,
+            list: collection_reg,
+            index: index_reg,
+        });
+        self.instructions.push(Instruction::MakeOptional {
+            dst,
+            src: Some(element_reg),
+        });
+        let end_jump = self.instructions.len();
+        self.instructions.push(Instruction::Jump { target: 0 });
+        let nil_target = instruction_target(self.instructions.len(), path)?;
+        self.patch_jump_if(negative_jump, nil_target, path)?;
+        self.patch_jump_if(bounds_jump, nil_target, path)?;
+        for jump in nil_jumps {
+            self.patch_jump_if(jump, nil_target, path)?;
+        }
+        self.instructions
+            .push(Instruction::MakeOptional { dst, src: None });
+        let end_target = instruction_target(self.instructions.len(), path)?;
+        self.patch_jump(end_jump, end_target, path)?;
+        Ok((dst, result_ty))
+    }
+
+    /// Field read against an already-lowered base register (the
+    /// optional-chain path in `lower_member` unwraps into this shape).
+    /// Covers struct fields, ABI 10 class fields, and tuple indexes.
+    fn lower_field_get(
+        &mut self,
+        base_reg: Register,
+        base_ty: &RegisterType,
+        _name: &str,
+        kind: &MemberKind,
+        field_type: &Type,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        match kind {
+            MemberKind::StructField(field_name) => {
+                let RegisterType::ValueType(type_id) = base_ty else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "field access requires a record value",
+                    ));
+                };
+                let Some(declared) = self.types.struct_fields.get(type_id).cloned() else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "field access requires a declared record value",
+                    ));
+                };
+                let Some((position, (_, declared_ty))) = declared
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (field, _))| field == field_name)
+                else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        &format!("record has no field `{field_name}`"),
+                    ));
+                };
+                let field_ty = self.types.register_type(declared_ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "field type is outside the portable subset",
+                    )
+                })?;
+                if self.types.register_type(field_type).as_ref() != Some(&field_ty) {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "field expression type does not match the declared field",
+                    ));
+                }
+                let field_index = u16::try_from(position).map_err(|_| {
+                    unsupported(path, "member access", "field index limit exceeded")
+                })?;
+                let dst = self.allocate(field_ty.clone(), path)?;
+                self.instructions.push(Instruction::GetField {
+                    dst,
+                    record: base_reg,
+                    field: field_index,
+                });
+                Ok((dst, field_ty))
+            }
+            // ABI 10: class field reads go to the managed heap.
+            MemberKind::ClassField(field_name) => {
+                let RegisterType::Object(type_id) = base_ty else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "class field access requires a heap object value",
+                    ));
+                };
+                let Some(declared) = self.types.class_fields.get(type_id).cloned() else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "class field access requires a declared class value",
+                    ));
+                };
+                let Some((position, (_, declared_ty))) = declared
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (field, _))| field == field_name)
+                else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        &format!("class has no field `{field_name}`"),
+                    ));
+                };
+                let field_ty = self.types.register_type(declared_ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "field type is outside the portable subset",
+                    )
+                })?;
+                if self.types.register_type(field_type).as_ref() != Some(&field_ty) {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "field expression type does not match the declared field",
+                    ));
+                }
+                let field_index = u16::try_from(position).map_err(|_| {
+                    unsupported(path, "member access", "field index limit exceeded")
+                })?;
+                let dst = self.allocate(field_ty.clone(), path)?;
+                self.instructions.push(Instruction::GetObjectField {
+                    dst,
+                    object: base_reg,
+                    field: field_index,
+                });
+                Ok((dst, field_ty))
+            }
+            MemberKind::TupleIndex(position) => {
+                let field_index = match position {
+                    nexa_ir::TuplePosition::First => 0u16,
+                    nexa_ir::TuplePosition::Second => 1u16,
+                    nexa_ir::TuplePosition::Third => 2u16,
+                };
+                let RegisterType::ValueType(type_id) = base_ty else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "tuple access requires a pair or triple value",
+                    ));
+                };
+                let fields = self.types.record_field_types(*type_id).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "tuple access requires a pair or triple value",
+                    )
+                })?;
+                let field_ty = fields.get(field_index as usize).cloned().ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "tuple access requires a pair or triple value",
+                    )
+                })?;
+                if self.types.register_type(field_type).as_ref() != Some(&field_ty) {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "tuple element type does not match the declared field",
+                    ));
+                }
+                let dst = self.allocate(field_ty.clone(), path)?;
+                self.instructions.push(Instruction::GetField {
+                    dst,
+                    record: base_reg,
+                    field: field_index,
+                });
+                Ok((dst, field_ty))
+            }
+            _ => Err(unsupported(
+                path,
+                "member access",
+                "optional member access is only supported for struct, class, and tuple fields",
+            )),
+        }
+    }
+
     fn lower_member(
         &mut self,
         base: &Expr,
         name: &str,
         kind: &MemberKind,
         field_type: &Type,
+        optional: bool,
         path: &str,
     ) -> Result<(Register, RegisterType), PortableCompileError> {
+        // ABI 10: optional-chained field access (`base?.field`) guards
+        // on presence, unwraps once, reads the field, and rewraps —
+        // nil stays nil with no field read executed.
+        if optional
+            && matches!(
+                kind,
+                MemberKind::StructField(_) | MemberKind::ClassField(_) | MemberKind::TupleIndex(_)
+            )
+        {
+            let Type::Optional(inner_field_type) = field_type else {
+                return Err(unsupported(
+                    path,
+                    "member access",
+                    "optional member access must carry an optional field type",
+                ));
+            };
+            let (base_reg, base_ty) = self.lower_expr(base, path)?;
+            let RegisterType::Optional(inner_base_ty) = &base_ty else {
+                return Err(unsupported(
+                    path,
+                    "member access",
+                    "optional member access requires an optional base value",
+                ));
+            };
+            let inner_base_ty = (**inner_base_ty).clone();
+            let result_ty = self.types.register_type(field_type).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "member access",
+                    "field type is outside the portable subset",
+                )
+            })?;
+            let dst = self.allocate(result_ty.clone(), path)?;
+            let is_some = self.allocate(RegisterType::Bool, path)?;
+            self.instructions.push(Instruction::OptionalIsSome {
+                dst: is_some,
+                src: base_reg,
+            });
+            let false_reg = self.allocate(RegisterType::Bool, path)?;
+            let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+            self.instructions.push(Instruction::Const {
+                dst: false_reg,
+                value: false_index,
+            });
+            let is_none = self.allocate(RegisterType::Bool, path)?;
+            self.instructions.push(Instruction::Equal {
+                dst: is_none,
+                lhs: is_some,
+                rhs: false_reg,
+            });
+            let nil_jump = self.instructions.len();
+            self.instructions.push(Instruction::JumpIf {
+                condition: is_none,
+                target: 0,
+            });
+            let inner_base = self.allocate(inner_base_ty.clone(), path)?;
+            self.instructions.push(Instruction::UnwrapOptional {
+                dst: inner_base,
+                src: base_reg,
+            });
+            let (field_reg, _field_ty) = self.lower_field_get(
+                inner_base,
+                &inner_base_ty,
+                name,
+                kind,
+                inner_field_type,
+                path,
+            )?;
+            self.instructions.push(Instruction::MakeOptional {
+                dst,
+                src: Some(field_reg),
+            });
+            let end_jump = self.instructions.len();
+            self.instructions.push(Instruction::Jump { target: 0 });
+            let nil_target = instruction_target(self.instructions.len(), path)?;
+            self.patch_jump_if(nil_jump, nil_target, path)?;
+            self.instructions
+                .push(Instruction::MakeOptional { dst, src: None });
+            let end_target = instruction_target(self.instructions.len(), path)?;
+            self.patch_jump(end_jump, end_target, path)?;
+            return Ok((dst, result_ty));
+        }
         match kind {
             MemberKind::StructField(field_name) => {
                 let (base_reg, base_ty) = self.lower_expr(base, path)?;
@@ -6246,6 +8120,11 @@ impl<'a> FunctionLowerer<'a> {
                     field: field_index,
                 });
                 Ok((dst, field_ty))
+            }
+            // ABI 10: heap-backed class field reads.
+            MemberKind::ClassField(_) => {
+                let (base_reg, base_ty) = self.lower_expr(base, path)?;
+                self.lower_field_get(base_reg, &base_ty, name, kind, field_type, path)
             }
             MemberKind::CollectionCount => {
                 let (base_reg, base_ty) = self.lower_expr(base, path)?;
@@ -6376,11 +8255,88 @@ impl<'a> FunctionLowerer<'a> {
                 });
                 Ok((dst, RegisterType::Bool))
             }
-            MemberKind::ResultValue | MemberKind::ResultError => Err(unsupported(
-                path,
-                "member access",
-                "Result `.value`/`.error` return optionals, and portable VM values have no Optional representation; use postfix `?` (Expr::Try) or `.isSuccess` with a branch instead",
-            )),
+            MemberKind::ResultValue | MemberKind::ResultError => {
+                // ABI 10: `.value`/`.error` deliver the matching
+                // variant's payload as an optional (nil on the other
+                // variant), guarded so the payload read never traps.
+                let (want_variant, label) = if matches!(kind, MemberKind::ResultValue) {
+                    (0u32, "value")
+                } else {
+                    (1u32, "error")
+                };
+                let (base_reg, base_ty) = self.lower_expr(base, path)?;
+                let RegisterType::ValueType(_) = &base_ty else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        &format!("Result `.{label}` requires a Result value"),
+                    ));
+                };
+                let Type::Optional(inner_ty) = field_type else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        &format!("Result `.{label}` must have an optional field type"),
+                    ));
+                };
+                let inner_reg_ty = self.types.register_type(inner_ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "field type is outside the portable subset",
+                    )
+                })?;
+                let result_ty = RegisterType::Optional(Box::new(inner_reg_ty.clone()));
+                let dst = self.allocate(result_ty.clone(), path)?;
+                let variant = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::GetEnumVariant {
+                    dst: variant,
+                    source: base_reg,
+                });
+                let wanted = self.const_i32(want_variant as i32, path)?;
+                let is_wanted = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_wanted,
+                    lhs: variant,
+                    rhs: wanted,
+                });
+                let false_reg = self.allocate(RegisterType::Bool, path)?;
+                let false_index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: false_reg,
+                    value: false_index,
+                });
+                let is_other = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_other,
+                    lhs: is_wanted,
+                    rhs: false_reg,
+                });
+                let nil_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_other,
+                    target: 0,
+                });
+                let payload = self.allocate(inner_reg_ty.clone(), path)?;
+                self.instructions.push(Instruction::GetEnumPayload {
+                    dst: payload,
+                    source: base_reg,
+                    variant: want_variant,
+                });
+                self.instructions.push(Instruction::MakeOptional {
+                    dst,
+                    src: Some(payload),
+                });
+                let end_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let nil_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(nil_jump, nil_target, path)?;
+                self.instructions
+                    .push(Instruction::MakeOptional { dst, src: None });
+                let end_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(end_jump, end_target, path)?;
+                Ok((dst, result_ty))
+            }
             _ => Err(unsupported(
                 path,
                 "member access",
@@ -7126,6 +9082,52 @@ impl<'a> FunctionLowerer<'a> {
         Ok((register, ty))
     }
 
+    /// ABI 10: materialize the inline selector's key list over
+    /// `collection_reg` (the Map loop shape with a probed key type),
+    /// for the `SortList`/`GroupList` opcodes.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_key_list(
+        &mut self,
+        collection_reg: Register,
+        element_reg: Register,
+        element_ty: &RegisterType,
+        parameter: &str,
+        body: &Expr,
+        key_ty: RegisterType,
+        one: Register,
+        path: &str,
+    ) -> Result<Register, PortableCompileError> {
+        let (keys_reg, _keys_ty) = self.empty_list(key_ty.clone(), path)?;
+        let (index, _len, loop_head, exit_jump) =
+            self.emit_list_loop_header(collection_reg, path)?;
+        self.instructions.push(Instruction::ListGet {
+            dst: element_reg,
+            list: collection_reg,
+            index,
+        });
+        self.scopes.push(BTreeMap::new());
+        self.bind_local(parameter, element_reg, element_ty.clone(), path)?;
+        let lowered = self.lower_expr(body, path);
+        self.scopes.pop();
+        let (key_reg, key_reg_ty) = lowered?;
+        if key_reg_ty != key_ty {
+            return Err(unsupported(
+                path,
+                "collection transform",
+                "closure body type does not match its declared result",
+            ));
+        }
+        self.instructions.push(Instruction::ListAppend {
+            dst: keys_reg,
+            list: keys_reg,
+            item: key_reg,
+        });
+        self.emit_loop_step(index, one, loop_head, path)?;
+        let end = instruction_target(self.instructions.len(), path)?;
+        self.patch_jump_if(exit_jump, end, path)?;
+        Ok(keys_reg)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lower_collection_transform(
         &mut self,
@@ -7140,7 +9142,7 @@ impl<'a> FunctionLowerer<'a> {
             return Err(unsupported(
                 path,
                 "collection transform",
-                "collection transforms require an inline closure in the portable subset",
+                "collection transforms require an inline closure in the portable subset; closure-valued callbacks cannot be typed by the current IR (no function/closure type carries the callback signature), even though the VM executes ABI 10 closure values",
             ));
         };
         let (collection_reg, collection_ty) =
@@ -7335,16 +9337,88 @@ impl<'a> FunctionLowerer<'a> {
                 self.patch_jump_if(exit_jump, end, path)?;
                 Ok((acc_reg, acc_ty))
             }
-            Transform::SortedBy => Err(unsupported(
-                path,
-                "collection transform",
-                "sortedBy needs a portable sort primitive (key comparison over a materialized list); no such opcode exists in ABI 9 — sort eagerly at the source or use a host capability",
-            )),
-            Transform::GroupedBy => Err(unsupported(
-                path,
-                "collection transform",
-                "groupedBy needs indexed list replacement (to grow a group in place); no such opcode exists in ABI 9 — group at the source instead",
-            )),
+            // ABI 10: keys materialize inline, ordering lives in the
+            // VM (`SortList` stable ascending; `GroupList` first-key-
+            // seen), matching the oracle's semantics exactly.
+            Transform::SortedBy => {
+                let [parameter] = parameters.as_slice() else {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "sortedBy closures must take exactly one parameter",
+                    ));
+                };
+                let key_ty = self.probe_expr_register_type(
+                    body,
+                    &[(parameter.clone(), element_reg, element_ty.clone())],
+                    path,
+                )?;
+                if !matches!(
+                    key_ty,
+                    RegisterType::I32
+                        | RegisterType::I64
+                        | RegisterType::F64
+                        | RegisterType::String
+                ) {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "sortedBy keys must be String or numeric values",
+                    ));
+                }
+                let keys_reg = self.lower_key_list(
+                    collection_reg,
+                    element_reg,
+                    &element_ty,
+                    parameter,
+                    body,
+                    key_ty,
+                    one,
+                    path,
+                )?;
+                let result_ty = RegisterType::List(Box::new(element_ty.clone()));
+                let result_reg = self.allocate(result_ty.clone(), path)?;
+                self.instructions.push(Instruction::SortList {
+                    dst: result_reg,
+                    list: collection_reg,
+                    keys: keys_reg,
+                });
+                Ok((result_reg, result_ty))
+            }
+            Transform::GroupedBy => {
+                let [parameter] = parameters.as_slice() else {
+                    return Err(unsupported(
+                        path,
+                        "collection transform",
+                        "groupedBy closures must take exactly one parameter",
+                    ));
+                };
+                let key_ty = self.probe_expr_register_type(
+                    body,
+                    &[(parameter.clone(), element_reg, element_ty.clone())],
+                    path,
+                )?;
+                let keys_reg = self.lower_key_list(
+                    collection_reg,
+                    element_reg,
+                    &element_ty,
+                    parameter,
+                    body,
+                    key_ty,
+                    one,
+                    path,
+                )?;
+                let result_ty =
+                    RegisterType::List(Box::new(RegisterType::List(Box::new(element_ty))));
+                self.types.ensure_list_descriptor(&result_ty);
+                let result_reg = self.allocate(result_ty.clone(), path)?;
+                self.instructions.push(Instruction::GroupList {
+                    dst: result_reg,
+                    list: collection_reg,
+                    keys: keys_reg,
+                });
+                Ok((result_reg, result_ty))
+            }
         }
     }
 
@@ -7361,13 +9435,9 @@ impl<'a> FunctionLowerer<'a> {
     ) -> Result<(Register, RegisterType), PortableCompileError> {
         use nexa_ir::CollectionUtilityKind as Utility;
         match operation {
-            Utility::First | Utility::Last => {
-                return Err(unsupported(
-                    path,
-                    "collection utility",
-                    "first/last return an optional element, and portable VM values have no Optional representation (RegisterType::Optional is unverifiable in nexa-vm); read by index with a count guard instead",
-                ));
-            }
+            // ABI 10: first/last return Optional<elem> (nil when empty);
+            // lowered in the main utility match below.
+            Utility::First | Utility::Last => {}
             Utility::Random | Utility::Shuffled => {
                 return Err(unsupported(
                     path,
@@ -7702,19 +9772,76 @@ impl<'a> FunctionLowerer<'a> {
                 });
                 Ok((result_reg, result_ty))
             }
-            Utility::First | Utility::Last | Utility::Random | Utility::Shuffled => {
+            // ABI 10: first/last deliver Optional<elem>, nil when empty.
+            Utility::First | Utility::Last => {
+                let result_ty = RegisterType::Optional(Box::new(element_ty.clone()));
+                let dst = self.allocate(result_ty.clone(), path)?;
+                let len = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::ListLen {
+                    dst: len,
+                    list: collection_reg,
+                });
+                let zero = self.const_i32(0, path)?;
+                let is_empty = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::Equal {
+                    dst: is_empty,
+                    lhs: len,
+                    rhs: zero,
+                });
+                let nil_jump = self.instructions.len();
+                self.instructions.push(Instruction::JumpIf {
+                    condition: is_empty,
+                    target: 0,
+                });
+                let index = if matches!(operation, Utility::Last) {
+                    let last_index = self.allocate(RegisterType::I32, path)?;
+                    self.instructions.push(Instruction::SubI32 {
+                        dst: last_index,
+                        lhs: len,
+                        rhs: one,
+                    });
+                    last_index
+                } else {
+                    zero
+                };
+                self.instructions.push(Instruction::ListGet {
+                    dst: element_reg,
+                    list: collection_reg,
+                    index,
+                });
+                self.instructions.push(Instruction::MakeOptional {
+                    dst,
+                    src: Some(element_reg),
+                });
+                let end_jump = self.instructions.len();
+                self.instructions.push(Instruction::Jump { target: 0 });
+                let nil_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump_if(nil_jump, nil_target, path)?;
+                self.instructions
+                    .push(Instruction::MakeOptional { dst, src: None });
+                let end_target = instruction_target(self.instructions.len(), path)?;
+                self.patch_jump(end_jump, end_target, path)?;
+                Ok((dst, result_ty))
+            }
+            Utility::Random | Utility::Shuffled => {
                 unreachable!("rejected above");
             }
         }
     }
 
     /// Lower a plugin `NativeCall` (ABI 8): receiver-less calls mint a
-    /// deterministic capability (`plugin.<namespace>.<name>`, ABI 1)
-    /// collected in `collect_capabilities` and dispatch through
-    /// `CallHost`/`CallHostAsync` with typed registers. The internal
-    /// `__NexaMap` get/contains forms lower to map opcodes; other
-    /// `__*` pure APIs and instance-method calls (receiver present)
-    /// remain precise blockers.
+    /// deterministic capability (`plugin.<namespace>.<name>`, manifest
+    /// ABI) collected in `collect_capabilities` and dispatch through
+    /// `CallHost`/`CallHostAsync` with typed registers. Throwing calls
+    /// dispatch like ordinary calls: the VM delivers host failures to
+    /// the nearest `EnterTry` handler (semantic lowering guarantees a
+    /// handler or a throwing enclosing function). Generic codecs ride
+    /// the same typed registers when every codec type is representable.
+    /// `ComponentRef` receivers dispatch through
+    /// `component-ref.<namespace>.<name>` capabilities with the handle
+    /// token as the first argument. The internal `__NexaMap`
+    /// get/contains forms lower to map opcodes; other `__*` pure APIs
+    /// and plugin instance-method calls remain precise blockers.
     #[allow(clippy::too_many_arguments)]
     fn lower_native_call(
         &mut self,
@@ -7728,15 +9855,7 @@ impl<'a> FunctionLowerer<'a> {
         is_throwing: bool,
         path: &str,
     ) -> Result<(Register, RegisterType), PortableCompileError> {
-        if is_throwing {
-            return Err(unsupported(
-                path,
-                "plugin capability call",
-                &format!(
-                    "throwing plugin call `{namespace}.{name}` is outside the portable subset"
-                ),
-            ));
-        }
+        let _ = is_throwing;
         if namespace == "__NexaMap" {
             let Some(receiver) = receiver else {
                 return Err(unsupported(
@@ -7865,6 +9984,94 @@ impl<'a> FunctionLowerer<'a> {
                 )),
             };
         }
+        // ABI 10: user-class method calls arrive as NativeCalls under
+        // the `__NexaUserClass:<Class>` namespace with the receiver as
+        // a separate operand; they lower to direct `Call`s with the
+        // heap handle as register 0 (plugin instance methods stay
+        // blocked below — FFI handle exposure is a follow-up).
+        if let Some(class_name) = namespace.strip_prefix("__NexaUserClass:") {
+            let Some(receiver) = receiver else {
+                return Err(unsupported(
+                    path,
+                    "class method call",
+                    &format!("user-class method `{class_name}.{name}` requires a receiver"),
+                ));
+            };
+            let qualified = format!("{class_name}.{name}");
+            let Some(callee) = self.function_infos.get(&qualified).cloned() else {
+                return Err(unsupported(
+                    path,
+                    "class method call",
+                    &format!(
+                        "`{qualified}` is not a supported user-class method; async class methods and classes with stored-property initializers remain blocked"
+                    ),
+                ));
+            };
+            let (receiver_reg, receiver_ty) = self.lower_expr(receiver, path)?;
+            if callee.arguments.first() != Some(&receiver_ty) {
+                return Err(unsupported(
+                    path,
+                    "class method call",
+                    "receiver type does not match the class method receiver",
+                ));
+            }
+            let mut registers = vec![receiver_reg];
+            for (index, (_, argument)) in arguments.iter().enumerate() {
+                let (register, register_ty) = self.lower_expr(argument, path)?;
+                if callee.arguments.get(index + 1) != Some(&register_ty) {
+                    return Err(unsupported(
+                        path,
+                        "class method call",
+                        "argument type does not match the class method",
+                    ));
+                }
+                registers.push(register);
+            }
+            if arguments.len() + 1 != callee.arguments.len() {
+                return Err(unsupported(
+                    path,
+                    "class method call",
+                    "argument count does not match the class method",
+                ));
+            }
+            if *return_type == Type::Void {
+                self.instructions.push(Instruction::Call {
+                    dst: None,
+                    function: callee.id,
+                    args: registers,
+                });
+                // Expression position still needs a register; a dead
+                // Bool constant is unobservable for void statements.
+                let dummy = self.allocate(RegisterType::Bool, path)?;
+                let index = push_constant(self.constants, Constant::Bool(false), path)?;
+                self.instructions.push(Instruction::Const {
+                    dst: dummy,
+                    value: index,
+                });
+                return Ok((dummy, RegisterType::Bool));
+            }
+            let result_ty = callee.result.clone().ok_or_else(|| {
+                unsupported(
+                    path,
+                    "class method call",
+                    "class method result is not represented by the portable subset",
+                )
+            })?;
+            if self.types.register_type(return_type).as_ref() != Some(&result_ty) {
+                return Err(unsupported(
+                    path,
+                    "class method call",
+                    "result type does not match the class method",
+                ));
+            }
+            let dst = self.allocate(result_ty.clone(), path)?;
+            self.instructions.push(Instruction::Call {
+                dst: Some(dst),
+                function: callee.id,
+                args: registers,
+            });
+            return Ok((dst, result_ty));
+        }
         if namespace.starts_with("__") {
             return Err(unsupported(
                 path,
@@ -7874,28 +10081,66 @@ impl<'a> FunctionLowerer<'a> {
                 ),
             ));
         }
-        if receiver.is_some() {
-            return Err(unsupported(
-                path,
-                "plugin capability call",
-                &format!(
-                    "plugin instance method `{namespace}.{name}` needs a plugin object handle register, which the portable subset does not carry; call receiver-less plugin functions instead"
-                ),
-            ));
+        // Generic codecs: argument/result values already ride typed
+        // registers across the VM host boundary, so a codec is honored
+        // exactly when its bound type has a portable register
+        // representation. Unrepresentable codec types stay a precise
+        // blocker naming the type.
+        for codec in codecs {
+            if self.types.register_type(&codec.ty).is_none() {
+                return Err(unsupported(
+                    path,
+                    "plugin capability call",
+                    &format!(
+                        "generic plugin call `{namespace}.{name}` codec type `{:?}` is outside the portable subset",
+                        codec.ty
+                    ),
+                ));
+            }
         }
-        if !codecs.is_empty() {
-            return Err(unsupported(
-                path,
-                "plugin capability call",
-                &format!(
-                    "generic plugin call `{namespace}.{name}` carries type codecs that portable marshalling cannot honor yet"
-                ),
-            ));
-        }
-        let descriptor = plugin_capability_descriptor(namespace, name, path)?;
-        let capability = descriptor.id;
-        let stable_id = descriptor.stable_id.clone();
-        let mut registers = Vec::with_capacity(arguments.len());
+        // Only capability IDs are consumed here; descriptor ABIs are
+        // minted once in `collect_capabilities` from the module's
+        // plugin table (`plugin_abi_for`).
+        let (capability, stable_id, mut registers) = match receiver {
+            None => {
+                let descriptor = plugin_capability_descriptor(namespace, name, 1, path)?;
+                (
+                    descriptor.id,
+                    descriptor.stable_id.clone(),
+                    Vec::with_capacity(arguments.len()),
+                )
+            }
+            Some(receiver_expr) if is_component_ref_expr(receiver_expr) => {
+                let (token, token_ty) = self.lower_expr(receiver_expr, path)?;
+                if token_ty != RegisterType::I64 {
+                    return Err(unsupported(
+                        path,
+                        "plugin capability call",
+                        &format!(
+                            "component ref call `{namespace}.{name}` receiver is not a portable handle token"
+                        ),
+                    ));
+                }
+                let stable_id = format!(
+                    "component-ref.{}.{}",
+                    stable_id_segment(namespace),
+                    stable_id_segment(name)
+                );
+                let descriptor = navigation_capability_descriptor(&stable_id, 1, path)?;
+                let mut regs = Vec::with_capacity(arguments.len() + 1);
+                regs.push(token);
+                (descriptor.id, stable_id, regs)
+            }
+            Some(_) => {
+                return Err(unsupported(
+                    path,
+                    "plugin capability call",
+                    &format!(
+                        "plugin instance method `{namespace}.{name}` needs a plugin object handle register, which the portable subset does not carry; call receiver-less plugin functions instead"
+                    ),
+                ));
+            }
+        };
         for (_, argument) in arguments {
             let (register, _) = self.lower_expr(argument, path)?;
             registers.push(register);
@@ -8694,6 +10939,112 @@ fn style_argument(
     )?)))
 }
 
+/// Lower one dynamic style-field expression to exactly one scalar
+/// render value. A `Conditional` (the computed-color shape,
+/// `cond ? a : b`) lowers to the ABI 9 `Conditional` node value with
+/// each arm lowered recursively, so hosts evaluate the arm per render;
+/// every other shape delegates to `lower_render_value` unchanged.
+#[allow(clippy::too_many_arguments)]
+fn lower_style_field_value(
+    expression: &Expr,
+    path: &str,
+    states: &BTreeMap<String, StateInfo>,
+    function_infos: &BTreeMap<String, FunctionInfo>,
+    constants: &mut Vec<Constant>,
+    types: &mut PortableTypes,
+    extractions: &mut ExtractionRegistry,
+    mode: BindingMode,
+    scope: &RenderScope,
+) -> Result<(TypedNodeValue, Vec<BindingId>), PortableCompileError> {
+    match expression {
+        Expr::Located { expression, .. } => lower_style_field_value(
+            expression,
+            path,
+            states,
+            function_infos,
+            constants,
+            types,
+            extractions,
+            mode,
+            scope,
+        ),
+        Expr::Conditional {
+            condition,
+            then_value,
+            else_value,
+            ..
+        } => {
+            let (condition_value, mut ids) = lower_style_field_value(
+                condition,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+                scope,
+            )?;
+            let (then, then_ids) = lower_style_field_value(
+                then_value,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+                scope,
+            )?;
+            let (else_value, else_ids) = lower_style_field_value(
+                else_value,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+                scope,
+            )?;
+            for id in then_ids.into_iter().chain(else_ids) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Ok((
+                TypedNodeValue::Conditional {
+                    condition: Box::new(condition_value),
+                    then_value: Box::new(then),
+                    else_value: Box::new(else_value),
+                },
+                ids,
+            ))
+        }
+        _ => {
+            let (values, value_bindings, _) = lower_render_value(
+                expression,
+                path,
+                states,
+                function_infos,
+                constants,
+                types,
+                extractions,
+                mode,
+                scope,
+            )?;
+            let [value] = values.as_slice() else {
+                return Err(unsupported(
+                    path,
+                    "dynamic style value",
+                    "dynamic style expressions must lower to exactly one scalar render value",
+                ));
+            };
+            Ok((value.clone(), value_bindings))
+        }
+    }
+}
+
 /// Lower collected dynamic style fields to trailing `StyleField`
 /// node arguments (ABI 8), returning arguments and binding ids to
 /// merge into the styled node.
@@ -8712,7 +11063,7 @@ fn lower_style_field_arguments(
     let mut arguments = Vec::with_capacity(bindings.len());
     let mut ids = Vec::new();
     for binding in bindings {
-        let (values, value_bindings, _) = lower_render_value(
+        let (value, value_bindings) = lower_style_field_value(
             &binding.expr,
             path,
             states,
@@ -8723,16 +11074,9 @@ fn lower_style_field_arguments(
             mode,
             scope,
         )?;
-        let [value] = values.as_slice() else {
-            return Err(unsupported(
-                path,
-                "dynamic style value",
-                "dynamic style expressions must lower to exactly one scalar render value",
-            ));
-        };
         arguments.push(TypedNodeValue::StyleField {
             field: binding.field,
-            value: Box::new(value.clone()),
+            value: Box::new(value),
         });
         for id in value_bindings {
             if !ids.contains(&id) {
@@ -8755,6 +11099,72 @@ fn merged_states(
             .map(|(name, info)| (name.clone(), info.clone())),
     );
     merged
+}
+
+/// Stable token for a ComponentRef stored in a state slot: derived
+/// from the slot identity so state initializers and render-node
+/// attachment agree without threading creation expressions through
+/// render lowering.
+fn component_ref_state_token(state_id: u32) -> i64 {
+    let token = stable_u64(&format!("component-ref-state::{state_id}")) as i64;
+    if token == 0 { 1 } else { token }
+}
+
+/// Resolve a `ref:` expression to its trailing render-token argument.
+fn component_ref_render_token(
+    expression: &Expr,
+    states: &BTreeMap<String, StateInfo>,
+    scope: &RenderScope,
+    constants: &mut Vec<Constant>,
+    path: &str,
+) -> Result<TypedNodeValue, PortableCompileError> {
+    let token = match expression {
+        Expr::Located { expression, .. } => {
+            return component_ref_render_token(expression, states, scope, constants, path);
+        }
+        Expr::State(name, _) => {
+            let merged = merged_states(states, scope);
+            let info = merged.get(name).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "component handle",
+                    &format!("component handle state `{name}` is not declared"),
+                )
+            })?;
+            component_ref_state_token(info.id.0)
+        }
+        Expr::Local(name, _) => match scope.props.get(name) {
+            Some(prop) => {
+                return component_ref_render_token(prop, states, scope, constants, path);
+            }
+            None => {
+                return Err(unsupported(
+                    path,
+                    "component handle",
+                    &format!(
+                        "component handle local `{name}` has no portable render token; handles must originate from a declared state or a creation site"
+                    ),
+                ));
+            }
+        },
+        Expr::ComponentRefCreate {
+            namespace,
+            name,
+            identity,
+        } => component_ref_token(namespace, name, identity),
+        _ => {
+            return Err(unsupported(
+                path,
+                "component handle",
+                "component handle expression has no portable render token",
+            ));
+        }
+    };
+    Ok(TypedNodeValue::Constant(push_constant(
+        constants,
+        Constant::I64(token),
+        path,
+    )?))
 }
 
 /// Substitute a direct outer-prop read (possibly `Located`-wrapped) with
@@ -8886,6 +11296,7 @@ fn synthesize_render_hook(
     )?;
     lowerer.scoped_states = scope.locals.clone();
     lowerer.props = scope.props.clone();
+    lowerer.with_scope_navigation(scope);
     functions.push(lowerer.lower()?);
     Ok(hook_id)
 }
@@ -8945,7 +11356,6 @@ fn validate_section_list_common(
         || common.item_extent.is_some()
         || common.gap != NumberExpression::Static(0.0)
         || common.scroll_enabled.is_some()
-        || common.component_ref.is_some()
         || common.swipe_actions.is_some()
         || common.refresh.is_some()
     {
@@ -9501,6 +11911,7 @@ fn lower_render_node(
             }
             action_lowerer.scoped_states = scope.locals.clone();
             action_lowerer.props = scope.props.clone();
+            action_lowerer.with_scope_navigation(scope);
             let body = action_lowerer.lower()?;
             functions.push(body);
             RenderNode {
@@ -9708,10 +12119,20 @@ fn lower_render_node(
                         used_state_ids,
                         used_binding_ids,
                     )?;
+                    let mut list_arguments = vec![collection_arg, TypedNodeValue::I64(12)];
+                    if let Some(component_ref) = &common.component_ref {
+                        list_arguments.push(component_ref_render_token(
+                            component_ref,
+                            states,
+                            scope,
+                            constants,
+                            path,
+                        )?);
+                    }
                     output.push(RenderNode {
                         id: node_id,
                         kind: BuiltinNodeKind::FastList,
-                        arguments: vec![collection_arg, TypedNodeValue::I64(12)],
+                        arguments: list_arguments,
                         child_slots: vec![vec![row]],
                         bindings: vec![collection_binding],
                         functions: vec![],
@@ -9822,10 +12243,20 @@ fn lower_render_node(
                         used_state_ids,
                         used_binding_ids,
                     )?;
+                    let mut list_arguments = vec![collection_arg, TypedNodeValue::I64(13)];
+                    if let Some(component_ref) = &common.component_ref {
+                        list_arguments.push(component_ref_render_token(
+                            component_ref,
+                            states,
+                            scope,
+                            constants,
+                            path,
+                        )?);
+                    }
                     output.push(RenderNode {
                         id: node_id,
                         kind: BuiltinNodeKind::FastList,
-                        arguments: vec![collection_arg, TypedNodeValue::I64(13)],
+                        arguments: list_arguments,
                         child_slots: vec![header_ids, vec![row]],
                         bindings: vec![collection_binding],
                         functions: vec![],
@@ -9847,7 +12278,7 @@ fn lower_render_node(
                     "a count-based FastList requires exactly one row-template root",
                 ));
             }
-            let (arguments, bindings, value_functions) = lower_render_value(
+            let (mut arguments, bindings, value_functions) = lower_render_value(
                 count,
                 path,
                 states,
@@ -9916,6 +12347,15 @@ fn lower_render_node(
                 used_state_ids,
                 used_binding_ids,
             )?;
+            if let Some(component_ref) = &common.component_ref {
+                arguments.push(component_ref_render_token(
+                    component_ref,
+                    states,
+                    scope,
+                    constants,
+                    path,
+                )?);
+            }
             RenderNode {
                 id: node_id,
                 kind: BuiltinNodeKind::FastList,
@@ -10040,10 +12480,19 @@ fn lower_render_node(
                 ));
             }
             if component_ref.is_some() {
+                // Reusable `.nx` ref instances remain a precise
+                // blocker: portable custom components are inlined per
+                // call site, so there is no per-instance render surface
+                // to attach a handle token to (unlike plugin adapters
+                // and FastList, which carry trailing token arguments).
+                // Ref-method calls on handles from other creation
+                // forms still lower through component-ref capabilities.
                 return Err(unsupported(
                     path,
                     "custom component",
-                    "typed component handles (`ComponentRef`) have no portable representation; ref-method invocation needs per-instance host handles",
+                    &format!(
+                        "reusable component `{name}` instance with a component handle (`ComponentRef`) has no portable lowering: inlined instances expose no per-instance host surface to attach the handle token"
+                    ),
                 ));
             }
             let Some(component) = components.iter().find(|c| &c.name == name) else {
@@ -10129,6 +12578,8 @@ fn lower_render_node(
                 locals,
                 row_item: scope.row_item.clone(),
                 section_name: scope.section_name.clone(),
+                screen_name: scope.screen_name.clone(),
+                navigation: scope.navigation.clone(),
                 content: children.as_ref().map(|nodes| {
                     Box::new(ContentScope {
                         nodes: nodes.clone(),
@@ -10761,23 +13212,16 @@ fn lower_render_node(
             // `plugin.<namespace>.<name>` (see
             // `plugin_capability_stable_id`); hosts register native
             // adapter views by that id and fall back to rendering the
-            // children when no adapter is registered. `component_ref`
-            // handles remain a precise blocker (per-instance host
-            // objects are session territory).
-            if component_ref.is_some() {
-                return Err(unsupported(
-                    path,
-                    "plugin component",
-                    &format!(
-                        "plugin component `{namespace}.{name}` with a component handle (`ComponentRef`) has no portable lowering: ref-method invocation needs per-instance host handles (session-owned)"
-                    ),
-                ));
-            }
+            // children when no adapter is registered. A `component_ref`
+            // appends one trailing I64 handle-token argument after the
+            // declared arguments (see `component_ref_render_token`);
+            // host sessions attach the token to the mounted native view
+            // so ref-method capabilities resolve per instance.
             let adapter_id = plugin_capability_stable_id(namespace, name);
             let mut plugin_arguments = vec![
                 TypedNodeValue::Constant(push_constant(
                     constants,
-                    Constant::String(adapter_id.clone()),
+                    Constant::String(adapter_id),
                     path,
                 )?),
                 TypedNodeValue::I64(11),
@@ -10802,7 +13246,25 @@ fn lower_render_node(
                     }
                 }
             }
-            let mut handler_functions = Vec::new();
+            if let Some(component_ref) = component_ref {
+                plugin_arguments.push(component_ref_render_token(
+                    component_ref,
+                    states,
+                    scope,
+                    constants,
+                    path,
+                )?);
+            }
+            // Fields 201..209 carry callbacks. Fields 210..255 carry values,
+            // including the trailing ComponentRef when present.
+            if event_handlers.len() > 9 || plugin_arguments.len() > 48 {
+                return Err(unsupported(
+                    path,
+                    "plugin component adapter",
+                    "at most 9 handlers and 46 argument slots including ComponentRef",
+                ));
+            }
+            let mut handler_functions = Vec::with_capacity(event_handlers.len());
             for (index, handler) in event_handlers.iter().enumerate() {
                 let handler_path = format!("{path}.handler[{index}]");
                 let action_name =
@@ -10879,6 +13341,7 @@ fn lower_render_node(
                 )?;
                 lowerer.scoped_states = scope.locals.clone();
                 lowerer.props = scope.props.clone();
+                lowerer.with_scope_navigation(scope);
                 functions.push(lowerer.lower()?);
                 handler_functions.push(handler_id);
             }
@@ -10917,7 +13380,7 @@ fn lower_render_node(
             // stable id space as plugin calls. (Recorded in templates
             // only; the descriptor list is program-global, so hosts
             // discover adapters from the template argument.)
-            let _ = adapter_id;
+
             RenderNode {
                 id: node_id,
                 kind: BuiltinNodeKind::Other,
@@ -11201,7 +13664,6 @@ fn validate_count_list_common_key(
         || common.scroll_enabled.is_some()
         || (!allow_key && common.key.is_some())
         || common.scroll_position.is_some()
-        || common.component_ref.is_some()
         || common.on_end_reached.is_some()
         || common.on_scroll.is_some()
         || common.on_scroll_begin_drag.is_some()
@@ -12275,10 +14737,47 @@ fn lower_constant_expr(
             None => Err("initializer type is outside the portable subset".to_owned()),
         }
     }
+    // ABI 10: an optional-typed slot wraps its initializer constant
+    // (`null` becomes the nil optional; any inner constant becomes
+    // present). TaskHandle optionals keep the I64-token path below.
+    if let Type::Optional(inner) = expected
+        && **inner != Type::TaskHandle
+    {
+        let inner_reg = types
+            .register_type(inner)
+            .ok_or_else(|| "optional inner type is outside the portable subset".to_owned())?;
+        let unwrapped = match expression {
+            Expr::Located { expression, .. } => expression.as_ref(),
+            other => other,
+        };
+        if matches!(unwrapped, Expr::Null(_)) {
+            return Ok(Some((
+                Constant::Optional(None),
+                RegisterType::Optional(Box::new(inner_reg)),
+            )));
+        }
+        let (value, ty) = lower_constant_expr(expression, types, inner)?
+            .ok_or_else(|| "optional initializer is not a constant".to_owned())?;
+        if ty != inner_reg {
+            return Err("optional initializer type does not match the inner type".to_owned());
+        }
+        return Ok(Some((
+            Constant::Optional(Some(Box::new(value))),
+            RegisterType::Optional(Box::new(inner_reg)),
+        )));
+    }
     let lowered: (Constant, RegisterType) = match expression {
         Expr::Located { expression, .. } => {
             return lower_constant_expr(expression, types, expected);
         }
+        Expr::ComponentRefCreate {
+            namespace,
+            name,
+            identity,
+        } => (
+            Constant::I64(component_ref_token(namespace, name, identity)),
+            RegisterType::I64,
+        ),
         Expr::String(value) => (Constant::String(value.clone()), RegisterType::String),
         Expr::Bool(value) => (Constant::Bool(*value), RegisterType::Bool),
         Expr::Number {
@@ -12800,6 +15299,11 @@ fn value_type(value: &Constant) -> RegisterType {
         // Styles are template-only and never inhabit registers; this
         // placeholder simply never matches a scalar expectation.
         Constant::Style(_) => RegisterType::Bytes,
+        Constant::Optional(inner) => RegisterType::Optional(Box::new(
+            inner
+                .as_ref()
+                .map_or(RegisterType::Bool, |inner| value_type(inner)),
+        )),
     }
 }
 

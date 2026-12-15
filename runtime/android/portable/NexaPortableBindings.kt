@@ -42,12 +42,16 @@ internal sealed interface NexaPortableValue {
         val variant: UInt,
         val payload: NexaPortableValue?,
     ) : NexaPortableValue
+    data class OptionalValue(val payload: NexaPortableValue?) : NexaPortableValue
+    data class ObjectValue(val typeId: UInt, val id: ULong, val fields: List<NexaPortableValue>) : NexaPortableValue
+    data class ClosureValue(val function: UInt, val captures: List<NexaPortableValue>) : NexaPortableValue
     data class ListValue(val items: List<NexaPortableValue>) : NexaPortableValue
 }
 
 internal data class NexaPortableUpdate(
     val key: NexaBindingKey,
     val value: NexaPortableValue,
+    val extraction: NexaPortableExtractionSource? = null,
 )
 
 internal data class NexaPortableProgramInfo(
@@ -145,8 +149,7 @@ internal data class NexaVmStateEntry(
     val collectionItemKey: NexaCollectionItemKey? = null,
     val app: String = "",
 ) {
-    val identity: NexaVmStateIdentity
-        get() = NexaVmStateIdentity(app, declarationOwner, mountedInstance, collectionItemKey, stateId)
+    val identity = NexaVmStateIdentity(app, declarationOwner, mountedInstance, collectionItemKey, stateId)
 }
 
 internal sealed interface NexaPortableSnapshotResult {
@@ -534,6 +537,42 @@ internal object NexaPortableBindings {
     }
 
     /** Copies one verified runtime snapshot and decodes its supported render tree. */
+    @JvmStatic private external fun nativeCopyState(handle: Long, generation: Long, revision: Long, output: ByteBuffer): Int
+
+    /** Same-generation projection. A stale size/token falls back to the full snapshot retry path. */
+    /** Session-owned under operationMutex. Decoded values never retain this memory. */
+    class StateBuffers {
+        val info: ByteBuffer = ByteBuffer.allocateDirect(PROGRAM_SNAPSHOT_INFO_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        private var storage: ByteBuffer? = null
+
+        fun output(size: Int): ByteBuffer {
+            val current = storage
+            if (current != null && current.capacity() >= size) {
+                current.clear()
+                current.limit(size)
+                return current.slice()
+            }
+            return ByteBuffer.allocateDirect(size).also { storage = it }
+        }
+    }
+
+    fun stateSnapshot(handle: Long, generation: ULong, buffers: StateBuffers = StateBuffers()): NexaVmStateSnapshot? {
+        if (nativeProgramSnapshotInfo(handle, buffers.info) != STATUS_OK) return null
+        val sizes = try {
+            decodeSnapshotInfo(buffers.info)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (sizes.generation != generation) return null
+        val state = buffers.output(sizes.stateLength)
+        if (nativeCopyState(handle, generation.toLong(), sizes.stateRevision.toLong(), state) != STATUS_OK) return null
+        return try {
+            NexaVmStateSnapshotCodec.decode(state, generation, sizes.stateRevision, "")
+        } catch (_: NexaVmStateSnapshotCodecException) {
+            null
+        }
+    }
+
     fun decodedProgramSnapshot(runtimeHandle: Long): NexaPortableProgramResult =
         when (val snapshot = programSnapshot(runtimeHandle)) {
             is NexaPortableSnapshotResult.Snapshot -> try {
@@ -778,6 +817,41 @@ internal object NexaPortableBindings {
         return NexaPortableAsyncResult.Started(task, completed == 1)
     }
 
+    fun defineTypedCapability(handle: Long, id: UInt, stableId: String, abi: UInt, arguments: List<NexaRegisterType>,
+                              result: NexaRegisterType?, flags: Int): Int {
+        require(stableId.length in 1..128 && arguments.size <= 256 && flags in 0..3)
+        val types = ByteBuffer.allocateDirect(1280).order(ByteOrder.LITTLE_ENDIAN)
+        arguments.forEach { it.encode(types) }
+        val count = types.position()
+        require(count <= 1024)
+        result?.encode(types)
+        types.flip()
+        return nativeDefineTyped(handle, id.toInt(), NexaPortableAsyncWire.directInput(stableId.encodeToByteArray()),
+            abi.toInt(), types.slice(), count, flags)
+    }
+
+    fun resumeGeneric(handle: Long, token: NexaEffectTokenV1, completion: NexaGenericCompletion): NexaPortableAsyncResult {
+        val done = ByteBuffer.allocateDirect(1)
+        val status = nativeResumeGeneric(handle,
+            NexaPortableAsyncWire.directInput(NexaPortableAsyncWire.encodeEffectToken(token)),
+            completion.kind, completion.wire.tag, NexaPortableAsyncWire.directInput(completion.wire.bytes), done)
+        return if (status == STATUS_OK) NexaPortableAsyncResult.Resumed(done.get(0).toInt() == 1) else asyncFailure(status)
+    }
+
+    fun pollNavigation(handle: Long, scratch: ByteBuffer): NexaNavigationEvent? {
+        var output: ByteBuffer? = null
+        repeat(2) {
+            val status = nativePollNavigation(handle, output, scratch)
+            if (status == STATUS_QUEUE_EMPTY) return null
+            val size = scratch.getInt(0)
+            require(size in 33..1_048_736)
+            if (status == STATUS_OK) return NexaNavigationEvent.decode(requireNotNull(output).apply { limit(size) })
+            require(status == STATUS_BUFFER_TOO_SMALL)
+            output = ByteBuffer.allocateDirect(size)
+        }
+        throw IllegalArgumentException("unstable navigation event size")
+    }
+
     /** Polls one FIFO NXEF request, retaining it in Rust on a short buffer. */
     fun pollAsyncEffect(runtimeHandle: Long): NexaPortableAsyncResult {
         if (runtimeHandle == 0L) return NexaPortableAsyncResult.InvalidBuffer
@@ -905,7 +979,11 @@ internal object NexaPortableBindings {
     ): NexaPortableBuiltInLoadResult = NexaPortableBuiltInCapabilities.registerTimeSleepBeforeLoad(
         runtimeHandle = runtimeHandle,
         register = ::defineCapability,
-        load = { loadProgram(runtimeHandle, encodedProgram, programGeneration, programRevision) },
+        load = {
+            val status = nativeEnableNavigation(runtimeHandle)
+            if (status != STATUS_OK) NexaPortableProgramResult.NativeFailure(status)
+            else loadProgram(runtimeHandle, encodedProgram, programGeneration, programRevision)
+        },
     )
 
     internal fun asyncFailure(status: Int): NexaPortableAsyncResult = mapNexaPortableAsyncStatus(status)
@@ -1110,6 +1188,14 @@ internal object NexaPortableBindings {
         outputResult: ByteBuffer,
         outputBytes: ByteBuffer,
     ): Int
+
+    @JvmStatic private external fun nativeEnableNavigation(handle: Long): Int
+    @JvmStatic external fun nativeNavigationReturnId(handle: Long, capability: Int): Int
+    @JvmStatic private external fun nativeDefineTyped(handle: Long, id: Int, name: ByteBuffer, abi: Int,
+        types: ByteBuffer, argumentBytes: Int, flags: Int): Int
+    @JvmStatic private external fun nativeResumeGeneric(handle: Long, token: ByteBuffer, kind: Int, tag: Int,
+        bytes: ByteBuffer, done: ByteBuffer): Int
+    @JvmStatic private external fun nativePollNavigation(handle: Long, output: ByteBuffer?, required: ByteBuffer): Int
 
     @JvmStatic
     private external fun nativeDefineCapability(runtimeHandle: Long, encodedGrant: ByteBuffer): Int

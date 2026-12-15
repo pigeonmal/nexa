@@ -1241,6 +1241,10 @@ fn constant_to_portable(
             }
             PortableStateValue::List(converted)
         }
+        nexa_bytecode::Constant::Optional(None) => PortableStateValue::Optional(None),
+        nexa_bytecode::Constant::Optional(Some(payload)) => {
+            PortableStateValue::Optional(Some(Box::new(constant_to_portable(payload, depth + 1)?)))
+        }
         // Style constants are template decoration, never state values:
         // a candidate schema declaring one as an initializer is invalid.
         nexa_bytecode::Constant::Style(_) => {

@@ -876,16 +876,16 @@ mod portable_watcher_tests {
         let mut compiler = DevProjectCompiler::default();
         let server = bind_with_baseline(&mut compiler, first_portable);
 
-        // sortedBy still fails portable lowering closed (no sort opcode).
+        // Background task execution still requires a native host rebuild.
         let unsupported = compilation(
-            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { let sorted: Array<Int32> = [3, 1, 2].sortedBy { value -> value } count = sorted[0] } } }",
+            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { Task.launch(executor: TaskExecutor.Background) { try { await Time.sleep(milliseconds: 5) } catch { } } } } }",
         );
         let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
-            .expect_err("sortedBy is outside the portable subset")
+            .expect_err("background execution is outside the portable subset")
             .to_string();
         assert!(
-            portable_error.contains("collection transform"),
-            "expected the collection-transform blocker, got: {portable_error}"
+            portable_error.contains("task launch"),
+            "expected the background task blocker, got: {portable_error}"
         );
         compiler
             .pending_portable
@@ -921,10 +921,10 @@ mod portable_watcher_tests {
     #[test]
     fn initial_unsupported_source_installs_no_baseline() {
         let unsupported = compilation(
-            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { let sorted: Array<Int32> = [3, 1, 2].sortedBy { value -> value } count = sorted[0] } } }",
+            "app Watcher { state count: Int32 = 0 Column { Text(count) Button(\"B\") { Task.launch(executor: TaskExecutor.Background) { try { await Time.sleep(milliseconds: 5) } catch { } } } } }",
         );
         let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
-            .expect_err("sortedBy is outside the portable subset")
+            .expect_err("background execution is outside the portable subset")
             .to_string();
         let server = nexa_dev_server::DevServer::bind([TARGET]).expect("bind");
         let mut compiler = DevProjectCompiler::default();

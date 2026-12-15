@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nexa_program::{Declaration, DeclarationId, DeltaApplyError, PortableProgram, ProgramDelta};
 use nexa_vm::{
@@ -148,6 +148,7 @@ struct CapabilityGrant {
 
 struct RegistryCapabilityHost<'a> {
     grants: &'a BTreeMap<nexa_bytecode::CapabilityId, CapabilityGrant>,
+    navigation_events: NavigationEventQueue,
 }
 
 #[repr(C)]
@@ -199,6 +200,34 @@ pub enum BindingValue {
     Bytes(Vec<u8>),
 }
 
+/// One queued navigation-back event captured from a synchronous
+/// `navigation.back` / `navigation.back-with-result.*` capability
+/// invocation, drained by the host session which owns the native
+/// navigation stack (pop + resume the awaiting caller).
+type NavigationEventQueue = VecDeque<Vec<u8>>;
+
+fn navigation_frame(name: &str, value: Option<&Value>) -> Result<Vec<u8>, String> {
+    let mut wire = Vec::with_capacity(40 + name.len());
+    wire.extend_from_slice(b"NXNE");
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.extend_from_slice(&32u32.to_le_bytes());
+    wire.extend_from_slice(&[0; 4]);
+    wire.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&[0; 12]);
+    wire.extend_from_slice(name.as_bytes());
+    if let Some(value) = value {
+        let tag = nexa_vm::append_portable_value(value, &mut wire)
+            .map_err(|_| "invalid navigation result")?;
+        let len = wire.len() - 32 - name.len();
+        if len > MAX_EFFECT_BYTES {
+            return Err("navigation value too large".into());
+        }
+        wire[20] = tag;
+        wire[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+    Ok(wire)
+}
+
 #[derive(Default)]
 struct RuntimeState {
     generation: u64,
@@ -212,12 +241,15 @@ struct RuntimeState {
     schema: BTreeMap<BindingKey, BindingType>,
     values: BTreeMap<BindingKey, BindingValue>,
     declarations: BTreeMap<DeclarationId, Declaration>,
-    capability_grants: BTreeMap<nexa_bytecode::CapabilityId, CapabilityGrant>,
+    navigation_enabled: bool,
+    capability_grants: Arc<BTreeMap<nexa_bytecode::CapabilityId, CapabilityGrant>>,
     async_tasks: BTreeMap<u64, ActiveAsyncTask>,
     effect_queue: VecDeque<u64>,
     next_task_id: u64,
     task_ids_exhausted: bool,
     program: Option<LoadedProgram>,
+    /// Navigation-back events pending host-session drain.
+    navigation_events: NavigationEventQueue,
 }
 
 struct ActiveAsyncTask {
@@ -229,6 +261,8 @@ struct ActiveAsyncTask {
 }
 
 struct LoadedProgram {
+    encoded: std::sync::OnceLock<Arc<Vec<u8>>>,
+    snapshot: Option<(u64, Arc<Vec<u8>>)>,
     program: PortableProgram,
     vm: VerifiedProgram,
     state: VmState,
@@ -288,12 +322,14 @@ impl NexaRuntime {
                 snapshot_seeded: false,
                 seed_window_closed: false,
                 declarations: BTreeMap::new(),
-                capability_grants: BTreeMap::new(),
+                navigation_enabled: false,
+                capability_grants: Default::default(),
                 async_tasks: BTreeMap::new(),
                 effect_queue: VecDeque::new(),
                 next_task_id: 0,
                 task_ids_exhausted: false,
                 program: None,
+                navigation_events: Default::default(),
             }),
         })
     }
@@ -325,9 +361,28 @@ impl CapabilityHost for RegistryCapabilityHost<'_> {
 
     fn invoke(
         &mut self,
-        _capability: &nexa_program::CapabilityDescriptor,
-        _arguments: &[Value],
+        capability: &nexa_program::CapabilityDescriptor,
+        arguments: &[Value],
     ) -> Result<Option<Value>, String> {
+        // Navigation back channels are session-owned synchronous
+        // effects: capture the event for the host session to drain
+        // (pop + resume the awaiting caller) instead of failing.
+        let stable_id = capability.stable_id.as_str();
+        let event = match (stable_id, arguments) {
+            ("navigation.back", []) => Some(navigation_frame(stable_id, None)?),
+            (id, [value]) if id.starts_with("navigation.back-with-result.") => {
+                Some(navigation_frame(id, Some(value))?)
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            let queue = &mut self.navigation_events;
+            if queue.len() >= MAX_ASYNC_TASKS {
+                return Err("navigation event queue full".to_owned());
+            }
+            queue.push_back(event);
+            return Ok(None);
+        }
         Err("native effects are dispatched through the async effect queue".to_owned())
     }
 }
@@ -413,7 +468,7 @@ pub unsafe extern "C" fn nexa_runtime_define_capability_v1(
         {
             return NexaFfiStatus::InvalidValue;
         }
-        state.capability_grants.insert(
+        Arc::make_mut(&mut state.capability_grants).insert(
             capability_id,
             CapabilityGrant {
                 stable_id: stable_id.to_owned(),
@@ -421,6 +476,159 @@ pub unsafe extern "C" fn nexa_runtime_define_capability_v1(
                 arguments,
                 result,
                 effect_flags: u32::from(grant.effect_flags),
+            },
+        );
+        NexaFfiStatus::Ok
+    })
+}
+
+/// Decode one register type from the typed-grant byte encoding
+/// (scalar value tags plus 8=List, 9=ValueType(u32), 10=Optional,
+/// 11=Object(u32)); returns the type and bytes consumed.
+fn decode_typed_register_type(
+    bytes: &[u8],
+    depth: usize,
+) -> Option<(nexa_bytecode::RegisterType, usize)> {
+    use nexa_bytecode::RegisterType;
+    if depth > 16 || bytes.is_empty() {
+        return None;
+    }
+    let scalar = |ty: RegisterType| Some((ty, 1));
+    match bytes[0] {
+        TAG_BOOL => scalar(RegisterType::Bool),
+        TAG_I32 => scalar(RegisterType::I32),
+        TAG_I64 => scalar(RegisterType::I64),
+        TAG_F64 => scalar(RegisterType::F64),
+        TAG_UTF8 => scalar(RegisterType::String),
+        TAG_BYTES => scalar(RegisterType::Bytes),
+        8 => {
+            let (inner, used) = decode_typed_register_type(&bytes[1..], depth + 1)?;
+            Some((RegisterType::List(Box::new(inner)), 1 + used))
+        }
+        9 => {
+            let raw: [u8; 4] = bytes.get(1..5)?.try_into().ok()?;
+            Some((RegisterType::ValueType(u32::from_le_bytes(raw)), 5))
+        }
+        10 => {
+            let (inner, used) = decode_typed_register_type(&bytes[1..], depth + 1)?;
+            Some((RegisterType::Optional(Box::new(inner)), 1 + used))
+        }
+        11 => {
+            let raw: [u8; 4] = bytes.get(1..5)?.try_into().ok()?;
+            Some((RegisterType::Object(u32::from_le_bytes(raw)), 5))
+        }
+        _ => None,
+    }
+}
+
+fn decode_typed_register_types(bytes: &[u8]) -> Option<Vec<nexa_bytecode::RegisterType>> {
+    let mut types = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (ty, used) = decode_typed_register_type(rest, 0)?;
+        types.push(ty);
+        rest = &rest[used..];
+    }
+    Some(types)
+}
+
+/// Typed-grant variant of `nexa_runtime_define_capability_v1` for
+/// capabilities whose argument/result register types include lists,
+/// optionals, records/enums (`ValueType`), or heap objects: register
+/// types travel in the byte encoding decoded by
+/// `decode_typed_register_type`. An empty result encoding means void.
+/// Grants keep the same exact ID/stable-ID/ABI match contract.
+///
+/// # Safety
+/// `runtime` must be live. All byte slices must be readable for their
+/// declared lengths until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_define_capability_typed_v1(
+    runtime: *mut NexaRuntime,
+    capability_id: u32,
+    stable_id: *const u8,
+    stable_len: u32,
+    abi_version: u32,
+    argument_types: *const u8,
+    argument_len: u32,
+    result_type: *const u8,
+    result_len: u32,
+    effect_flags: u8,
+) -> NexaFfiStatus {
+    status_boundary(|| {
+        if runtime.is_null()
+            || abi_version == 0
+            || effect_flags & !0b11 != 0
+            || stable_len == 0
+            || stable_len > 128
+            || (stable_len > 0 && stable_id.is_null())
+            || (argument_len > 0 && argument_types.is_null())
+            || (result_len > 0 && result_type.is_null())
+            || argument_len > 1024
+            || result_len > 256
+        {
+            return NexaFfiStatus::InvalidValue;
+        }
+        // SAFETY: Caller guarantees readable slices for the call duration.
+        let stable_bytes = unsafe { std::slice::from_raw_parts(stable_id, stable_len as usize) };
+        let Ok(stable_id) = std::str::from_utf8(stable_bytes) else {
+            return NexaFfiStatus::InvalidValue;
+        };
+        if !valid_stable_capability_id(stable_id) {
+            return NexaFfiStatus::InvalidValue;
+        }
+        // SAFETY: Caller guarantees readable slices for the call duration.
+        let argument_bytes = if argument_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(argument_types, argument_len as usize) }
+        };
+        let Some(arguments) = decode_typed_register_types(argument_bytes) else {
+            return NexaFfiStatus::InvalidValue;
+        };
+        if arguments.len() > 256 {
+            return NexaFfiStatus::InvalidValue;
+        }
+        let result = if result_len == 0 {
+            None
+        } else {
+            // SAFETY: Caller guarantees readable slice for the call duration.
+            let result_bytes =
+                unsafe { std::slice::from_raw_parts(result_type, result_len as usize) };
+            let Some(results) = decode_typed_register_types(result_bytes) else {
+                return NexaFfiStatus::InvalidValue;
+            };
+            if results.len() != 1 {
+                return NexaFfiStatus::InvalidValue;
+            }
+            Some(results.into_iter().next().expect("one result type"))
+        };
+        // SAFETY: Required by this function's handle contract.
+        let runtime = unsafe { &*runtime };
+        let mut state = match runtime.state.lock() {
+            Ok(state) => state,
+            Err(_) => return NexaFfiStatus::LockPoisoned,
+        };
+        if state.program.is_some() {
+            return NexaFfiStatus::InvalidProgram;
+        }
+        let capability_id = nexa_bytecode::CapabilityId(capability_id);
+        if state.capability_grants.contains_key(&capability_id)
+            || state
+                .capability_grants
+                .values()
+                .any(|existing| existing.stable_id == stable_id)
+        {
+            return NexaFfiStatus::InvalidValue;
+        }
+        Arc::make_mut(&mut state.capability_grants).insert(
+            capability_id,
+            CapabilityGrant {
+                stable_id: stable_id.to_owned(),
+                abi_version,
+                arguments,
+                result,
+                effect_flags: u32::from(effect_flags),
             },
         );
         NexaFfiStatus::Ok
@@ -440,23 +648,37 @@ fn register_type_for_tag(tag: u8) -> Option<nexa_bytecode::RegisterType> {
     }
 }
 
-fn register_type_for_value(value: &Value) -> nexa_bytecode::RegisterType {
+/// Grant-side value/type agreement mirroring VM register matching for
+/// the shapes that can cross the FFI boundary: empty lists and null
+/// optionals match any element/inner type, composites match by
+/// descriptor identity.
+fn value_matches_expected(value: &Value, expected: &nexa_bytecode::RegisterType) -> bool {
     use nexa_bytecode::RegisterType;
-    match value {
-        Value::Bool(_) => RegisterType::Bool,
-        Value::I32(_) => RegisterType::I32,
-        Value::I64(_) => RegisterType::I64,
-        Value::F64(_) => RegisterType::F64,
-        Value::String(_) => RegisterType::String,
-        Value::Bytes(_) => RegisterType::Bytes,
-        Value::Record { type_id, .. } | Value::Enum { type_id, .. } => {
-            RegisterType::ValueType(*type_id)
+    match (value, expected) {
+        (Value::Bool(_), RegisterType::Bool) => true,
+        (Value::I32(_), RegisterType::I32) => true,
+        (Value::I64(_), RegisterType::I64) => true,
+        (Value::F64(_), RegisterType::F64) => true,
+        (Value::String(_), RegisterType::String) => true,
+        (Value::Bytes(_), RegisterType::Bytes) => true,
+        (Value::Record { type_id, .. }, RegisterType::ValueType(expected_id)) => {
+            type_id == expected_id
         }
-        Value::List(items) => RegisterType::List(Box::new(
-            items
-                .first()
-                .map_or(RegisterType::Bool, register_type_for_value),
-        )),
+        (Value::Enum { type_id, .. }, RegisterType::ValueType(expected_id)) => {
+            type_id == expected_id
+        }
+        (Value::List(items), RegisterType::List(element)) => items
+            .iter()
+            .all(|item| value_matches_expected(item, element)),
+        (Value::Optional(None), RegisterType::Optional(_)) => true,
+        (Value::Optional(Some(inner)), RegisterType::Optional(expected_inner)) => {
+            value_matches_expected(inner, expected_inner)
+        }
+        (Value::Object { type_id, .. }, RegisterType::Object(expected_id)) => {
+            type_id == expected_id
+        }
+        (Value::Closure { function, .. }, RegisterType::Closure(expected)) => function == expected,
+        _ => false,
     }
 }
 
@@ -468,6 +690,157 @@ fn valid_stable_capability_id(value: &str) -> bool {
                 || byte.is_ascii_digit()
                 || matches!(byte, b'.' | b'-' | b'_' | b':')
         })
+}
+
+/// Opts into only the VM's local navigation effects. Plugins still require explicit grants.
+///
+/// # Safety
+/// The runtime must be live throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_enable_navigation_v1(
+    runtime: *mut NexaRuntime,
+) -> NexaFfiStatus {
+    status_boundary(|| {
+        // SAFETY: Live handle required by the caller contract.
+        let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+            return NexaFfiStatus::NullArgument;
+        };
+        let Ok(mut state) = runtime.state.lock() else {
+            return NexaFfiStatus::LockPoisoned;
+        };
+        if state.program.is_some() {
+            return NexaFfiStatus::InvalidProgram;
+        }
+        state.navigation_enabled = true;
+        NexaFfiStatus::Ok
+    })
+}
+
+fn navigation_id(name: &str) -> u32 {
+    name.bytes().fold(0x84222325u32, |hash, b| {
+        (hash ^ u32::from(b)).wrapping_mul(0x1b3)
+    })
+}
+
+/// # Safety
+/// The runtime must be live throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_navigation_return_id_v1(
+    runtime: *mut NexaRuntime,
+    capability_id: u32,
+) -> u32 {
+    // SAFETY: Live handle required by the caller contract.
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return 0;
+    };
+    let Ok(state) = runtime.state.lock() else {
+        return 0;
+    };
+    state
+        .capability_grants
+        .get(&nexa_bytecode::CapabilityId(capability_id))
+        .and_then(|grant| grant.stable_id.strip_prefix("navigation.push-for-result."))
+        .map_or(0, |screen| {
+            navigation_id(&format!("navigation.back-with-result.{screen}"))
+        })
+}
+
+type Grants = Arc<BTreeMap<nexa_bytecode::CapabilityId, CapabilityGrant>>;
+
+fn program_grants(
+    program: &PortableProgram,
+    state: &RuntimeState,
+) -> Result<Grants, NexaFfiStatus> {
+    use nexa_bytecode::{Instruction, RegisterType};
+    let mut grants = state.capability_grants.clone();
+    if state.navigation_enabled {
+        let mut channels = BTreeMap::new();
+        for cap in &program.capabilities {
+            let name = cap.stable_id.as_str();
+            if !name.starts_with("navigation.") {
+                continue;
+            }
+            let push = name.strip_prefix("navigation.push-for-result.");
+            let back = name.strip_prefix("navigation.back-with-result.");
+            if cap.abi_version != 1
+                || !valid_stable_capability_id(name)
+                || navigation_id(name) != cap.id.0
+                || (name != "navigation.back" && push.or(back).is_none_or(str::is_empty))
+                || grants
+                    .get(&cap.id)
+                    .is_some_and(|grant| grant.stable_id != name)
+            {
+                return Err(NexaFfiStatus::CapabilityDenied);
+            }
+            channels.insert(cap.id, (name, push, back));
+            Arc::make_mut(&mut grants).insert(
+                cap.id,
+                CapabilityGrant {
+                    stable_id: name.into(),
+                    abi_version: 1,
+                    arguments: vec![],
+                    result: None,
+                    effect_flags: EFFECT_FLAG_INTERRUPTIBLE,
+                },
+            );
+        }
+        if !channels.is_empty() {
+            let mut returns = BTreeMap::new();
+            for body in &program.functions {
+                for op in &body.instructions {
+                    let (id, regs, dst, is_async) = match op {
+                        Instruction::CallHost {
+                            capability,
+                            args,
+                            dst,
+                        } => (capability, args, dst, false),
+                        Instruction::CallHostAsync {
+                            capability,
+                            args,
+                            dst,
+                            ..
+                        } => (capability, args, dst, true),
+                        _ => continue,
+                    };
+                    let Some(&(name, push, back)) = channels.get(id) else {
+                        continue;
+                    };
+                    let ty = |reg: &nexa_bytecode::Register| {
+                        body.registers
+                            .get(reg.0 as usize)
+                            .ok_or(NexaFfiStatus::InvalidProgram)
+                    };
+                    let args = regs.iter().map(ty).collect::<Result<Vec<_>, _>>()?;
+                    let result = dst.as_ref().map(ty).transpose()?;
+                    let pair = match (name, push, back, is_async, args.as_slice(), result) {
+                        ("navigation.back", _, _, false, [], None) => None,
+                        (
+                            _,
+                            Some(screen),
+                            _,
+                            true,
+                            [RegisterType::I64, ..],
+                            Some(RegisterType::Optional(inner)),
+                        ) => Some((screen, inner.as_ref())),
+                        (_, _, Some(screen), false, [value], None) => Some((screen, *value)),
+                        _ => return Err(NexaFfiStatus::CapabilityDenied),
+                    };
+                    if let Some((screen, ty)) = pair
+                        && returns.insert(screen, ty).is_some_and(|old| old != ty)
+                    {
+                        return Err(NexaFfiStatus::TypeMismatch);
+                    }
+                    let grant = Arc::make_mut(&mut grants)
+                        .get_mut(id)
+                        .ok_or(NexaFfiStatus::CapabilityDenied)?;
+                    grant.arguments = args.into_iter().cloned().collect();
+                    grant.result = result.cloned();
+                }
+            }
+        }
+    }
+    validate_capability_grants(program, &grants)?;
+    Ok(grants)
 }
 
 fn validate_capability_grants(
@@ -541,23 +914,20 @@ fn decode_vm_value(record: &NexaValueV1, byte_count: &mut usize) -> Result<Value
 }
 
 fn encode_vm_value(value: &Value, output: &mut Vec<u8>) -> Result<(), NexaFfiStatus> {
-    let (tag, bytes) = match value {
-        Value::Bool(value) => (TAG_BOOL, vec![u8::from(*value)]),
-        Value::I32(value) => (TAG_I32, value.to_le_bytes().to_vec()),
-        Value::I64(value) => (TAG_I64, value.to_le_bytes().to_vec()),
-        Value::F64(value) => (TAG_F64, value.to_bits().to_le_bytes().to_vec()),
-        Value::String(value) => (TAG_UTF8, value.as_bytes().to_vec()),
-        Value::Bytes(value) => (TAG_BYTES, value.clone()),
-        // Composite values have no scalar FFI/NXEF encoding yet.
-        Value::Record { .. } | Value::Enum { .. } | Value::List(_) => {
-            return Err(NexaFfiStatus::InvalidValue);
-        }
-    };
-    let length = u32::try_from(bytes.len()).map_err(|_| NexaFfiStatus::InvalidCount)?;
-    output.push(tag);
-    output.extend_from_slice(&[0; 3]);
-    output.extend_from_slice(&length.to_le_bytes());
-    output.extend_from_slice(&bytes);
+    // Generic portable TLV marshalling (shared with NXVS composites):
+    // scalars keep their historical NXEF bytes; record/enum/list/
+    // optional values ride the composite extension tag. Heap objects
+    // and closures cannot cross the host boundary.
+    if matches!(value, Value::Object { .. } | Value::Closure { .. }) {
+        return Err(NexaFfiStatus::InvalidValue);
+    }
+    let start = output.len();
+    output.extend_from_slice(&[0; 8]);
+    let tag =
+        nexa_vm::append_portable_value(value, output).map_err(|_| NexaFfiStatus::InvalidValue)?;
+    let len = u32::try_from(output.len() - start - 8).map_err(|_| NexaFfiStatus::InvalidCount)?;
+    output[start] = tag;
+    output[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
 
@@ -570,16 +940,8 @@ fn encode_nxef(
     if effect_flags & !0b11 != 0 {
         return Err(NexaFfiStatus::InvalidValue);
     }
-    let mut payload = Vec::new();
-    for argument in arguments {
-        encode_vm_value(argument, &mut payload)?;
-        if payload.len() > MAX_EFFECT_BYTES {
-            return Err(NexaFfiStatus::InvalidCount);
-        }
-    }
     let argument_count = u32::try_from(arguments.len()).map_err(|_| NexaFfiStatus::InvalidCount)?;
-    let payload_length = u32::try_from(payload.len()).map_err(|_| NexaFfiStatus::InvalidCount)?;
-    let mut output = Vec::with_capacity(64 + payload.len());
+    let mut output = Vec::with_capacity(64 + arguments.len() * 16);
     output.extend_from_slice(b"NXEF");
     output.extend_from_slice(&1u16.to_le_bytes());
     output.extend_from_slice(&0u16.to_le_bytes());
@@ -592,8 +954,15 @@ fn encode_nxef(
     output.extend_from_slice(&capability.0.to_le_bytes());
     output.extend_from_slice(&effect_flags.to_le_bytes());
     output.extend_from_slice(&argument_count.to_le_bytes());
-    output.extend_from_slice(&payload_length.to_le_bytes());
-    output.extend_from_slice(&payload);
+    output.extend_from_slice(&[0; 4]);
+    for argument in arguments {
+        encode_vm_value(argument, &mut output)?;
+        if output.len() - 64 > MAX_EFFECT_BYTES {
+            return Err(NexaFfiStatus::InvalidCount);
+        }
+    }
+    let len = (output.len() - 64) as u32;
+    output[60..64].copy_from_slice(&len.to_le_bytes());
     Ok(output)
 }
 
@@ -679,7 +1048,8 @@ unsafe fn load_program_at_revision(
         Ok(program) => program,
         Err(_) => return NexaFfiStatus::InvalidProgram,
     };
-    if decoded.manifest.minimum_runtime_abi > 9 || decoded.manifest.semantic_contract_version != 1 {
+    if decoded.manifest.minimum_runtime_abi > 10 || decoded.manifest.semantic_contract_version != 1
+    {
         return NexaFfiStatus::InvalidProgram;
     }
     // SAFETY: Required by this function's handle contract.
@@ -691,11 +1061,13 @@ unsafe fn load_program_at_revision(
     if !state.async_tasks.is_empty() {
         return NexaFfiStatus::TaskLimit;
     }
-    if validate_capability_grants(&decoded, &state.capability_grants).is_err() {
-        return NexaFfiStatus::CapabilityDenied;
-    }
+    let grants = match program_grants(&decoded, &state) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
     let host = RegistryCapabilityHost {
-        grants: &state.capability_grants,
+        grants: &grants,
+        navigation_events: Default::default(),
     };
     let vm = match VerifiedProgram::verify_with_host(decoded.clone(), VmLimits::default(), &host) {
         Ok(vm) => vm,
@@ -718,7 +1090,11 @@ unsafe fn load_program_at_revision(
     state.declarations.clear();
     state.async_tasks.clear();
     state.effect_queue.clear();
+    state.capability_grants = grants;
+    state.navigation_events = Default::default();
     state.program = Some(LoadedProgram {
+        encoded: Default::default(),
+        snapshot: None,
         program: decoded,
         vm,
         state: initial_state,
@@ -813,6 +1189,7 @@ pub unsafe extern "C" fn nexa_runtime_seed_state_snapshot_v1(
         let Some(loaded) = state.program.as_mut() else {
             return NexaFfiStatus::InvalidProgram;
         };
+        loaded.snapshot = None;
         loaded.state = seeded;
         state.state_revision = expected_state_revision;
         state.snapshot_seeded = true;
@@ -878,14 +1255,17 @@ pub unsafe extern "C" fn nexa_runtime_apply_program_delta_v1(
             Err(DeltaApplyError::Sequence(_)) => return NexaFfiStatus::StaleGeneration,
             Err(DeltaApplyError::Program(_)) => return NexaFfiStatus::InvalidProgram,
         };
-        if validate_capability_grants(&candidate.program, &state.capability_grants).is_err() {
-            return NexaFfiStatus::CapabilityDenied;
-        }
-        let host = RegistryCapabilityHost {
-            grants: &state.capability_grants,
+        let grants = match program_grants(&candidate.program, &state) {
+            Ok(g) => g,
+            Err(e) => return e,
         };
-        let next_vm = match VerifiedProgram::verify_with_host(
-            candidate.program.clone(),
+        let host = RegistryCapabilityHost {
+            grants: &grants,
+            navigation_events: Default::default(),
+        };
+        let next_vm = match VerifiedProgram::verify_fork_ref_with_host(
+            &active.vm,
+            &candidate.program,
             VmLimits::default(),
             &host,
         ) {
@@ -911,7 +1291,11 @@ pub unsafe extern "C" fn nexa_runtime_apply_program_delta_v1(
         state.declarations = candidate.declarations;
         state.async_tasks.clear();
         state.effect_queue.clear();
+        state.capability_grants = grants;
+        state.navigation_events = Default::default();
         state.program = Some(LoadedProgram {
+            encoded: Default::default(),
+            snapshot: None,
             program: candidate.program,
             vm: next_vm,
             state: next_vm_state,
@@ -1019,29 +1403,45 @@ pub unsafe extern "C" fn nexa_runtime_program_revision_v1(
 /// runtime is locked. The state payload is bounded by the portable snapshot
 /// limits and uses the `NXVS` v2 wire format (full `StateIdentity` per
 /// record; see `nexa-vm`'s snapshot codec).
-fn encode_program_snapshot(state: &RuntimeState) -> Result<(Vec<u8>, Vec<u8>), NexaFfiStatus> {
+type SnapshotBuffers = (Arc<Vec<u8>>, Arc<Vec<u8>>);
+fn encode_program_snapshot(state: &mut RuntimeState) -> Result<SnapshotBuffers, NexaFfiStatus> {
     let loaded = state
         .program
-        .as_ref()
+        .as_mut()
         .ok_or(NexaFfiStatus::InvalidProgram)?;
-    let program = loaded
-        .program
-        .encode()
-        .map_err(|_| NexaFfiStatus::InvalidProgram)?;
-    if program.len() > nexa_program::MAX_PROGRAM_BYTES {
-        return Err(NexaFfiStatus::InvalidCount);
+    let program = if let Some(bytes) = loaded.encoded.get() {
+        bytes.clone()
+    } else {
+        let bytes = Arc::new(
+            loaded
+                .program
+                .encode_validated()
+                .map_err(|_| NexaFfiStatus::InvalidProgram)?,
+        );
+        if bytes.len() > nexa_program::MAX_PROGRAM_BYTES {
+            return Err(NexaFfiStatus::InvalidCount);
+        }
+        loaded.encoded.get_or_init(|| bytes).clone()
+    };
+    if let Some((revision, values)) = &loaded.snapshot
+        && *revision == state.state_revision
+    {
+        return Ok((program, values.clone()));
     }
-    let snapshot = nexa_vm::encode_state_snapshot(
-        &loaded.state,
-        &loaded.vm,
-        state.generation,
-        state.state_revision,
-    )
-    .map_err(|error| match error {
-        nexa_vm::SnapshotCodecError::Limit(_) => NexaFfiStatus::InvalidCount,
-        _ => NexaFfiStatus::InvalidProgram,
-    })?;
-    Ok((program, snapshot))
+    let values = Arc::new(
+        nexa_vm::encode_state_snapshot(
+            &loaded.state,
+            &loaded.vm,
+            state.generation,
+            state.state_revision,
+        )
+        .map_err(|error| match error {
+            nexa_vm::SnapshotCodecError::Limit(_) => NexaFfiStatus::InvalidCount,
+            _ => NexaFfiStatus::InvalidProgram,
+        })?,
+    );
+    loaded.snapshot = Some((state.state_revision, values.clone()));
+    Ok((program, values))
 }
 
 fn prepare_program_delta(
@@ -1062,13 +1462,14 @@ fn prepare_program_delta(
             DeltaApplyError::Sequence(_) => NexaFfiStatus::StaleGeneration,
             DeltaApplyError::Program(_) => NexaFfiStatus::InvalidProgram,
         })?;
-    validate_capability_grants(&candidate.program, &state.capability_grants)?;
+    let grants = program_grants(&candidate.program, state)?;
     let host = RegistryCapabilityHost {
-        grants: &state.capability_grants,
+        grants: &grants,
+        navigation_events: Default::default(),
     };
-    let next_vm = VerifiedProgram::verify_fork_with_host(
+    let next_vm = VerifiedProgram::verify_fork_ref_with_host(
         &active.vm,
-        candidate.program.clone(),
+        &candidate.program,
         VmLimits::default(),
         &host,
     )
@@ -1090,16 +1491,20 @@ fn prepare_program_delta(
         schema: BTreeMap::new(),
         values: BTreeMap::new(),
         declarations: candidate.declarations,
-        capability_grants: state.capability_grants.clone(),
+        navigation_enabled: state.navigation_enabled,
+        capability_grants: grants,
         async_tasks: BTreeMap::new(),
         effect_queue: VecDeque::new(),
         next_task_id: 0,
         task_ids_exhausted: false,
         program: Some(LoadedProgram {
+            encoded: Default::default(),
+            snapshot: None,
             program: candidate.program,
             vm: next_vm,
             state: next_vm_state,
         }),
+        navigation_events: Default::default(),
     })
 }
 
@@ -1135,11 +1540,11 @@ pub unsafe extern "C" fn nexa_runtime_program_snapshot_info_v1(
         }
         // SAFETY: Required by this function's handle contract.
         let runtime = unsafe { &*runtime };
-        let state = match runtime.state.lock() {
+        let mut state = match runtime.state.lock() {
             Ok(state) => state,
             Err(_) => return NexaFfiStatus::LockPoisoned,
         };
-        let (program, values) = match encode_program_snapshot(&state) {
+        let (program, values) = match encode_program_snapshot(&mut state) {
             Ok(snapshot) => snapshot,
             Err(status) => return status,
         };
@@ -1236,7 +1641,7 @@ pub unsafe extern "C" fn nexa_runtime_copy_program_snapshot_v1(
         ) {
             return NexaFfiStatus::InvalidValue;
         }
-        let (program, values) = match encode_program_snapshot(&state) {
+        let (program, values) = match encode_program_snapshot(&mut state) {
             Ok(snapshot) => snapshot,
             Err(status) => return status,
         };
@@ -1259,6 +1664,8 @@ pub unsafe extern "C" fn nexa_runtime_copy_program_snapshot_v1(
         {
             return NexaFfiStatus::NullArgument;
         }
+        state.seed_window_closed = true;
+        drop(state);
         if program_length > 0 {
             // SAFETY: Caller guarantees writable, nonoverlapping output storage.
             unsafe {
@@ -1271,9 +1678,49 @@ pub unsafe extern "C" fn nexa_runtime_copy_program_snapshot_v1(
                 ptr::copy_nonoverlapping(values.as_ptr(), state_output, state_length as usize)
             };
         }
-        // A copied snapshot is the first render input; seeding after it
-        // would silently race the rendered tree, so the window closes here.
+        NexaFfiStatus::Ok
+    })
+}
+
+/// Copy only NXVS after the host has mounted the immutable program for
+/// this generation. Exact length comes from program_snapshot_info_v1.
+///
+/// # Safety
+/// The runtime must be live and output must be writable for length bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_copy_state_snapshot_v1(
+    runtime: *mut NexaRuntime,
+    generation: u64,
+    revision: u64,
+    output: *mut u8,
+    length: u32,
+) -> NexaFfiStatus {
+    status_boundary(|| {
+        if runtime.is_null() || output.is_null() {
+            return NexaFfiStatus::NullArgument;
+        }
+        // SAFETY: The caller guarantees a live handle.
+        let runtime = unsafe { &*runtime };
+        let Ok(mut state) = runtime.state.lock() else {
+            return NexaFfiStatus::LockPoisoned;
+        };
+        if generation != state.generation {
+            return NexaFfiStatus::StaleGeneration;
+        }
+        if revision != state.state_revision {
+            return NexaFfiStatus::StaleState;
+        }
+        let (_, values) = match encode_program_snapshot(&mut state) {
+            Ok(buffers) => buffers,
+            Err(e) => return e,
+        };
+        if length as usize != values.len() {
+            return NexaFfiStatus::InvalidCount;
+        }
         state.seed_window_closed = true;
+        drop(state);
+        // SAFETY: Capacity is exact. The Arc keeps private storage alive after unlock.
+        unsafe { ptr::copy_nonoverlapping(values.as_ptr(), output, values.len()) };
         NexaFfiStatus::Ok
     })
 }
@@ -1408,11 +1855,15 @@ pub unsafe extern "C" fn nexa_runtime_invoke_v1(
         // Native effects remain unavailable through this synchronous path;
         // RegistryCapabilityHost::invoke rejects any attempted direct call.
         let grants = state.capability_grants.clone();
+        let available = MAX_ASYNC_TASKS - state.navigation_events.len();
         let Some(loaded) = state.program.as_mut() else {
             return NexaFfiStatus::InvalidProgram;
         };
         let mut next_state = loaded.state.clone();
-        let mut host = RegistryCapabilityHost { grants: &grants };
+        let mut host = RegistryCapabilityHost {
+            grants: &grants,
+            navigation_events: Default::default(),
+        };
         let result = match loaded.vm.execute(
             nexa_bytecode::FunctionId(function_id),
             &[],
@@ -1444,7 +1895,12 @@ pub unsafe extern "C" fn nexa_runtime_invoke_v1(
             Some(Value::Bytes(value)) => {
                 (TAG_BYTES, NexaValuePayload { i64_value: 0 }, Some(value))
             }
-            Some(Value::Record { .. }) | Some(Value::Enum { .. }) | Some(Value::List(_)) => {
+            Some(Value::Record { .. })
+            | Some(Value::Enum { .. })
+            | Some(Value::List(_))
+            | Some(Value::Optional(_))
+            | Some(Value::Object { .. })
+            | Some(Value::Closure { .. }) => {
                 return NexaFfiStatus::InvalidValue;
             }
         };
@@ -1475,7 +1931,11 @@ pub unsafe extern "C" fn nexa_runtime_invoke_v1(
                 },
             )
         };
+        if host.navigation_events.len() > available {
+            return NexaFfiStatus::TaskLimit;
+        }
         loaded.state = next_state;
+        state.navigation_events.extend(host.navigation_events);
         state.state_revision = next_state_revision;
         state.seed_window_closed = true;
         NexaFfiStatus::Ok
@@ -1628,19 +2088,22 @@ pub unsafe extern "C" fn nexa_runtime_start_async_v1(
         let generation = state.generation;
         let runtime_instance = runtime.runtime_instance;
         let grants = state.capability_grants.clone();
-        let (outcome, next_state) = {
+        let (outcome, next_state, events) = {
             let Some(loaded) = state.program.as_mut() else {
                 return NexaFfiStatus::InvalidProgram;
             };
             let mut next_state = loaded.state.clone();
-            let mut host = RegistryCapabilityHost { grants: &grants };
+            let mut host = RegistryCapabilityHost {
+                grants: &grants,
+                navigation_events: Default::default(),
+            };
             match loaded.vm.start_async(
                 nexa_bytecode::FunctionId(function_id),
                 &copied_arguments,
                 &mut next_state,
                 &mut host,
             ) {
-                Ok(outcome) => (outcome, next_state),
+                Ok(outcome) => (outcome, next_state, host.navigation_events),
                 Err(nexa_vm::VmError::UnknownFunction(_)) => {
                     return NexaFfiStatus::InvalidFunction;
                 }
@@ -1658,11 +2121,15 @@ pub unsafe extern "C" fn nexa_runtime_start_async_v1(
             generation,
             task_id,
         };
+        if events.len() > MAX_ASYNC_TASKS - state.navigation_events.len() {
+            return NexaFfiStatus::TaskLimit;
+        }
         match outcome {
             AsyncOutcome::Complete { value: None } => {
                 if let Some(loaded) = state.program.as_mut() {
                     loaded.state = next_state;
                 }
+                state.navigation_events.extend(events);
                 state.state_revision = next_state_revision;
                 state.seed_window_closed = true;
                 // SAFETY: Output pointers were checked before the VM ran.
@@ -1692,6 +2159,7 @@ pub unsafe extern "C" fn nexa_runtime_start_async_v1(
                 if let Some(loaded) = state.program.as_mut() {
                     loaded.state = next_state;
                 }
+                state.navigation_events.extend(events);
                 state.state_revision = next_state_revision;
                 state.seed_window_closed = true;
                 state.async_tasks.insert(
@@ -1786,6 +2254,65 @@ pub unsafe extern "C" fn nexa_runtime_poll_effect_v1(
     })
 }
 
+/// Returns one queued navigation-back event in canonical pointer-free
+/// NXNE v1 form (`magic NXNE`, header 32 bytes: stable-id length,
+/// result value tag (0 when absent), result payload length, reserved;
+/// followed by stable-id UTF-8 bytes and the value's portable TLV
+/// payload). A short buffer leaves the event queued; a successful copy
+/// consumes it.
+///
+/// # Safety
+/// `runtime` must be live. `required_length` must be writable and any
+/// nonnull output buffer writable for its declared capacity.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_poll_navigation_event_v1(
+    runtime: *mut NexaRuntime,
+    output: *mut u8,
+    output_capacity: u32,
+    required_length: *mut u32,
+) -> NexaFfiStatus {
+    status_boundary(|| {
+        if runtime.is_null() || required_length.is_null() {
+            return NexaFfiStatus::NullArgument;
+        }
+        if ranges_overlap(
+            output,
+            output_capacity as usize,
+            required_length.cast::<u8>(),
+            std::mem::size_of::<u32>(),
+        ) {
+            return NexaFfiStatus::InvalidValue;
+        }
+        // SAFETY: Required by this function's handle contract.
+        let runtime = unsafe { &*runtime };
+        let mut state = match runtime.state.lock() {
+            Ok(state) => state,
+            Err(_) => return NexaFfiStatus::LockPoisoned,
+        };
+        let queue = &mut state.navigation_events;
+        let Some(wire) = queue.front() else {
+            return NexaFfiStatus::QueueEmpty;
+        };
+        let required = wire.len() as u32;
+        // SAFETY: Required-length output is writable by caller contract.
+        unsafe { ptr::write_unaligned(required_length, required) };
+        if output_capacity < required {
+            return NexaFfiStatus::BufferTooSmall;
+        }
+        if output.is_null() {
+            return NexaFfiStatus::NullArgument;
+        }
+        let Some(wire) = queue.pop_front() else {
+            return NexaFfiStatus::QueueEmpty;
+        };
+        drop(state);
+        // SAFETY: Output capacity was checked and the queued frame is private.
+        unsafe { ptr::copy_nonoverlapping(wire.as_ptr(), output, wire.len()) };
+
+        NexaFfiStatus::Ok
+    })
+}
+
 /// Supplies one host completion for a previously polled effect token. A bad
 /// token or malformed result does not consume the pending request.
 ///
@@ -1834,9 +2361,32 @@ pub unsafe extern "C" fn nexa_runtime_resume_async_v1(
             None
         };
         // SAFETY: All borrowed token/result data has been copied by this point.
-        unsafe { ptr::write_unaligned(out_completed, 0) };
         // SAFETY: Required by this function's handle contract.
         let runtime = unsafe { &*runtime };
+        let host_failure = if error_code == 0 {
+            None
+        } else {
+            Some(nexa_vm::HostFailure::Message(format!(
+                "native capability failed with code {error_code}"
+            )))
+        };
+        resume_decoded(runtime, effect, decoded_result, host_failure, out_completed)
+    })
+}
+
+/// Shared resume core for `nexa_runtime_resume_async_v1` and the generic
+/// entry below: token validation, grant agreement, VM resume (typed
+/// failure delivery included), and state/effect commit.
+fn resume_decoded(
+    runtime: &NexaRuntime,
+    effect: NexaEffectTokenV1,
+    decoded_result: Option<Value>,
+    host_failure: Option<nexa_vm::HostFailure>,
+    out_completed: *mut u8,
+) -> NexaFfiStatus {
+    // SAFETY: Output pointer was checked by the caller entry point.
+    unsafe { ptr::write_unaligned(out_completed, 0) };
+    {
         let mut state = match runtime.state.lock() {
             Ok(state) => state,
             Err(_) => return NexaFfiStatus::LockPoisoned,
@@ -1855,9 +2405,9 @@ pub unsafe extern "C" fn nexa_runtime_resume_async_v1(
         let Some(grant) = state.capability_grants.get(&active.effect.capability) else {
             return NexaFfiStatus::CapabilityDenied;
         };
-        if error_code == 0 {
+        if host_failure.is_none() {
             match (&decoded_result, &grant.result) {
-                (Some(value), Some(expected)) if &register_type_for_value(value) == expected => {}
+                (Some(value), Some(expected)) if value_matches_expected(value, expected) => {}
                 (None, None) => {}
                 _ => return NexaFfiStatus::TypeMismatch,
             }
@@ -1876,33 +2426,39 @@ pub unsafe extern "C" fn nexa_runtime_resume_async_v1(
         let owner = active._owner;
         let request_id = active.effect.request_id;
         let grants = state.capability_grants.clone();
-        let mut host = RegistryCapabilityHost { grants: &grants };
-        let host_result = if error_code == 0 {
-            Ok(decoded_result)
-        } else {
-            Err(format!("native capability failed with code {error_code}"))
+        let mut host = RegistryCapabilityHost {
+            grants: &grants,
+            navigation_events: Default::default(),
         };
-        let (outcome, next_state) = {
+        let host_result = match host_failure {
+            Some(failure) => Err(failure),
+            None => Ok(decoded_result),
+        };
+        let (outcome, next_state, events) = {
             let Some(loaded) = state.program.as_mut() else {
                 return NexaFfiStatus::InvalidProgram;
             };
             let mut next_state = loaded.state.clone();
-            match loaded.vm.resume_async(
+            match loaded.vm.resume_async_typed(
                 active.task,
                 request_id,
                 host_result,
                 &mut next_state,
                 &mut host,
             ) {
-                Ok(outcome) => (outcome, next_state),
+                Ok(outcome) => (outcome, next_state, host.navigation_events),
                 Err(_) => return NexaFfiStatus::VmFailure,
             }
         };
+        if events.len() > MAX_ASYNC_TASKS - state.navigation_events.len() {
+            return NexaFfiStatus::TaskLimit;
+        }
         match outcome {
             AsyncOutcome::Complete { value: None } => {
                 if let Some(loaded) = state.program.as_mut() {
                     loaded.state = next_state;
                 }
+                state.navigation_events.extend(events);
                 state.state_revision = next_state_revision;
                 state.seed_window_closed = true;
                 // SAFETY: Output pointer was checked before state changes.
@@ -1929,6 +2485,7 @@ pub unsafe extern "C" fn nexa_runtime_resume_async_v1(
                 if let Some(loaded) = state.program.as_mut() {
                     loaded.state = next_state;
                 }
+                state.navigation_events.extend(events);
                 state.state_revision = next_state_revision;
                 state.seed_window_closed = true;
                 state.async_tasks.insert(
@@ -1945,6 +2502,121 @@ pub unsafe extern "C" fn nexa_runtime_resume_async_v1(
                 NexaFfiStatus::Ok
             }
         }
+    }
+}
+
+/// Completion kinds for `nexa_runtime_resume_async_generic_v1`.
+pub const NEXA_ASYNC_COMPLETION_VALUE: u8 = 0;
+pub const NEXA_ASYNC_COMPLETION_VOID: u8 = 1;
+pub const NEXA_ASYNC_COMPLETION_FAILURE_MESSAGE: u8 = 2;
+pub const NEXA_ASYNC_COMPLETION_FAILURE_TYPED: u8 = 3;
+
+/// Generic typed completion for a previously polled effect token:
+/// values and typed failure payloads travel as portable TLV bytes
+/// (`nexa_vm::encode_portable_value` framing: outer tag byte plus
+/// payload). Message failures carry UTF-8 bytes. A bad token or
+/// malformed payload does not consume the pending request.
+///
+/// # Safety
+/// `runtime` must be live. Token record and any byte slices must be
+/// readable until return; `out_completed` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_resume_async_generic_v1(
+    runtime: *mut NexaRuntime,
+    effect: *const NexaEffectTokenV1,
+    completion_kind: u8,
+    value_tag: u8,
+    value_bytes: *const u8,
+    value_len: u32,
+    failure_tag: u8,
+    failure_bytes: *const u8,
+    failure_len: u32,
+    out_completed: *mut u8,
+) -> NexaFfiStatus {
+    status_boundary(|| {
+        if runtime.is_null() || effect.is_null() || out_completed.is_null() {
+            return NexaFfiStatus::NullArgument;
+        }
+        // SAFETY: Caller guarantees readable token storage.
+        let effect = unsafe { ptr::read_unaligned(effect) };
+        let read_bytes = |ptr: *const u8, len: u32| -> Result<&[u8], NexaFfiStatus> {
+            if len == 0 {
+                return Ok(&[]);
+            }
+            if ptr.is_null() || len as usize > MAX_EFFECT_BYTES {
+                return Err(NexaFfiStatus::InvalidValue);
+            }
+            // SAFETY: Caller guarantees readable slice of `len` bytes.
+            Ok(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
+        };
+        let (decoded_result, host_failure) = match completion_kind {
+            NEXA_ASYNC_COMPLETION_VALUE => {
+                let bytes = match read_bytes(value_bytes, value_len) {
+                    Ok(bytes) => bytes,
+                    Err(status) => {
+                        // SAFETY: Output pointer was checked above.
+                        unsafe { ptr::write_unaligned(out_completed, 0) };
+                        return status;
+                    }
+                };
+                match nexa_vm::decode_portable_value(value_tag, bytes) {
+                    Ok(value) => (Some(value), None),
+                    Err(_) => {
+                        // SAFETY: Output pointer was checked above.
+                        unsafe { ptr::write_unaligned(out_completed, 0) };
+                        return NexaFfiStatus::InvalidValue;
+                    }
+                }
+            }
+            NEXA_ASYNC_COMPLETION_VOID => (None, None),
+            NEXA_ASYNC_COMPLETION_FAILURE_MESSAGE => {
+                let bytes = match read_bytes(failure_bytes, failure_len) {
+                    Ok(bytes) => bytes,
+                    Err(status) => {
+                        // SAFETY: Output pointer was checked above.
+                        unsafe { ptr::write_unaligned(out_completed, 0) };
+                        return status;
+                    }
+                };
+                match std::str::from_utf8(bytes) {
+                    Ok(message) => (
+                        None,
+                        Some(nexa_vm::HostFailure::Message(message.to_owned())),
+                    ),
+                    Err(_) => {
+                        // SAFETY: Output pointer was checked above.
+                        unsafe { ptr::write_unaligned(out_completed, 0) };
+                        return NexaFfiStatus::InvalidValue;
+                    }
+                }
+            }
+            NEXA_ASYNC_COMPLETION_FAILURE_TYPED => {
+                let bytes = match read_bytes(failure_bytes, failure_len) {
+                    Ok(bytes) => bytes,
+                    Err(status) => {
+                        // SAFETY: Output pointer was checked above.
+                        unsafe { ptr::write_unaligned(out_completed, 0) };
+                        return status;
+                    }
+                };
+                match nexa_vm::decode_portable_value(failure_tag, bytes) {
+                    Ok(value) => (None, Some(nexa_vm::HostFailure::Typed(value))),
+                    Err(_) => {
+                        // SAFETY: Output pointer was checked above.
+                        unsafe { ptr::write_unaligned(out_completed, 0) };
+                        return NexaFfiStatus::InvalidValue;
+                    }
+                }
+            }
+            _ => {
+                // SAFETY: Output pointer was checked above.
+                unsafe { ptr::write_unaligned(out_completed, 0) };
+                return NexaFfiStatus::InvalidValue;
+            }
+        };
+        // SAFETY: Required by this function's handle contract.
+        let runtime = unsafe { &*runtime };
+        resume_decoded(runtime, effect, decoded_result, host_failure, out_completed)
     })
 }
 
@@ -2231,6 +2903,56 @@ mod tests {
         TypeField, TypeKind, TypesAndConstants,
     };
 
+    #[test]
+    fn navigation_poll_is_fifo_and_short_reads_are_non_consuming() {
+        let mut runtime = NexaRuntime::new(1);
+        let handle = std::ptr::from_mut(&mut runtime);
+        let mut len = 0;
+        let mut poll = |out: &mut [u8]| {
+            // SAFETY: All pointers refer to live local storage.
+            let status = unsafe {
+                nexa_runtime_poll_navigation_event_v1(
+                    handle,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut len,
+                )
+            };
+            (status, len)
+        };
+        assert_eq!(poll(&mut []).0, NexaFfiStatus::QueueEmpty);
+        for (name, value) in [
+            ("navigation.back", None),
+            ("navigation.back-with-result.picker", Some(Value::I32(42))),
+        ] {
+            runtime
+                .state
+                .lock()
+                .expect("lock")
+                .navigation_events
+                .push_back(navigation_frame(name, value.as_ref()).expect("frame"));
+        }
+        for (name, tag, payload) in [
+            ("navigation.back", 0, &[][..]),
+            ("navigation.back-with-result.picker", 2, &[42, 0, 0, 0][..]),
+        ] {
+            let mut expected = b"NXNE".to_vec();
+            for n in [1u32, 32, 0, name.len() as u32, tag, payload.len() as u32, 0] {
+                expected.extend_from_slice(&n.to_le_bytes())
+            }
+            expected.extend_from_slice(name.as_bytes());
+            expected.extend_from_slice(payload);
+            let mut out = vec![0; expected.len()];
+            assert_eq!(
+                poll(&mut out[1..]),
+                (NexaFfiStatus::BufferTooSmall, expected.len() as u32)
+            );
+            assert_eq!(poll(&mut out), (NexaFfiStatus::Ok, expected.len() as u32));
+            assert_eq!(out, expected);
+        }
+        assert_eq!(poll(&mut []).0, NexaFfiStatus::QueueEmpty);
+    }
+
     fn portable_program() -> PortableProgram {
         PortableProgram {
             manifest: Manifest {
@@ -2384,16 +3106,16 @@ mod tests {
     }
 
     #[test]
-    fn load_program_gate_accepts_abi9_and_rejects_abi10_without_commit() {
+    fn load_program_gate_accepts_abi10_and_rejects_abi11_without_commit() {
         let runtime = NexaRuntime::new(0);
         let runtime_ptr = &runtime as *const _ as *mut _;
 
-        // ABI 10 exceeds the host ceiling (the Wave-1 feature ABI): rejected,
-        // and nothing is committed, so a subsequent valid load on the same
-        // handle still succeeds.
+        // ABI 10 is the current host ceiling (Step 1: optional values,
+        // closures, sortedBy/groupedBy, managed heap). ABI 11 is a future
+        // feature ABI and must be rejected without committing anything.
         let mut future = portable_state_program();
-        future.manifest.minimum_runtime_abi = 10;
-        let future_bytes = future.encode().expect("encode ABI 10 program");
+        future.manifest.minimum_runtime_abi = 11;
+        let future_bytes = future.encode().expect("encode ABI 11 program");
         assert_eq!(
             unsafe {
                 nexa_runtime_load_program_v1(
@@ -2406,15 +3128,15 @@ mod tests {
             NexaFfiStatus::InvalidProgram
         );
 
-        let mut abi7 = portable_state_program();
-        abi7.manifest.minimum_runtime_abi = 9;
-        let abi7_bytes = abi7.encode().expect("encode ABI 9 program");
+        let mut abi10 = portable_state_program();
+        abi10.manifest.minimum_runtime_abi = 10;
+        let abi10_bytes = abi10.encode().expect("encode ABI 10 program");
         assert_eq!(
             unsafe {
                 nexa_runtime_load_program_v1(
                     runtime_ptr,
-                    abi7_bytes.as_ptr(),
-                    abi7_bytes.len() as u32,
+                    abi10_bytes.as_ptr(),
+                    abi10_bytes.len() as u32,
                     1,
                 )
             },
@@ -3485,7 +4207,7 @@ mod tests {
             );
         }
         assert_eq!(
-            encode_program_snapshot(&runtime.state.lock().expect("runtime state lock"))
+            encode_program_snapshot(&mut runtime.state.lock().expect("runtime state lock"))
                 .expect_err("oversized state must be rejected"),
             NexaFfiStatus::InvalidCount
         );
@@ -4582,6 +5304,334 @@ mod tests {
         );
         assert_eq!(candidate_revision, 6);
         unsafe { nexa_runtime_destroy_v1(candidate) };
+    }
+
+    fn generic_codec_program(with_handler: bool) -> PortableProgram {
+        let mut program = portable_program();
+        program.manifest.minimum_runtime_abi = 9;
+        program.types_and_constants.types.push(TypeDescriptor {
+            id: 9,
+            kind: TypeKind::Record(vec![TypeField {
+                name: "n".to_owned(),
+                type_id: 0,
+            }]),
+        });
+        program
+            .types_and_constants
+            .constants
+            .push(Constant::Record {
+                type_id: 9,
+                fields: vec![Constant::I32(1)],
+            });
+        program.capabilities.push(CapabilityDescriptor {
+            id: nexa_bytecode::CapabilityId(4),
+            stable_id: "plugin.store.swap".into(),
+            abi_version: 1,
+        });
+        if with_handler {
+            program.state_schema = StateSchema {
+                slots: vec![StateSlot {
+                    id: nexa_bytecode::StateId(5),
+                    declaration_owner: 1,
+                    type_fingerprint: [3; 32],
+                    initializer_constant: Some(0),
+                    dependencies: vec![BindingId(5)],
+                }],
+                bindings: vec![BindingDescriptor {
+                    id: BindingId(5),
+                    type_fingerprint: [3; 32],
+                    dependencies: vec![nexa_bytecode::StateId(5)],
+                }],
+            };
+            program.functions[0] = FunctionBody {
+                id: FunctionId(7),
+                registers: vec![
+                    RegisterType::ValueType(9),
+                    RegisterType::ValueType(9),
+                    RegisterType::String,
+                    RegisterType::I32,
+                ],
+                instructions: vec![
+                    Instruction::Const {
+                        dst: Register(0),
+                        value: 1,
+                    },
+                    Instruction::EnterTry {
+                        catch_target: 6,
+                        error_dst: Register(2),
+                    },
+                    Instruction::CallHostAsync {
+                        dst: Some(Register(1)),
+                        capability: nexa_bytecode::CapabilityId(4),
+                        suspension_id: 77,
+                        args: vec![Register(0)],
+                    },
+                    Instruction::ExitTry,
+                    Instruction::Const {
+                        dst: Register(3),
+                        value: 0,
+                    },
+                    Instruction::Jump { target: 8 },
+                    Instruction::Const {
+                        dst: Register(3),
+                        value: 0,
+                    },
+                    Instruction::Jump { target: 8 },
+                    Instruction::StoreState {
+                        state: nexa_bytecode::StateId(5),
+                        src: Register(3),
+                    },
+                    Instruction::Return { value: None },
+                ],
+            };
+            // Catch stores 7 via a dedicated constant slot: reuse index 0
+            // is 42, so overwrite the catch const destination value by
+            // pointing it at a pushed constant.
+            program.types_and_constants.constants.push(Constant::I32(7));
+            program.functions[0].instructions[6] = Instruction::Const {
+                dst: Register(3),
+                value: 2,
+            };
+        } else {
+            program.state_schema = StateSchema {
+                slots: vec![StateSlot {
+                    id: nexa_bytecode::StateId(5),
+                    declaration_owner: 1,
+                    type_fingerprint: [9; 32],
+                    initializer_constant: Some(1),
+                    dependencies: vec![BindingId(5)],
+                }],
+                bindings: vec![BindingDescriptor {
+                    id: BindingId(5),
+                    type_fingerprint: [9; 32],
+                    dependencies: vec![nexa_bytecode::StateId(5)],
+                }],
+            };
+            program.functions[0] = FunctionBody {
+                id: FunctionId(7),
+                registers: vec![RegisterType::ValueType(9), RegisterType::ValueType(9)],
+                instructions: vec![
+                    Instruction::Const {
+                        dst: Register(0),
+                        value: 1,
+                    },
+                    Instruction::CallHostAsync {
+                        dst: Some(Register(1)),
+                        capability: nexa_bytecode::CapabilityId(4),
+                        suspension_id: 77,
+                        args: vec![Register(0)],
+                    },
+                    Instruction::StoreState {
+                        state: nexa_bytecode::StateId(5),
+                        src: Register(1),
+                    },
+                    Instruction::Return { value: None },
+                ],
+            };
+        }
+        program
+    }
+
+    fn define_typed_plugin_grant(runtime: &NexaRuntime, abi_version: u32) -> NexaFfiStatus {
+        let stable_id = b"plugin.store.swap";
+        // ValueType(9) argument and result.
+        let argument_types = [9u8, 9, 0, 0, 0];
+        let result_types = [9u8, 9, 0, 0, 0];
+        unsafe {
+            nexa_runtime_define_capability_typed_v1(
+                runtime as *const _ as *mut _,
+                4,
+                stable_id.as_ptr(),
+                stable_id.len() as u32,
+                abi_version,
+                argument_types.as_ptr(),
+                argument_types.len() as u32,
+                result_types.as_ptr(),
+                result_types.len() as u32,
+                0,
+            )
+        }
+    }
+
+    fn start_and_poll(runtime: &NexaRuntime, runtime_ptr: *mut NexaRuntime) -> NexaEffectTokenV1 {
+        let owner = NexaTaskOwnerV1 {
+            declaration_owner: 1,
+            mounted_instance: 0,
+            cancellation_scope: 0,
+        };
+        let mut task = NexaTaskTokenV1::default();
+        let mut completed = 9u8;
+        assert_eq!(
+            unsafe {
+                nexa_runtime_start_async_v1(
+                    runtime_ptr,
+                    7,
+                    ptr::null(),
+                    0,
+                    &owner,
+                    &mut task,
+                    &mut completed,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(completed, 0);
+        let mut required = 0u32;
+        assert_eq!(
+            unsafe { nexa_runtime_poll_effect_v1(runtime_ptr, ptr::null_mut(), 0, &mut required) },
+            NexaFfiStatus::BufferTooSmall
+        );
+        let mut wire = vec![0u8; required as usize];
+        assert_eq!(
+            unsafe {
+                nexa_runtime_poll_effect_v1(
+                    runtime_ptr,
+                    wire.as_mut_ptr(),
+                    wire.len() as u32,
+                    &mut required,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(&wire[..4], b"NXEF");
+        // Composite argument rides the generic TLV extension tag.
+        assert_eq!(wire[64], 8, "composite effect argument uses TAG_COMPOSITE");
+        let _ = runtime;
+        NexaEffectTokenV1 {
+            runtime_instance: u64::from_le_bytes(wire[16..24].try_into().unwrap()),
+            generation: u64::from_le_bytes(wire[24..32].try_into().unwrap()),
+            task_id: u64::from_le_bytes(wire[32..40].try_into().unwrap()),
+            request_id: u64::from_le_bytes(wire[40..48].try_into().unwrap()),
+        }
+    }
+
+    fn loaded_state(runtime: &NexaRuntime) -> Option<Value> {
+        let state = runtime.state.lock().expect("lock");
+        let loaded = state.program.as_ref()?;
+        let identity = loaded.vm.state_identity(nexa_bytecode::StateId(5))?;
+        loaded.state.get(identity).cloned()
+    }
+
+    #[test]
+    fn generic_resume_delivers_composite_value_through_typed_plugin_grant() {
+        let runtime = NexaRuntime::new(0);
+        assert_eq!(define_typed_plugin_grant(&runtime, 1), NexaFfiStatus::Ok);
+        let bytes = generic_codec_program(false).encode().expect("encode");
+        let runtime_ptr = &runtime as *const _ as *mut _;
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_v1(runtime_ptr, bytes.as_ptr(), bytes.len() as u32, 1)
+            },
+            NexaFfiStatus::Ok
+        );
+        let effect = start_and_poll(&runtime, runtime_ptr);
+        let delivered = Value::Record {
+            type_id: 9,
+            fields: vec![Value::I32(123)],
+        };
+        let (tag, payload) = nexa_vm::encode_portable_value(&delivered).expect("encode value");
+        let mut completed = 9u8;
+        assert_eq!(
+            unsafe {
+                nexa_runtime_resume_async_generic_v1(
+                    runtime_ptr,
+                    &effect,
+                    NEXA_ASYNC_COMPLETION_VALUE,
+                    tag,
+                    payload.as_ptr(),
+                    payload.len() as u32,
+                    0,
+                    ptr::null(),
+                    0,
+                    &mut completed,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(completed, 1);
+        assert_eq!(loaded_state(&runtime), Some(delivered));
+    }
+
+    #[test]
+    fn generic_resume_typed_and_message_failures_reach_persisted_handler() {
+        for (kind, tag, bytes) in [
+            (
+                NEXA_ASYNC_COMPLETION_FAILURE_TYPED,
+                {
+                    let (tag, _) =
+                        nexa_vm::encode_portable_value(&Value::String("boom".to_owned()))
+                            .expect("encode failure");
+                    tag
+                },
+                nexa_vm::encode_portable_value(&Value::String("boom".to_owned()))
+                    .expect("encode failure")
+                    .1,
+            ),
+            (
+                NEXA_ASYNC_COMPLETION_FAILURE_MESSAGE,
+                0u8,
+                b"native failure".to_vec(),
+            ),
+        ] {
+            let runtime = NexaRuntime::new(0);
+            assert_eq!(define_typed_plugin_grant(&runtime, 1), NexaFfiStatus::Ok);
+            let prog_bytes = generic_codec_program(true).encode().expect("encode");
+            let runtime_ptr = &runtime as *const _ as *mut _;
+            assert_eq!(
+                unsafe {
+                    nexa_runtime_load_program_v1(
+                        runtime_ptr,
+                        prog_bytes.as_ptr(),
+                        prog_bytes.len() as u32,
+                        1,
+                    )
+                },
+                NexaFfiStatus::Ok,
+                "handler program loads"
+            );
+            let effect = start_and_poll(&runtime, runtime_ptr);
+            let mut completed = 9u8;
+            assert_eq!(
+                unsafe {
+                    nexa_runtime_resume_async_generic_v1(
+                        runtime_ptr,
+                        &effect,
+                        kind,
+                        0,
+                        ptr::null(),
+                        0,
+                        tag,
+                        bytes.as_ptr(),
+                        bytes.len() as u32,
+                        &mut completed,
+                    )
+                },
+                NexaFfiStatus::Ok,
+                "failure completion accepted kind={kind}"
+            );
+            assert_eq!(
+                loaded_state(&runtime),
+                Some(Value::I32(7)),
+                "catch stored 7"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_grant_abi_mismatch_denies_program_load() {
+        let runtime = NexaRuntime::new(0);
+        assert_eq!(define_typed_plugin_grant(&runtime, 1), NexaFfiStatus::Ok);
+        let mut program = generic_codec_program(false);
+        program.capabilities[0].abi_version = 2;
+        let bytes = program.encode().expect("encode");
+        let runtime_ptr = &runtime as *const _ as *mut _;
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_v1(runtime_ptr, bytes.as_ptr(), bytes.len() as u32, 1)
+            },
+            NexaFfiStatus::CapabilityDenied,
+            "manifest ABI 2 capability requires an ABI 2 grant"
+        );
     }
 
     #[test]

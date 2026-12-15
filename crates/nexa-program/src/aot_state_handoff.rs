@@ -401,6 +401,37 @@ fn write_value(
                 }
             }
         }
+        // ABI 10: optional presence byte + payload, mirroring Enum.
+        PortableStateValue::Optional(payload) => match payload {
+            None => writer.u8(0),
+            Some(payload) => {
+                writer.u8(1);
+                write_value(writer, payload, depth + 1)?;
+            }
+        },
+        // ABI 10: heap object identity + fields, mirroring Record.
+        PortableStateValue::HeapObject {
+            type_id,
+            id,
+            fields,
+        } => {
+            writer.u32(*type_id);
+            writer.u64(*id);
+            writer.count(
+                fields.len(),
+                MAX_COLLECTION_ITEMS,
+                "state heap object field count",
+            )?;
+            let mut previous = None;
+            for field in fields {
+                if previous.is_some_and(|fid| fid >= field.field_id) {
+                    return Err(StateTransferError::InvalidRecordOrder.into());
+                }
+                previous = Some(field.field_id);
+                writer.u32(field.field_id);
+                write_value(writer, &field.value, depth + 1)?;
+            }
+        }
     }
     Ok(())
 }
@@ -467,6 +498,32 @@ fn read_value(
             PortableStateValue::Enum {
                 variant_id,
                 payload,
+            }
+        }
+        value if value == PortableStateValueTag::Optional as u8 => {
+            let payload = match reader.u8()? {
+                0 => None,
+                1 => Some(Box::new(read_value(reader, depth + 1, budget)?)),
+                _ => return Err(AotStateHandoffError::Invalid("optional payload tag")),
+            };
+            PortableStateValue::Optional(payload)
+        }
+        value if value == PortableStateValueTag::HeapObject as u8 => {
+            let type_id = reader.u32()?;
+            let id = reader.u64()?;
+            let count = reader.count(MAX_COLLECTION_ITEMS, "state heap object field count")?;
+            budget.reserve_collection_slots(count)?;
+            let mut fields = Vec::with_capacity(count);
+            for _ in 0..count {
+                fields.push(PortableStateField {
+                    field_id: reader.u32()?,
+                    value: read_value(reader, depth + 1, budget)?,
+                });
+            }
+            PortableStateValue::HeapObject {
+                type_id,
+                id,
+                fields,
             }
         }
         _ => return Err(AotStateHandoffError::Invalid("state value tag")),

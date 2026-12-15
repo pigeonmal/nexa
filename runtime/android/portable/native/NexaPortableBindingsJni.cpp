@@ -1307,3 +1307,78 @@ Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeApplyBatch(
         return status(NEXA_FFI_PANIC);
     }
 }
+
+namespace {
+NexaRuntime *runtime_pointer(jlong handle) noexcept {
+    return reinterpret_cast<NexaRuntime *>(static_cast<std::uintptr_t>(handle));
+}
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeEnableNavigation(JNIEnv *, jclass, jlong handle) noexcept {
+    return status(nexa_runtime_enable_navigation_v1(runtime_pointer(handle)));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeNavigationReturnId(
+    JNIEnv *, jclass, jlong handle, jint capability) noexcept {
+    return static_cast<jint>(nexa_runtime_navigation_return_id_v1(runtime_pointer(handle), static_cast<std::uint32_t>(capability)));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeDefineTyped(
+    JNIEnv *env, jclass, jlong handle, jint id, jobject name, jint abi, jobject types, jint split, jint flags) noexcept {
+    std::uint8_t *stable = nullptr, *bytes = nullptr;
+    std::size_t n = 0, size = 0;
+    if (!direct_buffer(env, name, &stable, &n) || !direct_buffer(env, types, &bytes, &size) ||
+        n > 128 || split < 0 || split > 1024 || static_cast<std::size_t>(split) > size ||
+        size > 1280 || flags < 0 || flags > 3) return status(NEXA_FFI_INVALID_VALUE);
+    return status(nexa_runtime_define_capability_typed_v1(runtime_pointer(handle), static_cast<std::uint32_t>(id),
+        stable, static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(abi), bytes, static_cast<std::uint32_t>(split),
+        size ? bytes + split : nullptr, static_cast<std::uint32_t>(size) - static_cast<std::uint32_t>(split),
+        static_cast<std::uint8_t>(flags)));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeResumeGeneric(
+    JNIEnv *env, jclass, jlong handle, jobject token, jint kind, jint tag, jobject payload, jobject done) noexcept {
+    std::uint8_t *raw = nullptr, *bytes = nullptr, *completed = nullptr;
+    std::size_t n = 0, size = 0, count = 0;
+    if (!direct_buffer(env, token, &raw, &n) || n != kAsyncEffectTokenBytes ||
+        !direct_buffer(env, payload, &bytes, &size) || size > kMaxAsyncPayloadBytes ||
+        !direct_buffer(env, done, &completed, &count) || count != 1 || kind < 0 || kind > 3 || tag < 0 || tag > 8 ||
+        ranges_overlap(bytes, size, completed, count) || ranges_overlap(raw, n, completed, count))
+        return status(NEXA_FFI_INVALID_VALUE);
+    const auto effect = decode_effect_token(raw);
+    const auto len = static_cast<std::uint32_t>(size);
+    const auto type = static_cast<std::uint8_t>(tag);
+    return status(nexa_runtime_resume_async_generic_v1(runtime_pointer(handle), &effect, static_cast<std::uint8_t>(kind),
+        kind == 0 ? type : 0, kind == 0 ? bytes : nullptr, kind == 0 ? len : 0,
+        kind >= 2 ? type : 0, kind >= 2 ? bytes : nullptr, kind >= 2 ? len : 0, completed));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativePollNavigation(
+    JNIEnv *env, jclass, jlong handle, jobject output, jobject required) noexcept {
+    std::uint8_t *bytes = nullptr, *length = nullptr;
+    std::size_t size = 0, count = 0;
+    if ((output && !direct_buffer(env, output, &bytes, &size)) || size > kMaxAsyncPayloadBytes + 160 ||
+        !direct_buffer(env, required, &length, &count) || count != 4 || ranges_overlap(bytes, size, length, count))
+        return status(NEXA_FFI_INVALID_VALUE);
+    std::uint32_t needed = 0;
+    const auto result = nexa_runtime_poll_navigation_event_v1(runtime_pointer(handle), bytes,
+        static_cast<std::uint32_t>(size), &needed);
+    write_u32_le(length, needed);
+    return status(result);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeCopyState(
+    JNIEnv *env, jclass, jlong handle, jlong generation, jlong revision, jobject output) noexcept {
+    std::uint8_t *bytes = nullptr;
+    std::size_t size = 0;
+    if (!direct_buffer(env, output, &bytes, &size) || size > 16 * 1024 * 1024)
+        return status(NEXA_FFI_INVALID_VALUE);
+    return status(nexa_runtime_copy_state_snapshot_v1(runtime_pointer(handle), static_cast<std::uint64_t>(generation),
+        static_cast<std::uint64_t>(revision), bytes, static_cast<std::uint32_t>(size)));
+}

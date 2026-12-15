@@ -17,8 +17,9 @@ enum NexaPortableAsyncValue: Equatable {
     case f64(Double)
     case utf8(String)
     case bytes(Data)
+    case composite(NexaPortableCompositeValue)
 
-    var type: NexaPortableAsyncValueType {
+    var type: NexaPortableAsyncValueType? {
         switch self {
         case .bool: .bool
         case .i32: .i32
@@ -26,6 +27,7 @@ enum NexaPortableAsyncValue: Equatable {
         case .f64: .f64
         case .utf8: .utf8
         case .bytes: .bytes
+        case .composite: nil
         }
     }
 }
@@ -123,7 +125,8 @@ func withNexaPortableAsyncValues<Result>(
 
     for value in values {
         var record = NexaValueV1()
-        record.value_tag = value.type.rawValue
+        guard let type = value.type else { return nil }
+        record.value_tag = type.rawValue
         record.reserved = (0, 0, 0)
         switch value {
         case let .bool(value):
@@ -139,10 +142,10 @@ func withNexaPortableAsyncValues<Result>(
             record.value.f64_value = value
             byteRanges.append(nil)
         case let .utf8(value):
-            let bytes = Array(value.utf8)
             let start = payload.count
-            payload.append(contentsOf: bytes)
+            payload.append(contentsOf: value.utf8)
             byteRanges.append(start..<payload.count)
+        case .composite: return nil
         case let .bytes(value):
             let start = payload.count
             payload.append(contentsOf: value)
@@ -176,28 +179,17 @@ private struct NexaPortableNXEFReader {
         return Array(bytes[offset..<(offset + count)])
     }
 
-    mutating func readUInt8() -> UInt8? {
-        readBytes(count: 1)?.first
+    private mutating func integer<T: FixedWidthInteger>(_ type: T.Type) -> T? {
+        guard bytes.count - offset >= MemoryLayout<T>.size else { return nil }
+        defer { offset += MemoryLayout<T>.size }
+        return bytes.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: type)) }
     }
 
-    mutating func readUInt16() -> UInt16? {
-        guard let value = readBytes(count: 2) else { return nil }
-        return UInt16(value[0]) | (UInt16(value[1]) << 8)
-    }
+    mutating func readUInt8() -> UInt8? { integer(UInt8.self) }
+    mutating func readUInt16() -> UInt16? { integer(UInt16.self) }
+    mutating func readUInt32() -> UInt32? { integer(UInt32.self) }
+    mutating func readUInt64() -> UInt64? { integer(UInt64.self) }
 
-    mutating func readUInt32() -> UInt32? {
-        guard let value = readBytes(count: 4) else { return nil }
-        return value.enumerated().reduce(UInt32(0)) { partial, item in
-            partial | (UInt32(item.element) << (UInt32(item.offset) * 8))
-        }
-    }
-
-    mutating func readUInt64() -> UInt64? {
-        guard let value = readBytes(count: 8) else { return nil }
-        return value.enumerated().reduce(UInt64(0)) { partial, item in
-            partial | (UInt64(item.element) << (UInt64(item.offset) * 8))
-        }
-    }
 }
 
 func decodeNexaPortableNXEF(_ data: Data) -> NexaPortableAsyncEffect? {
@@ -266,6 +258,9 @@ func decodeNexaPortableNXEF(_ data: Data) -> NexaPortableAsyncEffect? {
             arguments.append(.utf8(string))
         case NexaPortableAsyncValueType.bytes.rawValue:
             arguments.append(.bytes(Data(bytes)))
+        case 8:
+            guard case .composite(let value) = decodeStateValue(tag: tag, payload: bytes, allowComposite: true) else { return nil }
+            arguments.append(.composite(value))
         default:
             return nil
         }
@@ -305,4 +300,77 @@ func decodeNexaPortableNXEFTaskToken(_ data: Data) -> NexaPortableAsyncTaskToken
         generation: generation,
         taskID: taskID
     )
+}
+
+indirect enum NexaRegisterType {
+    case scalar(NexaPortableAsyncValueType)
+    case list(NexaRegisterType), optional(NexaRegisterType)
+    case value(UInt32), object(UInt32)
+
+    func encode(to bytes: inout [UInt8]) {
+        switch self {
+        case .scalar(let scalar): bytes.append(scalar.rawValue)
+        case .list(let inner): bytes.append(8); inner.encode(to: &bytes)
+        case .optional(let inner): bytes.append(10); inner.encode(to: &bytes)
+        case .value(let id), .object(let id):
+            if case .value = self { bytes.append(9) } else { bytes.append(11) }
+            withUnsafeBytes(of: id.littleEndian) { bytes.append(contentsOf: $0) }
+        }
+    }
+}
+
+struct NexaPortableTLV: Equatable {
+    let tag: UInt8
+    let bytes: [UInt8]
+
+    static func optional(_ result: Self?) -> Self {
+        guard let result else { return Self(tag: 8, bytes: [11, 0]) }
+        var payload: [UInt8] = [11, 1]
+        payload.reserveCapacity(7 + result.bytes.count)
+        if result.tag != 8 { payload.append(result.tag) }
+        if result.tag == 6 || result.tag == 7 {
+            withUnsafeBytes(of: UInt32(result.bytes.count).littleEndian) { payload.append(contentsOf: $0) }
+        }
+        payload.append(contentsOf: result.bytes)
+        return Self(tag: 8, bytes: payload)
+    }
+}
+
+enum NexaGenericCompletion {
+    case value(NexaPortableTLV), void, failure(String), typedFailure(NexaPortableTLV)
+
+    var wire: (UInt8, NexaPortableTLV) {
+        switch self {
+        case .value(let value): (0, value)
+        case .void: (1, .init(tag: 0, bytes: []))
+        case .failure(let message): (2, .init(tag: 0, bytes: Array(message.utf8)))
+        case .typedFailure(let value): (3, value)
+        }
+    }
+}
+
+struct NexaNavigationEvent {
+    let stableID: String
+    let result: NexaPortableTLV?
+
+    var returnID: UInt32 {
+        stableID.utf8.reduce(0x84222325) { ($0 ^ UInt32($1)) &* 0x1b3 }
+    }
+
+    static func decode(_ bytes: [UInt8]) -> Self? {
+        var reader = NexaPortableNXEFReader(bytes: bytes)
+        guard reader.readUInt32() == 0x454e584e, reader.readUInt32() == 1,
+              reader.readUInt32() == 32, reader.readUInt32() == 0,
+              let count = reader.readUInt32(), (1...128).contains(count),
+              let tag = reader.readUInt8(), reader.readBytes(count: 3) == [0, 0, 0],
+              let size = reader.readUInt32(), size <= nexaPortableAsyncMaximumPayloadBytes,
+              reader.readUInt32() == 0,
+              let name = reader.readBytes(count: Int(count)),
+              let id = String(bytes: name, encoding: .utf8),
+              let payload = reader.readBytes(count: Int(size)), reader.offset == bytes.count else { return nil }
+        if id == "navigation.back", tag == 0, size == 0 { return Self(stableID: id, result: nil) }
+        guard id.hasPrefix("navigation.back-with-result."), id.count > "navigation.back-with-result.".count,
+              decodeStateValue(tag: tag, payload: payload, allowComposite: true) != nil else { return nil }
+        return Self(stableID: id, result: .init(tag: tag, bytes: payload))
+    }
 }

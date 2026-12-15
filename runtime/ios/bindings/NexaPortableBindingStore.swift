@@ -69,11 +69,15 @@ indirect enum NexaPortableCompositeValue: Equatable {
     case record(typeID: UInt32, fields: [NexaPortableCompositeValue])
     case enumValue(typeID: UInt32, variant: UInt32, payload: NexaPortableCompositeValue?)
     case list([NexaPortableCompositeValue])
+    case optional(NexaPortableCompositeValue?)
+    case object(typeID: UInt32, id: UInt64, fields: [NexaPortableCompositeValue])
+    case closure(function: UInt32, captures: [NexaPortableCompositeValue])
 }
 
 struct NexaPortableBindingUpdate {
     let key: NexaPortableBindingKey
     let value: NexaPortableBindingValue
+    var extraction: NexaPortableExtractionSource? = nil
 
     var valueTag: UInt8 {
         switch value {
@@ -111,10 +115,18 @@ final class NexaPortableBindingStore: ObservableObject {
     private let owner: NexaPortableRuntime
     private var runtime: OpaquePointer { owner.bindingHandle }
     @Published private(set) var generation: UInt64
-    @Published private(set) var values: [NexaPortableBindingKey: NexaPortableBindingValue] = [:]
+    private(set) var values: [NexaPortableBindingKey: NexaPortableBindingValue] = [:]
     /// Bumped only when the set of state identities changes (add/remove).
     /// Value changes publish through the per-identity box instead.
     @Published private(set) var stateStructureVersion: UInt64 = 0
+    private struct Lookup: Hashable {
+        let state: UInt32
+        let owner: UInt32
+        let fingerprint: Data
+        let item: NexaPortableCollectionItemKey?
+    }
+    private var lookup: [Lookup: NexaPortableStateBox] = [:]
+    private var extractions: [NexaPortableBindingKey: NexaPortableExtractionSource] = [:]
     private var stateBoxes: [NexaPortableStateIdentity: NexaPortableStateBox] = [:]
     private var schema: [NexaPortableBindingKey: NexaPortableBindingType] = [:]
 
@@ -215,11 +227,7 @@ final class NexaPortableBindingStore: ObservableObject {
         }
         guard status == NEXA_FFI_OK else { return status }
 
-        var candidate = values
-        for update in updates {
-            candidate[update.key] = update.value
-        }
-        if candidate != values { values = candidate }
+        seed(updates)
         return status
     }
 
@@ -243,11 +251,9 @@ final class NexaPortableBindingStore: ObservableObject {
     /// observable update. The Rust VM remains the source of truth. An
     /// unchanged projection does not notify observers.
     func seed(_ updates: [NexaPortableBindingUpdate]) {
-        var candidate = values
-        for update in updates {
-            candidate[update.key] = update.value
-        }
-        if candidate != values { values = candidate }
+        guard updates.contains(where: { values[$0.key] != $0.value }) else { return }
+        objectWillChange.send()
+        for update in updates { values[update.key] = update.value }
     }
 
     func value(forIdentity identity: NexaPortableStateIdentity) -> NexaPortableStateValue? {
@@ -263,23 +269,14 @@ final class NexaPortableBindingStore: ObservableObject {
     /// Resolves the observable box for one extraction source with the same
     /// canonical/row-keyed matching rules as `stateEntry`.
     func stateBox(for source: NexaPortableExtractionSource, rowIndex: Int?) -> NexaPortableStateBox? {
-        if let rowIndex, source.rowIndexed {
-            let wanted = NexaPortableCollectionItemKey.i64(Int64(rowIndex))
-            if let box = stateBoxes.values.first(where: {
-                $0.identity.stateID == source.stateID
-                    && $0.identity.declarationOwner == source.owner
-                    && $0.entry.typeFingerprint == source.fingerprint
-                    && $0.identity.collectionItemKey == wanted
-            }) {
-                return box
-            }
+        indexedBox(source.stateID, source.owner, source.fingerprint, source.rowIndexed ? rowIndex : nil)
+    }
+
+    private func indexedBox(_ state: UInt32, _ owner: UInt32, _ fingerprint: Data, _ row: Int?) -> NexaPortableStateBox? {
+        if let row, let box = lookup[Lookup(state: state, owner: owner, fingerprint: fingerprint, item: .i64(Int64(row)))] {
+            return box
         }
-        return stateBoxes.values.first {
-            $0.identity.stateID == source.stateID
-                && $0.identity.declarationOwner == source.owner
-                && $0.entry.typeFingerprint == source.fingerprint
-                && $0.identity.isCanonical
-        }
+        return lookup[Lookup(state: state, owner: owner, fingerprint: fingerprint, item: nil)]
     }
 
     /// Publishes one complete decoded state snapshot keyed by full
@@ -289,24 +286,26 @@ final class NexaPortableBindingStore: ObservableObject {
     /// or removed. Duplicate identities cannot occur in a validated NXVS
     /// snapshot; the first entry wins defensively rather than trapping.
     func replaceStateSnapshot(_ entries: [NexaPortableStateValue]) {
-        var unique: [NexaPortableStateIdentity: NexaPortableStateValue] = [:]
-        unique.reserveCapacity(entries.count)
-        for entry in entries where unique[entry.identity] == nil {
-            unique[entry.identity] = entry
-        }
-
         var next: [NexaPortableStateIdentity: NexaPortableStateBox] = [:]
-        next.reserveCapacity(unique.count)
+        next.reserveCapacity(entries.count)
+        lookup.removeAll(keepingCapacity: true)
+        lookup.reserveCapacity(entries.count)
         var structureChanged = false
-        for (identity, entry) in unique {
+        for entry in entries where next[entry.identity] == nil {
+            let identity = entry.identity
+            let box: NexaPortableStateBox
             if let existing = stateBoxes[identity] {
-                // Same identity keeps the same observed object; only its
-                // value publication is updated when the entry really changed.
                 if existing.entry != entry { existing.entry = entry }
-                next[identity] = existing
+                box = existing
             } else {
-                next[identity] = NexaPortableStateBox(entry)
+                box = NexaPortableStateBox(entry)
                 structureChanged = true
+            }
+            next[identity] = box
+            if identity.isCanonical || identity.collectionItemKey != nil {
+                let key = Lookup(state: entry.stateID, owner: entry.declarationOwner,
+                                 fingerprint: entry.typeFingerprint, item: identity.collectionItemKey)
+                if lookup[key] == nil { lookup[key] = box }
             }
         }
         if stateBoxes.count != next.count { structureChanged = true }
@@ -345,23 +344,35 @@ final class NexaPortableBindingStore: ObservableObject {
         fingerprint: Data,
         rowIndex: Int?
     ) -> NexaPortableStateValue? {
-        if let rowIndex {
-            let wanted = NexaPortableCollectionItemKey.i64(Int64(rowIndex))
-            if let entry = stateBoxes.values.first(where: {
-                $0.identity.stateID == stateID
-                    && $0.identity.declarationOwner == owner
-                    && $0.entry.typeFingerprint == fingerprint
-                    && $0.identity.collectionItemKey == wanted
-            }) {
-                return entry.entry
+        indexedBox(stateID, owner, fingerprint, rowIndex)?.entry
+    }
+
+    /// Same-generation NXVS refresh. Verify identity stability before publishing anything.
+    func updateState(_ entries: [NexaPortableStateValue], keys: [UInt32: [NexaPortableBindingKey]]) -> Bool {
+        guard entries.count == stateBoxes.count else { return false }
+        var changed: [(NexaPortableStateBox, NexaPortableStateValue)] = []
+        var updates: [NexaPortableBindingUpdate] = []
+        for entry in entries {
+            guard let box = stateBoxes[entry.identity], box.entry.typeFingerprint == entry.typeFingerprint else { return false }
+            if box.entry.value == entry.value { continue }
+            changed.append((box, entry))
+            guard let observed = keys[entry.stateID] else { continue }
+            for key in observed {
+                var value = entry.value
+                if let source = extractions[key] {
+                    guard indexedBox(source.stateID, source.owner, source.fingerprint, source.rowIndexed ? 0 : nil) === box else { continue }
+                    if source.mode == 4 || source.mode == 5 { continue }
+                    guard let extracted = NexaPortableProgramDecoder.nexaPortableApplyExtractionWithRow(
+                        value, path: source.path, rowIndex: 0, sectionIndex: 0
+                    ) ?? source.fallbackValue else { return false }
+                    value = extracted
+                } else if !entry.identity.isCanonical { continue }
+                if values[key] != value { updates.append(.init(key: key, value: value)) }
             }
         }
-        return stateBoxes.values.first {
-            $0.identity.stateID == stateID
-                && $0.identity.declarationOwner == owner
-                && $0.entry.typeFingerprint == fingerprint
-                && $0.identity.isCanonical
-        }?.entry
+        for (box, entry) in changed { box.entry = entry }
+        seed(updates)
+        return true
     }
 
     /// Extracts the scalar for one template extraction source from the
@@ -390,10 +401,15 @@ final class NexaPortableBindingStore: ObservableObject {
     func replaceSnapshot(_ updates: [NexaPortableBindingUpdate]) {
         var candidate: [NexaPortableBindingKey: NexaPortableBindingValue] = [:]
         candidate.reserveCapacity(updates.count)
+        extractions.removeAll(keepingCapacity: true)
         for update in updates {
+            if let source = update.extraction { extractions[update.key] = source }
             candidate[update.key] = update.value
         }
-        if candidate != values { values = candidate }
+        if candidate != values {
+            objectWillChange.send()
+            values = candidate
+        }
     }
 }
 
@@ -440,7 +456,7 @@ func nexaPortableApplyExtraction(
     case let .f64(value): return value.isFinite ? .f64(value) : nil
     case let .utf8(value): return .utf8(value)
     case let .bytes(value): return .bytes(value)
-    case .record, .enumValue, .list: return nil
+    case .record, .enumValue, .list, .optional, .object, .closure: return nil
     }
 }
 
@@ -605,7 +621,7 @@ struct NexaPortableStateSnapshot: Equatable {
             return nil
         }
         var reader = NexaSnapshotReader(data: data)
-        guard reader.readBytes(count: 4) == Array("NXVS".utf8),
+        guard reader.readUInt32() == 0x5356584e,
               let major = reader.readUInt16(),
               major == 1 || major == 2,
               reader.readUInt16() == 0,
@@ -626,20 +642,19 @@ struct NexaPortableStateSnapshot: Equatable {
 
         for _ in 0..<entryCount {
             let identity: NexaPortableStateIdentity
-            let fingerprintBytes: [UInt8]
+            let fingerprintBytes: Data
             let value: NexaPortableBindingValue
             if major == 1 {
                 guard let stateID = reader.readUInt32(),
                       let declarationOwner = reader.readUInt32(),
                       let fp = reader.readBytes(count: 32),
                       let tag = reader.readUInt8(),
-                      let reserved = reader.readBytes(count: 3),
-                      reserved == [0, 0, 0],
+                      reader.readUInt16() == 0, reader.readUInt8() == 0,
                       let payloadLength = reader.readUInt32(),
                       payloadLength <= 1_048_576,
                       let payload = reader.readBytes(count: Int(payloadLength)),
                       previousID.map({ $0 < stateID }) ?? true,
-                      let decoded = decodeStateValue(tag: tag, payload: payload, allowComposite: false) else {
+                      let decoded = decodeSnapshotPayload(tag: tag, payload: payload, allowComposite: false, objects: reader.objects) else {
                     return nil
                 }
                 previousID = stateID
@@ -678,12 +693,11 @@ struct NexaPortableStateSnapshot: Equatable {
                       !app.isEmpty,
                       let fp = reader.readBytes(count: 32),
                       let tag = reader.readUInt8(),
-                      let reserved = reader.readBytes(count: 3),
-                      reserved == [0, 0, 0],
+                      reader.readUInt16() == 0, reader.readUInt8() == 0,
                       let payloadLength = reader.readUInt32(),
                       payloadLength <= 1_048_576,
                       let payload = reader.readBytes(count: Int(payloadLength)),
-                      let decoded = decodeStateValue(tag: tag, payload: payload, allowComposite: true) else {
+                      let decoded = decodeSnapshotPayload(tag: tag, payload: payload, allowComposite: true, objects: reader.objects) else {
                     return nil
                 }
                 // Rust `identity.validate()`: non-empty app (<=255 checked
@@ -731,12 +745,22 @@ private let nexaPortableMaxCollectionItems = 65_536
 /// Outer scalar tags mirror Rust `decode_value`: NULL(0) and F32(4) have
 /// no VM representation and are rejected, as are unknown tags. Composite
 /// outer tag 8 is accepted only when `allowComposite` (NXVS v2 records).
-private func decodeStateValue(
+final class NexaSnapshotObjects {
+    var values: [UInt64: NexaPortableCompositeValue] = [:]
+}
+
+func decodeStateValue(
     tag: UInt8,
     payload: [UInt8],
-    allowComposite: Bool
+    allowComposite: Bool, objects: NexaSnapshotObjects = NexaSnapshotObjects()
 ) -> NexaPortableBindingValue? {
-    var reader = NexaSnapshotReader(bytes: payload)
+    decodeSnapshotPayload(tag: tag, payload: Data(payload), allowComposite: allowComposite, objects: objects)
+}
+
+private func decodeSnapshotPayload(
+    tag: UInt8, payload: Data, allowComposite: Bool, objects: NexaSnapshotObjects
+) -> NexaPortableBindingValue? {
+    var reader = NexaSnapshotReader(data: payload, objects: objects)
     switch tag {
     case UInt8(NEXA_VALUE_BOOL.rawValue):
         guard payload.count == 1, let value = reader.readUInt8(), value <= 1 else { return nil }
@@ -757,7 +781,7 @@ private func decodeStateValue(
         return .bytes(Data(payload))
     case nexaPortableCompositeOuterTag where allowComposite:
         guard let rootTag = reader.readUInt8(),
-              rootTag == 8 || rootTag == 9 || rootTag == 10,
+              (8...13).contains(rootTag),
               let root = decodeCompositeInner(tag: rootTag, reader: &reader, depth: 0),
               reader.isAtEnd else {
             return nil
@@ -806,9 +830,17 @@ private func decodeCompositeInner(
             return nil
         }
         return .bytes(Data(bytes))
-    case 8:
-        guard let typeID = reader.readUInt32(),
-              let count = reader.readUInt32(),
+    case 11:
+        guard let present = reader.readUInt8(), present <= 1 else { return nil }
+        if present == 0 { return .optional(nil) }
+        guard let nested = reader.readUInt8(),
+              let payload = decodeCompositeInner(tag: nested, reader: &reader, depth: depth + 1) else { return nil }
+        return .optional(payload)
+    case 8, 12, 13:
+        guard let typeID = reader.readUInt32() else { return nil }
+        let id = tag == 12 ? reader.readUInt64() : nil
+        guard tag != 12 || (id ?? 0) != 0,
+              let count = reader.readUInt32(), tag != 13 || count <= 256,
               count <= nexaPortableMaxCollectionItems,
               Int(count) <= reader.remaining else {
             return nil
@@ -821,6 +853,13 @@ private func decodeCompositeInner(
                 return nil
             }
             fields.append(field)
+        }
+        if tag == 13 { return .closure(function: typeID, captures: fields) }
+        if let id {
+            if let existing = reader.objects.values[id] { return existing }
+            let value = NexaPortableCompositeValue.object(typeID: typeID, id: id, fields: fields)
+            reader.objects.values[id] = value
+            return value
         }
         return .record(typeID: typeID, fields: fields)
     case 9:
@@ -863,15 +902,14 @@ private func decodeCompositeInner(
 }
 
 private struct NexaSnapshotReader {
-    private let bytes: [UInt8]
+    private let bytes: Data
     private(set) var offset = 0
 
-    init(data: Data) {
-        bytes = Array(data)
-    }
+    let objects: NexaSnapshotObjects
 
-    init(bytes: [UInt8]) {
-        self.bytes = bytes
+    init(data: Data, objects: NexaSnapshotObjects = NexaSnapshotObjects()) {
+        self.objects = objects
+        self.bytes = data
     }
 
     var isAtEnd: Bool { offset == bytes.count }
@@ -880,35 +918,16 @@ private struct NexaSnapshotReader {
         offset >= 0 && offset <= bytes.count ? bytes.count - offset : 0
     }
 
-    mutating func readUInt8() -> UInt8? {
-        guard let byte = readBytes(count: 1)?.first else { return nil }
-        return byte
+    private mutating func integer<T: FixedWidthInteger>(_ type: T.Type) -> T? {
+        guard remaining >= MemoryLayout<T>.size else { return nil }
+        defer { offset += MemoryLayout<T>.size }
+        return bytes.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: type)) }
     }
 
-    mutating func readUInt16() -> UInt16? {
-        guard let bytes = readBytes(count: 2) else { return nil }
-        return UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
-    }
-
-    mutating func readUInt32() -> UInt32? {
-        guard let bytes = readBytes(count: 4) else { return nil }
-        return UInt32(bytes[0])
-            | (UInt32(bytes[1]) << 8)
-            | (UInt32(bytes[2]) << 16)
-            | (UInt32(bytes[3]) << 24)
-    }
-
-    mutating func readUInt64() -> UInt64? {
-        guard let bytes = readBytes(count: 8) else { return nil }
-        return UInt64(bytes[0])
-            | (UInt64(bytes[1]) << 8)
-            | (UInt64(bytes[2]) << 16)
-            | (UInt64(bytes[3]) << 24)
-            | (UInt64(bytes[4]) << 32)
-            | (UInt64(bytes[5]) << 40)
-            | (UInt64(bytes[6]) << 48)
-            | (UInt64(bytes[7]) << 56)
-    }
+    mutating func readUInt8() -> UInt8? { integer(UInt8.self) }
+    mutating func readUInt16() -> UInt16? { integer(UInt16.self) }
+    mutating func readUInt32() -> UInt32? { integer(UInt32.self) }
+    mutating func readUInt64() -> UInt64? { integer(UInt64.self) }
 
     mutating func readInt64() -> Int64? {
         guard let bits = readUInt64() else { return nil }
@@ -926,11 +945,11 @@ private struct NexaSnapshotReader {
         return text
     }
 
-    mutating func readBytes(count: Int) -> [UInt8]? {
+    mutating func readBytes(count: Int) -> Data? {
         guard count >= 0, offset >= 0, offset <= bytes.count,
               count <= bytes.count - offset else { return nil }
         let end = offset + count
-        let result = Array(bytes[offset..<end])
+        let result = bytes[(bytes.startIndex + offset)..<(bytes.startIndex + end)]
         offset = end
         return result
     }

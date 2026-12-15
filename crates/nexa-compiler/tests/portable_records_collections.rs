@@ -63,6 +63,18 @@ fn state_value(
     state.get(identity).cloned()
 }
 
+fn run_button_source(source: &str) -> (PortableProgram, VerifiedProgram, VmState) {
+    let (program, vm, mut state) = compile_decode_verify(source);
+    vm.execute(
+        button_function(&program),
+        &[],
+        &mut state,
+        &mut NoCapabilities,
+    )
+    .expect("button action executes");
+    (program, vm, state)
+}
+
 fn record_type_id(program: &PortableProgram, fields: &[&str]) -> u32 {
     program
         .types_and_constants
@@ -996,33 +1008,20 @@ fn abi56_fixture_source_compiles_and_sums_aggregate_state() {
 
 #[test]
 fn unsupported_composite_forms_fail_closed_with_diagnostics() {
-    // Aggregate state initializers are supported (see
-    // `aggregate_state_initializers_materialize_in_vm`); optional-typed
-    // record fields remain outside the subset.
+    // ABI 10 optional values: optional-typed record fields now lower
+    // and execute (present payload unwraps through `??`).
     let optional_field = r#"
 struct Box { v: Int32? }
 
-fn get(b: Box) -> Int32 { return 1 }
+fn get(b: Box) -> Int32 { return b.v ?? 0 }
 
-app OptionalFieldUnsupported {
+app OptionalFieldSupported {
     state total: Int32 = 0
     Button("Go") { total = get(Box(v: 3)) }
 }
 "#;
-    let error =
-        compile_portable(optional_field).expect_err("optional record fields must be rejected");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "record field type");
-        }
-        PortableCompileError::Source(source_error) => {
-            assert!(
-                source_error.to_string().contains("Int32?"),
-                "unexpected source error: {source_error}"
-            );
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
+    let (program, vm, state) = run_button_source(optional_field);
+    assert_eq!(state_value(&vm, &program, &state, 0), Some(Value::I32(3)));
 
     // Empty list literals have no element-type context in portable lowering.
     let empty_list = r#"

@@ -83,24 +83,35 @@ CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --
   "$module_dir/portable-abi56-records.nxb" - 6
 macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
 host_arch="$(uname -m)"
-xcrun --sdk macosx swiftc -warnings-as-errors -emit-executable \
-  -sdk "$macos_sdk" -I runtime/ios/bindings -target "${host_arch}-apple-macosx14.0" \
-  -L "$target_dir/debug" -lnexa_runtime_ffi \
-  -Xlinker -rpath -Xlinker "$target_dir/debug" \
-  runtime/ios/primitives/NexaPortableNativePrimitives.swift \
-  runtime/ios/bindings/NexaPortableAsync.swift \
-  runtime/ios/bindings/NexaPortableRuntime.swift \
-  runtime/ios/bindings/NexaPortableBindingStore.swift \
-  runtime/ios/portable/NexaPortableRuntimeBootstrap.swift \
-  runtime/ios/portable/NexaPortableProgramDecoder.swift \
-  runtime/ios/portable/NexaPortableNode.swift \
-  runtime/ios/portable/NexaPortableContentCatalogs.swift \
-  runtime/ios/portable/NexaPortableNodeHost.swift \
-  runtime/ios/portable/NexaPortableRuntimeSession.swift \
-  runtime/ios/portable/NexaPortableFastList.swift \
-  runtime/ios/bindings/tests/NexaPortableAbi56FixtureHarness.swift \
-  -o "$module_dir/portable-abi56-fixture-harness"
+build_portable_fixture() {
+  xcrun --sdk macosx swiftc -warnings-as-errors -emit-executable \
+    -sdk "$macos_sdk" -I runtime/ios/bindings -target "${host_arch}-apple-macosx14.0" \
+    -L "$target_dir/debug" -lnexa_runtime_ffi \
+    -Xlinker -rpath -Xlinker "$target_dir/debug" \
+    runtime/ios/primitives/NexaPortableNativePrimitives.swift \
+    runtime/ios/bindings/NexaPortableAsync.swift \
+    runtime/ios/bindings/NexaPortableRuntime.swift \
+    runtime/ios/bindings/NexaPortableBindingStore.swift \
+    runtime/ios/portable/NexaPortableRuntimeBootstrap.swift \
+    runtime/ios/portable/NexaPortableProgramDecoder.swift \
+    runtime/ios/portable/NexaPortableNode.swift \
+    runtime/ios/portable/NexaPortableContentCatalogs.swift \
+    runtime/ios/portable/NexaPortableNodeHost.swift \
+    runtime/ios/portable/NexaPortableRuntimeSession.swift \
+    runtime/ios/portable/NexaPortableFastList.swift \
+    "$1" -o "$module_dir/$2"
+}
+build_portable_fixture runtime/ios/bindings/tests/NexaPortableAbi56FixtureHarness.swift portable-abi56-fixture-harness
 "$module_dir/portable-abi56-fixture-harness" "$module_dir/portable-abi56-records.nxb"
+
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked \
+  -p nexa-compiler --example emit_portable_fixture -- \
+  runtime/ios/portable/harness/NexaPortableRowDispatchFixture.nx \
+  "$module_dir/portable-row.nxb" - 9
+build_portable_fixture runtime/ios/portable/harness/NexaPortableRowDispatchHarness.swift portable-row-harness
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked -p nexa-compiler --example emit_portable_fixture -- \
+  runtime/ios/portable/harness/NexaPortableReturnFixture.nx "$module_dir/return.nxb" - 10
+"$module_dir/portable-row-harness" "$module_dir/portable-row.nxb" "$module_dir/return.nxb"
 
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}" python3 "$repo_root/scripts/cargo-safe.py" build --locked -p nexa-runtime-ffi
 host_sdk="$(xcrun --sdk macosx --show-sdk-path)"

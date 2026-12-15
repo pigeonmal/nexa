@@ -1,0 +1,24 @@
+app RowDispatchHarness {
+    state names: Array<String> = ["ada", "grace", "linus"]
+    state picked: String = ""
+    state pickedIndex: Int32 = -1
+    state useAlt: Bool = true
+    state accent: String = "#112233"
+
+    Column(background: accent) {
+        Text(picked)
+        Text(pickedIndex)
+        Text("Toggle check", color: useAlt ? "#138FB3" : "#9660DA")
+        Button("Toggle") { useAlt = !useAlt }
+        Button("Rotate") { names = ["grace", "linus", "ada"] }
+        FastList(names) {
+            item, index in
+            Button("Pick") {
+                Task.launch(executor: TaskExecutor.Main) {
+                    try { await Time.sleep(milliseconds: 1) } catch { }
+                    picked = item; pickedIndex = index
+                }
+            }
+        }
+    }
+}

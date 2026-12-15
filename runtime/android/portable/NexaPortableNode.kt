@@ -51,7 +51,41 @@ internal sealed interface NexaPortableValueSource {
         val selector: NexaPortableValueSource,
         val cases: List<NexaPortableValueSource>,
     ) : NexaPortableValueSource
+
+    /** ABI 9 conditional (wire tag 9): a Bool condition selects the
+     * then/else scalar value, re-evaluated on every recomposition.
+     * Used as a dynamic style-field value for computed colors. */
+    data class ConditionalValue(
+        val condition: NexaPortableValueSource,
+        val thenValue: NexaPortableValueSource,
+        val elseValue: NexaPortableValueSource,
+    ) : NexaPortableValueSource
 }
+
+/**
+ * Enclosing collection-row context for host dispatch (ABI 9
+ * row-argument channel): a Button action lowered inside a FastList
+ * `items:`/ForEach row declares hidden parameters `[item, index]`,
+ * and inside `sections:` rows `[item, index, section]`
+ * (compiler-verified convention). The node host carries this context
+ * into row templates and reads the item lazily from the live binding
+ * state at tap time, so the dispatched value is the row's current
+ * item after state updates/reorders. Count-based rows never set a
+ * context (their actions take no arguments).
+ */
+internal data class NexaPortableRowContext(
+    val collection: NexaPortableExtractionSource,
+    val rowIndex: Int,
+    val sectionIndex: Int? = null,
+)
+
+/** Decoder-synthesized recognition field (never emitted by the
+ * compiler) marking a collection-row list (FastList `items:` /
+ * ForEach): its source is the collection extraction the row-action
+ * dispatcher reads the live row item from at tap time. Count-based
+ * lists never carry it, matching the compiler's zero hidden row
+ * parameters for count rows. */
+internal const val NEXA_PORTABLE_ROW_COLLECTION_FIELD = 230
 
 /** One ABI 8 dynamic style field (section-4 tag 8). Codes 200+ are
  * host-recognition payloads (plugin adapter id/handlers/arguments and

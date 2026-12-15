@@ -12,7 +12,7 @@ private const val NXB_MAX_POOL_ITEMS = 1_000_000
 private const val NXB_MAX_RECORD_ITEMS = 65_536
 private const val NXB_MAX_CONSTANT_DEPTH = 16
 private const val NXB_MAX_RENDER_DEPTH = 256
-private const val NEXA_PORTABLE_RUNTIME_ABI = 9u
+private const val NEXA_PORTABLE_RUNTIME_ABI = 10u
 private const val NEXA_PORTABLE_MAX_LIST_COUNT = 100_000
 
 internal data class NexaPortableDecodedProgram(
@@ -133,7 +133,7 @@ internal fun decodeNexaPortableProgram(
     // a v1-upgraded entry carries an empty app and resolves to the manifest
     // identity. Every entry must belong to this program's schema.
     val effectiveEntries = effectiveStateEntries(snapshot, manifest.appIdentity, slotById)
-    val entriesByState = effectiveEntries.groupBy { it.stateId }
+    val stateIds = effectiveEntries.mapTo(HashSet()) { it.stateId }
     val (valuesByState, rowZeroValuesByState) = canonicalStateValues(effectiveEntries)
 
     val initialBindings = mutableListOf<NexaPortableUpdate>()
@@ -148,6 +148,7 @@ internal fun decodeNexaPortableProgram(
         val templateInitialBindings = mutableListOf<NexaPortableUpdate>()
         val templateStateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
         val screen = NexaPortableScreen(
+                onAppear = template.appearHook(),
             id = template.id.toLong(),
             title = manifest.appIdentity,
             content = buildRenderTree(
@@ -157,7 +158,7 @@ internal fun decodeNexaPortableProgram(
                 bindingById = bindingById,
                 valuesByState = valuesByState,
                 rowZeroValuesByState = rowZeroValuesByState,
-                stateIdsWithEntries = entriesByState.keys,
+                stateIdsWithEntries = stateIds,
                 initialBindings = templateInitialBindings,
                 stateBindings = templateStateBindings,
                 resourceDescriptors = resourceDescriptors,
@@ -239,18 +240,15 @@ private fun effectiveStateEntries(
 private fun canonicalStateValues(
     effectiveEntries: List<NexaVmStateEntry>,
 ): Pair<Map<UInt, NexaVmStateEntry>, Map<UInt, NexaVmStateEntry>> {
-    val entriesByState = effectiveEntries.groupBy { it.stateId }
-    val valuesByState = linkedMapOf<UInt, NexaVmStateEntry>()
-    // Row 0 item-keyed entries seed row-indexed extraction resolution at
-    // mount; later rows resolve from the identity-keyed binding store.
-    val rowZeroValuesByState = linkedMapOf<UInt, NexaVmStateEntry>()
-    entriesByState.forEach { (stateId, entriesForSlot) ->
-        val canonical = entriesForSlot.filter { it.identity.isCanonical }
-        require(canonical.size <= 1) { "duplicate canonical VM state entry" }
-        canonical.singleOrNull()?.let { valuesByState[stateId] = it }
-        entriesForSlot.firstOrNull {
-            it.identity.collectionItemKey == NexaCollectionItemKey.I64(0L)
-        }?.let { rowZeroValuesByState[stateId] = it }
+    val valuesByState = HashMap<UInt, NexaVmStateEntry>()
+    val rowZeroValuesByState = HashMap<UInt, NexaVmStateEntry>()
+    val first = NexaCollectionItemKey.I64(0L)
+    for (entry in effectiveEntries) {
+        if (entry.identity.isCanonical) {
+            require(valuesByState.put(entry.stateId, entry) == null) { "duplicate canonical VM state entry" }
+        } else if (entry.collectionItemKey == first) {
+            rowZeroValuesByState.putIfAbsent(entry.stateId, entry)
+        }
     }
     return valuesByState to rowZeroValuesByState
 }
@@ -307,6 +305,7 @@ internal sealed interface NxbConstant {
         val variant: UInt,
         val payload: NxbConstant?,
     ) : NxbConstant
+    data class OptionalValue(val payload: NxbConstant?) : NxbConstant
     data class ListValue(val items: List<NxbConstant>) : NxbConstant
 
     /** ABI 7 style constant (section-2 tag 10); see [NexaPortableStyleSpec]. */
@@ -322,6 +321,7 @@ internal sealed interface NxbTypeKind {
     data object BytesType : NxbTypeKind
     data class OptionalType(val innerTypeId: UInt) : NxbTypeKind
     data class ListType(val elementTypeId: UInt) : NxbTypeKind
+    data class ClassType(val fieldTypeIds: List<UInt>) : NxbTypeKind
     data class RecordType(val fieldTypeIds: List<UInt>) : NxbTypeKind
     data class EnumType(val variantPayloadTypeIds: List<UInt?>) : NxbTypeKind
     // ABI 8 descriptor tags 11/12/13.
@@ -386,6 +386,13 @@ internal sealed interface NxbTypedValue {
         val field: Int,
         val value: NxbTypedValue,
     ) : NxbTypedValue
+
+    // ABI 9 conditional style-field value (wire tag 9).
+    data class ConditionalRef(
+        val condition: NxbTypedValue,
+        val thenValue: NxbTypedValue,
+        val elseValue: NxbTypedValue,
+    ) : NxbTypedValue
 }
 internal data class NxbRenderNode(
     val id: Long,
@@ -400,6 +407,11 @@ internal data class NxbTemplate(
     val roots: List<Long>,
     val nodes: List<NxbRenderNode>,
 )
+
+private fun NxbTemplate.appearHook(): UInt? = nodes.firstOrNull {
+    it.kind == 255 && it.childSlots.isEmpty() &&
+        (it.arguments.firstOrNull() as? NxbTypedValue.I64Value)?.value in 20L..21L && it.id in roots
+}?.functions?.singleOrNull()
 
 private class CheckedReader(buffer: ByteBuffer) {
     private val input = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
@@ -661,13 +673,14 @@ private fun decodeTypesPart(reader: CheckedReader): Map<UInt, NxbTypeKind> {
             6 -> NxbTypeKind.BytesType
             7 -> NxbTypeKind.OptionalType(reader.u32())
             8 -> NxbTypeKind.ListType(reader.u32())
-            9 -> {
+            9, 14 -> {
                 val fieldCount = reader.count(NXB_MAX_RECORD_ITEMS, "record field count")
                 require(fieldCount <= reader.remaining) { "record field count exceeds remaining bytes" }
-                NxbTypeKind.RecordType(List(fieldCount) {
+                val fields = List(fieldCount) {
                     reader.utf8()
                     reader.u32()
-                })
+                }
+                if (type == 14) NxbTypeKind.ClassType(fields) else NxbTypeKind.RecordType(fields)
             }
             10 -> {
                 val variantCount = reader.count(NXB_MAX_RECORD_ITEMS, "enum variant count")
@@ -829,8 +842,8 @@ private fun skipConstantEntry(cursor: ConstantsByteCursor, depth: Int) {
             require(fieldCount <= cursor.remaining) { "record constant field count exceeds remaining bytes" }
             repeat(fieldCount) { skipConstantEntry(cursor, depth + 1) }
         }
-        8 -> {
-            cursor.skip(8)
+        8, 11 -> {
+            if (tag == 8) cursor.skip(8)
             when (val payloadTag = cursor.u8()) {
                 0 -> Unit
                 1 -> skipConstantEntry(cursor, depth + 1)
@@ -963,6 +976,11 @@ private fun readConstant(reader: CheckedReader, depth: Int, minimumRuntimeAbi: U
             repeat(itemCount) { items += readConstant(reader, depth + 1, minimumRuntimeAbi) }
             NxbConstant.ListValue(items)
         }
+        11 -> NxbConstant.OptionalValue(when (reader.u8()) {
+            0 -> null
+            1 -> readConstant(reader, depth + 1, minimumRuntimeAbi)
+            else -> throw IllegalArgumentException("invalid optional presence")
+        })
         10 -> {
             // ABI 7 style constant (Rust `read_style_spec`): canonical
             // bounded payload; unknown tags and non-canonical floats fail
@@ -1166,6 +1184,8 @@ private fun validateTypeReferences(typesById: Map<UInt, NxbTypeKind>) {
                 require(kind.innerTypeId in typesById) { "unknown referenced type" }
             is NxbTypeKind.ListType ->
                 require(kind.elementTypeId in typesById) { "unknown referenced type" }
+            is NxbTypeKind.ClassType ->
+                require(kind.fieldTypeIds.all { it in typesById }) { "unknown class field type" }
             is NxbTypeKind.RecordType ->
                 require(kind.fieldTypeIds.all { it in typesById }) { "unknown field type" }
             is NxbTypeKind.EnumType ->
@@ -1191,7 +1211,7 @@ private fun descriptorRegisterType(
         is NxbTypeKind.F64Type -> NxbRegisterType.F64Type
         is NxbTypeKind.StringType -> NxbRegisterType.StringType
         is NxbTypeKind.BytesType -> NxbRegisterType.BytesType
-        is NxbTypeKind.RecordType, is NxbTypeKind.EnumType -> NxbRegisterType.ValueType(typeId)
+        is NxbTypeKind.RecordType, is NxbTypeKind.ClassType, is NxbTypeKind.EnumType -> NxbRegisterType.ValueType(typeId)
         is NxbTypeKind.ListType ->
             descriptorRegisterType(kind.elementTypeId, typesById, depth + 1)?.let(NxbRegisterType::ListType)
         is NxbTypeKind.OptionalType ->
@@ -1248,6 +1268,8 @@ private fun constantMatchesRegister(
                 }
             }
         }
+        constant is NxbConstant.OptionalValue && registerType is NxbRegisterType.OptionalType ->
+            constant.payload == null || constantMatchesRegister(constant.payload, registerType.inner, typesById, depth + 1)
         constant is NxbConstant.ListValue && registerType is NxbRegisterType.ListType ->
             constant.items.all { constantMatchesRegister(it, registerType.element, typesById, depth + 1) }
         else -> false
@@ -1311,6 +1333,7 @@ private fun validateConstant(constant: NxbConstant, typesById: Map<UInt, NxbType
                 else -> throw IllegalArgumentException("enum constant payload mismatch")
             }
         }
+        is NxbConstant.OptionalValue -> constant.payload?.let { validateConstant(it, typesById, depth + 1) }
         is NxbConstant.ListValue -> {
             require(constant.items.size <= NXB_MAX_RECORD_ITEMS) { "list constant element count exceeds bound" }
             constant.items.forEach { validateConstant(it, typesById, depth + 1) }
@@ -1336,6 +1359,7 @@ internal fun NxbConstant.toPortableValue(): NexaPortableValue = when (this) {
         NexaPortableValue.RecordValue(typeId, fields.map { it.toPortableValue() })
     is NxbConstant.EnumValue ->
         NexaPortableValue.EnumValue(typeId, variant, payload?.toPortableValue())
+    is NxbConstant.OptionalValue -> NexaPortableValue.OptionalValue(payload?.toPortableValue())
     is NxbConstant.ListValue ->
         NexaPortableValue.ListValue(items.map { it.toPortableValue() })
     // Styles never materialize as portable values: Rust rejects style
@@ -1452,6 +1476,16 @@ private fun decodeTypedValue(
                         // inline when below is duplicated by reading the
                         // tag here through decodeTypedValueAt.
                         NxbTypedValue.StyleFieldRef(field, decodeTypedValue(reader, constants, minimumRuntimeAbi))
+                    }
+                    9 -> {
+                        require(minimumRuntimeAbi >= 9u) {
+                            "conditional style-field value requires minimum runtime ABI 9"
+                        }
+                        NxbTypedValue.ConditionalRef(
+                            decodeTypedValue(reader, constants, minimumRuntimeAbi),
+                            decodeTypedValue(reader, constants, minimumRuntimeAbi),
+                            decodeTypedValue(reader, constants, minimumRuntimeAbi),
+                        )
                     }
                     else -> throw IllegalArgumentException("unknown typed node value tag")
                 }
@@ -1697,13 +1731,23 @@ private fun buildRenderTree(
                     require(itemCount in 0..NEXA_PORTABLE_MAX_LIST_COUNT) {
                         "FastList items count is outside 0..100000"
                     }
+                    // Decoder recognition field 230 carries the
+                    // collection extraction so the node host can read
+                    // the live row item at tap time (ABI 9 row-action
+                    // dispatch); count-based lists never carry it.
+                    val itemsStyle = split.style.withDynamicFields(
+                        split, node, constants, slotById, bindingById, valuesByState,
+                        rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                    )
                     NexaPortableNode.VirtualizedCountNode(
                         node.id,
                         NexaPortableListCount.Extraction(countSource, itemCount),
                         build(node.childSlots.single().single(), depth + 1, rowIndexed = true),
-                        split.style.withDynamicFields(
-                            split, node, constants, slotById, bindingById, valuesByState,
-                            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                        (itemsStyle ?: NexaPortableStyleSpec()).copy(
+                            dynamicFields = itemsStyle?.dynamicFields.orEmpty() + NexaPortableStyleFieldValue(
+                                NEXA_PORTABLE_ROW_COLLECTION_FIELD,
+                                NexaPortableValueSource.ExtractionValue(countSource.copy(path = collection.path)),
+                            ),
                         ),
                     )
                 } else {
@@ -1795,7 +1839,7 @@ private fun buildRenderTree(
                             ),
                         )
                     }
-                    tags.contains(10L) -> {
+                    values.size == 2 && tags.contains(10L) -> {
                         require(values.size == 2 && node.childSlots.size == 1 && node.functions.isEmpty()) {
                             "ForEach requires one collection extraction"
                         }
@@ -1830,18 +1874,27 @@ private fun buildRenderTree(
                         } else {
                             NexaPortableNode.StackNode(syntheticId(10), rows)
                         }
+                        // Decoder recognition field 230: see the
+                        // FastList items branch above.
+                        val forEachStyle = split.style.withDynamicFields(
+                            split, node, constants, slotById, bindingById, valuesByState,
+                            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                        )
                         NexaPortableNode.VirtualizedCountNode(
                             node.id,
                             NexaPortableListCount.Extraction(countSource, itemCount),
                             rowTemplate,
-                            split.style.withDynamicFields(
-                                split, node, constants, slotById, bindingById, valuesByState,
-                                rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+                            (forEachStyle ?: NexaPortableStyleSpec()).copy(
+                                dynamicFields = forEachStyle?.dynamicFields.orEmpty() + NexaPortableStyleFieldValue(
+                                    NEXA_PORTABLE_ROW_COLLECTION_FIELD,
+                                    NexaPortableValueSource.ExtractionValue(countSource.copy(path = collection.path)),
+                                ),
                             ),
                         )
                     }
                     tags.contains(11L) -> {
-                        require(values.size >= 2 && node.childSlots.size == 1) {
+                        require(values.size in 2..48 && node.functions.size <= 9 && node.childSlots.size == 1 &&
+                            values[1] == NxbTypedValue.I64Value(11)) {
                             "plugin adapter requires [adapter id, tag 11, arguments...]"
                         }
                         val adapterIndex = (values[0] as? NxbTypedValue.ConstantRef)?.index
@@ -2040,7 +2093,10 @@ private fun resolveExtraction(
             fingerprint[0].toInt() in 1..5,
     ) { "extraction binding fingerprint is not a scalar type fingerprint" }
     val fallbackValue = argument.fallback?.let { constants[it.toInt()].toPortableValue() }
-    if (fallbackValue is NexaPortableValue.RecordValue ||
+    if (fallbackValue is NexaPortableValue.OptionalValue ||
+        fallbackValue is NexaPortableValue.ObjectValue ||
+        fallbackValue is NexaPortableValue.ClosureValue ||
+        fallbackValue is NexaPortableValue.RecordValue ||
         fallbackValue is NexaPortableValue.EnumValue ||
         fallbackValue is NexaPortableValue.ListValue
     ) {
@@ -2058,8 +2114,7 @@ private fun resolveExtraction(
         ?: throw IllegalArgumentException("extraction binding cannot resolve a scalar from its base state")
     val key = NexaBindingKey(node.id, argument.bindingId.toInt())
     stateBindings.getOrPut(stateId) { mutableListOf() } += key
-    initialBindings += NexaPortableUpdate(key, extracted)
-    return NexaPortableExtractionSource(
+    val source = NexaPortableExtractionSource(
         key = key,
         stateId = stateId,
         owner = slot.declarationOwner,
@@ -2067,11 +2122,13 @@ private fun resolveExtraction(
         rowIndexed = rowIndexed,
         path = argument.path,
         fallbackValue = fallbackValue,
-    ) to extracted
+    )
+    initialBindings += NexaPortableUpdate(key, extracted, source)
+    return source to extracted
 }
 
 /** ABI 8 extraction application with row-element steps. */
-private fun nexaPortableApplyExtractionWithRow(
+internal fun nexaPortableApplyExtractionWithRow(
     value: NexaPortableValue,
     path: List<NexaPortableExtractionStep>,
     rowIndex: Int,
@@ -2110,7 +2167,8 @@ private fun nexaPortableApplyExtractionWithRow(
         }
     }
     return when (current) {
-        is NexaPortableValue.RecordValue,
+        is NexaPortableValue.OptionalValue, is NexaPortableValue.ObjectValue,
+        is NexaPortableValue.ClosureValue, is NexaPortableValue.RecordValue,
         is NexaPortableValue.EnumValue,
         is NexaPortableValue.ListValue -> null
         else -> current
@@ -2162,8 +2220,7 @@ private fun resolveExtractionMode(
     } ?: throw IllegalArgumentException("extraction binding cannot resolve a scalar from its base state")
     val key = NexaBindingKey(node.id, argument.bindingId.toInt())
     stateBindings.getOrPut(stateId) { mutableListOf() } += key
-    initialBindings += NexaPortableUpdate(key, extracted)
-    return NexaPortableExtractionSource(
+    val source = NexaPortableExtractionSource(
         key = key,
         stateId = stateId,
         owner = slot.declarationOwner,
@@ -2172,7 +2229,9 @@ private fun resolveExtractionMode(
         path = argument.path,
         fallbackValue = fallbackValue,
         mode = argument.mode,
-    ) to extracted
+    )
+    initialBindings += NexaPortableUpdate(key, extracted, source)
+    return source to extracted
 }
 
 /** Resolves one typed node value to a runtime value source (ABI 8). */
@@ -2240,6 +2299,20 @@ private fun resolveValueSource(
         )
         NexaPortableValueSource.ExtractionValue(source)
     }
+    is NxbTypedValue.ConditionalRef -> NexaPortableValueSource.ConditionalValue(
+        resolveValueSource(
+            node, value.condition, constants, slotById, bindingById, valuesByState,
+            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+        ),
+        resolveValueSource(
+            node, value.thenValue, constants, slotById, bindingById, valuesByState,
+            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+        ),
+        resolveValueSource(
+            node, value.elseValue, constants, slotById, bindingById, valuesByState,
+            rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+        ),
+    )
     else -> throw IllegalArgumentException("value source must be a scalar constant, binding, or extraction")
 }
 
@@ -2445,6 +2518,25 @@ private fun decodeText(
     )
 }
 
+/** Binding ids referenced by one (possibly conditional) dynamic
+ * style-field value. The compiler merges these into `node.bindings`
+ * alongside the node's primary value bindings, so constant-text
+ * guards accept them as extras. */
+private fun dynamicFieldBindingIds(value: NxbTypedValue): Set<UInt> = when (value) {
+    is NxbTypedValue.BindingRef -> setOf(value.id)
+    is NxbTypedValue.ExtractionRef -> setOf(value.bindingId)
+    is NxbTypedValue.ExtractionModeRef -> setOf(value.bindingId)
+    is NxbTypedValue.StyleFieldRef -> dynamicFieldBindingIds(value.value)
+    is NxbTypedValue.ConditionalRef ->
+        dynamicFieldBindingIds(value.condition) +
+            dynamicFieldBindingIds(value.thenValue) +
+            dynamicFieldBindingIds(value.elseValue)
+    else -> emptySet()
+}
+
+private fun NodeArgumentSplit.dynamicBindingIds(): Set<UInt> =
+    dynamicFields.flatMap { dynamicFieldBindingIds(it.second) }.toSet()
+
 private fun decodeTextValue(
     node: NxbRenderNode,
     value: NxbTypedValue,
@@ -2458,9 +2550,10 @@ private fun decodeTextValue(
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
     stringOnly: Boolean = false,
     rowIndexed: Boolean = false,
+    dynamicBindingIds: Set<UInt> = emptySet(),
 ): NexaPortableText {
     if (value is NxbTypedValue.ConstantRef) {
-        require(node.bindings.isEmpty()) { "constant string has unexpected binding references" }
+        require(node.bindings.all { it in dynamicBindingIds }) { "constant string has unexpected binding references" }
         return NexaPortableText.Constant(portableValueText(constants[value.index.toInt()].toPortableValue(), stringOnly))
     }
     if (value is NxbTypedValue.ExtractionRef) {
@@ -2531,6 +2624,7 @@ private fun decodeTextValues(
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
     stringOnly: Boolean = false,
     rowIndexed: Boolean = false,
+    dynamicBindingIds: Set<UInt> = emptySet(),
 ): NexaPortableText {
     if (values.size == 1) {
         return decodeTextValue(
@@ -2546,6 +2640,7 @@ private fun decodeTextValues(
             stateBindings = stateBindings,
             stringOnly = stringOnly,
             rowIndexed = rowIndexed,
+            dynamicBindingIds = dynamicBindingIds,
         )
     }
     val keyReference = values.first() as? NxbTypedValue.ConstantRef
@@ -2681,7 +2776,8 @@ private fun portableValueText(value: NexaPortableValue, stringOnly: Boolean): St
     NexaPortableValue.NullValue, is NexaPortableValue.BytesValue -> rejectTextType()
     // Composite state cannot be consumed by a scalar Text control; failing
     // here rejects the mount instead of silently dropping the value.
-    is NexaPortableValue.RecordValue,
+    is NexaPortableValue.OptionalValue, is NexaPortableValue.ObjectValue,
+    is NexaPortableValue.ClosureValue, is NexaPortableValue.RecordValue,
     is NexaPortableValue.EnumValue,
     is NexaPortableValue.ListValue -> rejectTextType()
 }
@@ -2841,9 +2937,13 @@ internal fun parseNexaPortableDeltaTemplates(
 private fun nxbConstantEquals(left: NxbConstant, right: NxbConstant): Boolean = when {
     left is NxbConstant.BytesValue && right is NxbConstant.BytesValue ->
         left.value.contentEquals(right.value)
+    left === right -> true
+    left is NxbConstant.OptionalValue && right is NxbConstant.OptionalValue ->
+        if (left.payload == null || right.payload == null) left.payload == right.payload
+        else nxbConstantEquals(left.payload, right.payload)
     left is NxbConstant.RecordValue && right is NxbConstant.RecordValue ->
         left.typeId == right.typeId && left.fields.size == right.fields.size &&
-            left.fields.zip(right.fields).all { (a, b) -> nxbConstantEquals(a, b) }
+            left.fields.indices.all { nxbConstantEquals(left.fields[it], right.fields[it]) }
     left is NxbConstant.EnumValue && right is NxbConstant.EnumValue ->
         left.typeId == right.typeId && left.variant == right.variant &&
             when {
@@ -2854,16 +2954,26 @@ private fun nxbConstantEquals(left: NxbConstant, right: NxbConstant): Boolean = 
             }
     left is NxbConstant.ListValue && right is NxbConstant.ListValue ->
         left.items.size == right.items.size &&
-            left.items.zip(right.items).all { (a, b) -> nxbConstantEquals(a, b) }
+            left.items.indices.all { nxbConstantEquals(left.items[it], right.items[it]) }
     else -> left == right
 }
 
-private fun portableValueEquals(left: NexaPortableValue, right: NexaPortableValue): Boolean = when {
+internal fun portableValueEquals(left: NexaPortableValue, right: NexaPortableValue): Boolean = when {
     left is NexaPortableValue.BytesValue && right is NexaPortableValue.BytesValue ->
         left.value.contentEquals(right.value)
+    left === right -> true
+    left is NexaPortableValue.OptionalValue && right is NexaPortableValue.OptionalValue ->
+        if (left.payload == null || right.payload == null) left.payload == right.payload
+        else portableValueEquals(left.payload, right.payload)
+    left is NexaPortableValue.ObjectValue && right is NexaPortableValue.ObjectValue ->
+        left.typeId == right.typeId && left.id == right.id && left.fields.size == right.fields.size &&
+            left.fields.indices.all { portableValueEquals(left.fields[it], right.fields[it]) }
+    left is NexaPortableValue.ClosureValue && right is NexaPortableValue.ClosureValue ->
+        left.function == right.function && left.captures.size == right.captures.size &&
+            left.captures.indices.all { portableValueEquals(left.captures[it], right.captures[it]) }
     left is NexaPortableValue.RecordValue && right is NexaPortableValue.RecordValue ->
         left.typeId == right.typeId && left.fields.size == right.fields.size &&
-            left.fields.zip(right.fields).all { (a, b) -> portableValueEquals(a, b) }
+            left.fields.indices.all { portableValueEquals(left.fields[it], right.fields[it]) }
     left is NexaPortableValue.EnumValue && right is NexaPortableValue.EnumValue ->
         left.typeId == right.typeId && left.variant == right.variant &&
             when {
@@ -2874,7 +2984,7 @@ private fun portableValueEquals(left: NexaPortableValue, right: NexaPortableValu
             }
     left is NexaPortableValue.ListValue && right is NexaPortableValue.ListValue ->
         left.items.size == right.items.size &&
-            left.items.zip(right.items).all { (a, b) -> portableValueEquals(a, b) }
+            left.items.indices.all { portableValueEquals(left.items[it], right.items[it]) }
     else -> left == right
 }
 
@@ -3004,8 +3114,9 @@ internal fun decodeNexaPortableProgramIncremental(
             for (template in decoded) {
                 if (cachedTemplatesById[template.id] != template) changed += template.id
             }
+            val decodedIds = decoded.mapTo(HashSet()) { it.id }
             for (id in cachedTemplatesById.keys) {
-                if (decoded.none { it.id == id }) changed += id
+                if (id !in decodedIds) changed += id
             }
             decoded to changed
         }
@@ -3097,6 +3208,7 @@ internal fun decodeNexaPortableProgramIncremental(
             val templateInitialBindings = mutableListOf<NexaPortableUpdate>()
             val templateStateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
             val screen = NexaPortableScreen(
+                onAppear = template.appearHook(),
                 id = template.id.toLong(),
                 title = manifest.appIdentity,
                 content = buildRenderTree(

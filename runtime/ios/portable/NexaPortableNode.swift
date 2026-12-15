@@ -46,7 +46,19 @@ indirect enum NexaPortableValueSource: Equatable {
     /// ABI 8 `when` selector: the evaluated selector's index into
     /// `cases` (or -1 for no match) selects the branch child.
     case choice(selector: NexaPortableValueSource, cases: [NexaPortableValueSource])
+    /// ABI 9 conditional (wire tag 9): a Bool condition selects the
+    /// then/else scalar value, re-evaluated on every render. Used as a
+    /// dynamic style-field value for computed colors.
+    case conditional(condition: NexaPortableValueSource, thenValue: NexaPortableValueSource, elseValue: NexaPortableValueSource)
 }
+
+/// Decoder-synthesized recognition field (never emitted by the
+/// compiler) marking a collection-row list (FastList `items:` /
+/// ForEach): its source is the collection extraction the row-action
+/// dispatcher reads the live row item from at tap time. Count-based
+/// lists never carry it, matching the compiler's zero hidden row
+/// parameters for count rows.
+let nexaPortableRowCollectionField: UInt8 = 230
 
 /// One ABI 8 dynamic style field: a `style_fields` code plus the value
 /// source the host substitutes into the style spec on every render.
@@ -57,6 +69,21 @@ indirect enum NexaPortableValueSource: Equatable {
 struct NexaPortableStyleFieldValue: Equatable {
     let field: UInt8
     let source: NexaPortableValueSource
+}
+
+/// Enclosing collection-row context for host dispatch (ABI 9
+/// row-argument channel): a Button action lowered inside a
+/// FastList `items:`/ForEach row declares hidden parameters
+/// `[item, index]`, and inside `sections:` rows `[item, index,
+/// section]` (compiler-verified convention). The node host carries
+/// this context into row templates and reads the item lazily from
+/// the live binding store at tap time, so the dispatched value is
+/// the row's current item after state updates/reorders. Count-based
+/// rows never set a context (their actions take no arguments).
+struct NexaPortableRowContext: Equatable {
+    let collection: NexaPortableExtractionSource
+    let rowIndex: Int
+    let sectionIndex: Int?
 }
 
 /// One evaluated argument of an interpolated localized text.
