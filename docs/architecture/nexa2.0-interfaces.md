@@ -61,7 +61,7 @@ so a Live session swap is confirmed and promoted instead of staying pending.
 ## Component contract
 
 `nexa_ir::ui_semantics::component_contract(NodeKind)` remains the single
-source of truth. No backend or DevRuntime may introduce a second built-in
+source of truth. No backend or portable dev host may introduce a second built-in
 component contract.
 
 Contract v2 includes the v1 node kind and render family, concrete Swift and
@@ -338,7 +338,7 @@ advertises `program_delta_v1` in `Hello.update_formats`, mounts NXPF baselines
 into a `NexaPortableRuntimeSession`, and applies NXPD deltas transactionally.
 A host may advertise `program_delta_v1` only after it can load `.nxb` and apply
 updates through the portable runtime. The server returns that selection in
-`Welcome.update_format`; one client connection must not mix Dev IR and portable
+`Welcome.update_format`; one client connection must not mix update formats or
 revisions. When the server does not select `program_delta_v1`, asks for a
 rebuild, or the NXPF baseline is rejected with no portable program mounted, the
 root keeps the last portable baseline/session and shows a visible diagnostic on
@@ -355,7 +355,7 @@ dispatch for row actions, plugin manifest-ABI/adapters/codecs/`ComponentRef`,
 screen returns, throwing plugin/async arms, `sortedBy`/`groupedBy`, optional
 indexing, standalone closures, classes, non-literal dynamic colors). `RequestFullModule` remains the resync request and
 returns the selected format's baseline. Development and OTA hosts share the
-same deployment floor and observation pipeline (§5.5 parity): iOS dev keeps the
+same deployment floor and observation pipeline on both platforms: iOS dev keeps the
 configured iOS 16 target and the Combine (`ObservableObject`) portable session
 used by OTA, with per-`StateIdentity` publication and no `AnyView` erasure.
 iOS dev builds link the prebuilt Rust `NexaRuntime.xcframework` without the OTA
@@ -383,13 +383,12 @@ The server installs a portable baseline with its declaration registry,
 validates registry references against the program, and retains both for
 candidate validation. It sends `NXPF` on typed initial connection and resync,
 and advances the retained baseline only after a delta applies and encodes
-successfully. A later Dev IR publication clears that target's portable
-baseline, so a typed client cannot attach to stale bytecode. The CLI watcher
-compiles and publishes typed baselines/deltas for clients that negotiate this
-format. Generated iOS and Android Dev hosts stage the portable dev roots
-(`NexaPortableDevRuntimeRoot`, `NexaPortableDevReceiver`/`DevConnection`)
-alongside the Dev IR root, and the generated dev entry selects the portable
-root by default (above). Applying one NXPD
+successfully. A newer portable publication replaces that target's baseline,
+so a typed client cannot attach to stale bytecode. The CLI watcher compiles
+and publishes typed baselines/deltas for clients that negotiate this format.
+Generated iOS and Android dev hosts stage the portable dev root
+(`NexaPortableDevRuntimeRoot`, `NexaPortableDevReceiver`/`DevConnection`); the
+generated dev entry selects it directly (above). Applying one NXPD
 frame is transactional: a candidate runtime is forked, its NXVS v2 snapshot is
 decoded and the native tree prepared off-screen, and the active handle, tree and
 state swap in one UI transaction. Any failure discards the candidate and keeps
@@ -453,15 +452,15 @@ nonzero revision. ABI 3 task calls expose bounded start, poll, resume, and cance
 operations; native work is dispatched by polling and is never called back from
 Rust.
 
-The Phase 0 executable experiment lives in [`phase0/ffi-batch/`](../../phase0/ffi-batch/).
-The runtime implementation is in `crates/nexa-runtime-ffi`; the Swift adapter
-and Android direct-buffer/JNI adapter validate typed batches and contain native
-boundary failures. The Rust boundary loads and verifies `.nxb` before
-activation, executes synchronous entries, and exposes ABI 3 task start, effect
-poll, resume, cancel, and pre-load grant registration. Swift and Android
-wrappers expose the typed grant and effect transport. Native capability
-dispatch from a product host, app lifecycle/task-launch integration, full
-template/state delivery, and device lifecycle tests remain.
+The runtime implementation is in `crates/nexa-runtime-ffi`; the
+[C header](../../crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h) is the
+shared contract. The Swift adapter and Android direct-buffer/JNI adapter
+validate typed batches and contain native boundary failures. The Rust boundary
+loads and verifies `.nxb` before activation, executes synchronous entries, and
+exposes task start, effect poll, resume, cancel, and pre-load grant
+registration. Generated hosts mount the full portable template/state delivery
+on both platforms; current device coverage is recorded in
+[`../status.md`](../status.md).
 
 ### Additive C ABI v1 native snapshot and candidate fork
 
@@ -705,14 +704,14 @@ duplicate-key-rejecting parsers (mirrored Rust/Swift/Kotlin) validated
 off-main at install/startup and exposed per selected artifact; a malformed
 candidate catalog rejects before activation and leaves the last-known-good
 set untouched.
-Legacy Dev IR remains the explicit fallback for programs outside the
-portable subset (named blockers after ABI 8: FastList sections native
-rendering, plugin manifest-ABI/adapters/generic codecs/`ComponentRef`,
-row-action captures, screen returns, throwing bodies,
-transforms/closures/`keys()`/`values()`, triples, optional indexing,
-classes, non-literal dynamic colors, async helper classification edges); every fallback carries a visible diagnostic — silent
-downgrade is a defect. Removal of the Dev IR runtimes is gated on each
-blocker disappearing from portable lowering. Static localized text resolves through the active artifact's
+Programs outside the portable subset fail closed with an explicit
+`UnsupportedPortableConstruct` diagnostic (construct path and reason) and
+keep the last portable baseline/session; there is no interpreter fallback.
+The named blockers were closed through ABI 10 (FastList sections, plugin
+adapters/manifest ABI/generic codecs/`ComponentRef`, row actions, screen
+returns, throwing bodies, transforms/closures, optional indexing, classes and
+dynamic colors), with remaining edges reported as diagnostics rather than
+silently downgraded. Static localized text resolves through the active artifact's
 strings catalog at render/eval time (`catalog[key] ?? compiledConstant` in
 `nexa-vm` and both native hosts; content-only deltas leave bytecode sections
 byte-identical), and theme tokens resolve through the same artifact-scoped

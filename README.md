@@ -20,7 +20,7 @@ Nexa eliminates the performance and architectural compromises of legacy cross-pl
 | **UI Rendering Engine** | JS Bridge / Fabric | Impeller (C++ Canvas) | Compose Multiplatform | **100% Native SwiftUI & Jetpack Compose** |
 | **Runtime Engine Footprint** | Bundled Hermes / V8 (~15 MB) | Bundled Flutter Engine (~10 MB) | Bundled JVM / Native Runtime | **Zero Overhead (Direct OS Frameworks)** |
 | **UI Type Erasure** | N/A (Dynamic JS) | Skia / Impeller Objects | Composable State Boxing | **Zero `AnyView` / Primitive Unboxed States** |
-| **Hot Reload & Dev DX** | Fast Refresh (JS only) | Hot Reload (Dart VM) | Experimental | **State-Preserving DevRuntime Hot Reload** |
+| **Hot Reload & Dev DX** | Fast Refresh (JS only) | Hot Reload (Dart VM) | Experimental | **State-Preserving Portable Hot Reload (<100 ms p95)** |
 | **Native Plugin Bridge** | JNI / TurboModules | MethodChannels / FFI | Expect/Actual / C-Interop | **Statically-Typed `.nxid` (Swift, Kotlin, C++20)** |
 | **Reactive Database** | Community Async Bridges | SQLite FFI Wrappers | SQLDelight / Room3 | **Optional SQLite plugin with typed `Signal<T>` queries** |
 
@@ -42,6 +42,28 @@ graph TD
     KotlinBackend --> AndroidBuild["Native Android App (Gradle / AGP)"]
     Syntax --> LSP["nexa-lsp (IDE Diagnostics & Autocomplete)"]
 ```
+
+---
+
+## Nexa 2.0 runtime
+
+Nexa keeps pure AOT as a first-class target and adds an opt-in portable engine
+shared by development and OTA updates:
+
+- **Native by default** — `.nx` compiles to SwiftUI/Compose with no interpreter,
+  reflection, or `AnyView` in hot paths.
+- **Fast hot reload** — dev hosts negotiate `program_delta_v1`, apply NXPD
+  deltas transactionally, and preserve per-identity state, scroll and focus.
+  The full-feature ABI 10 benchmark measures 50-sample save-to-frame p95 of
+  **88/93/81 ms** on iOS and **86 ms** on Android.
+- **Signed OTA updates** — NXOTA bundles, TUF metadata, a three-slot recovery
+  ledger, NXRS resources, and Live activation with NXAH state handoff, schema
+  reconciliation, seeded first render, deferral and rollback.
+- **One semantic contract** — the Rust compiler, SwiftUI and Compose backends,
+  and the portable VM share the same typed IR and component catalog.
+
+See [`docs/architecture.md`](docs/architecture.md) for the design and
+[`docs/status.md`](docs/status.md) for the roadmap.
 
 ---
 
@@ -70,9 +92,10 @@ nexa dev
 |---|---|---|
 | **Create Project** | `nexa create <name>` | Scaffolds a production-ready `.nx` app with Android & iOS templates. |
 | **Type Check** | `nexa check` | Blazing-fast whole-project verification without launching native compilers. |
-| **Live Development** | `nexa dev [--ios \| --android]` | Boots simulator/emulator with live DevRuntime hot reload. |
+| **Live Development** | `nexa dev [--ios \| --android]` | Boots simulator/emulator with live portable hot reload. |
 | **Run Tests** | `nexa test [--unit-only]` | Executes all in-language `.nx` `test` blocks and native test runners. |
-| **Release Build** | `nexa build --release` | Emits signed Android AABs and iOS production IPA archives. |
+| **Release Build** | `nexa release [--ios \| --android]` | Emits signed Android AABs and iOS production IPA archives. |
+| **OTA Updates** | `nexa ota build\|verify\|publish\|rollback` | Builds signed portable update bundles, verifies TUF metadata, and manages local channels. |
 | **Update CLI** | `nexa update` | Installs the latest CLI as the user-wide default without changing app pins. |
 | **Upgrade App** | `nexa upgrade [VERSION]` | Checks a candidate toolchain, then updates only this app's version pin. |
 | **Health Check** | `nexa doctor` | Checks native toolchains, Android SDK, and configured plugin dependencies without fetching packages. |
@@ -190,4 +213,4 @@ Nexa maintains a first-party native plugin ecosystem under [`plugins/`](https://
 
 ## License
 
-Nexa is open-source software licensed under the **Mozilla Public License 2.0 (MPL-2.0)**. See [LICENSE](LICENSE) for details.
+Nexa is open-source software licensed under the **Mozilla Public License 2.0 (MPL-2.0)**. The Rust framework spans all 20 crates in this workspace. See [LICENSE](LICENSE) for details.

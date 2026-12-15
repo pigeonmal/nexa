@@ -6,7 +6,7 @@ cd "$repo_root"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}"
 
-python3 "$repo_root/scripts/cargo-safe.py" test -p nexa-compiler --test navigation_semantics --test action_parity_gate
+python3 "$repo_root/scripts/cargo-safe.py" test -p nexa-compiler --test navigation_semantics
 python3 "$repo_root/scripts/cargo-safe.py" test -p nexa-backend-kotlin renders_bounded_pop_and_graph_safe_root_reset_commands
 python3 "$repo_root/scripts/cargo-safe.py" test -p nexa-cli --lib dev_android_projects_ship_runtime_logic_with_its_jvm_tests
 

@@ -1,9 +1,9 @@
 # Animation Semantics
 
 > [!NOTE]
-> **Scope:** native state, layout, and conditional-view motion | **Targets:** SwiftUI and Jetpack Compose | **Execution:** AOT and DevRuntime
+> **Scope:** native state, layout, and conditional-view motion | **Targets:** SwiftUI and Jetpack Compose | **Execution:** AOT and the portable dev host
 
-Typed animation values map to native SwiftUI and Compose APIs in AOT and DevRuntime. Springs suit interactive motion; tweens specify duration and easing.
+Typed animation values map to native SwiftUI and Compose APIs in AOT and the portable dev host. Springs suit interactive motion; tweens specify duration and easing.
 
 State-driven motion uses `withAnimation` around the state write:
 
@@ -44,7 +44,7 @@ withAnimation(Tween(
 }
 ```
 
-`CubicBezier(x1, y1, x2, y2)` is also accepted positionally. Nexa keeps the same control points and delay in SwiftUI and Compose, so AOT and DevRuntime use the same curve.
+`CubicBezier(x1, y1, x2, y2)` is also accepted positionally. Nexa keeps the same control points and delay in SwiftUI and Compose, so AOT and the portable dev host use the same curve.
 
 Standalone easing presets can be used in the same places as springs and tweens:
 
@@ -111,7 +111,7 @@ app FollowArtistButton {
 ```
 
 SwiftUI applies `scaleEffect`; Compose reads the animated value inside a graphics
-layer. DevRuntime uses the same state animation specification and transform.
+layer. The portable dev host uses the same state animation specification and transform.
 Keep the transform on the small icon view so its layout and hit target do not
 change during the pulse.
 
@@ -229,7 +229,7 @@ One source is mounted even while two visual instances are drawn, so component st
 | iOS | SwiftUI `withAnimation` and `Animation` | Native segmented `Picker`; optional `animation:` parameter sets its value animation |
 | Android | Compose animation state and `AnimationSpec` | The selection indicator uses `MotionScheme.expressive().defaultSpatialSpec()` by default; optional `animation:` supplies a shared spring, tween, delay, or custom cubic Bézier curve |
 
-Generated apps animate with SwiftUI and Compose directly. There is no JavaScript animation loop or per-frame Nexa interpreter work. Android's segmented indicator reads its animated offset during layout, so changing the selection does not rebuild the control's text every frame. Conditional `fadeSlide` uses SwiftUI transitions and Compose `AnimatedContent` enter/exit transitions; DevRuntime uses the matching native primitives.
+Generated apps animate with SwiftUI and Compose directly. There is no JavaScript animation loop or per-frame Nexa interpreter work. Android's segmented indicator reads its animated offset during layout, so changing the selection does not rebuild the control's text every frame. Conditional `fadeSlide` uses SwiftUI transitions and Compose `AnimatedContent` enter/exit transitions; the portable dev host uses the matching native primitives.
 
 Animated transforms on Compose `Row`, `Column`, `Stack`, and `Text` are read inside `graphicsLayer` update blocks. Per-frame scale and rotation changes update the native layer without invalidating the composable tree. Keep animated transform state on the smallest view that needs it.
 

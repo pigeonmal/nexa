@@ -32,7 +32,7 @@ then compare the matching SwiftUI output and report what was verified.
    and SDK versions. Treat the vendored source snapshots as explanatory evidence, not as the
    project's dependency versions; verify newer or version-sensitive API claims against the active
    build and corresponding official source.
-3. Distinguish release AOT output from debug-only `NexaDevRuntime` behavior. Do not claim runtime
+3. Distinguish release AOT output from debug-only portable dev host behavior. Do not claim runtime
    behavior from generated source alone.
 4. For every shared UI change, trace the same `.nx`/IR behavior through SwiftUI and compare the
    rendered layout, interaction, sizing, spacing, and colors. Treat platform-only behavior as an

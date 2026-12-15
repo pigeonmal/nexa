@@ -1,14 +1,29 @@
-# AOT Architecture and Performance
+# Architecture and performance
 
-Pipeline: `.nx` → parser/AST → semantic compiler → typed IR → SwiftUI or Compose source. DevRuntime interprets typed IR in debug builds only; releases remain AOT. See `crates/` for implementation and measure generated builds before drawing performance conclusions.
+Pipeline: `.nx` → parser/AST → semantic compiler → typed IR → SwiftUI or
+Compose source (pure AOT), or typed bytecode executed by the portable
+verifier/VM on both hosts. Development and OTA share that portable engine;
+pure AOT releases contain no VM, dev or update artifacts. See `crates/` for
+implementation and
+[`architecture/nexa2.0-interfaces.md`](architecture/nexa2.0-interfaces.md)
+for the wire contracts.
 
 ## Hot reload
 
 The CLI notification coordinator in `commands/dev_watch.rs` owns the 40 ms save window and native host rebuilds. The warm compiler uses notifications to invalidate cached files under the watched project root. Other callers and source files outside that root use filesystem metadata. Development hosts without native widgets or background handlers omit the duplicate generated app body.
 
-The authenticated WebSocket carries MessagePack program snapshots and deltas. Program frame tags are defined by `nexa-dev-protocol` and inserted into both native decoders by the CLI. Deltas carry base and next revisions and paths as field and index segments. Control messages and diagnostics use JSON. The server retains the last compiled typed program and resends it after a reconnect or rejected delta.
+The authenticated WebSocket carries JSON control messages and binary
+portable frames: NXPF baselines, NXPD deltas, and JSON diagnostics. A delta
+names its base and next revisions and patches templates, the constant pool and
+functions incrementally. The server retains the last compiled program and
+resends the baseline after a reconnect or rejected delta.
 
-Run `bash tests/hot-reload-large-latency.sh <nexa> <ios|android|all> <new-project-dir>` to measure the visible text, component argument, and function edits on a large project. The default p95 gate includes the save window and waits for the runtime's frame signal. Benchmark results are written to the fixture's `latency-*.json` files.
+Run `bash tests/hot-reload-large-latency.sh <nexa> <ios|android|all> <new-project-dir>`
+for the large project, or
+`bash tests/hot-reload-portable-full-feature-latency.sh <nexa> <ios|android> <new-project-dir>`
+for the full-feature ABI 10 project. Both include the save window and wait for
+the runtime's presented-frame signal; results are written to the fixture's
+`latency-*.json` files.
 
 ## Editor service
 
@@ -99,20 +114,58 @@ graph TD
 3. **Typed Intermediate Representation (`nexa-ir`)**:
    - Platform-independent representation of layout trees, reactive states, and business logic.
    - Strictly typed: primitives (`Int`, `Double`, `Bool`, `String`), enums, structs, collections, and generic containers (`Result<T, E>`).
-   - Folds style expressions for layouts, scroll views, and text through the same pass for AOT and DevRuntime. Swift skips native modifiers for unit scale and zero offset, rotation, and blur, and skips the compositing wrapper for constant full opacity. Compose keeps the authored layer boundaries for redraw isolation.
+   - Folds style expressions for layouts, scroll views, and text through the same pass for AOT and the portable host. Swift skips native modifiers for unit scale and zero offset, rotation, and blur, and skips the compositing wrapper for constant full opacity. Compose keeps the authored layer boundaries for redraw isolation.
    - Retains dynamic effects, explicit arrangement, and marquee ownership. Both backends consume the simplified tree and keep nonidentity styles on their existing native paths.
-   - Marks pure Shape dimension reads for native measurement. Compose resolves those reads in layout, and AOT and DevRuntime share the same measured primitive for explicit shape animations. Dimensions that evaluate calls retain their authored evaluation order.
+   - Marks pure Shape dimension reads for native measurement. Compose resolves those reads in layout, and AOT and the portable host share the same measured primitive for explicit shape animations. Dimensions that evaluate calls retain their authored evaluation order.
    - iOS Masonry stores estimated card runs and measured overrides, then creates UIKit layout attributes on demand. AOT emits the masonry layout only when the app reaches that axis.
 4. **Native Code Emission (`nexa-backend-swift` & `nexa-backend-kotlin`)**:
    - Emits native Swift (SwiftUI) and Kotlin (Jetpack Compose) source.
    - Enforces zero type erasure and unboxed reactive state containers.
-   - iOS AOT and DevRuntime share an in-flight image loader. Overlapping views of the same URL share one read and reuse a decode that meets their resolution. Height-constrained fit images use the display scale and oriented metadata to size the decode.
+   - iOS AOT and the portable host share an in-flight image loader. Overlapping views of the same URL share one read and reuse a decode that meets their resolution. Height-constrained fit images use the display scale and oriented metadata to size the decode.
    - The iOS loader bounds simultaneous local file reads and decodes. It drops queued requests when their last view leaves and releases active slots after native work exits. AOT emits the loader only for file or remote images.
-   - Android AOT binds staged image assets and remote placeholders to drawable resource IDs during generation. DevRuntime and names supplied by native resources use the same Compose painter through name lookup.
-   - Android FastList observes end visibility until delivery for the current item count. DevRuntime mounts position and end observers only for configured behavior. Both paths use the same typed viewport checks.
-   - Android DevRuntime keys native conditional content by the selected branch. Distinct branches own separate native state, and edits within a branch retain its identity.
+   - Android AOT binds staged image assets and remote placeholders to drawable resource IDs during generation. The portable host and names supplied by native resources use the same Compose painter through name lookup.
+   - Android FastList observes end visibility until delivery for the current item count. The portable host mounts position and end observers only for configured behavior. Both paths use the same typed viewport checks.
+   - The Android portable host keys native conditional content by the selected branch. Distinct branches own separate native state, and edits within a branch retain its identity.
 
 ---
+
+## Portable execution and OTA
+
+Two execution strategies share one typed IR and one semantic architecture:
+
+| Strategy | Input | Runtime | Shipped artifacts |
+|---|---|---|---|
+| Pure AOT | SwiftUI / Compose source | OS frameworks only | No VM, dev or update code |
+| Portable (Dev, OTA) | `.nxb` typed bytecode | `nexa-vm` through `nexa-runtime-ffi` | Verified program + native host |
+
+- `.nxb` v1 is the portable program: typed bytecode, render templates, state
+  schema, constants and resource descriptors. The Rust verifier is
+  authoritative; the Swift and Kotlin hosts decode only what they render.
+- Development hosts negotiate `program_delta_v1` and receive an NXPF baseline
+  followed by NXPD deltas. Each delta is forked, verified and swapped in one
+  transaction; a failed mount keeps the last good generation and state.
+- OTA bundles (`NXOTA`) carry the program, resources and an Ed25519-signed
+  manifest with host compatibility, release sequence, capabilities and
+  activation policy. TUF metadata is verified before staging, and
+  `InstallStore` keeps exactly three durable positions: baseline,
+  last-known-good and candidate.
+- Live activation exports NXAH v1 state from the mounted AOT baseline,
+  reconciles it against the candidate schema by full `StateIdentity` + type
+  fingerprint, seeds the candidate VM before its first render (NXVS), and
+  commits through the recovery ledger. Incompatible state, navigation,
+  storage or in-flight work defers to the next launch; an unconfirmed health
+  attempt rolls back.
+- Static resources travel as NXRS frames: PNG/JPEG/WebP images plus
+  strings/theme catalogs. The runtime resolves only descriptors of the
+  selected artifact.
+- The portable ABI is currently 10: class descriptors, optional/object/closure
+  constants, sorted/grouped collections, screen return channels and plugin
+  adapter registries. The AOT semantic contract remains v1.
+
+The shared C ABI is defined in
+[`crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h`](../crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h).
+The iOS host lives under `runtime/ios/` and the Android host under
+`runtime/android/portable/`.
 
 ## 3. Core Architectural Invariants
 

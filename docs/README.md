@@ -19,6 +19,7 @@ Agent goals: enhance/fix Nexa, create `.nx` apps, and create native plugins. Loa
 | Widgets | [`widgets.md`](widgets.md) |
 | Cross-platform component parity | [`../PARITY.md`](../PARITY.md), `tests/fixtures/component-parity-status.json`, `examples/component-parity/`, `runtime/` |
 | Releases | [`release-checklist.md`](release-checklist.md), `scripts/version.py` |
-| Historical evidence | [`audits/`](audits/); verify findings against current source/tests |
+| Roadmap and measured gates | [`status.md`](status.md) |
+| Portable runtime, ABI and OTA wire contracts | [`architecture/nexa2.0-interfaces.md`](architecture/nexa2.0-interfaces.md) |
 
-Generated references are read-only: regenerate them from their declared source and gates in [`../AGENTS.md`](../AGENTS.md) §5.1.
+Generated references are read-only: regenerate them from their declared source and gates in the generated-documentation section of [`../AGENTS.md`](../AGENTS.md).

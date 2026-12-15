@@ -11,7 +11,7 @@ Find real costs with evidence. Do not report a speedup that was never measured.
 
 | Invariant | Why |
 |---|---|
-| No `AnyView` in Swift release view trees or virtualized list cells | Type erasure forces a heap allocation per layout pass. Specialize with generic parameters: the generated runtime declares `NexaFastList<RowContent: View, HeaderContent: View>` and `NexaFastSectionedList<RowContent: View, HeaderContent: View>`, with defaulted parameters where a slot is unused (`NexaFastList<_, EmptyView>`). Its use inside debug DevRuntime is a separate concern. |
+| No `AnyView` in Swift release view trees or virtualized list cells | Type erasure forces a heap allocation per layout pass. Specialize with generic parameters: the generated runtime declares `NexaFastList<RowContent: View, HeaderContent: View>` and `NexaFastSectionedList<RowContent: View, HeaderContent: View>`, with defaulted parameters where a slot is unused (`NexaFastList<_, EmptyView>`). Its use inside debug portable dev host is a separate concern. |
 | No boxed primitive state in Kotlin | `mutableStateOf(0.0)` allocates `MutableState<java.lang.Double>` and boxes on every mutation. Use `mutableIntStateOf`, `mutableLongStateOf`, `mutableDoubleStateOf`. |
 | No reflection, string member lookup, or untyped containers | These defeat AOT entirely. |
 | `FastList` work proportional to visible rows | Eagerly materializing the full collection or rebuilding on every scroll frame is the defect. |
@@ -34,19 +34,19 @@ finding, state which of these three produced it.
 
 1. **Locate the output.** `nexa audit App.nx --target ios|android` for capability reachability, or
    read the generated units under the build directory. Separate release AOT output from
-   `NexaDevRuntime` — the latter is debug-only and its interpreter infrastructure is not release
-   overhead.
+   the portable dev host, which is debug-only and whose execution infrastructure is not
+   release overhead.
 2. **Find the hot path.** Name the specific construct: which `.nx` source, which generated
    function, which Compose recomposition scope.
 3. **Measure it.** iOS: Instruments *Allocations* and *Time Profiler* while scrolling.
    Android: Android Studio *Memory Profiler* and *Layout Inspector* for recomposition counts.
 4. **Fix and re-measure.** A fix without a second measurement is a proposal, not a result.
 
-### AOT, DevRuntime, and hot-reload measurements
+### AOT, portable dev host, and hot-reload measurements
 
-- AOT and DevRuntime may share a native primitive without making Release interpret IR. Verify the
+- AOT and the portable dev host may share a native primitive without making Release execute bytecode. Verify the
   generated Release source uses direct SwiftUI/Compose calls, inspect the optimized artifact for
-  DevRuntime/interpreter code, and measure the Release build. Do not estimate shipped overhead from
+  portable dev host code, and measure the Release build. Do not estimate shipped overhead from
   the size of the shared source file: Swift dead stripping and Android R8/resource shrinking can
   remove unused helpers, so inspect each platform's actual Release settings and output.
 - For reload latency, use a real source edit on a running simulator/emulator and verify the changed
@@ -55,7 +55,7 @@ finding, state which of these three produced it.
   [`tests/hot-reload-latency.sh`](../../../tests/hot-reload-latency.sh). Recent fixture runs applied
   edits in about 95–105 ms with native patch application around 1 ms; treat that as an observed
   baseline, not a platform-independent guarantee.
-- Compare AOT and DevRuntime screenshots and accessibility trees on the same platform using
+- Compare AOT and portable dev host screenshots and accessibility trees on the same platform using
   [`tests/hot-reload-aot-parity.sh`](../../../tests/hot-reload-aot-parity.sh). Include interaction
   flows; screenshot similarity alone misses wrong actions, accessibility semantics, and frames.
 

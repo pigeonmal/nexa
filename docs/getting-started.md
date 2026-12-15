@@ -181,7 +181,7 @@ nexa dev --android
 
 `nexa check --json` writes one JSON report to stdout. It contains `formatVersion`, `ok`, `platform`, `diagnostics`, and `error`; each diagnostic has `severity`, `code`, `file`, `span`, and `message`. Compiler diagnostics include source locations, warnings include their stable code, and fields unavailable for a configuration error are `null`. The command exit status still indicates success or failure. Use `nexa audit` separately because `--audit` cannot be combined with `--json`.
 
-### Interactive DevRuntime Shortcuts
+### Interactive Portable Dev Host Shortcuts
 
 While `nexa dev` is running in your terminal:
 

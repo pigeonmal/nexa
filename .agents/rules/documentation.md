@@ -19,9 +19,9 @@ Any value that a machine can produce must be produced by a machine, and a test m
 - When you catch a hand-maintained table of machine facts, that is a bug report, not a proofreading
   task. Fix the generator, not the table.
 
-The existing gated tables are listed in `AGENTS.md` §5.1.
+The existing gated tables are listed in the generated-documentation section of `AGENTS.md`.
 
-## The 5 Laws of Nexa Documentation
+## The Nexa Documentation Laws
 
 ### 1. Scannability First (No Walls of Text)
 - Any prose paragraph longer than 3–4 lines must be refactored into:

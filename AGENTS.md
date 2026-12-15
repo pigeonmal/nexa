@@ -2,7 +2,7 @@
 
 > **Scope:** Repository-wide guidance · Rust workspace · Nexa
 
-Agent goals: enhance or fix Nexa, create `.nx` apps, and create native plugins. Nexa compiles declarative apps ahead of time into native SwiftUI and Jetpack Compose; generated apps stay statically typed and free of a bundled interpreter, while plugins use typed `.nxid` contracts.
+Agent goals: enhance or fix Nexa, create `.nx` apps, and create native plugins. Nexa compiles declarative apps ahead of time into native SwiftUI and Jetpack Compose. Pure AOT builds stay statically typed and free of a bundled interpreter; OTA-enabled hosts embed the shared portable runtime (the same engine used by development), and plugins use typed `.nxid` contracts.
 
 ## Workspace
 
@@ -11,19 +11,24 @@ Agent goals: enhance or fix Nexa, create `.nx` apps, and create native plugins. 
 | `nexa-syntax` | Lexer, parser, AST, language catalog |
 | `nexa-diagnostics` | Source spans and diagnostics |
 | `nexa-ir` | Typed, platform-neutral IR and shared UI semantics |
-| `nexa-compiler` | Semantic analysis, validation, optimization |
-| `nexa-plugin-idl` / `nexa-codegen` | Plugin contracts and native bindings |
+| `nexa-compiler` | Semantic analysis, validation, optimization, portable lowering |
+| `nexa-bytecode` / `nexa-program` / `nexa-vm` | Portable instruction set, `.nxb` program format, verifier and VM |
+| `nexa-runtime-ffi` | Shared C ABI consumed by Swift and Kotlin hosts |
+| `nexa-updates` | Signed OTA bundles, TUF, `InstallStore`, recovery ledger |
+| `nexa-dev-protocol` / `nexa-dev-server` | Hot-reload wire frames and development server |
+| `nexa-plugin-idl` / `nexa-codegen` / `nexa-plugin-compiler-api` | Plugin contracts and native bindings |
 | `nexa-backend-swift` / `nexa-backend-kotlin` | SwiftUI / Compose generation |
+| `nexa-icon-font` | Icon font generation |
 | `nexa-lsp` / `nexa-cli` | Editor support / command line |
 | `nexa-testkit` | Test-only shared helpers; no runtime dependencies |
 
-Dependency flow: syntax → compiler → IR → both backends → CLI; plugin IDL → codegen → both backends; syntax/compiler → LSP. `nexa-testkit` is a dev-dependency. `plugins/` is a submodule for [`nexa-plugins`](https://github.com/pigeonmal/nexa-plugins); clone with `--recurse-submodules` and do not commit submodule changes here. Plugin scaffolding and checks belong in that repository.
+Dependency flow: syntax → compiler → IR → both backends → CLI; IR → portable lowering → program/bytecode → VM/FFI; plugin IDL → codegen → both backends; updates → runtime FFI; dev-protocol → dev-server → CLI; syntax/compiler → LSP. `nexa-testkit` is a dev-dependency. `plugins/` is a submodule for [`nexa-plugins`](https://github.com/pigeonmal/nexa-plugins); clone with `--recurse-submodules` and do not commit submodule changes here. Plugin scaffolding and checks belong in that repository.
 
-### Dev hot reload
+### Runtime and hot reload
 
-- DevRuntime is debug-only; releases remain AOT-generated native code. Route built-ins through the same native primitives in AOT and DevRuntime, preserving compatible app state across ordinary updates.
+- Development and OTA share the portable runtime (`nexa-vm` through `nexa-runtime-ffi`); pure AOT releases contain no VM, dev or update artifacts. Route built-ins through the same native primitives in AOT and the portable host, preserving compatible app state across ordinary updates.
 - Watch with native filesystem notifications; coalesce saves for 40 ms. Do not poll or fingerprint the project tree.
-- Dev IR revisions are patch sequence tokens; keep state/node identities separate. Do not hash source or plugin trees for revisions.
+- Portable program revisions are patch sequence tokens; keep state and node identities separate. Do not hash source or plugin trees for revisions.
 - Resolve plugin roots at startup and reuse them until a host rebuild. Config, lockfile, plugin, native asset, and background-task changes require rebuilding the host.
 
 ## Coding invariants
@@ -32,8 +37,8 @@ Dependency flow: syntax → compiler → IR → both backends → CLI; plugin ID
 - Return structured `Result` errors on user compilation paths; propagate with `?` and never `unwrap()` there.
 - Avoid generated UI type erasure: no `AnyView` in hot paths or virtualized Swift lists; use specialized generic views. Use Kotlin primitive state APIs (`mutableIntStateOf`, `mutableLongStateOf`, `mutableDoubleStateOf`) instead of boxed state.
 - Use one canonical spelling and form for each language feature. App, screen, and component declarations own state, lifecycle hooks, and rendered nodes. Hooks use lower camel case (`onAppear`, `onDisappear`, `onFocus`, `onBlur`, `onActive`, `onInactive`, `onBackground`). Update parser, formatter, editor tooling, tests, examples, and docs together; reject old syntax with a diagnostic pointing to the canonical form.
-- Keep component APIs small and typed, with native defaults. Route shared parameters through IR, both AOT backends, and both DevRuntimes; cover defaults and custom values on both platforms.
-- For a cross-platform UI mismatch, establish which behavior is intended and identify the first divergent layer before editing. Preserve the platform that matches the request, change the faulty path, and verify the same inputs and defaults across AOT and DevRuntime.
+- Keep component APIs small and typed, with native defaults. Route shared parameters through IR, both AOT backends, and both portable hosts; cover defaults and custom values on both platforms.
+- For a cross-platform UI mismatch, establish which behavior is intended and identify the first divergent layer before editing. Preserve the platform that matches the request, change the faulty path, and verify the same inputs and defaults across AOT and the portable host.
 - For UI changes that affect appearance or interaction, use the relevant Argent skills when devices are available; exercise both platforms and compare the same screen state. Otherwise, compile both targets and note which device checks could not be run.
 - Keep scaffolding deterministic and idempotent. Preserve explicit error handling and zero-cost native plugin ownership/buffer contracts.
 
@@ -59,11 +64,14 @@ Choose the smallest check that covers the change. Route Cargo commands through `
 
 | Change | Check |
 |---|---|
-| Docs or Git only | Review the diff. |
+| Docs or Git only | Review the diff; `make docs` when generated references may move. |
 | Focused code | `python3 scripts/cargo-safe.py check -p <crate>`; run a focused `test` when behavior needs coverage. |
-| Shared Rust change | `python3 scripts/test-workspace-parallel.py --tier fast` |
-| Full verification | `python3 scripts/test-workspace-parallel.py --tier full` |
-| Release | Workspace `check`, `clippy`, full tests, and the [release gates](docs/release-checklist.md). |
+| Shared Rust change | `make test-fast` (`python3 scripts/test-workspace-parallel.py --tier fast`) |
+| Full verification | `make test-full` (`python3 scripts/test-workspace-parallel.py --tier full`) |
+| Native hosts | `make ios` (`check-ios-portable`, `check-ios-updates`) and `make android` (host JVM gate); use Argent skills when devices are available. |
+| Release | `make verify`, then the [release gates](docs/release-checklist.md). |
+
+`make verify` runs `fmt`, workspace `clippy`, the generated-documentation gate and the fast test tier. `make check`, `make docs`, `make test-full`, `make ios` and `make android` are the remaining canonical entry points.
 
 Use one persistent `target/` directory per checkout; do not make per-run targets or overlapping builds. Dev and test profiles disable debug symbols and incremental compilation. The Cargo wrapper checks target size before and after builds, cleans above 10 GiB, and blocks if cleanup fails or usage remains above 20 GiB. Run `python3 scripts/cargo-safe.py status` to see current usage.
 
@@ -87,6 +95,6 @@ Never derive temporary names from a clock: timestamp collisions plus `create_dir
 
 - The root `README.md` is the human-facing project overview. The VS Code extension README is also human-facing because it documents an editor product; other first-party docs are agent context. Optimize agent references for retrieval and implementation: concise facts, invariants, source-of-truth links, and relevant gates.
 - Remove marketing, beginner walkthroughs, repeated introductions/quick starts, and tables duplicated by generated references. Include code only when it clarifies syntax or behavior.
-- Preserve exact API, grammar, defaults, and constraints when agents need them; generate code-owned catalogs and follow §5.1. Keep useful native mapping, threading, ownership, and performance facts.
+- Preserve exact API, grammar, defaults, and constraints when agents need them; generate code-owned catalogs and follow the generated-documentation rules above. Keep useful native mapping, threading, ownership, and performance facts.
 - Dated audits and proposals are historical evidence, not current requirements; verify findings against current source and tests.
 - Before deleting a doc, check references and move unique, current information to its canonical home. Leave submodules and third-party notices unchanged.

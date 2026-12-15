@@ -172,13 +172,13 @@ or runtime alias lookup is involved.
 `nexa dev` watches SVG files, paired font sidecars, and their TTF or OTF files.
 An edit regenerates SVG fonts when needed and sends the icon font bytes with the
 typed module update. iOS registers these fonts with CoreText; Android loads them
-from the app cache into Compose. Icon asset edits do not rebuild the DevRuntime
+from the app cache into Compose. Icon asset edits do not rebuild the portable dev host
 host, and ordinary module updates keep compatible app state.
 
 `nexa release` and native `nexa test` stage subsets of icon fonts based on the
 glyphs used by each target. They omit unused icon fonts and keep full faces
 used by text, fonts that disallow subsetting, and fonts whose glyph data cannot
-be preserved in a smaller file. DevRuntime keeps the full sets for hot reload.
+be preserved in a smaller file. The portable dev host keeps the full sets for hot reload.
 
 Release output stays ahead-of-time: SwiftUI renders symbols and font glyphs
 with native `Image` and `Text`; Compose renders them with Material `Icon` and

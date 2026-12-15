@@ -1,6 +1,6 @@
 [package]
 name = "nexa-vm"
-version = "0.3.2"
+version.workspace = true
 edition = "2024"
 license = "MPL-2.0"
 

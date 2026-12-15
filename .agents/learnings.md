@@ -88,6 +88,6 @@ whether a machine can be the source of it.
 
 A reported mismatch does not identify which platform is wrong or which layer owns the defect. Confirm
 the intended behavior from the user's request and a matched pair of platform captures, then trace the
-first divergence through the component defaults, native backends, and DevRuntimes. Keep the matching
+first divergence through the component defaults, native backends, and portable hosts. Keep the matching
 behavior intact and correct the path that diverges; validate both platforms and runtime modes with the
 same inputs before declaring parity.

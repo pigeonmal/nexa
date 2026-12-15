@@ -31,7 +31,7 @@ then compare the matching Compose output and report what was verified.
 2. Inspect the active Xcode/Swift toolchain, deployment target, and build settings before applying
    version-specific advice. Upstream references may describe newer Swift or iOS releases; use an
    API only when the configured SDK and target support it.
-3. Distinguish release AOT output from debug-only `NexaDevRuntime` behavior. Do not claim runtime
+3. Distinguish release AOT output from debug-only portable dev host behavior. Do not claim runtime
    behavior from generated source alone.
 4. For every shared UI change, trace the same `.nx`/IR behavior through Compose and compare the
    rendered layout, interaction, sizing, spacing, and colors. Treat platform-only behavior as an

@@ -99,7 +99,7 @@ jobs:
       - name: Check generated documentation
         env:
           CARGO_TARGET_DIR: /tmp/nexa-verification-target
-        run: python3 scripts/cargo-safe.py test --locked -p nexa-cli -p nexa-ir --test cache_audit --test plugin_reference --test project_config_reference --test language_reference --test system_icon_docs
+        run: python3 scripts/cargo-safe.py test --locked -p nexa-cli -p nexa-ir --test dependency_cache --test plugin_reference --test project_config_reference --test language_reference --test system_icon_docs
 
   rust:
     name: Rust check and tests
