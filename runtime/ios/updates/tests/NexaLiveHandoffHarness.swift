@@ -62,7 +62,8 @@ enum NexaLiveHandoffHarness {
         }
 
         try checkArbitration()
-        print("Nexa iOS LiveHandoff: NXAH golden encode, canonical ordering, fail-closed validation, and deferral arbitration passed")
+        try checkNavigationMapping()
+        print("Nexa iOS LiveHandoff: NXAH golden encode, canonical ordering, fail-closed validation, deferral arbitration, and navigation mapping passed")
     }
 
     private static func goldenInput() -> NexaAotStateHandoffInput {
@@ -134,6 +135,43 @@ enum NexaLiveHandoffHarness {
         try check(reason(all) == .incompatibleState, "state schema wins next")
         all.stateSchemaIncompatible = false
         try check(reason(all) == .unsafePersistentMigration, "persistent migration last")
+    }
+
+    /// NXAH navigationPath (DeclarationIds) -> candidate screen stack.
+    /// Home (root, template 10) links to Details (template 20); Other
+    /// (template 30) is a candidate screen with no parent edge to it.
+    private static func checkNavigationMapping() throws {
+        let registry: [UInt32: UInt32] = [7: 10, 8: 20, 9: 30]
+        let screens: [UInt64: [UInt64]] = [10: [20], 20: [], 30: []]
+        func map(_ path: [UInt32]) -> NexaLiveNavigationMappingResult {
+            NexaLiveNavigationMapping.map(
+                navigationPath: path, declarationRegistry: registry,
+                initialScreen: 10, screens: screens)
+        }
+        try check(map([]) == .applied([]), "empty path is root only")
+        try check(map([7]) == .applied([]), "root-only path pushes nothing")
+        try check(map([7, 8]) == .applied([20]), "Home->Details applies Details above root")
+        try check(
+            map([7, 8, 99]) == .incompatible(.missingDeclaration(99)),
+            "unknown DeclarationId (removed/renamed screen) is incompatible")
+        var wrongRegistry = registry
+        wrongRegistry[8] = 99
+        try check(
+            NexaLiveNavigationMapping.map(
+                navigationPath: [7, 8], declarationRegistry: wrongRegistry,
+                initialScreen: 10, screens: screens)
+                == .incompatible(.missingScreen(99)),
+            "route mapped to a non-screen template is incompatible")
+        try check(
+            map([8]) == .incompatible(.rootMismatch(expected: 10, actual: 20)),
+            "first route must be the candidate root")
+        try check(
+            map([7, 9]) == .incompatible(.brokenParentChain(from: 10, to: 30)),
+            "route without a parent navigate edge breaks the parent chain")
+
+        // The app-program convenience (edge extraction from navigate
+        // nodes) is MainActor-isolated and exercised end-to-end by the
+        // pony-effect Live harness through mountLiveCandidate.
     }
 
     private static func expectPreflightError(

@@ -1,7 +1,9 @@
 package dev.nexa.runtime.portable
 
+import java.nio.ByteBuffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -121,6 +123,134 @@ class NexaLiveHandoffTest {
         assertEquals(
             NexaPortableLiveDeferReason.PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE,
             reason(all),
+        )
+    }
+
+    @Test
+    fun navigationMappingAppliesValidatedStackAboveRoot() {
+        // Home (root, template 10) links to Details (20); Other (30) has
+        // no parent edge to it.
+        val registry = mapOf(7u to 10u, 8u to 20u, 9u to 30u)
+        val screens = mapOf(10L to listOf(20L), 20L to emptyList(), 30L to emptyList())
+        fun map(path: List<UInt>) = NexaLiveNavigationMapping.map(path, registry, 10L, screens)
+
+        assertEquals(
+            NexaLiveNavigationMappingResult.Applied(emptyList()),
+            map(emptyList()),
+        )
+        assertEquals(
+            NexaLiveNavigationMappingResult.Applied(emptyList()),
+            map(listOf(7u)),
+        )
+        assertEquals(
+            NexaLiveNavigationMappingResult.Applied(listOf(20L)),
+            map(listOf(7u, 8u)),
+        )
+        assertEquals(
+            NexaLiveNavigationMappingResult.Incompatible(
+                NexaLiveNavigationIncompatibility.MissingDeclaration(99u),
+            ),
+            map(listOf(7u, 8u, 99u)),
+        )
+        assertEquals(
+            NexaLiveNavigationMappingResult.Incompatible(
+                NexaLiveNavigationIncompatibility.MissingScreen(99L),
+            ),
+            NexaLiveNavigationMapping.map(
+                listOf(7u, 8u), registry + (8u to 99u), 10L, screens,
+            ),
+        )
+        assertEquals(
+            NexaLiveNavigationMappingResult.Incompatible(
+                NexaLiveNavigationIncompatibility.RootMismatch(10L, 20L),
+            ),
+            map(listOf(8u)),
+        )
+        assertEquals(
+            NexaLiveNavigationMappingResult.Incompatible(
+                NexaLiveNavigationIncompatibility.BrokenParentChain(10L, 30L),
+            ),
+            map(listOf(7u, 9u)),
+        )
+    }
+
+    @Test
+    fun navigationMappingExtractsEdgesFromCandidateAppProgram() {
+        val app = NexaPortableAppProgram(
+            initialScreen = 10L,
+            screens = listOf(
+                NexaPortableScreen(
+                    id = 10L,
+                    title = "Home",
+                    content = NexaPortableNode.ColumnNode(
+                        id = 1L,
+                        spacing = 0f,
+                        children = listOf(
+                            NexaPortableNode.NavigateNode(
+                                id = 2L,
+                                title = NexaPortableText.Constant("Details"),
+                                destination = 20L,
+                            ),
+                        ),
+                    ),
+                ),
+                NexaPortableScreen(
+                    id = 20L,
+                    title = "Details",
+                    content = NexaPortableNode.TextNode(3L, NexaPortableText.Constant("hi")),
+                ),
+            ),
+        )
+        val registry = mapOf(7u to 10u, 8u to 20u)
+        assertEquals(
+            NexaLiveNavigationMappingResult.Applied(listOf(20L)),
+            NexaLiveNavigationMapping.map(listOf(7u, 8u), registry, app),
+        )
+        // A deferral signal derived from an incompatible mapping is the
+        // documented incompatible-continuation reason.
+        val incompatible = NexaLiveNavigationMapping.map(listOf(7u, 42u), registry, app)
+        assertTrue(incompatible is NexaLiveNavigationMappingResult.Incompatible)
+        assertEquals(
+            NexaPortableLiveDeferReason.INCOMPATIBLE_CONTINUATION,
+            NexaLiveDeferralArbitration.reasonFor(
+                NexaLiveDeferralSignals(navigationIncompatible = true),
+            ),
+        )
+    }
+
+    @Test
+    fun seedSnapshotContractFailsClosedWithoutNativeLibrary() {
+        val direct = ByteBuffer.allocateDirect(40)
+        // Closed handle, non-direct buffer, empty buffer, oversized
+        // buffer, and out-of-signed-range generation/revision all fail
+        // before JNI; a well-formed direct buffer passes the JVM layer.
+        assertFalse(
+            NexaPortableSeedSnapshotContract.isValid(0L, direct, 2uL, 7uL),
+        )
+        assertFalse(
+            NexaPortableSeedSnapshotContract.isValid(1L, ByteBuffer.allocate(40), 2uL, 7uL),
+        )
+        assertFalse(
+            NexaPortableSeedSnapshotContract.isValid(
+                1L, ByteBuffer.allocateDirect(0), 2uL, 7uL,
+            ),
+        )
+        assertFalse(
+            NexaPortableSeedSnapshotContract.isValid(
+                1L,
+                ByteBuffer.allocateDirect(NexaPortableSeedSnapshotContract.MAX_SNAPSHOT_BYTES + 1),
+                2uL,
+                7uL,
+            ),
+        )
+        assertFalse(
+            NexaPortableSeedSnapshotContract.isValid(1L, direct, ULong.MAX_VALUE, 7uL),
+        )
+        assertFalse(
+            NexaPortableSeedSnapshotContract.isValid(1L, direct, 2uL, ULong.MAX_VALUE),
+        )
+        assertTrue(
+            NexaPortableSeedSnapshotContract.isValid(1L, direct, 2uL, 7uL),
         )
     }
 

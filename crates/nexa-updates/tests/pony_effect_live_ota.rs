@@ -439,6 +439,9 @@ fn pony_effect_live_ota_preserves_state_without_rebuilding_host() {
                 abi_version: capability.abi_version,
             })
             .collect(),
+        rollout_percent: None,
+        storage_schema_version: 0,
+        storage_migration: nexa_updates::StorageMigration::SameOrNewerCompatible,
     };
     let bundle = BundleArtifact {
         signed_manifest: sign_bundle_manifest("pony-effect-key", manifest, &signing_key)

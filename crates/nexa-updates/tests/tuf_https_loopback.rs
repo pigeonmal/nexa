@@ -342,6 +342,9 @@ fn signed_bundle_bytes() -> Vec<u8> {
         sections,
         resources: vec![],
         required_capabilities: vec![],
+        rollout_percent: None,
+        storage_schema_version: 0,
+        storage_migration: nexa_updates::StorageMigration::SameOrNewerCompatible,
     };
     BundleArtifact {
         signed_manifest: sign_bundle_manifest("release-1", manifest, &key)

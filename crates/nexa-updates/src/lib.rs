@@ -353,6 +353,128 @@ impl ActivationPolicy {
     }
 }
 
+/// How a candidate's persistent-storage schema relates to the storage the
+/// currently active program has been using. Declared in the signed manifest.
+///
+/// - `SameOrNewerCompatible` (default, "none"): no migration is declared.
+///   The transition is admitted only when the candidate's
+///   `storage_schema_version` equals the active storage version, so existing
+///   data carries unchanged. Any version change must be declared explicitly
+///   with one of the other variants.
+/// - `MigratableFrom(from)`: the candidate migrates storage whose active
+///   version is exactly `from` up to its own `storage_schema_version`
+///   (`from` must be strictly below the candidate version).
+/// - `ResetRequired`: the candidate cannot use the existing storage; the
+///   host must clear app storage on first launch of that artifact. Any
+///   version relation is admitted, and the install store records a
+///   pending-reset flag for the artifact until health is confirmed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageMigration {
+    #[default]
+    SameOrNewerCompatible,
+    MigratableFrom(u64),
+    ResetRequired,
+}
+
+impl StorageMigration {
+    /// CLI/reporting label: `none`, `from:<version>`, or `reset`.
+    pub fn label(self) -> String {
+        match self {
+            Self::SameOrNewerCompatible => "none".to_owned(),
+            Self::MigratableFrom(from) => format!("from:{from}"),
+            Self::ResetRequired => "reset".to_owned(),
+        }
+    }
+
+    const fn is_default(self) -> bool {
+        matches!(self, Self::SameOrNewerCompatible)
+    }
+}
+
+fn is_default_storage_schema_version(version: &u64) -> bool {
+    *version == 0
+}
+
+fn is_default_storage_migration(migration: &StorageMigration) -> bool {
+    migration.is_default()
+}
+
+/// Outcome of a checked persistent-storage transition from the active
+/// storage version to a candidate's declared version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageTransition {
+    /// Equal versions: existing data carries unchanged.
+    Carry,
+    /// Declared `MigratableFrom(active_version)` upgrade.
+    Migratable,
+    /// Declared reset: host must clear storage on first launch.
+    ResetRequired,
+}
+
+/// Check a candidate's declared storage transition against the active
+/// storage version. Equal versions carry; a declared migration from exactly
+/// the active version (to a strictly newer candidate version) is allowed;
+/// a declared reset is always allowed. Every other relation — an undeclared
+/// version jump or downgrade, or a migration source that is not the active
+/// version — is rejected fail-closed.
+pub fn storage_transition(
+    candidate_version: u64,
+    migration: StorageMigration,
+    active_version: u64,
+) -> Result<StorageTransition, UpdateError> {
+    match migration {
+        StorageMigration::ResetRequired => Ok(StorageTransition::ResetRequired),
+        StorageMigration::MigratableFrom(from) => {
+            if from == active_version && candidate_version > active_version {
+                Ok(StorageTransition::Migratable)
+            } else {
+                Err(UpdateError::Incompatible(
+                    "persistent storage migration source version differs from the active storage version",
+                ))
+            }
+        }
+        StorageMigration::SameOrNewerCompatible => {
+            if candidate_version == active_version {
+                Ok(StorageTransition::Carry)
+            } else {
+                Err(UpdateError::Incompatible(
+                    "persistent storage version change is not declared by the candidate manifest",
+                ))
+            }
+        }
+    }
+}
+
+/// Deterministic staged-rollout bucket in `0..100` for one host/release.
+///
+/// Exact construction:
+/// `SHA-256("NEXA-OTA-ROLLOUT-V1\0" || host_id || "\0" || app_id || "\0" ||
+/// channel || "\0" || release_sequence.to_le_bytes())`, taking the first
+/// eight digest bytes as a little-endian `u64` modulo 100. The host id is
+/// the stable cohort source (`HostPolicy`/`RuntimeCompatibility::host_id`).
+/// The bucket depends only on those inputs, so it is stable across restarts
+/// and percent raises for the same release are monotonic: a host admitted
+/// at `p%` stays admitted at every higher percent for that release.
+pub fn rollout_bucket(host_id: &str, app_id: &str, channel: &str, release_sequence: u64) -> u8 {
+    let mut input = Vec::with_capacity(host_id.len() + app_id.len() + channel.len() + 32);
+    input.extend_from_slice(b"NEXA-OTA-ROLLOUT-V1\0");
+    input.extend_from_slice(host_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(app_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(channel.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&release_sequence.to_le_bytes());
+    let digest = Sha256Digest::of(&input).0;
+    (u64::from_le_bytes(digest[0..8].try_into().expect("eight digest bytes")) % 100) as u8
+}
+
+/// Whether `bucket` is admitted by an effective rollout percent.
+/// `0` admits nobody, `100` (or an absent manifest percent) admits everybody.
+pub fn rollout_admits(bucket: u8, effective_percent: u8) -> bool {
+    bucket < effective_percent.min(100)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeCompatibility {
@@ -409,6 +531,21 @@ pub struct BundleManifest {
     pub sections: Vec<SectionDigest>,
     pub resources: Vec<ResourceDigest>,
     pub required_capabilities: Vec<CapabilityRequirement>,
+    /// Staged-rollout percent (`0..=100`) signed into the manifest.
+    /// `None` is the legacy/absent form and admits the full cohort (100%).
+    /// Serialized only when present, so pre-extension bundles decode to
+    /// `None` and default manifests encode byte-identically to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_percent: Option<u8>,
+    /// Persistent-storage schema version this release writes. Defaults to
+    /// `0` for legacy bundles; serialized only when nonzero.
+    #[serde(default, skip_serializing_if = "is_default_storage_schema_version")]
+    pub storage_schema_version: u64,
+    /// Declared persistent-storage migration from the active version.
+    /// Defaults to [`StorageMigration::SameOrNewerCompatible`]; serialized
+    /// only when non-default.
+    #[serde(default, skip_serializing_if = "is_default_storage_migration")]
+    pub storage_migration: StorageMigration,
 }
 
 impl BundleManifest {
@@ -433,6 +570,18 @@ impl BundleManifest {
         )?;
         if self.release_sequence == 0 {
             return Err(UpdateError::Invalid("release sequence must be nonzero"));
+        }
+        if self.rollout_percent.is_some_and(|percent| percent > 100) {
+            return Err(UpdateError::Invalid(
+                "rollout percent must be between 0 and 100",
+            ));
+        }
+        if let StorageMigration::MigratableFrom(from) = self.storage_migration
+            && from >= self.storage_schema_version
+        {
+            return Err(UpdateError::Invalid(
+                "storage migration source version must be below the candidate storage schema version",
+            ));
         }
         if self.platform != self.runtime.platform {
             return Err(UpdateError::Incompatible(
@@ -537,7 +686,79 @@ impl BundleManifest {
             put_string(&mut out, &capability.id)?;
             put_u32(&mut out, capability.abi_version);
         }
+        // Trailing optional extension section (rollout + persistent
+        // storage), appended only when a field is non-default.
+        //
+        // Compatibility decision: `schema_version` stays 1 and a manifest
+        // with all-default extension fields produces exactly the legacy
+        // canonical bytes, so every pre-extension signature still verifies
+        // and old bundles (whose JSON header omits the new fields, via the
+        // serde defaults above) decode unchanged. The section is guarded
+        // by a presence tag plus a flags byte so future decoders can skip
+        // or parse it unambiguously:
+        //   tag 0x01, flags (bit0 rollout present, bit1 storage version
+        //   present, bit2 migration present), then in flag order:
+        //   rollout_percent u8, storage_schema_version u64 LE, migration
+        //   (tag u8: 1 = MigratableFrom + u64 LE from-version, 2 = Reset).
+        // An old decoder meeting a non-default extension rejects the
+        // unknown JSON fields / longer payload fail-closed rather than
+        // silently ignoring a rollout or storage constraint.
+        let migration_is_default = self.storage_migration.is_default();
+        if self.rollout_percent.is_some()
+            || self.storage_schema_version != 0
+            || !migration_is_default
+        {
+            out.push(0x01);
+            let mut flags = 0u8;
+            if self.rollout_percent.is_some() {
+                flags |= 0x01;
+            }
+            if self.storage_schema_version != 0 {
+                flags |= 0x02;
+            }
+            if !migration_is_default {
+                flags |= 0x04;
+            }
+            out.push(flags);
+            if let Some(percent) = self.rollout_percent {
+                out.push(percent);
+            }
+            if self.storage_schema_version != 0 {
+                put_u64(&mut out, self.storage_schema_version);
+            }
+            if !migration_is_default {
+                match self.storage_migration {
+                    StorageMigration::MigratableFrom(from) => {
+                        out.push(1);
+                        put_u64(&mut out, from);
+                    }
+                    StorageMigration::ResetRequired => out.push(2),
+                    StorageMigration::SameOrNewerCompatible => {
+                        unreachable!("default migration is excluded above")
+                    }
+                }
+            }
+        }
         Ok(out)
+    }
+
+    /// Deterministic rollout bucket for `host_id` on this manifest's
+    /// app/channel/release. See [`rollout_bucket`] for the exact hash.
+    pub fn rollout_bucket_for(&self, host_id: &str) -> u8 {
+        rollout_bucket(host_id, &self.app_id, &self.channel, self.release_sequence)
+    }
+
+    /// Effective rollout percent: an absent manifest percent admits 100%.
+    pub fn effective_rollout_percent(&self) -> u8 {
+        self.rollout_percent.unwrap_or(100)
+    }
+
+    /// Whether `host_id` is in this release's staged-rollout cohort.
+    pub fn admits_rollout_host(&self, host_id: &str) -> bool {
+        rollout_admits(
+            self.rollout_bucket_for(host_id),
+            self.effective_rollout_percent(),
+        )
     }
 }
 
@@ -807,6 +1028,12 @@ pub struct VerifiedBundle {
     pub release_sequence: u64,
     pub manifest_digest: Sha256Digest,
     pub program_digest: Sha256Digest,
+    /// Signed staged-rollout percent (`None` = absent/100%).
+    pub rollout_percent: Option<u8>,
+    /// Signed persistent-storage schema version of this release.
+    pub storage_schema_version: u64,
+    /// Signed persistent-storage migration declaration of this release.
+    pub storage_migration: StorageMigration,
 }
 
 /// Verify signature, runtime compatibility, capability subset, program bytes,
@@ -894,6 +1121,9 @@ pub fn verify_bundle(
         release_sequence: sequence,
         manifest_digest,
         program_digest: signed.manifest.program.sha256,
+        rollout_percent: signed.manifest.rollout_percent,
+        storage_schema_version: signed.manifest.storage_schema_version,
+        storage_migration: signed.manifest.storage_migration,
     })
 }
 
@@ -1418,6 +1648,9 @@ mod tests {
             sections,
             resources: vec![],
             required_capabilities: vec![],
+            rollout_percent: None,
+            storage_schema_version: 0,
+            storage_migration: StorageMigration::SameOrNewerCompatible,
         }
     }
 
@@ -1702,6 +1935,164 @@ mod tests {
                 "resource ID must be a normalized relative identifier"
             ))
         ));
+    }
+
+    #[test]
+    fn legacy_manifest_json_without_extension_fields_decodes_to_defaults() {
+        let (program, sections) = sample_nxb();
+        let manifest = sample_manifest(&program, sections);
+        let canonical = manifest.canonical_bytes().unwrap();
+
+        // A default manifest serializes with no extension fields at all:
+        // byte-for-byte the pre-extension JSON shape.
+        let json = serde_json::to_string(&manifest).unwrap();
+        assert!(!json.contains("rollout_percent"), "{json}");
+        assert!(!json.contains("storage_schema_version"), "{json}");
+        assert!(!json.contains("storage_migration"), "{json}");
+
+        // The same JSON (exactly what an old bundle header carries)
+        // decodes to the defaults and the identical legacy canonical
+        // bytes, so pre-extension signatures still verify.
+        let decoded: BundleManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.rollout_percent, None);
+        assert_eq!(decoded.storage_schema_version, 0);
+        assert_eq!(
+            decoded.storage_migration,
+            StorageMigration::SameOrNewerCompatible
+        );
+        assert_eq!(decoded.canonical_bytes().unwrap(), canonical);
+
+        // Strip the extension keys from a non-default manifest's JSON:
+        // the remainder is a valid legacy header decoding to defaults.
+        let mut extended = manifest.clone();
+        extended.rollout_percent = Some(25);
+        extended.storage_schema_version = 3;
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&extended).unwrap()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("rollout_percent");
+        object.remove("storage_schema_version");
+        object.remove("storage_migration");
+        let legacy: BundleManifest =
+            serde_json::from_str(&serde_json::to_value(value).unwrap().to_string()).unwrap();
+        assert_eq!(legacy.rollout_percent, None);
+        assert_eq!(legacy.storage_schema_version, 0);
+        assert_eq!(
+            legacy.storage_migration,
+            StorageMigration::SameOrNewerCompatible
+        );
+    }
+
+    #[test]
+    fn canonical_extension_is_appended_only_for_non_default_fields_and_is_signed() {
+        let (program, sections) = sample_nxb();
+        let mut manifest = sample_manifest(&program, sections.clone());
+        let legacy_canonical = manifest.canonical_bytes().unwrap();
+
+        manifest.rollout_percent = Some(25);
+        manifest.storage_schema_version = 3;
+        manifest.storage_migration = StorageMigration::MigratableFrom(2);
+        let extended_canonical = manifest.canonical_bytes().unwrap();
+        assert!(
+            extended_canonical.starts_with(&legacy_canonical),
+            "extension is a trailing section after the legacy body"
+        );
+        assert!(extended_canonical.len() > legacy_canonical.len());
+
+        // The extension is inside the signed payload: changing the
+        // percent after signing fails signature verification.
+        let key = signing_key(33);
+        let signed = sign_bundle_manifest("release-1", manifest.clone(), &key).unwrap();
+        let trusted = vec![TrustedBundleKey {
+            id: "release-1".into(),
+            key: key.verifying_key(),
+            valid_from_sequence: 1,
+            revoked_at_sequence: None,
+        }];
+        let verified =
+            verify_bundle(&signed, &trusted, &host(), &program, &BTreeMap::new()).unwrap();
+        assert_eq!(verified.rollout_percent, Some(25));
+        assert_eq!(verified.storage_schema_version, 3);
+        assert_eq!(
+            verified.storage_migration,
+            StorageMigration::MigratableFrom(2)
+        );
+        let mut tampered = signed.clone();
+        tampered.manifest.rollout_percent = Some(100);
+        assert!(matches!(
+            verify_bundle(&tampered, &trusted, &host(), &program, &BTreeMap::new()),
+            Err(UpdateError::SignatureInvalid)
+        ));
+        let mut tampered = signed;
+        tampered.manifest.storage_migration = StorageMigration::ResetRequired;
+        assert!(matches!(
+            verify_bundle(&tampered, &trusted, &host(), &program, &BTreeMap::new()),
+            Err(UpdateError::SignatureInvalid)
+        ));
+        let _ = sections;
+    }
+
+    #[test]
+    fn manifest_validation_rejects_invalid_rollout_and_storage_declarations() {
+        let (program, sections) = sample_nxb();
+        let mut manifest = sample_manifest(&program, sections);
+
+        manifest.rollout_percent = Some(101);
+        assert!(matches!(
+            manifest.validate(),
+            Err(UpdateError::Invalid(
+                "rollout percent must be between 0 and 100"
+            ))
+        ));
+        manifest.rollout_percent = Some(0);
+        assert!(manifest.validate().is_ok());
+        manifest.rollout_percent = Some(100);
+        assert!(manifest.validate().is_ok());
+        manifest.rollout_percent = None;
+
+        // MigratableFrom must name a strictly older version.
+        manifest.storage_schema_version = 3;
+        manifest.storage_migration = StorageMigration::MigratableFrom(3);
+        assert!(matches!(
+            manifest.validate(),
+            Err(UpdateError::Invalid(
+                "storage migration source version must be below the candidate storage schema version"
+            ))
+        ));
+        manifest.storage_migration = StorageMigration::MigratableFrom(4);
+        assert!(manifest.validate().is_err());
+        manifest.storage_migration = StorageMigration::MigratableFrom(2);
+        assert!(manifest.validate().is_ok());
+    }
+
+    #[test]
+    fn storage_transition_matrix_matches_the_declared_policy() {
+        use StorageMigration::*;
+        // Equal versions carry.
+        assert_eq!(
+            storage_transition(2, SameOrNewerCompatible, 2),
+            Ok(StorageTransition::Carry)
+        );
+        // Declared migration from exactly the active version.
+        assert_eq!(
+            storage_transition(5, MigratableFrom(2), 2),
+            Ok(StorageTransition::Migratable)
+        );
+        // Wrong source version rejects.
+        assert!(storage_transition(5, MigratableFrom(1), 2).is_err());
+        assert!(storage_transition(5, MigratableFrom(3), 2).is_err());
+        // Undeclared jump rejects.
+        assert!(storage_transition(5, SameOrNewerCompatible, 2).is_err());
+        // Downgrades reject without a reset declaration.
+        assert!(storage_transition(1, SameOrNewerCompatible, 2).is_err());
+        assert!(storage_transition(1, MigratableFrom(2), 2).is_err());
+        // Reset is admitted in every direction.
+        for candidate in [0, 1, 2, 9] {
+            assert_eq!(
+                storage_transition(candidate, ResetRequired, 2),
+                Ok(StorageTransition::ResetRequired)
+            );
+        }
     }
 
     #[test]

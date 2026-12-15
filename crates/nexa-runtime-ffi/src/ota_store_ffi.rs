@@ -1600,6 +1600,9 @@ mod tests {
             },
             release_sequence,
             activation,
+            rollout_percent: None,
+            storage_schema_version: 0,
+            storage_migration: nexa_updates::StorageMigration::SameOrNewerCompatible,
             program: nexa_updates::ArtifactDigest {
                 size: program.len() as u64,
                 sha256: nexa_updates::Sha256Digest::of(program),

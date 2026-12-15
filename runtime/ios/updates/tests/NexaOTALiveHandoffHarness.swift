@@ -13,9 +13,15 @@ import NexaRuntimeFFI
 /// (`NexaAotStateHandoffEncoder`) from a fake AOT provider with fixed
 /// entries, import it into the verified candidate through
 /// `nexa_update_store_import_aot_handoff_v1`, copy the staged reconciled
-/// NXVS snapshot, Live-commit the candidate, seed the candidate session's
-/// bindings from that snapshot, and assert the new screen/route/catalog/
-/// image all resolve while the counter survives at 42.
+/// NXVS snapshot, then mount the candidate through
+/// `NexaOTAHostBootstrap.mountLiveCandidate`, which seeds the candidate
+/// VM from the staged NXVS before first render and applies the NXAH
+/// navigation path (DeclarationIds mapped through the candidate
+/// declaration registry) as the session's initial stack. A
+/// removed-route variant defers first as `incompatibleContinuation`
+/// with the candidate still staged and the baseline untouched. Asserts
+/// the new screen/route/catalog/image resolve while the counter
+/// survives at 42 in the first snapshot (no post-mount overwrite).
 ///
 /// argv: <baseline.nxb> <candidate.nxota> <public-key> <store-dir>
 /// The candidate bundle must be built as app `PonyEffect`, channel `test`,
@@ -90,6 +96,35 @@ struct NexaOTALiveHandoffHarness {
         let candidateArtifact = try await store.copyCandidate()
         let candidateProgram = candidateArtifact.program
 
+        // Preview the candidate screens (throwaway session; nothing is
+        // activated) to learn template ids, then derive the candidate
+        // declaration registry exactly as the compiler does:
+        // DeclarationId = stable_u32("<app>::declaration::template::<screen>")
+        // (FNV-1a 64 truncated, nexa-compiler portable lowering).
+        let homeScreenID = baseProgram.screens[0].id
+        let detailsScreenID: UInt64
+        switch NexaPortableRuntimeBootstrap.open(program: candidateProgram, generation: 2) {
+        case .ready(let previewSession):
+            guard let previewMount = previewSession.state.mountedProgram else {
+                throw HarnessFailure.assertion("candidate preview mounts")
+            }
+            let newScreens = previewMount.app.screens.filter { $0.id != homeScreenID }
+            try require(newScreens.count == 1, "candidate preview adds exactly one screen")
+            detailsScreenID = newScreens[0].id
+            try require(previewMount.app.initialScreen == homeScreenID,
+                        "candidate root screen is Home")
+        case .runtimeFailure(let status): throw HarnessFailure.loader(status.rawValue)
+        case .runtimeUnavailable: throw HarnessFailure.runtimeUnavailable
+        case .invalidProgram: throw HarnessFailure.invalidProgram
+        }
+        let homeDeclaration = Self.declarationID(app: appID, screen: "Home")
+        let detailsDeclaration = Self.declarationID(app: appID, screen: "Details")
+        let candidateRegistry: [UInt32: UInt32] = [
+            homeDeclaration: UInt32(homeScreenID),
+            detailsDeclaration: UInt32(detailsScreenID),
+        ]
+        let goodNavigationPath = [homeDeclaration, detailsDeclaration]
+
         // -- Fake AOT provider: fixed entries derived from the baseline ----
         // snapshot, counter overridden to the non-default live value. This
         // is the closure seam a generated AOT exporter fills from its own
@@ -137,7 +172,7 @@ struct NexaOTALiveHandoffHarness {
                     snapshotRevision: 7,
                     sourceSchemaDigest: Data(SHA256.hash(data: baseline)),
                     candidateArtifactDigest: Data(SHA256.hash(data: candidateProgram))),
-                navigationPath: [UInt32(baseProgram.screens[0].id)],
+                navigationPath: goodNavigationPath,
                 entries: entries)
         }()
         try require(providerInput.entries.count == 2, "fake AOT provider exports counter + mode")
@@ -196,30 +231,72 @@ struct NexaOTALiveHandoffHarness {
         try require(baselineMount.bindings.value(forIdentity: counterIdentity)?.value == .i32(0),
                     "baseline bindings still resolve their own counter")
 
-        // -- Live commit, then mount the candidate session -------------------
-        guard case .ready(let ticket) = try await store.prepareLive() else {
-            throw HarnessFailure.assertion("safe Live prepare")
+        // -- Removed-route Live attempt defers; candidate stays staged -----
+        let removedRouteResult = await NexaOTAHostBootstrap.mountLiveCandidate(
+            using: store,
+            currentSession: baselineSession,
+            seedSnapshot: stagedSnapshot,
+            candidateGeneration: 2,
+            expectedStateRevision: 7,
+            navigationPath: goodNavigationPath + [UInt32(0xDEADBEEF)],
+            candidateDeclarationRegistry: candidateRegistry,
+            mount: { _, _, _ in true }
+        )
+        guard case let .deferred(deferReason) = removedRouteResult else {
+            throw HarnessFailure.assertion("removed route must defer Live activation")
         }
-        let liveHealth = try await store.commitLive(ticket)
-        try await store.confirmHealthy(liveHealth)
+        try require(deferReason == .incompatibleContinuation,
+                    "removed route defers as incompatibleContinuation")
+        try require(baselineSession.state.mountedProgram != nil,
+                    "deferral leaves the baseline session mounted")
+        try require(baselineMount.bindings.value(forIdentity: counterIdentity)?.value == .i32(0),
+                    "deferral leaves baseline bindings untouched")
+        _ = try await store.copyCandidate()
+        try require(true, "candidate remains staged after deferral")
 
-        let selection = try await store.selectStartup()
+        // -- Seeded Live mount: commit + seed before first render ----------
+        var liveSelection: NexaUpdateSelection?
+        var liveResources: [NexaUpdateResource] = []
+        let liveResult = await NexaOTAHostBootstrap.mountLiveCandidate(
+            using: store,
+            currentSession: baselineSession,
+            seedSnapshot: stagedSnapshot,
+            candidateGeneration: 2,
+            expectedStateRevision: 7,
+            navigationPath: goodNavigationPath,
+            candidateDeclarationRegistry: candidateRegistry,
+            mount: { session, selection, resources in
+                liveSelection = selection
+                liveResources = resources
+                return session.state.mountedProgram != nil
+            }
+        )
+        guard case let .ready(candidateSession, initialNavigationPath) = liveResult else {
+            let label: String
+            switch liveResult {
+            case .ready: label = "ready(unexpected)"
+            case let .deferred(reason): label = "deferred(\(reason))"
+            case let .storeFailure(error): label = "storeFailure(\(error))"
+            case let .runtimeFailure(status): label = "runtimeFailure(\(status.rawValue))"
+            case .runtimeUnavailable: label = "runtimeUnavailable"
+            case .invalidProgram: label = "invalidProgram"
+            case .mountFailed: label = "mountFailed"
+            }
+            throw HarnessFailure.assertion("seeded Live candidate mounts: \(label)")
+        }
+        guard let selection = liveSelection else {
+            throw HarnessFailure.assertion("Live mount published its selection")
+        }
         try require(selection.releaseSequence == 2, "candidate selected after Live promotion")
-        let artifact = try await store.copySelected(for: selection)
-
-        let candidateSession: NexaPortableRuntimeSession
-        switch NexaPortableRuntimeBootstrap.open(program: artifact.program, generation: 2) {
-        case .ready(let session): candidateSession = session
-        case .runtimeFailure(let status): throw HarnessFailure.loader(status.rawValue)
-        case .runtimeUnavailable: throw HarnessFailure.runtimeUnavailable
-        case .invalidProgram: throw HarnessFailure.invalidProgram
-        }
+        try require(initialNavigationPath == [detailsScreenID],
+                    "NXAH navigation path applied above the root screen")
+        try require(candidateSession.initialNavigationPath == [detailsScreenID],
+                    "session records the applied initial navigation path")
         guard let candidateMount = candidateSession.state.mountedProgram else {
             throw HarnessFailure.assertion("candidate session mounted")
         }
         let candidateProgramModel = candidateMount.app
         try require(candidateProgramModel.screens.count == 2, "candidate adds the Details screen")
-        let homeScreenID = baseProgram.screens[0].id
         let detailsScreens = candidateProgramModel.screens.filter { $0.id != homeScreenID }
         try require(detailsScreens.count == 1, "exactly one new screen template")
         let details = detailsScreens[0]
@@ -227,29 +304,28 @@ struct NexaOTALiveHandoffHarness {
         try require(routes.count == 1 && routes[0] == details.id,
                     "NavigationLink route targets the new Details screen")
 
-        // Catalogs + image resolve for exactly this candidate artifact.
-        let descriptors = candidateMount.resourceDescriptors.mapValues { descriptor in
-            NexaOTAContentCatalogDescriptor(
-                mediaType: descriptor.mediaType,
-                byteLength: descriptor.byteLength,
-                sha256: descriptor.sha256)
-        }
-        guard let catalogSet = NexaOTAHostBootstrap.validatedCatalogSet(
-            artifactDigest: selection.artifactDigest,
-            descriptors: descriptors,
-            resources: artifact.resources
-        ) else {
-            throw HarnessFailure.assertion("candidate catalog set validates against descriptors")
-        }
-        candidateSession.contentCatalogResolver = catalogSet.portableResolver
-        try require(catalogSet.portableResolver.localizedText("greeting", fallback: "compiled fallback")
+        // Seeded at the first snapshot: preserved counter, reset mode, and
+        // the new greeting are observable before any dispatch/invoke and
+        // with no post-mount binding overwrite.
+        try require(candidateMount.bindings.value(forIdentity: counterIdentity)?.value
+                        == .i32(expectedCounter),
+                    "seeded candidate bindings preserve the counter by identity + fingerprint")
+        try require(candidateMount.stateValues.contains { $0.value == .i32(expectedModeReset) },
+                    "seeded candidate resets the fingerprint-changed mode slot")
+        try require(candidateMount.stateValues.contains { $0.value == .utf8("pony") },
+                    "seeded candidate initializes the new greeting slot")
+
+        // Catalogs + image resolve for exactly this candidate artifact
+        // (mountLiveCandidate validated and attached the resolver).
+        try require(candidateSession.contentCatalogResolver?
+                        .localizedText("greeting", fallback: "compiled fallback")
                         == "Welcome to the pony show",
                     "candidate strings catalog resolves the new greeting")
-        try require(catalogSet.portableResolver.themeToken("color.primary") == "#ff2d95",
+        try require(candidateSession.contentCatalogResolver?.themeToken("color.primary") == "#ff2d95",
                     "candidate theme token resolves")
 
         let installer = NexaOTAResourceInstaller(privateDirectory: directory)
-        let installed = try await installer.install(artifact.resources, for: selection)
+        let installed = try await installer.install(liveResources, for: selection)
         guard let imageNode = Self.imageNode(in: details.content) else {
             throw HarnessFailure.assertion("Details screen carries the pony image node")
         }
@@ -277,14 +353,19 @@ struct NexaOTALiveHandoffHarness {
             sha256: imageNode.sha256) == nil,
                     "image resolver rejects a descriptor mismatch")
 
-        // Seed the candidate session bindings from the staged reconciled
-        // snapshot: the preserved counter is observable by full identity.
-        candidateMount.bindings.replaceStateSnapshot(staged.values)
-        try require(candidateMount.bindings.value(forIdentity: counterIdentity)?.value
-                        == .i32(expectedCounter),
-                    "candidate session snapshot preserves the counter by identity + fingerprint")
+        print("Nexa iOS OTA live handoff pony-effect: baseline mount, Live stage, NXAH encode/import (corrupted rejected, good staged), removed-route deferred as incompatibleContinuation, seeded Live mount (counter 42 at first snapshot, mode reset, navigation [Home, Details] applied), new Details screen + route, catalog greeting/theme, and image resolution passed")
+    }
 
-        print("Nexa iOS OTA live handoff pony-effect: baseline mount, Live stage/prepare/commit, NXAH encode/import (corrupted rejected, good staged), reconciled counter preserved, mode reset, new Details screen + route, catalog greeting/theme, and image resolution passed")
+    /// Compiler declaration identity for a screen template:
+    /// `stable_u32("<app>::declaration::template::<screen>")` =
+    /// FNV-1a-64 of the UTF-8 bytes, truncated to u32.
+    private static func declarationID(app: String, screen: String) -> UInt32 {
+        var value: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in "\(app)::declaration::template::\(screen)".utf8 {
+            value ^= UInt64(byte)
+            value = value &* 0x100_0000_01b3
+        }
+        return UInt32(truncatingIfNeeded: value)
     }
 
     private static func configuration(

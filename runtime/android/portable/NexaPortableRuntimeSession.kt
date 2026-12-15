@@ -97,6 +97,16 @@ internal class NexaPortableRuntimeSession private constructor(
      */
     var contentCatalogs by mutableStateOf(NexaPortableContentCatalogSet.Empty)
 
+    /**
+     * Screen ids pushed above the root screen after a Live handoff,
+     * mapped from the NXAH navigation path against this program (see
+     * [NexaLiveNavigationMapping]). Empty for baseline/NextLaunch
+     * sessions (root only). Set by the seeded Live bootstrap before the
+     * session is returned; the NavHost applies it deterministically
+     * post-mount in order.
+     */
+    var initialNavigationPath by mutableStateOf<List<Long>>(emptyList())
+
     var stateBindings by mutableStateOf(decoded.stateBindings)
         private set
 
@@ -853,6 +863,7 @@ internal fun NexaPortableRuntimeHost(
             program = session.program,
             bindings = session.bindingState,
             dispatch = dispatch,
+            initialNavigationPath = session.initialNavigationPath,
         )
     }
 }

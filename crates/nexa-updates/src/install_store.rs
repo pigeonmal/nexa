@@ -9,8 +9,9 @@
 
 use crate::{
     ActivationPolicy, BundleArtifact, HostPolicy, LiveActivationOutcome, LiveActivationTicket,
-    RecoveryError, RecoveryLedger, RecoveryOutcome, RecoveryProgram, RecoverySlot, Sha256Digest,
-    StartupSelection, TrustedBundleKey, UpdateError, VerifiedBundle, verify_bundle,
+    LiveDeferReason, RecoveryError, RecoveryLedger, RecoveryOutcome, RecoveryProgram, RecoverySlot,
+    Sha256Digest, StartupSelection, StorageMigration, TrustedBundleKey, UpdateError,
+    VerifiedBundle, rollout_admits, rollout_bucket, storage_transition, verify_bundle,
 };
 use nexa_program::PortableProgram;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,36 @@ struct StoreRecord {
     candidate_policy: Option<ActivationPolicy>,
     pending_health: Option<HealthAttemptToken>,
     next_health_attempt: u64,
+    /// Persistent-storage schema version of the embedded baseline slot.
+    /// `0` in stores initialized before storage tracking existed (serde
+    /// default keeps those records readable).
+    #[serde(default)]
+    baseline_storage_schema_version: u64,
+    /// Storage version recorded for the last-known-good slot when a
+    /// candidate was promoted by `confirm_healthy`.
+    #[serde(default)]
+    last_known_good_storage_schema_version: Option<u64>,
+    /// Storage version declared by the currently staged candidate
+    /// manifest, recorded at stage time from the verified manifest.
+    #[serde(default)]
+    candidate_storage_schema_version: Option<u64>,
+    /// Storage migration declared by the currently staged candidate.
+    #[serde(default)]
+    candidate_storage_migration: Option<StorageMigration>,
+    /// Effective staged-rollout percent (`manifest.rollout_percent`
+    /// unwrapped to 100) of the currently staged candidate, recorded at
+    /// stage time so `prepare_live` needs no artifact IO. `None` means no
+    /// staged candidate, or a legacy record staged before this field
+    /// existed (admitted as 100%).
+    #[serde(default)]
+    candidate_rollout_percent: Option<u8>,
+    /// True while the staged candidate declares `ResetRequired`: the host
+    /// must clear app storage on first launch of that artifact. Cleared
+    /// when the candidate leaves the candidate slot (promotion, failure,
+    /// or rollback). Store-side flag only; clearing storage is the host's
+    /// obligation.
+    #[serde(default)]
+    candidate_storage_reset_pending: bool,
 }
 
 /// Identifies one exact candidate activation attempt. It cannot confirm a
@@ -95,6 +126,15 @@ pub struct StartupProgram {
     pub manifest_digest: Sha256Digest,
     pub program_bytes: Vec<u8>,
     pub resources: BTreeMap<String, Vec<u8>>,
+    /// Signed staged-rollout percent of the selected artifact (`None` =
+    /// absent/100%; always `None` for the embedded baseline).
+    pub rollout_percent: Option<u8>,
+    /// Persistent-storage schema version of the selected artifact. For
+    /// the baseline this is the version recorded at initialization.
+    pub storage_schema_version: u64,
+    /// Persistent-storage migration declared by the selected artifact
+    /// (default for the embedded baseline).
+    pub storage_migration: StorageMigration,
 }
 
 /// App-private durable store for baseline, last-known-good, and candidate OTA
@@ -119,6 +159,31 @@ impl InstallStore {
         policy: ActivationPolicy,
         trusted_keys: Vec<TrustedBundleKey>,
         host: HostPolicy,
+    ) -> Result<Self, UpdateError> {
+        Self::initialize_with_baseline_storage_schema_version(
+            root,
+            baseline_sequence,
+            baseline_program,
+            policy,
+            trusted_keys,
+            host,
+            0,
+        )
+    }
+
+    /// Like [`InstallStore::initialize`], recording the embedded baseline's
+    /// persistent-storage schema version in the ledger. Candidate storage
+    /// transitions at stage/select time are checked against this version
+    /// (and against the promoted last-known-good version thereafter).
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_with_baseline_storage_schema_version(
+        root: impl AsRef<Path>,
+        baseline_sequence: u64,
+        baseline_program: &[u8],
+        policy: ActivationPolicy,
+        trusted_keys: Vec<TrustedBundleKey>,
+        host: HostPolicy,
+        baseline_storage_schema_version: u64,
     ) -> Result<Self, UpdateError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("artifacts")).map_err(storage_error)?;
@@ -147,6 +212,12 @@ impl InstallStore {
             candidate_policy: None,
             pending_health: None,
             next_health_attempt: 1,
+            baseline_storage_schema_version,
+            last_known_good_storage_schema_version: None,
+            candidate_storage_schema_version: None,
+            candidate_storage_migration: None,
+            candidate_rollout_percent: None,
+            candidate_storage_reset_pending: false,
         };
         persist_record(&root, &record)?;
         let mut store = Self {
@@ -198,6 +269,12 @@ impl InstallStore {
             next.ledger.report_active_failure();
             next.pending_health = None;
             next.candidate_policy = None;
+            if next.ledger.candidate().is_none() {
+                clear_candidate_storage(&mut next);
+            }
+            if next.ledger.last_known_good().is_none() {
+                next.last_known_good_storage_schema_version = None;
+            }
             persist_record(&store.root, &next)?;
             store.record = next;
             // The fallback ledger is already durable; now prune the rejected
@@ -219,6 +296,48 @@ impl InstallStore {
         &self.host
     }
 
+    /// Persistent-storage schema version recorded for the baseline slot.
+    pub fn baseline_storage_schema_version(&self) -> u64 {
+        self.record.baseline_storage_schema_version
+    }
+
+    /// Storage version recorded for the last-known-good slot, if one was
+    /// promoted by this store version.
+    pub fn last_known_good_storage_schema_version(&self) -> Option<u64> {
+        self.record.last_known_good_storage_schema_version
+    }
+
+    /// Storage version the active slot is using: the candidate's declared
+    /// version while a candidate is active-pending-health, otherwise the
+    /// active fallback slot's recorded version.
+    pub fn active_storage_schema_version(&self) -> u64 {
+        active_storage_schema_version(&self.record)
+    }
+
+    /// Storage version declared by the staged candidate manifest.
+    pub fn candidate_storage_schema_version(&self) -> Option<u64> {
+        self.record.candidate_storage_schema_version
+    }
+
+    /// Storage migration declared by the staged candidate manifest.
+    pub fn candidate_storage_migration(&self) -> Option<StorageMigration> {
+        self.record.candidate_storage_migration
+    }
+
+    /// Effective staged-rollout percent of the staged candidate
+    /// (`100` when its manifest omits the percent). `None` when no
+    /// candidate is staged by this store version.
+    pub fn candidate_rollout_percent(&self) -> Option<u8> {
+        self.record.candidate_rollout_percent
+    }
+
+    /// True while the staged candidate declares `ResetRequired`. The host
+    /// must clear app storage on first launch of that artifact; the flag
+    /// clears when the candidate is promoted, fails, or is rolled back.
+    pub fn storage_reset_pending(&self) -> bool {
+        self.record.candidate_storage_reset_pending
+    }
+
     /// Verify a complete signed bundle before storing it and adding its digest
     /// to the candidate recovery position.
     pub fn stage_bundle(&mut self, bundle_bytes: &[u8]) -> Result<RecoveryOutcome, UpdateError> {
@@ -230,6 +349,20 @@ impl InstallStore {
             &artifact.program_bytes,
             &artifact.resources,
         )?;
+        // Persistent-storage policy is checked against the active fallback
+        // slot before anything is written or mutated: an undeclared jump,
+        // a downgrade without `ResetRequired`, or a migration source other
+        // than the active version rejects staging and leaves the active
+        // and last-known-good storage records untouched. Rollout cohort
+        // membership deliberately does NOT reject here: an out-of-cohort
+        // candidate stays staged (ledger-reachable, never GC'd) until a
+        // later bundle raises the percent for a newer release.
+        let active_version = fallback_active_storage_version(&self.record);
+        storage_transition(
+            verified.storage_schema_version,
+            verified.storage_migration,
+            active_version,
+        )?;
         let digest = Sha256Digest::of(bundle_bytes);
         let recovery_program = RecoveryProgram::new(verified.release_sequence, digest);
         let mut next = self.record.clone();
@@ -237,6 +370,11 @@ impl InstallStore {
             .ledger
             .stage_candidate(recovery_program)
             .map_err(recovery_error)?;
+        next.candidate_storage_schema_version = Some(verified.storage_schema_version);
+        next.candidate_storage_migration = Some(verified.storage_migration);
+        next.candidate_rollout_percent = Some(verified.rollout_percent.unwrap_or(100).min(100));
+        next.candidate_storage_reset_pending =
+            verified.storage_migration == StorageMigration::ResetRequired;
         next.candidate_policy = Some(
             if next.ledger.activation_policy() == ActivationPolicy::Live
                 && artifact.signed_manifest.manifest.activation == ActivationPolicy::Live
@@ -258,12 +396,110 @@ impl InstallStore {
     pub fn select_for_startup(&mut self) -> Result<StartupProgram, UpdateError> {
         for _ in 0..3 {
             let mut next = self.record.clone();
+            // A merely staged candidate is gated on its verified manifest
+            // before it can be activated: staged-rollout cohort membership
+            // (bucket from the already-verified manifest, no extra IO) and
+            // the persistent-storage transition from the active version.
+            // Exclusion falls back to last-known-good/baseline WITHOUT
+            // removing the candidate, so it stays ledger-reachable (never
+            // GC'd) until a later, higher-percent release admits this host.
+            // An unverifiable candidate keeps the legacy behavior below:
+            // it is removed as a failed health attempt.
+            let staged_candidate = if next.ledger.active_slot() != RecoverySlot::Candidate {
+                next.ledger.candidate()
+            } else {
+                None
+            };
+            if let Some(candidate) = staged_candidate {
+                match self.read_verified_program(candidate, false, false) {
+                    Ok(mut output) => {
+                        let bucket = rollout_bucket(
+                            &self.host.runtime.host_id,
+                            &self.host.app_id,
+                            &self.host.channel,
+                            candidate.release_sequence,
+                        );
+                        let admitted =
+                            rollout_admits(bucket, output.rollout_percent.unwrap_or(100));
+                        let storage_ok = storage_transition(
+                            output.storage_schema_version,
+                            output.storage_migration,
+                            fallback_active_storage_version(&self.record),
+                        )
+                        .is_ok();
+                        if admitted && storage_ok {
+                            let selection = next.ledger.select_on_startup();
+                            let health_attempt =
+                                allocate_health_attempt(&mut next, candidate.digest)?;
+                            next.pending_health = Some(health_attempt);
+                            persist_record(&self.root, &next)?;
+                            output.selection = Some(selection);
+                            output.health_attempt = Some(health_attempt);
+                            self.record = next;
+                            return Ok(output);
+                        }
+                        let selection = next.ledger.select_on_startup_without_candidate();
+                        let (program, is_baseline) = match selection {
+                            StartupSelection::LastKnownGood(program) => (program, false),
+                            StartupSelection::Baseline(program) => (program, true),
+                            StartupSelection::CandidateNeedsHealth(_) => {
+                                return Err(UpdateError::Invalid(
+                                    "fallback selection unexpectedly named the candidate",
+                                ));
+                            }
+                        };
+                        match self.read_verified_program(program, is_baseline, true) {
+                            Ok(mut fallback) => {
+                                next.pending_health = None;
+                                persist_record(&self.root, &next)?;
+                                fallback.selection = Some(selection);
+                                fallback.health_attempt = None;
+                                self.record = next;
+                                return Ok(fallback);
+                            }
+                            Err(error) if !is_baseline => {
+                                // The active fallback (last-known-good)
+                                // failed verification; the staged candidate
+                                // is retained and the next iteration falls
+                                // back to the baseline.
+                                next.ledger.report_active_failure();
+                                next.pending_health = None;
+                                next.last_known_good_storage_schema_version = None;
+                                persist_record(&self.root, &next)?;
+                                self.record = next;
+                                let _ = self.collect_garbage();
+                                let _ = error;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) => {
+                        next.ledger.select_on_startup();
+                        next.ledger.report_active_failure();
+                        next.pending_health = None;
+                        next.candidate_policy = None;
+                        clear_candidate_storage(&mut next);
+                        if next.ledger.last_known_good().is_none() {
+                            next.last_known_good_storage_schema_version = None;
+                        }
+                        persist_record(&self.root, &next)?;
+                        self.record = next;
+                        let _ = self.collect_garbage();
+                        let _ = error;
+                        continue;
+                    }
+                }
+            }
             let selection = next.ledger.select_on_startup();
             let (program, is_baseline, allow_rollback) = match selection {
                 StartupSelection::CandidateNeedsHealth(program) => (program, false, false),
                 StartupSelection::LastKnownGood(program) => (program, false, true),
                 StartupSelection::Baseline(program) => (program, true, true),
             };
+            // An already-active candidate (pending health) was admitted
+            // when selected/committed; its manifest fields are still
+            // reported on the returned program.
             match self.read_verified_program(program, is_baseline, allow_rollback) {
                 Ok(mut output) => {
                     let is_candidate =
@@ -284,6 +520,10 @@ impl InstallStore {
                     next.ledger.report_active_failure();
                     next.pending_health = None;
                     next.candidate_policy = None;
+                    clear_candidate_storage(&mut next);
+                    if next.ledger.last_known_good().is_none() {
+                        next.last_known_good_storage_schema_version = None;
+                    }
                     persist_record(&self.root, &next)?;
                     self.record = next;
                     // Only this unverifiable-artifact fallback prunes; the
@@ -315,10 +555,20 @@ impl InstallStore {
             return Err(UpdateError::Invalid("stale OTA health confirmation"));
         }
         let mut next = self.record.clone();
+        // Capture the candidate's declared storage version before
+        // promotion: confirming healthy records it as the new
+        // last-known-good storage version (a declared migration or reset
+        // is now the active schema). Legacy staged candidates without a
+        // recorded version keep the prior active version.
+        let promoted_storage_version = next
+            .candidate_storage_schema_version
+            .unwrap_or_else(|| fallback_active_storage_version(&next));
         let outcome = next
             .ledger
             .confirm_candidate_healthy()
             .map_err(recovery_error)?;
+        next.last_known_good_storage_schema_version = Some(promoted_storage_version);
+        clear_candidate_storage(&mut next);
         next.pending_health = None;
         next.candidate_policy = None;
         persist_record(&self.root, &next)?;
@@ -335,6 +585,10 @@ impl InstallStore {
         next.pending_health = None;
         if next.ledger.candidate().is_none() {
             next.candidate_policy = None;
+            clear_candidate_storage(&mut next);
+        }
+        if next.ledger.last_known_good().is_none() {
+            next.last_known_good_storage_schema_version = None;
         }
         persist_record(&self.root, &next)?;
         self.record = next;
@@ -349,6 +603,10 @@ impl InstallStore {
         next.pending_health = None;
         if next.ledger.candidate().is_none() {
             next.candidate_policy = None;
+            clear_candidate_storage(&mut next);
+        }
+        if next.ledger.last_known_good().is_none() {
+            next.last_known_good_storage_schema_version = None;
         }
         persist_record(&self.root, &next)?;
         self.record = next;
@@ -359,6 +617,19 @@ impl InstallStore {
 
     /// Prepare a policy-checked Live transition. The caller must stage and
     /// verify the candidate native tree before committing the returned ticket.
+    ///
+    /// Rollout and persistent-storage gates (checked from the staged
+    /// candidate's verified manifest fields recorded at stage time; this
+    /// adds no artifact IO):
+    /// - Out-of-cohort (bucket >= signed percent): a hard
+    ///   [`UpdateError::Incompatible`] error — the candidate is not
+    ///   preparable at all for this host. It remains staged for a later
+    ///   higher-percent release.
+    /// - Any persistent-storage change (candidate version differs from the
+    ///   active version, or a declared reset): deferred with
+    ///   [`LiveDeferReason::PersistentMigrationNotRollbackSafe`], because a
+    ///   live swap that migrates or resets storage cannot safely roll back
+    ///   to the previous program. Equal-version carry prepares normally.
     pub fn prepare_live(
         &mut self,
         defer_reason: Option<crate::LiveDeferReason>,
@@ -368,10 +639,34 @@ impl InstallStore {
                 "signed bundle policy does not permit Live activation",
             ));
         }
+        let mut effective_defer_reason = defer_reason;
+        if let Some(candidate) = self.record.ledger.candidate() {
+            let bucket = rollout_bucket(
+                &self.host.runtime.host_id,
+                &self.host.app_id,
+                &self.host.channel,
+                candidate.release_sequence,
+            );
+            let effective_percent = self.record.candidate_rollout_percent.unwrap_or(100);
+            if !rollout_admits(bucket, effective_percent) {
+                return Err(UpdateError::Incompatible(
+                    "candidate release is outside the staged rollout cohort",
+                ));
+            }
+            let active_version = fallback_active_storage_version(&self.record);
+            let candidate_version = self
+                .record
+                .candidate_storage_schema_version
+                .unwrap_or(active_version);
+            let migration = self.record.candidate_storage_migration.unwrap_or_default();
+            if migration == StorageMigration::ResetRequired || candidate_version != active_version {
+                effective_defer_reason = Some(LiveDeferReason::PersistentMigrationNotRollbackSafe);
+            }
+        }
         let mut next = self.record.clone();
         let outcome = next
             .ledger
-            .prepare_live(defer_reason)
+            .prepare_live(effective_defer_reason)
             .map_err(recovery_error)?;
         // The ticket is intentionally process-local. A crash before native
         // commit leaves the candidate staged for the next launch.
@@ -403,13 +698,39 @@ impl InstallStore {
 
     /// Return a re-verified candidate's portable program for native preparation
     /// without changing startup selection or activation state.
+    ///
+    /// The candidate is returned only if this host is in its signed
+    /// staged-rollout cohort and its persistent-storage transition from
+    /// the active version is permitted; otherwise a clear
+    /// [`UpdateError::Incompatible`] error is returned and the candidate
+    /// remains staged. A candidate that is already active-pending-health
+    /// was admitted at selection/commit time and is returned as before.
     pub fn verified_candidate(&self) -> Result<StartupProgram, UpdateError> {
         let candidate = self
             .record
             .ledger
             .candidate()
             .ok_or(UpdateError::Invalid("no OTA candidate is staged"))?;
-        self.read_verified_program(candidate, false, false)
+        let program = self.read_verified_program(candidate, false, false)?;
+        if self.record.ledger.active_slot() != RecoverySlot::Candidate {
+            let bucket = rollout_bucket(
+                &self.host.runtime.host_id,
+                &self.host.app_id,
+                &self.host.channel,
+                candidate.release_sequence,
+            );
+            if !rollout_admits(bucket, program.rollout_percent.unwrap_or(100)) {
+                return Err(UpdateError::Incompatible(
+                    "candidate release is outside the staged rollout cohort",
+                ));
+            }
+            storage_transition(
+                program.storage_schema_version,
+                program.storage_migration,
+                fallback_active_storage_version(&self.record),
+            )?;
+        }
+        Ok(program)
     }
 
     /// Physically prune every artifact under `artifacts/` that the ledger
@@ -465,6 +786,9 @@ impl InstallStore {
                 manifest_digest: recovery.digest,
                 program_bytes: bytes,
                 resources: BTreeMap::new(),
+                rollout_percent: None,
+                storage_schema_version: self.record.baseline_storage_schema_version,
+                storage_migration: StorageMigration::SameOrNewerCompatible,
             });
         }
 
@@ -515,7 +839,45 @@ fn startup_program(
         manifest_digest: verified.manifest_digest,
         program_bytes: artifact.program_bytes,
         resources: artifact.resources,
+        rollout_percent: verified.rollout_percent,
+        storage_schema_version: verified.storage_schema_version,
+        storage_migration: verified.storage_migration,
     }
+}
+
+/// Storage version of the slot startup would fall back to (baseline or
+/// last-known-good). This is the "active version" a staged candidate's
+/// transition is checked against; a legacy last-known-good without a
+/// recorded version inherits the baseline version.
+fn fallback_active_storage_version(record: &StoreRecord) -> u64 {
+    match record.ledger.active_slot() {
+        RecoverySlot::LastKnownGood => record
+            .last_known_good_storage_schema_version
+            .unwrap_or(record.baseline_storage_schema_version),
+        // A staged candidate is checked against the fallback it would
+        // replace, not against itself.
+        RecoverySlot::Candidate => record
+            .last_known_good_storage_schema_version
+            .unwrap_or(record.baseline_storage_schema_version),
+        RecoverySlot::Baseline => record.baseline_storage_schema_version,
+    }
+}
+
+fn active_storage_schema_version(record: &StoreRecord) -> u64 {
+    if record.ledger.active_slot() == RecoverySlot::Candidate {
+        record
+            .candidate_storage_schema_version
+            .unwrap_or_else(|| fallback_active_storage_version(record))
+    } else {
+        fallback_active_storage_version(record)
+    }
+}
+
+fn clear_candidate_storage(record: &mut StoreRecord) {
+    record.candidate_storage_schema_version = None;
+    record.candidate_storage_migration = None;
+    record.candidate_rollout_percent = None;
+    record.candidate_storage_reset_pending = false;
 }
 
 fn validate_program_for_host(
@@ -592,6 +954,60 @@ fn validate_record(record: &StoreRecord) -> Result<(), UpdateError> {
     if record.next_health_attempt == 0 {
         return Err(UpdateError::Invalid(
             "OTA health attempt counter is invalid",
+        ));
+    }
+    // Persistent-storage / rollout bookkeeping consistency. Records
+    // staged before these fields existed carry all-default candidate
+    // storage fields with a candidate present and are accepted as legacy
+    // (percent = 100, no declared migration); any populated field must
+    // be consistent with the ledger positions.
+    let has_candidate = record.ledger.candidate().is_some();
+    if record.candidate_storage_reset_pending
+        && (!has_candidate
+            || record.candidate_storage_migration != Some(StorageMigration::ResetRequired))
+    {
+        return Err(UpdateError::Invalid(
+            "OTA storage reset flag has no matching reset candidate",
+        ));
+    }
+    if (record.candidate_storage_schema_version.is_some()
+        || record.candidate_storage_migration.is_some()
+        || record.candidate_rollout_percent.is_some())
+        && !has_candidate
+    {
+        return Err(UpdateError::Invalid(
+            "OTA candidate storage fields without a candidate",
+        ));
+    }
+    if record.candidate_storage_schema_version.is_some()
+        != record.candidate_storage_migration.is_some()
+    {
+        return Err(UpdateError::Invalid(
+            "OTA candidate storage version and migration disagree",
+        ));
+    }
+    if let (Some(StorageMigration::MigratableFrom(from)), Some(candidate_version)) = (
+        record.candidate_storage_migration,
+        record.candidate_storage_schema_version,
+    ) && from >= candidate_version
+    {
+        return Err(UpdateError::Invalid(
+            "OTA candidate storage migration source is not below its version",
+        ));
+    }
+    if record
+        .candidate_rollout_percent
+        .is_some_and(|percent| percent > 100)
+    {
+        return Err(UpdateError::Invalid(
+            "OTA candidate rollout percent is invalid",
+        ));
+    }
+    if record.last_known_good_storage_schema_version.is_some()
+        && record.ledger.last_known_good().is_none()
+    {
+        return Err(UpdateError::Invalid(
+            "OTA last-known-good storage version without a last-known-good",
         ));
     }
     Ok(())
@@ -830,6 +1246,12 @@ mod malformed_recovery_corpus_tests {
             candidate_policy: None,
             pending_health: None,
             next_health_attempt: 1,
+            baseline_storage_schema_version: 0,
+            last_known_good_storage_schema_version: None,
+            candidate_storage_schema_version: None,
+            candidate_storage_migration: None,
+            candidate_rollout_percent: None,
+            candidate_storage_reset_pending: false,
         }
     }
 

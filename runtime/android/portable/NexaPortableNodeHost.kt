@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.Image
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.produceState
@@ -154,6 +155,7 @@ internal fun NexaPortableAppHost(
     program: NexaPortableAppProgram,
     bindings: NexaPortableBindingState,
     dispatch: (UInt, ULong, ULong) -> Unit,
+    initialNavigationPath: List<Long> = emptyList(),
 ) {
     val navController = rememberNavController()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -177,6 +179,19 @@ internal fun NexaPortableAppHost(
     if (initial == null) {
         Text("Portable app has no valid initial screen.")
         return
+    }
+    // Restored Live-handoff stack: deterministic post-mount navigation in
+    // path order (the NavHost graph is seeded with the root as start
+    // destination; each pushed destination was validated against the
+    // candidate program by NexaLiveNavigationMapping before mount).
+    // Keyed on the path value so recomposition after a push does not
+    // re-navigate; an empty path (root only) is a no-op.
+    LaunchedEffect(navController, initialNavigationPath) {
+        for (destination in initialNavigationPath) {
+            if (program.screens.any { candidate -> candidate.id == destination }) {
+                navController.navigate("screen/$destination")
+            }
+        }
     }
     NavHost(navController = navController, startDestination = "screen/${initial.id}") {
         program.screens.forEach { screen ->

@@ -204,6 +204,11 @@ struct RuntimeState {
     generation: u64,
     revision: u64,
     state_revision: u64,
+    /// A validated NXVS snapshot has been seeded into the loaded program.
+    snapshot_seeded: bool,
+    /// The seed window closed because the program executed or a snapshot
+    /// was copied; seeding is only valid immediately after program load.
+    seed_window_closed: bool,
     schema: BTreeMap<BindingKey, BindingType>,
     values: BTreeMap<BindingKey, BindingValue>,
     declarations: BTreeMap<DeclarationId, Declaration>,
@@ -280,6 +285,8 @@ impl NexaRuntime {
                 values: BTreeMap::new(),
                 revision: 0,
                 state_revision: 0,
+                snapshot_seeded: false,
+                seed_window_closed: false,
                 declarations: BTreeMap::new(),
                 capability_grants: BTreeMap::new(),
                 async_tasks: BTreeMap::new(),
@@ -704,6 +711,8 @@ unsafe fn load_program_at_revision(
     state.generation = program_generation;
     state.revision = program_revision;
     state.state_revision = 0;
+    state.snapshot_seeded = false;
+    state.seed_window_closed = false;
     state.schema.clear();
     state.values.clear();
     state.declarations.clear();
@@ -715,6 +724,100 @@ unsafe fn load_program_at_revision(
         state: initial_state,
     });
     NexaFfiStatus::Ok
+}
+
+/// Seeds the just-loaded candidate program's VM state from one bounded
+/// NXVS v1/v2 snapshot, atomically: the snapshot is decoded and reconciled
+/// against the candidate schema (exact full identity + type fingerprint;
+/// fingerprint-changed/new slots take declared initializers) before any
+/// state is swapped, so every failure leaves the loaded initial state
+/// untouched. On success the runtime state revision becomes
+/// `expected_state_revision` (the decoded header revision), so a following
+/// `nexa_runtime_copy_program_snapshot_v1` observes the seeded values.
+///
+/// Contract: call after `nexa_runtime_load_program_at_revision_v1` and
+/// before the first invoke or snapshot copy of that program. Seeding an
+/// empty runtime, seeding twice, seeding after the window closed, or
+/// seeding while async tasks are active is an error and changes nothing.
+/// `expected_generation` must equal both the loaded program generation and
+/// the snapshot header generation; `expected_state_revision` must equal
+/// the snapshot header revision.
+///
+/// Status mapping: generation mismatch is `StaleGeneration`, revision
+/// mismatch is `StaleState`, oversized input is `InvalidCount`, and
+/// malformed/unrepresentable snapshot bytes are `InvalidValue`.
+///
+/// # Safety
+/// `runtime` must be a live handle. For nonzero `snapshot_length`,
+/// `snapshot` must reference that many readable bytes until this call
+/// returns. No call may race with handle destruction.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_seed_state_snapshot_v1(
+    runtime: *mut NexaRuntime,
+    snapshot: *const u8,
+    snapshot_length: u32,
+    expected_generation: u64,
+    expected_state_revision: u64,
+) -> NexaFfiStatus {
+    status_boundary(|| {
+        if runtime.is_null() || (snapshot_length > 0 && snapshot.is_null()) {
+            return NexaFfiStatus::NullArgument;
+        }
+        if snapshot_length == 0 {
+            return NexaFfiStatus::InvalidCount;
+        }
+        if snapshot_length as usize > nexa_program::MAX_SNAPSHOT_TOTAL_BYTES {
+            return NexaFfiStatus::InvalidCount;
+        }
+        // SAFETY: Pointer readability and lifetime are caller obligations;
+        // the bounded length above was checked before forming the slice.
+        let bytes = unsafe { std::slice::from_raw_parts(snapshot, snapshot_length as usize) };
+        // Copy before locking so decode/reconcile never extends the borrow
+        // of caller memory beyond this call's locked section.
+        let owned = bytes.to_vec();
+        // SAFETY: Required by this function's handle contract.
+        let runtime = unsafe { &*runtime };
+        let mut state = match runtime.state.lock() {
+            Ok(state) => state,
+            Err(_) => return NexaFfiStatus::LockPoisoned,
+        };
+        if !state.async_tasks.is_empty() {
+            return NexaFfiStatus::TaskLimit;
+        }
+        if state.snapshot_seeded || state.seed_window_closed {
+            return NexaFfiStatus::InvalidValue;
+        }
+        let Some(loaded) = state.program.as_ref() else {
+            return NexaFfiStatus::InvalidProgram;
+        };
+        if state.generation != expected_generation {
+            return NexaFfiStatus::StaleGeneration;
+        }
+        let seeded = match loaded.vm.seed_state_from_snapshot_bytes(
+            &owned,
+            Some(expected_generation),
+            Some(expected_state_revision),
+        ) {
+            Ok(state) => state,
+            Err(nexa_vm::SnapshotCodecError::GenerationMismatch { .. }) => {
+                return NexaFfiStatus::StaleGeneration;
+            }
+            Err(nexa_vm::SnapshotCodecError::StateRevisionMismatch { .. }) => {
+                return NexaFfiStatus::StaleState;
+            }
+            Err(nexa_vm::SnapshotCodecError::Limit(_)) => {
+                return NexaFfiStatus::InvalidCount;
+            }
+            Err(_) => return NexaFfiStatus::InvalidValue,
+        };
+        let Some(loaded) = state.program.as_mut() else {
+            return NexaFfiStatus::InvalidProgram;
+        };
+        loaded.state = seeded;
+        state.state_revision = expected_state_revision;
+        state.snapshot_seeded = true;
+        NexaFfiStatus::Ok
+    })
 }
 
 /// Applies a complete NXPD frame and VM-verifies its candidate before commit.
@@ -800,6 +903,9 @@ pub unsafe extern "C" fn nexa_runtime_apply_program_delta_v1(
         state.generation = next_generation;
         state.revision = candidate.revision;
         state.state_revision = 0;
+        // A delta candidate is reconciled during apply; it is not seedable.
+        state.snapshot_seeded = true;
+        state.seed_window_closed = true;
         state.schema.clear();
         state.values.clear();
         state.declarations = candidate.declarations;
@@ -974,6 +1080,9 @@ fn prepare_program_delta(
         generation,
         revision: candidate.revision,
         state_revision: 0,
+        // A forked delta candidate is reconciled during preparation.
+        snapshot_seeded: true,
+        seed_window_closed: true,
         schema: BTreeMap::new(),
         values: BTreeMap::new(),
         declarations: candidate.declarations,
@@ -1075,7 +1184,7 @@ pub unsafe extern "C" fn nexa_runtime_copy_program_snapshot_v1(
         }
         // SAFETY: Required by this function's handle contract.
         let runtime = unsafe { &*runtime };
-        let state = match runtime.state.lock() {
+        let mut state = match runtime.state.lock() {
             Ok(state) => state,
             Err(_) => return NexaFfiStatus::LockPoisoned,
         };
@@ -1158,6 +1267,9 @@ pub unsafe extern "C" fn nexa_runtime_copy_program_snapshot_v1(
                 ptr::copy_nonoverlapping(values.as_ptr(), state_output, state_length as usize)
             };
         }
+        // A copied snapshot is the first render input; seeding after it
+        // would silently race the rendered tree, so the window closes here.
+        state.seed_window_closed = true;
         NexaFfiStatus::Ok
     })
 }
@@ -1361,6 +1473,7 @@ pub unsafe extern "C" fn nexa_runtime_invoke_v1(
         };
         loaded.state = next_state;
         state.state_revision = next_state_revision;
+        state.seed_window_closed = true;
         NexaFfiStatus::Ok
     })
 }
@@ -1547,6 +1660,7 @@ pub unsafe extern "C" fn nexa_runtime_start_async_v1(
                     loaded.state = next_state;
                 }
                 state.state_revision = next_state_revision;
+                state.seed_window_closed = true;
                 // SAFETY: Output pointers were checked before the VM ran.
                 unsafe {
                     ptr::write_unaligned(out_task, task_token);
@@ -1575,6 +1689,7 @@ pub unsafe extern "C" fn nexa_runtime_start_async_v1(
                     loaded.state = next_state;
                 }
                 state.state_revision = next_state_revision;
+                state.seed_window_closed = true;
                 state.async_tasks.insert(
                     task_id,
                     ActiveAsyncTask {
@@ -1785,6 +1900,7 @@ pub unsafe extern "C" fn nexa_runtime_resume_async_v1(
                     loaded.state = next_state;
                 }
                 state.state_revision = next_state_revision;
+                state.seed_window_closed = true;
                 // SAFETY: Output pointer was checked before state changes.
                 unsafe { ptr::write_unaligned(out_completed, 1) };
                 NexaFfiStatus::Ok
@@ -1810,6 +1926,7 @@ pub unsafe extern "C" fn nexa_runtime_resume_async_v1(
                     loaded.state = next_state;
                 }
                 state.state_revision = next_state_revision;
+                state.seed_window_closed = true;
                 state.async_tasks.insert(
                     task_id,
                     ActiveAsyncTask {
@@ -2298,6 +2415,267 @@ mod tests {
             },
             NexaFfiStatus::Ok
         );
+    }
+
+    fn seed_snapshot_bytes(fingerprint: u8, value: i32, generation: u64, revision: u64) -> Vec<u8> {
+        let mut source = portable_state_program();
+        source.state_schema.slots[0].type_fingerprint = [fingerprint; 32];
+        let vm = VerifiedProgram::verify(source, VmLimits::default()).expect("source program");
+        let identity = vm
+            .state_identity(nexa_bytecode::StateId(5))
+            .expect("state identity")
+            .clone();
+        let mut state = VmState::new();
+        state.set(identity, Value::I32(value));
+        nexa_vm::encode_state_snapshot(&state, &vm, generation, revision).expect("encode seed")
+    }
+
+    fn loaded_state_value(runtime: &NexaRuntime) -> Option<Value> {
+        let state = runtime.state.lock().expect("runtime lock");
+        let loaded = state.program.as_ref()?;
+        let identity = loaded.vm.state_identity(nexa_bytecode::StateId(5))?;
+        loaded.state.get(identity).cloned()
+    }
+
+    #[test]
+    fn seed_state_snapshot_applies_before_first_snapshot_and_rejects_replay() {
+        let runtime = NexaRuntime::new(0);
+        let runtime_ptr = &runtime as *const _ as *mut _;
+        // Empty runtime: nothing loaded to seed.
+        let snapshot = seed_snapshot_bytes(3, 99, 5, 7);
+        assert_eq!(
+            unsafe {
+                nexa_runtime_seed_state_snapshot_v1(
+                    runtime_ptr,
+                    snapshot.as_ptr(),
+                    snapshot.len() as u32,
+                    5,
+                    7,
+                )
+            },
+            NexaFfiStatus::InvalidProgram
+        );
+
+        let bytes = portable_state_program()
+            .encode()
+            .expect("encode candidate program");
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_at_revision_v1(
+                    runtime_ptr,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    5,
+                    0,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(loaded_state_value(&runtime), Some(Value::I32(42)));
+
+        // Generation/revision expectations and tampered bytes fail
+        // atomically: the initializer state is untouched.
+        for (generation, revision, expected) in [
+            (4, 7, NexaFfiStatus::StaleGeneration),
+            (5, 8, NexaFfiStatus::StaleState),
+        ] {
+            assert_eq!(
+                unsafe {
+                    nexa_runtime_seed_state_snapshot_v1(
+                        runtime_ptr,
+                        snapshot.as_ptr(),
+                        snapshot.len() as u32,
+                        generation,
+                        revision,
+                    )
+                },
+                expected
+            );
+            assert_eq!(loaded_state_value(&runtime), Some(Value::I32(42)));
+        }
+        let mut tampered = snapshot.clone();
+        // Byte 102 is the first reserved byte of the sole record (after the
+        // 40-byte header, identity fields, fingerprint, and value tag).
+        tampered[102] ^= 0x01;
+        assert_eq!(
+            unsafe {
+                nexa_runtime_seed_state_snapshot_v1(
+                    runtime_ptr,
+                    tampered.as_ptr(),
+                    tampered.len() as u32,
+                    5,
+                    7,
+                )
+            },
+            NexaFfiStatus::InvalidValue
+        );
+        assert_eq!(loaded_state_value(&runtime), Some(Value::I32(42)));
+
+        // Oversized input is rejected by count before decode.
+        assert_eq!(
+            unsafe {
+                nexa_runtime_seed_state_snapshot_v1(
+                    runtime_ptr,
+                    snapshot.as_ptr(),
+                    (nexa_program::MAX_SNAPSHOT_TOTAL_BYTES + 1) as u32,
+                    5,
+                    7,
+                )
+            },
+            NexaFfiStatus::InvalidCount
+        );
+
+        // The real seed lands before any invoke: an immediate snapshot copy
+        // at the seeded revision returns the seeded value, not 42.
+        assert_eq!(
+            unsafe {
+                nexa_runtime_seed_state_snapshot_v1(
+                    runtime_ptr,
+                    snapshot.as_ptr(),
+                    snapshot.len() as u32,
+                    5,
+                    7,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(loaded_state_value(&runtime), Some(Value::I32(99)));
+        let mut info = NexaRuntimeSnapshotInfo::default();
+        assert_eq!(
+            unsafe { nexa_runtime_program_snapshot_info_v1(runtime_ptr, &mut info) },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!((info.generation, info.state_revision), (5, 7));
+        let mut program_out = vec![0u8; info.program_length as usize];
+        let mut state_out = vec![0u8; info.state_length as usize];
+        let (mut required_program, mut required_state) = (0u32, 0u32);
+        assert_eq!(
+            unsafe {
+                nexa_runtime_copy_program_snapshot_v1(
+                    runtime_ptr,
+                    5,
+                    7,
+                    program_out.as_mut_ptr(),
+                    program_out.len() as u32,
+                    &mut required_program,
+                    state_out.as_mut_ptr(),
+                    state_out.len() as u32,
+                    &mut required_state,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        let decoded = nexa_vm::decode_state_snapshot(&state_out, "ffi.test").expect("decode copy");
+        assert_eq!((decoded.generation, decoded.state_revision), (5, 7));
+        let identity = decoded
+            .state
+            .iter()
+            .next()
+            .map(|(identity, _)| identity.clone())
+            .expect("seeded entry");
+        assert_eq!(decoded.state.get(&identity), Some(&Value::I32(99)));
+
+        // Double-seed (and seeding after the snapshot copy closed the
+        // window) is rejected with state untouched.
+        assert_eq!(
+            unsafe {
+                nexa_runtime_seed_state_snapshot_v1(
+                    runtime_ptr,
+                    snapshot.as_ptr(),
+                    snapshot.len() as u32,
+                    5,
+                    7,
+                )
+            },
+            NexaFfiStatus::InvalidValue
+        );
+        assert_eq!(loaded_state_value(&runtime), Some(Value::I32(99)));
+    }
+
+    #[test]
+    fn seed_state_snapshot_resets_fingerprint_changed_slots_and_rejects_after_invoke() {
+        // Fingerprint-changed candidate: the seeded 99 does not transfer;
+        // the slot resets to the candidate initializer (42).
+        let runtime = NexaRuntime::new(0);
+        let runtime_ptr = &runtime as *const _ as *mut _;
+        let mut candidate = portable_state_program();
+        candidate.state_schema.slots[0].type_fingerprint = [4; 32];
+        let bytes = candidate.encode().expect("encode candidate");
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_at_revision_v1(
+                    runtime_ptr,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    5,
+                    0,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        let snapshot = seed_snapshot_bytes(3, 99, 5, 7);
+        assert_eq!(
+            unsafe {
+                nexa_runtime_seed_state_snapshot_v1(
+                    runtime_ptr,
+                    snapshot.as_ptr(),
+                    snapshot.len() as u32,
+                    5,
+                    7,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(loaded_state_value(&runtime), Some(Value::I32(42)));
+
+        // After an invoke the seed window is closed on a fresh runtime.
+        let runtime = NexaRuntime::new(0);
+        let runtime_ptr = &runtime as *const _ as *mut _;
+        let bytes = portable_state_program().encode().expect("encode program");
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_at_revision_v1(
+                    runtime_ptr,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    5,
+                    0,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        let mut result = NexaVmResult {
+            value_tag: 0,
+            reserved: [0; 3],
+            value: NexaValuePayload { i64_value: 0 },
+        };
+        let mut required = 0u32;
+        assert_eq!(
+            unsafe {
+                nexa_runtime_invoke_v1(
+                    runtime_ptr,
+                    7,
+                    &mut result,
+                    ptr::null_mut(),
+                    0,
+                    &mut required,
+                )
+            },
+            NexaFfiStatus::Ok
+        );
+        assert_eq!(
+            unsafe {
+                nexa_runtime_seed_state_snapshot_v1(
+                    runtime_ptr,
+                    snapshot.as_ptr(),
+                    snapshot.len() as u32,
+                    5,
+                    7,
+                )
+            },
+            NexaFfiStatus::InvalidValue
+        );
+        assert_eq!(loaded_state_value(&runtime), Some(Value::I32(43)));
     }
 
     #[test]

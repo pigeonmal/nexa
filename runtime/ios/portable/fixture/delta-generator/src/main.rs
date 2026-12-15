@@ -116,6 +116,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     abi_version: capability.abi_version,
                 })
                 .collect(),
+            rollout_percent: None,
+            storage_schema_version: 0,
+            storage_migration: nexa_updates::StorageMigration::SameOrNewerCompatible,
         };
         // Public test key derived from a fixed seed; never used by product builds.
         let key = SigningKey::from_bytes(&[7; 32]);

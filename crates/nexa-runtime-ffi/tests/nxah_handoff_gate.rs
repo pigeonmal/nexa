@@ -894,6 +894,9 @@ mod ffi_import {
             },
             release_sequence: 2,
             activation: ActivationPolicy::Live,
+            rollout_percent: None,
+            storage_schema_version: 0,
+            storage_migration: nexa_updates::StorageMigration::SameOrNewerCompatible,
             program: ArtifactDigest {
                 size: program.len() as u64,
                 sha256: Sha256Digest::of(program),

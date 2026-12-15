@@ -7,8 +7,8 @@ use nexa_program::PortableProgram;
 use nexa_updates::{
     ActivationPolicy, ArtifactDigest, BundleArtifact, BundleManifest, CapabilityRequirement,
     HostPolicy, Platform, ResourceDigest, RuntimeCompatibility, SectionDigest, Sha256Digest,
-    TrustedBundleKey, UpdateError, VerifiedBundle, publish_tuf_bundle, sign_bundle_manifest,
-    verify_bundle, verify_tuf_bundle_target,
+    StorageMigration, TrustedBundleKey, UpdateError, VerifiedBundle, publish_tuf_bundle,
+    sign_bundle_manifest, verify_bundle, verify_tuf_bundle_target,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HELP: &str = "Usage:
-  nexa ota build (--source <App.nx> | --program <file.nxb>) [--resource n=<file> ...] --signing-key <raw-32-byte-seed> --key-id <id> --release-sequence <n> --platform <ios|android> --channel <name> --host-id <id> --out <file.nxota> [--vm-abi <n>] [--activation next-launch|live]
+  nexa ota build (--source <App.nx> | --program <file.nxb>) [--resource n=<file> ...] --signing-key <raw-32-byte-seed> --key-id <id> --release-sequence <n> --platform <ios|android> --channel <name> --host-id <id> --out <file.nxota> [--vm-abi <n>] [--activation next-launch|live] [--rollout-percent <0-100>] [--storage-schema-version <u64>] [--storage-migration <none|from:<v>|reset>]
   nexa ota verify (--bundle <file.nxota> | TUF options) --public-key <raw-32-byte-key> [host compatibility options]
     TUF options: --trusted-root <root.json> --metadata-url <https-or-file-url> --targets-url <https-or-file-url> --datastore <dir> --target <name>
   nexa ota publish --bundle <file.nxota> --public-key <raw-32-byte-key> --channel-dir <dir> [--baseline <file.nxota>] [host compatibility options]
@@ -176,6 +176,9 @@ fn build(args: &[String]) -> Result<String, OtaError> {
             "--vm-abi",
             "--activation",
             "--resource",
+            "--rollout-percent",
+            "--storage-schema-version",
+            "--storage-migration",
         ],
         &[],
     )?;
@@ -221,6 +224,26 @@ fn build(args: &[String]) -> Result<String, OtaError> {
         "live" => ActivationPolicy::Live,
         value => return Err(OtaError::InvalidOption("--activation", value.to_owned())),
     };
+    // Rollout/storage flags are validated fail-closed here, before any
+    // manifest is constructed or signed.
+    let rollout_percent = match args.one("--rollout-percent")? {
+        None => None,
+        Some(value) => {
+            let percent = parse_num::<u32>("--rollout-percent", value)?;
+            if percent > 100 {
+                return Err(OtaError::InvalidOption(
+                    "--rollout-percent",
+                    value.to_owned(),
+                ));
+            }
+            Some(percent as u8)
+        }
+    };
+    let storage_schema_version = match args.one("--storage-schema-version")? {
+        None => 0,
+        Some(value) => parse_num("--storage-schema-version", value)?,
+    };
+    let storage_migration = parse_storage_migration(args.one("--storage-migration")?)?;
 
     let program = PortableProgram::decode(&program_bytes)
         .map_err(|error| OtaError::Update(UpdateError::PortableProgram(error)))?;
@@ -280,7 +303,14 @@ fn build(args: &[String]) -> Result<String, OtaError> {
             })
             .collect(),
         required_capabilities: capabilities,
+        rollout_percent,
+        storage_schema_version,
+        storage_migration,
     };
+    // Fail closed on any invalid rollout/storage combination (e.g. a
+    // MigratableFrom source not below the declared schema version)
+    // before signing or writing output.
+    manifest.validate()?;
     let seed = read_key(&key_path)?;
     let signing_key = SigningKey::from_bytes(&seed);
     let public_key = signing_key
@@ -705,10 +735,17 @@ fn verify_artifact(
 }
 
 fn format_verified(value: &VerifiedBundle) -> String {
+    let rollout = match value.rollout_percent {
+        Some(percent) => percent.to_string(),
+        None => "absent(100)".to_owned(),
+    };
     format!(
-        "verified release {} program {}",
+        "verified release {} program {} rollout_percent={} storage_schema_version={} storage_migration={}",
         value.release_sequence,
-        hex_digest(value.program_digest)
+        hex_digest(value.program_digest),
+        rollout,
+        value.storage_schema_version,
+        value.storage_migration.label(),
     )
 }
 
@@ -1156,6 +1193,25 @@ fn io_error(path: &Path, error: std::io::Error) -> OtaError {
     OtaError::Io(path.to_owned(), error.to_string())
 }
 
+fn parse_storage_migration(value: Option<&str>) -> Result<StorageMigration, OtaError> {
+    match value {
+        None | Some("none") => Ok(StorageMigration::SameOrNewerCompatible),
+        Some("reset") => Ok(StorageMigration::ResetRequired),
+        Some(value) => match value.strip_prefix("from:") {
+            Some(raw) if !raw.is_empty() => {
+                let from = parse_num::<u64>("--storage-migration", raw).map_err(|_| {
+                    OtaError::InvalidOption("--storage-migration", value.to_owned())
+                })?;
+                Ok(StorageMigration::MigratableFrom(from))
+            }
+            _ => Err(OtaError::InvalidOption(
+                "--storage-migration",
+                value.to_owned(),
+            )),
+        },
+    }
+}
+
 fn parse_platform(value: &str) -> Result<Platform, OtaError> {
     match value {
         "ios" => Ok(Platform::Ios),
@@ -1325,6 +1381,113 @@ mod tests {
         let index = load_index(&channel.join("channel.json")).unwrap().unwrap();
         assert_eq!(index.last_known_good, None);
         assert_eq!(index.candidate, None);
+    }
+
+    #[test]
+    fn build_threads_rollout_and_storage_flags_into_signed_manifest_and_verify_prints_them() {
+        let temp = TempDir::new("nexa-ota-rollout-storage");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 45);
+        let bundle = temp.path().join("rollout.nxota");
+        let mut args = build_args(&program, &secret, &bundle, 7);
+        args.extend([
+            "--rollout-percent".to_owned(),
+            "25".to_owned(),
+            "--storage-schema-version".to_owned(),
+            "5".to_owned(),
+            "--storage-migration".to_owned(),
+            "from:2".to_owned(),
+        ]);
+        execute(&args).expect("build with rollout/storage flags");
+        let artifact = BundleArtifact::decode(&fs::read(&bundle).expect("read bundle"))
+            .expect("bundle decodes");
+        let manifest = &artifact.signed_manifest.manifest;
+        assert_eq!(manifest.rollout_percent, Some(25));
+        assert_eq!(manifest.storage_schema_version, 5);
+        assert_eq!(
+            manifest.storage_migration,
+            nexa_updates::StorageMigration::MigratableFrom(2)
+        );
+
+        let verify = execute(&[
+            "verify".to_owned(),
+            "--bundle".into(),
+            bundle.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ])
+        .expect("verify succeeds");
+        assert!(verify.contains("verified release 7"), "{verify}");
+        assert!(verify.contains("rollout_percent=25"), "{verify}");
+        assert!(verify.contains("storage_schema_version=5"), "{verify}");
+        assert!(verify.contains("storage_migration=from:2"), "{verify}");
+
+        // Reset form round-trips through build and verify as well.
+        let reset_bundle = temp.path().join("reset.nxota");
+        let mut args = build_args(&program, &secret, &reset_bundle, 8);
+        args.extend([
+            "--storage-schema-version".to_owned(),
+            "9".to_owned(),
+            "--storage-migration".to_owned(),
+            "reset".to_owned(),
+        ]);
+        execute(&args).expect("build reset bundle");
+        let verify = execute(&[
+            "verify".to_owned(),
+            "--bundle".into(),
+            reset_bundle.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ])
+        .expect("verify reset bundle");
+        assert!(verify.contains("rollout_percent=absent(100)"), "{verify}");
+        assert!(verify.contains("storage_migration=reset"), "{verify}");
+    }
+
+    #[test]
+    fn build_rejects_invalid_rollout_and_storage_flags_before_signing() {
+        let temp = TempDir::new("nexa-ota-rollout-invalid");
+        let program = portable(temp.path());
+        let (secret, _public) = keys(temp.path(), 46);
+
+        // Percent above 100.
+        let out = temp.path().join("bad-percent.nxota");
+        let mut args = build_args(&program, &secret, &out, 7);
+        args.extend(["--rollout-percent".to_owned(), "101".to_owned()]);
+        let error = execute(&args).unwrap_err().to_string();
+        assert!(error.contains("--rollout-percent"), "{error}");
+        assert!(
+            !out.exists(),
+            "invalid percent must fail before signing/output"
+        );
+
+        // Unparseable and unknown migration forms.
+        for (index, value) in [(0usize, "sideways"), (1, "from:"), (2, "from:x")] {
+            let out = temp.path().join(format!("bad-migration-{index}.nxota"));
+            let mut args = build_args(&program, &secret, &out, 7);
+            args.extend(["--storage-migration".to_owned(), value.to_owned()]);
+            let error = execute(&args).unwrap_err().to_string();
+            assert!(error.contains("--storage-migration"), "{error}");
+            assert!(
+                !out.exists(),
+                "invalid migration must fail before signing/output"
+            );
+        }
+
+        // Migration source not below the declared candidate version.
+        let out = temp.path().join("bad-from.nxota");
+        let mut args = build_args(&program, &secret, &out, 7);
+        args.extend([
+            "--storage-schema-version".to_owned(),
+            "2".to_owned(),
+            "--storage-migration".to_owned(),
+            "from:2".to_owned(),
+        ]);
+        assert!(execute(&args).is_err());
+        assert!(
+            !out.exists(),
+            "invalid from-version must fail before signing/output"
+        );
     }
 
     #[test]

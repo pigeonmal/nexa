@@ -378,3 +378,108 @@ internal object NexaAotStateHandoff {
         }
     }
 }
+
+/** Why an NXAH navigation path cannot be applied to a candidate program. */
+internal sealed interface NexaLiveNavigationIncompatibility {
+    /** A route's DeclarationId is absent from the candidate registry. */
+    data class MissingDeclaration(val declarationId: UInt) : NexaLiveNavigationIncompatibility
+
+    /** The registry maps a route to a template not declared as a screen. */
+    data class MissingScreen(val screenId: Long) : NexaLiveNavigationIncompatibility
+
+    /** The first route is not the candidate's root screen. */
+    data class RootMismatch(val expected: Long, val actual: Long) : NexaLiveNavigationIncompatibility
+
+    /** Consecutive routes lack a navigate edge in the parent screen. */
+    data class BrokenParentChain(val from: Long, val to: Long) : NexaLiveNavigationIncompatibility
+
+}
+
+internal sealed interface NexaLiveNavigationMappingResult {
+    /** Compatible: stack to push above the root screen (empty/root-only -> []). */
+    data class Applied(val initialPath: List<Long>) : NexaLiveNavigationMappingResult
+
+    data class Incompatible(
+        val reason: NexaLiveNavigationIncompatibility,
+    ) : NexaLiveNavigationMappingResult
+}
+
+/**
+ * Maps an NXAH `navigationPath` (DeclarationIds, root first) onto a
+ * candidate program's screen template ids and validates the restored
+ * stack structurally: every DeclarationId must resolve through the
+ * candidate program's declaration registry (`DeclarationId -> TemplateId`,
+ * Template entries only; supplied by the caller, which owns the registry —
+ * compact `.nxb` programs do not embed it), every mapped template must be
+ * a declared candidate screen, the first route must be the candidate's
+ * initial (root) screen, and each consecutive pair must be connected by
+ * a navigate edge in the parent screen's content. Any violation must
+ * defer the Live activation as `INCOMPATIBLE_CONTINUATION`; an empty
+ * path is compatible and yields the root-only stack.
+ *
+ * JVM-pure so the mapping contract is unit-testable without a device or
+ * the native library; the Compose NavHost applies [Applied] post-mount.
+ */
+internal object NexaLiveNavigationMapping {
+    fun map(
+        navigationPath: List<UInt>,
+        declarationRegistry: Map<UInt, UInt>,
+        initialScreen: Long,
+        screens: Map<Long, List<Long>>,
+    ): NexaLiveNavigationMappingResult {
+        if (navigationPath.isEmpty()) return NexaLiveNavigationMappingResult.Applied(emptyList())
+        val mapped = ArrayList<Long>(navigationPath.size)
+        for (declaration in navigationPath) {
+            val template = declarationRegistry[declaration]
+                ?: return NexaLiveNavigationMappingResult.Incompatible(
+                    NexaLiveNavigationIncompatibility.MissingDeclaration(declaration),
+                )
+            val screenId = template.toLong()
+            if (screenId !in screens) {
+                return NexaLiveNavigationMappingResult.Incompatible(
+                    NexaLiveNavigationIncompatibility.MissingScreen(screenId),
+                )
+            }
+            mapped.add(screenId)
+        }
+        val root = mapped.first()
+        if (root != initialScreen) {
+            return NexaLiveNavigationMappingResult.Incompatible(
+                NexaLiveNavigationIncompatibility.RootMismatch(initialScreen, root),
+            )
+        }
+        for (index in 0 until mapped.lastIndex) {
+            val parent = mapped[index]
+            val child = mapped[index + 1]
+            if (child !in screens.getValue(parent)) {
+                return NexaLiveNavigationMappingResult.Incompatible(
+                    NexaLiveNavigationIncompatibility.BrokenParentChain(parent, child),
+                )
+            }
+        }
+        return NexaLiveNavigationMappingResult.Applied(mapped.drop(1))
+    }
+
+    fun map(
+        navigationPath: List<UInt>,
+        declarationRegistry: Map<UInt, UInt>,
+        app: NexaPortableAppProgram,
+    ): NexaLiveNavigationMappingResult {
+        val screens = app.screens.associate { screen ->
+            screen.id to navigateDestinations(screen.content)
+        }
+        return map(navigationPath, declarationRegistry, app.initialScreen, screens)
+    }
+
+    fun navigateDestinations(node: NexaPortableNode): List<Long> = when (node) {
+        is NexaPortableNode.NavigateNode -> listOf(node.destination)
+        is NexaPortableNode.ColumnNode -> node.children.flatMap(::navigateDestinations)
+        is NexaPortableNode.RowNode -> node.children.flatMap(::navigateDestinations)
+        is NexaPortableNode.StackNode -> node.children.flatMap(::navigateDestinations)
+        is NexaPortableNode.BranchNode -> navigateDestinations(node.child)
+        is NexaPortableNode.VirtualizedCountNode -> navigateDestinations(node.rowTemplate)
+        is NexaPortableNode.TextNode,
+        is NexaPortableNode.ImageNode,
+        is NexaPortableNode.ButtonNode -> emptyList()
+    }
+}

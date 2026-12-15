@@ -124,6 +124,14 @@ final class NexaPortableRuntimeSession: ObservableObject {
     /// constants unchanged.
     var contentCatalogResolver: NexaPortableContentCatalogResolver?
 
+    /// Screen template ids pushed onto the root screen after a Live
+    /// handoff, mapped from the NXAH navigation path against the
+    /// candidate program (see `NexaLiveNavigationMapping`). Empty for
+    /// baseline/NextLaunch sessions (root only). Set by the Live bootstrap
+    /// before the session is handed to the host mount callback, so the
+    /// first render already carries the restored stack.
+    var initialNavigationPath: [UInt64] = []
+
     var hasPendingLiveActivation: Bool { pendingLiveActivation != nil }
 
     init(runtime: NexaPortableRuntime) {
@@ -607,6 +615,7 @@ struct NexaPortableRuntimeHost: View {
             NexaPortableAppHost(
                 program: mounted.app,
                 bindings: mounted.bindings,
+                initialPath: session.initialNavigationPath,
                 dispatch: { functionID, mountedInstance, cancellationScope in
                     session.dispatch(
                         functionID: functionID,

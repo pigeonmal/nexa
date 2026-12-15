@@ -397,6 +397,23 @@ impl RecoveryLedger {
         StartupSelection::Baseline(self.baseline)
     }
 
+    /// Selects the fallback position (last-known-good, then baseline)
+    /// without activating or removing a staged candidate. Used when the
+    /// candidate is not selectable for a non-failure reason (outside its
+    /// staged-rollout cohort, or its persistent-storage transition is not
+    /// currently permitted): the candidate stays staged so a later percent
+    /// raise or version change can admit it. Precondition: any retained
+    /// candidate is `Staged`, not active-pending-health.
+    pub fn select_on_startup_without_candidate(&mut self) -> StartupSelection {
+        self.prepared_live = None;
+        if let Some(known_good) = self.last_known_good {
+            self.active_slot = RecoverySlot::LastKnownGood;
+            return StartupSelection::LastKnownGood(known_good);
+        }
+        self.active_slot = RecoverySlot::Baseline;
+        StartupSelection::Baseline(self.baseline)
+    }
+
     /// Promotes the candidate only after startup or live health succeeds.
     pub fn confirm_candidate_healthy(&mut self) -> Result<RecoveryOutcome, RecoveryError> {
         if self.active_slot != RecoverySlot::Candidate {

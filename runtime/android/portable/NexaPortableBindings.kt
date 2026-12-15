@@ -266,6 +266,30 @@ internal class NexaPortableRuntimeHandle private constructor(
 }
 
 /**
+ * JVM-pure pre-JNI contract for `seedStateSnapshot`: a live handle, a
+ * direct bounded NXVS buffer, and generation/revision values that fit
+ * the signed JNI carriers. Kept outside [NexaPortableBindings] (whose
+ * initialization loads the native library) so host JVM unit tests can
+ * pin the fail-closed wrapper contract without a device or JNI.
+ */
+internal object NexaPortableSeedSnapshotContract {
+    /** NXVS snapshot byte ceiling (matches the Rust codec cap). */
+    const val MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+
+    fun isValid(
+        runtimeHandle: Long,
+        encodedSnapshot: ByteBuffer,
+        expectedGeneration: ULong,
+        expectedStateRevision: ULong,
+    ): Boolean =
+        runtimeHandle != 0L &&
+            expectedGeneration <= MAX_RUNTIME_GENERATION &&
+            expectedStateRevision <= MAX_RUNTIME_GENERATION &&
+            encodedSnapshot.isDirect &&
+            encodedSnapshot.slice().remaining() in 1..MAX_SNAPSHOT_BYTES
+}
+
+/**
  * Marshals the fixed-width v1 wire records into the shared Rust C ABI.
  *
  * Wire layout is little-endian. Each 24-byte record contains node id at byte
@@ -320,6 +344,45 @@ internal object NexaPortableBindings {
                 program,
                 programGeneration,
                 programRevision.toLong(),
+            )
+        } catch (_: IllegalArgumentException) {
+            return NexaPortableProgramResult.InvalidBuffer
+        }
+        return if (status == STATUS_OK) NexaPortableProgramResult.Loaded
+        else NexaPortableProgramResult.NativeFailure(status)
+    }
+
+    /**
+     * Seeds a just-loaded program's VM state from one bounded NXVS
+     * snapshot before the first invoke/render. The Rust runtime decodes
+     * and reconciles atomically (exact full identity + type fingerprint;
+     * changed/new slots take declared initializers); any failure leaves
+     * the loaded initializer state untouched. Call only immediately
+     * after [loadProgram]; seeding twice, seeding after invoke/snapshot,
+     * or seeding an empty runtime fails closed. See
+     * `nexa_runtime_seed_state_snapshot_v1` in the FFI header. JVM
+     * callers with a closed handle or an oversized/non-direct buffer are
+     * rejected here without touching JNI.
+     */
+    fun seedStateSnapshot(
+        runtimeHandle: Long,
+        encodedSnapshot: ByteBuffer,
+        expectedGeneration: ULong,
+        expectedStateRevision: ULong,
+    ): NexaPortableProgramResult {
+        if (!NexaPortableSeedSnapshotContract.isValid(
+                runtimeHandle, encodedSnapshot, expectedGeneration, expectedStateRevision,
+            )
+        ) {
+            return NexaPortableProgramResult.InvalidBuffer
+        }
+        val snapshot = encodedSnapshot.slice()
+        val status = try {
+            nativeSeedStateSnapshot(
+                runtimeHandle,
+                snapshot,
+                expectedGeneration.toLong(),
+                expectedStateRevision.toLong(),
             )
         } catch (_: IllegalArgumentException) {
             return NexaPortableProgramResult.InvalidBuffer
@@ -990,6 +1053,14 @@ internal object NexaPortableBindings {
         encodedProgram: ByteBuffer,
         programGeneration: Long,
         programRevision: Long,
+    ): Int
+
+    @JvmStatic
+    private external fun nativeSeedStateSnapshot(
+        runtimeHandle: Long,
+        encodedSnapshot: ByteBuffer,
+        expectedGeneration: Long,
+        expectedStateRevision: Long,
     ): Int
 
     @JvmStatic

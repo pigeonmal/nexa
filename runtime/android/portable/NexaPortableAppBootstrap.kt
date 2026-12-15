@@ -287,6 +287,9 @@ internal object NexaPortableAppBootstrap {
         runtimeFactory: () -> NexaPortableRuntimeHandle? = {
             NexaPortableBindings.createRuntime()
         },
+        seedSnapshot: ByteBuffer? = null,
+        expectedStateRevision: ULong = 0uL,
+        initialNavigationPath: List<Long> = emptyList(),
     ): NexaPortableBootstrapResult {
         if (!encodedProgram.isDirect || initialGeneration < 0L) {
             return NexaPortableBootstrapResult.Failed(NexaPortableProgramResult.InvalidBuffer)
@@ -320,8 +323,32 @@ internal object NexaPortableAppBootstrap {
                 return NexaPortableBootstrapResult.Failed(loadResult)
             }
 
+            // Live handoff only: seed the just-loaded candidate VM from
+            // the staged NXVS snapshot before the session (and its first
+            // render projection) exists. Null seed = baseline/NextLaunch
+            // behavior, byte-identical to before.
+            if (seedSnapshot != null) {
+                val seedResult = withContext(Dispatchers.Default) {
+                    val handle = ownedRuntime.borrowedHandle
+                        ?: return@withContext NexaPortableProgramResult.InvalidBuffer
+                    NexaPortableBindings.seedStateSnapshot(
+                        handle,
+                        seedSnapshot,
+                        expectedGeneration = initialGeneration.toULong(),
+                        expectedStateRevision = expectedStateRevision,
+                    )
+                }
+                if (seedResult != NexaPortableProgramResult.Loaded) {
+                    ownedRuntime.close()
+                    return NexaPortableBootstrapResult.Failed(seedResult)
+                }
+            }
+
             return when (val opened = NexaPortableRuntimeSession.open(ownedRuntime)) {
-                is NexaPortableSessionOpenResult.Ready -> NexaPortableBootstrapResult.Ready(opened.session)
+                is NexaPortableSessionOpenResult.Ready -> {
+                    opened.session.initialNavigationPath = initialNavigationPath
+                    NexaPortableBootstrapResult.Ready(opened.session)
+                }
                 is NexaPortableSessionOpenResult.Failed -> NexaPortableBootstrapResult.Failed(opened.failure)
             }
         } catch (cancelled: CancellationException) {
@@ -332,5 +359,33 @@ internal object NexaPortableAppBootstrap {
             NexaPortableBootstrapResult.Failed(NexaPortableProgramResult.InvalidProgram)
         }
     }
+
+    /**
+     * Opens a Live candidate program seeded from the staged NXVS
+     * snapshot (generation = [initialGeneration], state revision =
+     * [expectedStateRevision]) before first render, recording the
+     * already-validated [initialNavigationPath] on the session. The
+     * caller validates the NXAH navigation path against the candidate
+     * program with [NexaLiveNavigationMapping] first and defers via the
+     * session/store arbitration on incompatibility; this entry point is
+     * only called for a compatible, safe candidate.
+     */
+    suspend fun openLiveCandidateProgram(
+        encodedProgram: ByteBuffer,
+        seedSnapshot: ByteBuffer,
+        expectedStateRevision: ULong,
+        initialGeneration: Long = 1L,
+        initialNavigationPath: List<Long> = emptyList(),
+        runtimeFactory: () -> NexaPortableRuntimeHandle? = {
+            NexaPortableBindings.createRuntime()
+        },
+    ): NexaPortableBootstrapResult = openProgram(
+        encodedProgram = encodedProgram,
+        initialGeneration = initialGeneration,
+        runtimeFactory = runtimeFactory,
+        seedSnapshot = seedSnapshot,
+        expectedStateRevision = expectedStateRevision,
+        initialNavigationPath = initialNavigationPath,
+    )
 }
 

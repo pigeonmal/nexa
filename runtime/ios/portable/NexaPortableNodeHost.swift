@@ -312,7 +312,23 @@ struct NexaPortableAppHost: View {
     let program: NexaPortableAppProgram
     let bindings: NexaPortableBindingStore
     let dispatch: (UInt32, UInt64, UInt64) -> Void
-    @State private var path: [UInt64] = []
+    @State private var path: [UInt64]
+
+    /// `initialPath` is the restored Live-handoff stack pushed above the
+    /// root screen (empty = root only, the historical behavior). The
+    /// caller must have validated it against this program; ids with no
+    /// matching screen render nothing.
+    init(
+        program: NexaPortableAppProgram,
+        bindings: NexaPortableBindingStore,
+        initialPath: [UInt64] = [],
+        dispatch: @escaping (UInt32, UInt64, UInt64) -> Void
+    ) {
+        self.program = program
+        self.bindings = bindings
+        self.dispatch = dispatch
+        _path = State(initialValue: initialPath)
+    }
 
     private var screensByID: [UInt64: NexaPortableScreen] {
         Dictionary(uniqueKeysWithValues: program.screens.map { ($0.id, $0) })

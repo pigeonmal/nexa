@@ -243,26 +243,39 @@ in the FFI from the candidate `.nxb` — with atomic rollback on any
 decode/context/schema failure; caller-asserted source
 release/generation/revision/schema-digest and the candidate digest
 (SHA-256 of the verified candidate program bytes) bind the context.
-Live activation then runs the existing prepare/commit ledger flow, seeded
-with the staged NXVS snapshot at the host layer (there is no
-`NexaRuntime` snapshot-seed extern yet; a booted candidate otherwise mounts
-its own initializers). Deferral is deterministic and host-arbitrated
+Live activation then runs the existing prepare/commit ledger flow, and the
+candidate VM is seeded directly from the staged NXVS snapshot before its
+first render via `nexa_runtime_seed_state_snapshot_v1` (bounded, atomic:
+generation/revision expectations checked, entries reconciled by full
+identity + fingerprint with resets to declared initializers, double-seed
+rejected; hosts open candidates through this seeded path — there is no
+mount-with-initializers-then-overwrite). Validated NXAH navigation routes
+(declaration ids mapped through the caller-supplied candidate declaration
+registry) are applied in-session on both hosts; any removed or structurally
+changed route defers instead. Deferral is deterministic and host-arbitrated
 (`Defer -> NextLaunch`): focused/typing text input defers as
 `UnsafeTransactionBoundary`, marked critical flows and in-flight async work
-as `NonInterruptibleOperation`, structural navigation/state-schema
-incompatibility as `IncompatibleContinuation`/`IncompatibleState`, with
-native-transition precedence; navigation routes in the envelope are
-validated but not yet applied to session navigation, and prepared tokens
-are process-local (a restart loses the staged snapshot; the candidate
-remains staged for NextLaunch).
+as `NonInterruptibleOperation`, structural navigation/state-schema/storage
+incompatibility as `IncompatibleContinuation`/`IncompatibleState`/
+`PersistentMigrationNotRollbackSafe`, with native-transition precedence.
+Prepared tokens are process-local by design (a restart loses the staged
+snapshot; the candidate remains staged and the host re-exports/re-imports).
 The pony-effect proof (Rust InstallStore/VM, iOS macOS-host harness,
 Android JVM) mounts a baseline, Live-activates a candidate adding a new
 screen/component tree/function/navigation route plus strings/theme/image
 resources in the same host binary, and preserves counter state by full
 `StateIdentity`+fingerprint (fingerprint-changed slots reset to declared
-initializers). The NXAH handoff latency gate measures **0.83 ms** median
-(FFI import, 213 slots) and 0.38 ms on the direct Rust path against the
-16 ms budget.
+initializers). The NXAH handoff latency gate measures **0.81 ms** median
+(FFI import, 213 slots) and 0.45 ms on the direct Rust path against the
+16 ms budget. Staged rollout and storage migration are signed manifest
+extensions (backward-compatible: default manifests keep byte-identical
+legacy encoding): `rollout_percent` admits a deterministic cohort
+`SHA-256(host_id‖app_id‖channel‖release_sequence) mod 100 < percent`
+(out-of-cohort candidates stay staged and GC-reachable; raises are
+monotonic per cohort), and `storage_schema_version`/`storage_migration`
+enforce fail-closed transition policies (carry / declared migratable-from
+active / reset-required pending flag; undeclared jumps and downgrades
+reject, and any storage change defers Live activation).
 
 ### Development transport envelopes
 

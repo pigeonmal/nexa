@@ -103,6 +103,18 @@ pub enum SnapshotCodecError {
     UnsupportedValueTag(u8),
     UnsupportedPortableValue,
     Reconciliation(nexa_program::StateTransferError),
+    /// Snapshot-seed generation expectation did not match the decoded
+    /// header (or, at the FFI layer, the candidate program generation).
+    GenerationMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    /// Snapshot-seed state-revision expectation did not match the decoded
+    /// header.
+    StateRevisionMismatch {
+        expected: u64,
+        actual: u64,
+    },
 }
 
 impl fmt::Display for SnapshotCodecError {
@@ -129,6 +141,14 @@ impl fmt::Display for SnapshotCodecError {
             Self::Reconciliation(error) => {
                 write!(formatter, "state reconciliation failed: {error}")
             }
+            Self::GenerationMismatch { expected, actual } => write!(
+                formatter,
+                "NXVS snapshot generation mismatch: expected {expected}, actual {actual}"
+            ),
+            Self::StateRevisionMismatch { expected, actual } => write!(
+                formatter,
+                "NXVS snapshot state revision mismatch: expected {expected}, actual {actual}"
+            ),
         }
     }
 }
@@ -927,6 +947,93 @@ impl VerifiedProgram {
         active: &VmState,
     ) -> Result<VmState, SnapshotCodecError> {
         let active_snapshot = previous.portable_snapshot(active)?;
+        let schema = self.candidate_schema_for(&active_snapshot)?;
+        let prepared = active_snapshot.prepare_reconciliation(&schema)?;
+        self.state_from_portable(prepared.candidate())
+    }
+
+    /// Atomically seed this (candidate) program's state from a decoded NXVS
+    /// snapshot, for a runtime that has just loaded this program and has not
+    /// yet executed or rendered. Returns the complete replacement state; the
+    /// caller swaps it in only on success, so any failure leaves the current
+    /// state untouched.
+    ///
+    /// When `expected_generation` / `expected_state_revision` are supplied,
+    /// the decoded header must match them exactly. Reconciliation then
+    /// follows the same rules as [`Self::reconcile_state`]: exact
+    /// full-`StateIdentity` plus type-fingerprint matches transfer (including
+    /// per-instance entries whose declaration survives unchanged),
+    /// fingerprint-changed or new canonical slots take this program's
+    /// declared initializers, and entries with no candidate counterpart are
+    /// dropped. A decoded value this program cannot represent fails the
+    /// whole seed.
+    pub fn seed_state_from_decoded(
+        &self,
+        decoded: &DecodedStateSnapshot,
+        expected_generation: Option<u64>,
+        expected_state_revision: Option<u64>,
+    ) -> Result<VmState, SnapshotCodecError> {
+        if let Some(expected) = expected_generation
+            && expected != decoded.generation
+        {
+            return Err(SnapshotCodecError::GenerationMismatch {
+                expected,
+                actual: decoded.generation,
+            });
+        }
+        if let Some(expected) = expected_state_revision
+            && expected != decoded.state_revision
+        {
+            return Err(SnapshotCodecError::StateRevisionMismatch {
+                expected,
+                actual: decoded.state_revision,
+            });
+        }
+        let mut entries = Vec::with_capacity(decoded.state.len());
+        for (identity, value) in decoded.state.iter() {
+            let fingerprint = decoded.fingerprints.get(identity).ok_or(
+                SnapshotCodecError::MissingFingerprint(identity.state_declaration),
+            )?;
+            entries.push(StateSnapshotEntry {
+                identity: identity.clone(),
+                type_fingerprint: *fingerprint,
+                value: value_to_portable(value)?,
+            });
+        }
+        let source = PortableStateSnapshot::new(entries)?;
+        let schema = self.candidate_schema_for(&source)?;
+        let prepared = source.prepare_reconciliation(&schema)?;
+        self.state_from_portable(prepared.candidate())
+    }
+
+    /// Decode `bytes` as NXVS v1/v2 and seed from it in one step; see
+    /// [`Self::seed_state_from_decoded`]. The app identity used to upgrade
+    /// v1 records is this program's manifest identity (derived from its
+    /// canonical state identities; empty when the program declares no
+    /// state, in which case no v1 entry can transfer).
+    pub fn seed_state_from_snapshot_bytes(
+        &self,
+        bytes: &[u8],
+        expected_generation: Option<u64>,
+        expected_state_revision: Option<u64>,
+    ) -> Result<VmState, SnapshotCodecError> {
+        let app_identity = self
+            .state_identities
+            .values()
+            .next()
+            .map(|identity| identity.app.clone())
+            .unwrap_or_default();
+        let decoded = decode_state_snapshot(bytes, &app_identity)?;
+        self.seed_state_from_decoded(&decoded, expected_generation, expected_state_revision)
+    }
+
+    /// Candidate schema for reconciliation/seeding: canonical slots with
+    /// their declared initializers, plus non-canonical source entries whose
+    /// declaration survives in this program with a matching fingerprint.
+    fn candidate_schema_for(
+        &self,
+        source: &PortableStateSnapshot,
+    ) -> Result<Vec<StateSchemaEntry>, SnapshotCodecError> {
         let mut schema = Vec::new();
         let mut declared_fingerprints = std::collections::BTreeMap::new();
         for (identity, fingerprint) in self.state_schema_identities() {
@@ -949,7 +1056,7 @@ impl VerifiedProgram {
         // it from the canonical initializer on next mount.
         let canonical: std::collections::BTreeSet<_> =
             schema.iter().map(|entry| entry.identity.clone()).collect();
-        for entry in active_snapshot.entries() {
+        for entry in source.entries() {
             if canonical.contains(&entry.identity) {
                 continue;
             }
@@ -966,8 +1073,7 @@ impl VerifiedProgram {
                 initializer: None,
             });
         }
-        let prepared = active_snapshot.prepare_reconciliation(&schema)?;
-        self.state_from_portable(prepared.candidate())
+        Ok(schema)
     }
 
     fn initializers(&self) -> &VmState {
@@ -1161,6 +1267,72 @@ mod tests {
             .expect("reconcile changed fingerprint");
         assert_eq!(reset.get(&identity(0, None)), Some(&Value::I32(7)));
         assert_eq!(reset.get(&identity(7, None)), None);
+    }
+
+    #[test]
+    fn seed_from_snapshot_bytes_transfers_and_resets_by_fingerprint() {
+        // Source state encoded by a same-schema program at generation 9 /
+        // revision 4: canonical 99 and a mounted instance 55.
+        let source_vm = verified(3);
+        let mut source_state = VmState::new();
+        source_state.set(identity(0, None), Value::I32(99));
+        source_state.set(identity(7, None), Value::I32(55));
+        let bytes = encode_state_snapshot(&source_state, &source_vm, 9, 4).expect("encode");
+
+        // Matching candidate: seeded values land before any execution.
+        let candidate = verified(3);
+        let seeded = candidate
+            .seed_state_from_snapshot_bytes(&bytes, Some(9), Some(4))
+            .expect("seed same fingerprint");
+        assert_eq!(seeded.get(&identity(0, None)), Some(&Value::I32(99)));
+        assert_eq!(seeded.get(&identity(7, None)), Some(&Value::I32(55)));
+
+        // Fingerprint-changed candidate: canonical resets to its declared
+        // initializer (7) and the per-instance entry drops, exactly like
+        // delta reconciliation.
+        let changed = verified(4);
+        let seeded = changed
+            .seed_state_from_snapshot_bytes(&bytes, Some(9), Some(4))
+            .expect("seed changed fingerprint");
+        assert_eq!(seeded.get(&identity(0, None)), Some(&Value::I32(7)));
+        assert_eq!(seeded.get(&identity(7, None)), None);
+
+        // Generation / revision expectations are enforced atomically.
+        assert!(matches!(
+            candidate.seed_state_from_snapshot_bytes(&bytes, Some(8), Some(4)),
+            Err(SnapshotCodecError::GenerationMismatch {
+                expected: 8,
+                actual: 9
+            })
+        ));
+        assert!(matches!(
+            candidate.seed_state_from_snapshot_bytes(&bytes, Some(9), Some(3)),
+            Err(SnapshotCodecError::StateRevisionMismatch {
+                expected: 3,
+                actual: 4
+            })
+        ));
+        // Tampered bytes fail decoding; no state is produced.
+        let mut tampered = bytes.clone();
+        tampered[20] ^= 0x01;
+        assert!(
+            candidate
+                .seed_state_from_snapshot_bytes(&tampered, Some(9), Some(4))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn seed_from_decoded_without_expectations_matches_reconcile_rules() {
+        let previous = verified(3);
+        let mut active = VmState::new();
+        active.set(identity(0, None), Value::I32(42));
+        let encoded = encode_state_snapshot(&active, &previous, 2, 7).expect("encode");
+        let decoded = decode_state_snapshot(&encoded, "snapshot.test").expect("decode");
+        let seeded = verified(3)
+            .seed_state_from_decoded(&decoded, None, None)
+            .expect("seed without expectations");
+        assert_eq!(seeded.get(&identity(0, None)), Some(&Value::I32(42)));
     }
 
     fn nested_list(lists: usize, leaf: Value) -> Value {

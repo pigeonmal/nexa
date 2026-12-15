@@ -185,7 +185,8 @@ NexaUpdateStatusV1 nexa_update_store_import_aot_handoff_v1(
 /* Size-query/copy of the NXVS v2 snapshot bytes staged by a successful
  * import (generation = candidate release sequence, state_revision = the
  * handoff snapshot_revision): the session boots the verified candidate
- * program and seeds its bindings from these bytes. Required length is
+ * program and seeds its VM state from these bytes via
+ * nexa_runtime_seed_state_snapshot_v1 before first render. Required length is
  * always written on the success and BUFFER_TOO_SMALL paths; a short
  * capacity copies nothing and does not consume the token. A successful
  * full copy consumes the token (single-use). A token whose candidate has
@@ -334,6 +335,37 @@ NexaFfiStatus nexa_runtime_load_program_at_revision_v1(
     uint32_t program_length,
     uint64_t program_generation,
     uint64_t program_revision);
+
+/* Seed the just-loaded candidate program's VM state from one bounded NXVS
+ * v1/v2 snapshot (for example the bytes staged by
+ * nexa_update_store_copy_aot_handoff_snapshot_v1), atomically and before
+ * the first render: the snapshot is decoded and reconciled against the
+ * candidate schema (exact full StateIdentity + type fingerprint;
+ * fingerprint-changed/new slots take declared initializers, per-instance
+ * entries survive only with a matching fingerprint) before any state is
+ * swapped, so every failure leaves the loaded initial state untouched.
+ * On success the runtime state revision becomes expected_state_revision,
+ * so a following nexa_runtime_copy_program_snapshot_v1 with that revision
+ * returns the seeded values.
+ *
+ * Contract: call after loading the candidate program
+ * (nexa_runtime_load_program_at_revision_v1) and before the first invoke
+ * or snapshot copy. Seeding an empty runtime returns
+ * NEXA_FFI_INVALID_PROGRAM; seeding twice, seeding after the window
+ * closed, or seeding while async tasks are active (NEXA_FFI_TASK_LIMIT)
+ * is an error and changes nothing. expected_generation must equal both
+ * the loaded program generation and the snapshot header generation
+ * (else NEXA_FFI_STALE_GENERATION); expected_state_revision must equal
+ * the snapshot header revision (else NEXA_FFI_STALE_STATE). Oversized
+ * input (>16 MiB) is NEXA_FFI_INVALID_COUNT; malformed or
+ * candidate-unrepresentable bytes are NEXA_FFI_INVALID_VALUE. Input is
+ * copied during the call; no caller pointer is retained. */
+NexaFfiStatus nexa_runtime_seed_state_snapshot_v1(
+    NexaRuntime *runtime,
+    const uint8_t *snapshot,
+    uint32_t snapshot_length,
+    uint64_t expected_generation,
+    uint64_t expected_state_revision);
 
 /* Applies one consecutive NXPD frame atomically after full structural and VM
  * verification. Generation must match the active program; success advances

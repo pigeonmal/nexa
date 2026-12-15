@@ -219,6 +219,9 @@ NexaFfiStatus nexa_runtime_load_program_v1(NexaRuntime *runtime, const uint8_t *
 NexaFfiStatus nexa_runtime_load_program_at_revision_v1(NexaRuntime *runtime, const uint8_t *program, uint32_t length, uint64_t generation, uint64_t revision) {
     (void) runtime; (void) program; (void) length; (void) generation; (void) revision; return NEXA_FFI_INVALID_PROGRAM;
 }
+NexaFfiStatus nexa_runtime_seed_state_snapshot_v1(NexaRuntime *runtime, const uint8_t *snapshot, uint32_t snapshot_length, uint64_t expected_generation, uint64_t expected_state_revision) {
+    (void) runtime; (void) snapshot; (void) snapshot_length; (void) expected_generation; (void) expected_state_revision; return NEXA_FFI_INVALID_PROGRAM;
+}
 NexaFfiStatus nexa_runtime_apply_program_delta_v1(NexaRuntime *runtime, const uint8_t *delta, uint32_t length, uint64_t generation) {
     (void) runtime; (void) delta; (void) length; (void) generation; return NEXA_FFI_STALE_GENERATION;
 }

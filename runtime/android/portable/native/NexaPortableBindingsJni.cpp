@@ -542,6 +542,45 @@ Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeLoadProgramAtRevision(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeSeedStateSnapshot(
+    JNIEnv *env,
+    jclass,
+    jlong runtime_handle,
+    jobject encoded_snapshot,
+    jlong expected_generation,
+    jlong expected_state_revision) noexcept {
+    if (env == nullptr || env->ExceptionCheck()) {
+        clear_pending_exception(env);
+        return status(NEXA_FFI_INVALID_VALUE);
+    }
+    if (runtime_handle == 0 || expected_generation < 0 || expected_state_revision < 0) {
+        return status(NEXA_FFI_INVALID_VALUE);
+    }
+    std::uint8_t *snapshot = nullptr;
+    std::size_t length = 0;
+    if (!direct_buffer(env, encoded_snapshot, &snapshot, &length) || length == 0 ||
+        length > 16 * 1024 * 1024 || length > std::numeric_limits<std::uint32_t>::max()) {
+        return status(NEXA_FFI_INVALID_COUNT);
+    }
+    try {
+        const auto ffi_status = nexa_runtime_seed_state_snapshot_v1(
+            reinterpret_cast<NexaRuntime *>(static_cast<std::uintptr_t>(runtime_handle)),
+            snapshot,
+            static_cast<std::uint32_t>(length),
+            static_cast<std::uint64_t>(expected_generation),
+            static_cast<std::uint64_t>(expected_state_revision));
+        if (env->ExceptionCheck()) {
+            clear_pending_exception(env);
+            return status(NEXA_FFI_INVALID_VALUE);
+        }
+        return status(ffi_status);
+    } catch (...) {
+        clear_pending_exception(env);
+        return status(NEXA_FFI_PANIC);
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeApplyProgramDelta(
     JNIEnv *env,
     jclass,

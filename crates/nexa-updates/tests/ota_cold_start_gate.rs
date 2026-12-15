@@ -390,6 +390,9 @@ fn ota_cold_start_stays_within_budget() {
         runtime: host.runtime.clone(),
         release_sequence: 2,
         activation: ActivationPolicy::NextLaunch,
+        rollout_percent: None,
+        storage_schema_version: 0,
+        storage_migration: nexa_updates::StorageMigration::SameOrNewerCompatible,
         program: ArtifactDigest {
             size: candidate_bytes.len() as u64,
             sha256: Sha256Digest::of(&candidate_bytes),

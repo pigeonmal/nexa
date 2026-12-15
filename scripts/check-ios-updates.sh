@@ -239,6 +239,30 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   "$pony_fixtures/pony-effect.pub" \
   "$scratch/pony-effect-store"
 
+# Phase 7 closure harness: same pony fixtures/host binary — removed-route
+# deferral, seed-before-first-render (counter 42 at first snapshot), and
+# applied NXAH navigation path through Track 1's mountLiveCandidate.
+xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
+  -strict-concurrency=complete -parse-as-library -emit-executable \
+  -sdk "$macos_sdk" -target "${host_arch}-apple-macosx14.0" \
+  -I runtime/ios/bindings -D NEXA_ENABLE_OTA_STORE \
+  -Xcc -DNEXA_ENABLE_OTA_STORE -L "$(dirname "$ffi_library")" \
+  -lnexa_runtime_ffi -module-cache-path "$scratch/phase7-closure-module-cache" \
+  runtime/ios/updates/NexaUpdateStoreTypes.swift \
+  runtime/ios/updates/NexaUpdateResourceFrame.swift \
+  runtime/ios/updates/NexaUpdateStoreClient.swift \
+  runtime/ios/updates/NexaOTAResourceInstaller.swift \
+  runtime/ios/updates/NexaOTAHostBootstrap.swift \
+  "${portable_sources[@]}" \
+  runtime/ios/portable/NexaAotStateHandoff.swift \
+  runtime/ios/updates/tests/NexaOTAPhase7ClosureHarness.swift \
+  -o "$scratch/nexa-ota-phase7-closure-harness"
+"$scratch/nexa-ota-phase7-closure-harness" \
+  "$pony_fixtures/pony-baseline.nxb" \
+  "$scratch/pony-candidate.nxota" \
+  "$pony_fixtures/pony-effect.pub" \
+  "$scratch/phase7-closure-store"
+
 # Phase 6 restart-recovery harness: build a seq-3 candidate (same fixture
 # signing seed as the delta-generator bundles) carrying its own image
 # resource, then drive unresolved-candidate relaunch recovery.

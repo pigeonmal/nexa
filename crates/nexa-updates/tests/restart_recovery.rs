@@ -131,6 +131,9 @@ fn bundle(fx: &Fixture, release_sequence: u64, resources: BTreeMap<String, Vec<u
             })
             .collect(),
         required_capabilities: vec![],
+        rollout_percent: None,
+        storage_schema_version: 0,
+        storage_migration: nexa_updates::StorageMigration::SameOrNewerCompatible,
     };
     BundleArtifact {
         signed_manifest: sign_bundle_manifest(KEY_ID, manifest, &fx.signing_key)
