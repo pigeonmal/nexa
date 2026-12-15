@@ -105,6 +105,25 @@ enum NexaOTAHostBootstrap {
         return .recoveryFailed(.invalidSelection)
     }
 
+    /// Prepares a Live activation for the staged candidate, arbitrating
+    /// the session's tracked signals (focused text input, critical flow,
+    /// suspended async work, a pending native transition) plus any
+    /// structural incompatibility the caller detected during handoff
+    /// preparation. A deferred result leaves the candidate staged for the
+    /// next launch and the current root untouched.
+    static func prepareLive(
+        using store: NexaUpdateStoreClient,
+        session: NexaPortableRuntimeSession,
+        navigationIncompatible: Bool = false,
+        stateSchemaIncompatible: Bool = false
+    ) async throws -> NexaLivePreparation {
+        let reason = session.liveDeferReason(
+            navigationIncompatible: navigationIncompatible,
+            stateSchemaIncompatible: stateSchemaIncompatible
+        )
+        return try await store.prepareLive(deferReason: reason)
+    }
+
     nonisolated static func validatedCatalogSet(
         artifactDigest: Data,
         descriptors: [String: NexaOTAContentCatalogDescriptor],

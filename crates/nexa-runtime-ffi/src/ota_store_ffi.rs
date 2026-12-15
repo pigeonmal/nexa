@@ -7,6 +7,11 @@
 
 use super::*;
 use ed25519_dalek::VerifyingKey;
+use nexa_program::{
+    AotStateActivationError, AotStateHandoff, AotStateHandoffContext, AotStateHandoffError,
+    DeclarationId, MAX_AOT_STATE_HANDOFF_BYTES, PortableStateField, PortableStateValue,
+    StateIdentity, StateSchemaEntry, StateSnapshotStore, TypeFingerprint,
+};
 use nexa_updates::{
     ActivationPolicy, HostPolicy, InstallStore, LiveActivationOutcome, LiveDeferReason, Platform,
     StartupProgram, StartupSelection, TrustedBundleKey, UpdateError,
@@ -115,6 +120,16 @@ struct UpdateStoreState {
     selected: Option<(u64, StartupProgram)>,
     health_tokens: BTreeMap<u64, nexa_updates::HealthAttemptToken>,
     live_tickets: BTreeMap<u64, nexa_updates::LiveActivationTicket>,
+    aot_handoffs: BTreeMap<u64, PreparedAotHandoff>,
+}
+
+/// NXVS snapshot bytes staged by one successful NXAH import, bound to the
+/// exact verified candidate they were reconciled against.
+struct PreparedAotHandoff {
+    release_sequence: u64,
+    candidate_program_digest: [u8; 32],
+    manifest_digest: [u8; 32],
+    snapshot: Vec<u8>,
 }
 
 struct DecodedUpdateConfig {
@@ -698,6 +713,7 @@ pub unsafe extern "C" fn nexa_update_store_open_v1(
                 selected: None,
                 health_tokens: BTreeMap::new(),
                 live_tickets: BTreeMap::new(),
+                aot_handoffs: BTreeMap::new(),
             }),
         });
         // SAFETY: Writable pointer storage is a caller obligation.
@@ -760,6 +776,7 @@ pub unsafe extern "C" fn nexa_update_store_stage_bundle_v1(
         state.selected = None;
         state.health_tokens.clear();
         state.live_tickets.clear();
+        state.aot_handoffs.clear();
         // SAFETY: Writable output storage is a caller obligation.
         unsafe { ptr::write_unaligned(out_release_sequence, sequence) };
         NexaUpdateStatusV1::Ok
@@ -863,6 +880,7 @@ pub unsafe extern "C" fn nexa_update_store_stage_tuf_target_v1(
         state.selected = None;
         state.health_tokens.clear();
         state.live_tickets.clear();
+        state.aot_handoffs.clear();
         // SAFETY: Writable output storage is a caller obligation.
         unsafe { ptr::write_unaligned(out_release_sequence, sequence) };
         NexaUpdateStatusV1::Ok
@@ -1013,6 +1031,8 @@ pub unsafe extern "C" fn nexa_update_store_confirm_healthy_v1(
         match state.store.confirm_healthy(attempt) {
             Ok(_) => {
                 state.health_tokens.remove(&health_token);
+                // Promotion removes the candidate the staged handoffs bind to.
+                state.aot_handoffs.clear();
                 NexaUpdateStatusV1::Ok
             }
             Err(error) => map_update_error(&error),
@@ -1040,6 +1060,7 @@ pub unsafe extern "C" fn nexa_update_store_report_active_failure_v1(
                 state.selected = None;
                 state.health_tokens.clear();
                 state.live_tickets.clear();
+                state.aot_handoffs.clear();
                 NexaUpdateStatusV1::Ok
             }
             Err(error) => map_update_error(&error),
@@ -1067,6 +1088,7 @@ pub unsafe extern "C" fn nexa_update_store_rollback_v1(
                 state.selected = None;
                 state.health_tokens.clear();
                 state.live_tickets.clear();
+                state.aot_handoffs.clear();
                 NexaUpdateStatusV1::Ok
             }
             Err(error) => map_update_error(&error),
@@ -1162,6 +1184,312 @@ pub unsafe extern "C" fn nexa_update_store_commit_live_v1(
             .insert(health_token, committed.health_attempt);
         // SAFETY: Writable output storage is a caller obligation.
         unsafe { ptr::write_unaligned(out_health_token, health_token) };
+        NexaUpdateStatusV1::Ok
+    })
+}
+
+fn map_aot_activation_error(error: &AotStateActivationError) -> NexaUpdateStatusV1 {
+    match error {
+        AotStateActivationError::Handoff(AotStateHandoffError::Invalid(
+            "activation context mismatch",
+        )) => NexaUpdateStatusV1::Incompatible,
+        AotStateActivationError::Handoff(_) => NexaUpdateStatusV1::InvalidBundle,
+        AotStateActivationError::InvalidCandidateSchemaApp => NexaUpdateStatusV1::Incompatible,
+        AotStateActivationError::StateTransfer(_) => NexaUpdateStatusV1::InvalidBundle,
+    }
+}
+
+fn constant_to_portable(
+    constant: &nexa_bytecode::Constant,
+    depth: usize,
+) -> Result<PortableStateValue, NexaUpdateStatusV1> {
+    if depth > 64 {
+        return Err(NexaUpdateStatusV1::InvalidBundle);
+    }
+    Ok(match constant {
+        nexa_bytecode::Constant::Bool(value) => PortableStateValue::Bool(*value),
+        nexa_bytecode::Constant::I32(value) => PortableStateValue::I32(*value),
+        nexa_bytecode::Constant::I64(value) => PortableStateValue::I64(*value),
+        nexa_bytecode::Constant::F64(value) => PortableStateValue::F64(*value),
+        nexa_bytecode::Constant::String(value) => PortableStateValue::String(value.clone()),
+        nexa_bytecode::Constant::Bytes(value) => PortableStateValue::Bytes(value.clone()),
+        nexa_bytecode::Constant::Record { fields, .. } => {
+            let mut converted = Vec::with_capacity(fields.len());
+            for (index, field) in fields.iter().enumerate() {
+                let field_id =
+                    u32::try_from(index).map_err(|_| NexaUpdateStatusV1::InvalidBundle)?;
+                converted.push(PortableStateField {
+                    field_id,
+                    value: constant_to_portable(field, depth + 1)?,
+                });
+            }
+            PortableStateValue::Record(converted)
+        }
+        nexa_bytecode::Constant::Enum {
+            variant, payload, ..
+        } => PortableStateValue::Enum {
+            variant_id: *variant,
+            payload: match payload {
+                Some(payload) => Some(Box::new(constant_to_portable(payload, depth + 1)?)),
+                None => None,
+            },
+        },
+        nexa_bytecode::Constant::List(items) => {
+            let mut converted = Vec::with_capacity(items.len());
+            for item in items {
+                converted.push(constant_to_portable(item, depth + 1)?);
+            }
+            PortableStateValue::List(converted)
+        }
+    })
+}
+
+/// Builds the reconciliation schema for one verified candidate program:
+/// canonical entries (mounted instance 0, no collection key) with declared
+/// initializers, plus each non-canonical handoff entry whose declaration
+/// survives in the candidate with an unchanged type fingerprint (the same
+/// carry-through `VerifiedProgram::reconcile_state` applies).
+fn candidate_state_schema(
+    program: &PortableProgram,
+    handoff: &AotStateHandoff,
+) -> Result<Vec<StateSchemaEntry>, NexaUpdateStatusV1> {
+    let mut fingerprints = BTreeMap::new();
+    let mut schema = Vec::with_capacity(program.state_schema.slots.len());
+    for slot in &program.state_schema.slots {
+        let identity = StateIdentity {
+            app: program.manifest.app_identity.clone(),
+            declaration_owner: DeclarationId(slot.declaration_owner),
+            mounted_instance: 0,
+            collection_item_key: None,
+            state_declaration: slot.id,
+        };
+        let initializer = match slot.initializer_constant {
+            Some(index) => {
+                let constant = program
+                    .types_and_constants
+                    .constants
+                    .get(index as usize)
+                    .ok_or(NexaUpdateStatusV1::InvalidBundle)?;
+                Some(constant_to_portable(constant, 0)?)
+            }
+            None => None,
+        };
+        fingerprints.insert(slot.id, TypeFingerprint(slot.type_fingerprint));
+        schema.push(StateSchemaEntry {
+            identity,
+            type_fingerprint: TypeFingerprint(slot.type_fingerprint),
+            initializer,
+        });
+    }
+    let canonical: BTreeSet<StateIdentity> =
+        schema.iter().map(|entry| entry.identity.clone()).collect();
+    for entry in handoff.snapshot.entries() {
+        if canonical.contains(&entry.identity) {
+            continue;
+        }
+        let Some(fingerprint) = fingerprints.get(&entry.identity.state_declaration) else {
+            continue;
+        };
+        if *fingerprint != entry.type_fingerprint {
+            continue;
+        }
+        schema.push(StateSchemaEntry {
+            identity: entry.identity,
+            type_fingerprint: *fingerprint,
+            initializer: None,
+        });
+    }
+    Ok(schema)
+}
+
+/// Imports one bounded NXAH v1 envelope for the currently verified Live
+/// candidate and stages its prepared NXVS snapshot. See the C header for
+/// the full contract; any failure leaves the store and candidate untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_update_store_import_aot_handoff_v1(
+    store: *mut NexaUpdateStore,
+    handoff: *const u8,
+    handoff_length: u32,
+    source_release_sequence: u64,
+    source_generation: u64,
+    snapshot_revision: u64,
+    source_schema_digest: *const u8,
+    out_prepared_token: *mut u64,
+) -> NexaUpdateStatusV1 {
+    update_boundary(|| {
+        if store.is_null()
+            || out_prepared_token.is_null()
+            || source_schema_digest.is_null()
+            || (handoff_length > 0 && handoff.is_null())
+        {
+            return NexaUpdateStatusV1::NullArgument;
+        }
+        // SAFETY: Writable output storage is a caller obligation.
+        unsafe { ptr::write_unaligned(out_prepared_token, 0) };
+        if handoff_length as usize > MAX_AOT_STATE_HANDOFF_BYTES {
+            return NexaUpdateStatusV1::InvalidCount;
+        }
+        // SAFETY: The caller guarantees a readable 32-byte digest and a
+        // readable handoff buffer of `handoff_length` bytes. Both are
+        // copied before any store state is touched.
+        let source_schema_digest: [u8; 32] =
+            unsafe { ptr::read_unaligned(source_schema_digest.cast::<[u8; 32]>()) };
+        let bytes: Vec<u8> = if handoff_length == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(handoff, handoff_length as usize) }.to_vec()
+        };
+        // SAFETY: The handle is live and calls on it may not race with destroy.
+        let store = unsafe { &*store };
+        let mut state = match store.state.lock() {
+            Ok(state) => state,
+            Err(_) => return NexaUpdateStatusV1::LockPoisoned,
+        };
+        let candidate = match state.store.verified_candidate() {
+            Ok(candidate) => candidate,
+            Err(error) => return map_update_error(&error),
+        };
+        let program = match PortableProgram::decode(&candidate.program_bytes) {
+            Ok(program) => program,
+            Err(_) => return NexaUpdateStatusV1::InvalidBundle,
+        };
+        let host = state.store.host_policy();
+        let expected_context = AotStateHandoffContext {
+            app_identity: host.app_id.clone(),
+            host_id: host.runtime.host_id.clone(),
+            source_release_sequence,
+            source_generation,
+            snapshot_revision,
+            source_schema_digest,
+            candidate_artifact_digest: nexa_updates::Sha256Digest::of(&candidate.program_bytes).0,
+        };
+        // Decode once to learn which non-canonical identities the schema
+        // must carry, then run the bounded receiver over the same bytes.
+        let preview = match AotStateHandoff::decode(&bytes) {
+            Ok(preview) => preview,
+            Err(error) => {
+                return map_aot_activation_error(&AotStateActivationError::Handoff(error));
+            }
+        };
+        let schema = match candidate_state_schema(&program, &preview) {
+            Ok(schema) => schema,
+            Err(status) => return status,
+        };
+        let receiver = match StateSnapshotStore::new(nexa_program::PortableStateSnapshot::default())
+        {
+            Ok(receiver) => receiver,
+            Err(_) => return NexaUpdateStatusV1::InvalidBundle,
+        };
+        let prepared = match receiver.prepare_aot_handoff_bytes(&bytes, &expected_context, &schema)
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return map_aot_activation_error(&error),
+        };
+        let verified = match VerifiedProgram::verify(program, nexa_vm::VmLimits::default()) {
+            Ok(verified) => verified,
+            Err(_) => return NexaUpdateStatusV1::InvalidBundle,
+        };
+        let vm_state = match verified.state_from_portable(prepared.candidate()) {
+            Ok(vm_state) => vm_state,
+            Err(_) => return NexaUpdateStatusV1::InvalidBundle,
+        };
+        let snapshot = match nexa_vm::encode_state_snapshot(
+            &vm_state,
+            &verified,
+            candidate.release_sequence,
+            snapshot_revision,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return NexaUpdateStatusV1::InvalidBundle,
+        };
+        let token = match alloc_tokens(&mut state, 1) {
+            Ok(token) => token,
+            Err(status) => return status,
+        };
+        state.aot_handoffs.insert(
+            token,
+            PreparedAotHandoff {
+                release_sequence: candidate.release_sequence,
+                candidate_program_digest: nexa_updates::Sha256Digest::of(&candidate.program_bytes)
+                    .0,
+                manifest_digest: candidate.manifest_digest.0,
+                snapshot,
+            },
+        );
+        // SAFETY: Writable output storage is a caller obligation.
+        unsafe { ptr::write_unaligned(out_prepared_token, token) };
+        NexaUpdateStatusV1::Ok
+    })
+}
+
+/// Size-query/copies the NXVS snapshot staged by one prepared token. A
+/// successful full copy consumes the token; a short capacity does not.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_update_store_copy_aot_handoff_snapshot_v1(
+    store: *mut NexaUpdateStore,
+    prepared_token: u64,
+    output: *mut u8,
+    output_capacity: u64,
+    required_length: *mut u64,
+) -> NexaUpdateStatusV1 {
+    update_boundary(|| {
+        if store.is_null() || required_length.is_null() {
+            return NexaUpdateStatusV1::NullArgument;
+        }
+        // SAFETY: The handle is live and output pointers obey this ABI.
+        let store = unsafe { &*store };
+        let mut state = match store.state.lock() {
+            Ok(state) => state,
+            Err(_) => return NexaUpdateStatusV1::LockPoisoned,
+        };
+        let Some(prepared) = state.aot_handoffs.get(&prepared_token) else {
+            return NexaUpdateStatusV1::StaleToken;
+        };
+        let snapshot_length = prepared.snapshot.len() as u64;
+        if output_capacity > 0
+            && !output.is_null()
+            && buffers_overlap(
+                output,
+                snapshot_length,
+                required_length.cast(),
+                std::mem::size_of::<u64>() as u64,
+            )
+        {
+            return NexaUpdateStatusV1::InvalidValue;
+        }
+        // The token stays valid only while the exact candidate it was
+        // prepared against is still the ledger candidate.
+        let candidate_is_current = state
+            .store
+            .verified_candidate()
+            .map(|candidate| {
+                candidate.release_sequence == prepared.release_sequence
+                    && nexa_updates::Sha256Digest::of(&candidate.program_bytes).0
+                        == prepared.candidate_program_digest
+                    && candidate.manifest_digest.0 == prepared.manifest_digest
+            })
+            .unwrap_or(false);
+        if !candidate_is_current {
+            state.aot_handoffs.remove(&prepared_token);
+            return NexaUpdateStatusV1::StaleToken;
+        }
+        // SAFETY: Required-size pointer is writable caller-owned output.
+        unsafe { ptr::write_unaligned(required_length, snapshot_length) };
+        if output_capacity < snapshot_length {
+            return NexaUpdateStatusV1::BufferTooSmall;
+        }
+        if snapshot_length > 0 && output.is_null() {
+            return NexaUpdateStatusV1::NullArgument;
+        }
+        let Some(prepared) = state.aot_handoffs.get(&prepared_token) else {
+            return NexaUpdateStatusV1::StaleToken;
+        };
+        // SAFETY: Output validity for the provided capacity is a caller
+        // obligation; capacity was just checked against the exact length.
+        unsafe {
+            ptr::copy_nonoverlapping(prepared.snapshot.as_ptr(), output, prepared.snapshot.len())
+        };
+        state.aot_handoffs.remove(&prepared_token);
         NexaUpdateStatusV1::Ok
     })
 }
@@ -2452,5 +2780,418 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = server_thread.join();
+    }
+
+    // ---- NXAH v1 AOT handoff import (Phase 7 Track 1) ----
+
+    fn handoff_candidate_program() -> Vec<u8> {
+        use nexa_program::StateSlot;
+        PortableProgram {
+            manifest: Manifest {
+                app_identity: "ffi.ota-test".into(),
+                minimum_runtime_abi: 1,
+                semantic_contract_version: 1,
+                section_digests: Vec::new(),
+            },
+            types_and_constants: TypesAndConstants {
+                types: Vec::new(),
+                constants: vec![
+                    nexa_bytecode::Constant::I64(0),
+                    nexa_bytecode::Constant::String("init".into()),
+                ],
+            },
+            state_schema: StateSchema {
+                slots: vec![
+                    StateSlot {
+                        id: nexa_program::StateId(9),
+                        declaration_owner: 7,
+                        type_fingerprint: [0xA5; 32],
+                        initializer_constant: Some(0),
+                        dependencies: Vec::new(),
+                    },
+                    StateSlot {
+                        id: nexa_program::StateId(10),
+                        declaration_owner: 7,
+                        type_fingerprint: [0xB5; 32],
+                        initializer_constant: Some(1),
+                        dependencies: Vec::new(),
+                    },
+                ],
+                bindings: Vec::new(),
+            },
+            templates: Vec::new(),
+            functions: Vec::new(),
+            capabilities: Vec::new(),
+            resources: Vec::new(),
+            source_map: None,
+            extensions: Vec::new(),
+        }
+        .encode()
+        .expect("valid handoff candidate .nxb")
+    }
+
+    fn handoff_context(candidate_program: &[u8]) -> nexa_program::AotStateHandoffContext {
+        nexa_program::AotStateHandoffContext {
+            app_identity: "ffi.ota-test".into(),
+            host_id: "ios.test".into(),
+            source_release_sequence: 1,
+            source_generation: 8,
+            snapshot_revision: 15,
+            source_schema_digest: [1; 32],
+            candidate_artifact_digest: nexa_updates::Sha256Digest::of(candidate_program).0,
+        }
+    }
+
+    fn handoff_identity(
+        mounted_instance: u64,
+        key: Option<nexa_program::CollectionItemKey>,
+        declaration: u32,
+    ) -> nexa_program::StateIdentity {
+        nexa_program::StateIdentity {
+            app: "ffi.ota-test".into(),
+            declaration_owner: nexa_program::DeclarationId(7),
+            mounted_instance,
+            collection_item_key: key,
+            state_declaration: nexa_program::StateId(declaration),
+        }
+    }
+
+    fn handoff_bytes(candidate_program: &[u8], candidate_digest: [u8; 32]) -> Vec<u8> {
+        use nexa_program::{
+            CollectionItemKey, PortableStateSnapshot, PortableStateValue, StateSnapshotEntry,
+            TypeFingerprint,
+        };
+        let mut context = handoff_context(candidate_program);
+        context.candidate_artifact_digest = candidate_digest;
+        let entries = vec![
+            StateSnapshotEntry {
+                identity: handoff_identity(0, None, 9),
+                type_fingerprint: TypeFingerprint([0xA5; 32]),
+                value: PortableStateValue::I64(42),
+            },
+            StateSnapshotEntry {
+                identity: handoff_identity(0, None, 10),
+                type_fingerprint: TypeFingerprint([0xC5; 32]),
+                value: PortableStateValue::String("before".into()),
+            },
+            StateSnapshotEntry {
+                identity: handoff_identity(23, Some(CollectionItemKey::String("row".into())), 9),
+                type_fingerprint: TypeFingerprint([0xA5; 32]),
+                value: PortableStateValue::I64(7),
+            },
+        ];
+        nexa_program::AotStateHandoff::new(
+            context,
+            vec![nexa_program::DeclarationId(7)],
+            PortableStateSnapshot::new(entries).expect("valid handoff snapshot"),
+        )
+        .expect("valid handoff")
+        .encode()
+        .expect("NXAH encodes")
+    }
+
+    fn open_store_with_handoff_candidate(
+        directory: &TempDir,
+        candidate_program: &[u8],
+    ) -> *mut NexaUpdateStore {
+        let directory_bytes = directory
+            .path()
+            .to_str()
+            .expect("UTF-8 temp path")
+            .as_bytes();
+        let baseline_program = baseline();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let trusted_key = NexaTrustedBundleKeyV1 {
+            key_id: byte_slice(b"test-key"),
+            public_key: signing_key.verifying_key().to_bytes(),
+            valid_from_sequence: 1,
+            revoked_at_sequence: 0,
+            has_revoked_at: 0,
+            reserved: [0; 7],
+        };
+        let bundle = signed_bundle(candidate_program, &signing_key, ActivationPolicy::Live);
+        let mut config = config(directory_bytes, &baseline_program);
+        config.activation_policy = 1;
+        config.trusted_keys = &trusted_key;
+        config.trusted_key_count = 1;
+        let mut store = ptr::null_mut();
+        assert_eq!(
+            unsafe { nexa_update_store_open_v1(&config, &mut store) },
+            NexaUpdateStatusV1::Ok
+        );
+        let mut release_sequence = 0;
+        assert_eq!(
+            unsafe {
+                nexa_update_store_stage_bundle_v1(
+                    store,
+                    bundle.as_ptr(),
+                    bundle.len() as u32,
+                    &mut release_sequence,
+                )
+            },
+            NexaUpdateStatusV1::Ok
+        );
+        assert_eq!(release_sequence, 2);
+        store
+    }
+
+    fn import_handoff(
+        store: *mut NexaUpdateStore,
+        bytes: &[u8],
+        snapshot_revision: u64,
+    ) -> (NexaUpdateStatusV1, u64) {
+        let source_schema_digest = [1u8; 32];
+        let mut token = 99u64;
+        let status = unsafe {
+            nexa_update_store_import_aot_handoff_v1(
+                store,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                1,
+                8,
+                snapshot_revision,
+                source_schema_digest.as_ptr(),
+                &mut token,
+            )
+        };
+        (status, token)
+    }
+
+    fn copy_handoff_snapshot(
+        store: *mut NexaUpdateStore,
+        token: u64,
+        capacity: usize,
+    ) -> (NexaUpdateStatusV1, u64, Vec<u8>) {
+        let mut required = 0u64;
+        let mut output = vec![0xEEu8; capacity];
+        let status = unsafe {
+            nexa_update_store_copy_aot_handoff_snapshot_v1(
+                store,
+                token,
+                output.as_mut_ptr(),
+                capacity as u64,
+                &mut required,
+            )
+        };
+        (status, required, output)
+    }
+
+    #[test]
+    fn aot_handoff_import_stages_reconciled_snapshot_and_copy_consumes_token() {
+        let directory = TempDir::new("nexa-ota-ffi-aot-handoff");
+        let candidate_program = handoff_candidate_program();
+        let store = open_store_with_handoff_candidate(&directory, &candidate_program);
+        let encoded = handoff_bytes(
+            &candidate_program,
+            nexa_updates::Sha256Digest::of(&candidate_program).0,
+        );
+
+        let (status, token) = import_handoff(store, &encoded, 15);
+        assert_eq!(status, NexaUpdateStatusV1::Ok);
+        assert_ne!(token, 0);
+
+        // Size query reports the NXVS length without consuming the token.
+        let mut queried = 0u64;
+        assert_eq!(
+            unsafe {
+                nexa_update_store_copy_aot_handoff_snapshot_v1(
+                    store,
+                    token,
+                    ptr::null_mut(),
+                    0,
+                    &mut queried,
+                )
+            },
+            NexaUpdateStatusV1::BufferTooSmall
+        );
+        assert!(queried > 40);
+        let (status, required, _) = copy_handoff_snapshot(store, token, 0);
+        assert_eq!(status, NexaUpdateStatusV1::BufferTooSmall);
+        assert!(required > 40);
+        let (status, required, snapshot) = copy_handoff_snapshot(store, token, required as usize);
+        assert_eq!(status, NexaUpdateStatusV1::Ok);
+        assert_eq!(&snapshot[..4], b"NXVS");
+        // Single-use: the full copy consumed the token.
+        let (status, _, _) = copy_handoff_snapshot(store, token, required as usize);
+        assert_eq!(status, NexaUpdateStatusV1::StaleToken);
+
+        let decoded =
+            nexa_vm::decode_state_snapshot(&snapshot, "ffi.ota-test").expect("NXVS decodes");
+        assert_eq!(decoded.generation, 2);
+        assert_eq!(decoded.state_revision, 15);
+        assert_eq!(
+            decoded.state.get(&handoff_identity(0, None, 9)),
+            Some(&nexa_vm::Value::I64(42)),
+            "matching fingerprint transfers"
+        );
+        assert_eq!(
+            decoded.state.get(&handoff_identity(0, None, 10)),
+            Some(&nexa_vm::Value::String("init".into())),
+            "changed fingerprint resets to the candidate initializer"
+        );
+        assert_eq!(
+            decoded.state.get(&handoff_identity(
+                23,
+                Some(nexa_program::CollectionItemKey::String("row".into())),
+                9,
+            )),
+            Some(&nexa_vm::Value::I64(7)),
+            "non-canonical entry with surviving declaration carries through"
+        );
+        unsafe { nexa_update_store_destroy_v1(store) };
+    }
+
+    #[test]
+    fn aot_handoff_import_failures_are_atomic_and_candidate_bound() {
+        let directory = TempDir::new("nexa-ota-ffi-aot-handoff-failures");
+        let candidate_program = handoff_candidate_program();
+        let store = open_store_with_handoff_candidate(&directory, &candidate_program);
+        let digest = nexa_updates::Sha256Digest::of(&candidate_program).0;
+        let encoded = handoff_bytes(&candidate_program, digest);
+
+        // Tampered digest: invalid bundle, no token, candidate untouched.
+        let mut tampered = encoded.clone();
+        tampered[20] ^= 0x01;
+        let (status, token) = import_handoff(store, &tampered, 15);
+        assert_eq!(status, NexaUpdateStatusV1::InvalidBundle);
+        assert_eq!(token, 0);
+
+        // Source-side context mismatch (snapshot revision): incompatible.
+        let (status, token) = import_handoff(store, &encoded, 16);
+        assert_eq!(status, NexaUpdateStatusV1::Incompatible);
+        assert_eq!(token, 0);
+
+        // Handoff bound to a different candidate artifact: incompatible.
+        let wrong_candidate = handoff_bytes(&candidate_program, [9; 32]);
+        let (status, token) = import_handoff(store, &wrong_candidate, 15);
+        assert_eq!(status, NexaUpdateStatusV1::Incompatible);
+        assert_eq!(token, 0);
+
+        // Oversized input is rejected by count before decoding.
+        let oversized = vec![0u8; nexa_program::MAX_AOT_STATE_HANDOFF_BYTES + 1];
+        let (status, token) = import_handoff(store, &oversized, 15);
+        assert_eq!(status, NexaUpdateStatusV1::InvalidCount);
+        assert_eq!(token, 0);
+
+        // The verified candidate is still staged and copyable afterwards.
+        let mut required_program = 0u64;
+        let mut required_resources = 0u64;
+        assert_eq!(
+            unsafe {
+                nexa_update_store_copy_candidate_v1(
+                    store,
+                    ptr::null_mut(),
+                    0,
+                    &mut required_program,
+                    ptr::null_mut(),
+                    0,
+                    &mut required_resources,
+                )
+            },
+            NexaUpdateStatusV1::BufferTooSmall
+        );
+        assert_eq!(required_program as usize, candidate_program.len());
+
+        // A token prepared before a rollback goes stale with its candidate.
+        let (status, token) = import_handoff(store, &encoded, 15);
+        assert_eq!(status, NexaUpdateStatusV1::Ok);
+        assert_eq!(
+            unsafe { nexa_update_store_rollback_v1(store) },
+            NexaUpdateStatusV1::Ok
+        );
+        let (status, _, _) = copy_handoff_snapshot(store, token, 64);
+        assert_eq!(status, NexaUpdateStatusV1::StaleToken);
+        unsafe { nexa_update_store_destroy_v1(store) };
+    }
+
+    #[test]
+    fn aot_handoff_import_survives_live_commit_until_copied() {
+        let directory = TempDir::new("nexa-ota-ffi-aot-handoff-live");
+        let candidate_program = handoff_candidate_program();
+        let store = open_store_with_handoff_candidate(&directory, &candidate_program);
+        let encoded = handoff_bytes(
+            &candidate_program,
+            nexa_updates::Sha256Digest::of(&candidate_program).0,
+        );
+        let (status, token) = import_handoff(store, &encoded, 15);
+        assert_eq!(status, NexaUpdateStatusV1::Ok);
+
+        // The existing Live ledger flow is independent: prepare/commit do
+        // not consume or invalidate the candidate-bound prepared token.
+        let mut ticket = 0u64;
+        assert_eq!(
+            unsafe { nexa_update_store_prepare_live_v1(store, 0, &mut ticket) },
+            NexaUpdateStatusV1::Ok
+        );
+        let mut health_token = 0u64;
+        assert_eq!(
+            unsafe { nexa_update_store_commit_live_v1(store, ticket, &mut health_token) },
+            NexaUpdateStatusV1::Ok
+        );
+        let (status, required, _) = copy_handoff_snapshot(store, token, 0);
+        assert_eq!(status, NexaUpdateStatusV1::BufferTooSmall);
+        let (status, _, snapshot) = copy_handoff_snapshot(store, token, required as usize);
+        assert_eq!(status, NexaUpdateStatusV1::Ok);
+        assert_eq!(&snapshot[..4], b"NXVS");
+        unsafe { nexa_update_store_destroy_v1(store) };
+    }
+
+    #[test]
+    fn golden_nxah_vector_decodes_in_rust_with_identical_entries() {
+        const GOLDEN_HEX: &str = "4e584148010000001001000010000000636f6d2e6578616d706c652e746f646f0a000000696f732e746f646f2e34040000000000000013000000000000001111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222229000000000000000200000007000000080000000100000010000000636f6d2e6578616d706c652e746f646f07000000170000000000000003070000007461736b2dceb109000000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5080200000001000000010103000000090c0000000107030000000505000000726561647903f8ffffffffffffff04000000000000f43fa58a138681f3a79787732cc4955225a81196cdcccbc1246d34d0e3e2ce13174e";
+        let mut encoded = Vec::with_capacity(GOLDEN_HEX.len() / 2);
+        for window in GOLDEN_HEX.as_bytes().chunks(2) {
+            let byte = u8::from_str_radix(std::str::from_utf8(window).unwrap(), 16).unwrap();
+            encoded.push(byte);
+        }
+        assert_eq!(encoded.len(), 316);
+        let decoded = nexa_program::AotStateHandoff::decode(&encoded).expect("golden decodes");
+        assert_eq!(decoded.context.app_identity, "com.example.todo");
+        assert_eq!(decoded.context.host_id, "ios.todo.4");
+        assert_eq!(decoded.context.source_release_sequence, 4);
+        assert_eq!(decoded.context.source_generation, 19);
+        assert_eq!(decoded.context.snapshot_revision, 41);
+        assert_eq!(decoded.context.source_schema_digest, [0x11; 32]);
+        assert_eq!(decoded.context.candidate_artifact_digest, [0x22; 32]);
+        assert_eq!(
+            decoded.navigation_path,
+            vec![
+                nexa_program::DeclarationId(7),
+                nexa_program::DeclarationId(8)
+            ]
+        );
+        let entries: Vec<_> = decoded.snapshot.entries().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].identity.app, "com.example.todo");
+        assert_eq!(entries[0].identity.declaration_owner.0, 7);
+        assert_eq!(entries[0].identity.mounted_instance, 23);
+        assert_eq!(
+            entries[0].identity.collection_item_key,
+            Some(nexa_program::CollectionItemKey::String(
+                "task-\u{03b1}".into()
+            ))
+        );
+        assert_eq!(entries[0].identity.state_declaration.0, 9);
+        assert_eq!(entries[0].type_fingerprint.0, [0xA5; 32]);
+        assert_eq!(
+            entries[0].value,
+            nexa_program::PortableStateValue::Record(vec![
+                nexa_program::PortableStateField {
+                    field_id: 1,
+                    value: nexa_program::PortableStateValue::Bool(true),
+                },
+                nexa_program::PortableStateField {
+                    field_id: 3,
+                    value: nexa_program::PortableStateValue::Enum {
+                        variant_id: 12,
+                        payload: Some(Box::new(nexa_program::PortableStateValue::List(vec![
+                            nexa_program::PortableStateValue::String("ready".into()),
+                            nexa_program::PortableStateValue::I64(-8),
+                            nexa_program::PortableStateValue::F64(1.25),
+                        ]))),
+                    },
+                },
+            ])
+        );
     }
 }

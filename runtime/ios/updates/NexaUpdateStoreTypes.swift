@@ -181,6 +181,85 @@ public enum NexaLivePreparation: Sendable {
     case ready(NexaLiveActivationTicket)
 }
 
+/// Host-observed signals consulted before a Live activation. The portable
+/// hosts track no focus or critical-flow state today, so the session-level
+/// flags are the minimal host-tracked signals: a generated host (or the
+/// portable session) sets `textInputFocused` while a text input is first
+/// responder and brackets non-interruptible work with the critical-flow
+/// depth counter. `asyncWorkInFlight` and `nativeTransitionInProgress`
+/// come from the session itself (suspended VM tasks, a pending live
+/// activation). The remaining fields are supplied by the caller when a
+/// handoff/structural check has already determined them.
+public struct NexaLiveDeferralSignals: Sendable, Equatable {
+    public var nativeTransitionInProgress: Bool
+    public var criticalFlowDepth: Int
+    public var textInputFocused: Bool
+    public var asyncWorkInFlight: Bool
+    public var navigationIncompatible: Bool
+    public var stateSchemaIncompatible: Bool
+    public var persistentMigrationNotRollbackSafe: Bool
+
+    public init(
+        nativeTransitionInProgress: Bool = false,
+        criticalFlowDepth: Int = 0,
+        textInputFocused: Bool = false,
+        asyncWorkInFlight: Bool = false,
+        navigationIncompatible: Bool = false,
+        stateSchemaIncompatible: Bool = false,
+        persistentMigrationNotRollbackSafe: Bool = false
+    ) {
+        self.nativeTransitionInProgress = nativeTransitionInProgress
+        self.criticalFlowDepth = criticalFlowDepth
+        self.textInputFocused = textInputFocused
+        self.asyncWorkInFlight = asyncWorkInFlight
+        self.navigationIncompatible = navigationIncompatible
+        self.stateSchemaIncompatible = stateSchemaIncompatible
+        self.persistentMigrationNotRollbackSafe = persistentMigrationNotRollbackSafe
+    }
+}
+
+/// Deterministic mapping from host signals to a `NexaLiveDeferReason`.
+/// Precedence (first match wins): native transition in progress, then
+/// non-interruptible work (critical flow or suspended async work), then a
+/// focused text input at an unsafe transaction boundary, then structural
+/// navigation incompatibility, then state-schema incompatibility, then an
+/// unsafe persistent migration. No signal defers.
+public enum NexaLiveDeferralArbitration {
+    public static func reason(for signals: NexaLiveDeferralSignals) -> NexaLiveDeferReason {
+        if signals.nativeTransitionInProgress {
+            return .nativeTransition
+        }
+        if signals.criticalFlowDepth > 0 || signals.asyncWorkInFlight {
+            return .noninterruptibleOperation
+        }
+        if signals.textInputFocused {
+            return .unsafeBoundary
+        }
+        if signals.navigationIncompatible {
+            return .incompatibleContinuation
+        }
+        if signals.stateSchemaIncompatible {
+            return .incompatibleState
+        }
+        if signals.persistentMigrationNotRollbackSafe {
+            return .unsafePersistentMigration
+        }
+        return .safe
+    }
+}
+
+/// Single-use token for one NXAH import staged against a verified
+/// candidate. Consumed by the first successful snapshot copy.
+public struct NexaAotHandoffPreparedToken: Sendable {
+    let storeIdentity: UUID
+    let value: UInt64
+
+    init(storeIdentity: UUID, value: UInt64) {
+        self.storeIdentity = storeIdentity
+        self.value = value
+    }
+}
+
 public enum NexaUpdateStoreError: Error, Sendable, Equatable {
     case invalidConfiguration(String)
     case foreignToken

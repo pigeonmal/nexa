@@ -17,6 +17,7 @@ private const val MAX_UPDATE_CAPABILITIES = 512
 private const val MAX_UPDATE_TUF_ROOT_BYTES = 1024 * 1024
 private const val MAX_UPDATE_TUF_URL_BYTES = 4096
 private const val MAX_UPDATE_TUF_TARGET_NAME_BYTES = 1024
+private const val MAX_AOT_HANDOFF_BYTES = 32 * 1024 * 1024
 private const val UPDATE_SELECTION_BYTES = 112
 private const val UPDATE_COPY_LENGTHS_BYTES = 16
 
@@ -43,6 +44,51 @@ internal enum class NexaPortableLiveDeferReason(val wireValue: Int) {
     INCOMPATIBLE_STATE(4),
     NATIVE_TRANSITION_IN_PROGRESS(5),
     PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE(6),
+}
+
+/**
+ * Host-observed signals consulted before a Live activation. The portable
+ * hosts track no focus or critical-flow state today, so the session-level
+ * flags are the minimal host-tracked signals: a generated host (or the
+ * portable session) sets [textInputFocused] while a text input is focused
+ * and brackets non-interruptible work with the critical-flow depth.
+ * Async-in-flight and native-transition signals come from the session
+ * itself; structural incompatibilities are supplied by the caller.
+ */
+internal data class NexaLiveDeferralSignals(
+    val nativeTransitionInProgress: Boolean = false,
+    val criticalFlowDepth: Int = 0,
+    val textInputFocused: Boolean = false,
+    val asyncWorkInFlight: Boolean = false,
+    val navigationIncompatible: Boolean = false,
+    val stateSchemaIncompatible: Boolean = false,
+    val persistentMigrationNotRollbackSafe: Boolean = false,
+)
+
+/**
+ * Deterministic mapping from host signals to a defer reason. Precedence
+ * (first match wins): native transition in progress, then
+ * non-interruptible work (critical flow or suspended async work), then a
+ * focused text input at an unsafe transaction boundary, then structural
+ * navigation incompatibility, then state-schema incompatibility, then an
+ * unsafe persistent migration. No signal defers.
+ */
+internal object NexaLiveDeferralArbitration {
+    fun reasonFor(signals: NexaLiveDeferralSignals): NexaPortableLiveDeferReason = when {
+        signals.nativeTransitionInProgress ->
+            NexaPortableLiveDeferReason.NATIVE_TRANSITION_IN_PROGRESS
+        signals.criticalFlowDepth > 0 || signals.asyncWorkInFlight ->
+            NexaPortableLiveDeferReason.NONINTERRUPTIBLE_OPERATION
+        signals.textInputFocused ->
+            NexaPortableLiveDeferReason.UNSAFE_TRANSACTION_BOUNDARY
+        signals.navigationIncompatible ->
+            NexaPortableLiveDeferReason.INCOMPATIBLE_CONTINUATION
+        signals.stateSchemaIncompatible ->
+            NexaPortableLiveDeferReason.INCOMPATIBLE_STATE
+        signals.persistentMigrationNotRollbackSafe ->
+            NexaPortableLiveDeferReason.PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE
+        else -> NexaPortableLiveDeferReason.SAFE
+    }
 }
 
 internal data class NexaPortableTrustedBundleKey(
@@ -100,6 +146,9 @@ internal sealed interface NexaPortableUpdateStoreResult {
     data class HealthToken(val value: ULong) : NexaPortableUpdateStoreResult
     data class CopyComplete(val programBytes: ULong, val resourceFrameBytes: ULong) : NexaPortableUpdateStoreResult
     data class BufferTooSmall(val requiredProgramBytes: ULong, val requiredResourceFrameBytes: ULong) : NexaPortableUpdateStoreResult
+    data class PreparedToken(val value: ULong) : NexaPortableUpdateStoreResult
+    data class SnapshotCopied(val requiredBytes: ULong) : NexaPortableUpdateStoreResult
+    data class SnapshotBufferTooSmall(val requiredBytes: ULong) : NexaPortableUpdateStoreResult
     data object Deferred : NexaPortableUpdateStoreResult
     data class Failure(val status: Int) : NexaPortableUpdateStoreResult
     data object InvalidBuffer : NexaPortableUpdateStoreResult
@@ -224,6 +273,70 @@ internal class NexaPortableUpdateStore internal constructor(
         return when (status) {
             UPDATE_STATUS_OK -> NexaPortableUpdateStoreResult.Ticket(output.getLong(0).toULong())
             UPDATE_STATUS_DEFERRED -> NexaPortableUpdateStoreResult.Deferred
+            else -> NexaPortableUpdateStoreResult.Failure(status)
+        }
+    }
+
+    /**
+     * Imports one bounded NXAH v1 envelope (direct buffer) staged by the
+     * native encoder for the currently verified Live candidate. The store
+     * derives app/host identity and the candidate program digest itself;
+     * [sourceSchemaDigest] must hold exactly 32 bytes. Any failure leaves
+     * the candidate and ledger untouched.
+     */
+    @Synchronized
+    fun importAotHandoff(
+        handoff: ByteBuffer,
+        sourceReleaseSequence: ULong,
+        sourceGeneration: ULong,
+        snapshotRevision: ULong,
+        sourceSchemaDigest: ByteBuffer,
+    ): NexaPortableUpdateStoreResult {
+        if (ownedHandle == 0L || !handoff.isDirect || !sourceSchemaDigest.isDirect) {
+            return NexaPortableUpdateStoreResult.InvalidBuffer
+        }
+        val input = handoff.slice()
+        val digest = sourceSchemaDigest.slice()
+        if (input.remaining() !in 1..MAX_AOT_HANDOFF_BYTES || digest.remaining() != 32) {
+            return NexaPortableUpdateStoreResult.InvalidBuffer
+        }
+        val output = directLongBuffer()
+        val status = callBufferStatus {
+            NexaPortableUpdateStoreBindings.nativeImportAotHandoff(
+                ownedHandle, input, sourceReleaseSequence.toLong(), sourceGeneration.toLong(),
+                snapshotRevision.toLong(), digest, output,
+            )
+        } ?: return NexaPortableUpdateStoreResult.InvalidBuffer
+        return if (status == UPDATE_STATUS_OK) {
+            NexaPortableUpdateStoreResult.PreparedToken(output.getLong(0).toULong())
+        } else {
+            NexaPortableUpdateStoreResult.Failure(status)
+        }
+    }
+
+    /**
+     * Size-query/copies the NXVS snapshot staged by an import token.
+     * A successful full copy consumes the token.
+     */
+    @Synchronized
+    fun copyAotHandoffSnapshot(
+        preparedToken: ULong,
+        output: ByteBuffer? = null,
+    ): NexaPortableUpdateStoreResult {
+        if (ownedHandle == 0L) return NexaPortableUpdateStoreResult.InvalidBuffer
+        val buffer = outputSlice(output, MAX_AOT_HANDOFF_BYTES)
+            ?: if (output == null) null else return NexaPortableUpdateStoreResult.InvalidBuffer
+        val required = directLongBuffer()
+        val status = callBufferStatus {
+            NexaPortableUpdateStoreBindings.nativeCopyAotHandoffSnapshot(
+                ownedHandle, preparedToken.toLong(), buffer, required,
+            )
+        } ?: return NexaPortableUpdateStoreResult.InvalidBuffer
+        val requiredBytes = required.getLong(0).toULong()
+        return when (status) {
+            UPDATE_STATUS_OK -> NexaPortableUpdateStoreResult.SnapshotCopied(requiredBytes)
+            UPDATE_STATUS_BUFFER_TOO_SMALL ->
+                NexaPortableUpdateStoreResult.SnapshotBufferTooSmall(requiredBytes)
             else -> NexaPortableUpdateStoreResult.Failure(status)
         }
     }
@@ -455,6 +568,23 @@ internal object NexaPortableUpdateStoreBindings {
     external fun nativeReportActiveFailure(storeHandle: Long): Int
     @JvmStatic
     external fun nativeRollback(storeHandle: Long): Int
+    @JvmStatic
+    external fun nativeImportAotHandoff(
+        storeHandle: Long,
+        handoff: ByteBuffer,
+        sourceReleaseSequence: Long,
+        sourceGeneration: Long,
+        snapshotRevision: Long,
+        sourceSchemaDigest: ByteBuffer,
+        outPreparedToken: ByteBuffer,
+    ): Int
+    @JvmStatic
+    external fun nativeCopyAotHandoffSnapshot(
+        storeHandle: Long,
+        preparedToken: Long,
+        output: ByteBuffer?,
+        requiredLength: ByteBuffer,
+    ): Int
     @JvmStatic
     external fun nativePrepareLive(storeHandle: Long, deferReason: Int, outTicket: ByteBuffer): Int
     @JvmStatic

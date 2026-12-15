@@ -46,7 +46,7 @@ internal data class NexaAotStateHandoffContext(
     val candidateArtifactDigest: ByteArray,
 )
 
-/** Full-identity input model for NXAH v1. This preflight does not encode bytes. */
+/** Full-identity input model for NXAH v1. Encoded by [NexaAotStateHandoff]. */
 internal data class NexaAotStateHandoffInput(
     val context: NexaAotStateHandoffContext,
     val navigationPath: List<UInt>,
@@ -148,6 +148,233 @@ internal object NexaAotStateHandoffPreflight {
         fun add() {
             require(value < 1_000_000) { "state value node limit exceeded" }
             value += 1
+        }
+    }
+}
+
+/**
+ * Canonical NXAH v1 encoder, byte-identical to the Rust `AotStateHandoff`
+ * codec in `nexa-program`: same header, domain-separated SHA-256 digest,
+ * sorted full-identity entry order, tagged values, and caps. Fails closed
+ * (via the shared preflight, plus control-character/context guards the Rust
+ * validator applies) before producing any bytes.
+ */
+internal object NexaAotStateHandoff {
+    const val MAX_ENVELOPE_BYTES = 32 * 1024 * 1024
+
+    private val MAGIC = byteArrayOf(0x4E, 0x58, 0x41, 0x48) // NXAH
+    private val CHECKSUM_DOMAIN = "NEXA-AOT-STATE-HANDOFF-V1\u0000".encodeToByteArray()
+
+    fun encode(input: NexaAotStateHandoffInput): ByteArray {
+        NexaAotStateHandoffPreflight.validate(input)
+        val context = input.context
+        require(!containsControl(context.appIdentity) && !containsControl(context.hostId)) {
+            "invalid handoff context"
+        }
+
+        val body = Writer()
+        body.string(context.appIdentity, 255)
+        body.string(context.hostId, 255)
+        body.u64(context.sourceReleaseSequence)
+        body.u64(context.sourceGeneration)
+        body.raw(context.sourceSchemaDigest)
+        body.raw(context.candidateArtifactDigest)
+        body.u64(context.snapshotRevision)
+        body.count(input.navigationPath.size, NexaAotStateHandoffPreflight.MAX_NAVIGATION_ROUTES)
+        input.navigationPath.forEach(body::u32)
+        val sortedEntries = input.entries.sortedWith { left, right ->
+            compareIdentity(left.identity, right.identity)
+        }
+        body.count(sortedEntries.size, NexaAotStateHandoffPreflight.MAX_ENTRIES)
+        for (entry in sortedEntries) {
+            writeIdentity(body, entry.identity)
+            body.raw(entry.typeFingerprint)
+            writeValue(body, entry.value, 0)
+        }
+
+        val totalLength = 12 + body.bytes.size + 32
+        require(totalLength <= MAX_ENVELOPE_BYTES) { "handoff limit exceeded" }
+        val envelope = Writer()
+        envelope.raw(MAGIC)
+        envelope.u16(1)
+        envelope.u16(0)
+        envelope.u32(body.bytes.size.toUInt())
+        envelope.raw(body.bytes.toByteArray())
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        digest.update(CHECKSUM_DOMAIN)
+        digest.update(envelope.bytes.toByteArray())
+        envelope.raw(digest.digest())
+        return envelope.bytes.toByteArray()
+    }
+
+    private fun containsControl(value: String): Boolean =
+        value.codePoints().anyMatch { it < 0x20 || it in 0x7F..0x9F }
+
+    /** Rust `StateIdentity` ordering: app bytes, declaration owner, mounted
+     * instance, collection key (none < i64 < u64 < string, then value), and
+     * state declaration. String comparison is UTF-8 byte order. */
+    private fun compareIdentity(left: NexaAotStateIdentity, right: NexaAotStateIdentity): Int {
+        val byApp = compareUtf8(left.appIdentity, right.appIdentity)
+        if (byApp != 0) return byApp
+        val byOwner = left.declarationOwner.compareTo(right.declarationOwner)
+        if (byOwner != 0) return byOwner
+        val byMounted = left.mountedInstance.compareTo(right.mountedInstance)
+        if (byMounted != 0) return byMounted
+        val byKey = compareKey(left.collectionItemKey, right.collectionItemKey)
+        if (byKey != 0) return byKey
+        return left.stateDeclaration.compareTo(right.stateDeclaration)
+    }
+
+    private fun keyRank(key: NexaCollectionItemKey?): Int = when (key) {
+        null -> 0
+        is NexaCollectionItemKey.I64 -> 1
+        is NexaCollectionItemKey.U64 -> 2
+        is NexaCollectionItemKey.StringKey -> 3
+    }
+
+    private fun compareKey(left: NexaCollectionItemKey?, right: NexaCollectionItemKey?): Int {
+        val byRank = keyRank(left).compareTo(keyRank(right))
+        if (byRank != 0) return byRank
+        return when {
+            left is NexaCollectionItemKey.I64 && right is NexaCollectionItemKey.I64 ->
+                left.value.compareTo(right.value)
+            left is NexaCollectionItemKey.U64 && right is NexaCollectionItemKey.U64 ->
+                left.value.compareTo(right.value)
+            left is NexaCollectionItemKey.StringKey && right is NexaCollectionItemKey.StringKey ->
+                compareUtf8(left.value, right.value)
+            else -> 0
+        }
+    }
+
+    private fun compareUtf8(left: String, right: String): Int {
+        val leftBytes = left.encodeToByteArray()
+        val rightBytes = right.encodeToByteArray()
+        val shared = minOf(leftBytes.size, rightBytes.size)
+        for (index in 0 until shared) {
+            val comparison = (leftBytes[index].toInt() and 0xFF)
+                .compareTo(rightBytes[index].toInt() and 0xFF)
+            if (comparison != 0) return comparison
+        }
+        return leftBytes.size.compareTo(rightBytes.size)
+    }
+
+    private fun writeIdentity(writer: Writer, identity: NexaAotStateIdentity) {
+        writer.string(identity.appIdentity, 255)
+        writer.u32(identity.declarationOwner)
+        writer.u64(identity.mountedInstance)
+        when (val key = identity.collectionItemKey) {
+            null -> writer.u8(0)
+            is NexaCollectionItemKey.I64 -> {
+                writer.u8(1)
+                writer.i64(key.value)
+            }
+            is NexaCollectionItemKey.U64 -> {
+                writer.u8(2)
+                writer.u64(key.value)
+            }
+            is NexaCollectionItemKey.StringKey -> {
+                writer.u8(3)
+                writer.string(key.value, 1_024)
+            }
+        }
+        writer.u32(identity.stateDeclaration)
+    }
+
+    private fun writeValue(writer: Writer, value: NexaAotStateValue, depth: Int) {
+        require(depth <= NexaAotStateHandoffPreflight.MAX_DEPTH) { "state value depth limit exceeded" }
+        when (value) {
+            NexaAotStateValue.Null -> writer.u8(0)
+            is NexaAotStateValue.Bool -> {
+                writer.u8(1)
+                writer.u8(if (value.value) 1 else 0)
+            }
+            is NexaAotStateValue.I32 -> {
+                writer.u8(2)
+                writer.i32(value.value)
+            }
+            is NexaAotStateValue.I64 -> {
+                writer.u8(3)
+                writer.i64(value.value)
+            }
+            is NexaAotStateValue.F64 -> {
+                writer.u8(4)
+                writer.u64(value.value.toBits().toULong())
+            }
+            is NexaAotStateValue.StringValue -> {
+                writer.u8(5)
+                writer.string(value.value, NexaAotStateHandoffPreflight.MAX_SINGLE_VALUE_BYTES)
+            }
+            is NexaAotStateValue.Bytes -> {
+                writer.u8(6)
+                writer.bytes(value.value, NexaAotStateHandoffPreflight.MAX_SINGLE_VALUE_BYTES)
+            }
+            is NexaAotStateValue.ListValue -> {
+                writer.u8(7)
+                writer.count(value.values.size, NexaAotStateHandoffPreflight.MAX_ENTRIES)
+                value.values.forEach { writeValue(writer, it, depth + 1) }
+            }
+            is NexaAotStateValue.Record -> {
+                writer.u8(8)
+                writer.count(value.fields.size, NexaAotStateHandoffPreflight.MAX_ENTRIES)
+                value.fields.forEach { field ->
+                    writer.u32(field.fieldId)
+                    writeValue(writer, field.value, depth + 1)
+                }
+            }
+            is NexaAotStateValue.Enum -> {
+                writer.u8(9)
+                writer.u32(value.variantId)
+                val payload = value.payload
+                if (payload == null) {
+                    writer.u8(0)
+                } else {
+                    writer.u8(1)
+                    writeValue(writer, payload, depth + 1)
+                }
+            }
+        }
+    }
+
+    private class Writer {
+        val bytes = mutableListOf<Byte>()
+
+        fun raw(value: ByteArray) {
+            value.forEach { bytes.add(it) }
+        }
+
+        fun u8(value: Int) {
+            bytes.add(value.toByte())
+        }
+
+        fun u16(value: Int) {
+            u8(value)
+            u8(value ushr 8)
+        }
+
+        fun u32(value: UInt) {
+            repeat(4) { shift -> u8((value shr (shift * 8)).toInt()) }
+        }
+
+        fun u64(value: ULong) {
+            repeat(8) { shift -> u8((value shr (shift * 8)).toInt()) }
+        }
+
+        fun i32(value: Int) = u32(value.toUInt())
+
+        fun i64(value: Long) = u64(value.toULong())
+
+        fun count(value: Int, maximum: Int) {
+            require(value in 0..maximum) { "handoff limit exceeded" }
+            u32(value.toUInt())
+        }
+
+        fun bytes(value: ByteArray, maximum: Int) {
+            count(value.size, maximum)
+            raw(value)
+        }
+
+        fun string(value: String, maximum: Int) {
+            bytes(value.encodeToByteArray(), maximum)
         }
     }
 }

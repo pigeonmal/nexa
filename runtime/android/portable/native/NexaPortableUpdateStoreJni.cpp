@@ -507,6 +507,59 @@ Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeCommitLive(
     } catch (...) { clear_exception(env); return update_status(NEXA_UPDATE_PANIC); }
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeImportAotHandoff(
+    JNIEnv *env, jclass, jlong handle, jobject handoff, jlong source_release_sequence,
+    jlong source_generation, jlong snapshot_revision, jobject source_schema_digest,
+    jobject out_token) noexcept {
+    if (env == nullptr || env->ExceptionCheck()) { clear_exception(env); return update_status(NEXA_UPDATE_INVALID_VALUE); }
+    if (handle == 0) return update_status(NEXA_UPDATE_NULL_ARGUMENT);
+    BufferView input; BufferView digest; BufferView output;
+    if (!direct_buffer(env, handoff, &input) || !direct_buffer(env, source_schema_digest, &digest) ||
+        !direct_buffer(env, out_token, &output) ||
+        !valid_slice(input, 32 * 1024 * 1024, true) || input.capacity > UINT32_MAX ||
+        digest.capacity != 32 || output.capacity < 8 ||
+        source_release_sequence < 0 || source_generation < 0 || snapshot_revision < 0) {
+        return update_status(NEXA_UPDATE_INVALID_VALUE);
+    }
+    std::memset(output.data, 0, 8);
+    std::uint64_t token = 0;
+    try {
+        const auto status = nexa_update_store_import_aot_handoff_v1(
+            reinterpret_cast<NexaUpdateStore *>(static_cast<std::uintptr_t>(handle)), input.data,
+            static_cast<std::uint32_t>(input.capacity),
+            static_cast<std::uint64_t>(source_release_sequence),
+            static_cast<std::uint64_t>(source_generation),
+            static_cast<std::uint64_t>(snapshot_revision), digest.data, &token);
+        write_u64_le(output.data, token);
+        return update_status(status);
+    } catch (...) { clear_exception(env); return update_status(NEXA_UPDATE_PANIC); }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeCopyAotHandoffSnapshot(
+    JNIEnv *env, jclass, jlong handle, jlong prepared_token, jobject output_object,
+    jobject required_object) noexcept {
+    if (env == nullptr || env->ExceptionCheck()) { clear_exception(env); return update_status(NEXA_UPDATE_INVALID_VALUE); }
+    if (handle == 0) return update_status(NEXA_UPDATE_NULL_ARGUMENT);
+    BufferView output; BufferView required;
+    if (!direct_buffer(env, output_object, &output, true) ||
+        !direct_buffer(env, required_object, &required) ||
+        !valid_slice(output, 32 * 1024 * 1024, false) || required.capacity < 8 ||
+        overlaps(output, output.capacity, required, required.capacity)) {
+        return update_status(NEXA_UPDATE_INVALID_VALUE);
+    }
+    std::uint64_t required_length = 0;
+    try {
+        const auto status = nexa_update_store_copy_aot_handoff_snapshot_v1(
+            reinterpret_cast<NexaUpdateStore *>(static_cast<std::uintptr_t>(handle)),
+            static_cast<std::uint64_t>(prepared_token), output.data,
+            static_cast<std::uint64_t>(output.capacity), &required_length);
+        write_u64_le(required.data, required_length);
+        return update_status(status);
+    } catch (...) { clear_exception(env); return update_status(NEXA_UPDATE_PANIC); }
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeDestroy(
     JNIEnv *env, jclass, jlong handle) noexcept {

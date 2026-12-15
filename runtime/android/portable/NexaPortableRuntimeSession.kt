@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -107,6 +108,52 @@ internal class NexaPortableRuntimeSession private constructor(
         private set
 
     override val bindingState: NexaPortableBindingState get() = bindings
+
+    /**
+     * Minimal host-tracked Live-deferral signals. The portable renderer
+     * has no text-input node or focus tracking today, so generated hosts
+     * report focus through [setTextInputFocused] and bracket
+     * non-interruptible flows with the critical-flow counter.
+     */
+    private var focusedTextInput by mutableStateOf(false)
+    private var criticalFlowDepth by mutableIntStateOf(0)
+    private var asyncWorkDepth by mutableIntStateOf(0)
+
+    fun setTextInputFocused(focused: Boolean) {
+        focusedTextInput = focused
+    }
+
+    fun beginCriticalFlow() {
+        criticalFlowDepth += 1
+    }
+
+    fun endCriticalFlow() {
+        criticalFlowDepth = maxOf(0, criticalFlowDepth - 1)
+    }
+
+    /** Signals observable by this session itself: a retained previous
+     * runtime is a native transition in progress, and running async work
+     * is non-interruptible. Structural incompatibilities are supplied by
+     * the caller of [liveDeferReason]. */
+    val liveDeferralSignals: NexaLiveDeferralSignals
+        get() = NexaLiveDeferralSignals(
+            nativeTransitionInProgress = pendingPreviousRuntimeHandle != 0L,
+            criticalFlowDepth = criticalFlowDepth,
+            textInputFocused = focusedTextInput,
+            asyncWorkInFlight = asyncWorkDepth > 0,
+        )
+
+    fun liveDeferReason(
+        navigationIncompatible: Boolean = false,
+        stateSchemaIncompatible: Boolean = false,
+        persistentMigrationNotRollbackSafe: Boolean = false,
+    ): NexaPortableLiveDeferReason = NexaLiveDeferralArbitration.reasonFor(
+        liveDeferralSignals.copy(
+            navigationIncompatible = navigationIncompatible,
+            stateSchemaIncompatible = stateSchemaIncompatible,
+            persistentMigrationNotRollbackSafe = persistentMigrationNotRollbackSafe,
+        ),
+    )
 
     /**
      * Reads and decodes one consistent native snapshot on a worker dispatcher.
@@ -218,7 +265,12 @@ internal class NexaPortableRuntimeSession private constructor(
         owner: NexaTaskOwnerV1,
         sleep: suspend (Long) -> Unit = { delay(it) },
     ): NexaPortableAsyncResult = asyncExecutionMutex.withLock {
-        runAsyncSerialized(functionId, arguments, owner, sleep)
+        asyncWorkDepth += 1
+        try {
+            runAsyncSerialized(functionId, arguments, owner, sleep)
+        } finally {
+            asyncWorkDepth -= 1
+        }
     }
 
     private suspend fun runAsyncSerialized(
@@ -403,6 +455,15 @@ internal class NexaPortableRuntimeSession private constructor(
                     NexaPortableProgramResult.ActivationPending,
                 )
             }
+            // Deferral arbitration: a focused text input, an open critical
+            // flow, or suspended async work keeps this candidate on the
+            // existing root; nothing is prepared or mounted.
+            val deferReason = liveDeferReason()
+            if (deferReason != NexaPortableLiveDeferReason.SAFE) {
+                return@withLock NexaPortableSessionOpenResult.Failed(
+                    NexaPortableProgramResult.LiveDeferred(deferReason),
+                )
+            }
             if (activeHandle == 0L || encodedDelta.size !in 1..MAX_LIVE_DELTA_BYTES) {
                 return@withLock NexaPortableSessionOpenResult.Failed(
                     NexaPortableProgramResult.InvalidBuffer,
@@ -482,6 +543,10 @@ internal class NexaPortableRuntimeSession private constructor(
         val activeGeneration = generation
         if (pendingPreviousRuntimeHandle != 0L) {
             return@withLock publishFailure(NexaPortableProgramResult.ActivationPending)
+        }
+        val deferReason = liveDeferReason()
+        if (deferReason != NexaPortableLiveDeferReason.SAFE) {
+            return@withLock publishFailure(NexaPortableProgramResult.LiveDeferred(deferReason))
         }
         if (activeHandle == 0L || encodedDelta.size !in 1..MAX_LIVE_DELTA_BYTES) {
             return@withLock publishFailure(NexaPortableProgramResult.InvalidBuffer)

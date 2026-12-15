@@ -212,6 +212,13 @@ impl InstallStore {
         &self.record.ledger
     }
 
+    /// The host policy this store was opened or initialized with. Exposed so
+    /// callers can derive activation context (app/host identity) for the
+    /// verified candidate without duplicating configuration.
+    pub fn host_policy(&self) -> &HostPolicy {
+        &self.host
+    }
+
     /// Verify a complete signed bundle before storing it and adding its digest
     /// to the candidate recovery position.
     pub fn stage_bundle(&mut self, bundle_bytes: &[u8]) -> Result<RecoveryOutcome, UpdateError> {

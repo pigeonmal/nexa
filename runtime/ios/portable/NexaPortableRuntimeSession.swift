@@ -62,6 +62,53 @@ final class NexaPortableRuntimeSession: ObservableObject {
     private var asyncEffectPump: Task<Void, Never>?
     @Published private(set) var state: NexaPortableRuntimeSessionState
 
+    /// Minimal host-tracked Live-deferral signals. The portable renderer
+    /// has no text-input node or focus tracking today, so generated hosts
+    /// report first-responder state through `setTextInputFocused` and
+    /// bracket non-interruptible flows with the critical-flow counter.
+    /// Consumed (under `NEXA_ENABLE_OTA_STORE`) by `liveDeferralSignals`.
+    private var textInputFocused = false
+    private var criticalFlowDepth = 0
+
+    func setTextInputFocused(_ focused: Bool) {
+        textInputFocused = focused
+    }
+
+    func beginCriticalFlow() {
+        criticalFlowDepth += 1
+    }
+
+    func endCriticalFlow() {
+        criticalFlowDepth = max(0, criticalFlowDepth - 1)
+    }
+
+    #if NEXA_ENABLE_OTA_STORE
+    /// Signals this session can observe itself: a pending live activation
+    /// is a native transition in progress, and suspended VM async tasks
+    /// are non-interruptible work. Structural incompatibilities are
+    /// supplied by the caller of `liveDeferReason(...)`.
+    var liveDeferralSignals: NexaLiveDeferralSignals {
+        NexaLiveDeferralSignals(
+            nativeTransitionInProgress: pendingLiveActivation != nil,
+            criticalFlowDepth: criticalFlowDepth,
+            textInputFocused: textInputFocused,
+            asyncWorkInFlight: !asyncTasks.isEmpty
+        )
+    }
+
+    func liveDeferReason(
+        navigationIncompatible: Bool = false,
+        stateSchemaIncompatible: Bool = false,
+        persistentMigrationNotRollbackSafe: Bool = false
+    ) -> NexaLiveDeferReason {
+        var signals = liveDeferralSignals
+        signals.navigationIncompatible = navigationIncompatible
+        signals.stateSchemaIncompatible = stateSchemaIncompatible
+        signals.persistentMigrationNotRollbackSafe = persistentMigrationNotRollbackSafe
+        return NexaLiveDeferralArbitration.reason(for: signals)
+    }
+    #endif
+
     /// Test/host hook run after a candidate has been fully decoded and its
     /// native projection built, immediately before the atomic swap. A throw
     /// exercises the explicit rollback path: the candidate is discarded and

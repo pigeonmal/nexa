@@ -233,8 +233,36 @@ generation, exact state revision, source schema digest, and the verified
 candidate artifact digest. Then it validates the candidate state schema and
 calls `prepare_reconciliation`, which transfers only entries with the same
 full identity and type fingerprint. NXAH is an in-memory handoff; do not write
-it to disk or accept it from a network. The generated AOT exporters, candidate
-schema adapter, and atomic native-tree/state swap are still unimplemented.
+it to disk or accept it from a network. Native Swift/Kotlin encoders
+(`NexaAotStateHandoffEncoder.encode`, `NexaAotStateHandoff.encode`) produce
+byte-identical envelopes to the Rust codec (golden-vector proven), and the
+FFI import `nexa_update_store_import_aot_handoff_v1` (plus
+`nexa_update_store_copy_aot_handoff_snapshot_v1`) stages a single-use
+prepared reconciliation against the verified candidate's schema — derived
+in the FFI from the candidate `.nxb` — with atomic rollback on any
+decode/context/schema failure; caller-asserted source
+release/generation/revision/schema-digest and the candidate digest
+(SHA-256 of the verified candidate program bytes) bind the context.
+Live activation then runs the existing prepare/commit ledger flow, seeded
+with the staged NXVS snapshot at the host layer (there is no
+`NexaRuntime` snapshot-seed extern yet; a booted candidate otherwise mounts
+its own initializers). Deferral is deterministic and host-arbitrated
+(`Defer -> NextLaunch`): focused/typing text input defers as
+`UnsafeTransactionBoundary`, marked critical flows and in-flight async work
+as `NonInterruptibleOperation`, structural navigation/state-schema
+incompatibility as `IncompatibleContinuation`/`IncompatibleState`, with
+native-transition precedence; navigation routes in the envelope are
+validated but not yet applied to session navigation, and prepared tokens
+are process-local (a restart loses the staged snapshot; the candidate
+remains staged for NextLaunch).
+The pony-effect proof (Rust InstallStore/VM, iOS macOS-host harness,
+Android JVM) mounts a baseline, Live-activates a candidate adding a new
+screen/component tree/function/navigation route plus strings/theme/image
+resources in the same host binary, and preserves counter state by full
+`StateIdentity`+fingerprint (fingerprint-changed slots reset to declared
+initializers). The NXAH handoff latency gate measures **0.83 ms** median
+(FFI import, 213 slots) and 0.38 ms on the direct Rust path against the
+16 ms budget.
 
 ### Development transport envelopes
 

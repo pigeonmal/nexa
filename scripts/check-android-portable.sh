@@ -312,6 +312,12 @@ NexaUpdateStatusV1 nexa_update_store_prepare_live_v1(NexaUpdateStore *store, uin
 NexaUpdateStatusV1 nexa_update_store_commit_live_v1(NexaUpdateStore *store, uint64_t ticket, uint64_t *health) {
     (void) store; (void) ticket; if (health != NULL) *health = 0; return NEXA_UPDATE_INVALID_VALUE;
 }
+NexaUpdateStatusV1 nexa_update_store_import_aot_handoff_v1(NexaUpdateStore *store, const uint8_t *handoff, uint32_t handoff_length, uint64_t source_release_sequence, uint64_t source_generation, uint64_t snapshot_revision, const uint8_t *source_schema_digest, uint64_t *out_prepared_token) {
+    (void) store; (void) handoff; (void) handoff_length; (void) source_release_sequence; (void) source_generation; (void) snapshot_revision; (void) source_schema_digest; if (out_prepared_token != NULL) *out_prepared_token = 0; return NEXA_UPDATE_INVALID_VALUE;
+}
+NexaUpdateStatusV1 nexa_update_store_copy_aot_handoff_snapshot_v1(NexaUpdateStore *store, uint64_t prepared_token, uint8_t *output, uint64_t output_capacity, uint64_t *required_length) {
+    (void) store; (void) prepared_token; (void) output; (void) output_capacity; if (required_length != NULL) *required_length = 0; return NEXA_UPDATE_INVALID_VALUE;
+}
 C
     "$ndk_bin/aarch64-linux-android24-clang" -DNEXA_ENABLE_OTA_STORE=1 -I "$repo_root/crates/nexa-runtime-ffi/include" -c "$scratch/ffi_stub.c" -o "$scratch/ffi_stub.o"
     "$ndk_bin/llvm-ar" rcs "$scratch/libnexa_runtime_ffi.a" "$scratch/ffi_stub.o"

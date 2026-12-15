@@ -200,6 +200,9 @@ internal sealed interface NexaPortableProgramResult {
     data class LiveActivationConfirmed(val generation: ULong) : NexaPortableProgramResult
     data class LiveActivationRolledBack(val generation: ULong) : NexaPortableProgramResult
     data object ActivationPending : NexaPortableProgramResult
+    /** Live activation was deferred by host deferral arbitration; the
+     * current session/root is untouched and the candidate remains staged. */
+    data class LiveDeferred(val reason: NexaPortableLiveDeferReason) : NexaPortableProgramResult
     data object NoPendingLiveActivation : NexaPortableProgramResult
     data object InvalidBuffer : NexaPortableProgramResult
     data object InvalidProgram : NexaPortableProgramResult

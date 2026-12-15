@@ -170,6 +170,75 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   -o "$scratch/nexa-ota-image-format-harness"
 "$scratch/nexa-ota-image-format-harness"
 
+# Phase 7 live-handoff harness: native NXAH v1 encoder golden vector
+# (byte-identical to the Rust encoder) plus the deterministic
+# Live-deferral arbitration table. macOS host only.
+xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
+  -strict-concurrency=complete -parse-as-library -emit-executable \
+  -sdk "$macos_sdk" -target "${host_arch}-apple-macosx14.0" \
+  -I runtime/ios/bindings -D NEXA_ENABLE_OTA_STORE \
+  -Xcc -DNEXA_ENABLE_OTA_STORE -L "$(dirname "$ffi_library")" \
+  -lnexa_runtime_ffi -module-cache-path "$scratch/live-handoff-module-cache" \
+  runtime/ios/updates/NexaUpdateStoreTypes.swift \
+  runtime/ios/updates/NexaUpdateResourceFrame.swift \
+  runtime/ios/updates/NexaUpdateStoreClient.swift \
+  runtime/ios/updates/NexaOTAResourceInstaller.swift \
+  runtime/ios/updates/NexaOTAHostBootstrap.swift \
+  "${portable_sources[@]}" \
+  runtime/ios/portable/NexaAotStateHandoff.swift \
+  runtime/ios/updates/tests/NexaLiveHandoffHarness.swift \
+  -o "$scratch/nexa-live-handoff-harness"
+"$scratch/nexa-live-handoff-harness"
+
+# Phase 7 pony-effect harness: one installed host binary mounts the v1
+# baseline, stages the signed Live candidate (new Details screen/component
+# tree, greetingFor function, navigation route, strings/theme catalogs and
+# pony image), imports NXAH AOT state through the FFI, Live-commits, and
+# asserts counter preservation + catalog/resource resolution. Fixtures are
+# emitted by the deterministic nexa-updates example (same construction as
+# crates/nexa-updates/tests/pony_effect_live_ota.rs).
+pony_fixtures="$scratch/pony-fixtures"
+pony_ids="$(CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked -p nexa-updates --example emit_pony_effect_fixtures -- "$pony_fixtures")"
+pony_image_id="$(printf '%s\n' "$pony_ids" | sed -n 's/^IMAGE_ID=//p')"
+pony_strings_id="$(printf '%s\n' "$pony_ids" | sed -n 's/^STRINGS_ID=//p')"
+pony_theme_id="$(printf '%s\n' "$pony_ids" | sed -n 's/^THEME_ID=//p')"
+[[ -n "$pony_image_id" && -n "$pony_strings_id" && -n "$pony_theme_id" ]] || {
+  echo "pony fixture emitter did not report resource ids: $pony_ids" >&2; exit 1; }
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked -p nexa-cli -- ota build \
+  --program "$pony_fixtures/pony-candidate.nxb" \
+  --resource "$pony_image_id=$pony_fixtures/pony.png" \
+  --resource "$pony_strings_id=$pony_fixtures/en.strings.json" \
+  --resource "$pony_theme_id=$pony_fixtures/default.theme.json" \
+  --signing-key "$pony_fixtures/pony-effect.seed" \
+  --key-id pony-effect-key \
+  --release-sequence 2 \
+  --platform ios \
+  --channel test \
+  --host-id ios.pony-effect \
+  --vm-abi 6 \
+  --activation live \
+  --out "$scratch/pony-candidate.nxota"
+xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
+  -strict-concurrency=complete -parse-as-library -emit-executable \
+  -sdk "$macos_sdk" -target "${host_arch}-apple-macosx14.0" \
+  -I runtime/ios/bindings -D NEXA_ENABLE_OTA_STORE \
+  -Xcc -DNEXA_ENABLE_OTA_STORE -L "$(dirname "$ffi_library")" \
+  -lnexa_runtime_ffi -module-cache-path "$scratch/pony-effect-module-cache" \
+  runtime/ios/updates/NexaUpdateStoreTypes.swift \
+  runtime/ios/updates/NexaUpdateResourceFrame.swift \
+  runtime/ios/updates/NexaUpdateStoreClient.swift \
+  runtime/ios/updates/NexaOTAResourceInstaller.swift \
+  runtime/ios/updates/NexaOTAHostBootstrap.swift \
+  "${portable_sources[@]}" \
+  runtime/ios/portable/NexaAotStateHandoff.swift \
+  runtime/ios/updates/tests/NexaOTALiveHandoffHarness.swift \
+  -o "$scratch/nexa-ota-live-handoff-harness"
+"$scratch/nexa-ota-live-handoff-harness" \
+  "$pony_fixtures/pony-baseline.nxb" \
+  "$scratch/pony-candidate.nxota" \
+  "$pony_fixtures/pony-effect.pub" \
+  "$scratch/pony-effect-store"
+
 # Phase 6 restart-recovery harness: build a seq-3 candidate (same fixture
 # signing seed as the delta-generator bundles) carrying its own image
 # resource, then drive unresolved-candidate relaunch recovery.
@@ -250,4 +319,4 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   "$scratch/candidate.nxota" "$scratch/candidate3.nxota" \
   "$scratch/candidate.pub" "$scratch/restart-recovery-store"
 
-echo "Nexa iOS OTA wrapper: typechecks, NXRS codec, signed candidate startup, loader health, restart fallback, safe Live flow, TUF NextLaunch staging, tamper rejection, PNG/JPEG/WebP image formats, and cross-reopen restart recovery passed"
+echo "Nexa iOS OTA wrapper: typechecks, NXRS codec, signed candidate startup, loader health, restart fallback, safe Live flow, TUF NextLaunch staging, tamper rejection, PNG/JPEG/WebP image formats, cross-reopen restart recovery, NXAH live handoff, and pony-effect Live OTA activation passed"

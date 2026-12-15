@@ -185,6 +185,72 @@ public actor NexaUpdateStoreClient {
         return NexaUpdateHealthToken(storeIdentity: identity, value: healthToken)
     }
 
+    /// Imports one bounded NXAH v1 envelope staged by the native encoder
+    /// for the currently verified Live candidate. Source bindings are the
+    /// native snapshot's own release sequence, generation, revision, and
+    /// 32-byte source schema digest; the store derives app/host identity
+    /// and the candidate program digest itself. Any failure leaves the
+    /// candidate and ledger untouched.
+    public func importAotHandoff(
+        _ handoff: Data,
+        sourceReleaseSequence: UInt64,
+        sourceGeneration: UInt64,
+        snapshotRevision: UInt64,
+        sourceSchemaDigest: Data
+    ) throws -> NexaAotHandoffPreparedToken {
+        guard !handoff.isEmpty, handoff.count <= 32 * 1024 * 1024,
+              handoff.count <= Int(UInt32.max), sourceSchemaDigest.count == 32 else {
+            throw NexaUpdateStoreError.invalidConfiguration("AOT handoff bytes or source schema digest exceed the ABI limit")
+        }
+        let store = try liveHandle()
+        var token: UInt64 = 0
+        let status = handoff.withUnsafeBytes { bytes in
+            sourceSchemaDigest.withUnsafeBytes { digestBytes in
+                nexa_update_store_import_aot_handoff_v1(
+                    store,
+                    bytes.bindMemory(to: UInt8.self).baseAddress,
+                    UInt32(handoff.count),
+                    sourceReleaseSequence,
+                    sourceGeneration,
+                    snapshotRevision,
+                    digestBytes.bindMemory(to: UInt8.self).baseAddress,
+                    &token
+                )
+            }
+        }
+        try Self.requireSuccess(status)
+        guard token != 0 else { throw NexaUpdateStoreError.invalidSelection }
+        return NexaAotHandoffPreparedToken(storeIdentity: identity, value: token)
+    }
+
+    /// Copies the NXVS snapshot staged by an import token. The successful
+    /// full copy consumes the token; the candidate session boots the
+    /// verified candidate program and seeds bindings from these bytes.
+    public func copyAotHandoffSnapshot(_ token: NexaAotHandoffPreparedToken) throws -> Data {
+        guard token.storeIdentity == identity else { throw NexaUpdateStoreError.foreignToken }
+        let store = try liveHandle()
+        var required: UInt64 = 0
+        let queryStatus = nexa_update_store_copy_aot_handoff_snapshot_v1(
+            store, token.value, nil, 0, &required)
+        guard queryStatus.rawValue == NEXA_UPDATE_BUFFER_TOO_SMALL.rawValue
+                || queryStatus.rawValue == NEXA_UPDATE_OK.rawValue else {
+            try Self.requireSuccess(queryStatus)
+            throw NexaUpdateStoreError.invalidSelection
+        }
+        guard required > 0, required <= UInt64(Int.max) else {
+            throw NexaUpdateStoreError.invalidSelection
+        }
+        var buffer = [UInt8](repeating: 0, count: Int(required))
+        var copied: UInt64 = 0
+        let copyStatus = buffer.withUnsafeMutableBufferPointer { pointer in
+            nexa_update_store_copy_aot_handoff_snapshot_v1(
+                store, token.value, pointer.baseAddress, UInt64(pointer.count), &copied)
+        }
+        try Self.requireSuccess(copyStatus)
+        guard copied == required else { throw NexaUpdateStoreError.invalidSelection }
+        return Data(buffer)
+    }
+
     private func liveHandle() throws -> OpaquePointer {
         handle.pointer
     }

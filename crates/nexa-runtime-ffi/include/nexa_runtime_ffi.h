@@ -148,6 +148,55 @@ NexaUpdateStatusV1 nexa_update_store_commit_live_v1(
     NexaUpdateStore *store,
     uint64_t ticket,
     uint64_t *out_health_token);
+/* Import one bounded NXAH v1 AOT-state envelope for the currently verified
+ * Live candidate. The store derives the expected context itself: app and
+ * host identity come from the store configuration, and
+ * candidate_artifact_digest is the SHA-256 of the verified candidate's
+ * `.nxb` program bytes. The caller supplies the source-side bindings it
+ * exported from its native snapshot (source_release_sequence,
+ * source_generation, snapshot_revision, and the 32-byte
+ * source_schema_digest; by convention the SHA-256 of the source `.nxb`
+ * program bytes). The candidate state schema is derived from the verified
+ * candidate program (canonical slots with their declared initializers;
+ * non-canonical handoff entries are carried when their declaration and
+ * type fingerprint survive in the candidate). On success this stages a
+ * prepared reconciliation and returns a single-use prepared token bound to
+ * that exact candidate (release sequence + program digest + manifest
+ * digest); the candidate ledger and startup selection are untouched. Any
+ * failure (oversized or malformed bytes, digest mismatch, context
+ * mismatch, candidate-schema app mismatch, or a prepared value the
+ * candidate VM cannot represent) returns an error status and stages
+ * nothing. Status mapping: decode/digest/limit/representation failures
+ * are INVALID_BUNDLE, activation-context and candidate-schema app
+ * mismatches are INCOMPATIBLE, and no verified candidate is NO_CANDIDATE.
+ * The staged snapshot is consumed with
+ * nexa_update_store_copy_aot_handoff_snapshot_v1; prepare_live/commit_live
+ * remain the separate ledger transitions for activating the candidate.
+ * Inputs are copied during the call; no caller pointer is retained. */
+NexaUpdateStatusV1 nexa_update_store_import_aot_handoff_v1(
+    NexaUpdateStore *store,
+    const uint8_t *handoff,
+    uint32_t handoff_length,
+    uint64_t source_release_sequence,
+    uint64_t source_generation,
+    uint64_t snapshot_revision,
+    const uint8_t *source_schema_digest,
+    uint64_t *out_prepared_token);
+/* Size-query/copy of the NXVS v2 snapshot bytes staged by a successful
+ * import (generation = candidate release sequence, state_revision = the
+ * handoff snapshot_revision): the session boots the verified candidate
+ * program and seeds its bindings from these bytes. Required length is
+ * always written on the success and BUFFER_TOO_SMALL paths; a short
+ * capacity copies nothing and does not consume the token. A successful
+ * full copy consumes the token (single-use). A token whose candidate has
+ * been replaced, promoted, or rolled back is STALE_TOKEN. The output
+ * buffer and required_length must not overlap. */
+NexaUpdateStatusV1 nexa_update_store_copy_aot_handoff_snapshot_v1(
+    NexaUpdateStore *store,
+    uint64_t prepared_token,
+    uint8_t *output,
+    uint64_t output_capacity,
+    uint64_t *required_length);
 #endif
 
 typedef enum NexaFfiStatus {
