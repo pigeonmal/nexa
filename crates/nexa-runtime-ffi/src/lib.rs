@@ -3704,6 +3704,7 @@ mod tests {
             state_schema: StateSchemaDelta::default(),
             resources: ReplaceOrRemove::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         delta.functions.replace(
             FunctionId(7),
@@ -3786,6 +3787,7 @@ mod tests {
             state_schema: StateSchemaDelta::default(),
             resources: ReplaceOrRemove::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         delta.functions.replace(
             FunctionId(7),
@@ -3879,6 +3881,7 @@ mod tests {
             state_schema: StateSchemaDelta::default(),
             resources: ReplaceOrRemove::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         delta.functions.replace(
             FunctionId(7),
@@ -3949,6 +3952,7 @@ mod tests {
             state_schema: StateSchemaDelta::default(),
             resources: ReplaceOrRemove::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         delta.functions.replace(
             FunctionId(7),
@@ -4035,6 +4039,7 @@ mod tests {
             state_schema: StateSchemaDelta::default(),
             resources: ReplaceOrRemove::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         delta.functions.replace(
             FunctionId(7),
@@ -4318,6 +4323,7 @@ mod tests {
             state_schema: StateSchemaDelta::default(),
             resources: ReplaceOrRemove::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         delta.functions.replace(
             FunctionId(7),
@@ -4440,6 +4446,7 @@ mod tests {
                 state_schema: StateSchemaDelta::default(),
                 resources: ReplaceOrRemove::default(),
                 required_capabilities: BTreeSet::new(),
+                types_and_constants: None,
             };
             delta.functions.replace(
                 FunctionId(7),

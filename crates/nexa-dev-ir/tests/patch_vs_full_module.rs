@@ -239,3 +239,110 @@ fn static_background_color_delta_replaces_the_typed_body() {
         serde_json::to_value(&next.module).expect("serialize next module")
     );
 }
+
+#[test]
+fn resource_diff_clones_only_changed_entries_and_keeps_kind_ordering() {
+    use std::collections::BTreeMap;
+
+    use nexa_dev_ir::{DevResourceId, DevResourceKind, lower_with_translations};
+
+    fn program(
+        revision: &str,
+        translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+        font_assets: BTreeMap<String, Vec<u8>>,
+    ) -> nexa_dev_ir::DevProgram {
+        let mut dev =
+            lower_with_translations(&base_module(vec![text("Hello")]), revision, translations);
+        dev.font_assets = font_assets;
+        dev
+    }
+
+    fn translations(
+        entries: &[(&str, &[(&str, &str)])],
+    ) -> BTreeMap<String, BTreeMap<String, serde_json::Value>> {
+        entries
+            .iter()
+            .map(|(locale, keys)| {
+                (
+                    (*locale).to_owned(),
+                    keys.iter()
+                        .map(|(key, value)| {
+                            (
+                                (*key).to_owned(),
+                                serde_json::Value::String((*value).to_owned()),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    let previous = program(
+        "res:1",
+        translations(&[
+            ("en", &[("Bye", "Bye"), ("Hello", "Hello")]),
+            ("fr", &[("Hello", "Bonjour")]),
+        ]),
+        BTreeMap::from([
+            ("Alpha".to_owned(), vec![1, 2]),
+            ("Beta".to_owned(), vec![3]),
+        ]),
+    );
+    let next = program(
+        "res:2",
+        translations(&[("en", &[("Bye", "Goodbye"), ("Hello", "Hello")])]),
+        BTreeMap::from([
+            ("Alpha".to_owned(), vec![1, 2, 9]),
+            ("Gamma".to_owned(), vec![4]),
+        ]),
+    );
+
+    let delta = diff(&previous, &next).expect("resource changes produce a delta");
+
+    let replacement_ids: Vec<&DevResourceId> = delta
+        .resource_replacements
+        .iter()
+        .map(|replacement| &replacement.id)
+        .collect();
+    assert_eq!(
+        replacement_ids,
+        vec![
+            &DevResourceId {
+                kind: DevResourceKind::Translation,
+                namespace: "en".to_owned(),
+                name: "Bye".to_owned(),
+            },
+            &DevResourceId {
+                kind: DevResourceKind::FontAsset,
+                namespace: String::new(),
+                name: "Alpha".to_owned(),
+            },
+            &DevResourceId {
+                kind: DevResourceKind::FontAsset,
+                namespace: String::new(),
+                name: "Gamma".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        delta.resource_removals,
+        vec![
+            DevResourceId {
+                kind: DevResourceKind::Translation,
+                namespace: "fr".to_owned(),
+                name: "Hello".to_owned(),
+            },
+            DevResourceId {
+                kind: DevResourceKind::FontAsset,
+                namespace: String::new(),
+                name: "Beta".to_owned(),
+            },
+        ]
+    );
+
+    let mut patched = previous.clone();
+    apply_delta(&mut patched, &delta).expect("apply resource delta");
+    assert_eq!(patched.translations, next.translations);
+    assert_eq!(patched.font_assets, next.font_assets);
+}

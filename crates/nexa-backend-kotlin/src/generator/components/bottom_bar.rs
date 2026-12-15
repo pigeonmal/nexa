@@ -119,6 +119,17 @@ pub(crate) fn imports(
         features.uses_page_pager,
         "androidx.compose.runtime.LaunchedEffect",
     );
+    // render_app_bottom_bar emits LaunchedEffect/DisposableEffect
+    // unconditionally (visited-tabs tracking + tab-listener registration),
+    // independently of whether a page pager is present.
+    imports.add(
+        features.uses_adaptive_tabs || uses_page_pager,
+        "androidx.compose.runtime.LaunchedEffect",
+    );
+    imports.add(
+        features.uses_adaptive_tabs || uses_page_pager,
+        "androidx.compose.runtime.DisposableEffect",
+    );
     imports.add(
         features.uses_page_pager && features.facts.ui.lists.swipe_actions,
         "androidx.compose.runtime.mutableStateOf",

@@ -2590,14 +2590,6 @@ private fun NexaDevRenderCanvasNode(
     val style = fields.optJSONObject("style") ?: JSONObject()
     val modifier = nexaDevApplyViewStyleModifier(initialModifier, style, store, locals, scope)
     val dark = isSystemInDarkTheme()
-    @Composable
-    fun number(values: JSONObject, name: String, fallback: Float = 0f): Float =
-        nexaDevNumberExpression(values.opt(name), store, locals, scope) ?: fallback
-    fun color(raw: Any?): Color =
-        nexaDevColorExpression(raw, dark, store, locals, scope) ?: Color.Transparent
-    fun optionalColor(values: JSONObject): Color? =
-        if (values.isNull("stroke")) null else color(values.opt("stroke"))
-
     val commands = fields.optJSONArray("draws") ?: JSONArray()
     val draws = ArrayList<NexaDevCanvasDraw>(commands.length())
     val context = LocalContext.current

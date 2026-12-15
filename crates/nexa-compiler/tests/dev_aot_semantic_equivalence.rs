@@ -261,6 +261,7 @@ app Demo {
 /// - `Icon`: requires a declared custom icon set (`Icons.Brand`).
 /// - `NavigationLink`: declares screens without a top-level
 ///   `NavigationStack` root (together with the app-level hooks).
+///
 /// Asserted exactly: a new rejection here means a catalog probe stopped
 /// being a compilable program and the probe (or this inventory, with a
 /// reason) must be updated deliberately.

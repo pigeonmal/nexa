@@ -2344,6 +2344,7 @@ pub(super) fn validate_android_feature_minimums(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
     package: &str,
     features: nexa_backend_kotlin::KotlinProjectFeatures,
@@ -2445,13 +2446,12 @@ pub(super) fn android_app_gradle_with_widgets_and_dev_runtime(
     if dev_runtime || features.uses_remote_image {
         dependencies.push_str("    implementation(\"io.coil-kt.coil3:coil-network-core:3.6.3\")\n");
     }
-    if dev_runtime || features.uses_system_icons {
+    if dev_runtime || features.uses_system_icons || features.uses_navigation {
+        // Navigation emits the automirrored ArrowBack icon, which lives in
+        // material-icons-extended (not core); see NexaToolbarRow.
         dependencies.push_str(
             "    implementation(\"androidx.compose.material:material-icons-extended\")\n",
         );
-    } else if features.uses_navigation {
-        dependencies
-            .push_str("    implementation(\"androidx.compose.material:material-icons-core\")\n");
     }
     if has_widgets {
         dependencies.push_str(

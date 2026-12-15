@@ -97,7 +97,6 @@ struct NexaPortableResourceDescriptor: Sendable, Equatable {
     let sha256: Data
 
     static let imageMediaTypes: Set<String> = ["image/png", "image/jpeg", "image/webp"]
-    func isImageMediaType() -> Bool { Self.imageMediaTypes.contains(mediaType) }
 }
 
 struct NexaPortableResourceResolver: Sendable {

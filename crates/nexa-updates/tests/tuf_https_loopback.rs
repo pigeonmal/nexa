@@ -91,7 +91,7 @@ fn transport_error(
     url: &Url,
     message: impl Into<Box<dyn std::error::Error + Send + Sync>>,
 ) -> tough::TransportError {
-    tough::TransportError::new_with_cause(kind, url.to_string(), message.into())
+    tough::TransportError::new_with_cause(kind, url, message.into())
 }
 
 #[tough::async_trait]
@@ -156,12 +156,11 @@ impl tough::Transport for LoopbackHttpsTransport {
                     break;
                 }
                 raw.extend_from_slice(&chunk[..count]);
-                if let Some(header_end) = find_header_end(&raw) {
-                    if let Some(length) = content_length(&raw[..header_end]) {
-                        if raw.len() >= header_end + 4 + length {
-                            break;
-                        }
-                    }
+                if let Some(header_end) = find_header_end(&raw)
+                    && let Some(length) = content_length(&raw[..header_end])
+                    && raw.len() >= header_end + 4 + length
+                {
+                    break;
                 }
             }
             let header_end = find_header_end(&raw).ok_or_else(|| {

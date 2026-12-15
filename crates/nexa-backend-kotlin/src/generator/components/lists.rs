@@ -1187,6 +1187,7 @@ fn render_sectioned_list(
     render_refresh_close(refresh, depth, out);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_grid_list(
     axis: ListAxis,
     strategy: &nexa_ir::ui_semantics::ComponentNativeStrategy,

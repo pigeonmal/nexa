@@ -41,16 +41,16 @@
 //! (string keys for Task rows, i64 keys for list rows):
 //! 9 * (1 canonical + 20 mounted) + 24 rows = 213 handoff slots, plus one
 //! candidate-only new slot in the schema. String leaves are padded to
-//! >= 192 bytes and lists extended to 32 elements, so the envelope is a
+//! at least 192 bytes and lists extended to 32 elements, so the envelope is a
 //! real-session-sized NXAH frame (exact byte size is printed per run).
 //! The stress variant uses 910 mounted instances per declared slot
 //! (~8.2k slots, unpadded) at a reduced sample count; it asserts
 //! correctness only and reports its median informationally.
 //!
 //! Release commands (the only mode that asserts the 16 ms budget):
-//! `python3 scripts/cargo-safe.py test --locked --release -p nexa-runtime-ffi --test nxah_handoff_gate`
-//! and, for the FFI import path,
-//! `python3 scripts/cargo-safe.py test --locked --release --features ota-store -p nexa-runtime-ffi --test nxah_handoff_gate`
+//!   `python3 scripts/cargo-safe.py test --locked --release -p nexa-runtime-ffi --test nxah_handoff_gate`
+//!   and, for the FFI import path,
+//!   `python3 scripts/cargo-safe.py test --locked --release --features ota-store -p nexa-runtime-ffi --test nxah_handoff_gate`
 //!
 //! Debug runs print the same distributions informationally. This gate is
 //! in-memory only (a live handoff never touches disk); the single

@@ -740,9 +740,10 @@ fn resolve_ota_trust(
             return Err(error("publicKey must be exactly 64 hexadecimal characters"));
         }
         let mut public_key = [0; 32];
-        for (index, pair) in key.public_key.as_bytes().chunks_exact(2).enumerate() {
-            let pair =
-                std::str::from_utf8(pair).map_err(|_| error("publicKey is not valid UTF-8"))?;
+        let public_key_bytes = key.public_key.as_bytes();
+        for index in 0..32 {
+            let pair = std::str::from_utf8(&public_key_bytes[index * 2..index * 2 + 2])
+                .map_err(|_| error("publicKey is not valid UTF-8"))?;
             public_key[index] = u8::from_str_radix(pair, 16)
                 .map_err(|_| error("publicKey contains invalid hexadecimal data"))?;
         }

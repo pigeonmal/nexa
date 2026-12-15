@@ -232,7 +232,7 @@ pub(crate) fn build_runtime_artifacts(
             .map_err(|error| format!("{}: {error}", framework.display()))?;
             fs::write(
                 framework.join("Info.plist"),
-                &format!(
+                format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>NexaRuntimeFFI</string><key>CFBundleIdentifier</key><string>dev.nexa.runtimeffi</string><key>CFBundleName</key><string>NexaRuntimeFFI</string><key>CFBundlePackageType</key><string>FMWK</string><key>CFBundleVersion</key><string>1</string><key>MinimumOSVersion</key><string>{IOS_OTA_RUNTIME_MINIMUM_OS_VERSION}</string></dict></plist>\n"
                 ),
             )
@@ -1106,6 +1106,66 @@ impl DevProjectCompiler {
     }
 }
 
+/// Portable image catalog for dev lowering: every supported static image
+/// under `<project>/assets/images`, keyed by file name (the `Image(asset:)`
+/// key). Mirrors the OTA packaging discovery in `ota.rs` so dev portable
+/// lowering accepts the same assets instead of failing with an empty
+/// catalog. Unreadable/oversized entries are skipped (the lowering then
+/// rejects references to them with the existing diagnostic).
+fn dev_portable_image_catalog(
+    project_root: &Path,
+    module: &nexa_ir::Module,
+) -> std::collections::BTreeMap<String, nexa_compiler::PortableImageResource> {
+    let mut catalog = std::collections::BTreeMap::new();
+    let image_dir = project_root.join("assets/images");
+    // Only images actually referenced by Image(asset:) nodes may be
+    // supplied (the portable compiler rejects unreferenced catalog entries).
+    let mut names = std::collections::BTreeSet::new();
+    for nodes in std::iter::once(module.body.as_slice())
+        .chain(module.screens.iter().map(|screen| screen.body.as_slice()))
+    {
+        nexa_ir::walk::walk_ir(
+            nodes,
+            &mut |node| {
+                if let nexa_ir::Node::Image {
+                    source: nexa_ir::ImageSource::Asset(name),
+                    ..
+                } = node
+                {
+                    names.insert(name.clone());
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    for name in names {
+        let path = image_dir.join(&name);
+        let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp"
+        ) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > nexa_updates::MAX_BUNDLE_RESOURCE_BYTES as usize {
+            continue;
+        }
+        catalog.insert(
+            name,
+            nexa_compiler::PortableImageResource {
+                byte_length: bytes.len() as u64,
+                sha256: nexa_updates::Sha256Digest::of(&bytes).0,
+            },
+        );
+    }
+    catalog
+}
+
 /// Compile the current project into the serializable representation consumed
 /// by Nexa's debug development server. Release generation never calls this.
 pub(crate) fn compile_dev_modules_with_compiler(
@@ -1159,8 +1219,12 @@ pub(crate) fn compile_dev_modules_with_compiler(
             for warning in &compilation.warnings {
                 eprintln!("{warning}");
             }
-            let portable = nexa_compiler::lower_portable_with_declarations(&compilation.module)
-                .map_err(|error| error.to_string());
+            let dev_image_catalog = dev_portable_image_catalog(project_root, &compilation.module);
+            let portable = nexa_compiler::lower_portable_with_declarations_and_resources(
+                &compilation.module,
+                &dev_image_catalog,
+            )
+            .map_err(|error| error.to_string());
             portable_updates.push((platform, portable));
             let cache_target = match target {
                 Target::Swift => "dev-ios",
@@ -4127,9 +4191,8 @@ fn project_cache_is_current(
         if ota_host
             && [
                 output.join("android/app/src/main/assets/nexa-baseline.nxb"),
-                output.join(format!(
-                    "android/app/src/main/java/dev/nexa/runtime/portable/NexaOTAAppRoot.kt"
-                )),
+                output
+                    .join("android/app/src/main/java/dev/nexa/runtime/portable/NexaOTAAppRoot.kt"),
                 output.join("android/app/src/main/cpp/CMakeLists.txt"),
                 output.join("android/app/src/main/cpp/NexaPortableBindingsJni.cpp"),
                 output.join("android/app/src/main/cpp/nexa-runtime/include/nexa_runtime_ffi.h"),
@@ -4276,7 +4339,7 @@ mod tests {
         assert!(android_ota_root.contains("targetsUrl = \"https://updates.example/targets/\""));
         assert!(android_ota_root.contains("targetName = \"production/mobile.nxota\""));
         assert!(android_ota_root.contains("withContext(Dispatchers.IO)"));
-        assert!(android_ota_root.contains("__NEXA_OTA_HAS_TUF_REPOSITORY__") == false);
+        assert!(!android_ota_root.contains("__NEXA_OTA_HAS_TUF_REPOSITORY__"));
         assert!(
             std::fs::read_to_string(
                 android.join("app/src/main/java/com/nexa/portableota/MainActivity.kt")

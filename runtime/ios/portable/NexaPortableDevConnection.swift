@@ -95,6 +95,11 @@ final class NexaPortableDevConnection: ObservableObject {
     private let protocolVersion: Int
     private let devIRFormatVersion: Int
     private var socket: NexaPortableDevSocket?
+    /// Latency-fence state (mirrors the Android portable connection): when
+    /// the server arms frame fences, a confirmed mount also reports
+    /// `frame_presented` so save→frame timings cover the portable path.
+    private var frameFenceEnabled = false
+    private var nextFrameId: UInt64 = 1
     private var connectionTask: Task<Void, Never>?
     private var mountConfirmationContinuation: CheckedContinuation<Bool, Never>?
     private let socketFactory: (URL) -> NexaPortableDevSocket
@@ -141,6 +146,9 @@ final class NexaPortableDevConnection: ObservableObject {
         if let socket {
             do {
                 try await sendAcknowledge(revision, on: socket)
+                if frameFenceEnabled {
+                    try await sendFramePresented(revision, on: socket)
+                }
             } catch {
                 statusMessage = "Portable program mounted; acknowledgement will retry after reconnect."
             }
@@ -156,6 +164,7 @@ final class NexaPortableDevConnection: ObservableObject {
         }
         var retryDelayNanoseconds: UInt64 = 50_000_000
         while !Task.isCancelled, fallbackReason == nil {
+            frameFenceEnabled = false
             let connection = socketFactory(url)
             connection.maximumMessageSize = NexaPortableDevProgramFrameDecoder.maximumFrameBytes
             socket = connection
@@ -295,6 +304,9 @@ final class NexaPortableDevConnection: ObservableObject {
             let reason = payload["reason"] as? String ?? "The dev host must be rebuilt."
             enterFallback(.serverRequestedRebuild(reason))
             return .fallback
+        case "frame_fence":
+            frameFenceEnabled = payload["enabled"] as? Bool ?? false
+            return .ignored
         default:
             return .ignored
         }
@@ -324,6 +336,16 @@ final class NexaPortableDevConnection: ObservableObject {
         guard let continuation = mountConfirmationContinuation else { return }
         mountConfirmationContinuation = nil
         continuation.resume(returning: confirmed)
+    }
+
+    private func sendFramePresented(_ revision: UInt64, on connection: NexaPortableDevSocket) async throws {
+        let frameId = nextFrameId
+        nextFrameId &+= 1
+        let message: [String: Any] = [
+            "type": "frame_presented",
+            "payload": ["revision": String(revision), "frame_id": frameId],
+        ]
+        try await connection.send(.string(try encode(message)))
     }
 
     private func sendAcknowledge(_ revision: UInt64, on connection: NexaPortableDevSocket) async throws {

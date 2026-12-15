@@ -305,21 +305,6 @@ internal class NexaDevStateStore(internal val context: Context) {
         return result.takeIf { it.size == expectedCount }
     }
 
-    private fun installNodeIdentityIndex(module: JSONObject, identities: List<NexaDevStableIdentity>) {
-        stableIdentities = identities
-        val index = nodeIdentityIndex(module, identities)
-        if (index != null) {
-            nodeIdentityByObject = index
-        } else {
-            nodeIdentityByObject = IdentityHashMap()
-            if (identities.any { it.kind == NexaDevIdentityKind.Node }) {
-                android.util.Log.w(
-                    "NexaDevRuntime",
-                    "Could not resolve stable node paths; using positional identities",
-                )
-            }
-        }
-    }
     var appLifecycleEpoch by mutableIntStateOf(0)
         private set
     var diagnostics by mutableStateOf<List<NexaDevDiagnostic>>(emptyList())

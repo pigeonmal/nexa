@@ -349,6 +349,11 @@ pub struct ProgramDelta {
     pub state_schema: StateSchemaDelta,
     pub resources: ReplaceOrRemove<ResourceId, ResourceDescriptor>,
     pub required_capabilities: BTreeSet<CapabilityId>,
+    /// Full replacement for the type/constant pool (codec v2), present only
+    /// when the pool changed. Ordinary literal edits change the pool, so
+    /// without this a delta could never represent them. `None` keeps the
+    /// v1 encoding byte-identical.
+    pub types_and_constants: Option<TypesAndConstants>,
 }
 
 /// A fully validated candidate produced by applying one delta. Revision and
@@ -376,9 +381,13 @@ impl ProgramDelta {
     /// change is representable by the frozen `ProgramDelta` v1 fields.
     ///
     /// Returns `Ok(None)` when a full baseline is required (for example when
-    /// the manifest contract, type/constant pool, capability registry, source
-    /// map, extension sections, or delta size changes incompatibly). Invalid
-    /// input programs and declaration registries return `Err`.
+    /// the manifest contract, capability registry, extension sections, or
+    /// delta size changes incompatibly). Type/constant pool changes are
+    /// carried as a full replacement section (codec v2); source-map changes
+    /// alone do not force a baseline — source maps are dev-diagnostic
+    /// metadata the delta does not carry, so the candidate keeps the base
+    /// source map until the next full baseline. Invalid input programs and
+    /// declaration registries return `Err`.
     pub fn between(
         base: &PortableProgram,
         next: &PortableProgram,
@@ -394,9 +403,7 @@ impl ProgramDelta {
         if base.manifest.app_identity != next.manifest.app_identity
             || base.manifest.minimum_runtime_abi != next.manifest.minimum_runtime_abi
             || base.manifest.semantic_contract_version != next.manifest.semantic_contract_version
-            || base.types_and_constants != next.types_and_constants
             || base.capabilities != next.capabilities
-            || base.source_map != next.source_map
             || base.extensions != next.extensions
         {
             return Ok(None);
@@ -415,6 +422,11 @@ impl ProgramDelta {
             state_schema: diff_state_schema(&base.state_schema, &next.state_schema),
             resources: ReplaceOrRemove(diff_records(&base.resources, &next.resources, |v| v.id)),
             required_capabilities: base.capabilities.iter().map(|value| value.id).collect(),
+            types_and_constants: if base.types_and_constants == next.types_and_constants {
+                None
+            } else {
+                Some(next.types_and_constants.clone())
+            },
         };
 
         if delta_is_empty(&delta) {
@@ -432,8 +444,12 @@ impl ProgramDelta {
             Err(DeltaApplyError::Program(error)) => return Err(error),
             Err(DeltaApplyError::Sequence(_)) => return Ok(None),
         };
+        // The candidate intentionally keeps the base source map (deltas do
+        // not carry source maps), so compare against next normalized to it.
+        let mut expected = next.clone();
+        expected.source_map = base.source_map.clone();
         if candidate.declarations != *next_declarations
-            || candidate.program.encode()? != next.encode()?
+            || candidate.program.encode()? != expected.encode()?
         {
             return Ok(None);
         }
@@ -459,6 +475,9 @@ impl ProgramDelta {
         let mut candidate = base.clone();
         let mut declarations = active_declarations.clone();
 
+        if let Some(types_and_constants) = &self.types_and_constants {
+            candidate.types_and_constants = types_and_constants.clone();
+        }
         apply_collection(&mut candidate.functions, &self.functions.0, |item| item.id);
         apply_collection(&mut candidate.templates, &self.templates.0, |item| item.id);
         apply_collection(&mut candidate.resources, &self.resources.0, |item| item.id);
@@ -531,6 +550,13 @@ impl ProgramDelta {
     /// Encode a deterministic, versioned development delta frame.
     pub fn encode(&self) -> Result<Vec<u8>, ProgramError> {
         validate_delta(self)?;
+        // Codec v2 carries the optional type/constant-pool replacement;
+        // constant-free deltas keep the byte-identical v1 encoding.
+        let version: u16 = if self.types_and_constants.is_some() {
+            2
+        } else {
+            DELTA_CODEC_VERSION
+        };
         let body = payload(|w| {
             w.u64(self.base_revision);
             w.u64(self.next_revision);
@@ -567,6 +593,10 @@ impl ProgramDelta {
             for id in &self.required_capabilities {
                 w.u32(id.0);
             }
+            if let Some(types_and_constants) = &self.types_and_constants {
+                w.u8(1);
+                w.bytes(&encode_types_constants(types_and_constants)?)?;
+            }
             Ok(())
         })?;
         let total = 12usize
@@ -577,7 +607,7 @@ impl ProgramDelta {
         }
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(DELTA_MAGIC);
-        out.extend_from_slice(&DELTA_CODEC_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(&body);
@@ -596,7 +626,7 @@ impl ProgramDelta {
             return Err(ProgramError::InvalidHeader("delta magic"));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != DELTA_CODEC_VERSION {
+        if version != DELTA_CODEC_VERSION && version != 2 {
             return Err(ProgramError::InvalidHeader("delta version"));
         }
         if bytes[6..8] != [0, 0] {
@@ -650,6 +680,15 @@ impl ProgramDelta {
                 last = Some(id);
                 required_capabilities.insert(id);
             }
+            let types_and_constants = if version == 2 {
+                match r.u8()? {
+                    0 => None,
+                    1 => Some(decode_types_constants(&r.bytes()?)?),
+                    _ => return Err(ProgramError::InvalidPayload("delta constants tag")),
+                }
+            } else {
+                None
+            };
             Ok(ProgramDelta {
                 base_revision,
                 next_revision,
@@ -659,6 +698,7 @@ impl ProgramDelta {
                 state_schema,
                 resources: ReplaceOrRemove(resources),
                 required_capabilities,
+                types_and_constants,
             })
         })?;
         validate_delta(&delta)?;
@@ -768,6 +808,7 @@ fn delta_is_empty(delta: &ProgramDelta) -> bool {
         && delta.state_schema.bindings_upsert.is_empty()
         && delta.state_schema.bindings_remove.is_empty()
         && delta.resources.0.is_empty()
+        && delta.types_and_constants.is_none()
 }
 
 fn validate_declarations(
@@ -1809,6 +1850,11 @@ fn decode_container(bytes: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>, ProgramError
     }
     let mut entries = Vec::with_capacity(count);
     let mut last_kind = 0;
+    // `prev_end` is the end of the previous extent (section table for the
+    // first entry). Bytes between extents are alignment padding: the
+    // canonical encoder emits zeros there, and the decoder requires them
+    // so padding flips cannot produce a second valid container.
+    let mut prev_end = table_end;
     let mut prior_end = align_up(table_end, 8)?;
     for i in 0..count {
         let p = table_offset + i * SECTION_TABLE_ENTRY_SIZE;
@@ -1843,6 +1889,10 @@ fn decode_container(bytes: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>, ProgramError
         if offset < prior_end || end > bytes.len() {
             return Err(ProgramError::InvalidSection("overlap or out-of-file range"));
         }
+        if bytes[prev_end..offset].iter().any(|byte| *byte != 0) {
+            return Err(ProgramError::InvalidSection("non-zero alignment padding"));
+        }
+        prev_end = end;
         prior_end = end;
         entries.push(Section {
             kind,
@@ -1856,6 +1906,11 @@ fn decode_container(bytes: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>, ProgramError
         if !entries.iter().any(|e| e.kind == kind && e.flags == 0) {
             return Err(ProgramError::MissingSection(kind));
         }
+    }
+    // The canonical layout ends at the last section; only zero padding
+    // may follow it.
+    if bytes[prev_end..].iter().any(|byte| *byte != 0) {
+        return Err(ProgramError::InvalidSection("non-zero trailing padding"));
     }
     let mut out = BTreeMap::new();
     for e in entries {
@@ -1973,6 +2028,13 @@ impl<'a> Reader<'a> {
     fn count(&mut self) -> Result<usize, ProgramError> {
         let n = self.u32()? as usize;
         bounded(n, MAX_POOL_ENTRIES, "payload count")?;
+        // Every counted entry occupies at least one payload byte, so a
+        // claim larger than the remaining payload can never decode.
+        // Reject it here, before callers reserve `Vec::with_capacity(n)`,
+        // so a tiny malformed payload cannot force outsized allocations.
+        if n > self.b.len() - self.p {
+            return Err(ProgramError::Truncated);
+        }
         Ok(n)
     }
     fn bytes(&mut self) -> Result<Vec<u8>, ProgramError> {
@@ -2136,6 +2198,18 @@ fn validate_delta(delta: &ProgramDelta) -> Result<(), ProgramError> {
         MAX_RECORD_ITEMS,
         "delta resource count",
     )?;
+    if let Some(types_and_constants) = &delta.types_and_constants {
+        bounded(
+            types_and_constants.types.len(),
+            MAX_RECORD_ITEMS,
+            "delta type count",
+        )?;
+        bounded(
+            types_and_constants.constants.len(),
+            MAX_RECORD_ITEMS,
+            "delta constant count",
+        )?;
+    }
     if delta
         .functions
         .0
@@ -3456,9 +3530,8 @@ mod tests {
         contract.manifest.semantic_contract_version += 1;
         candidates.push(contract);
 
-        let mut constants = base.clone();
-        constants.types_and_constants.constants[0] = Constant::I64(5);
-        candidates.push(constants);
+        // Constant-pool-only changes now delta via the v2 replacement
+        // section; see delta_carries_constant_pool_replacement_for_literal_edits.
 
         let mut capabilities = base.clone();
         capabilities.capabilities.push(CapabilityDescriptor {
@@ -4000,6 +4073,7 @@ d748ea778adc52bc498ce80524c014b811190000000000000100000001000000
             state_schema: Default::default(),
             resources: Default::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         assert_eq!(d.check_base(8), Ok(9));
         assert!(matches!(
@@ -4024,6 +4098,7 @@ d748ea778adc52bc498ce80524c014b811190000000000000100000001000000
             state_schema: Default::default(),
             resources: Default::default(),
             required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
         };
         delta
             .functions
@@ -4049,6 +4124,50 @@ d748ea778adc52bc498ce80524c014b811190000000000000100000001000000
         );
         delta.required_capabilities.insert(CapabilityId(2));
         delta
+    }
+
+    #[test]
+    fn delta_carries_constant_pool_replacement_for_literal_edits() {
+        // Regression: an ordinary literal edit changes only the constant
+        // pool (and nothing else). between() must produce a codec-v2 delta
+        // carrying the replacement pool instead of requiring a baseline.
+        let base = sample();
+        let mut next = base.clone();
+        next.types_and_constants.constants[0] = Constant::I64(99);
+        let declarations = sample_declarations();
+        let delta = ProgramDelta::between(&base, &next, 3, &declarations, &declarations)
+            .expect("valid diff inputs")
+            .expect("constant-only edit must delta");
+        assert!(delta.types_and_constants.is_some());
+        let encoded = delta.encode().unwrap();
+        assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 2);
+        let decoded = ProgramDelta::decode(&encoded).unwrap();
+        assert_eq!(decoded, delta);
+        let candidate = decoded
+            .apply_to(&base, 3, &declarations)
+            .expect("delta applies");
+        assert_eq!(candidate.program.encode().unwrap(), next.encode().unwrap());
+        // A constant-free delta keeps the byte-identical v1 encoding.
+        let mut plain = ProgramDelta {
+            base_revision: 3,
+            next_revision: 4,
+            functions: Default::default(),
+            templates: Default::default(),
+            declarations: Default::default(),
+            state_schema: Default::default(),
+            resources: Default::default(),
+            required_capabilities: BTreeSet::new(),
+            types_and_constants: None,
+        };
+        plain
+            .templates
+            .replace(TemplateId(3), base.templates[0].clone());
+        let plain_encoded = plain.encode().unwrap();
+        assert_eq!(
+            u16::from_le_bytes([plain_encoded[4], plain_encoded[5]]),
+            DELTA_CODEC_VERSION
+        );
+        assert_eq!(ProgramDelta::decode(&plain_encoded).unwrap(), plain);
     }
 
     #[test]

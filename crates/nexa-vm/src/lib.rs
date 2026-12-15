@@ -1696,14 +1696,11 @@ impl VerifiedProgram {
                     let index_value =
                         as_i32(self.read_register(id, *index, function, &registers)?)?;
                     let value = match self.read_register(id, *list, function, &registers)? {
-                        Value::List(items) => {
-                            let position = usize::try_from(index_value)
-                                .ok()
-                                .and_then(|position| items.get(position))
-                                .cloned()
-                                .ok_or(VmError::IndexOutOfBounds)?;
-                            position
-                        }
+                        Value::List(items) => usize::try_from(index_value)
+                            .ok()
+                            .and_then(|position| items.get(position))
+                            .cloned()
+                            .ok_or(VmError::IndexOutOfBounds)?,
                         _ => {
                             return Err(VmError::RegisterTypeMismatch {
                                 function: id,

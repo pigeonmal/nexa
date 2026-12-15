@@ -299,10 +299,21 @@ pub(super) fn watch_sources(
                     }
                     native_rebuild_pending = true;
                     dashboard.set_status("Native host changes waiting for rebuild".to_owned());
-                } else if native_rebuild_pending {
+                }
+                // Reload the non-host paths in this batch even when a native
+                // rebuild is pending: edits to .nx sources must not be
+                // swallowed just because an earlier (possibly already-built
+                // or generated) host input changed. Only the host paths
+                // themselves wait for the manual rebuild.
+                let reload_paths: Vec<&PathBuf> = changed
+                    .iter()
+                    .filter(|path| !requires_native_rebuild(path, plugin_roots))
+                    .collect();
+                if reload_paths.is_empty() {
                     continue;
-                } else {
-                    for path in &changed {
+                }
+                {
+                    for path in &reload_paths {
                         if is_dev_icon_input(path) {
                             compiler.invalidate_icon_assets();
                         } else {

@@ -1151,10 +1151,10 @@ fn collect_unreachable_artifacts(root: &Path, record: &StoreRecord) -> usize {
             removed += 1;
         }
     }
-    if removed > 0 {
-        if let Ok(directory) = File::open(&artifacts_dir) {
-            let _ = directory.sync_all();
-        }
+    if removed > 0
+        && let Ok(directory) = File::open(&artifacts_dir)
+    {
+        let _ = directory.sync_all();
     }
     removed
 }

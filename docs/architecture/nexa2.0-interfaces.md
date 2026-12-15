@@ -304,8 +304,10 @@ The portable baseline binary frame is `NXPF` v1: `magic[4]="NXPF"`,
 `revision:u64`, `payload_length:u32`, followed by exactly that many canonical
 `.nxb` bytes. All integers are little-endian. The total frame is limited to 32
 MiB and checked before allocation. The payload's `.nxb` decoder independently
-applies the format's 64 MiB container limit. Incremental updates remain the
-frozen `NXPD` `ProgramDelta` frame; this envelope does not change `ProgramDelta`
+applies the format's 64 MiB container limit. Incremental updates use the `NXPD` `ProgramDelta` frame (codec v2 adds an
+optional full type/constant-pool replacement section — ordinary literal
+edits change the pool, and v1 frames without it remain byte-identical and
+decodable; source maps are not carried by deltas); this envelope does not change `ProgramDelta`
 or `.nxb` v1. Declaration ownership metadata remains server-side because it is
 development update metadata, not part of the production program container.
 
@@ -753,7 +755,21 @@ store and enforces expiry, signatures, delegations, and target length/digests.
 Only after the target is completely verified does it pass the bytes to the
 store's signed-bundle and capability checks. Any download, metadata, target,
 signature, compatibility, or persistence failure leaves the candidate ledger
-unchanged. This is a blocking native operation: Swift callers use the
+unchanged.
+
+Publication is auditable (plan §10.5): `nexa ota verify`/`publish` emit an
+inspection summary (release classification, template/function add/remove/change
+sets, capability ABI diffs, storage transition, rollout percent) in stable
+text lines or as one JSON object with `--json`, diffing against `--previous`
+or the effective last-known-good/baseline. Shipped runtime and generated-host
+code carries a deterministic no-dynamic-loading gate: no `dlopen`/class-loader/
+exec-mapping/JIT surfaces anywhere in shipped trees (the bundled
+`nexa_portable_bindings`/`nexa_plugins` `loadLibrary` sites are the only
+allowlisted exceptions). Binary decoders are covered by seeded adversarial
+corpora (truncation/flip/length-inflation per format, FFI status-code checks,
+state-unchanged assertions) plus canonical-encoding rules: counted entries
+are bounded by remaining payload before allocation, container padding must
+be zero, and bundle resources are strictly ID-ordered on the wire. This is a blocking native operation: Swift callers use the
 non-main-actor update-store actor, and Kotlin callers dispatch it to an IO
 dispatcher. The JNI/Swift adapters copy or borrow bounded inputs for the call
 only and retain no caller pointer.

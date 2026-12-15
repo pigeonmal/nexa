@@ -902,6 +902,7 @@ impl BundleArtifact {
             .take(program_len, "bundle artifact program")?
             .to_vec();
         let mut resources = BTreeMap::new();
+        let mut previous_resource_id: Option<String> = None;
         for _ in 0..resource_count {
             let id_len = reader.u16("bundle artifact resource ID length")? as usize;
             let byte_len = usize::try_from(reader.u64("bundle artifact resource length")?)
@@ -913,6 +914,19 @@ impl BundleArtifact {
                 .map_err(|_| UpdateError::Invalid("bundle artifact resource ID UTF-8"))?
                 .to_owned();
             validate_resource_id(&id)?;
+            // The canonical encoder emits resources in strictly
+            // increasing ID order (BTreeMap iteration); reject duplicate
+            // or unsorted wire order so one resource set has exactly one
+            // valid bundle encoding.
+            if previous_resource_id
+                .as_deref()
+                .is_some_and(|prev| prev >= id.as_str())
+            {
+                return Err(UpdateError::Invalid(
+                    "bundle artifact resources must be strictly increasing",
+                ));
+            }
+            previous_resource_id = Some(id.clone());
             let data = reader
                 .take(byte_len, "bundle artifact resource bytes")?
                 .to_vec();

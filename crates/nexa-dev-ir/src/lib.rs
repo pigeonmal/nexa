@@ -445,7 +445,7 @@ impl DevDeclarationKind {
 /// Emit the native stable declaration identity enum from the Dev IR source of
 /// truth. Collection names and identity fields stay synchronized with Rust
 /// delta application.
-pub fn render_swift_declaration_schema() -> String {
+fn render_swift_declaration_schema() -> String {
     use std::fmt::Write as _;
 
     let mut output =
@@ -480,7 +480,7 @@ pub fn render_swift_declaration_schema() -> String {
 /// Emit the native stable declaration identity enum from the Dev IR source of
 /// truth. Collection names and identity fields stay synchronized with Rust
 /// delta application.
-pub fn render_kotlin_declaration_schema() -> String {
+fn render_kotlin_declaration_schema() -> String {
     use std::fmt::Write as _;
 
     let mut output = String::from(
@@ -501,7 +501,7 @@ pub fn render_kotlin_declaration_schema() -> String {
 
 /// Emit native typed declaration records. App bodies decode into tagged node
 /// records; other declarations retain immutable typed field values.
-pub fn render_swift_declaration_values() -> String {
+fn render_swift_declaration_values() -> String {
     use std::fmt::Write as _;
 
     let mut output = String::from("enum NexaDevDeclaration {\n");
@@ -564,7 +564,7 @@ pub fn render_swift_declaration_values() -> String {
 
 /// Emit native typed declaration records. App bodies decode into tagged node
 /// records; named declarations retain immutable typed field values.
-pub fn render_kotlin_declaration_values() -> String {
+fn render_kotlin_declaration_values() -> String {
     use std::fmt::Write as _;
 
     let mut output = String::from(
@@ -613,7 +613,7 @@ pub fn render_kotlin_declaration_values() -> String {
     output
 }
 
-pub fn render_swift_module_update_schema() -> String {
+fn render_swift_module_update_schema() -> String {
     use std::fmt::Write as _;
 
     let mut output = String::from("enum NexaDevModuleUpdateKind: String, Hashable {\n");
@@ -629,7 +629,7 @@ pub fn render_swift_module_update_schema() -> String {
     output
 }
 
-pub fn render_kotlin_module_update_schema() -> String {
+fn render_kotlin_module_update_schema() -> String {
     use std::fmt::Write as _;
 
     let mut output =
@@ -646,7 +646,7 @@ pub fn render_kotlin_module_update_schema() -> String {
     output
 }
 
-pub fn render_swift_module_update_values() -> String {
+fn render_swift_module_update_values() -> String {
     use std::fmt::Write as _;
 
     let mut output = String::from("enum NexaDevModuleUpdate {\n");
@@ -716,7 +716,7 @@ pub fn render_swift_module_update_values() -> String {
     output
 }
 
-pub fn render_kotlin_module_update_values() -> String {
+fn render_kotlin_module_update_values() -> String {
     use std::fmt::Write as _;
 
     let mut output = String::from(
@@ -779,6 +779,10 @@ pub struct DevDeclarationReplacement {
     pub declaration: DevDeclaration,
 }
 
+// One instance per published declaration replacement (per source edit), not
+// per frame, so inline payloads cost no hot-path working set; boxing every
+// variant would add an allocation per declaration for no measured gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum DevDeclaration {
@@ -1147,70 +1151,71 @@ fn diff_resources(
     previous: &DevProgram,
     next: &DevProgram,
 ) -> (Vec<DevResourceReplacement>, Vec<DevResourceId>) {
-    let mut previous_resources = BTreeMap::new();
-    for (locale, entries) in &previous.translations {
-        for (key, value) in entries {
-            previous_resources.insert(
-                DevResourceId {
-                    kind: DevResourceKind::Translation,
-                    namespace: locale.clone(),
-                    name: key.clone(),
-                },
-                DevResourceValue::Translation(value.clone()),
-            );
-        }
-    }
-    for (family, bytes) in &previous.font_assets {
-        previous_resources.insert(
-            DevResourceId {
-                kind: DevResourceKind::FontAsset,
-                namespace: String::new(),
-                name: family.clone(),
-            },
-            DevResourceValue::FontAsset(bytes.clone()),
-        );
-    }
-
-    let mut next_resources = BTreeMap::new();
+    // Compare in place and clone only changed values. Iterating the BTreeMaps
+    // preserves the previous (kind, namespace, name) ordering of both lists:
+    // translations by locale then key, then font assets by family.
+    let mut replacements = Vec::new();
     for (locale, entries) in &next.translations {
         for (key, value) in entries {
-            next_resources.insert(
-                DevResourceId {
-                    kind: DevResourceKind::Translation,
-                    namespace: locale.clone(),
-                    name: key.clone(),
-                },
-                DevResourceValue::Translation(value.clone()),
-            );
+            let unchanged = previous
+                .translations
+                .get(locale)
+                .and_then(|previous_entries| previous_entries.get(key))
+                == Some(value);
+            if !unchanged {
+                replacements.push(DevResourceReplacement {
+                    id: DevResourceId {
+                        kind: DevResourceKind::Translation,
+                        namespace: locale.clone(),
+                        name: key.clone(),
+                    },
+                    value: DevResourceValue::Translation(value.clone()),
+                });
+            }
         }
     }
     for (family, bytes) in &next.font_assets {
-        next_resources.insert(
-            DevResourceId {
+        if previous.font_assets.get(family) != Some(bytes) {
+            replacements.push(DevResourceReplacement {
+                id: DevResourceId {
+                    kind: DevResourceKind::FontAsset,
+                    namespace: String::new(),
+                    name: family.clone(),
+                },
+                value: DevResourceValue::FontAsset(bytes.clone()),
+            });
+        }
+    }
+
+    let mut removals = Vec::new();
+    for (locale, entries) in &previous.translations {
+        for key in entries.keys() {
+            let retained = next
+                .translations
+                .get(locale)
+                .is_some_and(|next_entries| next_entries.contains_key(key));
+            if !retained {
+                removals.push(DevResourceId {
+                    kind: DevResourceKind::Translation,
+                    namespace: locale.clone(),
+                    name: key.clone(),
+                });
+            }
+        }
+    }
+    for family in previous.font_assets.keys() {
+        if !next.font_assets.contains_key(family) {
+            removals.push(DevResourceId {
                 kind: DevResourceKind::FontAsset,
                 namespace: String::new(),
                 name: family.clone(),
-            },
-            DevResourceValue::FontAsset(bytes.clone()),
-        );
+            });
+        }
     }
-
-    let replacements = next_resources
-        .iter()
-        .filter(|(id, value)| previous_resources.get(*id) != Some(*value))
-        .map(|(id, value)| DevResourceReplacement {
-            id: id.clone(),
-            value: value.clone(),
-        })
-        .collect();
-    let removals = previous_resources
-        .keys()
-        .filter(|id| !next_resources.contains_key(*id))
-        .cloned()
-        .collect();
     (replacements, removals)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_named_declarations<T, F, D>(
     previous: &[T],
     next: &[T],
@@ -1239,6 +1244,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_named_declarations_with_hint<T, F, D>(
     previous: &[T],
     next: &[T],
@@ -1256,11 +1262,13 @@ where
     D: Fn(T) -> DevDeclaration,
 {
     let mut previous_by_id = BTreeMap::new();
+    let mut previous_names = Vec::with_capacity(previous.len());
     for value in previous {
         let name = identity(value);
-        if name.is_empty() || previous_by_id.insert(name, value).is_some() {
+        if name.is_empty() || previous_by_id.insert(name.clone(), value).is_some() {
             return None;
         }
+        previous_names.push(name);
     }
     let mut next_names = Vec::with_capacity(next.len());
     let mut seen = HashSet::with_capacity(next.len());
@@ -1273,14 +1281,13 @@ where
         next_names.push(name.clone());
         let unchanged_at_index = unchanged_indices.contains(&index)
             && previous.get(index).is_some_and(|old| identity(old) == name);
-        if !unchanged_at_index && previous_by_id.get(&name).map_or(true, |old| *old != value) {
+        if !unchanged_at_index && previous_by_id.get(&name).is_none_or(|old| *old != value) {
             replacements.push(DevDeclarationReplacement {
                 id: DevDeclarationId { kind, name },
                 declaration: declaration(value.clone()),
             });
         }
     }
-    let previous_names: Vec<_> = previous.iter().map(|value| identity(value)).collect();
     for name in previous_by_id.keys() {
         if !seen.contains(name) {
             removals.push(DevDeclarationId {
@@ -1820,7 +1827,7 @@ pub fn lower_with_translations(
 
 /// Lower an owned typed module into Dev IR, avoiding a deep clone when the
 /// caller is done with the compiler IR after building the reload payload.
-pub fn lower_owned_with_translations(
+fn lower_owned_with_translations(
     module: Module,
     revision: impl Into<String>,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
@@ -1830,7 +1837,7 @@ pub fn lower_owned_with_translations(
 
 /// Lower an owned module and attach unchanged-entry hints from the incremental
 /// compiler for the paired DevRuntime session.
-pub fn lower_owned_with_change_hint(
+fn lower_owned_with_change_hint(
     module: Module,
     revision: impl Into<String>,
     translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,

@@ -7,8 +7,9 @@ use nexa_program::PortableProgram;
 use nexa_updates::{
     ActivationPolicy, ArtifactDigest, BundleArtifact, BundleManifest, CapabilityRequirement,
     HostPolicy, Platform, ResourceDigest, RuntimeCompatibility, SectionDigest, Sha256Digest,
-    StorageMigration, TrustedBundleKey, UpdateError, VerifiedBundle, publish_tuf_bundle,
-    sign_bundle_manifest, verify_bundle, verify_tuf_bundle_target,
+    StorageMigration, StorageTransition, TrustedBundleKey, UpdateError, VerifiedBundle,
+    publish_tuf_bundle, sign_bundle_manifest, storage_transition, verify_bundle,
+    verify_tuf_bundle_target,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const HELP: &str = "Usage:
   nexa ota build (--source <App.nx> | --program <file.nxb>) [--resource n=<file> ...] --signing-key <raw-32-byte-seed> --key-id <id> --release-sequence <n> --platform <ios|android> --channel <name> --host-id <id> --out <file.nxota> [--vm-abi <n>] [--activation next-launch|live] [--rollout-percent <0-100>] [--storage-schema-version <u64>] [--storage-migration <none|from:<v>|reset>]
-  nexa ota verify (--bundle <file.nxota> | TUF options) --public-key <raw-32-byte-key> [host compatibility options]
+  nexa ota verify (--bundle <file.nxota> | TUF options) --public-key <raw-32-byte-key> [host compatibility options] [--previous <file.nxota>] [--json]
+  nexa ota publish --bundle <file.nxota> --public-key <raw-32-byte-key> --channel-dir <dir> [--previous <file.nxota>] [--json] [host compatibility options]
     TUF options: --trusted-root <root.json> --metadata-url <https-or-file-url> --targets-url <https-or-file-url> --datastore <dir> --target <name>
   nexa ota publish --bundle <file.nxota> --public-key <raw-32-byte-key> --channel-dir <dir> [--baseline <file.nxota>] [host compatibility options]
   nexa ota publish --bundle <file.nxota> --public-key <raw-32-byte-key> --tuf-repo <new-dir> --trusted-root <root.json> --targets-key <pem> --snapshot-key <pem> --timestamp-key <pem> --expires-at <RFC3339>
@@ -433,6 +435,7 @@ fn read_program_resources(
     Ok(resources)
 }
 
+#[allow(clippy::type_complexity)]
 fn read_source_image_resources(
     source_path: &Path,
     module: &Module,
@@ -571,7 +574,7 @@ fn find_project_image(directory: &Path, asset_name: &str) -> Result<PathBuf, Ota
 }
 
 fn verify(args: &[String]) -> Result<String, OtaError> {
-    let args = Options::parse(args, &verify_options(), &[])?;
+    let args = Options::parse(args, &verify_options(), &["--json"])?;
     let tuf_options = [
         "--trusted-root",
         "--metadata-url",
@@ -625,7 +628,24 @@ fn verify(args: &[String]) -> Result<String, OtaError> {
     let artifact = BundleArtifact::decode(&raw)?;
     let key = read_key(&args.required_path("--public-key")?)?;
     let verified = verify_artifact(&artifact, &key, &args, 0)?;
-    Ok(format_verified(&verified))
+    let previous = match args.path("--previous")? {
+        Some(path) => {
+            let previous = load_artifact(&path)?;
+            verify_artifact(&previous, &key, &args, 0)?;
+            Some(previous)
+        }
+        None => None,
+    };
+    let report = build_inspection(&artifact, previous.as_ref())?;
+    if args.flag("--json") {
+        inspection_json(&report)
+    } else {
+        Ok(format!(
+            "{}\n{}",
+            format_verified(&verified),
+            format_inspection_text(&report)
+        ))
+    }
 }
 
 fn parse_repository_url(option: &'static str, value: Option<&str>) -> Result<url::Url, OtaError> {
@@ -658,6 +678,7 @@ fn verify_options() -> Vec<&'static str> {
         "--render-contract",
         "--minimum-release-sequence",
         "--allow-capability",
+        "--previous",
     ]
 }
 
@@ -734,6 +755,265 @@ fn verify_artifact(
     .map_err(Into::into)
 }
 
+/// Auditable OTA publication inspection summary (§10.5): the diff of a
+/// verified candidate against a previous bundle (explicit `--previous`
+/// on verify, or the channel's effective previous — last-known-good,
+/// else baseline — on publish). Emitted as stable text lines by
+/// default, or as one JSON object with `--json`.
+#[derive(Debug, Serialize)]
+struct InspectionReport {
+    release_sequence: u64,
+    previous_release_sequence: Option<u64>,
+    classification: &'static str,
+    templates_added: Vec<u32>,
+    templates_removed: Vec<u32>,
+    templates_changed: Vec<u32>,
+    functions_added: Vec<u32>,
+    functions_removed: Vec<u32>,
+    functions_changed: Vec<u32>,
+    capabilities_added: Vec<String>,
+    capabilities_removed: Vec<String>,
+    capabilities_changed: Vec<String>,
+    storage_schema_version: u64,
+    previous_storage_schema_version: Option<u64>,
+    storage_migration: String,
+    storage_transition: &'static str,
+    storage_changed: bool,
+    rollout_percent: Option<u8>,
+    effective_rollout_percent: u8,
+    previous_rollout_percent: Option<u8>,
+    rollout_changed: bool,
+}
+
+fn id_diff<T: PartialEq>(
+    previous: &[T],
+    candidate: &[T],
+    key: impl Fn(&T) -> u32,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for item in candidate {
+        let id = key(item);
+        match previous.iter().find(|old| key(old) == id) {
+            None => added.push(id),
+            Some(old) if old != item => changed.push(id),
+            Some(_) => {}
+        }
+    }
+    for item in previous {
+        let id = key(item);
+        if !candidate.iter().any(|new| key(new) == id) {
+            removed.push(id);
+        }
+    }
+    added.sort_unstable();
+    removed.sort_unstable();
+    changed.sort_unstable();
+    (added, removed, changed)
+}
+
+fn build_inspection(
+    candidate: &BundleArtifact,
+    previous: Option<&BundleArtifact>,
+) -> Result<InspectionReport, OtaError> {
+    let decode = |bytes: &[u8]| -> Result<PortableProgram, OtaError> {
+        PortableProgram::decode(bytes)
+            .map_err(|error| OtaError::Update(UpdateError::PortableProgram(error)))
+    };
+    let cand_program = decode(&candidate.program_bytes)?;
+    let manifest = &candidate.signed_manifest.manifest;
+    let (prev_program, prev_manifest) = match previous {
+        Some(previous) => (
+            Some(decode(&previous.program_bytes)?),
+            Some(&previous.signed_manifest.manifest),
+        ),
+        None => (None, None),
+    };
+
+    let (templates_added, templates_removed, templates_changed) = match &prev_program {
+        Some(prev) => id_diff(&prev.templates, &cand_program.templates, |t| t.id.0),
+        None => (
+            cand_program.templates.iter().map(|t| t.id.0).collect(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+    let (functions_added, functions_removed, functions_changed) = match &prev_program {
+        Some(prev) => id_diff(&prev.functions, &cand_program.functions, |f| f.id.0),
+        None => (
+            cand_program.functions.iter().map(|f| f.id.0).collect(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+
+    let (mut capabilities_added, mut capabilities_removed, mut capabilities_changed) =
+        (Vec::new(), Vec::new(), Vec::new());
+    if let Some(prev_manifest) = prev_manifest {
+        for cap in &manifest.required_capabilities {
+            match prev_manifest
+                .required_capabilities
+                .iter()
+                .find(|old| old.id == cap.id)
+            {
+                None => capabilities_added.push(cap.id.clone()),
+                Some(old) if old.abi_version != cap.abi_version => capabilities_changed.push(
+                    format!("{}:{}->{}", cap.id, old.abi_version, cap.abi_version),
+                ),
+                Some(_) => {}
+            }
+        }
+        for old in &prev_manifest.required_capabilities {
+            if !manifest
+                .required_capabilities
+                .iter()
+                .any(|cap| cap.id == old.id)
+            {
+                capabilities_removed.push(old.id.clone());
+            }
+        }
+    } else {
+        capabilities_added = manifest
+            .required_capabilities
+            .iter()
+            .map(|cap| cap.id.clone())
+            .collect();
+    }
+    capabilities_added.sort();
+    capabilities_removed.sort();
+    capabilities_changed.sort();
+
+    let storage_transition_label = match prev_manifest {
+        None => "no-previous",
+        Some(prev_manifest) => {
+            match storage_transition(
+                manifest.storage_schema_version,
+                manifest.storage_migration,
+                prev_manifest.storage_schema_version,
+            ) {
+                Ok(StorageTransition::Carry) => "carry",
+                Ok(StorageTransition::Migratable) => "migratable",
+                Ok(StorageTransition::ResetRequired) => "reset-required",
+                Err(_) => "rejected-undeclared-change",
+            }
+        }
+    };
+    let storage_changed = prev_manifest.is_some_and(|prev| {
+        prev.storage_schema_version != manifest.storage_schema_version
+            || prev.storage_migration != manifest.storage_migration
+    });
+    let rollout_changed =
+        prev_manifest.is_some_and(|prev| prev.rollout_percent != manifest.rollout_percent);
+
+    let classification = match (previous, prev_manifest) {
+        (None, _) => "initial",
+        (Some(previous), Some(prev_manifest)) => {
+            let identical = previous.program_bytes == candidate.program_bytes
+                && prev_manifest.required_capabilities == manifest.required_capabilities
+                && prev_manifest.storage_schema_version == manifest.storage_schema_version
+                && prev_manifest.storage_migration == manifest.storage_migration
+                && prev_manifest.rollout_percent == manifest.rollout_percent;
+            if identical {
+                "identical"
+            } else if manifest.release_sequence <= prev_manifest.release_sequence {
+                "downgrade"
+            } else {
+                "upgrade"
+            }
+        }
+        (Some(_), None) => unreachable!("previous manifest is present with previous"),
+    };
+
+    Ok(InspectionReport {
+        release_sequence: manifest.release_sequence,
+        previous_release_sequence: prev_manifest.map(|prev| prev.release_sequence),
+        classification,
+        templates_added,
+        templates_removed,
+        templates_changed,
+        functions_added,
+        functions_removed,
+        functions_changed,
+        capabilities_added,
+        capabilities_removed,
+        capabilities_changed,
+        storage_schema_version: manifest.storage_schema_version,
+        previous_storage_schema_version: prev_manifest.map(|prev| prev.storage_schema_version),
+        storage_migration: manifest.storage_migration.label(),
+        storage_transition: storage_transition_label,
+        storage_changed,
+        rollout_percent: manifest.rollout_percent,
+        effective_rollout_percent: manifest.effective_rollout_percent(),
+        previous_rollout_percent: prev_manifest.and_then(|prev| prev.rollout_percent),
+        rollout_changed,
+    })
+}
+
+fn join_ids(ids: &[u32]) -> String {
+    if ids.is_empty() {
+        "-".to_owned()
+    } else {
+        ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    }
+}
+
+fn join_names(names: &[String]) -> String {
+    if names.is_empty() {
+        "-".to_owned()
+    } else {
+        names.join(",")
+    }
+}
+
+fn format_inspection_text(report: &InspectionReport) -> String {
+    let previous = report
+        .previous_release_sequence
+        .map_or_else(|| "-".to_owned(), |sequence| sequence.to_string());
+    let previous_storage = report
+        .previous_storage_schema_version
+        .map_or_else(|| "-".to_owned(), |version| version.to_string());
+    let rollout = report
+        .rollout_percent
+        .map_or_else(|| "absent".to_owned(), |percent| percent.to_string());
+    let previous_rollout = report
+        .previous_rollout_percent
+        .map_or_else(|| "-".to_owned(), |percent| percent.to_string());
+    format!(
+        "inspection release={} previous_release={} classification={}\n\
+templates added={} removed={} changed={}\n\
+functions added={} removed={} changed={}\n\
+capabilities added={} removed={} changed={}\n\
+storage version={} previous_version={} migration={} transition={} changed={}\n\
+rollout percent={} effective_percent={} previous_percent={} changed={}",
+        report.release_sequence,
+        previous,
+        report.classification,
+        join_ids(&report.templates_added),
+        join_ids(&report.templates_removed),
+        join_ids(&report.templates_changed),
+        join_ids(&report.functions_added),
+        join_ids(&report.functions_removed),
+        join_ids(&report.functions_changed),
+        join_names(&report.capabilities_added),
+        join_names(&report.capabilities_removed),
+        join_names(&report.capabilities_changed),
+        report.storage_schema_version,
+        previous_storage,
+        report.storage_migration,
+        report.storage_transition,
+        report.storage_changed,
+        rollout,
+        report.effective_rollout_percent,
+        previous_rollout,
+        report.rollout_changed,
+    )
+}
+
+fn inspection_json(report: &InspectionReport) -> Result<String, OtaError> {
+    serde_json::to_string(report).map_err(|_| OtaError::Channel("cannot encode inspection report"))
+}
+
 fn format_verified(value: &VerifiedBundle) -> String {
     let rollout = match value.rollout_percent {
         Some(percent) => percent.to_string(),
@@ -778,7 +1058,7 @@ fn publish(args: &[String]) -> Result<String, OtaError> {
         "--timestamp-key",
         "--expires-at",
     ]);
-    let args = Options::parse(args, &values, &["--confirm-candidate"])?;
+    let args = Options::parse(args, &values, &["--confirm-candidate", "--json"])?;
     if args.one("--tuf-repo")?.is_some() {
         return publish_tuf(&args);
     }
@@ -846,9 +1126,19 @@ fn publish(args: &[String]) -> Result<String, OtaError> {
             })
     });
     let verified = verify_artifact(&artifact, &public, &args, floor)?;
+    // An explicit --previous overrides the channel-implicit diff base;
+    // load and verify it before any channel state is written.
+    let explicit_previous = match args.path("--previous")? {
+        Some(path) => {
+            let previous = load_artifact(&path)?;
+            verify_artifact(&previous, &public, &args, 0)?;
+            Some(previous)
+        }
+        None => None,
+    };
     let candidate = store_bundle(&directory, &bundle_bytes, verified.release_sequence)?;
 
-    let index = match current {
+    let (index, report_previous) = match current {
         Some(mut index) => {
             validate_index(&directory, &index)?;
             if index.channel != artifact.signed_manifest.manifest.channel {
@@ -866,12 +1156,18 @@ fn publish(args: &[String]) -> Result<String, OtaError> {
                     "baseline cannot change after initialization",
                 ));
             }
-            validate_artifact_pair(&load_ref(&directory, &index.baseline)?, &artifact)?;
-            if let Some(known_good) = &index.last_known_good {
-                validate_artifact_pair(&load_ref(&directory, known_good)?, &artifact)?;
-            }
+            let baseline_artifact = load_ref(&directory, &index.baseline)?;
+            validate_artifact_pair(&baseline_artifact, &artifact)?;
+            let previous_artifact = match &index.last_known_good {
+                Some(known_good) => {
+                    let known_good_artifact = load_ref(&directory, known_good)?;
+                    validate_artifact_pair(&known_good_artifact, &artifact)?;
+                    known_good_artifact
+                }
+                None => baseline_artifact,
+            };
             index.candidate = Some(candidate);
-            index
+            (index, Some(previous_artifact))
         }
         None => {
             let baseline_path = args
@@ -892,21 +1188,33 @@ fn publish(args: &[String]) -> Result<String, OtaError> {
                 &baseline_bytes,
                 baseline_verified.release_sequence,
             )?;
-            ChannelIndex {
-                schema_version: 1,
-                channel: artifact.signed_manifest.manifest.channel.clone(),
-                baseline: baseline_ref,
-                last_known_good: None,
-                candidate: Some(candidate),
-            }
+            (
+                ChannelIndex {
+                    schema_version: 1,
+                    channel: artifact.signed_manifest.manifest.channel.clone(),
+                    baseline: baseline_ref,
+                    last_known_good: None,
+                    candidate: Some(candidate),
+                },
+                Some(baseline),
+            )
         }
     };
     validate_index(&directory, &index)?;
     save_index(&directory, &index)?;
-    Ok(format!(
-        "staged release {} as local channel candidate",
-        verified.release_sequence
-    ))
+    let report = build_inspection(
+        &artifact,
+        explicit_previous.as_ref().or(report_previous.as_ref()),
+    )?;
+    if args.flag("--json") {
+        inspection_json(&report)
+    } else {
+        Ok(format!(
+            "staged release {} as local channel candidate\n{}",
+            verified.release_sequence,
+            format_inspection_text(&report)
+        ))
+    }
 }
 
 fn publish_tuf(args: &Options) -> Result<String, OtaError> {
@@ -938,6 +1246,15 @@ fn publish_tuf(args: &Options) -> Result<String, OtaError> {
     let bytes = read_limited(&bundle, nexa_updates::MAX_BUNDLE_ARTIFACT_BYTES)?;
     let artifact = BundleArtifact::decode(&bytes)?;
     verify_artifact(&artifact, &public, args, 0)?;
+    let previous = match args.path("--previous")? {
+        Some(path) => {
+            let previous = load_artifact(&path)?;
+            verify_artifact(&previous, &public, args, 0)?;
+            Some(previous)
+        }
+        None => None,
+    };
+    let report = build_inspection(&artifact, previous.as_ref())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -945,7 +1262,15 @@ fn publish_tuf(args: &Options) -> Result<String, OtaError> {
     runtime.block_on(publish_tuf_bundle(
         &bundle, root, &repo, targets, snapshot, timestamp, expires,
     ))?;
-    Ok(format!("published TUF repository at {}", repo.display()))
+    if args.flag("--json") {
+        inspection_json(&report)
+    } else {
+        Ok(format!(
+            "published TUF repository at {}\n{}",
+            repo.display(),
+            format_inspection_text(&report)
+        ))
+    }
 }
 
 fn rollback(args: &[String]) -> Result<String, OtaError> {
@@ -2190,5 +2515,329 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("TUF verification failed"), "{error}");
+    }
+
+    // --- §10.5 inspection report -------------------------------------
+
+    fn portable_variant(
+        directory: &Path,
+        name: &str,
+        capabilities: Vec<nexa_program::CapabilityDescriptor>,
+        with_template_and_function: bool,
+    ) -> PathBuf {
+        use nexa_program::{
+            BuiltinNodeKind, Constant, FunctionBody, FunctionId, Instruction, NodeId, RegisterType,
+            RenderNode, RenderTemplate, TemplateId, TypeDescriptor, TypeKind, TypedNodeValue,
+        };
+        let (templates, functions) = if with_template_and_function {
+            (
+                vec![RenderTemplate {
+                    id: TemplateId(3),
+                    roots: vec![NodeId(10)],
+                    nodes: vec![RenderNode {
+                        id: NodeId(10),
+                        kind: BuiltinNodeKind::Text,
+                        arguments: vec![TypedNodeValue::Constant(0)],
+                        child_slots: vec![],
+                        bindings: vec![],
+                        functions: vec![],
+                    }],
+                }],
+                vec![FunctionBody {
+                    id: FunctionId(1),
+                    registers: vec![RegisterType::I64],
+                    instructions: vec![Instruction::Return { value: None }],
+                }],
+            )
+        } else {
+            (vec![], vec![])
+        };
+        let program = PortableProgram {
+            manifest: Manifest {
+                app_identity: "dev.nexa.sample".into(),
+                minimum_runtime_abi: 1,
+                semantic_contract_version: 1,
+                section_digests: vec![],
+            },
+            types_and_constants: nexa_program::TypesAndConstants {
+                types: vec![TypeDescriptor {
+                    id: 1,
+                    kind: TypeKind::I64,
+                }],
+                constants: vec![Constant::I64(4)],
+            },
+            state_schema: StateSchema {
+                slots: vec![],
+                bindings: vec![],
+            },
+            templates,
+            functions,
+            capabilities,
+            resources: vec![],
+            source_map: None,
+            extensions: vec![],
+        };
+        let path = directory.join(name);
+        fs::write(&path, program.encode().expect("encode variant .nxb")).expect("write .nxb");
+        path
+    }
+
+    fn verify_args(
+        bundle: &Path,
+        public: &Path,
+        previous: Option<&Path>,
+        json: bool,
+        extra: &[String],
+    ) -> Vec<String> {
+        let mut args = vec![
+            "verify".to_owned(),
+            "--bundle".into(),
+            bundle.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ];
+        if let Some(previous) = previous {
+            args.extend(["--previous".into(), previous.display().to_string()]);
+        }
+        if json {
+            args.push("--json".into());
+        }
+        args.extend(extra.iter().cloned());
+        args
+    }
+
+    #[test]
+    fn inspection_reports_upgrade_identical_and_downgrade() {
+        let temp = TempDir::new("nexa-ota-inspection-upgrade");
+        let (secret, public) = keys(temp.path(), 61);
+        let baseline_program = portable(temp.path());
+        let candidate_program = portable_variant(temp.path(), "candidate.nxb", vec![], true);
+        let baseline = temp.path().join("baseline.nxota");
+        let candidate = temp.path().join("candidate.nxota");
+        execute(&build_args(&baseline_program, &secret, &baseline, 1)).unwrap();
+        execute(&build_args(&candidate_program, &secret, &candidate, 2)).unwrap();
+
+        // Upgrade: candidate adds template 3 and function 1.
+        let text = execute(&verify_args(
+            &candidate,
+            &public,
+            Some(&baseline),
+            false,
+            &[],
+        ))
+        .expect("verify upgrade");
+        assert!(
+            text.contains("inspection release=2 previous_release=1 classification=upgrade"),
+            "{text}"
+        );
+        assert!(
+            text.contains("templates added=3 removed=- changed=-"),
+            "{text}"
+        );
+        assert!(
+            text.contains("functions added=1 removed=- changed=-"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "storage version=0 previous_version=0 migration=none transition=carry changed=false"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "rollout percent=absent effective_percent=100 previous_percent=- changed=false"
+            ),
+            "{text}"
+        );
+
+        let json_text = execute(&verify_args(
+            &candidate,
+            &public,
+            Some(&baseline),
+            true,
+            &[],
+        ))
+        .expect("verify upgrade json");
+        let json: serde_json::Value =
+            serde_json::from_str(&json_text).expect("inspection json parses");
+        assert_eq!(json["classification"], "upgrade");
+        assert_eq!(json["templates_added"], serde_json::json!([3]));
+        assert_eq!(json["functions_added"], serde_json::json!([1]));
+        assert_eq!(json["previous_release_sequence"], 1);
+        assert_eq!(json["storage_transition"], "carry");
+        assert_eq!(json["storage_changed"], false);
+
+        // Identical: verifying a bundle against itself.
+        let identical = execute(&verify_args(
+            &candidate,
+            &public,
+            Some(&candidate),
+            false,
+            &[],
+        ))
+        .expect("verify identical");
+        assert!(
+            identical.contains("classification=identical"),
+            "{identical}"
+        );
+        assert!(
+            identical.contains("templates added=- removed=- changed=-"),
+            "{identical}"
+        );
+
+        // Downgrade: the older bundle verified against the newer one.
+        let downgrade = execute(&verify_args(
+            &baseline,
+            &public,
+            Some(&candidate),
+            false,
+            &[],
+        ))
+        .expect("verify downgrade");
+        assert!(
+            downgrade.contains("inspection release=1 previous_release=2 classification=downgrade"),
+            "{downgrade}"
+        );
+        assert!(
+            downgrade.contains("templates added=- removed=3 changed=-"),
+            "{downgrade}"
+        );
+
+        // No previous: classification=initial and added lists carry the
+        // candidate's own ids.
+        let initial = execute(&verify_args(&candidate, &public, None, false, &[]))
+            .expect("verify without previous");
+        assert!(initial.contains("classification=initial"), "{initial}");
+        assert!(initial.contains("previous_release=-"), "{initial}");
+    }
+
+    #[test]
+    fn inspection_flags_capability_addition_and_storage_change() {
+        let temp = TempDir::new("nexa-ota-inspection-caps-storage");
+        let (secret, public) = keys(temp.path(), 62);
+        let baseline_program = portable_variant(temp.path(), "base.nxb", vec![], true);
+        let candidate_program = portable_variant(
+            temp.path(),
+            "cand.nxb",
+            vec![nexa_program::CapabilityDescriptor {
+                id: nexa_program::CapabilityId(1),
+                stable_id: "device.gps".into(),
+                abi_version: 1,
+            }],
+            true,
+        );
+        // Previous declares storage version 2 with no migration.
+        let baseline = temp.path().join("baseline.nxota");
+        let mut base_args = build_args(&baseline_program, &secret, &baseline, 1);
+        base_args.extend(["--storage-schema-version".to_owned(), "2".to_owned()]);
+        execute(&base_args).expect("build baseline with storage v2");
+
+        // Candidate adds a capability, migrates storage 2 -> 5, and
+        // narrows rollout to 25%.
+        let candidate = temp.path().join("candidate.nxota");
+        let mut cand_args = build_args(&candidate_program, &secret, &candidate, 2);
+        cand_args.extend([
+            "--storage-schema-version".to_owned(),
+            "5".to_owned(),
+            "--storage-migration".to_owned(),
+            "from:2".to_owned(),
+            "--rollout-percent".to_owned(),
+            "25".to_owned(),
+        ]);
+        execute(&cand_args).expect("build candidate");
+
+        let allow = ["--allow-capability".to_owned(), "device.gps=1".to_owned()];
+        let text = execute(&verify_args(
+            &candidate,
+            &public,
+            Some(&baseline),
+            false,
+            &allow,
+        ))
+        .expect("verify capability/storage change");
+        assert!(
+            text.contains("capabilities added=device.gps removed=- changed=-"),
+            "{text}"
+        );
+        assert!(text.contains("storage version=5 previous_version=2 migration=from:2 transition=migratable changed=true"), "{text}");
+        assert!(
+            text.contains(
+                "rollout percent=25 effective_percent=25 previous_percent=- changed=true"
+            ),
+            "{text}"
+        );
+
+        let json_text = execute(&verify_args(
+            &candidate,
+            &public,
+            Some(&baseline),
+            true,
+            &allow,
+        ))
+        .expect("verify json");
+        let json: serde_json::Value = serde_json::from_str(&json_text).expect("json parses");
+        assert_eq!(
+            json["capabilities_added"],
+            serde_json::json!(["device.gps"])
+        );
+        assert_eq!(json["storage_schema_version"], 5);
+        assert_eq!(json["previous_storage_schema_version"], 2);
+        assert_eq!(json["storage_migration"], "from:2");
+        assert_eq!(json["storage_transition"], "migratable");
+        assert_eq!(json["storage_changed"], true);
+        assert_eq!(json["rollout_percent"], 25);
+        assert_eq!(json["rollout_changed"], true);
+    }
+
+    #[test]
+    fn inspection_undeclared_storage_change_is_flagged_rejected() {
+        let temp = TempDir::new("nexa-ota-inspection-undeclared");
+        let (secret, public) = keys(temp.path(), 63);
+        let program = portable(temp.path());
+        let baseline = temp.path().join("baseline.nxota");
+        execute(&build_args(&program, &secret, &baseline, 1)).unwrap();
+        let candidate = temp.path().join("candidate.nxota");
+        let mut args = build_args(&program, &secret, &candidate, 2);
+        args.extend(["--storage-schema-version".to_owned(), "7".to_owned()]);
+        execute(&args).expect("build undeclared storage bump");
+        let text = execute(&verify_args(
+            &candidate,
+            &public,
+            Some(&baseline),
+            false,
+            &[],
+        ))
+        .expect("verify undeclared storage change");
+        assert!(
+            text.contains("transition=rejected-undeclared-change"),
+            "{text}"
+        );
+        assert!(text.contains("changed=true"), "{text}");
+    }
+
+    #[test]
+    fn publish_emits_inspection_against_channel_baseline() {
+        let temp = TempDir::new("nexa-ota-inspection-publish");
+        let (secret, public) = keys(temp.path(), 64);
+        let baseline_program = portable(temp.path());
+        let candidate_program = portable_variant(temp.path(), "pub.nxb", vec![], true);
+        let baseline = temp.path().join("baseline.nxota");
+        let candidate = temp.path().join("candidate.nxota");
+        execute(&build_args(&baseline_program, &secret, &baseline, 1)).unwrap();
+        execute(&build_args(&candidate_program, &secret, &candidate, 2)).unwrap();
+        let channel = temp.path().join("channel");
+        let mut publish = publish_args(&candidate, &public, &channel);
+        publish.extend(["--baseline".to_owned(), baseline.display().to_string()]);
+        let staged = execute(&publish).expect("channel publish");
+        assert!(
+            staged.contains("staged release 2 as local channel candidate"),
+            "{staged}"
+        );
+        assert!(
+            staged.contains("inspection release=2 previous_release=1 classification=upgrade"),
+            "{staged}"
+        );
+        assert!(staged.contains("templates added=3"), "{staged}");
     }
 }

@@ -143,8 +143,8 @@ impl ComponentContract {
         self.effective_defaults
             .iter()
             .find(|entry| entry.argument == argument)
-            .and_then(|entry| match entry.value {
-                NativeEffectiveDefault::Boolean(value) => Some(value),
+            .map(|entry| match entry.value {
+                NativeEffectiveDefault::Boolean(value) => value,
             })
     }
 }

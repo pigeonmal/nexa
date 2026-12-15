@@ -3287,9 +3287,7 @@ mod tests {
         let mut inventory = Vec::new();
         for kind in NodeKind::ALL {
             for entry in component_contract(*kind).effective_defaults {
-                let value = match entry.value {
-                    NativeEffectiveDefault::Boolean(value) => value,
-                };
+                let NativeEffectiveDefault::Boolean(value) = entry.value;
                 inventory.push((kind.wire_name(), entry.argument, value));
             }
         }

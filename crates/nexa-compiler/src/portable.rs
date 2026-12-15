@@ -2893,6 +2893,7 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn lower_selection(
         &mut self,
         value: &Expr,
@@ -3132,6 +3133,7 @@ impl<'a> FunctionLowerer<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_render_node(
     node: &Node,
     path: &str,
@@ -3721,6 +3723,7 @@ fn validate_count_list_common(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 fn lower_render_value(
     expression: &Expr,
     path: &str,
@@ -3906,6 +3909,7 @@ struct ResolvedStatePath {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 fn lower_extraction_value(
     expression: &Expr,
     path: &str,

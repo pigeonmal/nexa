@@ -68,6 +68,7 @@ fn program_delta_wire_frame_round_trips_and_rejects_malformed_payload() {
         state_schema: Default::default(),
         resources: Default::default(),
         required_capabilities: Default::default(),
+        types_and_constants: None,
     };
     let message = ServerMessage::ProgramDelta {
         delta: Box::new(delta.clone()),

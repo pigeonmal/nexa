@@ -139,8 +139,11 @@ fn navigation_without_app_icons_declares_the_core_back_icon_dependency() {
         .expect("generate Android navigation fixture");
     let gradle = fs::read_to_string(output.join("android/app/build.gradle.kts"))
         .expect("read Android dependencies");
-    assert!(gradle.contains("androidx.compose.material:material-icons-core"));
-    assert!(!gradle.contains("androidx.compose.material:material-icons-extended"));
+    // Navigation's automirrored ArrowBack icon lives in the extended
+    // artifact (which includes core), so navigation pulls extended even
+    // without a declared app icon set.
+    assert!(gradle.contains("androidx.compose.material:material-icons-extended"));
+    assert!(!gradle.contains("androidx.compose.material:material-icons-core\""));
 }
 
 #[test]

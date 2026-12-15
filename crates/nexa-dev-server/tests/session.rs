@@ -220,6 +220,7 @@ fn typed_program_delta_requires_negotiation_and_preserves_sequence_token() {
         state_schema: Default::default(),
         resources: Default::default(),
         required_capabilities: required_capabilities.clone(),
+        types_and_constants: None,
     };
     let error = server
         .publish_program_delta(TargetPlatform::Android, empty_delta())
@@ -260,6 +261,7 @@ fn typed_program_delta_requires_negotiation_and_preserves_sequence_token() {
         state_schema: Default::default(),
         resources: Default::default(),
         required_capabilities: required_capabilities.clone(),
+        types_and_constants: None,
     };
     assert!(
         server
@@ -334,6 +336,7 @@ fn failed_portable_edits_keep_retained_baseline_and_previous_generation_usable()
         state_schema: Default::default(),
         resources: Default::default(),
         required_capabilities: required_capabilities.clone(),
+        types_and_constants: None,
     };
     let mut typed = connect_with_formats(
         &server,
@@ -564,6 +567,7 @@ fn typed_rebuild_signal_closes_session_and_preserves_latest_dev_ir_for_legacy_re
                 state_schema: Default::default(),
                 resources: Default::default(),
                 required_capabilities,
+                types_and_constants: None,
             },
         )
         .expect("typed update remains in NXPD format");
