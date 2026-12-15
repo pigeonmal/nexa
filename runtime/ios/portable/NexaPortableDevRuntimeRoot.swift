@@ -1,40 +1,31 @@
 import SwiftUI
 
 /// Development root for hosts that link NexaRuntimeFFI and ship the portable
-/// renderer. Portable selection is the default: the connection negotiates
+/// renderer. Portable selection is the only path: the connection negotiates
 /// `program_delta_v1` (NXPF baseline + NXPD deltas) and mounts the typed
 /// session. When the server does not negotiate it, or the program is outside
-/// the portable subset, this root renders the Dev IR runtime and keeps an
-/// overlay diagnostic stating why the fallback happened. The fallback is
-/// explicit, never silent.
+/// the portable subset, this root renders only a diagnostic carrying the
+/// fallback reason. There is no secondary runtime to fall back to.
 @MainActor
 struct NexaPortableDevRuntimeRoot: View {
     @StateObject private var connection: NexaPortableDevConnection
-    private let serverURL: String
-    private let sessionToken: String
 
     init(
         serverURL: String,
         sessionToken: String,
-        protocolVersion: Int,
-        devIRFormatVersion: Int
+        protocolVersion: Int
     ) {
-        self.serverURL = serverURL
-        self.sessionToken = sessionToken
         _connection = StateObject(wrappedValue: NexaPortableDevConnection(
             serverURL: serverURL,
             sessionToken: sessionToken,
-            protocolVersion: protocolVersion,
-            devIRFormatVersion: devIRFormatVersion
+            protocolVersion: protocolVersion
         ))
     }
 
     var body: some View {
         NexaPortableDevRuntimeRootContent(
             connection: connection,
-            receiver: connection.receiver,
-            serverURL: serverURL,
-            sessionToken: sessionToken
+            receiver: connection.receiver
         )
     }
 }
@@ -47,16 +38,18 @@ struct NexaPortableDevRuntimeRoot: View {
 private struct NexaPortableDevRuntimeRootContent: View {
     @ObservedObject var connection: NexaPortableDevConnection
     @ObservedObject var receiver: NexaPortableDevProgramReceiver
-    let serverURL: String
-    let sessionToken: String
 
     var body: some View {
         Group {
             if let fallback = connection.fallbackReason {
-                NexaDevRuntimeRoot(serverURL: serverURL, sessionToken: sessionToken)
-                    .overlay(alignment: .top) {
-                        notice(fallback.message)
-                    }
+                VStack(spacing: 12) {
+                    ProgressView()
+                    notice(fallback.message)
+                    Text(connection.statusMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let session = receiver.presentedSession,
                let generation = session.state.mountedProgram?.generation {
                 NexaPortableRuntimeHost(session: session)

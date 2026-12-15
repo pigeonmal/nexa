@@ -56,8 +56,7 @@ fn text_numeric_values_accept_typed_expressions_across_aot_and_dev() {
             Some(NumberExpression::Dynamic(_))
         ));
 
-        let dev = nexa_dev_ir::lower(module, "dynamic-text-metrics");
-        let encoded = serde_json::to_string(&dev).expect("serialize Dev IR");
+        let encoded = serde_json::to_string(module).expect("serialize module IR");
         assert!(encoded.contains("\"Dynamic\""), "{encoded}");
         assert!(encoded.contains("font_size"), "{encoded}");
         assert!(encoded.contains("line_height"), "{encoded}");

@@ -1,55 +1,20 @@
 //! Versioned messages exchanged by Nexa's development server and native
 //! development runtimes. This protocol is not linked into release app hosts.
 //!
-//! Legacy clients omit `update_formats` and continue to receive Dev IR frames.
-//! Clients advertising `program_delta_v1` can receive the standalone NXPD v1
-//! `ProgramDelta` binary frame. The server rejects typed publication while a
-//! legacy client is connected to that platform.
+//! Portable clients advertise `program_delta_v1` and receive the standalone
+//! NXPF portable baseline / NXPD `ProgramDelta` binary frames. The legacy
+//! Dev IR frames (`full_module` / `delta`) and the `dev_ir_format_version`
+//! handshake field were removed in protocol v18; decoders ignore the field
+//! when present so an older portable client can still be diagnosed cleanly.
 
-use nexa_dev_ir::DevDelta;
 use serde::{Deserialize, Serialize};
 
 mod program_frame;
-pub use program_frame::{decode_program_frame, encode_program_frame, encode_snapshot};
+pub use program_frame::{decode_program_frame, encode_program_frame};
 
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 
-/// Template token for native DevRuntime protocol schemas.
-pub const PROTOCOL_VERSION_TOKEN: &str = "__NEXA_PROTOCOL_VERSION__";
 pub const PROGRAM_DELTA_V1: &str = "program_delta_v1";
-
-/// Injects the canonical protocol version into a native runtime template.
-fn render_protocol_version(source: &str) -> String {
-    source.replace(PROTOCOL_VERSION_TOKEN, &PROTOCOL_VERSION.to_string())
-}
-
-/// Renders a native DevRuntime schema with the canonical protocol and Dev IR
-/// versions used by the Rust server.
-pub fn render_runtime_schema(source: &str) -> String {
-    let with_format_version = nexa_dev_ir::render_dev_ir_format_version(source);
-    let with_protocol_version = render_protocol_version(&with_format_version)
-        .replace(
-            nexa_dev_ir::STABLE_IDENTITY_ID_TOKEN,
-            nexa_dev_ir::STABLE_IDENTITY_ID_KEY,
-        )
-        .replace(
-            nexa_dev_ir::STABLE_IDENTITY_KIND_TOKEN,
-            nexa_dev_ir::STABLE_IDENTITY_KIND_KEY,
-        )
-        .replace(
-            nexa_dev_ir::STABLE_IDENTITY_PATH_TOKEN,
-            nexa_dev_ir::STABLE_IDENTITY_PATH_KEY,
-        );
-    program_frame::render_tags(&with_protocol_version)
-        .replace(
-            "__NEXA_UI_SEMANTICS_SWIFT__",
-            &nexa_ir::ui_semantics::render_swift_kind_catalogs(),
-        )
-        .replace(
-            "__NEXA_UI_SEMANTICS_KOTLIN__",
-            &nexa_ir::ui_semantics::render_kotlin_kind_catalogs(),
-        )
-}
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,8 +49,6 @@ pub struct NativeHostCapabilities {
 pub enum ClientMessage {
     Hello {
         protocol_version: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev_ir_format_version: Option<u16>,
         session_token: String,
         target: TargetPlatform,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,20 +80,9 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Welcome {
         protocol_version: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev_ir_format_version: Option<u16>,
         revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         update_format: Option<UpdateFormat>,
-    },
-    #[serde(skip)]
-    FullModule {
-        revision: String,
-        module: Box<nexa_dev_ir::DevProgram>,
-    },
-    #[serde(skip)]
-    Delta {
-        delta: Box<DevDelta>,
     },
     #[serde(skip)]
     ProgramDelta {

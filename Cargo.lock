@@ -1534,7 +1534,6 @@ dependencies = [
  "nexa-backend-swift",
  "nexa-codegen",
  "nexa-compiler",
- "nexa-dev-ir",
  "nexa-dev-protocol",
  "nexa-dev-server",
  "nexa-icon-font",
@@ -1569,7 +1568,6 @@ dependencies = [
  "nexa-backend-swift",
  "nexa-bytecode",
  "nexa-codegen",
- "nexa-dev-ir",
  "nexa-diagnostics",
  "nexa-icon-font",
  "nexa-ir",
@@ -1585,22 +1583,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "nexa-dev-ir"
-version = "0.3.2"
-dependencies = [
- "nexa-ir",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nexa-dev-protocol"
 version = "0.3.2"
 dependencies = [
- "nexa-dev-ir",
- "nexa-ir",
  "nexa-program",
- "rmp-serde",
  "serde",
  "serde_json",
 ]
@@ -1609,9 +1595,7 @@ dependencies = [
 name = "nexa-dev-server"
 version = "0.3.2"
 dependencies = [
- "nexa-dev-ir",
  "nexa-dev-protocol",
- "nexa-ir",
  "nexa-program",
  "tungstenite",
  "uuid",
@@ -2265,25 +2249,6 @@ dependencies = [
  "libc",
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rmp"
-version = "0.8.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "rmp-serde"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
-dependencies = [
- "rmp",
- "serde",
 ]
 
 [[package]]

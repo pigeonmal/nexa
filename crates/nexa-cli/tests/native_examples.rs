@@ -796,142 +796,6 @@ fn background_task_generates_native_schedulers_and_feature_gated_dependencies() 
 }
 
 #[test]
-fn imported_websocket_screen_generates_a_hot_reloadable_plugin_bridge() {
-    let temp = TestProject::new("nexa-websocket-imported-screen-dev");
-    let demo_app =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/websocket/tests/demo/app");
-    let plugin_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins/websocket")
-        .canonicalize()
-        .expect("resolve the WebSocket plugin package");
-    let config = fs::read_to_string(demo_app.join("nexa.config.nx"))
-        .expect("read WebSocket demo config")
-        .replace("minSdk: 23", "minSdk: 24");
-    let app = fs::read_to_string(demo_app.join("App.nx"))
-        .expect("read WebSocket demo app")
-        .replace(
-            "plugin \"../../../\" as WebSocket",
-            &format!("plugin \"{}\" as WebSocket", plugin_root.display()),
-        );
-    temp.write("nexa.config.nx", config);
-    temp.write("App.nx", app);
-    temp.write(
-        "screens/Chat.nx",
-        fs::read_to_string(demo_app.join("screens/Chat.nx"))
-            .expect("read imported WebSocket screen"),
-    );
-    let entry = temp.path().join("App.nx");
-    let ios = temp.join("websocket-dev-ios");
-    nexa_cli::generate_dev_project(
-        &entry,
-        "ios",
-        &ios,
-        "NexaWebSocketDemo",
-        "ws://127.0.0.1:43210",
-        "0123456789abcdef0123456789abcdef",
-    )
-    .expect("iOS DevRuntime host should include the plugin used by imported Chat.nx");
-
-    let swift = swift_sources(&ios.join("ios/NexaWebSocketDemo"))
-        .iter()
-        .map(|path| fs::read_to_string(path).expect("read generated iOS DevRuntime source"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(swift.contains("name == \"connect\""));
-    assert!(swift.contains("property == \"onMessageReceived\""));
-    assert!(swift.contains("nexaDevFailureWebSocketWebSocketError"));
-    assert!(!ios.join("ios/NexaWebSocketDemo/Chat.nx").exists());
-
-    if let Some(sdk) = Toolchain::ios_simulator_sdk_path() {
-        let built = Command::new("xcrun")
-            .args([
-                "--sdk",
-                "iphonesimulator",
-                "swiftc",
-                "-typecheck",
-                "-sdk",
-                sdk,
-                "-target",
-                "arm64-apple-ios16.0-simulator",
-            ])
-            .args(swift_sources(&ios.join("ios/NexaWebSocketDemo")))
-            .arg("-I")
-            .arg(swift_ffi_module_path())
-            .output()
-            .expect("Swift compiler should start for the WebSocket DevRuntime host");
-        assert!(
-            built.status.success(),
-            "iOS WebSocket DevRuntime host failed to type-check:\n{}\n{}",
-            String::from_utf8_lossy(&built.stdout),
-            String::from_utf8_lossy(&built.stderr)
-        );
-    }
-
-    let android = temp.join("websocket-dev-android");
-    nexa_cli::generate_dev_project(
-        &entry,
-        "android",
-        &android,
-        "NexaWebSocketDemo",
-        "ws://127.0.0.1:43210",
-        "0123456789abcdef0123456789abcdef",
-    )
-    .expect("Android DevRuntime host should include the plugin used by imported Chat.nx");
-
-    let bridge = fs::read_to_string(
-        android.join("android/app/src/main/java/dev/nexa/websocket/demo/NexaDevPluginBridge.kt"),
-    )
-    .expect("Android DevRuntime should generate the WebSocket plugin bridge");
-    assert!(bridge.contains("name == \"connect\""));
-    assert!(bridge.contains("property == \"onMessageReceived\""));
-    assert!(bridge.contains("nexaDevFailureWebSocketWebSocketError"));
-    assert!(!android.join("android/app/src/main/assets/Chat.nx").exists());
-
-    if Toolchain::should_run_native_builds()
-        && let (Some(gradle), Some(sdk)) = (Toolchain::gradle(), Toolchain::android_sdk())
-        && sdk.join("platforms/android-36/android.jar").is_file()
-    {
-        let built = Command::new(gradle)
-            .args([":app:assembleDebug"])
-            .current_dir(android.join("android"))
-            .output()
-            .expect("Gradle should start for the WebSocket DevRuntime host");
-        assert!(
-            built.status.success(),
-            "Android WebSocket DevRuntime host failed to compile:\n{}\n{}",
-            String::from_utf8_lossy(&built.stdout),
-            String::from_utf8_lossy(&built.stderr)
-        );
-    }
-}
-
-fn copy_generated_kotlin(source: &Path, destination: &Path) {
-    copy_generated_kotlin_from(source, source, destination);
-}
-
-fn copy_generated_kotlin_from(root: &Path, source: &Path, destination: &Path) {
-    let Ok(entries) = fs::read_dir(source) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            copy_generated_kotlin_from(root, &path, destination);
-        } else if path.extension().is_some_and(|extension| extension == "kt")
-            && path
-                .file_name()
-                .is_some_and(|name| name != "MainActivity.kt" && name != "NexaGenerated.kt")
-        {
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            let output = destination.join(relative);
-            fs::create_dir_all(output.parent().expect("Kotlin file has a parent"))
-                .expect("generated Kotlin package directory should be created");
-            fs::copy(&path, output).expect("generated Kotlin source should be staged");
-        }
-    }
-}
-
-#[test]
 fn generated_ios_example_hosts_build_with_xcode_when_available() {
     std::thread::Builder::new()
         .name("generated-ios-example-hosts".to_owned())
@@ -1117,6 +981,32 @@ fn screen_orientation_generates_direct_native_calls_and_runtime_support() {
     .expect("read generated Android activity");
     assert!(activity.contains("applyConfiguredOrientation(this)"));
     assert!(activity.contains("onConfigurationChanged(newConfig: Configuration)"));
+}
+
+fn copy_generated_kotlin(source: &Path, destination: &Path) {
+    copy_generated_kotlin_from(source, source, destination);
+}
+
+fn copy_generated_kotlin_from(root: &Path, source: &Path, destination: &Path) {
+    let Ok(entries) = fs::read_dir(source) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            copy_generated_kotlin_from(root, &path, destination);
+        } else if path.extension().is_some_and(|extension| extension == "kt")
+            && path
+                .file_name()
+                .is_some_and(|name| name != "MainActivity.kt" && name != "NexaGenerated.kt")
+        {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let output = destination.join(relative);
+            fs::create_dir_all(output.parent().expect("Kotlin file has a parent"))
+                .expect("generated Kotlin package directory should be created");
+            fs::copy(&path, output).expect("generated Kotlin source should be staged");
+        }
+    }
 }
 
 #[test]

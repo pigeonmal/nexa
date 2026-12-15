@@ -289,7 +289,19 @@ updates through the portable runtime. The server returns that selection in
 revisions. When the server does not select `program_delta_v1`, asks for a
 rebuild, or the NXPF baseline is rejected with no portable program mounted, the
 root falls back to the Dev IR runtime with a visible diagnostic — the fallback
-is explicit, never silent. `RequestFullModule` remains the resync request and
+is explicit, never silent.
+Legacy Dev IR is physically deleted (Phase 8D): the `nexa-dev-ir` crate, its
+protocol frames, and both native `NexaDev*` runtimes no longer exist.
+Protocol version is 18 with no `dev_ir_format_version` field (serde tolerates
+the old field from pre-18 clients, which are then rejected for protocol
+version). A construct outside the portable subset now fails the dev compile
+with an explicit `UnsupportedPortableConstruct: {path}: unsupported
+{construct}: {reason}` diagnostic and keeps the last portable baseline/session
+intact — there is no interpreter fallback. Remaining portable-rejected
+constructs are the named blockers in the Phase 0 ledger (sections host
+dispatch for row actions, plugin manifest-ABI/adapters/codecs/`ComponentRef`,
+screen returns, throwing plugin/async arms, `sortedBy`/`groupedBy`, optional
+indexing, standalone closures, classes, non-literal dynamic colors). `RequestFullModule` remains the resync request and
 returns the selected format's baseline. Development and OTA hosts share the
 same deployment floor and observation pipeline (§5.5 parity): iOS dev keeps the
 configured iOS 16 target and the Combine (`ObservableObject`) portable session

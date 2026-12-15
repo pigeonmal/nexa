@@ -91,7 +91,7 @@ fn has_dynamic_color(module: &nexa_ir::Module) -> bool {
 }
 
 #[test]
-fn state_and_conditional_colors_reach_both_aot_backends_and_dev_ir() {
+fn state_and_conditional_colors_reach_both_aot_backends_and_module_ir() {
     let swift = compile_source(SOURCE, Target::Swift);
     let kotlin = compile_source(SOURCE, Target::Kotlin);
     assert!(has_dynamic_color(&swift));
@@ -138,12 +138,11 @@ fn state_and_conditional_colors_reach_both_aot_backends_and_dev_ir() {
             assert!(generated.contains("nexa_query by"), "{generated}");
         }
 
-        let dev = nexa_dev_ir::lower(module, "dynamic-color-test");
-        let encoded = serde_json::to_string(&dev).expect("serialize Dev IR");
+        let encoded = serde_json::to_string(module).expect("serialize module IR");
         assert!(encoded.contains("Dynamic"), "{encoded}");
         assert!(
             encoded.contains("Selection"),
-            "branch color should be selected in Dev IR"
+            "branch color should be selected in module IR"
         );
     }
 }
@@ -184,7 +183,7 @@ fn color_properties_reject_non_string_expressions() {
 }
 
 #[test]
-fn plugin_component_values_remain_typed_expressions_in_both_backends_and_dev_ir() {
+fn plugin_component_values_remain_typed_expressions_in_both_backends_and_module_ir() {
     let project = TestProject::new("nexa-dynamic-plugin-property");
     let plugin = project.join("badge");
     fs::create_dir_all(&plugin).expect("plugin directory");
@@ -224,8 +223,7 @@ app DynamicPluginProperty {
         assert!(matches!(&arguments[0].1, Expr::State(name, _) if name == "accent"));
         let generated = backend.generate(&module);
         assert!(generated.contains("nexa_accent"), "{generated}");
-        let dev = nexa_dev_ir::lower(&module, "dynamic-plugin-property");
-        let encoded = serde_json::to_string(&dev).expect("serialize Dev IR");
+        let encoded = serde_json::to_string(&module).expect("serialize module IR");
         assert!(encoded.contains("\"State\""), "{encoded}");
     }
 }

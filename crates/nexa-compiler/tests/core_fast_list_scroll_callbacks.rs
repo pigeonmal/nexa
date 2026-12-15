@@ -7,82 +7,6 @@ use nexa_compiler::{Target, compile_file_with_warnings_for_target};
 use nexa_testkit::TestProject;
 
 #[test]
-fn ios_end_reached_callbacks_fire_again_after_leaving_the_end() {
-    let runtime = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    let state = include_str!("../../../runtime/ios/NexaDevState.swift");
-    let native = include_str!("../../nexa-backend-swift/src/generator/components/list_runtime.rs");
-    assert!(!runtime.contains("NexaDevListPositionPreference"));
-    assert!(!runtime.contains("NexaDevPageSnapList"));
-    assert_eq!(
-        native
-            .matches("self.rowCount == count,\n                      self.isAtEnd,\n                      self.endReachedGeneration == generation")
-            .count(),
-        3,
-        "shared UIKit list callbacks must discard stale edge notifications on every list layout"
-    );
-    assert!(
-        !runtime.contains("store.claimFastListEndReached(")
-            && !runtime.contains("store.updateFastListEndReachedCount(")
-            && !state.contains("fastListEndReachedKeys"),
-        "DevRuntime must rely on native edge tracking so a later end crossing can fire again"
-    );
-    let scroll_action = runtime
-        .split("onScroll: onScrollActions.map { actions in")
-        .nth(1)
-        .expect("the iOS DevRuntime should bind FastList scroll actions")
-        .split("onEndReached: onEndReachedActions.map { actions in")
-        .next()
-        .expect("the scroll action binding should end before end-reached binding");
-    assert!(
-        scroll_action.contains(
-            "store.stateCommandRevision($0, scope: scope) == scrollPositionCommandRevision"
-        ),
-        "queued iOS DevRuntime scroll actions must be discarded when a newer explicit scroll-position command supersedes them"
-    );
-    assert!(runtime.contains("onEndReached: onEndReachedActions.map { actions in"));
-    assert!(runtime.contains("store.perform(actions, scope: scope, locals: callbackLocals)"));
-}
-
-#[test]
-fn android_dev_runtime_keeps_scroll_observer_stable_across_recomposition() {
-    let runtime = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(
-        runtime.contains("import androidx.compose.runtime.rememberUpdatedState")
-            && runtime.contains("val currentPosition = rememberUpdatedState(onPosition)")
-            && runtime.contains("val currentEndReached = rememberUpdatedState(onEndReached)"),
-        "the Android DevRuntime should publish the latest callback without replacing its list observer"
-    );
-    assert_eq!(
-        runtime
-            .matches("LaunchedEffect(listState, scrollPositionName, onScroll, onEndReached, count)")
-            .count(),
-        0,
-        "callback identities must not restart snapshotFlow and replay the current row as a scroll"
-    );
-    assert!(
-        runtime.contains("LaunchedEffect(listState, settledOnly)")
-            && runtime.contains("position != lastVisiblePosition")
-            && runtime.contains("currentPosition.value(position)")
-            && runtime.contains("if (onEndReached != null && count > 0)")
-            && runtime.contains("}.distinctUntilChanged().collect { reachedEnd ->")
-            && runtime
-                .contains("var wasAtEnd by rememberSaveable(count) { mutableStateOf(false) }")
-            && runtime.contains("if (!wasAtEnd) currentEndReached.value()")
-            && runtime.contains("wasAtEnd = false")
-            && !runtime.contains("}.first { it }")
-            && !runtime.contains("repeat(callbackCount) {"),
-        "position observations report real transitions and end-reached fires once per visible edge"
-    );
-    assert!(runtime.contains("store.setScrollPositionFromNative("));
-    assert!(runtime.contains("LaunchedEffect(listState, scrollPositionCommandRevision, count"));
-    assert!(!runtime.contains("nativeScrollPositionEcho"));
-    let state = include_str!("../../../runtime/android/NexaDevState.kt");
-    assert!(state.contains("fun stateCommandRevision(name: String, scope: String = \"app\"): Int"));
-    assert!(state.contains("expectedCommandRevision: Int"));
-    assert!(state.contains("(stateCommandRevisions[target] ?: 0) != expectedCommandRevision"));
-}
-
-#[test]
 fn scroll_callbacks_are_deferred_in_swift_and_collected_from_scroll_state_in_kotlin() {
     let project = TestProject::new("nexa-fast-list-scroll-callbacks");
     let entry = project.join("App.nx");
@@ -529,18 +453,5 @@ app FastListBeginDrag {
     assert!(
         list_state < drag_observer,
         "AOT must declare the Compose list state before collecting drag interactions\n{kotlin}"
-    );
-
-    let android_dev_runtime = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(
-        android_dev_runtime.contains("listState.interactionSource.collectIsDraggedAsState()")
-            && android_dev_runtime.contains("store.perform(onScrollBeginDrag, scope, locals)"),
-        "Android DevRuntime should emit the same user-drag action from the list interaction source"
-    );
-    let ios_dev_runtime = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    assert!(
-        ios_dev_runtime.contains("onScrollBeginDrag: onScrollBeginDrag")
-            && ios_dev_runtime.contains("onScrollBeginDrag: onScrollBeginDragActions.map"),
-        "iOS DevRuntime should emit one drag-start event per user gesture"
     );
 }

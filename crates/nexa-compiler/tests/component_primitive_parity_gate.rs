@@ -90,7 +90,7 @@ const SHARED_PRIMITIVES: &[&str] = &[
 ];
 
 #[test]
-fn primitive_names_are_present_in_aot_and_dev_runtime_sources() {
+fn primitive_names_are_present_in_aot_backend_sources() {
     let root = workspace_root();
 
     // Read Swift AOT
@@ -104,16 +104,8 @@ fn primitive_names_are_present_in_aot_and_dev_runtime_sources() {
         &mut kotlin_aot,
     );
 
-    // Read DevRuntimes
-    let ios_renderer = fs::read_to_string(root.join("runtime/ios/NexaDevRenderer.swift"))
-        .expect("read NexaDevRenderer.swift");
-    let android_renderer = fs::read_to_string(root.join("runtime/android/NexaDevRenderer.kt"))
-        .expect("read NexaDevRenderer.kt");
-
     let mut missing_swift_aot = Vec::new();
     let mut missing_kotlin_aot = Vec::new();
-    let mut missing_ios_dev = Vec::new();
-    let mut missing_android_dev = Vec::new();
 
     for primitive in SHARED_PRIMITIVES {
         if !swift_aot.contains(primitive) {
@@ -121,12 +113,6 @@ fn primitive_names_are_present_in_aot_and_dev_runtime_sources() {
         }
         if !kotlin_aot.contains(primitive) {
             missing_kotlin_aot.push(primitive.to_string());
-        }
-        if !ios_renderer.contains(primitive) {
-            missing_ios_dev.push(primitive.to_string());
-        }
-        if !android_renderer.contains(primitive) {
-            missing_android_dev.push(primitive.to_string());
         }
     }
 
@@ -139,16 +125,6 @@ fn primitive_names_are_present_in_aot_and_dev_runtime_sources() {
         missing_kotlin_aot.is_empty(),
         "Kotlin AOT backend is missing invocation for primitives: {:#?}",
         missing_kotlin_aot
-    );
-    assert!(
-        missing_ios_dev.is_empty(),
-        "iOS DevRuntime is missing invocation for primitives: {:#?}",
-        missing_ios_dev
-    );
-    assert!(
-        missing_android_dev.is_empty(),
-        "Android DevRuntime is missing invocation for primitives: {:#?}",
-        missing_android_dev
     );
 }
 
@@ -268,7 +244,7 @@ const VIEW_MODIFIER_ORDER: &[NativeModifierStage] = &[
 ];
 
 #[test]
-fn exhaustive_catalog_contract_coverage_across_aot_and_dev_sources() {
+fn exhaustive_catalog_contract_coverage_across_aot_sources() {
     let root = workspace_root();
     let mut swift_aot = String::new();
     collect_rs_files(&root.join("crates/nexa-backend-swift/src"), &mut swift_aot);
@@ -277,10 +253,6 @@ fn exhaustive_catalog_contract_coverage_across_aot_and_dev_sources() {
         &root.join("crates/nexa-backend-kotlin/src"),
         &mut kotlin_aot,
     );
-    let ios_renderer = fs::read_to_string(root.join("runtime/ios/NexaDevRenderer.swift"))
-        .expect("read NexaDevRenderer.swift");
-    let android_renderer = fs::read_to_string(root.join("runtime/android/NexaDevRenderer.kt"))
-        .expect("read NexaDevRenderer.kt");
 
     // Dynamic catalog derivation, fail-closed count pin: a catalog change
     // must update the count (and the exclusion inventories) deliberately.
@@ -429,22 +401,10 @@ fn exhaustive_catalog_contract_coverage_across_aot_and_dev_sources() {
                         strategy = strategy.swift_aot
                     ));
                 }
-                if !ios_renderer.contains(strategy.ios_dev) {
-                    missing_sources.insert(format!(
-                        "{catalog_name}:ios-dev:{strategy}",
-                        strategy = strategy.ios_dev
-                    ));
-                }
                 if !kotlin_aot.contains(strategy.kotlin_aot) {
                     missing_sources.insert(format!(
                         "{catalog_name}:kotlin-aot:{strategy}",
                         strategy = strategy.kotlin_aot
-                    ));
-                }
-                if !android_renderer.contains(strategy.android_dev) {
-                    missing_sources.insert(format!(
-                        "{catalog_name}:android-dev:{strategy}",
-                        strategy = strategy.android_dev
                     ));
                 }
                 if !swift_aot.contains(strategy.swift_platform_row) {
@@ -580,6 +540,6 @@ fn exhaustive_catalog_contract_coverage_across_aot_and_dev_sources() {
             .iter()
             .map(|s| (*s).to_string())
             .collect::<BTreeSet<_>>(),
-        "contract-claimed primitives missing from backend/Dev sources changed; fix the owning backend or update the documented gap inventory"
+        "contract-claimed primitives missing from backend sources changed; fix the owning backend or update the documented gap inventory"
     );
 }

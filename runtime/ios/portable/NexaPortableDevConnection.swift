@@ -3,9 +3,8 @@ import Foundation
 
 private let nexaPortableDevProgramDeltaFormat = "program_delta_v1"
 
-/// Why the portable transport stopped and the host should select the Dev IR
-/// runtime instead. The portable root is the default; this is the explicit,
-/// diagnostic-carrying fallback path, never a silent downgrade.
+/// Why the portable transport stopped. The portable root is the only dev
+/// root; on fallback it renders this diagnostic instead of any other runtime.
 enum NexaPortableDevFallbackReason: Equatable {
     /// The server answered Hello without selecting `program_delta_v1`.
     case notNegotiated
@@ -17,11 +16,11 @@ enum NexaPortableDevFallbackReason: Equatable {
     var message: String {
         switch self {
         case .notNegotiated:
-            "The Nexa development server did not negotiate program_delta_v1. Using the Dev IR runtime."
+            "The Nexa development server did not negotiate program_delta_v1."
         case let .serverRequestedRebuild(reason):
-            "The portable runtime could not attach: \(reason) Using the Dev IR runtime."
+            "The portable runtime could not attach: \(reason)"
         case let .programUnsupported(reason):
-            "This program is not supported by the portable runtime: \(reason) Using the Dev IR runtime."
+            "This program is not supported by the portable runtime: \(reason)"
         }
     }
 }
@@ -86,14 +85,13 @@ private final class NexaURLSessionPortableDevSocket: NexaPortableDevSocket {
 final class NexaPortableDevConnection: ObservableObject {
     let receiver = NexaPortableDevProgramReceiver()
     @Published private(set) var statusMessage = "Connecting to Nexa…"
-    /// Set when the host should render the Dev IR runtime instead. Once set,
-    /// the portable socket loop stops and does not reconnect.
+    /// Set when the portable transport cannot proceed. Once set, the socket
+    /// loop stops and the root renders only this diagnostic.
     @Published private(set) var fallbackReason: NexaPortableDevFallbackReason?
 
     private let serverURL: String
     private let sessionToken: String
     private let protocolVersion: Int
-    private let devIRFormatVersion: Int
     private var socket: NexaPortableDevSocket?
     /// Latency-fence state (mirrors the Android portable connection): when
     /// the server arms frame fences, a confirmed mount also reports
@@ -108,13 +106,11 @@ final class NexaPortableDevConnection: ObservableObject {
         serverURL: String,
         sessionToken: String,
         protocolVersion: Int,
-        devIRFormatVersion: Int,
         socketFactory: ((URL) -> NexaPortableDevSocket)? = nil
     ) {
         self.serverURL = serverURL
         self.sessionToken = sessionToken
         self.protocolVersion = protocolVersion
-        self.devIRFormatVersion = devIRFormatVersion
         self.socketFactory = socketFactory ?? { url in
             NexaURLSessionPortableDevSocket(task: URLSession.shared.webSocketTask(with: url))
         }
@@ -215,7 +211,7 @@ final class NexaPortableDevConnection: ObservableObject {
                             // A rejected baseline with no mounted portable
                             // program means this program is outside the
                             // portable subset: stop and let the host render
-                            // the Dev IR fallback with the reason overlay.
+                            // only the fallback diagnostic.
                             if receiver.session == nil,
                                let rejection = receiver.baselineRejectionMessage {
                                 enterFallback(.programUnsupported(rejection))
@@ -271,7 +267,6 @@ final class NexaPortableDevConnection: ObservableObject {
             "type": "hello",
             "payload": [
                 "protocol_version": protocolVersion,
-                "dev_ir_format_version": devIRFormatVersion,
                 "session_token": sessionToken,
                 "target": "ios",
                 "update_formats": [nexaPortableDevProgramDeltaFormat],
@@ -289,7 +284,7 @@ final class NexaPortableDevConnection: ObservableObject {
     /// Returns the negotiated baseline token for Welcome. Other control
     /// messages retain the current negotiated token. A Welcome that does not
     /// select the portable format is a selection outcome, not an error: the
-    /// root switches to the explicit Dev IR fallback.
+    /// root renders the explicit fallback diagnostic.
     private func receiveControl(_ text: String) throws -> ControlOutcome {
         guard let data = text.data(using: .utf8),
               let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -300,7 +295,6 @@ final class NexaPortableDevConnection: ObservableObject {
         switch type {
         case "welcome":
             guard payload["protocol_version"] as? Int == protocolVersion,
-                  payload["dev_ir_format_version"] as? Int == devIRFormatVersion,
                   let revisionText = payload["revision"] as? String,
                   let revision = UInt64(revisionText) else {
                 throw NexaPortableDevConnectionError.incompatibleWelcome

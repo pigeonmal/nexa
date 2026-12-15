@@ -6358,9 +6358,9 @@ pub(super) fn generate_for_dev_units_with_font_catalog_and_project_features(
     features.uses_file_api = true;
     features.uses_file_async = true;
     features.facts.capabilities.uses_crypto_api = true;
-    // JSON is interpreted by NexaDevValueCodec using type descriptors from
-    // every hot-reloaded module. Do not emit static JSON helpers for a module
-    // that does not declare JsonError or concrete JSON value codecs yet.
+    // JSON values are coded with type descriptors from every hot-reloaded
+    // module. Do not emit static JSON helpers for a module that does not
+    // declare JsonError or concrete JSON value codecs yet.
     // SecureStorage calls can be added after the dev host is built, so the
     // Keychain adapter must already be part of every development host.
     features.facts.capabilities.uses_secure_storage_api = true;
@@ -6617,23 +6617,6 @@ mod tests {
         assert!(probe.contains("layoutSubviews()"));
         assert!(probe.contains("guard insets != lastReportedInsets || windowSize != lastReportedWindowSize else { return }"));
 
-        let dev_runtime = include_str!("../../../../runtime/ios/NexaDevRuntime.swift");
-        assert!(
-            dev_runtime
-                .contains("NexaEdgeToEdgeRoot(edgeToEdge: !rootOwnsNavigationSafeArea) { _ in")
-        );
-        assert!(dev_runtime.contains("nexaDevRootOwnsNavigationSafeArea(rootNodes)"));
-        assert!(!dev_runtime.contains("NexaDevEdgeToEdgeRoot"));
-        assert!(!dev_runtime.contains("NexaDevSafeAreaInsetsProbe"));
-        assert!(!dev_runtime.contains("NexaDevSafeAreaEdgePadding"));
-        assert!(!dev_runtime.contains("NexaDevSafeAreaPaddingPrimitive"));
-        assert!(!dev_runtime.contains("NexaDevSafeAreaInsetPrimitive"));
-        let dev_renderer = include_str!("../../../../runtime/ios/NexaDevRenderer.swift");
-        assert!(dev_renderer.contains("case .viewInsets:"));
-        assert!(dev_renderer.contains(".environment(\\.nexaEdgeToEdgeRoot, true)"));
-        assert!(dev_renderer.contains("NexaSafeAreaInsetPrimitive("));
-        assert!(dev_renderer.contains("NexaAppearancePrimitive(mode: mode)"));
-
         let primitives = shared_component_primitives(false);
         let form = primitives
             .split("struct NexaFormPrimitive<Content: View>: View {")
@@ -6748,25 +6731,7 @@ mod tests {
         assert!(!list_runtime.contains(
             "contentInsetAdjustmentBehavior = pageSnap || reverseLayout ? .never : .automatic"
         ));
-        let dev_renderer = include_str!("../../../../runtime/ios/NexaDevRenderer.swift");
-        assert!(!dev_renderer.contains(
-            ".scrollDisabled(!scrollEnabled)\n        .ignoresSafeArea(.container, edges: .all)"
-        ));
-        let form_insets_dispatch = dev_renderer
-            .split("case .viewInsets:")
-            .filter_map(|source| source.split("case .safeAreaInset:").next())
-            .find(|source| source.contains("formContentPadding: padding"))
-            .expect("DevRuntime viewInsets dispatch forwards Form insets");
-        assert!(form_insets_dispatch.contains("taggedChild[NexaDevNodeKind.form] != nil"));
-        assert!(form_insets_dispatch.contains("formContentPadding: padding"));
-        assert!(form_insets_dispatch.contains("formMargin: margin"));
-        assert!(dev_renderer.contains("firstFormSection: firstChildIsSection"));
-        assert!(dev_renderer.contains("firstFormSection && index == 0"));
-        assert!(dev_renderer.contains("isFirstSection: isFirstFormSection"));
-        assert!(dev_renderer.contains("contentPadding: formContentPadding"));
-        assert!(dev_renderer.contains("margin: formMargin"));
     }
-
     fn braced_block(source: &str, start: usize) -> &str {
         let open = source[start..]
             .find('{')

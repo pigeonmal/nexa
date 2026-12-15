@@ -2,7 +2,7 @@
 
 `NexaPortableBindings.kt` and `NexaPortableBindingsJni.cpp` are the Android
 adapter for `crates/nexa-runtime-ffi/include/nexa_runtime_ffi.h`. The Kotlin
-file is intentionally isolated from `NexaDevRuntime`; generated AOT/Dev/OTA
+file is intentionally isolated from any other dev client; generated AOT/Dev/OTA
 host selection remains unimplemented.
 
 ## Wire buffer

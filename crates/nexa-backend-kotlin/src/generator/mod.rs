@@ -387,17 +387,16 @@ pub(super) fn generate_for_dev_units_with_font_catalog_and_project_features(
     features.uses_file_api = true;
     features.uses_file_async = true;
     features.facts.capabilities.uses_crypto_api = true;
-    // JSON is interpreted by NexaDevValueCodec using type descriptors from
-    // every hot-reloaded module. Do not emit static JSON helpers for a module
-    // that does not declare NexaJsonError or concrete JSON value codecs yet.
+    // JSON values are coded with type descriptors from every hot-reloaded
+    // module. Do not emit static JSON helpers for a module that does not
+    // declare NexaJsonError or concrete JSON value codecs yet.
     // SecureStorage calls can be added after the dev host is built, so the
     // Android Keystore adapter must already be part of every development host.
     features.facts.capabilities.uses_secure_storage_api = true;
     features.facts.capabilities.uses_storage_api = true;
     features.facts.capabilities.uses_regex_api = true;
-    // NexaDevNativeApis dispatches AppIcon calls even when the initial module
-    // does not use them, so the host runtime must keep the typed adapter ready
-    // for a hot-reloaded call.
+    // Native AppIcon calls can appear after the dev host is built, so the
+    // host runtime must keep the typed adapter ready for a hot-reloaded call.
     features.facts.capabilities.uses_app_icon_api = true;
     features.uses_permissions = true;
     features.uses_permission_request = true;
@@ -4777,8 +4776,476 @@ internal fun NexaNativeListDividerPrimitive() {
 
 "#;
 
-const NEXA_FAST_LIST_REORDER_PRIMITIVE_SOURCE: &str =
-    include_str!("../../../../runtime/android/NexaFastListReorder.kt");
+const NEXA_FAST_LIST_REORDER_PRIMITIVE_SOURCE: &str = r##"package __NEXA_PACKAGE__
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridItemInfo
+import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+// nexa-codegen: NexaFastListReorderState
+@Stable
+internal class NexaFastListReorderState(private val scope: CoroutineScope) {
+    val activeIndex = mutableIntStateOf(-1)
+    private val sourceIndex = mutableIntStateOf(-1)
+    val settlingIndex = mutableIntStateOf(-1)
+    val dragOffsetX = mutableFloatStateOf(0f)
+    val dragOffset = mutableFloatStateOf(0f)
+    val dragPointerX = mutableFloatStateOf(0f)
+    val dragPointerY = mutableFloatStateOf(0f)
+    val dragTouchX = mutableFloatStateOf(0f)
+    val dragTouchY = mutableFloatStateOf(0f)
+    private val settlingOffset = Animatable(Offset.Zero, Offset.VectorConverter)
+    private var settlingJob: Job? = null
+    private var settlingGeneration = 0
+    private var draggedKey: Any? = null
+
+    fun launchTask(block: suspend CoroutineScope.() -> Unit): Job = scope.launch(block = block)
+
+    fun start(index: Int, key: Any?) {
+        settlingGeneration++
+        settlingJob?.cancel()
+        settlingIndex.intValue = -1
+        draggedKey = key
+        dragOffsetX.floatValue = 0f
+        dragOffset.floatValue = 0f
+        dragPointerX.floatValue = 0f
+        dragPointerY.floatValue = 0f
+        dragTouchX.floatValue = 0f
+        dragTouchY.floatValue = 0f
+        sourceIndex.intValue = index
+        activeIndex.intValue = index
+    }
+
+    fun dataIndexForPosition(position: Int): Int {
+        val from = sourceIndex.intValue
+        val to = activeIndex.intValue
+        if (from < 0 || to < 0 || from == to) return position
+        return when {
+            from < to && position in from until to -> position + 1
+            to < from && position > to && position <= from -> position - 1
+            position == to -> from
+            else -> position
+        }
+    }
+
+    fun finishDrag() {
+        val index = activeIndex.intValue
+        sourceIndex.intValue = -1
+        if (index < 0) return
+
+        val offset = Offset(dragOffsetX.floatValue, dragOffset.floatValue)
+        val generation = ++settlingGeneration
+        settlingJob?.cancel()
+        settlingJob = scope.launch {
+            settlingOffset.snapTo(offset)
+            if (generation != settlingGeneration) return@launch
+            settlingIndex.intValue = index
+            activeIndex.intValue = -1
+            draggedKey = null
+            try {
+                settlingOffset.animateTo(
+                    Offset.Zero,
+                    animationSpec = spring(
+                        stiffness = Spring.StiffnessMediumLow,
+                        visibilityThreshold = Offset.VisibilityThreshold,
+                    ),
+                )
+            } finally {
+                if (generation == settlingGeneration) {
+                    settlingJob = null
+                    settlingIndex.intValue = -1
+                    dragOffsetX.floatValue = 0f
+                    dragOffset.floatValue = 0f
+                }
+            }
+        }
+    }
+
+    fun settlingOffsetFor(index: Int): Offset =
+        if (settlingIndex.intValue == index) settlingOffset.value else Offset.Zero
+
+    fun activeKey(): Any? = draggedKey
+
+    fun reset() {
+        settlingGeneration++
+        settlingJob?.cancel()
+        settlingJob = null
+        settlingIndex.intValue = -1
+        sourceIndex.intValue = -1
+        draggedKey = null
+        dragOffsetX.floatValue = 0f
+        dragOffset.floatValue = 0f
+        dragPointerX.floatValue = 0f
+        dragPointerY.floatValue = 0f
+        dragTouchX.floatValue = 0f
+        dragTouchY.floatValue = 0f
+        activeIndex.intValue = -1
+    }
+}
+
+// nexa-codegen: NexaFastStaggeredGridReorderableItem
+@Composable
+internal fun NexaFastStaggeredGridReorderableItem(
+    modifier: Modifier,
+    index: Int,
+    itemCount: Int,
+    listState: LazyStaggeredGridState,
+    reorderState: NexaFastListReorderState,
+    enabled: Boolean,
+    onMove: (Int, Int) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val currentIndex = rememberUpdatedState(index)
+    val currentItemCount = rememberUpdatedState(itemCount)
+    val currentOnMove = rememberUpdatedState(onMove)
+    val density = LocalDensity.current
+    val autoScrollEdgePx = with(density) { 72.dp.toPx() }
+    val maxAutoScrollSpeedPx = with(density) { 720.dp.toPx() }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(reorderState, enabled, listState, autoScrollEdgePx, maxAutoScrollSpeedPx) {
+                if (!enabled) return@pointerInput
+
+                var source = -1
+                var initialSource = -1
+                var sourceKey: Any? = null
+                var autoScrollJob: Job? = null
+                var touchX = 0f
+                var touchY = 0f
+                var pointerX = 0f
+                var pointerY = 0f
+
+                fun targetUnderDraggedItem(
+                    visible: List<LazyStaggeredGridItemInfo>,
+                    dragged: LazyStaggeredGridItemInfo,
+                ): Int {
+                    val count = currentItemCount.value
+                    if (dragged.index != source || dragged.index !in 0 until count) return -1
+
+                    val left = pointerX - touchX
+                    val top = pointerY - touchY
+                    val right = left + dragged.size.width
+                    val bottom = top + dragged.size.height
+                    var target = -1
+                    var nearestDistance = Float.MAX_VALUE
+
+                    for (candidate in visible) {
+                        if (candidate.key == sourceKey || candidate.index !in 0 until count) continue
+                        val centerX = candidate.offset.x + candidate.size.width / 2f
+                        val centerY = candidate.offset.y + candidate.size.height / 2f
+                        if (centerX < left || centerX > right || centerY < top || centerY > bottom) continue
+
+                        val dx = centerX - pointerX
+                        val dy = centerY - pointerY
+                        val distance = dx * dx + dy * dy
+                        if (distance < nearestDistance) {
+                            nearestDistance = distance
+                            target = candidate.index
+                        }
+                    }
+                    return target
+                }
+
+                fun updateDraggedItemPosition() {
+                    if (source < 0) return
+                    val visible = listState.layoutInfo.visibleItemsInfo
+                    val dragged = visible.firstOrNull { it.key == sourceKey } ?: return
+                    reorderState.dragOffsetX.floatValue = pointerX - dragged.offset.x - touchX
+                    reorderState.dragOffset.floatValue = pointerY - dragged.offset.y - touchY
+
+                    val target = targetUnderDraggedItem(visible, dragged)
+                    if (target >= 0 && target != source) {
+                        source = target
+                        reorderState.activeIndex.intValue = target
+                    }
+                }
+
+                fun stopAutoScroll() {
+                    autoScrollJob?.cancel()
+                    autoScrollJob = null
+                }
+
+                fun updateAutoScroll() {
+                    if (source < 0) return
+                    val layout = listState.layoutInfo
+                    val viewportHeight = (layout.viewportEndOffset - layout.viewportStartOffset).toFloat()
+                    val edgeSize = minOf(autoScrollEdgePx, viewportHeight / 3f)
+                    if (edgeSize <= 0f) return
+                    val nearEdge = pointerY < layout.viewportStartOffset + edgeSize ||
+                        pointerY > layout.viewportEndOffset - edgeSize
+                    if (!nearEdge) {
+                        stopAutoScroll()
+                        return
+                    }
+                    if (autoScrollJob?.isActive == true) return
+
+                    autoScrollJob = reorderState.launchTask {
+                        var previousFrame = androidx.compose.runtime.withFrameNanos { it }
+                        while (source >= 0) {
+                            val frameTime = androidx.compose.runtime.withFrameNanos { it }
+                            val deltaSeconds =
+                                ((frameTime - previousFrame) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                            previousFrame = frameTime
+
+                            val currentLayout = listState.layoutInfo
+                            val currentViewportHeight =
+                                (currentLayout.viewportEndOffset - currentLayout.viewportStartOffset).toFloat()
+                            val currentEdgeSize = minOf(autoScrollEdgePx, currentViewportHeight / 3f)
+                            if (currentEdgeSize <= 0f) return@launchTask
+
+                            val scrollFraction = when {
+                                pointerY < currentLayout.viewportStartOffset + currentEdgeSize ->
+                                    -((currentLayout.viewportStartOffset + currentEdgeSize - pointerY) /
+                                        currentEdgeSize).coerceIn(0f, 1f)
+                                pointerY > currentLayout.viewportEndOffset - currentEdgeSize ->
+                                    ((pointerY - (currentLayout.viewportEndOffset - currentEdgeSize)) /
+                                        currentEdgeSize).coerceIn(0f, 1f)
+                                else -> return@launchTask
+                            }
+                            val scrollDelta = maxAutoScrollSpeedPx * scrollFraction * deltaSeconds
+                            if (abs(scrollDelta) < 0.5f) continue
+                            if (abs(listState.scrollBy(scrollDelta)) < 0.5f) return@launchTask
+
+                            updateDraggedItemPosition()
+                        }
+                    }
+                }
+
+                try {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { touch ->
+                            val index = currentIndex.value
+                            val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+                            if (item != null && index in 0 until currentItemCount.value &&
+                                reorderState.activeIndex.intValue < 0
+                            ) {
+                                source = index
+                                initialSource = index
+                                sourceKey = item.key
+                                touchX = touch.x
+                                touchY = touch.y
+                                pointerX = item.offset.x + touchX
+                                pointerY = item.offset.y + touchY
+                                reorderState.start(source, sourceKey)
+                                reorderState.dragTouchX.floatValue = touchX
+                                reorderState.dragTouchY.floatValue = touchY
+                                reorderState.dragPointerX.floatValue = pointerX
+                                reorderState.dragPointerY.floatValue = pointerY
+                                updateAutoScroll()
+                            }
+                        },
+                        onDrag = { change, amount ->
+                            if (source >= 0) {
+                                change.consume()
+                                pointerX += amount.x
+                                pointerY += amount.y
+                                reorderState.dragPointerX.floatValue = pointerX
+                                reorderState.dragPointerY.floatValue = pointerY
+                                updateDraggedItemPosition()
+                                updateAutoScroll()
+                            }
+                        },
+                        onDragEnd = {
+                            if (source >= 0) {
+                                stopAutoScroll()
+                                listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                                    it.key == sourceKey && it.index == source
+                                }?.let { dragged ->
+                                    reorderState.dragOffsetX.floatValue = pointerX - dragged.offset.x - touchX
+                                    reorderState.dragOffset.floatValue = pointerY - dragged.offset.y - touchY
+                                }
+                                if (initialSource >= 0 && source != initialSource) {
+                                    currentOnMove.value(initialSource, source)
+                                }
+                                source = -1
+                                initialSource = -1
+                                sourceKey = null
+                                reorderState.finishDrag()
+                            }
+                        },
+                        onDragCancel = {
+                            if (source >= 0) {
+                                stopAutoScroll()
+                                listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                                    it.key == sourceKey && it.index == source
+                                }?.let { dragged ->
+                                    reorderState.dragOffsetX.floatValue = pointerX - dragged.offset.x - touchX
+                                    reorderState.dragOffset.floatValue = pointerY - dragged.offset.y - touchY
+                                }
+                                if (initialSource >= 0 && source != initialSource) {
+                                    currentOnMove.value(initialSource, source)
+                                }
+                                source = -1
+                                initialSource = -1
+                                sourceKey = null
+                                reorderState.finishDrag()
+                            }
+                        },
+                    )
+                } finally {
+                    stopAutoScroll()
+                    if (source >= 0) reorderState.reset()
+                }
+            }
+            .graphicsLayer {
+                val dragging = reorderState.activeIndex.intValue == index
+                val settling = reorderState.settlingOffsetFor(index)
+                val draggedItem = if (dragging) {
+                    val key = reorderState.activeKey()
+                    listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }
+                } else {
+                    null
+                }
+                translationX = if (draggedItem != null) {
+                    reorderState.dragPointerX.floatValue - draggedItem.offset.x - reorderState.dragTouchX.floatValue
+                } else if (dragging) {
+                    reorderState.dragOffsetX.floatValue
+                } else {
+                    settling.x
+                }
+                translationY = if (draggedItem != null) {
+                    reorderState.dragPointerY.floatValue - draggedItem.offset.y - reorderState.dragTouchY.floatValue
+                } else if (dragging) {
+                    reorderState.dragOffset.floatValue
+                } else {
+                    settling.y
+                }
+            }
+            .zIndex(if (reorderState.activeIndex.intValue == index || reorderState.settlingIndex.intValue == index) 1f else 0f),
+    ) {
+        content()
+    }
+}
+
+@Composable
+internal fun rememberNexaFastListReorderState(): NexaFastListReorderState {
+    val scope = rememberCoroutineScope()
+    return remember(scope) { NexaFastListReorderState(scope) }
+}
+
+// nexa-codegen: NexaFastListReorderableItem
+@Composable
+internal fun NexaFastListReorderableItem(
+    modifier: Modifier,
+    index: Int,
+    itemCount: Int,
+    listState: LazyListState,
+    reorderState: NexaFastListReorderState,
+    enabled: Boolean,
+    listIndexOffset: Int = 0,
+    onMove: (Int, Int) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val currentIndex = rememberUpdatedState(index)
+    val currentItemCount = rememberUpdatedState(itemCount)
+    val currentOnMove = rememberUpdatedState(onMove)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(reorderState, enabled, listState, listIndexOffset) {
+                if (!enabled) return@pointerInput
+
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        val startIndex = currentIndex.value
+                        val item = listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                            it.index == startIndex + listIndexOffset
+                        }
+                        if (item != null && startIndex in 0 until currentItemCount.value) {
+                            reorderState.start(startIndex, item.key)
+                        }
+                    },
+                    onDrag = { change, dragAmount ->
+                        val source = reorderState.activeIndex.intValue
+                        if (source >= 0) {
+                            change.consume()
+                            reorderState.dragOffset.floatValue += dragAmount.y
+
+                            val visibleItems = listState.layoutInfo.visibleItemsInfo
+                            val key = reorderState.activeKey()
+                            val draggedItem = visibleItems.firstOrNull {
+                                it.key == key && it.index == source + listIndexOffset
+                            }
+                            if (draggedItem != null) {
+                                val draggedCenter = draggedItem.offset + draggedItem.size / 2 +
+                                    reorderState.dragOffset.floatValue.roundToInt()
+                                var targetIndex = -1
+                                var targetCenter = 0
+                                var targetDistance = Int.MAX_VALUE
+
+                                for (item in visibleItems) {
+                                    val candidateIndex = item.index - listIndexOffset
+                                    if (candidateIndex !in 0 until currentItemCount.value) continue
+
+                                    val itemCenter = item.offset + item.size / 2
+                                    val distance = abs(itemCenter - draggedCenter)
+                                    if (distance < targetDistance) {
+                                        targetDistance = distance
+                                        targetCenter = itemCenter
+                                        targetIndex = candidateIndex
+                                    }
+                                }
+
+                                if (targetIndex >= 0 && targetIndex != source) {
+                                    val sourceCenter = draggedItem.offset + draggedItem.size / 2
+                                    reorderState.dragOffset.floatValue -= (targetCenter - sourceCenter)
+                                    currentOnMove.value(source, targetIndex)
+                                    reorderState.activeIndex.intValue = targetIndex
+                                }
+                            }
+                        }
+                    },
+                    onDragEnd = {
+                        reorderState.finishDrag()
+                    },
+                    onDragCancel = {
+                        reorderState.finishDrag()
+                    },
+                )
+            }
+            .graphicsLayer {
+                val dragging = reorderState.activeIndex.intValue == index
+                val settling = reorderState.settlingOffsetFor(index)
+                translationY = if (dragging) reorderState.dragOffset.floatValue else settling.y
+            }
+            .zIndex(if (reorderState.activeIndex.intValue == index || reorderState.settlingIndex.intValue == index) 1f else 0f),
+    ) {
+        content()
+    }
+}
+"##;
 
 fn fast_list_reorder_primitive_body() -> &'static str {
     NEXA_FAST_LIST_REORDER_PRIMITIVE_SOURCE
@@ -4787,8 +5254,228 @@ fn fast_list_reorder_primitive_body() -> &'static str {
         .unwrap_or_default()
 }
 
-const NEXA_FAST_LIST_SWIPE_PRIMITIVE_SOURCE: &str =
-    include_str!("../../../../runtime/android/NexaFastListSwipe.kt");
+const NEXA_FAST_LIST_SWIPE_PRIMITIVE_SOURCE: &str = r##"package __NEXA_PACKAGE__
+
+import androidx.compose.foundation.gestures.anchoredDraggable
+import androidx.compose.foundation.gestures.animateTo
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.snapTo
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+// nexa-codegen: NexaFastListSwipePrimitive
+internal enum class NexaFastListSwipeEdge { Leading, Trailing }
+
+private enum class NexaFastListSwipePosition { Closed, Open, FullSwipe }
+
+private class NexaFastListOpenSwipe(private val scope: CoroutineScope) {
+    private var opened: androidx.compose.foundation.gestures.AnchoredDraggableState<NexaFastListSwipePosition>? = null
+
+    fun open(row: androidx.compose.foundation.gestures.AnchoredDraggableState<NexaFastListSwipePosition>) {
+        closeOther(row)
+        opened = row
+    }
+
+    fun closeOther(row: androidx.compose.foundation.gestures.AnchoredDraggableState<NexaFastListSwipePosition>) {
+        val previous = opened ?: return
+        if (previous === row) return
+        opened = null
+        scope.launch { previous.animateTo(NexaFastListSwipePosition.Closed) }
+    }
+
+    fun forget(row: androidx.compose.foundation.gestures.AnchoredDraggableState<NexaFastListSwipePosition>) {
+        if (opened === row) opened = null
+    }
+}
+
+private val LocalNexaFastListOpenSwipe =
+    androidx.compose.runtime.staticCompositionLocalOf<NexaFastListOpenSwipe?> { null }
+
+@androidx.compose.runtime.Composable
+internal fun NexaFastListSwipeGroup(content: @androidx.compose.runtime.Composable () -> Unit) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val group = androidx.compose.runtime.remember(scope) { NexaFastListOpenSwipe(scope) }
+    androidx.compose.runtime.CompositionLocalProvider(LocalNexaFastListOpenSwipe provides group, content = content)
+}
+
+@androidx.compose.runtime.Composable
+internal fun NexaFastListSwipePrimitive(
+    resetKey: Any?,
+    edge: NexaFastListSwipeEdge,
+    allowsFullSwipe: Boolean,
+    onFullSwipe: (() -> Unit)? = null,
+    backgroundContent: @androidx.compose.runtime.Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
+    content: @androidx.compose.runtime.Composable () -> Unit,
+) {
+    val state = androidx.compose.runtime.remember(resetKey, edge) {
+        androidx.compose.foundation.gestures.AnchoredDraggableState(NexaFastListSwipePosition.Closed)
+    }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val latestOnFullSwipe = androidx.compose.runtime.rememberUpdatedState(onFullSwipe)
+    val direction = if (edge == NexaFastListSwipeEdge.Leading) 1 else -1
+    val widths = androidx.compose.runtime.remember { IntArray(2) }
+    fun updateAnchors() {
+        val rowWidth = widths[0]
+        val actionWidth = widths[1].coerceAtMost(rowWidth)
+        state.updateAnchors(
+            androidx.compose.foundation.gestures.DraggableAnchors {
+                NexaFastListSwipePosition.Closed at 0f
+                if (actionWidth > 0) {
+                    NexaFastListSwipePosition.Open at (direction * actionWidth).toFloat()
+                    if (allowsFullSwipe && rowWidth > actionWidth) {
+                        NexaFastListSwipePosition.FullSwipe at (direction * rowWidth).toFloat()
+                    }
+                }
+            },
+        )
+    }
+
+    val closeSwipe: () -> Unit = androidx.compose.runtime.remember(state, scope) {
+        {
+            scope.launch { state.animateTo(NexaFastListSwipePosition.Closed) }
+            Unit
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(state, allowsFullSwipe) {
+        updateAnchors()
+        if (allowsFullSwipe) {
+            androidx.compose.runtime.snapshotFlow { state.settledValue }.collect { position ->
+                if (position == NexaFastListSwipePosition.FullSwipe) {
+                    state.snapTo(NexaFastListSwipePosition.Closed)
+                    latestOnFullSwipe.value?.invoke()
+                }
+            }
+        }
+    }
+
+    val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
+    val physicalDirection = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Ltr) direction else -direction
+    val pagerLock = LocalNexaFastListSwipePagerLock.current
+    val openSwipe = LocalNexaFastListOpenSwipe.current
+    val swipeGesture = if (pagerLock == null && openSwipe == null) androidx.compose.ui.Modifier else {
+        androidx.compose.ui.Modifier.pointerInput(pagerLock, openSwipe, state, physicalDirection) {
+            awaitEachGesture {
+                val down = awaitFirstDown(
+                    requireUnconsumed = false,
+                    pass = androidx.compose.ui.input.pointer.PointerEventPass.Initial,
+                )
+                openSwipe?.closeOther(state)
+                if (pagerLock == null) return@awaitEachGesture
+                var locked = false
+                try {
+                    while (true) {
+                        val change = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            .changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val movement = change.position - down.position
+                        if (!locked && abs(movement.x) > viewConfiguration.touchSlop && abs(movement.x) > abs(movement.y)) {
+                            val opening = movement.x * physicalDirection > 0
+                            val open = state.settledValue != NexaFastListSwipePosition.Closed
+                            if (opening || open) {
+                                pagerLock.value = true
+                                locked = true
+                            }
+                        }
+                    }
+                } finally {
+                    if (locked) pagerLock.value = false
+                }
+            }
+        }
+    }
+
+    val isOpen = state.settledValue == NexaFastListSwipePosition.Open
+    if (isOpen && openSwipe != null) {
+        androidx.compose.runtime.DisposableEffect(openSwipe, state) {
+            openSwipe.open(state)
+            onDispose { openSwipe.forget(state) }
+        }
+    }
+    androidx.compose.foundation.layout.Box(
+        modifier = androidx.compose.ui.Modifier
+            .fillMaxWidth()
+            .clipToBounds()
+            .onSizeChanged { size ->
+                widths[0] = size.width
+                updateAnchors()
+            }
+            .then(swipeGesture)
+            .anchoredDraggable(state, androidx.compose.foundation.gestures.Orientation.Horizontal)
+            .semantics {
+                val action = if (isOpen) {
+                    androidx.compose.ui.semantics.CustomAccessibilityAction("Close row actions") {
+                        closeSwipe()
+                        true
+                    }
+                } else {
+                    androidx.compose.ui.semantics.CustomAccessibilityAction("Show row actions") {
+                        scope.launch { state.animateTo(NexaFastListSwipePosition.Open) }
+                        true
+                    }
+                }
+                customActions = listOf(action)
+            },
+    ) {
+        androidx.compose.ui.layout.Layout(
+            modifier = androidx.compose.ui.Modifier.matchParentSize().drawWithContent {
+                val reveal = abs(state.offset.takeIf(Float::isFinite) ?: 0f)
+                if (reveal > 0f) {
+                    if (physicalDirection > 0) {
+                        clipRect(right = reveal) { this@drawWithContent.drawContent() }
+                    } else {
+                        clipRect(left = size.width - reveal) { this@drawWithContent.drawContent() }
+                    }
+                }
+            },
+            content = {
+                androidx.compose.runtime.CompositionLocalProvider(LocalNexaFastListSwipeClose provides closeSwipe) {
+                    androidx.compose.foundation.layout.Row(
+                        modifier = androidx.compose.ui.Modifier.onSizeChanged { size ->
+                            widths[1] = size.width
+                            updateAnchors()
+                        }.then(
+                            if (isOpen) androidx.compose.ui.Modifier else androidx.compose.ui.Modifier.clearAndSetSemantics { },
+                        ),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        content = backgroundContent,
+                    )
+                }
+            },
+        ) { measurables, constraints ->
+            val actions = measurables.single().measure(constraints.copy(minWidth = 0, minHeight = 0))
+            val x = if (edge == NexaFastListSwipeEdge.Leading) 0 else constraints.maxWidth - actions.width
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                // Unplaced actions cannot receive touches through a closed row.
+                if (state.offset.isFinite() && state.offset != 0f) {
+                    actions.placeRelative(x, (constraints.maxHeight - actions.height) / 2)
+                }
+            }
+        }
+        androidx.compose.foundation.layout.Box(
+            modifier = androidx.compose.ui.Modifier.fillMaxWidth().offset {
+                val offset = state.offset.takeIf(Float::isFinite) ?: 0f
+                androidx.compose.ui.unit.IntOffset(offset.roundToInt(), 0)
+            },
+        ) {
+            content()
+        }
+    }
+}
+"##;
 
 fn fast_list_swipe_primitive_body() -> &'static str {
     NEXA_FAST_LIST_SWIPE_PRIMITIVE_SOURCE
@@ -6987,25 +7674,7 @@ mod tests {
         assert!(!form.contains("nexaSafeAreaScrollViewportModifier"));
         assert!(primitives.contains("endInset = androidx.compose.ui.unit.Dp(20.toFloat())"));
         assert!(primitives.contains("0xFF404042"));
-
-        let dev_renderer = include_str!("../../../../runtime/android/NexaDevRenderer.kt");
-        let dev_insets_dispatch = dev_renderer
-            .split("NexaDevNodeTag.VIEW_INSETS -> {")
-            .nth(1)
-            .and_then(|source| source.split("NexaDevNodeTag.SAFE_AREA_INSET -> {").next())
-            .unwrap_or_default();
-        let dev_form = dev_renderer
-            .split("NexaDevNodeTag.FORM -> {")
-            .nth(1)
-            .and_then(|source| source.split("NexaDevNodeTag.FORM_SECTION -> {").next())
-            .unwrap_or_default();
-        assert!(dev_insets_dispatch.contains("if (child.has(NexaDevNodeKind.FORM))"));
-        assert!(dev_insets_dispatch.contains("formContentPadding = PaddingValues("));
-        assert!(dev_insets_dispatch.contains("modifier = outerModifier"));
-        assert!(dev_form.contains("modifier = modifier"));
-        assert!(dev_form.contains("contentPadding = formContentPadding ?: PaddingValues(0.dp)"));
     }
-
     #[test]
     fn safe_area_snapshot_is_centralized_and_consumed_consistently() {
         let primitives = shared_component_primitives();
@@ -7055,9 +7724,6 @@ mod tests {
         assert!(inset.contains("val occupied = safe + attachmentSize"));
         assert!(!inset.contains("spacing"));
         assert!(inset.contains("if (accommodatesEndpoint) occupied else 0.dp"));
-
-        let dev_runtime = include_str!("../../../../runtime/android/NexaDevRuntime.kt");
-        assert!(dev_runtime.contains("NexaSafeAreaProvider {"));
     }
 
     #[test]

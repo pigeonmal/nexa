@@ -97,34 +97,6 @@ fn canvas_lowers_to_native_draw_commands_on_both_targets() {
     assert!(kotlin.contains("withTransform({"));
     assert!(kotlin.contains(".background(Color(0xFFF8FAFC))"));
 
-    let ios_runtime = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    let ios_canvas = ios_runtime
-        .split_once("private func canvasCase(fields:")
-        .expect("iOS DevRuntime Canvas renderer")
-        .1
-        .split_once("private func renderShape(")
-        .expect("end of iOS DevRuntime Canvas renderer")
-        .0;
-    assert!(
-        ios_canvas.find("Path(ellipseIn:").unwrap()
-            < ios_canvas.find("Canvas { context, size in").unwrap()
-    );
-    assert!(ios_canvas.contains("optionalNumber(values, \"stroke_width\") ?? 1"));
-
-    let android_runtime = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    let android_canvas = android_runtime
-        .split_once("private fun NexaDevRenderCanvasNode(")
-        .expect("Android DevRuntime Canvas renderer")
-        .1
-        .split_once("private fun nexaDevApplyViewStyleModifier(")
-        .expect("end of Android DevRuntime Canvas renderer")
-        .0;
-    assert!(android_canvas.contains("remember(pathCommands)"));
-    assert!(
-        android_canvas.find("Path().apply").unwrap()
-            < android_canvas.find("foundation.Canvas(").unwrap()
-    );
-
     let dev_modules = compile_dev_runtime_file_with_warnings_for_targets_and_plugin_roots(
         &entry,
         &[Target::Swift, Target::Kotlin],

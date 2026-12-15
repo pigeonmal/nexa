@@ -202,7 +202,7 @@ app CleanCachedEquivalence {{
 
     assert!(revisions.len() >= 50, "Must test at least 50 revisions");
 
-    let mut installed = [None, None];
+    let mut installed: [Option<(nexa_compiler::PortableCompilation, u64)>; 2] = [None, None];
     for (idx, source) in revisions.iter().enumerate() {
         fs::write(&entry, source).expect("write edited source");
         warm_compiler.mark_source_changed(&entry);
@@ -238,33 +238,85 @@ app CleanCachedEquivalence {{
                 difference.unwrap_or_default(),
             );
 
-            let revision = format!("revision-{idx}");
-            let next = nexa_dev_ir::lower(&warm.module, &revision);
-            let snapshot = nexa_dev_ir::lower(&aot.module, &revision);
-            let expected = normalize_module_ir(&snapshot.module);
-            let (current, retained_program) = if let Some((previous, mut current)) = retained.take()
-            {
-                let delta =
-                    nexa_dev_ir::diff(&previous, &next).expect("new revision produces a delta");
-                assert_eq!(
-                    delta.identities.as_deref().unwrap_or(&previous.identities),
-                    snapshot.identities.as_ref(),
-                    "identities diverged from snapshot on {target:?} after edit {}",
-                    idx + 1,
-                );
-                nexa_dev_ir::apply_delta(&mut current, &delta).expect("apply incremental update");
-                (normalize_module_ir(&current.module), current)
-            } else {
-                (normalize_module_ir(&next.module), next.clone())
+            // Portable equivalence: the warm incremental compilation and
+            // the clean compilation either lower to identical portable
+            // programs (and applying the typed delta between successive
+            // retained baselines reproduces each new program exactly) or
+            // are both rejected with the identical portable error.
+            let warm_result = nexa_compiler::lower_portable_with_declarations(&warm.module);
+            let cold_result = nexa_compiler::lower_portable_with_declarations(&aot.module);
+            let warm_portable = match (warm_result, cold_result) {
+                (Ok(warm_portable), Ok(cold_portable)) => {
+                    assert_eq!(
+                        warm_portable.program,
+                        cold_portable.program,
+                        "portable program diverged between warm and clean compiles on {target:?} after edit {}",
+                        idx + 1,
+                    );
+                    assert_eq!(
+                        warm_portable.declarations,
+                        cold_portable.declarations,
+                        "portable declarations diverged between warm and clean compiles on {target:?} after edit {}",
+                        idx + 1,
+                    );
+                    warm_portable
+                }
+                (Err(warm_error), Err(cold_error)) => {
+                    assert_eq!(
+                        warm_error.to_string(),
+                        cold_error.to_string(),
+                        "portable rejection diverged between warm and clean compiles on {target:?} after edit {}",
+                        idx + 1,
+                    );
+                    // Neither compilation produced a portable program at
+                    // this revision; keep the last retained baseline.
+                    continue;
+                }
+                (Ok(_), Err(error)) => panic!(
+                    "clean portable lowering failed at edit {} while warm succeeded: {error}",
+                    idx + 1
+                ),
+                (Err(error), Ok(_)) => panic!(
+                    "warm portable lowering failed at edit {} while clean succeeded: {error}",
+                    idx + 1
+                ),
             };
-            let difference = first_difference(&current, &expected, "");
-            assert!(
-                difference.is_none(),
-                "Applied delta diverged from clean snapshot on {target:?} after edit {}: {}",
-                idx + 1,
-                difference.unwrap_or_default(),
-            );
-            *retained = Some((next, retained_program));
+
+            let stored = if let Some((previous, previous_revision)) = retained.take() {
+                match nexa_program::ProgramDelta::between(
+                    &previous.program,
+                    &warm_portable.program,
+                    previous_revision,
+                    &previous.declarations,
+                    &warm_portable.declarations,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("portable delta failed at edit {}: {error:?}", idx + 1)
+                }) {
+                    Some(delta) => {
+                        let next_revision = delta.next_revision;
+                        let candidate = delta
+                            .apply_to(&previous.program, previous_revision, &previous.declarations)
+                            .unwrap_or_else(|error| {
+                                panic!(
+                                    "applying portable delta failed at edit {}: {error:?}",
+                                    idx + 1
+                                )
+                            });
+                        assert_eq!(
+                            candidate.program,
+                            warm_portable.program,
+                            "applied portable delta diverged from clean snapshot on {target:?} after edit {}",
+                            idx + 1,
+                        );
+                        (warm_portable.clone(), next_revision)
+                    }
+                    None => (warm_portable.clone(), previous_revision),
+                }
+            } else {
+                (warm_portable.clone(), 0)
+            };
+            *retained = Some(stored);
         }
     }
 }

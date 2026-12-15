@@ -11,7 +11,7 @@
 //! dynamically from `nexa_syntax::catalog::COMPONENTS`, currently 65) is
 //! compiled through both entry points for both targets using its catalog
 //! parse probe. Accepted probes must additionally generate non-empty
-//! Swift and Kotlin AOT output, lower through `nexa_dev_ir`, and either
+//! Swift and Kotlin AOT output, lower through the typed module IR, and either
 //! lower to portable `.nxb` or fail closed with a structured
 //! `PortableUnsupportedConstruct` (never a source-level divergence or a
 //! panic). Rejected probes must be rejected identically in both modes);
@@ -273,7 +273,7 @@ const CATALOG_PROBE_REJECTED_IN_BOTH_MODES: &[&str] = &["Icon", "NavigationLink"
 // pruning must agree across modes.
 
 #[test]
-fn every_catalog_probe_agrees_across_aot_dev_generation_dev_ir_and_portable() {
+fn every_catalog_probe_agrees_across_aot_dev_generation_module_ir_and_portable() {
     assert_eq!(
         COMPONENTS.len(),
         65,
@@ -330,8 +330,8 @@ fn every_catalog_probe_agrees_across_aot_dev_generation_dev_ir_and_portable() {
         }
 
         // Accepted in both modes and both targets: generate AOT output
-        // for both backends and lower to Dev IR; the Dev program must
-        // mention at least one IR owner kind of this catalog entry.
+        // for both backends; the module IR must mention at least one IR
+        // owner kind of this catalog entry.
         let (_project, entry_path) =
             project_with_plugin(&format!("{project_name}-gen"), entry.probe);
         let roots: HashMap<String, std::path::PathBuf> = HashMap::new();
@@ -372,8 +372,8 @@ fn every_catalog_probe_agrees_across_aot_dev_generation_dev_ir_and_portable() {
             .iter()
             .find(|owner| owner.name == entry.name)
             .expect("every catalog entry has an ownership row");
-        let dev_program = nexa_dev_ir::lower(&compilations[0].module, "track4-catalog-probe");
-        let dev_json = serde_json::to_string(&dev_program).expect("Dev IR serializes");
+        let module_json =
+            serde_json::to_string(&compilations[0].module).expect("module IR serializes");
         let mentions_owner = ownership.owners.iter().any(|owner| {
             let contract = component_contract(*owner);
             // Dev IR renders most kinds as nodes (wire/swift/kotlin
@@ -387,24 +387,21 @@ fn every_catalog_probe_agrees_across_aot_dev_generation_dev_ir_and_portable() {
                 }
                 snake.extend(ch.to_lowercase());
             }
-            // `Content` is a transparent threading node (empty contract
-            // arguments/slots/bindings): lowering expands it away and
-            // its child (the probe's `Text`) remains in the Dev body.
-            (*owner == NodeKind::Content && dev_json.contains("Text"))
-                || dev_json.contains(owner.wire_name())
-                || dev_json.contains(owner.swift_name())
-                || dev_json.contains(owner.kotlin_name())
-                || dev_json.contains(&snake)
+            (*owner == NodeKind::Content && module_json.contains("Text"))
+                || module_json.contains(owner.wire_name())
+                || module_json.contains(owner.swift_name())
+                || module_json.contains(owner.kotlin_name())
+                || module_json.contains(&snake)
                 || contract
                     .swift_primitive
-                    .is_some_and(|primitive| dev_json.contains(primitive))
+                    .is_some_and(|primitive| module_json.contains(primitive))
                 || contract
                     .kotlin_primitive
-                    .is_some_and(|primitive| dev_json.contains(primitive))
+                    .is_some_and(|primitive| module_json.contains(primitive))
         });
         assert!(
             mentions_owner,
-            "{} Dev IR lowering mentions none of its owner kinds {:?}",
+            "{} module IR mentions none of its owner kinds {:?}",
             entry.name, ownership.owners
         );
     }

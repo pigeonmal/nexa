@@ -5,11 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-nexa-dev-ir = { path = "../nexa-dev-ir" }
 nexa-dev-protocol = { path = "../nexa-dev-protocol" }
 nexa-program = { path = "../nexa-program" }
 tungstenite = "0.30"
 uuid = { version = "1", features = ["v4"] }
-
-[dev-dependencies]
-nexa-ir = { path = "../nexa-ir" }

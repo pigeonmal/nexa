@@ -44,7 +44,7 @@ fn imperative_float_animation_is_lowered_for_both_native_backends() {
 }
 
 #[test]
-fn tween_animation_is_preserved_in_aot_and_dev_ir() {
+fn tween_animation_is_preserved_in_aot_and_module_ir() {
     let module = nexa_compiler::compile(
         r#"app TimedProgress {
             state progress: Float64 = 0.2
@@ -70,18 +70,18 @@ fn tween_animation_is_preserved_in_aot_and_dev_ir() {
         "androidx.compose.animation.core.tween(durationMillis = 240, easing = androidx.compose.animation.core.LinearOutSlowInEasing)"
     ));
 
-    let dev_module = nexa_dev_ir::lower(&module, "timed-progress");
-    let json = serde_json::to_value(dev_module).expect("serialize Tween Dev IR");
+    let dev_module = &module;
+    let json = serde_json::to_value(dev_module).expect("serialize Tween module IR");
     assert_eq!(
-        json["module"]["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"]["duration"],
+        json["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"]["duration"],
         0.24
     );
     assert_eq!(
-        json["module"]["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"]["easing"],
+        json["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"]["easing"],
         "EaseOut"
     );
     assert_eq!(
-        json["module"]["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"]["delay"],
+        json["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"]["delay"],
         0.0
     );
 }
@@ -125,9 +125,9 @@ fn animated_layout_geometry_is_lowered_for_both_native_backends() {
     ));
     assert!(kotlin.contains("translationY = (((1.0 - nexa_progressAnimated.value.toDouble()) *"));
 
-    let dev_module = nexa_dev_ir::lower(&module, "animated-search-overlay");
-    let json = serde_json::to_value(dev_module).expect("serialize geometry Dev IR");
-    let style = &json["module"]["body"][1]["Layout"]["style"];
+    let dev_module = &module;
+    let json = serde_json::to_value(dev_module).expect("serialize geometry module IR");
+    let style = &json["body"][1]["Layout"]["style"];
     assert_eq!(
         style["corner_radius"]["Dynamic"]["Arithmetic"]["op"],
         "Multiply"
@@ -136,7 +136,7 @@ fn animated_layout_geometry_is_lowered_for_both_native_backends() {
 }
 
 #[test]
-fn delayed_cubic_bezier_animation_is_shared_by_aot_and_dev_ir() {
+fn delayed_cubic_bezier_animation_is_shared_by_aot_and_module_ir() {
     let module = nexa_compiler::compile(
         r#"app CustomMotion {
             state progress: Float64 = 0.0
@@ -165,10 +165,9 @@ fn delayed_cubic_bezier_animation_is_shared_by_aot_and_dev_ir() {
         "androidx.compose.animation.core.tween(durationMillis = 300, delayMillis = 80, easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0.2f, 1f))"
     ));
 
-    let dev_module = nexa_dev_ir::lower(&module, "custom-motion");
-    let json = serde_json::to_value(dev_module).expect("serialize custom motion Dev IR");
-    let animation =
-        &json["module"]["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"];
+    let dev_module = &module;
+    let json = serde_json::to_value(dev_module).expect("serialize custom motion module IR");
+    let animation = &json["body"][0]["Button"]["actions"][0]["WithAnimation"]["animation"]["Tween"];
     assert_eq!(animation["duration"], 0.3);
     assert_eq!(animation["delay"], 0.08);
     assert!((animation["easing"]["CubicBezier"]["x1"].as_f64().unwrap() - 0.2).abs() < 1e-6);
@@ -176,7 +175,7 @@ fn delayed_cubic_bezier_animation_is_shared_by_aot_and_dev_ir() {
 }
 
 #[test]
-fn conditional_transitions_accept_custom_timing_in_aot_and_dev_runtime() {
+fn conditional_transitions_accept_custom_timing_in_aot_and_module_ir() {
     let module = nexa_compiler::compile(
         r#"app AnimatedDetails {
             state visible: Bool = false
@@ -206,34 +205,16 @@ fn conditional_transitions_accept_custom_timing_in_aot_and_dev_runtime() {
         "slideInVertically(animationSpec = androidx.compose.animation.core.tween(durationMillis = 280, delayMillis = 40, easing = androidx.compose.animation.core.LinearOutSlowInEasing)) { height -> height } togetherWith slideOutVertically(animationSpec = androidx.compose.animation.core.tween(durationMillis = 280, delayMillis = 40, easing = androidx.compose.animation.core.LinearOutSlowInEasing)) { height -> height }"
     ));
 
-    let dev_module = nexa_dev_ir::lower(&module, "animated-details");
-    let json = serde_json::to_value(dev_module).expect("serialize transition animation Dev IR");
-    let animation = &json["module"]["body"][1]["If"]["transition_animation"]["Tween"];
+    let dev_module = &module;
+    let json = serde_json::to_value(dev_module).expect("serialize transition animation module IR");
+    let animation = &json["body"][1]["If"]["transition_animation"]["Tween"];
     assert_eq!(animation["duration"], 0.28);
     assert_eq!(animation["delay"], 0.04);
     assert_eq!(animation["easing"], "EaseOut");
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let swift_runtime = std::fs::read_to_string(root.join("runtime/ios/NexaDevRenderer.swift"))
-        .expect("read Swift DevRuntime renderer");
-    let kotlin_runtime = std::fs::read_to_string(root.join("runtime/android/NexaDevRenderer.kt"))
-        .expect("read Compose DevRuntime renderer");
-    assert!(
-        swift_runtime.contains("nexaDevAnimation(fields[\"transition_animation\"]) ?? .default")
-    );
-    assert!(
-        kotlin_runtime
-            .contains("nexaDevContentTransform(transition, floatAnimation, offsetAnimation)")
-    );
-    assert!(
-        kotlin_runtime
-            .contains("store.devAnimationSpec<androidx.compose.ui.unit.IntOffset>(rawAnimation)")
-    );
-    assert!(kotlin_runtime.contains("slideInVertically(animationSpec = spec)"));
 }
 
 #[test]
-fn segmented_control_selection_uses_native_motion_in_aot_and_dev_runtime() {
+fn segmented_control_selection_uses_native_motion_in_aot_and_module_ir() {
     let module = nexa_compiler::compile(
         r#"app AnimatedSegments {
             state choices: Array<String> = ["Day", "Week", "Month"]
@@ -272,20 +253,20 @@ fn segmented_control_selection_uses_native_motion_in_aot_and_dev_runtime() {
     ));
     assert!(kotlin.contains(".offset {"));
 
-    let dev_module = nexa_dev_ir::lower(&module, "animated-segments");
-    let json = serde_json::to_value(dev_module).expect("serialize segmented-control Dev IR");
+    let dev_module = &module;
+    let json = serde_json::to_value(dev_module).expect("serialize segmented-control module IR");
     assert_eq!(
-        json["module"]["body"][0]["SegmentedControl"]["animation"]["Tween"]["duration"],
+        json["body"][0]["SegmentedControl"]["animation"]["Tween"]["duration"],
         0.24
     );
     assert_eq!(
-        json["module"]["body"][0]["SegmentedControl"]["animation"]["Tween"]["easing"],
+        json["body"][0]["SegmentedControl"]["animation"]["Tween"]["easing"],
         "EaseOut"
     );
 }
 
 #[test]
-fn segmented_control_visual_parameters_survive_dev_ir_serialization() {
+fn segmented_control_visual_parameters_survive_module_ir_serialization() {
     let module = nexa_compiler::compile(
         r##"app StyledSegments {
             state selected: String = "Day"
@@ -309,9 +290,9 @@ fn segmented_control_visual_parameters_survive_dev_ir_serialization() {
         }"##,
     )
     .expect("style options should compile for hot reload");
-    let dev_module = nexa_dev_ir::lower(&module, "styled-segments");
-    let json = serde_json::to_value(dev_module).expect("serialize style options into Dev IR");
-    let node = &json["module"]["body"][0]["SegmentedControl"];
+    let dev_module = &module;
+    let json = serde_json::to_value(dev_module).expect("serialize style options into module IR");
+    let node = &json["body"][0]["SegmentedControl"];
     assert!(node["tint"]["Dynamic"].is_object());
     assert_eq!(node["background"]["Static"]["Static"]["red"], 233);
     assert_eq!(node["selected_text_color"]["Static"]["Static"]["red"], 23);
@@ -565,9 +546,9 @@ fn segmented_control_custom_curve_and_delay_survive_aot_and_dev_runtime_lowering
         "animation = androidx.compose.animation.core.tween(durationMillis = 320, delayMillis = 40, easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0.2f, 1f)"
     ));
 
-    let dev_module = nexa_dev_ir::lower(&module, "delayed-segments");
+    let dev_module = &module;
     let json = serde_json::to_value(dev_module).expect("serialize segmented-control animation");
-    let animation = &json["module"]["body"][0]["SegmentedControl"]["animation"]["Tween"];
+    let animation = &json["body"][0]["SegmentedControl"]["animation"]["Tween"];
     assert_eq!(animation["duration"], 0.32);
     assert_eq!(animation["delay"], 0.04);
     assert_eq!(animation["easing"]["CubicBezier"]["x1"], 0.2f32);
@@ -628,10 +609,10 @@ fn segmented_control_comment_is_attached_to_inline_choice_translations() {
     assert!(swift.contains("NexaLocale.localizedString("));
     assert!(swift.contains("comment: \"Date range options\""));
 
-    let dev_module = nexa_dev_ir::lower(&module, "localized-segments");
+    let dev_module = &module;
     let json =
-        serde_json::to_value(dev_module).expect("serialize localized segmented-control Dev IR");
-    let items = &json["module"]["body"][0]["SegmentedControl"]["items"]["Array"];
+        serde_json::to_value(dev_module).expect("serialize localized segmented-control module IR");
+    let items = &json["body"][0]["SegmentedControl"]["items"]["Array"];
     for (index, choice) in ["Day", "Week", "Month"].into_iter().enumerate() {
         assert_eq!(items[index]["LocalizedText"]["key"], choice);
         assert_eq!(

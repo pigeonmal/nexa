@@ -277,18 +277,3 @@ fn scroll_insets_reach_native_content_instead_of_outer_padding() {
         "{kotlin}"
     );
 }
-
-#[test]
-fn android_dev_runtime_native_fast_list_preserves_outer_modifier() {
-    let renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-
-    // ViewInsets passes component margin through this modifier. The platform
-    // list branch must keep it outside the scroll viewport just like the
-    // ordinary LazyColumn branch does.
-    assert!(
-        renderer.contains(
-            "modifier.then(scrollViewportModifier).then(NexaNativeListContainerModifier())"
-        )
-    );
-    assert!(!renderer.contains("scrollViewportModifier.then(NexaNativeListContainerModifier())"));
-}

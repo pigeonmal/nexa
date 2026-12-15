@@ -59,8 +59,7 @@ app DynamicLayoutGap {
         assert!(matches!(gaps[1], NumberExpression::Dynamic(_)));
         assert!(matches!(gaps[2], NumberExpression::Static(8.0)));
 
-        let dev = nexa_dev_ir::lower(module, "dynamic-layout-gap");
-        let encoded = serde_json::to_string(&dev).expect("serialize Dev IR");
+        let encoded = serde_json::to_string(module).expect("serialize module IR");
         assert!(encoded.contains("\"gap\":{\"Dynamic\":"), "{encoded}");
         assert!(encoded.contains("\"gap\":{\"Static\":8.0}"), "{encoded}");
     }

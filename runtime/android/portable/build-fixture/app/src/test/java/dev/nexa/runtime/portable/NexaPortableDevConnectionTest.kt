@@ -15,11 +15,11 @@ import org.junit.Test
 class NexaPortableDevConnectionTest {
     @Test
     fun helloNegotiatesOnlyTheFrozenPortableUpdateFormat() {
-        val hello = NexaPortableDevConnection.helloMessage("token\"value", 17, 99)
+        val hello = NexaPortableDevConnection.helloMessage("token\"value", 17)
 
         assertTrue(hello.startsWith("{\"type\":\"hello\",\"payload\":{"))
         assertTrue(hello.contains("\"protocol_version\":17"))
-        assertTrue(hello.contains("\"dev_ir_format_version\":99"))
+        assertFalse(hello.contains("dev_ir_format_version"))
         assertTrue(hello.contains("\"session_token\":\"token\\\"value\""))
         assertTrue(hello.contains("\"target\":\"android\""))
         assertTrue(hello.contains("\"update_formats\":[\"program_delta_v1\"]"))
@@ -29,63 +29,49 @@ class NexaPortableDevConnectionTest {
     @Test
     fun welcomeMustSelectProgramDeltaV1AndMatchVersions() {
         NexaPortableDevConnection.validateWelcome(
-            NexaPortableWelcome(17, 99, "program_delta_v1"),
+            NexaPortableWelcome(17, "program_delta_v1"),
             17,
-            99,
         )
 
         assertThrows(IllegalStateException::class.java) {
             NexaPortableDevConnection.validateWelcome(
-                NexaPortableWelcome(17, 99, "dev_ir"),
+                NexaPortableWelcome(17, "dev_ir"),
                 17,
-                99,
             )
         }
         assertThrows(IllegalStateException::class.java) {
             NexaPortableDevConnection.validateWelcome(
-                NexaPortableWelcome(16, 99, "program_delta_v1"),
+                NexaPortableWelcome(16, "program_delta_v1"),
                 17,
-                99,
-            )
-        }
-        assertThrows(IllegalStateException::class.java) {
-            NexaPortableDevConnection.validateWelcome(
-                NexaPortableWelcome(17, 98, "program_delta_v1"),
-                17,
-                99,
             )
         }
     }
 
     @Test
-    fun welcomeWithoutPortableSelectionYieldsExplicitDevIRFallback() {
+    fun welcomeWithoutPortableSelectionYieldsExplicitFallbackDiagnostic() {
         assertNull(
             NexaPortableDevConnection.fallbackReasonFor(
-                NexaPortableWelcome(17, 99, "program_delta_v1"),
+                NexaPortableWelcome(17, "program_delta_v1"),
                 17,
-                99,
             ),
         )
         val omitted = NexaPortableDevConnection.fallbackReasonFor(
-            NexaPortableWelcome(17, 99, ""),
+            NexaPortableWelcome(17, ""),
             17,
-            99,
         )
-        assertNotNull("an omitted update_format means the server selected Dev IR", omitted)
-        assertTrue(omitted!!.contains("dev_ir"))
-        val devIr = NexaPortableDevConnection.fallbackReasonFor(
-            NexaPortableWelcome(17, 99, "dev_ir"),
+        assertNotNull("an omitted update_format means the server selected no portable format", omitted)
+        assertTrue(omitted!!.contains("program_delta_v1"))
+        val nonPortable = NexaPortableDevConnection.fallbackReasonFor(
+            NexaPortableWelcome(17, "dev_ir"),
             17,
-            99,
         )
-        assertNotNull(devIr)
-        assertTrue(devIr!!.contains("program_delta_v1"))
+        assertNotNull(nonPortable)
+        assertTrue(nonPortable!!.contains("program_delta_v1"))
         assertNull(
             "a version mismatch stays a hard handshake error, not a fallback",
             NexaPortableDevConnection.fallbackReasonFor(
-                NexaPortableWelcome(16, 99, "dev_ir"),
+                NexaPortableWelcome(16, "dev_ir"),
                 17,
-                99,
             ),
         )
     }
@@ -98,7 +84,7 @@ class NexaPortableDevConnectionTest {
      * host, and must not ask the server for a fresh baseline.
      */
     @Test
-    fun rejectedBaselineWithNoSessionPublishesExplicitDevIRFallback() = runBlocking {
+    fun rejectedBaselineWithNoSessionPublishesExplicitFallbackDiagnostic() = runBlocking {
         val sent = mutableListOf<String>()
         val receiver = NexaPortableDevReceiver(
             baselineOpener = {
@@ -109,7 +95,6 @@ class NexaPortableDevConnectionTest {
         val connection = NexaPortableDevConnection(
             receiver,
             protocolVersion = 17,
-            devIrFormatVersion = 99,
             outboundTextForTesting = { sent.add(it) },
         )
 
@@ -121,8 +106,8 @@ class NexaPortableDevConnectionTest {
         )
         assertNull("an unsupported baseline never mounts", receiver.session)
         val fallback = connection.fallbackReason
-        assertNotNull("baseline rejection must surface the Dev IR fallback, not a silent downgrade", fallback)
-        assertTrue(fallback!!.contains("Dev IR runtime"))
+        assertNotNull("baseline rejection must surface the fallback diagnostic, not a silent downgrade", fallback)
+        assertTrue(fallback!!.contains("rejected this program"))
         assertTrue(
             "no portable retry is requested once the host falls back",
             sent.none { it.contains("request_full_module") },

@@ -8,7 +8,6 @@ members = [
     "crates/nexa-compiler",
     "crates/nexa-diagnostics",
     "crates/nexa-dev-protocol",
-    "crates/nexa-dev-ir",
     "crates/nexa-dev-server",
     "crates/nexa-ir",
     "crates/nexa-icon-font",

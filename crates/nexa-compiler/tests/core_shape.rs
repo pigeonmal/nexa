@@ -103,26 +103,6 @@ fn filled_shapes_lower_to_native_primitives_on_both_targets() {
     assert!(kotlin.contains("shape = NexaCenteredCircleShape"));
     assert!(kotlin.contains("internal object NexaCenteredCircleShape"));
     assert!(!kotlin.contains("NexaMeasuredShapePrimitive"));
-
-    let kotlin_dev = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(kotlin_dev.contains("encodedShape == \"Circle\" -> NexaCenteredCircleShape"));
-    assert!(kotlin_dev.contains(
-        "nexaDevNumberExpression(fields.opt(NexaDevShapeProperty.OFFSET_X), store, locals, scope)"
-    ));
-    assert!(kotlin_dev.contains("modifier.absoluteOffset("));
-
-    let swift_dev = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    let shape = swift_dev
-        .split_once("private func renderShape(_ fields:")
-        .expect("Swift shape renderer")
-        .1
-        .split_once("private func progressColor(")
-        .expect("end of Swift shape renderer")
-        .0;
-    assert!(shape.contains("if let animation {"));
-    assert!(shape.contains("nexaDevDoubleProperty(fields[NexaDevShapeProperty.offsetX], store: store, locals: locals, scope: scope)"));
-    assert!(shape.contains("framed.offset(x: offsetX, y: offsetY)"));
-    assert_eq!(shape.matches(".animation(animation, value:").count(), 1);
 }
 
 #[test]

@@ -1432,37 +1432,6 @@ mod tests {
     }
 
     #[test]
-    fn dev_runtime_preserves_fixed_height_with_the_same_top_alignment() {
-        let renderer = include_str!("../../../../../runtime/android/NexaDevRenderer.kt");
-        let layout = renderer
-            .split("private fun nexaDevApplyViewStyleModifier(")
-            .nth(1)
-            .and_then(|source| source.split("\n@Composable\n").next())
-            .expect("find DevRuntime view style modifier helper");
-        assert!(
-            renderer
-                .contains("nexaDevApplyViewStyleModifier(modifier, style, store, locals, scope)")
-        );
-
-        assert!(layout.contains(
-            ".wrapContentHeight(LocalNexaLayoutOverflowAlignment.current, unbounded = true)"
-        ));
-        assert!(layout.contains(".requiredHeight(it)"));
-        assert!(layout.contains("modifier = modifier.height(it)"));
-
-        let clip = layout
-            .find("if (!effects.isNull(\"clip_rounded\")) {")
-            .expect("apply rounded effect clipping in the layout path");
-        let animation = layout
-            .find("if (!style.isNull(\"animation\"))")
-            .expect("find layout animation application");
-        let transform = layout
-            .find("modifier = modifier.graphicsLayer(")
-            .expect("find layout transform application");
-        assert!(clip < animation && clip < transform);
-    }
-
-    #[test]
     fn spring_content_animation_uses_shared_physics() {
         let style = ViewStyle {
             animation: Some(nexa_ir::AnimationSpec::Spring {

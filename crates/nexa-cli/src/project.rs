@@ -7,21 +7,18 @@
 //! evolve without adding a runtime or coupling build files to the IR.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Instant,
 };
 
 use nexa_backend_kotlin::KotlinBackend;
 use nexa_backend_swift::SwiftBackend;
 use nexa_compiler::{CompileWarning, Target, WarningCode};
-use nexa_ir::{Module, TextFontStyle, system_icons::SHARED_ICONS};
+use nexa_ir::Module;
 
 use crate::{cache, config, config::ProjectConfig};
 
@@ -37,7 +34,6 @@ mod plugins;
 mod templates;
 pub mod writers;
 
-static NEXT_DEV_MODULE_REVISION: AtomicU64 = AtomicU64::new(1);
 const IOS_OTA_RUNTIME_MINIMUM_OS_VERSION: &str = "15.0";
 
 /// Which Rust runtime the generated host links. OTA hosts additionally compile
@@ -1013,23 +1009,18 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
     Ok(())
 }
 
-pub(crate) type DevTargetProgram = (
-    nexa_dev_protocol::TargetPlatform,
-    Arc<nexa_dev_ir::DevProgram>,
-);
+pub(crate) type DevTargetModule = (nexa_dev_protocol::TargetPlatform, Arc<Module>);
 
 #[derive(Default)]
 pub(crate) struct DevProjectCompiler {
     pub(crate) sources: nexa_compiler::IncrementalProjectCompiler,
     translations: Option<localization::DevTranslations>,
     catalog_sync: Option<dev_catalog::DevCatalogSync>,
-    previous_programs: HashMap<nexa_dev_protocol::TargetPlatform, Arc<nexa_dev_ir::DevProgram>>,
     pub(crate) pending_portable: HashMap<
         nexa_dev_protocol::TargetPlatform,
         Result<nexa_compiler::PortableCompilation, String>,
     >,
     pub(crate) active_portable: HashMap<nexa_dev_protocol::TargetPlatform, DevPortableProgram>,
-    icon_fonts: Option<BTreeMap<String, Vec<u8>>>,
 }
 
 pub(crate) struct DevPortableProgram {
@@ -1039,11 +1030,13 @@ pub(crate) struct DevPortableProgram {
 
 impl DevProjectCompiler {
     /// Install the initial portable baseline before a dev host is launched.
-    /// Unsupported programs remain available to the existing Dev IR host, but
-    /// cannot negotiate `program_delta_v1` until a later supported compile.
+    /// A program outside the portable subset publishes an
+    /// `UnsupportedPortableConstruct` diagnostic and installs no baseline;
+    /// there is no legacy module to fall back to.
     pub(crate) fn install_initial_portable_baselines(
         &mut self,
         server: &nexa_dev_server::DevServer,
+        entry: &Path,
     ) {
         let pending = std::mem::take(&mut self.pending_portable);
         for target in pending.keys() {
@@ -1070,16 +1063,17 @@ impl DevProjectCompiler {
                         eprintln!("Nexa {target:?} portable dev baseline unavailable: {error}")
                     }
                 },
-                Err(error) => eprintln!(
-                    "Nexa {target:?} portable dev baseline unavailable; this host will use Dev IR: {error}"
-                ),
+                Err(error) => {
+                    eprintln!("Nexa {target:?} portable dev baseline unavailable: {error}");
+                    let diagnostic = unsupported_portable_construct_diagnostic(entry, &error);
+                    let _ = server.publish_diagnostics(target, vec![diagnostic]);
+                }
             }
         }
     }
 
     pub(crate) fn invalidate_icon_assets(&mut self) {
         self.sources.invalidate_dev_icon_registry();
-        self.icon_fonts = None;
     }
 
     pub(crate) fn catalog_changed(&mut self, path: &Path) -> Result<bool, String> {
@@ -1094,7 +1088,7 @@ impl DevProjectCompiler {
     pub(crate) fn synchronize_dev_catalog(
         &mut self,
         root: &Path,
-        modules: Vec<DevTargetProgram>,
+        modules: Vec<DevTargetModule>,
     ) -> Result<(), String> {
         if self.catalog_sync.is_none() {
             self.catalog_sync = Some(dev_catalog::DevCatalogSync::start(root.to_owned())?);
@@ -1103,6 +1097,24 @@ impl DevProjectCompiler {
             sync.synchronize(modules);
         }
         Ok(())
+    }
+}
+
+/// Build the diagnostic published when portable lowering rejects a construct
+/// during a dev publish. The message always starts with
+/// `UnsupportedPortableConstruct` and carries the construct path and detail
+/// from the portable compiler error (whose display form is
+/// `{path}: unsupported {construct}: {reason}`).
+pub(crate) fn unsupported_portable_construct_diagnostic(
+    entry: &Path,
+    detail: &str,
+) -> nexa_dev_protocol::Diagnostic {
+    nexa_dev_protocol::Diagnostic {
+        severity: nexa_dev_protocol::Severity::Error,
+        file: entry.to_str().unwrap_or("<unknown>").to_owned(),
+        line: 1,
+        column: 1,
+        message: format!("UnsupportedPortableConstruct: {detail}"),
     }
 }
 
@@ -1166,14 +1178,17 @@ fn dev_portable_image_catalog(
     catalog
 }
 
-/// Compile the current project into the serializable representation consumed
-/// by Nexa's debug development server. Release generation never calls this.
+/// Compile the current project for Nexa's debug development server. Each
+/// compilation is lowered to the portable representation; a construct the
+/// portable subset rejects is carried in `pending_portable` as an error so
+/// the publish path can surface it as an `UnsupportedPortableConstruct`
+/// diagnostic. Release generation never calls this.
 pub(crate) fn compile_dev_modules_with_compiler(
     entry: &Path,
     platform: &str,
     plugin_roots: &HashMap<String, PathBuf>,
     compiler: &mut DevProjectCompiler,
-) -> Result<Vec<DevTargetProgram>, String> {
+) -> Result<Vec<DevTargetModule>, String> {
     let targets: &[Target] = match platform {
         "ios" => &[Target::Swift],
         "android" => &[Target::Kotlin],
@@ -1199,165 +1214,34 @@ pub(crate) fn compile_dev_modules_with_compiler(
         let translations = localization::Catalog::synchronize_entries(project_root, entries)?;
         compiler.translations = Some(translations.dev_translations());
     }
-    let dev_translations = compiler.translations.clone().unwrap_or_default();
     let localization_elapsed = localization_started.elapsed();
-    // Dev revisions guard patch application; stable state identity is carried
-    // separately. Do not content-hash source and plugin trees on every edit.
-    let generation = NEXT_DEV_MODULE_REVISION.fetch_add(1, Ordering::Relaxed);
-    let dev_ir_started = Instant::now();
-    let mut portable_updates = Vec::with_capacity(compilations.len());
-    let prepared = targets
-        .iter()
-        .copied()
-        .zip(compilations)
-        .map(|(target, compilation)| {
-            let platform = match target {
-                Target::Swift => nexa_dev_protocol::TargetPlatform::Ios,
-                Target::Kotlin => nexa_dev_protocol::TargetPlatform::Android,
-                Target::All => unreachable!("dev compiler targets are concrete"),
-            };
-            for warning in &compilation.warnings {
-                eprintln!("{warning}");
-            }
-            let dev_image_catalog = dev_portable_image_catalog(project_root, &compilation.module);
-            let portable = nexa_compiler::lower_portable_with_declarations_and_resources(
-                &compilation.module,
-                &dev_image_catalog,
-            )
-            .map_err(|error| error.to_string());
-            portable_updates.push((platform, portable));
-            let cache_target = match target {
-                Target::Swift => "dev-ios",
-                Target::Kotlin => "dev-android",
-                Target::All => unreachable!("dev compiler targets are concrete"),
-            };
-            let revision = format!("{cache_target}-{generation}");
-            let change_hint = compiler.sources.last_dev_change_hint(target).map(|hint| {
-                nexa_dev_ir::DevModuleChangeHint {
-                    unchanged_function_indices: hint.unchanged_function_indices,
-                    unchanged_screen_indices: hint.unchanged_screen_indices,
-                }
-            });
-            let previous = compiler.previous_programs.get(&platform).map(Arc::as_ref);
-            (platform, compilation, revision, change_hint, previous)
-        })
-        .collect::<Vec<_>>();
-    let result = if prepared.len() == 1 {
-        let (platform, compilation, revision, change_hint, previous) =
-            prepared.into_iter().next().ok_or("missing Dev IR target")?;
-        Ok(vec![lower_dev_compilation(
-            platform,
-            compilation,
-            revision,
-            dev_translations,
-            change_hint,
-            previous,
-        )])
-    } else {
-        std::thread::scope(|scope| {
-            let mut workers = Vec::with_capacity(prepared.len());
-            let mut first_error = None;
-            for (platform, compilation, revision, change_hint, previous) in prepared {
-                let translations = dev_translations.clone();
-                let worker_name = format!("nexa-dev-ir-{platform:?}");
-                let worker = std::thread::Builder::new()
-                    .name(worker_name.clone())
-                    .stack_size(16 * 1024 * 1024)
-                    .spawn_scoped(scope, move || {
-                        lower_dev_compilation(
-                            platform,
-                            compilation,
-                            revision,
-                            translations,
-                            change_hint,
-                            previous,
-                        )
-                    });
-                match worker {
-                    Ok(worker) => workers.push(worker),
-                    Err(error) => {
-                        first_error = Some(format!(
-                            "cannot start {worker_name} lowering worker: {error}"
-                        ));
-                        break;
-                    }
-                }
-            }
-            let mut modules = Vec::with_capacity(workers.len());
-            for worker in workers {
-                match worker.join() {
-                    Ok(module) => modules.push(module),
-                    Err(_) if first_error.is_none() => {
-                        first_error = Some("Nexa Dev IR lowering worker panicked".to_owned());
-                    }
-                    Err(_) => {}
-                }
-            }
-            match first_error {
-                Some(error) => Err(error),
-                None => Ok(modules),
-            }
-        })
-    };
-    let dev_ir_elapsed = dev_ir_started.elapsed();
+    let portable_started = Instant::now();
+    let mut modules = Vec::with_capacity(compilations.len());
+    for (target, compilation) in targets.iter().copied().zip(compilations) {
+        let platform = match target {
+            Target::Swift => nexa_dev_protocol::TargetPlatform::Ios,
+            Target::Kotlin => nexa_dev_protocol::TargetPlatform::Android,
+            Target::All => unreachable!("dev compiler targets are concrete"),
+        };
+        for warning in &compilation.warnings {
+            eprintln!("{warning}");
+        }
+        let dev_image_catalog = dev_portable_image_catalog(project_root, &compilation.module);
+        let portable = nexa_compiler::lower_portable_with_declarations_and_resources(
+            &compilation.module,
+            &dev_image_catalog,
+        )
+        .map_err(|error| error.to_string());
+        compiler.pending_portable.insert(platform, portable);
+        modules.push((platform, Arc::new(compilation.module)));
+    }
     println!(
-        "Nexa dev compile phases: compiler {} ms, localization {} ms, Dev IR {} ms",
+        "Nexa dev compile phases: compiler {} ms, localization {} ms, portable {} ms",
         compile_elapsed.as_millis(),
         localization_elapsed.as_millis(),
-        dev_ir_elapsed.as_millis(),
+        portable_started.elapsed().as_millis(),
     );
-    if compiler.icon_fonts.is_none() {
-        compiler.icon_fonts = Some(dev_icon_font_assets(project_root)?);
-    }
-    let modules = result?
-        .into_iter()
-        .map(|(target, mut module)| {
-            if let Some(icon_fonts) = &compiler.icon_fonts {
-                module.font_assets.clone_from(icon_fonts);
-            }
-            let module = Arc::new(module);
-            compiler
-                .previous_programs
-                .insert(target, Arc::clone(&module));
-            (target, module)
-        })
-        .collect();
-    compiler.pending_portable.extend(portable_updates);
     Ok(modules)
-}
-
-fn dev_icon_font_assets(project_root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let mut fonts = BTreeMap::new();
-    let generated_root = project_root.join(".nexa/build/icon-fonts");
-    let registry = nexa_icon_font::IconRegistry::load(project_root, &generated_root)?;
-    for icon_set in registry.sets.values() {
-        fonts.insert(
-            icon_set.font_family.clone(),
-            fs::read(&icon_set.font_path)
-                .map_err(|error| format!("{}: {error}", icon_set.font_path.display()))?,
-        );
-    }
-    Ok(fonts)
-}
-
-fn lower_dev_compilation(
-    platform: nexa_dev_protocol::TargetPlatform,
-    compilation: nexa_compiler::Compilation,
-    revision: String,
-    translations: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
-    change_hint: Option<nexa_dev_ir::DevModuleChangeHint>,
-    previous: Option<&nexa_dev_ir::DevProgram>,
-) -> (nexa_dev_protocol::TargetPlatform, nexa_dev_ir::DevProgram) {
-    (
-        platform,
-        nexa_dev_ir::lower_incremental(
-            compilation.module,
-            revision,
-            translations,
-            change_hint,
-            previous,
-        ),
-    )
 }
 
 fn source_manifest(root: &Path, app_name: &str, targets: &[&str]) -> Result<String, String> {
@@ -1484,61 +1368,6 @@ fn generate_ios(
     )
 }
 
-const IOS_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
-    (
-        "NexaDevValueCodec.swift",
-        include_str!("../../../runtime/ios/NexaDevValueCodec.swift"),
-    ),
-    (
-        "NexaDevSchema.swift",
-        include_str!("../../../runtime/ios/NexaDevSchema.swift"),
-    ),
-    (
-        "NexaDevProgramFrame.swift",
-        include_str!("../../../runtime/ios/NexaDevProgramFrame.swift"),
-    ),
-    (
-        "NexaDevProtocol.swift",
-        include_str!("../../../runtime/ios/NexaDevProtocol.swift"),
-    ),
-    (
-        "NexaDevProgram.swift",
-        include_str!("../../../runtime/ios/NexaDevProgram.swift"),
-    ),
-    (
-        "NexaDevState.swift",
-        include_str!("../../../runtime/ios/NexaDevState.swift"),
-    ),
-    (
-        "NexaDevClasses.swift",
-        include_str!("../../../runtime/ios/NexaDevClasses.swift"),
-    ),
-    (
-        "NexaDevActions.swift",
-        include_str!("../../../runtime/ios/NexaDevActions.swift"),
-    ),
-    (
-        "NexaDevNavigation.swift",
-        include_str!("../../../runtime/ios/NexaDevNavigation.swift"),
-    ),
-    (
-        "NexaDevNativeApis.swift",
-        include_str!("../../../runtime/ios/NexaDevNativeApis.swift"),
-    ),
-    (
-        "NexaDevOverlay.swift",
-        include_str!("../../../runtime/ios/NexaDevOverlay.swift"),
-    ),
-    (
-        "NexaDevRenderer.swift",
-        include_str!("../../../runtime/ios/NexaDevRenderer.swift"),
-    ),
-    (
-        "NexaDevRuntime.swift",
-        include_str!("../../../runtime/ios/NexaDevRuntime.swift"),
-    ),
-];
-
 /// Shared portable host adapters that link the Rust `NexaRuntimeFFI` static
 /// runtime without any update-store dependency. OTA and Dev hosts both stage
 /// these; the Dev host compiles the same Swift against the same framework.
@@ -1633,12 +1462,10 @@ fn ios_ota_runtime_files() -> impl Iterator<Item = (&'static str, &'static str)>
 }
 
 /// Portable Dev socket/receiver sources. Generated Dev hosts stage these
-/// alongside the shared portable runtime and mount the portable root by
-/// default: it negotiates `program_delta_v1`, mounts an NXPF baseline, and
-/// applies NXPD deltas. The Dev IR runtime is staged as the explicit
-/// fallback for programs the portable subset rejects (see
-/// `IOS_DEV_RUNTIME_FILES`); the portable root renders it with a visible
-/// fallback reason, never silently.
+/// alongside the shared portable runtime and mount the portable root: it
+/// negotiates `program_delta_v1`, mounts an NXPF baseline, and applies
+/// NXPD deltas. If negotiation fails or the program is outside the
+/// portable subset, the root renders only the fallback diagnostic.
 const IOS_PORTABLE_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaPortableDevBaselineSlot.swift",
@@ -1735,9 +1562,8 @@ const ANDROID_OTA_RUNTIME_FILES: &[(&str, &str)] = &[
 
 /// Portable Dev receiver/connection sources staged with the shared
 /// portable runtime in generated Dev hosts, whose root mounts the portable
-/// session by default. The Dev IR runtime files below are the explicit
-/// fallback (rendered with the fallback reason) for programs outside the
-/// portable subset.
+/// session. Programs outside the portable subset render only the fallback
+/// diagnostic.
 const ANDROID_PORTABLE_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     (
         "NexaPortableDevReceiver.kt",
@@ -1749,79 +1575,8 @@ const ANDROID_PORTABLE_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-const ANDROID_DEV_RUNTIME_TEST: &str =
-    include_str!("../../../runtime/android/tests/NexaDevPatchTest.kt");
-const ANDROID_DEV_NAVIGATION_TEST: &str =
-    include_str!("../../../runtime/android/tests/NexaDevNavigationTest.kt");
 const ANDROID_DEV_BOTTOM_SHEET_TEST: &str =
     include_str!("../../../runtime/android/tests/NexaBottomSheetTest.kt");
-
-const ANDROID_DEV_RUNTIME_FILES: &[(&str, &str)] = &[
-    (
-        "NexaDevValueCodec.kt",
-        include_str!("../../../runtime/android/NexaDevValueCodec.kt"),
-    ),
-    (
-        "NexaDevSchema.kt",
-        include_str!("../../../runtime/android/NexaDevSchema.kt"),
-    ),
-    (
-        "NexaDevProgramFrame.kt",
-        include_str!("../../../runtime/android/NexaDevProgramFrame.kt"),
-    ),
-    (
-        "NexaDevProtocol.kt",
-        include_str!("../../../runtime/android/NexaDevProtocol.kt"),
-    ),
-    (
-        "NexaDevPatch.kt",
-        include_str!("../../../runtime/android/NexaDevPatch.kt"),
-    ),
-    (
-        "NexaDevProgram.kt",
-        include_str!("../../../runtime/android/NexaDevProgram.kt"),
-    ),
-    (
-        "NexaDevState.kt",
-        include_str!("../../../runtime/android/NexaDevState.kt"),
-    ),
-    (
-        "NexaDevStateSlots.kt",
-        include_str!("../../../runtime/android/NexaDevStateSlots.kt"),
-    ),
-    (
-        "NexaDevActions.kt",
-        include_str!("../../../runtime/android/NexaDevActions.kt"),
-    ),
-    (
-        "NexaDevNavigation.kt",
-        include_str!("../../../runtime/android/NexaDevNavigation.kt"),
-    ),
-    (
-        "NexaDevNativeApis.kt",
-        include_str!("../../../runtime/android/NexaDevNativeApis.kt"),
-    ),
-    (
-        "NexaDevOverlay.kt",
-        include_str!("../../../runtime/android/NexaDevOverlay.kt"),
-    ),
-    (
-        "NexaDevRenderer.kt",
-        include_str!("../../../runtime/android/NexaDevRenderer.kt"),
-    ),
-    (
-        "NexaFastListReorder.kt",
-        include_str!("../../../runtime/android/NexaFastListReorder.kt"),
-    ),
-    (
-        "NexaFastListSwipe.kt",
-        include_str!("../../../runtime/android/NexaFastListSwipe.kt"),
-    ),
-    (
-        "NexaDevRuntime.kt",
-        include_str!("../../../runtime/android/NexaDevRuntime.kt"),
-    ),
-];
 
 fn validate_font_family_references(
     module: &Module,
@@ -1877,318 +1632,6 @@ fn validate_font_family_references(
     Err(format!(
         "cannot resolve custom font family {families}; add matching TTF/OTF files to `assets/fonts/` or map faces under `assets.fonts` in `nexa.config.nx`"
     ))
-}
-
-fn font_lookup_names(catalog: &nexa_codegen::FontCatalog) -> std::collections::BTreeSet<String> {
-    catalog
-        .faces()
-        .flat_map(|face| [face.family.clone(), face.postscript_name.clone()])
-        .collect()
-}
-
-fn dev_swift_font_face_cases(catalog: &nexa_codegen::FontCatalog) -> String {
-    let weights = [
-        ("Normal", nexa_ir::FontWeight::Normal),
-        ("Medium", nexa_ir::FontWeight::Medium),
-        ("Semibold", nexa_ir::FontWeight::Semibold),
-        ("Bold", nexa_ir::FontWeight::Bold),
-    ];
-    font_lookup_names(catalog)
-        .into_iter()
-        .flat_map(|name| {
-            let lower_name = name.to_ascii_lowercase();
-            weights.into_iter().filter_map(move |(label, weight)| {
-                catalog.resolve(&name, weight).map(|face| {
-                    format!(
-                        "        case (\"{}\", \"{label}\"): return \"{}\"",
-                        swift_escape(&lower_name),
-                        swift_escape(&face.postscript_name)
-                    )
-                })
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn dev_kotlin_font_family_cases(catalog: &nexa_codegen::FontCatalog) -> String {
-    let weights = [
-        ("Normal", nexa_ir::FontWeight::Normal),
-        ("Medium", nexa_ir::FontWeight::Medium),
-        ("SemiBold", nexa_ir::FontWeight::Semibold),
-        ("Bold", nexa_ir::FontWeight::Bold),
-    ];
-    font_lookup_names(catalog)
-        .into_iter()
-        .flat_map(|name| {
-            let lower_name = kotlin_escape(&name.to_ascii_lowercase());
-            weights.into_iter().filter_map(move |(label, weight)| {
-                catalog.resolve(&name, weight).map(|face| {
-                    format!(
-                        "            \"{lower_name}\" to FontWeight.{label} -> androidx.compose.ui.text.font.FontFamily(androidx.compose.ui.text.font.Font(R.font.{}, weight = FontWeight.{label}))",
-                        face.android_resource_name
-                    )
-                })
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-#[cfg(test)]
-fn dev_runtime_source(filename: &str, template: &str, package: &str, module: &Module) -> String {
-    dev_runtime_source_with_fonts(
-        filename,
-        template,
-        package,
-        module,
-        &nexa_codegen::FontCatalog::default(),
-    )
-}
-
-fn dev_runtime_source_with_fonts(
-    filename: &str,
-    template: &str,
-    package: &str,
-    _module: &Module,
-    font_catalog: &nexa_codegen::FontCatalog,
-) -> String {
-    let mut source =
-        nexa_dev_protocol::render_runtime_schema(template).replace("__NEXA_PACKAGE__", package);
-    match filename {
-        "NexaDevRenderer.swift" => {
-            source = source.replace(
-                "__NEXA_FONT_FACE_CASES__",
-                &dev_swift_font_face_cases(font_catalog),
-            );
-            let cases = SHARED_ICONS
-                .iter()
-                .map(|icon| format!("    case \"{}\": return \"{}\"", icon.name, icon.sf_symbol))
-                .collect::<Vec<_>>()
-                .join("\n");
-            source = source.replace("__NEXA_SHARED_ICON_SF_CASES__", &cases);
-        }
-        "NexaDevRenderer.kt" => {
-            source = source.replace(
-                "__NEXA_ANDROID_FONT_FAMILY_CASES__",
-                &dev_kotlin_font_family_cases(font_catalog),
-            );
-            let material_cases = SHARED_ICONS
-                .iter()
-                .map(|icon| {
-                    format!(
-                        "    \"{}\" -> Icons.{}.{}",
-                        icon.name, icon.material_namespace, icon.material_name
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let auto_mirrored_imports = SHARED_ICONS
-                .iter()
-                .filter(|icon| icon.material_namespace.starts_with("AutoMirrored."))
-                .map(|icon| {
-                    format!(
-                        "import androidx.compose.material.icons.{}.{}",
-                        icon.material_namespace.to_lowercase(),
-                        icon.material_name
-                    )
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join("\n");
-            source = source
-                .replace("__NEXA_SHARED_ICON_MATERIAL_CASES__", &material_cases)
-                .replace(
-                    "__NEXA_SHARED_ICON_AUTO_MIRRORED_IMPORTS__",
-                    &auto_mirrored_imports,
-                );
-        }
-        _ => {}
-    }
-    if matches!(filename, "NexaDevRenderer.swift" | "NexaDevRenderer.kt") {
-        use nexa_codegen::design_system as design;
-
-        let muted_red = (design::MUTED_TEXT_ARGB >> 16) & 0xFF;
-        let muted_green = (design::MUTED_TEXT_ARGB >> 8) & 0xFF;
-        let muted_blue = design::MUTED_TEXT_ARGB & 0xFF;
-        let swift_text_font_style_sizes = [
-            (TextFontStyle::LargeTitle, "LargeTitle"),
-            (TextFontStyle::Title, "Title"),
-            (TextFontStyle::Title2, "Title2"),
-            (TextFontStyle::Title3, "Title3"),
-            (TextFontStyle::Headline, "Headline"),
-            (TextFontStyle::Subheadline, "Subheadline"),
-            (TextFontStyle::Body, "Body"),
-            (TextFontStyle::Callout, "Callout"),
-            (TextFontStyle::Footnote, "Footnote"),
-            (TextFontStyle::Caption, "Caption"),
-            (TextFontStyle::Caption2, "Caption2"),
-        ]
-        .iter()
-        .map(|(style, name)| {
-            format!(
-                "    case \"{name}\": return CGFloat({})",
-                design::text_metrics(*style).size
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-        let replacements = [
-            (
-                "__NEXA_SWIFT_TEXT_FONT_STYLE_SIZE_CASES__",
-                swift_text_font_style_sizes,
-            ),
-            (
-                "__NEXA_DEFAULT_BODY_FONT_SIZE__",
-                design::DEFAULT_BODY_FONT_SIZE.to_string(),
-            ),
-            (
-                "__NEXA_DEFAULT_MATERIAL_ICON_SIZE__",
-                design::DEFAULT_MATERIAL_ICON_SIZE.to_string(),
-            ),
-            (
-                "__NEXA_MATERIAL_SEARCH_SIZE_SCALE__",
-                design::MATERIAL_SEARCH_SIZE_SCALE.to_string(),
-            ),
-            (
-                "__NEXA_DEFAULT_LINE_HEIGHT_MULTIPLIER__",
-                design::DEFAULT_LINE_HEIGHT_MULTIPLIER.to_string(),
-            ),
-            (
-                "__NEXA_DEFAULT_ACCENT_ARGB__",
-                format!("0x{:08X}", design::DEFAULT_ACCENT_ARGB),
-            ),
-            (
-                "__NEXA_SWIFT_DEFAULT_ACCENT_COLOR__",
-                design::SWIFT_DEFAULT_ACCENT_COLOR.to_owned(),
-            ),
-            (
-                "__NEXA_DARK_ACCENT_ARGB__",
-                format!("0x{:08X}", design::DARK_ACCENT_ARGB),
-            ),
-            (
-                "__NEXA_LIGHT_PRIMARY_CONTAINER_ARGB__",
-                format!("0x{:08X}", design::LIGHT_PRIMARY_CONTAINER_ARGB),
-            ),
-            (
-                "__NEXA_DARK_PRIMARY_CONTAINER_ARGB__",
-                format!("0x{:08X}", design::DARK_PRIMARY_CONTAINER_ARGB),
-            ),
-            (
-                "__NEXA_LIGHT_ON_PRIMARY_CONTAINER_ARGB__",
-                format!("0x{:08X}", design::LIGHT_ON_PRIMARY_CONTAINER_ARGB),
-            ),
-            (
-                "__NEXA_DARK_ON_PRIMARY_CONTAINER_ARGB__",
-                format!("0x{:08X}", design::DARK_ON_PRIMARY_CONTAINER_ARGB),
-            ),
-            (
-                "__NEXA_LIGHT_BACKGROUND_ARGB__",
-                format!("0x{:08X}", design::LIGHT_BACKGROUND_ARGB),
-            ),
-            (
-                "__NEXA_DARK_BACKGROUND_ARGB__",
-                format!("0x{:08X}", design::DARK_BACKGROUND_ARGB),
-            ),
-            (
-                "__NEXA_LIGHT_SURFACE_ARGB__",
-                format!("0x{:08X}", design::LIGHT_SURFACE_ARGB),
-            ),
-            (
-                "__NEXA_DARK_SURFACE_ARGB__",
-                format!("0x{:08X}", design::DARK_SURFACE_ARGB),
-            ),
-            (
-                "__NEXA_LIGHT_SURFACE_VARIANT_ARGB__",
-                format!("0x{:08X}", design::LIGHT_SURFACE_VARIANT_ARGB),
-            ),
-            (
-                "__NEXA_DARK_SURFACE_VARIANT_ARGB__",
-                format!("0x{:08X}", design::DARK_SURFACE_VARIANT_ARGB),
-            ),
-            (
-                "__NEXA_FORM_ROW_HORIZONTAL_INSET__",
-                design::FORM_ROW_HORIZONTAL_INSET.to_string(),
-            ),
-            (
-                "__NEXA_FORM_ROW_MIN_HEIGHT__",
-                design::FORM_ROW_MIN_HEIGHT.to_string(),
-            ),
-            (
-                "__NEXA_ANDROID_FORM_ROW_MIN_HEIGHT__",
-                design::ANDROID_FORM_ROW_MIN_HEIGHT.to_string(),
-            ),
-            (
-                "__NEXA_FORM_LARGE_TITLE_TOP_PADDING__",
-                design::FORM_LARGE_TITLE_TOP_PADDING.to_string(),
-            ),
-            (
-                "__NEXA_TITLE_BAR_HEIGHT__",
-                design::TITLE_BAR_METRICS.header_height.to_string(),
-            ),
-            (
-                "__NEXA_TITLE_BAR_COLLAPSE_DISTANCE__",
-                design::TITLE_BAR_METRICS.collapse_distance.to_string(),
-            ),
-            (
-                "__NEXA_TITLE_BAR_COLLAPSED_FONT_SIZE__",
-                design::TITLE_BAR_METRICS.collapsed_font_size.to_string(),
-            ),
-            (
-                "__NEXA_TITLE_BAR_EXPANDED_FONT_SIZE__",
-                design::TITLE_BAR_METRICS.expanded_font_size.to_string(),
-            ),
-            (
-                "__NEXA_TITLE_BAR_HORIZONTAL_INSET__",
-                design::TITLE_BAR_METRICS.horizontal_inset.to_string(),
-            ),
-            (
-                "__NEXA_FORM_SWITCH_OFF_TRACK_ARGB__",
-                format!("0x{:08X}", design::FORM_SWITCH_OFF_TRACK_ARGB),
-            ),
-            (
-                "__NEXA_LIGHT_OUTLINE_ARGB__",
-                format!("0x{:08X}", design::LIGHT_OUTLINE_ARGB),
-            ),
-            (
-                "__NEXA_DARK_OUTLINE_ARGB__",
-                format!("0x{:08X}", design::DARK_OUTLINE_ARGB),
-            ),
-            (
-                "__NEXA_LIGHT_ON_SURFACE_ARGB__",
-                format!("0x{:08X}", design::LIGHT_ON_SURFACE_ARGB),
-            ),
-            (
-                "__NEXA_DARK_ON_SURFACE_ARGB__",
-                format!("0x{:08X}", design::DARK_ON_SURFACE_ARGB),
-            ),
-            (
-                "__NEXA_MUTED_TEXT_ARGB__",
-                format!("0x{:08X}", design::MUTED_TEXT_ARGB),
-            ),
-            (
-                "__NEXA_DEFAULT_ERROR_ARGB__",
-                format!("0x{:08X}", design::DEFAULT_ERROR_ARGB),
-            ),
-            (
-                "__NEXA_MUTED_TEXT_RED__",
-                format!("{:.6}", f64::from(muted_red) / 255.0),
-            ),
-            (
-                "__NEXA_MUTED_TEXT_GREEN__",
-                format!("{:.6}", f64::from(muted_green) / 255.0),
-            ),
-            (
-                "__NEXA_MUTED_TEXT_BLUE__",
-                format!("{:.6}", f64::from(muted_blue) / 255.0),
-            ),
-        ];
-        for (placeholder, value) in replacements {
-            source = source.replace(placeholder, &value);
-        }
-    }
-    source
 }
 
 fn ota_swift_app_root_source(module: &Module, config: &ProjectConfig) -> String {
@@ -2351,12 +1794,8 @@ fn generated_unit_names(plan: &ProjectPlan, dev_runtime: bool) -> Vec<String> {
         .map(|unit| unit.name.clone())
         .collect();
     if dev_runtime {
-        for (filename, _) in IOS_DEV_RUNTIME_FILES {
-            names.push((*filename).to_owned());
-        }
-        // Dev hosts also package the shared portable runtime and its typed
-        // NXPF/NXPD receiver; selection still defaults to the Dev IR root.
-        // Update-store sources stay OTA-only.
+        // Dev hosts package the shared portable runtime and its typed
+        // NXPF/NXPD receiver. Update-store sources stay OTA-only.
         for (filename, _) in IOS_PORTABLE_RUNTIME_FILES
             .iter()
             .chain(IOS_PORTABLE_DEV_RUNTIME_FILES)
@@ -2370,7 +1809,6 @@ fn generated_unit_names(plan: &ProjectPlan, dev_runtime: bool) -> Vec<String> {
 /// Facts gathered by the filesystem work, which the Xcode project references.
 struct PreparedIos {
     source_units: Vec<nexa_codegen::SourceUnit>,
-    font_catalog: nexa_codegen::FontCatalog,
     privacy_manifest: Option<String>,
     supports_screen_orientation: bool,
     /// Whether the app bundle carries images, icons, or a splash screen.
@@ -2506,7 +1944,6 @@ fn prepare_ios(
     };
     Ok(PreparedIos {
         source_units,
-        font_catalog: generation.font_catalog.clone(),
         privacy_manifest,
         supports_screen_orientation,
         has_assets,
@@ -2545,9 +1982,10 @@ fn ios_plan(
     let dev_runtime = dev_session.is_some();
     let app_root = match dev_session {
         Some(dev_session) => format!(
-            "NexaPortableDevRuntimeRoot(serverURL: \"{}\", sessionToken: \"{}\", protocolVersion: NexaDevSchema.protocolVersion, devIRFormatVersion: NexaDevSchema.devIRFormatVersion)",
+            "NexaPortableDevRuntimeRoot(serverURL: \"{}\", sessionToken: \"{}\", protocolVersion: {})",
             swift_escape(&dev_session.server_url),
-            swift_escape(&dev_session.session_token)
+            swift_escape(&dev_session.session_token),
+            nexa_dev_protocol::PROTOCOL_VERSION
         ),
         None if ota_baseline.is_some() => "NexaOTAAppRoot()".to_owned(),
         None => format!("{screen}()"),
@@ -2780,23 +2218,10 @@ fn ios_plan(
         }
     }
     if dev_runtime {
-        for (filename, content) in IOS_DEV_RUNTIME_FILES {
-            plan = plan.with_file(
-                format!("{directory}/{filename}"),
-                dev_runtime_source_with_fonts(
-                    filename,
-                    content,
-                    "",
-                    module,
-                    &prepared.font_catalog,
-                ),
-            );
-        }
-        // Package the shared portable renderer/FFI adapters and the opt-in
-        // typed Dev receiver next to the Dev IR runtime. The generated app
-        // root still selects the Dev IR root until a host negotiates
-        // `program_delta_v1`. Update-store adapters are OTA-only; Dev hosts
-        // do not define `NEXA_ENABLE_OTA_STORE`.
+        // Package the shared portable renderer/FFI adapters and the typed
+        // Dev receiver. The generated app root mounts only the portable
+        // root. Update-store adapters are OTA-only; Dev hosts do not define
+        // `NEXA_ENABLE_OTA_STORE`.
         for (filename, content) in IOS_PORTABLE_RUNTIME_FILES
             .iter()
             .chain(IOS_PORTABLE_DEV_RUNTIME_FILES)
@@ -2804,16 +2229,13 @@ fn ios_plan(
             plan = plan.with_file(format!("{directory}/{filename}"), (*content).to_owned());
         }
         // A prior OTA generation may have staged the OTA app root and update
-        // store; Dev hosts keep the Dev IR root and must not leave a second
-        // entry point or OTA-only material behind.
+        // store; Dev hosts must not leave a second entry point or OTA-only
+        // material behind.
         plan = plan.with_removal(format!("{directory}/NexaOTAAppRoot.swift"));
         for (filename, _) in IOS_OTA_STORE_RUNTIME_FILES {
             plan = plan.with_removal(format!("{directory}/{filename}"));
         }
     } else {
-        for (filename, _) in IOS_DEV_RUNTIME_FILES {
-            plan = plan.with_removal(format!("{directory}/{filename}"));
-        }
         for (filename, _) in IOS_PORTABLE_DEV_RUNTIME_FILES {
             plan = plan.with_removal(format!("{directory}/{filename}"));
         }
@@ -2971,13 +2393,6 @@ fn generate_android(
                 "internal object NexaCronetConfig {{\n    const val DISK_CACHE_SIZE_BYTES: Long = {}L * 1024L * 1024L\n}}\n",
                 generation.config.android_cronet_disk_cache_size_mb
             ),
-        });
-    }
-    if dev_session.is_some() {
-        let contracts = dev_plugin_contracts(plugins)?;
-        sources.units.push(nexa_codegen::SourceUnit {
-            name: "NexaDevPluginBridge.kt".to_owned(),
-            contents: nexa_codegen::plugin::render_dev_bridge_kotlin(&contracts)?,
         });
     }
     // The debug runtime contains a generic Navigation Compose host even when
@@ -3199,12 +2614,7 @@ fn generate_android(
             .collect::<Vec<_>>(),
     );
     writers::write_plan(root, &plan)?;
-    let mut keep = generated_names;
-    if dev_session.is_some() {
-        for (filename, _) in ANDROID_DEV_RUNTIME_FILES {
-            keep.push((*filename).to_owned());
-        }
-    }
+    let keep = generated_names;
     // The core runtime lives outside the app's source directory, so the unit
     // sweep never sees it. An app that stopped using generic plugin calls must
     // not keep compiling a value codec no app or plugin contract references.
@@ -3337,7 +2747,7 @@ fn android_plan(
     package_path: &str,
     source_units: &[nexa_codegen::SourceUnit],
     config: &ProjectConfig,
-    font_catalog: &nexa_codegen::FontCatalog,
+    _font_catalog: &nexa_codegen::FontCatalog,
     plugins: &[plugin_package::PluginPackage],
     dev_session: Option<&DevSessionConfig>,
     ota_runtime: bool,
@@ -3352,9 +2762,10 @@ fn android_plan(
     let portable_source_directory = "android/app/src/main/java/dev/nexa/runtime/portable";
     let compose_root = match dev_session {
         Some(dev_session) => format!(
-            "dev.nexa.runtime.portable.NexaPortableDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\", protocolVersion = NexaDevSchema.PROTOCOL_VERSION, devIrFormatVersion = NexaDevSchema.DEV_IR_FORMAT_VERSION, devIRFallback = {{ reason -> dev.nexa.runtime.portable.NexaPortableDevFallback(reason) {{ NexaDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\") }} }})",
+            "dev.nexa.runtime.portable.NexaPortableDevRuntimeRoot(serverURL = \"{url}\", sessionToken = \"{token}\", protocolVersion = {version})",
             url = kotlin_escape(&dev_session.server_url),
-            token = kotlin_escape(&dev_session.session_token)
+            token = kotlin_escape(&dev_session.session_token),
+            version = nexa_dev_protocol::PROTOCOL_VERSION
         ),
         None if ota_runtime => "dev.nexa.runtime.portable.NexaOTAAppRoot()".to_owned(),
         None => format!("{screen}()"),
@@ -3634,16 +3045,9 @@ fn android_plan(
         }
     }
     if dev_runtime {
-        for (filename, content) in ANDROID_DEV_RUNTIME_FILES {
-            plan = plan.with_file(
-                format!("{source_directory}/{filename}"),
-                dev_runtime_source_with_fonts(filename, content, package, module, font_catalog),
-            );
-        }
-        // Shared portable renderer/JNI adapters plus the opt-in typed Dev
-        // receiver. `NexaOTAAppRoot.kt` stays OTA-only; the Dev IR root is
-        // still the generated entry point until a host negotiates the typed
-        // transport.
+        // Shared portable renderer/JNI adapters plus the typed Dev
+        // receiver. `NexaOTAAppRoot.kt` stays OTA-only; the portable root
+        // is the generated entry point.
         for (filename, contents) in ANDROID_OTA_RUNTIME_FILES {
             if *filename == "NexaOTAAppRoot.kt" {
                 continue;
@@ -3660,52 +3064,17 @@ fn android_plan(
             );
         }
         plan = plan.with_file(
-            format!("android/app/src/test/java/{package_path}/NexaDevPatchTest.kt"),
-            dev_runtime_source_with_fonts(
-                "NexaDevPatchTest.kt",
-                ANDROID_DEV_RUNTIME_TEST,
-                package,
-                module,
-                font_catalog,
-            ),
-        );
-        plan = plan.with_file(
-            format!("android/app/src/test/java/{package_path}/NexaDevNavigationTest.kt"),
-            dev_runtime_source_with_fonts(
-                "NexaDevNavigationTest.kt",
-                ANDROID_DEV_NAVIGATION_TEST,
-                package,
-                module,
-                font_catalog,
-            ),
-        );
-        plan = plan.with_file(
             format!("android/app/src/test/java/{package_path}/NexaBottomSheetTest.kt"),
-            dev_runtime_source_with_fonts(
-                "NexaBottomSheetTest.kt",
-                ANDROID_DEV_BOTTOM_SHEET_TEST,
-                package,
-                module,
-                font_catalog,
-            ),
+            ANDROID_DEV_BOTTOM_SHEET_TEST.replace("__NEXA_PACKAGE__", package),
         );
         plan = plan.with_file(
             "android/app/src/debug/AndroidManifest.xml",
             "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"><uses-permission android:name=\"android.permission.INTERNET\"/><application android:usesCleartextTraffic=\"true\"/></manifest>\n",
         );
     } else {
-        for (filename, _) in ANDROID_DEV_RUNTIME_FILES {
-            plan = plan.with_removal(format!("{source_directory}/{filename}"));
-        }
         for (filename, _) in ANDROID_PORTABLE_DEV_RUNTIME_FILES {
             plan = plan.with_removal(format!("{portable_source_directory}/{filename}"));
         }
-        plan = plan.with_removal(format!(
-            "android/app/src/test/java/{package_path}/NexaDevPatchTest.kt"
-        ));
-        plan = plan.with_removal(format!(
-            "android/app/src/test/java/{package_path}/NexaDevNavigationTest.kt"
-        ));
         plan = plan.with_removal(format!(
             "android/app/src/test/java/{package_path}/NexaBottomSheetTest.kt"
         ));
@@ -3868,7 +3237,7 @@ fn ios_source_units(
     let plugin_requires_network = plugins
         .iter()
         .any(|plugin| plugin.artifacts.requires_network);
-    let (mut sources, project_features) = if dev_runtime {
+    let (sources, project_features) = if dev_runtime {
         SwiftBackend.generate_for_dev_units_with_font_catalog_and_project_features(
             module,
             font_catalog.clone(),
@@ -3893,13 +3262,6 @@ fn ios_source_units(
         SwiftBackend
             .generate_units_with_font_catalog_and_project_features(module, font_catalog.clone())
     };
-    if dev_runtime {
-        let contracts = dev_plugin_contracts(plugins)?;
-        sources.units.push(nexa_codegen::SourceUnit {
-            name: "NexaDevPluginBridge.swift".to_owned(),
-            contents: nexa_codegen::plugin::render_dev_bridge_swift(&contracts)?,
-        });
-    }
     if module.plugins.is_empty() && (!dev_runtime || plugins.is_empty()) {
         return Ok((sources.into_files(&[], ""), project_features));
     }
@@ -4034,18 +3396,6 @@ fn validate_android_widget_resources(
         }
     }
     Ok(())
-}
-
-fn dev_plugin_contracts(
-    plugins: &[plugin_package::PluginPackage],
-) -> Result<Vec<(String, nexa_plugin_idl::PluginIdl)>, String> {
-    plugins
-        .iter()
-        .map(|plugin| {
-            let contract = nexa_plugin_idl::parse_file(Path::new(&plugin.idl_path))?;
-            Ok((plugin.namespace.clone(), contract))
-        })
-        .collect()
 }
 
 fn plugin_packages_require_value_runtime(
@@ -4230,10 +3580,8 @@ mod tests {
     use nexa_testkit::TestProject;
 
     use super::{
-        KotlinBackend, ProjectPlan, SHARED_ICONS, SwiftBackend, dev_icon_font_assets,
-        dev_runtime_source, dev_runtime_source_with_fonts, generate_splash,
-        ios_runtime_build_environment, kotlin_network_plugin_bridge_source, plugin_package,
-        plugins, writers,
+        KotlinBackend, ProjectPlan, SwiftBackend, generate_splash, ios_runtime_build_environment,
+        kotlin_network_plugin_bridge_source, plugin_package, plugins, writers,
     };
 
     #[test]
@@ -4532,9 +3880,8 @@ mod tests {
         let android = output.join("android");
         let android_source = android.join("app/src/main/java/com/nexa/portabledev");
         let android_portable = android.join("app/src/main/java/dev/nexa/runtime/portable");
-        for (filename, _) in super::IOS_DEV_RUNTIME_FILES
+        for (filename, _) in super::IOS_PORTABLE_RUNTIME_FILES
             .iter()
-            .chain(super::IOS_PORTABLE_RUNTIME_FILES)
             .chain(super::IOS_PORTABLE_DEV_RUNTIME_FILES)
         {
             assert!(
@@ -4561,11 +3908,16 @@ mod tests {
             "Dev iOS host must not embed a TUF root"
         );
         assert!(!ios.join("NexaOTAAppRoot.swift").exists());
-        for (filename, _) in super::ANDROID_DEV_RUNTIME_FILES {
-            assert!(
-                android_source.join(filename).is_file(),
-                "Dev Android host stages {filename}"
-            );
+        // No legacy DevIR interpreter files are staged on either platform.
+        for dir in [&ios, &android_source] {
+            for entry in std::fs::read_dir(dir).expect("list dev host sources") {
+                let name = entry.expect("dev host source entry").file_name();
+                assert!(
+                    !name.to_string_lossy().starts_with("NexaDev"),
+                    "Dev host must not stage legacy file {}",
+                    name.to_string_lossy()
+                );
+            }
         }
         for (filename, _) in super::ANDROID_OTA_RUNTIME_FILES {
             // The OTA entry point is generated only for OTA hosts.
@@ -4624,18 +3976,19 @@ mod tests {
             "Dev Android host must not embed a TUF root"
         );
 
-        // The portable root is the default entry; it negotiates
-        // `program_delta_v1` and falls back to the Dev IR root explicitly.
-        assert!(
-            std::fs::read_to_string(ios.join("PortableDevApp.swift"))
-                .expect("generated iOS app entry")
-                .contains("NexaPortableDevRuntimeRoot")
-        );
-        assert!(
-            std::fs::read_to_string(android_source.join("MainActivity.kt"))
-                .expect("generated Android activity")
-                .contains("NexaPortableDevRuntimeRoot")
-        );
+        // The portable root is the only dev entry; it negotiates
+        // `program_delta_v1` and renders only a diagnostic on fallback.
+        let ios_entry = std::fs::read_to_string(ios.join("PortableDevApp.swift"))
+            .expect("generated iOS app entry");
+        assert!(ios_entry.contains("NexaPortableDevRuntimeRoot"));
+        assert!(!ios_entry.contains("NexaDevRuntimeRoot"));
+        assert!(!ios_entry.contains("devIRFormatVersion"));
+        let activity = std::fs::read_to_string(android_source.join("MainActivity.kt"))
+            .expect("generated Android activity");
+        assert!(activity.contains("NexaPortableDevRuntimeRoot"));
+        assert!(!activity.contains("NexaDevRuntimeRoot"));
+        assert!(!activity.contains("devIRFallback"));
+        assert!(!activity.contains("devIrFormatVersion"));
         let dev_ios_project =
             std::fs::read_to_string(output.join("ios/PortableDev.xcodeproj/project.pbxproj"))
                 .expect("generated Dev iOS project");
@@ -4888,35 +4241,6 @@ mod tests {
     }
 
     #[test]
-    fn native_dev_runtime_schemas_use_canonical_rust_versions() {
-        let module = nexa_compiler::compile(r##"app DevIrVersionProbe {  Text("Ready")  }"##)
-            .expect("compile the Dev IR version fixture");
-        let swift = dev_runtime_source(
-            "NexaDevSchema.swift",
-            include_str!("../../../runtime/ios/NexaDevSchema.swift"),
-            "",
-            &module,
-        );
-        let kotlin = dev_runtime_source(
-            "NexaDevSchema.kt",
-            include_str!("../../../runtime/android/NexaDevSchema.kt"),
-            "dev.nexa",
-            &module,
-        );
-        let version = nexa_dev_ir::DEV_IR_FORMAT_VERSION;
-        let protocol_version = nexa_dev_protocol::PROTOCOL_VERSION;
-
-        assert!(swift.contains(&format!("protocolVersion: Int = {protocol_version}")));
-        assert!(swift.contains(&format!("devIRFormatVersion: Int = {version}")));
-        assert!(kotlin.contains(&format!("PROTOCOL_VERSION: Int = {protocol_version}")));
-        assert!(kotlin.contains(&format!("DEV_IR_FORMAT_VERSION: Int = {version}")));
-        assert!(!swift.contains(nexa_dev_protocol::PROTOCOL_VERSION_TOKEN));
-        assert!(!kotlin.contains(nexa_dev_protocol::PROTOCOL_VERSION_TOKEN));
-        assert!(!swift.contains(nexa_dev_ir::DEV_IR_FORMAT_VERSION_TOKEN));
-        assert!(!kotlin.contains(nexa_dev_ir::DEV_IR_FORMAT_VERSION_TOKEN));
-    }
-
-    #[test]
     fn dev_android_projects_ship_runtime_logic_with_its_jvm_tests() {
         let mut config = super::config::ProjectConfig::from_defaults(&[], "PatchTests")
             .expect("resolve default project configuration");
@@ -4946,44 +4270,8 @@ mod tests {
         assert!(!release_gradle.contains("testImplementation(\"junit:junit"));
         assert!(!release_gradle.contains("unitTests.isReturnDefaultValues"));
 
-        let module = nexa_compiler::compile("app PatchTests {  Text(\"Ready\")  }")
-            .expect("compile the patch-test fixture");
-        let test_source = dev_runtime_source(
-            "NexaDevPatchTest.kt",
-            super::ANDROID_DEV_RUNTIME_TEST,
-            "dev.nexa.patchtests",
-            &module,
-        );
-        assert!(test_source.starts_with("package dev.nexa.patchtests"));
-        assert!(
-            test_source.contains("fun typedBodyReplacementBuildsCandidateWithoutMutatingBase()")
-        );
-        assert!(test_source.contains("fun mismatchedStableIdentityAndOrderingAreRejected()"));
-        assert!(
-            test_source.contains("fun typedScreenReplacementInvalidatesOnlyItsNamedScreenScope()")
-        );
-        assert!(test_source.contains("fun rootNavigationCommandsResolveToTheActiveNativeStack()"));
-        assert!(!test_source.contains("__NEXA_PACKAGE__"));
-
-        let navigation_test_source = dev_runtime_source(
-            "NexaDevNavigationTest.kt",
-            super::ANDROID_DEV_NAVIGATION_TEST,
-            "dev.nexa.patchtests",
-            &module,
-        );
-        assert!(navigation_test_source.starts_with("package dev.nexa.patchtests"));
-        assert!(navigation_test_source.contains(
-            "fun popToRouteMatchesScreenPayloadOnSharedNativeDestinationAndKeepsLatestMatch()"
-        ));
-        assert!(navigation_test_source.contains("fun missingPopTargetDoesNotMutateTheStack()"));
-        assert!(!navigation_test_source.contains("__NEXA_PACKAGE__"));
-
-        let bottom_sheet_test_source = dev_runtime_source(
-            "NexaBottomSheetTest.kt",
-            super::ANDROID_DEV_BOTTOM_SHEET_TEST,
-            "dev.nexa.patchtests",
-            &module,
-        );
+        let bottom_sheet_test_source =
+            super::ANDROID_DEV_BOTTOM_SHEET_TEST.replace("__NEXA_PACKAGE__", "dev.nexa.patchtests");
         assert!(bottom_sheet_test_source.starts_with("package dev.nexa.patchtests"));
         assert!(
             bottom_sheet_test_source.contains(
@@ -4995,56 +4283,6 @@ mod tests {
                 .contains("fun hiddenStateIsOnlyAllowedWhenDismissalIsEnabledOrPresentationEnds()")
         );
         assert!(!bottom_sheet_test_source.contains("__NEXA_PACKAGE__"));
-    }
-
-    #[test]
-    fn ios_dev_navigation_commands_resolve_the_root_sentinel_from_screen_context() {
-        let actions = include_str!("../../../runtime/ios/NexaDevActions.swift");
-
-        assert!(actions.contains("requested == \"app/root\""));
-        assert!(actions.contains("resolveCommandStackIdentity(push[\"navigator\"] as? String"));
-        assert!(
-            actions.contains("resolveCommandStackIdentity(popToRoute[\"navigator\"] as? String")
-        );
-    }
-
-    #[test]
-    fn dev_android_registers_shared_list_reordering_in_the_app_package() {
-        let module = nexa_compiler::compile("app ListProbe {  Text(\"Ready\")  }")
-            .expect("compile a host with no reorderable lists");
-        let (filename, source) = super::ANDROID_DEV_RUNTIME_FILES
-            .iter()
-            .find(|(name, _)| *name == "NexaFastListReorder.kt")
-            .expect("reorder support must be staged even when enabled later by hot reload");
-        let generated = dev_runtime_source(filename, source, "dev.nexa.listprobe", &module);
-        assert!(generated.starts_with("package dev.nexa.listprobe\n"));
-        assert!(generated.contains("internal fun NexaFastStaggeredGridReorderableItem("));
-        assert!(generated.contains("internal fun rememberNexaFastListReorderState("));
-
-        let renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-        assert!(
-            renderer.contains(
-                "stableRowKey(reorderState?.dataIndexForPosition(itemIndex) ?: itemIndex)"
-            )
-        );
-        assert!(renderer.contains("val rowLocals = listRowLocals(dataIndex)"));
-        assert!(renderer.contains("onMove = performMove,"));
-    }
-
-    #[test]
-    fn dev_android_registers_shared_list_swipe_actions_in_the_app_package() {
-        let module = nexa_compiler::compile("app ListProbe {  Text(\"Ready\")  }")
-            .expect("compile a host with no swipe actions");
-        let (filename, source) = super::ANDROID_DEV_RUNTIME_FILES
-            .iter()
-            .find(|(name, _)| *name == "NexaFastListSwipe.kt")
-            .expect("swipe support must be staged even when introduced by hot reload");
-        let generated = dev_runtime_source(filename, source, "dev.nexa.listprobe", &module);
-        assert!(generated.starts_with("package dev.nexa.listprobe\n"));
-        assert!(generated.contains("internal fun NexaFastListSwipePrimitive("));
-        assert!(generated.contains("viewConfiguration.touchSlop"));
-        assert!(generated.contains("latestOnFullSwipe.value?.invoke()"));
-        assert!(!generated.contains("__NEXA_PACKAGE__"));
     }
 
     #[test]
@@ -5175,310 +4413,6 @@ mod tests {
         .expect_err("API 23 cannot use the expressive menu artifact");
 
         assert!(error.contains("Material 3 Expressive menus require minSdk 24"));
-    }
-
-    #[test]
-    fn dev_runtime_ui_defaults_are_injected_from_the_shared_design_system() {
-        let module = nexa_compiler::compile(r##"app DesignSystemProbe {  Text("Parity")  }"##)
-            .expect("compile the runtime design-system fixture");
-        let swift = dev_runtime_source(
-            "NexaDevRenderer.swift",
-            include_str!("../../../runtime/ios/NexaDevRenderer.swift"),
-            "",
-            &module,
-        );
-        let kotlin = dev_runtime_source(
-            "NexaDevRenderer.kt",
-            include_str!("../../../runtime/android/NexaDevRenderer.kt"),
-            "dev.nexa",
-            &module,
-        );
-        let kotlin_runtime = include_str!("../../../runtime/android/NexaDevRuntime.kt");
-        let kotlin_overlay = include_str!("../../../runtime/android/NexaDevOverlay.kt");
-        let (kotlin_generated, _) = KotlinBackend.generate_for_dev_with_project_features(&module);
-
-        for (platform, source) in [("iOS", swift.as_str()), ("Android", kotlin.as_str())] {
-            assert!(
-                !source.contains("__NEXA_"),
-                "{platform} DevRuntime retained an unresolved design-system token"
-            );
-        }
-        assert!(
-            !kotlin_generated.contains("__NEXA_"),
-            "Android generated DevRuntime primitives retained an unresolved design-system token"
-        );
-        assert!(swift.contains("NexaTextPrimitive("));
-        assert!(swift.contains("nativeStyle = nativeStyle.withFont(resolvedFont)"));
-        assert!(swift.contains("case \"Body\": return CGFloat(17)"));
-        assert!(swift.contains("nativeStyle = nativeStyle.withLineHeight("));
-        assert!(swift.contains("private let nexaDevFormRowMinHeight: CGFloat = 56"));
-        assert!(swift.contains("minHeight: nexaDevFormRowMinHeight"));
-        assert!(swift.contains("NexaFormRowPrimitive("));
-        assert!(swift.contains("NexaButtonPrimitive("));
-        assert!(swift.contains("NexaPagePagerPrimitive("));
-        assert!(swift.contains("showIndicator: showIndicator"));
-        assert!(!swift.contains("nexaDevPageIndicator"));
-
-        assert!(kotlin.contains("private const val nexaDevDefaultBodyFontSize = 17"));
-        assert!(kotlin.contains(&format!(
-            "private const val nexaDevFormRowMinHeight = {}",
-            nexa_codegen::design_system::ANDROID_FORM_ROW_MIN_HEIGHT
-        )));
-        assert!(kotlin.contains("isDisclosureLabel = fields.optString("));
-        assert!(kotlin_generated.contains("LocalNexaNavigationFormRow provides true"));
-        assert!(kotlin_generated.contains(
-            "modifier = androidx.compose.ui.Modifier.size(androidx.compose.ui.unit.Dp(22f))"
-        ));
-        assert!(kotlin_generated.contains("onSurfaceVariant.copy(alpha = 0.5f)"));
-        assert!(kotlin.contains("NexaFormRowPrimitive("));
-        assert!(kotlin.contains("minHeight = nexaDevFormRowMinHeight.toFloat()"));
-        assert!(!kotlin.contains("nexaDevFormButtonRowMinHeight"));
-        assert!(!kotlin.contains("nexaDevFormMultilineRowMinHeight"));
-        assert!(kotlin.contains("private const val nexaDevDefaultMaterialIconSize = 24"));
-        assert!(kotlin.contains("NexaIconContent("));
-        assert!(kotlin.contains("symbolScale = 1.32f"));
-        assert!(
-            kotlin.contains("nexaDevNumberExpression(fields.opt(\"size\"), store, locals, scope)")
-        );
-        assert!(kotlin.contains("private const val nexaDevDefaultLineHeightMultiplier = 1.2f"));
-        assert!(kotlin.contains("NexaButtonPrimitive("));
-        assert!(kotlin.contains("NexaNavigationChrome("));
-        assert!(!kotlin.contains("LargeTopAppBar("));
-        assert!(!kotlin.contains("nexaDevButtonMinWidth"));
-        assert!(!kotlin.contains("outlinedTint"));
-        assert!(kotlin_generated.contains("Color(0xFF1C1C1E)"));
-        assert!(kotlin_generated.contains("Color(0xFFFFFFFF)"));
-        assert!(kotlin_generated.contains("Color(0xFF404042)"));
-        assert!(kotlin_generated.contains(&format!(
-            "start = androidx.compose.ui.unit.Dp({}.toFloat()),",
-            nexa_codegen::design_system::FORM_SECTION_HORIZONTAL_INSET
-        )));
-        assert!(kotlin_generated.contains("endInset = androidx.compose.ui.unit.Dp(20.toFloat())"));
-        assert!(!kotlin_generated.contains("LocalNexaNavigationContent"));
-        assert!(!kotlin_generated.contains("firstSection"));
-        assert!(kotlin_generated.contains("Color(0x493C3C43)"));
-        assert!(
-            kotlin_generated.contains("primary = androidx.compose.ui.graphics.Color(0xFF007AFF)")
-        );
-        assert!(kotlin.contains(
-            "lineHeight = nexaDevDefaultBodyFontSize.sp * nexaDevDefaultLineHeightMultiplier"
-        ));
-        assert!(kotlin.contains(
-            "contentAlignment = if (fillMaxSize || LocalNexaInToolbar.current) Alignment.Center else Alignment.TopStart"
-        ));
-        assert!(kotlin.contains("evalTabString(tab.opt(\"badge\"))?.takeIf(String::isNotEmpty)"));
-        assert!(!kotlin.contains("tab.optString(\"badge\")"));
-        assert!(kotlin.contains("NexaPagePagerPrimitive("));
-        assert!(!kotlin.contains("nexaDevPageIndicator"));
-        assert!(kotlin.contains("autoCorrectEnabled = fields.optBoolean(\"autocorrect\", true)"));
-        assert!(!kotlin.contains("autoCorrect = fields.optBoolean"));
-        assert!(kotlin_generated.contains("internal fun NexaStatusBarBackgroundPrimitive("));
-        assert!(
-            kotlin_runtime.contains(
-                "NexaDevStatusBarContent(rootStatusBar, isSystemInDarkTheme(), renderApp)"
-            )
-        );
-        assert!(!kotlin_overlay.contains("statusBarColor"));
-    }
-
-    #[test]
-    fn generated_dev_icon_mappings_cover_the_shared_catalog() {
-        let module = nexa_compiler::compile(
-            r##"app IconMap {  Icon(Icons.system.person, description: "Profile", size: 24, color: "#FFFFFF")  }"##,
-        )
-        .expect("compile icon mapping fixture");
-        let swift = dev_runtime_source(
-            "NexaDevRenderer.swift",
-            include_str!("../../../runtime/ios/NexaDevRenderer.swift"),
-            "",
-            &module,
-        );
-        let kotlin = dev_runtime_source(
-            "NexaDevRenderer.kt",
-            include_str!("../../../runtime/android/NexaDevRenderer.kt"),
-            "dev.nexa",
-            &module,
-        );
-        for icon in SHARED_ICONS {
-            assert!(
-                swift.contains(&format!(
-                    "case \"{}\": return \"{}\"",
-                    icon.name, icon.sf_symbol
-                )),
-                "iOS DevRuntime is missing shared icon {}",
-                icon.name
-            );
-            assert!(
-                kotlin.contains(&format!(
-                    "\"{}\" -> Icons.{}.{}",
-                    icon.name, icon.material_namespace, icon.material_name
-                )),
-                "Android DevRuntime is missing shared icon {}",
-                icon.name
-            );
-        }
-    }
-
-    #[test]
-    fn android_dev_runtime_uses_generated_static_font_mappings() {
-        let runtime = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-
-        assert!(runtime.contains("__NEXA_ANDROID_FONT_FAMILY_CASES__"));
-        assert!(!runtime.contains("getIdentifier("));
-        assert!(!runtime.contains("assets.open("));
-        for node_kind in [
-            "TEXT",
-            "SPACER",
-            "DIVIDER",
-            "ICON",
-            "SYSTEM_ICON",
-            "FONT_ICON",
-            "LINEAR_GRADIENT",
-        ] {
-            assert!(
-                runtime.contains(&format!("NexaDevNodeKind.{node_kind}")),
-                "Android DevRuntime is missing {node_kind} dispatch"
-            );
-        }
-    }
-
-    #[test]
-    fn dev_runtime_font_mappings_match_the_shared_font_catalog() {
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/component-parity");
-        let catalog = super::assets::load_font_catalog(&project, &[])
-            .expect("load actual fixture font metadata");
-        let icon_project = TestProject::new("nexa-dev-runtime-custom-icons");
-        let entry = icon_project.write_app(
-            r##"app FontRuntimeProbe {
-                Text("Regular fallback", fontFamily: "Gilroy", fontWeight: Medium)
-                Text("Exact face", fontFamily: "Gilroy", fontWeight: Semibold)
-                Text("Semibold fallback", fontFamily: "Gilroy", fontWeight: Bold)
-                Icon(Icons.Brand.heart, description: "Brand", size: 24, color: "#000000")
-             }"##,
-        );
-        let icon_path = icon_project.join("assets/icons/Brand/heart.svg");
-        std::fs::create_dir_all(icon_path.parent().expect("icon directory"))
-            .expect("create icon directory");
-        std::fs::write(
-            &icon_path,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 21 3 12a5 5 0 0 1 9-5 5 5 0 0 1 9 5z"/></svg>"##,
-        )
-        .expect("write SVG icon");
-        let module = nexa_compiler::compile_file(&entry).expect("compile custom icon fixture");
-        let swift = dev_runtime_source_with_fonts(
-            "NexaDevRenderer.swift",
-            include_str!("../../../runtime/ios/NexaDevRenderer.swift"),
-            "",
-            &module,
-            &catalog,
-        );
-        let kotlin = dev_runtime_source_with_fonts(
-            "NexaDevRenderer.kt",
-            include_str!("../../../runtime/android/NexaDevRenderer.kt"),
-            "dev.nexa",
-            &module,
-            &catalog,
-        );
-
-        assert!(swift.contains("case (\"gilroy\", \"Semibold\"): return \"Gilroy-Semibold\""));
-        assert!(swift.contains("case (\"gilroy\", \"Medium\"): return \"Gilroy-Regular\""));
-        assert!(swift.contains("case (\"gilroy\", \"Bold\"): return \"Gilroy-Semibold\""));
-        assert!(swift.contains(
-            "if !(style[\"font_family\"] is String), let weight = weight ?? semanticWeight"
-        ));
-        assert!(swift.contains("fontFamily: family"));
-        assert!(kotlin.contains("\"gilroy\" to FontWeight.SemiBold ->"));
-        assert!(kotlin.contains(
-            "\"gilroy\" to FontWeight.Medium -> androidx.compose.ui.text.font.FontFamily(androidx.compose.ui.text.font.Font(R.font.gilroy_regular, weight = FontWeight.Medium))"
-        ));
-        assert!(kotlin.contains(
-            "\"gilroy\" to FontWeight.Bold -> androidx.compose.ui.text.font.FontFamily(androidx.compose.ui.text.font.Font(R.font.gilroy_semibold, weight = FontWeight.Bold))"
-        ));
-        assert!(kotlin.contains("R.font.gilroy_semibold"));
-        assert!(kotlin.contains(
-            "val customFontFamily = style.nexaDevOptionalString(\"font_family\")?.takeIf(String::isNotBlank)"
-        ));
-        assert!(kotlin.contains("nexaDevIconFontFamily(family)"));
-        assert!(!kotlin.contains("__NEXA_ANDROID_FONT_FAMILY_CASES__"));
-        assert!(!kotlin.contains("getIdentifier("));
-        assert!(!kotlin.contains("assets.open("));
-    }
-
-    #[test]
-    fn dev_runtime_icon_decoders_follow_typed_ir_icon_serialization() {
-        let system = serde_json::to_value(nexa_ir::IconSpec::system(
-            nexa_ir::SystemIcon::shared("search").expect("catalog icon"),
-        ))
-        .expect("serialize typed system icon");
-        assert_eq!(system["source"]["System"]["shared"], "search");
-        assert!(system["size"].is_null());
-
-        let custom = serde_json::to_value(nexa_ir::IconSpec {
-            source: nexa_ir::IconSource::FontGlyph {
-                font_family: "Brand_heart".to_owned(),
-                font_resource: "brand_heart".to_owned(),
-                glyph: 0xE000,
-                layers: vec![nexa_ir::IconGlyphLayer {
-                    glyph: 0xF0000,
-                    rgba: [225, 29, 72, 255],
-                    tintable: false,
-                }],
-            },
-            description: None,
-            size: None,
-            color: None,
-            layer_colors: Vec::new(),
-        })
-        .expect("serialize typed font icon with its SVG layer");
-        assert_eq!(custom["source"]["FontGlyph"]["font_family"], "Brand_heart");
-        assert_eq!(custom["source"]["FontGlyph"]["glyph"], 0xE000);
-        assert_eq!(custom["source"]["FontGlyph"]["layers"][0]["glyph"], 0xF0000);
-        assert_eq!(custom["source"]["FontGlyph"]["layers"][0]["rgba"][0], 225);
-
-        let swift = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-        let kotlin = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-        assert!(swift.contains("source[\"FontGlyph\"]"));
-        assert!(swift.contains("source[\"System\"]"));
-        assert!(swift.contains(
-            "nexaDevNumberExpression(icon[\"size\"], store: store, locals: locals, scope: scope)"
-        ));
-        assert!(kotlin.contains("source.optJSONObject(\"FontGlyph\")"));
-        assert!(kotlin.contains("source.optJSONObject(\"System\")"));
-        assert!(
-            kotlin
-                .contains("nexaDevNumberExpression(selection.opt(\"size\"), store, locals, scope)")
-        );
-        assert!(kotlin.contains("nexaDevIconLayers(fontGlyph.optJSONArray(\"layers\"))"));
-    }
-
-    #[test]
-    fn dev_runtime_transfers_both_generated_and_prebuilt_custom_icon_fonts() {
-        let project = TestProject::new("nexa-dev-icon-font-assets");
-        let svg = project.join("assets/icons/Brand/heart.svg");
-        std::fs::create_dir_all(svg.parent().expect("SVG parent")).expect("create custom icon set");
-        std::fs::write(
-            &svg,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>"#,
-        )
-        .expect("write SVG icon");
-
-        let fonts = project.join("assets/fonts");
-        std::fs::create_dir_all(&fonts).expect("create font assets");
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/component-parity/assets/fonts/mazicon.ttf");
-        std::fs::copy(&fixture, fonts.join("Mazicon.ttf")).expect("copy prebuilt icon font");
-        std::fs::write(fonts.join("Mazicon.icons.json"), r#"{"play":61696}"#)
-            .expect("write font icon map");
-
-        let assets = dev_icon_font_assets(project.path()).expect("load DevRuntime icon fonts");
-
-        assert!(
-            assets.keys().any(|family| family.starts_with("Brand_")),
-            "generated SVG icon font should be transferred"
-        );
-        let prebuilt_bytes =
-            std::fs::read(fonts.join("Mazicon.ttf")).expect("read prebuilt icon font");
-        assert_eq!(assets.get("Mazicon"), Some(&prebuilt_bytes));
     }
 
     /// Builds a plugin package that vendors one XCFramework.

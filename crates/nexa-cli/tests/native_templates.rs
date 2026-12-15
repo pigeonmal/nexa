@@ -60,20 +60,13 @@ fn android_wrapper_is_pinned_and_checksum_verified() {
 }
 
 #[test]
-fn dev_for_each_uses_the_generic_renderer() {
-    let ios_program = include_str!("../../../runtime/ios/NexaDevProgram.swift");
-    let android_program = include_str!("../../../runtime/android/NexaDevProgram.kt");
-    let ios_renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    let android_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
+fn portable_node_host_renders_collections_generically() {
+    let ios_host = include_str!("../../../runtime/ios/portable/NexaPortableNodeHost.swift");
+    let android_host = include_str!("../../../runtime/android/portable/NexaPortableNodeHost.kt");
 
-    assert!(ios_renderer.contains("case .forEach:"));
-    assert!(ios_renderer.contains("ForEach(values.indices, id: \\.self)"));
-    assert!(android_renderer.contains("NexaDevNodeTag.FOR_EACH -> {"));
-    assert!(android_renderer.contains("NexaDevForEachLocals("));
-    for source in [ios_program, android_program, ios_renderer, android_renderer] {
-        assert!(!source.contains("NexaDevCircleListProgram"));
-        assert!(!source.contains("NexaDevCircleListView"));
-        assert!(!source.contains("NexaDevRenderCircleList"));
+    assert!(ios_host.contains("ForEach(children)"));
+    for source in [ios_host, android_host] {
+        assert!(!source.contains("CircleList"));
     }
 }
 
@@ -140,7 +133,7 @@ fn ios_custom_fonts_are_copied_into_the_app_bundle_and_registered() {
 }
 
 #[test]
-fn ios_dev_runtime_sources_use_optimized_debug_compiler_flags() {
+fn ios_portable_dev_sources_use_optimized_debug_compiler_flags() {
     let config = ProjectConfig::from_defaults(&[], "DevDemo").unwrap();
     let project = templates::ios_project_file_with_localization_config_and_widgets(
         "DevDemo",
@@ -151,8 +144,8 @@ fn ios_dev_runtime_sources_use_optimized_debug_compiler_flags() {
         false,
         &[
             "NexaGenerated.swift".to_owned(),
-            "NexaDevProgram.swift".to_owned(),
-            "NexaDevState.swift".to_owned(),
+            "NexaPortableDevProgramFrame.swift".to_owned(),
+            "NexaPortableDevConnection.swift".to_owned(),
         ],
         &[],
         &[],

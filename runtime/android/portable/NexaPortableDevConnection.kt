@@ -43,13 +43,12 @@ private data class NexaPortableMountSchedule(val revision: ULong)
 
 internal data class NexaPortableWelcome(
     val protocolVersion: Int,
-    val devIrFormatVersion: Int,
     val updateFormat: String,
 )
 
 /**
  * WebSocket connection for the opt-in portable Android host. It intentionally
- * does not share the legacy Dev IR client or its JSON patch decoder.
+ * is independent of any other dev client or JSON patch decoder.
  *
  * Call [confirmMountedCandidate] only after the candidate's Compose content has
  * drawn. The [NexaPortableDevHost] adapter below supplies that draw fence.
@@ -57,7 +56,6 @@ internal data class NexaPortableWelcome(
 internal class NexaPortableDevConnection(
     private val receiver: NexaPortableDevReceiver,
     private val protocolVersion: Int,
-    private val devIrFormatVersion: Int,
     private val outboundTextForTesting: ((String) -> Unit)? = null,
 ) {
     private val active = AtomicBoolean(false)
@@ -76,8 +74,8 @@ internal class NexaPortableDevConnection(
 
     /**
      * Non-null when the server did not negotiate `program_delta_v1` (or asked
-     * for a rebuild before a portable program mounted). The host renders the
-     * Dev IR runtime and this diagnostic instead of a silent downgrade.
+     * for a rebuild before a portable program mounted). The host renders only
+     * this diagnostic; there is no secondary runtime.
      */
     val fallbackReason: String? get() = fallbackState.value
 
@@ -134,10 +132,11 @@ internal class NexaPortableDevConnection(
                 result.reason == NexaPortableReceiverRejection.BASELINE_REJECTED
             ) {
                 // No portable program ever mounted: this program is outside
-                // the portable subset. Stop and let the host show Dev IR with
-                // the reason instead of retrying the same baseline forever.
+                // the portable subset. Stop and let the host show only the
+                // fallback diagnostic instead of retrying the same baseline
+                // forever.
                 publishFallback(
-                    "The portable runtime rejected this program (${result.runtimeFailure ?: "invalid program"}); using the Dev IR runtime.",
+                    "The portable runtime rejected this program (${result.runtimeFailure ?: "invalid program"}).",
                 )
             } else {
                 sendText(requestFullModuleMessage())
@@ -208,7 +207,7 @@ internal class NexaPortableDevConnection(
         val stream = BufferedOutputStream(connection.getOutputStream())
         output = stream
         websocketUpgrade(uri, host, port, input, stream)
-        sendText(helloMessage(sessionToken, protocolVersion, devIrFormatVersion))
+        sendText(helloMessage(sessionToken, protocolVersion))
 
         var welcomed = false
         while (active.get()) {
@@ -252,15 +251,14 @@ internal class NexaPortableDevConnection(
             "welcome" -> {
                 val welcome = NexaPortableWelcome(
                     protocolVersion = payload.optInt("protocol_version", -1),
-                    devIrFormatVersion = payload.optInt("dev_ir_format_version", -1),
                     updateFormat = payload.optString("update_format"),
                 )
-                fallbackReasonFor(welcome, protocolVersion, devIrFormatVersion)?.let { reason ->
+                fallbackReasonFor(welcome, protocolVersion)?.let { reason ->
                     publishFallback(reason)
                     return false
                 }
                 try {
-                    validateWelcome(welcome, protocolVersion, devIrFormatVersion)
+                    validateWelcome(welcome, protocolVersion)
                 } catch (error: IllegalStateException) {
                     throw PortableHandshakeException(error.message ?: "portable Welcome was rejected")
                 }
@@ -277,7 +275,7 @@ internal class NexaPortableDevConnection(
 
     /**
      * Publishes the explicit fallback diagnostic and stops the portable
-     * reconnect loop so the host can select the Dev IR runtime.
+     * reconnect loop so the host renders only that diagnostic.
      */
     private fun publishFallback(reason: String) {
         Snapshot.withMutableSnapshot { fallbackState.value = reason }
@@ -484,10 +482,9 @@ internal class NexaPortableDevConnection(
         const val OPCODE_PONG = 0xA
         const val WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-        fun helloMessage(token: String, protocolVersion: Int, devIrFormatVersion: Int): String =
+        fun helloMessage(token: String, protocolVersion: Int): String =
             "{\"type\":\"hello\",\"payload\":{" +
                 "\"protocol_version\":$protocolVersion," +
-                "\"dev_ir_format_version\":$devIrFormatVersion," +
                 "\"session_token\":${quoteJson(token)}," +
                 "\"target\":\"android\",\"update_formats\":[\"$PORTABLE_UPDATE_FORMAT\"]}}"
 
@@ -500,12 +497,9 @@ internal class NexaPortableDevConnection(
             "{\"type\":\"frame_presented\",\"payload\":{" +
                 "\"revision\":${quoteJson(revision)},\"frame_id\":$frameId}}"
 
-        internal fun validateWelcome(welcome: NexaPortableWelcome, protocolVersion: Int, devIrFormatVersion: Int) {
+        internal fun validateWelcome(welcome: NexaPortableWelcome, protocolVersion: Int) {
             if (welcome.protocolVersion != protocolVersion) {
                 throw IllegalStateException("portable dev server protocol version mismatch")
-            }
-            if (welcome.devIrFormatVersion != devIrFormatVersion) {
-                throw IllegalStateException("portable dev server Dev IR format version mismatch")
             }
             if (welcome.updateFormat != PORTABLE_UPDATE_FORMAT) {
                 throw IllegalStateException("portable dev server did not accept program_delta_v1")
@@ -513,25 +507,22 @@ internal class NexaPortableDevConnection(
         }
 
         /**
-         * Explicit selection outcome for a Welcome. Version mismatches stay
-         * hard handshake errors (the Dev IR host shares those versions); a
-         * compatible Welcome that does not select the portable format yields
-         * the Dev IR fallback diagnostic instead of a silent downgrade.
+         * Explicit selection outcome for a Welcome. A version mismatch stays
+         * a hard handshake error; a compatible Welcome that does not select
+         * the portable format yields the fallback diagnostic instead of a
+         * silent downgrade.
          */
         internal fun fallbackReasonFor(
             welcome: NexaPortableWelcome,
             protocolVersion: Int,
-            devIrFormatVersion: Int,
         ): String? {
-            if (welcome.protocolVersion != protocolVersion ||
-                welcome.devIrFormatVersion != devIrFormatVersion
-            ) {
+            if (welcome.protocolVersion != protocolVersion) {
                 return null
             }
             if (welcome.updateFormat == PORTABLE_UPDATE_FORMAT) return null
-            val selected = welcome.updateFormat.ifEmpty { "dev_ir" }
+            val selected = welcome.updateFormat.ifEmpty { "none" }
             return "The Nexa development server selected $selected instead of " +
-                "$PORTABLE_UPDATE_FORMAT; using the Dev IR runtime."
+                "$PORTABLE_UPDATE_FORMAT."
         }
 
         private fun quoteJson(value: String): String = buildString {
@@ -562,13 +553,10 @@ internal class NexaPortableDevConnection(
 internal fun NexaPortableDevHost(
     connection: NexaPortableDevConnection,
     receiver: NexaPortableDevReceiver,
-    devIRFallback: @Composable (reason: String) -> Unit = { reason ->
-        NexaPortableDevFallbackNotice(reason)
-    },
 ) {
     val fallbackReason = connection.fallbackReason
     if (fallbackReason != null) {
-        devIRFallback(fallbackReason)
+        NexaPortableDevFallbackNotice(reason = fallbackReason)
         return
     }
     val session = receiver.presentedSession
@@ -626,9 +614,8 @@ internal fun NexaPortableDevHost(
 }
 
 /**
- * Default explicit fallback surface when no Dev IR root is supplied. It never
- * pretends a portable program is mounted: the reason stays visible until the
- * host switches to the Dev IR runtime.
+ * The only fallback surface: an explicit diagnostic that never pretends a
+ * portable program is mounted.
  */
 @Composable
 internal fun NexaPortableDevFallbackNotice(reason: String) {
@@ -641,44 +628,21 @@ internal fun NexaPortableDevFallbackNotice(reason: String) {
 }
 
 /**
- * Wraps a Dev IR root with the fallback diagnostic so the reason stays visible
- * whenever the portable host falls back. Hosts that can render both runtimes
- * should pass `{ reason -> NexaPortableDevFallback(reason) { NexaDevRuntimeRoot(...) } }`.
- */
-@Composable
-internal fun NexaPortableDevFallback(
-    reason: String,
-    content: @Composable () -> Unit,
-) {
-    Box(Modifier.fillMaxSize()) {
-        content()
-        Text(
-            reason,
-            modifier = Modifier.align(Alignment.TopCenter).padding(12.dp),
-        )
-    }
-}
-
-/**
  * Android counterpart of the iOS `NexaPortableDevRuntimeRoot`. Portable
- * selection is the default: it owns the typed receiver/connection and renders
- * the mounted session. If the server does not negotiate `program_delta_v1`, or
- * the program is outside the portable subset, [devIRFallback] is rendered with
- * the reason instead (the default notice keeps the diagnostic explicit).
+ * selection is the only path: it owns the typed receiver/connection and
+ * renders the mounted session. If the server does not negotiate
+ * `program_delta_v1`, or the program is outside the portable subset, only
+ * the fallback diagnostic is rendered.
  */
 @Composable
 internal fun NexaPortableDevRuntimeRoot(
     serverURL: String,
     sessionToken: String,
     protocolVersion: Int,
-    devIrFormatVersion: Int,
-    devIRFallback: @Composable (reason: String) -> Unit = { reason ->
-        NexaPortableDevFallbackNotice(reason)
-    },
 ) {
     val receiver = remember { NexaPortableDevReceiver() }
-    val connection = remember(serverURL, sessionToken, protocolVersion, devIrFormatVersion) {
-        NexaPortableDevConnection(receiver, protocolVersion, devIrFormatVersion)
+    val connection = remember(serverURL, sessionToken, protocolVersion) {
+        NexaPortableDevConnection(receiver, protocolVersion)
     }
     DisposableEffect(connection, receiver) {
         connection.connect(serverURL, sessionToken)
@@ -690,5 +654,5 @@ internal fun NexaPortableDevRuntimeRoot(
             CoroutineScope(Dispatchers.Default).launch { receiver.close() }
         }
     }
-    NexaPortableDevHost(connection, receiver, devIRFallback)
+    NexaPortableDevHost(connection, receiver)
 }

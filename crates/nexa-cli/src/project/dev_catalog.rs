@@ -5,17 +5,16 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use nexa_dev_ir::DevProgram;
 use nexa_dev_protocol::TargetPlatform;
 use nexa_ir::localization::{BodyTextCache, extract_with_cache};
 
 use super::localization::Catalog;
 
-type Programs = Vec<(TargetPlatform, Arc<DevProgram>)>;
+type Modules = Vec<(TargetPlatform, Arc<nexa_ir::Module>)>;
 
 #[derive(Default)]
 struct Work {
-    pending: Option<Programs>,
+    pending: Option<Modules>,
     closing: bool,
 }
 
@@ -36,20 +35,20 @@ impl DevCatalogSync {
                 let (lock, ready) = &*mailbox;
                 let mut caches = HashMap::<TargetPlatform, BodyTextCache>::new();
                 loop {
-                    let programs = {
+                    let modules = {
                         let Ok(work) = lock.lock() else { break };
                         let Ok(mut work) =
                             ready.wait_while(work, |work| work.pending.is_none() && !work.closing)
                         else {
                             break;
                         };
-                        let Some(programs) = work.pending.take() else {
+                        let Some(modules) = work.pending.take() else {
                             break;
                         };
-                        programs
+                        modules
                     };
-                    let entries = programs.into_iter().map(|(target, program)| {
-                        extract_with_cache(&program.module, Some(caches.entry(target).or_default()))
+                    let entries = modules.into_iter().map(|(target, module)| {
+                        extract_with_cache(&module, Some(caches.entry(target).or_default()))
                     });
                     if let Err(error) = Catalog::synchronize_entries(&root, entries) {
                         eprintln!("Nexa localization: {error}");
@@ -63,10 +62,10 @@ impl DevCatalogSync {
         })
     }
 
-    pub(super) fn synchronize(&self, programs: Programs) {
+    pub(super) fn synchronize(&self, modules: Modules) {
         let (lock, ready) = &*self.queue;
         if let Ok(mut work) = lock.lock() {
-            work.pending = Some(programs);
+            work.pending = Some(modules);
             ready.notify_one();
         }
     }

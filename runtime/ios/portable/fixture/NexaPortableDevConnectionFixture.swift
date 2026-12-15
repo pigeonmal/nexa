@@ -1,18 +1,6 @@
 import Foundation
 import SwiftUI
 
-/// Fixture-only stand-in for the generated Dev IR root. The portable harnesses
-/// do not link the full Dev IR runtime; generated hosts provide the real
-/// `NexaDevRuntimeRoot` with the same initializer.
-struct NexaDevRuntimeRoot: View {
-    let serverURL: String
-    let sessionToken: String
-
-    var body: some View {
-        Text("Dev IR fallback")
-    }
-}
-
 @MainActor
 enum NexaPortableDevConnectionFixture {
     static func run(
@@ -36,10 +24,10 @@ enum NexaPortableDevConnectionFixture {
                 delta: confirmedDelta,
                 baselineRevision: 40
             )
-            try await verifyDevIRFallbackWhenNotNegotiated()
+            try await verifyPortableFallbackWhenNotNegotiated()
             try await verifyRebuildRequiredFallsBack()
             try await verifyUnsupportedBaselineFallsBack()
-            return "PASS · hello, NXPF/NXPD mounts, ACKs, rollback, mount-failure rollback, explicit Dev IR fallback"
+            return "PASS · hello, NXPF/NXPD mounts, ACKs, rollback, mount-failure rollback, explicit portable fallback diagnostic"
         } catch {
             return "FAIL · \(error.localizedDescription)"
         }
@@ -128,7 +116,7 @@ enum NexaPortableDevConnectionFixture {
         connection.stop()
     }
 
-    private static func verifyDevIRFallbackWhenNotNegotiated() async throws {
+    private static func verifyPortableFallbackWhenNotNegotiated() async throws {
         let socket = FixtureSocket()
         let connection = makeConnection(socket: socket)
         connection.start()
@@ -138,6 +126,8 @@ enum NexaPortableDevConnectionFixture {
         socket.receive(.string(try welcome(revision: 7, updateFormat: "dev_ir")))
         try await waitUntil { connection.fallbackReason == .notNegotiated }
         guard connection.receiver.presentedSession == nil,
+              connection.fallbackReason?.message.contains("program_delta_v1") == true,
+              connection.statusMessage == connection.fallbackReason?.message,
               socket.sentMessages.count == 1 else {
             throw FixtureFailure("a non-portable Welcome mounted or acknowledged a portable program")
         }
@@ -312,7 +302,6 @@ enum NexaPortableDevConnectionFixture {
             serverURL: "ws://portable-fixture.invalid:8080",
             sessionToken: "fixture-session-token",
             protocolVersion: 1,
-            devIRFormatVersion: 1,
             socketFactory: { _ in socket }
         )
     }
@@ -325,7 +314,6 @@ enum NexaPortableDevConnectionFixture {
             "type": "welcome",
             "payload": [
                 "protocol_version": 1,
-                "dev_ir_format_version": 1,
                 "update_format": updateFormat,
                 "revision": String(revision),
             ],
@@ -357,7 +345,7 @@ enum NexaPortableDevConnectionFixture {
               envelope["type"] as? String == "hello",
               let payload = envelope["payload"] as? [String: Any],
               payload["protocol_version"] as? Int == 1,
-              payload["dev_ir_format_version"] as? Int == 1,
+              payload["dev_ir_format_version"] == nil,
               payload["session_token"] as? String == "fixture-session-token",
               payload["target"] as? String == "ios",
               payload["update_formats"] as? [String] == ["program_delta_v1"] else {

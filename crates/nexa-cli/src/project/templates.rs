@@ -1538,7 +1538,7 @@ pub(super) fn ios_project_file_with_localization_config_and_widgets(
             file_id.clone(),
             file_reference_object("sourcecode.swift", name, "\"<group>\"", None),
         )?;
-        let build_file = if dev_runtime && name.starts_with("NexaDev") {
+        let build_file = if dev_runtime && name.starts_with("NexaPortableDev") {
             build_file_object_with_compiler_flags(file_id, "-O")
         } else {
             build_file_object(file_id)

@@ -2097,12 +2097,6 @@ fn flexible_row_spacers_yield_space_to_text_before_wrapping() {
     assert!(swift.contains("}.layoutPriority(1)"));
     let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
     assert_eq!(kotlin.matches("Modifier.weight(1f)").count(), 2);
-
-    let ios_dev_renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    assert!(ios_dev_renderer.contains("Spacer(minLength: 0).layoutPriority(-1)"));
-    assert!(ios_dev_renderer.contains("rendered.layoutPriority(1)"));
-    let android_dev_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(android_dev_renderer.contains("nexaDevAcceptsSpacerWeight(child) || fillsRowWidth"));
 }
 
 #[test]
@@ -2115,12 +2109,6 @@ fn zero_thickness_divider_needs_no_native_layout_node() {
     assert!(swift.contains("EmptyView()"));
     assert!(!swift.contains("NexaDividerPrimitive"));
     assert!(!kotlin.contains("NexaDividerPrimitive"));
-
-    let swift_dev = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    let kotlin_dev = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(swift_dev.contains("if thickness > 0 {"));
-    assert!(!swift_dev.contains("AnyView"));
-    assert!(kotlin_dev.contains("if (thickness > 0.dp) {\n                NexaDividerPrimitive("));
 }
 
 #[test]
@@ -2154,7 +2142,7 @@ fn flexible_spacers_use_weight_only_under_a_linear_layout() {
 }
 
 #[test]
-fn fixed_spacers_stay_fixed_in_ios_aot_and_devruntime() {
+fn fixed_spacers_stay_fixed_in_ios_aot() {
     let module = compile(
         r#"
         app FixedSpacer {
@@ -2189,17 +2177,6 @@ fn fixed_spacers_stay_fixed_in_ios_aot_and_devruntime() {
     assert!(kotlin.contains(".size(width = (LocalNexaWindowMetrics.current.viewportWidthDp * 0.25f).dp, height = (LocalNexaWindowMetrics.current.viewportHeightDp * 0.1f).dp)"));
     assert!(kotlin.contains(".fillMaxHeight().nexaParentRelativeDimension(width = 0.8f)"));
     assert!(kotlin.contains(".fillMaxWidth().height(4.dp)"));
-
-    let ios_dev_renderer = include_str!("../../../runtime/ios/NexaDevRenderer.swift");
-    assert!(ios_dev_renderer.contains("Color.clear.frame(width: width, height: height)"));
-    assert!(!ios_dev_renderer.contains("AnyView"));
-    assert!(ios_dev_renderer.contains("let widthDimension = nexaDevDimension(fields[\"width\"], store: store, locals: locals, scope: scope)"));
-    let android_dev_renderer = include_str!("../../../runtime/android/NexaDevRenderer.kt");
-    assert!(
-        android_dev_renderer
-            .contains("val width = nexaDevDimension(fields.opt(\"width\"), store, locals, scope)")
-    );
-    assert!(android_dev_renderer.contains("resolvedWidth != null && resolvedHeight != null -> Modifier.size(resolvedWidth, resolvedHeight)"));
 }
 
 #[test]

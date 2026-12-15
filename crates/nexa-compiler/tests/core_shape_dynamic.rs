@@ -114,16 +114,6 @@ app DynamicShapeFill {
             ColorExpression::Dynamic(_)
         ));
     }
-    assert!(
-        include_str!("../../../runtime/ios/NexaDevRenderer.swift").contains(
-            "let fill = nexaDevColorExpression(\n                fields[NexaDevShapeProperty.fill]"
-        )
-    );
-    assert!(
-        include_str!("../../../runtime/android/NexaDevRenderer.kt")
-            .contains("fields.opt(NexaDevShapeProperty.FILL)")
-    );
-
     fs::write(
         &entry,
         r##"app InvalidDynamicShapeFill {

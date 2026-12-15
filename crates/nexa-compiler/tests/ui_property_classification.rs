@@ -385,21 +385,7 @@ fn stable_properties_lower_and_emit_typed_value_expressions() {
                 assert!(!native.contains("nexa_contractValue"));
                 continue;
             }
-            let dev = nexa_dev_ir::lower(&dev.module, "property-contract");
-            let wire = serde_json::to_value(&dev.module).expect("serialize Dev IR");
-            let mut paths = BTreeSet::new();
-            for identity in dev.identities.iter() {
-                if let Some(path) = &identity.path {
-                    assert!(paths.insert(path), "{} shares a node path", identity.id);
-                    assert!(
-                        wire.pointer(&format!("/{}", path.join("/")))
-                            .and_then(serde_json::Value::as_object)
-                            .is_some_and(|node| node.len() == 1),
-                        "{} does not point to a tagged node at {path:?}",
-                        identity.id
-                    );
-                }
-            }
+            let wire = serde_json::to_value(&dev.module).expect("serialize module IR");
             let wire = wire.to_string();
             let mut missing = Vec::new();
             for (index, (contract, _)) in examples.iter().enumerate() {
@@ -414,7 +400,7 @@ fn stable_properties_lower_and_emit_typed_value_expressions() {
                 }
                 assert!(
                     wire.contains(&format!("\"State\":[\"{name}\"")),
-                    "Dev IR lost {}.{}",
+                    "module IR lost {}.{}",
                     contract.component,
                     contract.name
                 );

@@ -22,7 +22,6 @@ class NexaPortableDevReceiverTest {
         val connection = NexaPortableDevConnection(
             receiver = receiver,
             protocolVersion = 17,
-            devIrFormatVersion = 99,
             outboundTextForTesting = { outbound.add(it) },
         )
         try {

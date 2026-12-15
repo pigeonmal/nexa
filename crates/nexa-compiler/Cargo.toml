@@ -21,6 +21,5 @@ nexa-codegen = { path = "../nexa-codegen" }
 nexa-testkit = { path = "../nexa-testkit" }
 nexa-backend-swift = { path = "../nexa-backend-swift" }
 nexa-backend-kotlin = { path = "../nexa-backend-kotlin" }
-nexa-dev-ir = { path = "../nexa-dev-ir" }
 nexa-vm = { path = "../nexa-vm" }
 nexa-runtime-ffi = { path = "../nexa-runtime-ffi" }
