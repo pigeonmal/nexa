@@ -2507,6 +2507,7 @@ private fun decodeText(
         initialBindings,
         stateBindings,
         rowIndexed = rowIndexed,
+        dynamicBindingIds = split.dynamicBindingIds(),
     )
     return NexaPortableNode.TextNode(
         node.id,
@@ -2814,6 +2815,7 @@ private fun decodeButton(
         stateBindings,
         stringOnly = true,
         rowIndexed = rowIndexed,
+        dynamicBindingIds = split.dynamicBindingIds(),
     )
     return NexaPortableNode.ButtonNode(
         node.id,

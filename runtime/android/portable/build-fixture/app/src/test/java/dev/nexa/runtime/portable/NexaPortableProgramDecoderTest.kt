@@ -26,6 +26,49 @@ class NexaPortableProgramDecoderTest {
     }
 
     @Test
+    fun acceptsDynamicStyleBindingOnConstantText() {
+        val fingerprint = ByteArray(32) { 7 }
+        val snapshot = snapshotFor(
+            strings = listOf("Hello"),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
+            stateEntries = listOf(
+                NexaVmStateEntry(5u, 2u, fingerprint, NexaPortableValue.StringValue("#112233")),
+            ),
+            minimumRuntimeAbi = 8u,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u,
+                    listOf(100L),
+                    listOf(
+                        RenderNodeFixture(
+                            100L,
+                            1,
+                            listOf(
+                                TypedValueFixture.ConstantRef(0u),
+                                TypedValueFixture.StyleField(
+                                    field = 16,
+                                    value = TypedValueFixture.BindingRef(7u),
+                                ),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val decoded = decodeNexaPortableProgram(snapshot)
+        val text = decoded.app.screens.single().content as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("Hello"), text.value)
+        val field = text.style?.dynamicFields?.single() ?: error("missing dynamic style field")
+        assertEquals(16, field.field)
+        val source = field.source as NexaPortableValueSource.BindingValue
+        assertEquals(NexaBindingKey(100L, 7), source.key)
+        assertEquals(NexaPortableValue.StringValue("#112233"), source.fallback)
+    }
+
+    @Test
     fun decodesAbi4PackagedImageWithResourceKeyFitAndAccessibilityDescription() {
         val snapshot = snapshotFor(
             strings = listOf("resource-7", "Company logo"),
@@ -1696,6 +1739,13 @@ class NexaPortableProgramDecoderTest {
                                         }
                                     }
                                 }
+                                is TypedValueFixture.StyleField -> {
+                                    u8(8); u8(argument.field)
+                                    when (val nested = argument.value) {
+                                        is TypedValueFixture.BindingRef -> { u8(2); u32(nested.id) }
+                                        else -> error("unsupported nested style field fixture")
+                                    }
+                                }
                             }
                         }
                         u32(node.childSlots.size.toUInt())
@@ -1894,6 +1944,10 @@ class NexaPortableProgramDecoderTest {
             val rowIndexed: Boolean,
             val path: List<StepFixture>,
             val fallback: UInt?,
+        ) : TypedValueFixture
+        data class StyleField(
+            val field: Int,
+            val value: TypedValueFixture,
         ) : TypedValueFixture
     }
 

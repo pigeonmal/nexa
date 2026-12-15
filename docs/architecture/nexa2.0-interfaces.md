@@ -41,6 +41,23 @@ NXVS v2, NXEF and the NXAH v1 handoff format keep their envelopes.
   Collection callbacks remain supported. VM closure instructions do not
   extend standalone source syntax.
 
+## Step 2 verification (2026-12-15)
+
+The full-feature 50-sample warm reload benchmark (5 warmup + 50 measured edits
+across text, property and function edits over ABI 10 constructs: custom
+components, FastList items/sections with row actions, dynamic colors/styles,
+Optional state, interpolation) passes the 100 ms p95 budget on both device
+hosts with zero portable fallback: iOS **88.2/92.7/81.4 ms** and Android
+**85.5 ms** for text/property/function. Android initially rejected the baseline
+as `InvalidProgram`: `NexaPortableProgramDecoder` did not pass a Text/Button's
+dynamic style-field binding ids into its constant-argument check, so a
+constant `Text` carrying a conditional color was rejected while iOS accepted
+it. The decoder now passes `split.dynamicBindingIds()` on both paths, with a
+JVM fixture regression test. Device Live activation also exposed that the iOS
+portable host confirmed candidate health only on first appearance; the host's
+mount callback is now keyed by the mounted program generation (`.task(id:)`),
+so a Live session swap is confirmed and promoted instead of staying pending.
+
 ## Component contract
 
 `nexa_ir::ui_semantics::component_contract(NodeKind)` remains the single
@@ -324,10 +341,9 @@ updates through the portable runtime. The server returns that selection in
 `Welcome.update_format`; one client connection must not mix Dev IR and portable
 revisions. When the server does not select `program_delta_v1`, asks for a
 rebuild, or the NXPF baseline is rejected with no portable program mounted, the
-root falls back to the Dev IR runtime with a visible diagnostic — the fallback
-is explicit, never silent.
-Legacy Dev IR is physically deleted (Phase 8D): the `nexa-dev-ir` crate, its
-protocol frames, and both native `NexaDev*` runtimes no longer exist.
+root keeps the last portable baseline/session and shows a visible diagnostic on
+first mount. There is no Dev IR fallback: the `nexa-dev-ir` crate, its protocol
+frames, and both native `NexaDev*` runtimes were physically deleted (Phase 8D).
 Protocol version is 18 with no `dev_ir_format_version` field (serde tolerates
 the old field from pre-18 clients, which are then rejected for protocol
 version). A construct outside the portable subset now fails the dev compile

@@ -1,21 +1,7 @@
 #!/usr/bin/env python3
-"""Full-feature variant of portable-frame-latency.py measurement (Wave 2).
-
-Identical edit/sampling mechanics (atomic replace, monotonic save stamp,
-5 warmup + N measured, nearest-rank-independent raw samples persisted).
-The portable iOS client acknowledges committed deltas but never emits
-FramePresented (no frame-fence arming in NexaPortableDevRuntimeRoot —
-Phase 8 Track 3 finding), so on that path the per-edit completion signal
-is the server's "applied delta {rev} in {ms} ms" ack line. Stage fields:
-
-- saveToFrameMs: save stamp -> completion line read (FRAME/PRESENTED on
-  paths that emit them; applied-delta ack otherwise — ack follows mount
-  commit, presentation remainder excluded and reported as such)
-- deliveryToFrameMs: server sent->ack elapsed from the ack line
-  (transport + client fork/mount combined; no split available)
-- compileMs: last "Nexa dev compile phases: compiler X ms, localization
-  Y ms" sum seen before completion (portable lowering not separately
-  logged; lower bound)
+"""Time atomic saves through the matching native frame presentation.
+A delta acknowledgement alone is insufficient. Report nearest-rank percentiles
+after warmup and keep the raw samples with compiler and delivery timings.
 """
 
 import argparse
@@ -37,9 +23,6 @@ FRAME = re.compile(
 )
 PRESENTED = re.compile(
     r"^Nexa (iOS|Android) dev runtime presented frame \d+ for (\S+) in ([\d.]+) ms"
-)
-APPLIED_DELTA = re.compile(
-    r"^Nexa (iOS|Android) dev runtime applied delta (\S+) in ([\d.]+) ms"
 )
 COMPILE_PHASES = re.compile(
     r"^Nexa dev compile phases: compiler (\d+) ms, localization (\d+) ms"
@@ -79,35 +62,24 @@ def measure(project, case, platforms, count, warmup, token_base=0):
                     continue
                 frame = FRAME.match(line)
                 fallback = PRESENTED.match(line) if frame is None else None
-                delta = APPLIED_DELTA.match(line) if frame is None and fallback is None else None
-                if frame is None and fallback is None and delta is None:
+                if frame is None and fallback is None:
                     continue
-                platform = (frame or fallback or delta)[1]
+                platform = (frame or fallback)[1]
                 if platform not in platforms:
                     continue
-                # Portable edits emit TWO completion lines (ack + presented)
-                # per revision; accept only the token for THIS edit so a
-                # late line from the previous edit cannot be consumed as
-                # this edit's frame (which corrupts save-to-frame samples).
-                # Current server revision tokens are "dev-ios-{n}" /
-                # "dev-android-{n}" (baseline consumes n=1, so the first
-                # edit of a case is n=token_base+revision+1); the shared
-                # portable script only accepts bare numeric tokens and
-                # times out against this server. Accept either shape,
-                # still strictly token-matched to this edit.
-                got_token = (frame or fallback or delta)[2]
+                got_token = (frame or fallback)[2]
                 n = token_base + revision
                 accepted = {str(n), f"dev-ios-{n + 1}", f"dev-android-{n + 1}"}
                 if got_token not in accepted:
                     continue
                 elapsed = (time.monotonic_ns() - started) / 1_000_000
                 frames[platform] = {
-                    "revision": (frame or fallback or delta)[2],
-                    "signal": "frame" if frame else ("presented" if fallback else "applied-delta-ack"),
+                    "revision": got_token,
+                    "signal": "frame" if frame else "presented",
                     "saveToFrameMs": elapsed,
                     "eventToFrameMs": float(frame[3]) if frame else None,
                     "compileMs": float(frame[4]) if frame else last_compile_ms,
-                    "deliveryToFrameMs": float(frame[5] if frame else fallback[3] if fallback else delta[3]),
+                    "deliveryToFrameMs": float(frame[5] if frame else fallback[3]),
                 }
             if revision > warmup:
                 for platform, sample in frames.items():
@@ -124,7 +96,7 @@ def measure(project, case, platforms, count, warmup, token_base=0):
         }
     (project / f"latency-portable-{case}.json").write_text(json.dumps(result, indent=2) + "\n")
     for platform, summary in result.items():
-        print(f"{platform} {case} save-to-completion p95 {summary['p95Ms']:.1f} ms")
+        print(f"{platform} {case} save-to-frame p95 {summary['p95Ms']:.1f} ms")
 
 
 def main():

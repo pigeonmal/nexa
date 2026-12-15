@@ -723,7 +723,11 @@ struct NexaPortableRuntimeHost: View {
                 }
             )
             .environment(\.nexaPortableContentCatalogs, session.contentCatalogResolver)
-            .onAppear { onMounted?() }
+            // Keyed by the mounted program generation: a Live activation
+            // swaps the session without recreating this view identity, so a
+            // plain `onAppear` would fire only for the first mount and the
+            // host's health confirmation would never run for the candidate.
+            .task(id: session.state.mountedProgram?.generation) { onMounted?() }
         } else {
             NexaPortableNativePrimitives.text("Portable app unavailable.")
         }

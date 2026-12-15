@@ -68,7 +68,7 @@ def generate(project):
         "screen Probe {\n"
         "    state screenCount: Int32 = 7\n"
         '    Column(gap: 12, padding: 16, background: "#F2F2F7", cornerRadius: 16) {\n'
-        '        Text("Text 0", fontSize: 20, fontWeight: Bold, color: "#FF0000")\n'
+        '        Text("Text 0", fontSize: 20, fontWeight: Bold, color: flag ? "#BB2244" : "#2555DD")\n'
         '        ProbeLabel(label: "Property 0")\n'
         "        ProbeCounter()\n"
         '        Text("Hello, \\(greeting)!", fontSize: 16, color: "#003300")\n'
@@ -78,12 +78,9 @@ def generate(project):
         '            true: { Text("Flag on") }\n'
         '            false: { Text("Flag off") }\n'
         "        }\n"
-        "        FastList(names) {\n"
-        "            item, index in\n"
-        "            Text(item)\n"
-        "        }\n"
-        "        Text(label)\n"
-        '        Button("Go") { label = probeValue() }\n'
+        '        NavigationLink(destination: Rows) { Text("Rows") }\n'
+        '        Text(label, color: "#122440")\n'
+        '        Button("Go") { selected = names.first(); label = probeValue() }\n'
         '        Button("Join") { label = greeting + ", " + "world" }\n'
         "        Text(count)\n"
         "        Text(screenCount)\n"
@@ -93,6 +90,32 @@ def generate(project):
         "    }\n"
         "}\n"
     )
+    with (project / "Probe.nx").open("a") as probe:
+        probe.write("""
+screen Rows {
+    Column {
+        Text(label)
+        FastList(names) {
+            item, index in
+            Button("Pick") {
+                Task.launch(executor: TaskExecutor.Main) {
+                    try { await Time.sleep(milliseconds: 1) } catch { }
+                    label = item; count = index
+                }
+            }
+        }
+        FastList(sections: groups) {
+            item, index, section in
+            Button("Select") {
+                Task.launch(executor: TaskExecutor.Main) {
+                    try { await Time.sleep(milliseconds: 1) } catch { }
+                    label = item; count = index + section
+                }
+            }
+        }.sectionHeader { Text("Group") }
+    }
+}
+""")
     (project / "ProbeFunction.nx").write_text(
         "fn probeValue() -> String {\n"
         '    let base: String = "Function 0"\n'
@@ -137,6 +160,8 @@ def generate(project):
         + "    state count: Int32 = 0\n"
         + '    state label: String = "Function 0"\n'
         + '    state greeting: String = "Hello"\n'
+        + '    state groups: Array<Array<String>> = [["one"], ["two"]]\n'
+        + "    state selected: String? = null\n"
         + "    state flag: Bool = true\n"
         + '    state names: Array<String> = ["ada", "grace", "linus"]\n'
         + "    NavigationStack(root: Probe)\n"
