@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "sourceLanguage": "en",
+  "strings": {
+    "Featured: Sintel": {
+      "source": "Featured: Sintel",
+      "translations": {}
+    },
+    "Nexa Stream": {
+      "source": "Nexa Stream",
+      "translations": {}
+    },
+    "Pause": {
+      "source": "Pause",
+      "translations": {}
+    },
+    "Play trailer": {
+      "source": "Play trailer",
+      "translations": {}
+    },
+    "Restart": {
+      "source": "Restart",
+      "translations": {}
+    },
+    "Resume": {
+      "source": "Resume",
+      "translations": {}
+    },
+    "Sintel — official trailer": {
+      "source": "Sintel — official trailer",
+      "translations": {}
+    },
+    "You reached the end of this title.": {
+      "source": "You reached the end of this title.",
+      "translations": {}
+    }
+  }
+}
