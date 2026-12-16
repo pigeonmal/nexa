@@ -46,7 +46,7 @@ enum NexaPortableProgramDecoder {
     ) throws -> NexaPortableDecodedProgram {
         let sections = try decodeContainer(snapshot.program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
-        guard manifest.minimumRuntimeABI <= 10, manifest.semanticContractVersion == 1 else {
+        guard manifest.minimumRuntimeABI <= 11, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let constants = try decodeConstants(
@@ -219,7 +219,7 @@ enum NexaPortableProgramDecoder {
         let sections = try decodeContainer(program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
         let abi = minimumRuntimeABI ?? manifest.minimumRuntimeABI
-        guard abi <= 10, manifest.semanticContractVersion == 1 else {
+        guard abi <= 11, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let templates = try decodeTemplates(sections[4], minimumRuntimeABI: abi)

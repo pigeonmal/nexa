@@ -8,7 +8,7 @@
 //! gate, covered by the ABI 7 suite).
 
 use nexa_bytecode::{FunctionId, RegisterType};
-use nexa_compiler::{PortableCompileError, compile_portable, lower_portable};
+use nexa_compiler::{compile_portable, lower_portable};
 use nexa_program::{
     BindingMode, BuiltinNodeKind, Constant as ProgramConstant, PortableProgram, TypedNodeValue,
 };
@@ -142,9 +142,12 @@ app NapDemo {
         Value::String("done".to_owned())
     );
 
-    // Startable entries still require Void: starting the helper
-    // directly is rejected precisely, and an uncalled non-Void async
-    // function fails compilation with the named construct.
+    // Startable entries still require Void at the VM boundary:
+    // starting the helper directly is rejected precisely. Declared
+    // async functions are never host entries (only synthesized
+    // hooks/task bodies are), so an uncalled non-Void async function
+    // is dead code that must compile — matching AOT, which compiles
+    // it freely instead of rejecting the whole program.
     let helper_id = stable_function_id("NapDemo", "napStatus");
     assert!(matches!(
         vm.start_async(helper_id, &[Value::I64(1)], &mut state, &mut TimeSleepHost),
@@ -157,12 +160,8 @@ async fn pause() -> String {
 }
 app UncalledEntry { Text("unsupported") }
 "#;
-    match compile_portable(uncalled).expect_err("uncalled returning entry fails closed") {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "async return type", "{item:?}");
-        }
-        other => panic!("expected structured diagnostic, got {other:?}"),
-    }
+    compile_portable(uncalled)
+        .expect("uncalled declared async function is dead code, not an entry");
 }
 
 #[test]

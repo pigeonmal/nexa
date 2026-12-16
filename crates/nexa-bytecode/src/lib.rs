@@ -424,13 +424,13 @@ pub enum Instruction {
         lhs: Register,
         rhs: Register,
     },
-    /// ABI 7 (opcode 28): checked `dst = lhs - rhs` on I32 registers.
+    /// ABI 7 (opcode 28): wrapping `dst = lhs - rhs` on I32 registers.
     SubI32 {
         dst: Register,
         lhs: Register,
         rhs: Register,
     },
-    /// ABI 7 (opcode 29): checked `dst = lhs - rhs` on I64 registers.
+    /// ABI 7 (opcode 29): wrapping `dst = lhs - rhs` on I64 registers.
     SubI64 {
         dst: Register,
         lhs: Register,
@@ -442,13 +442,13 @@ pub enum Instruction {
         lhs: Register,
         rhs: Register,
     },
-    /// ABI 7 (opcode 31): checked `dst = lhs * rhs` on I32 registers.
+    /// ABI 7 (opcode 31): wrapping `dst = lhs * rhs` on I32 registers.
     MulI32 {
         dst: Register,
         lhs: Register,
         rhs: Register,
     },
-    /// ABI 7 (opcode 32): checked `dst = lhs * rhs` on I64 registers.
+    /// ABI 7 (opcode 32): wrapping `dst = lhs * rhs` on I64 registers.
     MulI64 {
         dst: Register,
         lhs: Register,
@@ -461,7 +461,7 @@ pub enum Instruction {
         rhs: Register,
     },
     /// ABI 7 (opcode 34): `dst = lhs / rhs` on I32 registers; division by
-    /// zero and `MIN / -1` fail in the VM instead of wrapping.
+    /// zero fails; `MIN / -1` wraps to `MIN`.
     DivI32 {
         dst: Register,
         lhs: Register,
@@ -480,7 +480,7 @@ pub enum Instruction {
         rhs: Register,
     },
     /// ABI 7 (opcode 37): `dst = lhs % rhs` on I32 registers; remainder by
-    /// zero and `MIN % -1` fail in the VM instead of wrapping.
+    /// zero fails; `MIN % -1` is `0`.
     RemI32 {
         dst: Register,
         lhs: Register,
@@ -657,6 +657,168 @@ pub enum Instruction {
     SetObjectField {
         object: Register,
         field: u16,
+        src: Register,
+    },
+    /// ABI 11 (opcode 60): `dst = src.trim()` with Unicode whitespace
+    /// trimming, matching the headless oracle and the `trimmed` member.
+    /// Programs using ABI 11 opcodes set `minimum_runtime_abi=11`.
+    StringTrim {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 61): `dst = src.toLowercase()` (full Unicode
+    /// case mapping, locale-insensitive).
+    StringLowercase {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 62): `dst = src.toUppercase()` (full Unicode
+    /// case mapping, locale-insensitive).
+    StringUppercase {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 63): `dst = src.contains(needle)` as a Bool.
+    StringContains {
+        dst: Register,
+        src: Register,
+        needle: Register,
+    },
+    /// ABI 11 (opcode 64): `dst = src.startsWith(prefix)` as a Bool.
+    StringStartsWith {
+        dst: Register,
+        src: Register,
+        prefix: Register,
+    },
+    /// ABI 11 (opcode 65): `dst = src.endsWith(suffix)` as a Bool.
+    StringEndsWith {
+        dst: Register,
+        src: Register,
+        suffix: Register,
+    },
+    /// ABI 11 (opcode 66): `dst = src.split(delimiter)` as
+    /// `List<String>`; empty delimiters split into characters.
+    StringSplit {
+        dst: Register,
+        src: Register,
+        delimiter: Register,
+    },
+    /// ABI 11 (opcode 67): `dst = display(src)` for an I32 register:
+    /// canonical decimal text.
+    DisplayI32 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 68): `dst = display(src)` for an I64 register:
+    /// canonical decimal text.
+    DisplayI64 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 69): `dst = display(src)` for an F64 register:
+    /// shortest round-trip decimal (Rust `Debug` formatting, so
+    /// integral values render with a trailing `.0`).
+    DisplayF64 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 70): `dst = display(src)` for a Bool register:
+    /// `true` / `false`.
+    DisplayBool {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 71): `dst = Bytes.fromText(src)` (UTF-8 bytes).
+    BytesFromText {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 72): `dst = Bytes.fromArray(src)`; each I32
+    /// element wraps to a byte (`as u8`), matching Kotlin `toByte()`.
+    BytesFromArray {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 73): `dst = Bytes.count(src)` as I32.
+    BytesCount {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 74): `dst = sign-extend low byte of src` (I32→I32);
+    /// the wrap step for Int8 arithmetic/results.
+    WrapI8 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 75): `dst = sign-extend low 16 bits of src` (I32→I32).
+    WrapI16 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 76): `dst = zero-extend low byte of src` (I64→I64).
+    WrapU8 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 77): `dst = zero-extend low 16 bits of src` (I64→I64).
+    WrapU16 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 78): `dst = zero-extend low 32 bits of src` (I64→I64).
+    WrapU32 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 79): `dst = round src to Float32 precision` (F64→F64).
+    RoundF32 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 80): wrapping I64 addition on bit patterns
+    /// (UInt64 arithmetic; Int64 overflow stays checked via `AddI64`).
+    WrappingAddI64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 11 (opcode 81): wrapping I64 subtraction on bit patterns.
+    WrappingSubI64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 11 (opcode 82): wrapping I64 multiplication on bit patterns.
+    WrappingMulI64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 11 (opcode 83): unsigned division of I64 bit patterns;
+    /// division by zero fails like checked division.
+    DivU64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 11 (opcode 84): unsigned remainder of I64 bit patterns.
+    RemU64 {
+        dst: Register,
+        lhs: Register,
+        rhs: Register,
+    },
+    /// ABI 11 (opcode 85): `dst = display(src)` treating the I64
+    /// register as an unsigned 64-bit pattern (UInt64 interpolation).
+    DisplayU64 {
+        dst: Register,
+        src: Register,
+    },
+    /// ABI 11 (opcode 86): `dst = display(src)` for an enum register:
+    /// the variant name, matching String-backed Swift enums and
+    /// Kotlin enum `toString()`. Payloads are ignored (the compiler
+    /// only emits this for payload-less enums).
+    DisplayEnum {
+        dst: Register,
         src: Register,
     },
 }
@@ -1197,6 +1359,170 @@ impl FunctionBody {
                     check(*src)?;
                     if !matches!(self.registers[object.0 as usize], RegisterType::Object(_)) {
                         return Err(ValidationError::RegisterTypeMismatch(*object));
+                    }
+                }
+                // ABI 11 opcodes (60..=70).
+                Instruction::StringTrim { dst, src }
+                | Instruction::StringLowercase { dst, src }
+                | Instruction::StringUppercase { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::String
+                        || self.registers[src.0 as usize] != RegisterType::String
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::StringContains { dst, src, needle }
+                | Instruction::StringStartsWith {
+                    dst,
+                    src,
+                    prefix: needle,
+                }
+                | Instruction::StringEndsWith {
+                    dst,
+                    src,
+                    suffix: needle,
+                } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    check(*needle)?;
+                    if self.registers[dst.0 as usize] != RegisterType::Bool
+                        || self.registers[src.0 as usize] != RegisterType::String
+                        || self.registers[needle.0 as usize] != RegisterType::String
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::StringSplit {
+                    dst,
+                    src,
+                    delimiter,
+                } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    check(*delimiter)?;
+                    let valid_dst = matches!(
+                        &self.registers[dst.0 as usize],
+                        RegisterType::List(element) if **element == RegisterType::String
+                    );
+                    if !valid_dst
+                        || self.registers[src.0 as usize] != RegisterType::String
+                        || self.registers[delimiter.0 as usize] != RegisterType::String
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::DisplayI32 { dst, src }
+                | Instruction::DisplayI64 { dst, src }
+                | Instruction::DisplayF64 { dst, src }
+                | Instruction::DisplayBool { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    let expected_src = match instruction {
+                        Instruction::DisplayI32 { .. } => RegisterType::I32,
+                        Instruction::DisplayI64 { .. } => RegisterType::I64,
+                        Instruction::DisplayF64 { .. } => RegisterType::F64,
+                        _ => RegisterType::Bool,
+                    };
+                    if self.registers[dst.0 as usize] != RegisterType::String
+                        || self.registers[src.0 as usize] != expected_src
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::BytesFromText { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::Bytes
+                        || self.registers[src.0 as usize] != RegisterType::String
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::BytesFromArray { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    let valid_src = matches!(
+                        &self.registers[src.0 as usize],
+                        RegisterType::List(element)
+                            if matches!(**element, RegisterType::I32 | RegisterType::I64)
+                    );
+                    if self.registers[dst.0 as usize] != RegisterType::Bytes || !valid_src {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::BytesCount { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::I32
+                        || self.registers[src.0 as usize] != RegisterType::Bytes
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                // ABI 11 narrow-numeric wraps (74..=79): same-type
+                // register transforms.
+                Instruction::WrapI8 { dst, src } | Instruction::WrapI16 { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::I32
+                        || self.registers[src.0 as usize] != RegisterType::I32
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::WrapU8 { dst, src }
+                | Instruction::WrapU16 { dst, src }
+                | Instruction::WrapU32 { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::I64
+                        || self.registers[src.0 as usize] != RegisterType::I64
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::RoundF32 { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::F64
+                        || self.registers[src.0 as usize] != RegisterType::F64
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::WrappingAddI64 { dst, lhs, rhs }
+                | Instruction::WrappingSubI64 { dst, lhs, rhs }
+                | Instruction::WrappingMulI64 { dst, lhs, rhs }
+                | Instruction::DivU64 { dst, lhs, rhs }
+                | Instruction::RemU64 { dst, lhs, rhs } => {
+                    check(*dst)?;
+                    check(*lhs)?;
+                    check(*rhs)?;
+                    if self.registers[dst.0 as usize] != RegisterType::I64
+                        || self.registers[lhs.0 as usize] != RegisterType::I64
+                        || self.registers[rhs.0 as usize] != RegisterType::I64
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::DisplayU64 { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::String
+                        || self.registers[src.0 as usize] != RegisterType::I64
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::DisplayEnum { dst, src } => {
+                    check(*dst)?;
+                    check(*src)?;
+                    if self.registers[dst.0 as usize] != RegisterType::String
+                        || !matches!(self.registers[src.0 as usize], RegisterType::ValueType(_))
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
                     }
                 }
             }

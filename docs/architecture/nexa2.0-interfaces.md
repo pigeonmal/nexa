@@ -41,6 +41,48 @@ NXVS v2, NXEF and the NXAH v1 handoff format keep their envelopes.
   Collection callbacks remain supported. VM closure instructions do not
   extend standalone source syntax.
 
+## ABI 11 language-parity checkpoint
+
+Opcodes 60–86 close the remaining statement-level language gaps between
+AOT and the portable VM (coverage: `portable_language_coverage.rs`):
+
+- Opcodes 60–66 lower the pure String methods (`trim`/`trimmed`,
+  `toLowercase`, `toUppercase`, `contains`, `startsWith`, `endsWith`,
+  `split`) in the VM with headless-oracle semantics, replacing the
+  previous capability rejection. Opcodes 67–70 and 85–86 are scalar
+  display conversions for interpolation (Bool/Int32/Int64/UInt64/
+  Float64/payload-less enum variant names).
+- Opcodes 71–73 lower `Bytes.fromText`/`fromArray`/`count`; the Bytes
+  type descriptor (kind tag 6) is now allocated by the compiler, and
+  literal Bytes constructors are state-initializer constants.
+- Opcodes 74–84 carry narrow numerics: Int8/Int16 sign-extend into I32,
+  UInt8/UInt16/UInt32 zero-extend into I64, UInt64 rides I64 bit
+  patterns with wrapping/unsigned ops, Float32 rounds into F64. Wrap
+  opcodes run at arithmetic/negation/return producers so every narrow
+  value is in range, matching the guide's wrap-at-width semantics.
+  Signed checked arithmetic became wrapping to match AOT (`&+` etc.);
+  only division/remainder by zero fails.
+- Declared async functions are never host entries, so uncalled or
+  awaited async helpers keep full register types and return values;
+  entry restrictions apply only to synthesized hooks/task bodies.
+  Unused parameters/receivers get entry dummy reads so inferred
+  arity prefixes stay intact. Class static fields lower as global
+  slots, present values wrap into optional returns and `let`
+  bindings, and `map[key] ?? fallback` uses a nil-on-absent scan
+  (ABI 8 opcodes) instead of trapping.
+
+Still outside the portable subset, each failing closed with a precise
+`UnsupportedPortableConstruct` diagnostic (tracked as rows in the
+coverage suite): computed render values (function calls, ternary,
+arithmetic interpolation, optional chains and transforms in render
+position, `derived`), remote/local-file images and placeholder
+options, screen presentation configuration (status bar, custom
+navigation title), horizontal FastList, background executors and
+OS-scheduled background tasks, `ComponentRef` on inlined custom
+components, Regex values, class stored-property initializers beyond
+constructor parameters, async class methods, `Time.*` (except sleep)
+and `Log.*` host grants, and `shuffled()`/`random()`.
+
 ## Step 2 verification (2026-12-15)
 
 The full-feature 50-sample warm reload benchmark (5 warmup + 50 measured edits

@@ -131,6 +131,8 @@ struct PortableTypes {
     /// ABI 9 synthetic result-enum descriptors keyed by (ok, err) types.
     result_ids: BTreeMap<(u32, u32), u32>,
     task_handle_id: Option<u32>,
+    /// ABI 11 Bytes descriptor (wire kind tag 6).
+    bytes_id: Option<u32>,
     /// ComponentRef handle descriptor (one synthetic record shape).
     component_ref_id: Option<u32>,
     /// `ComponentRefError<Failure>` enum descriptors keyed by failure
@@ -164,6 +166,7 @@ impl PortableTypes {
             triple_ids: BTreeMap::new(),
             result_ids: BTreeMap::new(),
             task_handle_id: None,
+            bytes_id: None,
             component_ref_id: None,
             component_ref_error_ids: BTreeMap::new(),
             plugin_error_ids: BTreeMap::new(),
@@ -313,9 +316,20 @@ impl PortableTypes {
         match ty {
             Type::String => Some(1),
             Type::Bool => Some(2),
-            Type::Numeric(NumericType::Int32) => Some(3),
-            Type::Numeric(NumericType::Int64) => Some(4),
-            Type::Numeric(NumericType::Float64) => Some(5),
+            // ABI 11 narrow numerics ride canonical descriptors:
+            // Int8/Int16 sign-extend into I32, UInt8/16/32 zero-extend
+            // into I64, UInt64 rides I64 bit patterns, Float32 rounds
+            // into F64. Wrap opcodes at producers keep every narrow
+            // value in range (see `wrap_numeric_value`).
+            Type::Numeric(NumericType::Int8 | NumericType::Int16 | NumericType::Int32) => Some(3),
+            Type::Numeric(
+                NumericType::Int64
+                | NumericType::UInt8
+                | NumericType::UInt16
+                | NumericType::UInt32
+                | NumericType::UInt64,
+            ) => Some(4),
+            Type::Numeric(NumericType::Float32 | NumericType::Float64) => Some(5),
             Type::Struct { name, .. } => self.struct_ids.get(name).copied(),
             Type::Enum(name) => self.enum_ids.get(name).copied(),
             Type::Array(element) => {
@@ -337,6 +351,7 @@ impl PortableTypes {
             // pair record). Their register representations are I64
             // tokens / lists / lists of pair records respectively.
             Type::TaskHandle => Some(self.task_handle_descriptor()),
+            Type::Bytes => Some(self.bytes_descriptor()),
             Type::ComponentRef { .. } => Some(self.component_ref_descriptor()),
             Type::ComponentRefError(inner) => {
                 let failure_id = if **inner == Type::Void {
@@ -438,6 +453,20 @@ impl PortableTypes {
             }
             _ => None,
         }
+    }
+
+    fn bytes_descriptor(&mut self) -> u32 {
+        if let Some(id) = self.bytes_id {
+            return id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.bytes_id = Some(id);
+        self.descriptors.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Bytes,
+        });
+        id
     }
 
     fn task_handle_descriptor(&mut self) -> u32 {
@@ -811,9 +840,10 @@ impl PortableTypes {
                 let inner_id = self.descriptor_id_for_register_type(inner);
                 self.optional_descriptor(inner_id).unwrap_or(0)
             }
-            // Bytes/closures are never allocated by this registry;
-            // mapping to an unallocated sentinel keeps callers fail-closed.
-            RegisterType::Bytes | RegisterType::Closure(_) => 0,
+            RegisterType::Bytes => self.bytes_descriptor(),
+            // Closures are never allocated by this registry; mapping to
+            // an unallocated sentinel keeps callers fail-closed.
+            RegisterType::Closure(_) => 0,
         }
     }
 }
@@ -855,7 +885,7 @@ fn descriptor_id_to_register_type(
                 ))),
             }
         }
-        TypeKind::Bytes => None,
+        TypeKind::Bytes => Some(RegisterType::Bytes),
         // ABI 10: class descriptors ride managed-heap object handles.
         TypeKind::Class(_) => Some(RegisterType::Object(id)),
     }
@@ -1897,6 +1927,42 @@ pub fn lower_portable_with_declarations_and_all_resources(
                 )
             })
         });
+    // ABI 11: pure String method opcodes and scalar display
+    // conversions (opcodes 60..=70). Mirrors the program validator.
+    let requires_abi11 = functions.iter().any(|function| {
+        function.instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                Instruction::StringTrim { .. }
+                    | Instruction::StringLowercase { .. }
+                    | Instruction::StringUppercase { .. }
+                    | Instruction::StringContains { .. }
+                    | Instruction::StringStartsWith { .. }
+                    | Instruction::StringEndsWith { .. }
+                    | Instruction::StringSplit { .. }
+                    | Instruction::DisplayI32 { .. }
+                    | Instruction::DisplayI64 { .. }
+                    | Instruction::DisplayF64 { .. }
+                    | Instruction::DisplayBool { .. }
+                    | Instruction::BytesFromText { .. }
+                    | Instruction::BytesFromArray { .. }
+                    | Instruction::BytesCount { .. }
+                    | Instruction::WrapI8 { .. }
+                    | Instruction::WrapI16 { .. }
+                    | Instruction::WrapU8 { .. }
+                    | Instruction::WrapU16 { .. }
+                    | Instruction::WrapU32 { .. }
+                    | Instruction::RoundF32 { .. }
+                    | Instruction::WrappingAddI64 { .. }
+                    | Instruction::WrappingSubI64 { .. }
+                    | Instruction::WrappingMulI64 { .. }
+                    | Instruction::DivU64 { .. }
+                    | Instruction::RemU64 { .. }
+                    | Instruction::DisplayU64 { .. }
+                    | Instruction::DisplayEnum { .. }
+            )
+        })
+    });
     let types_and_constants = TypesAndConstants {
         types: std::mem::take(&mut portable_types.descriptors),
         constants,
@@ -1904,7 +1970,9 @@ pub fn lower_portable_with_declarations_and_all_resources(
     let program = PortableProgram {
         manifest: Manifest {
             app_identity: module.app_name.clone(),
-            minimum_runtime_abi: if requires_abi10 {
+            minimum_runtime_abi: if requires_abi11 {
+                11
+            } else if requires_abi10 {
                 10
             } else if requires_abi9 {
                 9
@@ -2481,11 +2549,26 @@ fn collect_function_info(
 ) -> Result<BTreeMap<String, FunctionInfo>, PortableCompileError> {
     let mut output = BTreeMap::new();
     let mut ids = BTreeSet::new();
-    for function in module.functions.iter().chain(hook_functions.iter()) {
+    let declared_count = module.functions.len();
+    for (index, function) in module
+        .functions
+        .iter()
+        .chain(hook_functions.iter())
+        .enumerate()
+    {
         let path = format!("function `{}`", function.name);
         let is_awaited_helper = awaited.contains(&function.name);
+        // Declared async functions are only ever invoked by `await`
+        // from other functions, never by the host directly, so the
+        // startable-entry restrictions (Void result, scalar-only
+        // parameters, at least one suspension) apply solely to the
+        // synthesized hook/task-launch entries. An uncalled declared
+        // async function is dead code and must not reject the whole
+        // program — AOT compiles it freely.
+        let synthesized_entry = index >= declared_count;
+        let helper_treatment = !synthesized_entry || is_awaited_helper;
         if function.is_async {
-            validate_async_body(function, is_awaited_helper)?;
+            validate_async_body(function, helper_treatment)?;
         }
         // ABI 10: synchronous user-class methods without extra stored-
         // property initializers lower with the receiver as register 0
@@ -2495,7 +2578,7 @@ fn collect_function_info(
             && !function.is_async
             && function.class_initializers.is_empty();
         if (function.receiver.is_some() && !user_class_method)
-            || (function.is_async && !is_awaited_helper && !function.locals.is_empty())
+            || (function.is_async && synthesized_entry && !function.locals.is_empty())
             || (!function.class_initializers.is_empty() && !user_class_method)
         {
             return Err(unsupported(
@@ -2537,9 +2620,10 @@ fn collect_function_info(
         }
         for parameter in &function.parameters {
             // Startable async entries keep the scalar-only parameter
-            // subset; synchronous functions and awaited async helpers
-            // accept the full ABI 5/8 register types.
-            let resolved = if function.is_async && !is_awaited_helper {
+            // subset; synchronous functions, declared async functions,
+            // and awaited async helpers accept the full ABI 5/8
+            // register types.
+            let resolved = if function.is_async && synthesized_entry {
                 portable_type(&parameter.ty).map(|(ty, _)| ty)
             } else {
                 types.register_type(&parameter.ty)
@@ -2559,7 +2643,7 @@ fn collect_function_info(
         let result = if function.return_type == Type::Void {
             None
         } else {
-            let resolved = if function.is_async && !is_awaited_helper {
+            let resolved = if function.is_async && synthesized_entry {
                 portable_type(&function.return_type).map(|(ty, _)| ty)
             } else {
                 types.register_type(&function.return_type)
@@ -2568,7 +2652,7 @@ fn collect_function_info(
                 return Err(unsupported(
                     &path,
                     "return type",
-                    if function.is_async && !is_awaited_helper {
+                    if function.is_async && synthesized_entry {
                         "startable async entries must return Void"
                     } else {
                         "result type is outside the portable subset"
@@ -3326,6 +3410,9 @@ struct FunctionLowerer<'a> {
     /// ABI 10: register 0 holds the user-class receiver handle in
     /// class-method bodies (`Expr::This`); declared parameters follow.
     receiver_register: Option<Register>,
+    /// Whether any lowering site read the receiver handle (see the
+    /// unused-parameter entry reads in `lower`).
+    receiver_used: bool,
 }
 
 #[derive(Default)]
@@ -3416,6 +3503,7 @@ impl<'a> FunctionLowerer<'a> {
             current_screen: None,
             navigation: Default::default(),
             receiver_register,
+            receiver_used: false,
         })
     }
 
@@ -3466,13 +3554,19 @@ impl<'a> FunctionLowerer<'a> {
                 )
             })?;
             let (register, ty) = self.lower_expr(&local.initial, &path)?;
-            if ty != expected {
-                return Err(unsupported(
-                    &path,
-                    "local binding",
-                    "local initializer type does not match its declaration",
-                ));
-            }
+            let (register, ty) = if ty != expected {
+                let wrapped = self.wrap_present(register, &ty, &expected, &path)?;
+                if wrapped == register {
+                    return Err(unsupported(
+                        &path,
+                        "local binding",
+                        "local initializer type does not match its declaration",
+                    ));
+                }
+                (wrapped, expected.clone())
+            } else {
+                (register, ty)
+            };
             self.bind_local(&local.name, register, ty, &path)?;
         }
         Ok(())
@@ -3512,31 +3606,66 @@ impl<'a> FunctionLowerer<'a> {
                 &self.function.body,
                 &format!("function `{}`.body", self.function.name),
             )?;
-            if &ty != result_type {
-                return Err(unsupported(
-                    &format!("function `{}`.body", self.function.name),
-                    "function result",
-                    "expression type does not match declared result type",
-                ));
-            }
+            let result = self.wrap_return_value(
+                result,
+                &ty,
+                result_type,
+                &self.function.return_type,
+                &format!("function `{}`.body", self.function.name),
+            )?;
             self.instructions.push(Instruction::Return {
                 value: Some(result),
             });
         }
-        if self.used_parameters.len() != self.parameters.len() {
-            let unused = self
-                .parameters
-                .keys()
-                .find(|name| !self.used_parameters.contains(*name))
-                .cloned()
-                .unwrap_or_default();
-            return Err(unsupported(
-                &format!("function `{}`", self.function.name),
-                "unused parameter",
-                &format!(
-                    "parameter `{unused}` cannot be represented in the current bytecode function signature"
-                ),
-            ));
+        // Unused parameters (and an unused class receiver) cannot be
+        // represented in an inferred-arity prefix signature: the VM
+        // infers arity from the read-before-write register prefix, so
+        // a hole would truncate the signature. Emit a dead read of
+        // each unused slot into a scratch register at the function
+        // entry — the read makes the slot part of the input prefix
+        // without changing observable behavior. Jump targets shift by
+        // the prefix length.
+        let mut unused_slots: Vec<(Register, RegisterType)> = Vec::new();
+        if let Some(receiver) = self.receiver_register
+            && !self.receiver_used
+        {
+            unused_slots.push((receiver, self.registers[receiver.0 as usize].clone()));
+        }
+        for (name, register) in &self.parameters {
+            if !self.used_parameters.contains(name) {
+                unused_slots.push((*register, self.registers[register.0 as usize].clone()));
+            }
+        }
+        if !unused_slots.is_empty() {
+            let path = format!("function `{}`", self.function.name);
+            let mut prefix = Vec::with_capacity(unused_slots.len());
+            for (src, ty) in &unused_slots {
+                let scratch = self.allocate(ty.clone(), &path)?;
+                prefix.push(Instruction::Move {
+                    dst: scratch,
+                    src: *src,
+                });
+            }
+            let shift = u32::try_from(prefix.len()).map_err(|_| {
+                unsupported(
+                    &path,
+                    "register allocation",
+                    "register index limit exceeded",
+                )
+            })?;
+            for instruction in &mut self.instructions {
+                match instruction {
+                    Instruction::Jump { target } | Instruction::JumpIf { target, .. } => {
+                        *target += shift;
+                    }
+                    Instruction::EnterTry { catch_target, .. } => {
+                        *catch_target += shift;
+                    }
+                    _ => {}
+                }
+            }
+            prefix.append(&mut self.instructions);
+            self.instructions = prefix;
         }
         let body = FunctionBody {
             id: self.info.id,
@@ -3932,6 +4061,7 @@ impl<'a> FunctionLowerer<'a> {
                 .enumerate()
                 .find(|(_, (field, _))| field == name)
         {
+            self.receiver_used = true;
             let expected_ty = self.types.register_type(declared_ty).ok_or_else(|| {
                 unsupported(
                     path,
@@ -5084,13 +5214,13 @@ impl<'a> FunctionLowerer<'a> {
                         ));
                     };
                     let (register, ty) = self.lower_expr(value, &action_path)?;
-                    if &ty != result_type {
-                        return Err(unsupported(
-                            &action_path,
-                            "return",
-                            "returned value type does not match function result",
-                        ));
-                    }
+                    let register = self.wrap_return_value(
+                        register,
+                        &ty,
+                        result_type,
+                        &self.function.return_type,
+                        &action_path,
+                    )?;
                     self.instructions.push(Instruction::Return {
                         value: Some(register),
                     });
@@ -5214,13 +5344,22 @@ impl<'a> FunctionLowerer<'a> {
                         )
                     })?;
                     let (register, register_ty) = self.lower_expr(value, &action_path)?;
-                    if register_ty != expected {
-                        return Err(unsupported(
-                            &action_path,
-                            "local binding",
-                            "let value type does not match its declaration",
-                        ));
-                    }
+                    // Present-wrap into an optional declaration
+                    // (`let x: Int32? = 41`), mirroring return sites.
+                    let (register, register_ty) = if register_ty != expected {
+                        let wrapped =
+                            self.wrap_present(register, &register_ty, &expected, &action_path)?;
+                        if wrapped == register {
+                            return Err(unsupported(
+                                &action_path,
+                                "local binding",
+                                "let value type does not match its declaration",
+                            ));
+                        }
+                        (wrapped, expected.clone())
+                    } else {
+                        (register, register_ty)
+                    };
                     self.bind_local(name, register, register_ty, &action_path)?;
                     true
                 }
@@ -5977,42 +6116,11 @@ impl<'a> FunctionLowerer<'a> {
             }
             Expr::Bool(value) => self.emit_constant(Constant::Bool(*value), RegisterType::Bool),
             Expr::Number { raw, ty } => {
-                let Some(register_type) = numeric_register_type(*ty) else {
-                    return Err(unsupported(
-                        path,
-                        "numeric literal",
-                        "only Int32, Int64, and Float64 literals are supported",
-                    ));
-                };
-                let raw = raw.replace('_', "");
-                let value = match ty {
-                    NumericType::Int32 => Constant::I32(raw.parse().map_err(|_| {
-                        unsupported(path, "numeric literal", "invalid Int32 literal")
-                    })?),
-                    NumericType::Int64 => Constant::I64(raw.parse().map_err(|_| {
-                        unsupported(path, "numeric literal", "invalid Int64 literal")
-                    })?),
-                    NumericType::Float64 => {
-                        let number: f64 = raw.parse().map_err(|_| {
-                            unsupported(path, "numeric literal", "invalid Float64 literal")
-                        })?;
-                        if !number.is_finite() {
-                            return Err(unsupported(
-                                path,
-                                "numeric literal",
-                                "non-finite Float64 literals are not portable",
-                            ));
-                        }
-                        Constant::F64(number)
-                    }
-                    _ => {
-                        return Err(unsupported(
-                            path,
-                            "numeric literal",
-                            "numeric type is not represented by the current bytecode",
-                        ));
-                    }
-                };
+                let register_type = numeric_register_type(*ty).ok_or_else(|| {
+                    unsupported(path, "numeric literal", "numeric type is not represented")
+                })?;
+                let value = canonical_numeric_constant(raw, *ty)
+                    .map_err(|why| unsupported(path, "numeric literal", &why))?;
                 self.emit_constant(value, register_type)
             }
             Expr::Local(name, ty) => {
@@ -6110,6 +6218,7 @@ impl<'a> FunctionLowerer<'a> {
                         .enumerate()
                         .find(|(_, (field, _))| field == name)
                 {
+                    self.receiver_used = true;
                     let field_ty = self.types.register_type(declared_ty).ok_or_else(|| {
                         unsupported(
                             path,
@@ -6194,19 +6303,22 @@ impl<'a> FunctionLowerer<'a> {
                     ));
                 }
                 let dst = self.allocate(register_type.clone(), path)?;
+                // ABI 11: narrow types ride canonical registers;
+                // UInt64 uses wrapping bit-pattern addition.
                 self.instructions.push(match ty {
-                    NumericType::Int32 => Instruction::AddI32 { dst, lhs, rhs },
-                    NumericType::Int64 => Instruction::AddI64 { dst, lhs, rhs },
-                    NumericType::Float64 => Instruction::AddF64 { dst, lhs, rhs },
-                    _ => {
-                        return Err(unsupported(
-                            path,
-                            "addition",
-                            "numeric type is not represented by the current bytecode",
-                        ));
+                    NumericType::Int8 | NumericType::Int16 | NumericType::Int32 => {
+                        Instruction::AddI32 { dst, lhs, rhs }
+                    }
+                    NumericType::Int64
+                    | NumericType::UInt8
+                    | NumericType::UInt16
+                    | NumericType::UInt32 => Instruction::AddI64 { dst, lhs, rhs },
+                    NumericType::UInt64 => Instruction::WrappingAddI64 { dst, lhs, rhs },
+                    NumericType::Float32 | NumericType::Float64 => {
+                        Instruction::AddF64 { dst, lhs, rhs }
                     }
                 });
-                Ok((dst, register_type))
+                self.wrap_numeric_value(dst, *ty, path)
             }
             Expr::Binary { op, left, right } => self.lower_binary(*op, left, right, path),
             Expr::Not(value) => {
@@ -6253,25 +6365,87 @@ impl<'a> FunctionLowerer<'a> {
                     .0;
                 let dst = self.allocate(register_type.clone(), path)?;
                 self.instructions.push(match ty {
-                    NumericType::Int32 => Instruction::SubI32 {
+                    NumericType::Int8 | NumericType::Int16 | NumericType::Int32 => {
+                        Instruction::SubI32 {
+                            dst,
+                            lhs: zero,
+                            rhs: inner,
+                        }
+                    }
+                    NumericType::Int64
+                    | NumericType::UInt8
+                    | NumericType::UInt16
+                    | NumericType::UInt32 => Instruction::SubI64 {
                         dst,
                         lhs: zero,
                         rhs: inner,
                     },
-                    NumericType::Int64 => Instruction::SubI64 {
+                    NumericType::UInt64 => Instruction::WrappingSubI64 {
                         dst,
                         lhs: zero,
                         rhs: inner,
                     },
-                    _ => Instruction::SubF64 {
+                    NumericType::Float32 | NumericType::Float64 => Instruction::SubF64 {
                         dst,
                         lhs: zero,
                         rhs: inner,
                     },
                 });
-                Ok((dst, register_type))
+                self.wrap_numeric_value(dst, *ty, path)
             }
             Expr::LocalizedText { value, .. } => self.lower_expr(value, path),
+            // ABI 11: pure Bytes constructors/count (opcodes 71..=73).
+            Expr::BytesFromText { text } => {
+                let (text_reg, text_ty) = self.lower_expr(text, path)?;
+                if text_ty != RegisterType::String {
+                    return Err(unsupported(
+                        path,
+                        "Bytes.fromText call",
+                        "`Bytes.fromText` requires a String argument",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::Bytes, path)?;
+                self.instructions
+                    .push(Instruction::BytesFromText { dst, src: text_reg });
+                Ok((dst, RegisterType::Bytes))
+            }
+            Expr::BytesFromArray { values } => {
+                let (values_reg, values_ty) = self.lower_expr(values, path)?;
+                let valid = matches!(
+                    &values_ty,
+                    RegisterType::List(element)
+                        if matches!(**element, RegisterType::I32 | RegisterType::I64)
+                );
+                if !valid {
+                    return Err(unsupported(
+                        path,
+                        "Bytes.fromArray call",
+                        "`Bytes.fromArray` requires an integer array argument",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::Bytes, path)?;
+                self.instructions.push(Instruction::BytesFromArray {
+                    dst,
+                    src: values_reg,
+                });
+                Ok((dst, RegisterType::Bytes))
+            }
+            Expr::BytesCount { bytes } => {
+                let (bytes_reg, bytes_ty) = self.lower_expr(bytes, path)?;
+                if bytes_ty != RegisterType::Bytes {
+                    return Err(unsupported(
+                        path,
+                        "Bytes.count call",
+                        "`Bytes.count` requires a Bytes argument",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::I32, path)?;
+                self.instructions.push(Instruction::BytesCount {
+                    dst,
+                    src: bytes_reg,
+                });
+                Ok((dst, RegisterType::I32))
+            }
             Expr::Interpolation(parts) => self.lower_interpolation(parts, path),
             Expr::AnimatedState(name, ty) => {
                 self.lower_expr(&Expr::State(name.clone(), ty.clone()), path)
@@ -6548,6 +6722,7 @@ impl<'a> FunctionLowerer<'a> {
                         "`this` is only available inside a user-class method body",
                     ));
                 };
+                self.receiver_used = true;
                 let expected = self.types.register_type(receiver_ty).ok_or_else(|| {
                     unsupported(
                         path,
@@ -6597,12 +6772,13 @@ impl<'a> FunctionLowerer<'a> {
                 Ok((dst, expected))
             }
             Expr::Coalesce(lhs, rhs) => {
-                // ABI 8 narrow coalesce: non-optional identity, and
-                // map-index optionals (`map[key] ?? default`) lowered
-                // through `MapGet` (present keys deliver the value;
-                // absent keys trap like other failed index reads —
-                // full optional propagation remains a precise blocker
-                // elsewhere).
+                // Map-index optionals (`map[key] ?? default`) lower
+                // through a nil-on-absent scan over the pair list, so
+                // an absent key yields the fallback exactly like AOT
+                // (the previous `MapGet` lowering trapped on absent
+                // keys). The scan uses only ABI 8 opcodes, keeping
+                // these programs at minimum ABI 8. All other lhs
+                // shapes use the general path below.
                 let lhs_expr = match lhs.as_ref() {
                     Expr::Located { expression, .. } => expression.as_ref(),
                     other => other,
@@ -6611,9 +6787,10 @@ impl<'a> FunctionLowerer<'a> {
                     collection,
                     index,
                     collection_type: Type::Map(_, _),
-                    element_type,
+                    optional,
                     ..
                 } = lhs_expr
+                    && !*optional
                 {
                     let (collection_reg, collection_ty) = self.lower_expr(collection, path)?;
                     let RegisterType::List(element) = &collection_ty else {
@@ -6643,12 +6820,59 @@ impl<'a> FunctionLowerer<'a> {
                         ));
                     }
                     let dst = self.allocate(value_ty.clone(), path)?;
-                    self.instructions.push(Instruction::MapGet {
-                        dst,
-                        map: collection_reg,
-                        key: key_reg,
+                    let one = self.const_i32(1, path)?;
+                    let pair_reg = self.allocate(RegisterType::ValueType(pair_id), path)?;
+                    let pair_key = self.allocate(key_ty.clone(), path)?;
+                    let (loop_index, _len, loop_head, exit_jump) =
+                        self.emit_list_loop_header(collection_reg, path)?;
+                    self.instructions.push(Instruction::ListGet {
+                        dst: pair_reg,
+                        list: collection_reg,
+                        index: loop_index,
                     });
-                    let _ = element_type;
+                    self.instructions.push(Instruction::GetField {
+                        dst: pair_key,
+                        record: pair_reg,
+                        field: 0,
+                    });
+                    let equal = self.allocate(RegisterType::Bool, path)?;
+                    self.instructions.push(Instruction::Equal {
+                        dst: equal,
+                        lhs: pair_key,
+                        rhs: key_reg,
+                    });
+                    let match_jump = self.instructions.len();
+                    self.instructions.push(Instruction::JumpIf {
+                        condition: equal,
+                        target: 0,
+                    });
+                    self.emit_loop_step(loop_index, one, loop_head, path)?;
+                    // Absent key: evaluate the fallback (lazy, like
+                    // the general coalesce) and finish.
+                    let absent_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(exit_jump, absent_target, path)?;
+                    let (rhs_reg, rhs_ty) = self.lower_expr(rhs, path)?;
+                    if rhs_ty != value_ty {
+                        return Err(unsupported(
+                            path,
+                            "coalesce",
+                            "coalesce fallback type does not match the map value type",
+                        ));
+                    }
+                    self.instructions
+                        .push(Instruction::Move { dst, src: rhs_reg });
+                    let end_jump = self.instructions.len();
+                    self.instructions.push(Instruction::Jump { target: 0 });
+                    // Present key: deliver the entry value.
+                    let match_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(match_jump, match_target, path)?;
+                    self.instructions.push(Instruction::GetField {
+                        dst,
+                        record: pair_reg,
+                        field: 1,
+                    });
+                    let end_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump(end_jump, end_target, path)?;
                     return Ok((dst, value_ty));
                 }
                 let (lhs_reg, lhs_ty) = self.lower_expr(lhs, path)?;
@@ -7252,53 +7476,84 @@ impl<'a> FunctionLowerer<'a> {
                     ));
                 }
                 let dst = self.allocate(register_type.clone(), path)?;
+                // ABI 11: narrow types ride canonical registers;
+                // UInt64 uses wrapping/unsigned bit-pattern ops.
                 let instruction = match (op, ty) {
-                    (ArithmeticOp::Subtract, NumericType::Int32) => {
+                    (ArithmeticOp::Subtract, NumericType::Int8)
+                    | (ArithmeticOp::Subtract, NumericType::Int16)
+                    | (ArithmeticOp::Subtract, NumericType::Int32) => {
                         Instruction::SubI32 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Subtract, NumericType::Int64) => {
+                    (ArithmeticOp::Subtract, NumericType::Int64)
+                    | (ArithmeticOp::Subtract, NumericType::UInt8)
+                    | (ArithmeticOp::Subtract, NumericType::UInt16)
+                    | (ArithmeticOp::Subtract, NumericType::UInt32) => {
                         Instruction::SubI64 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Subtract, NumericType::Float64) => {
+                    (ArithmeticOp::Subtract, NumericType::UInt64) => {
+                        Instruction::WrappingSubI64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Subtract, NumericType::Float32)
+                    | (ArithmeticOp::Subtract, NumericType::Float64) => {
                         Instruction::SubF64 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Multiply, NumericType::Int32) => {
+                    (ArithmeticOp::Multiply, NumericType::Int8)
+                    | (ArithmeticOp::Multiply, NumericType::Int16)
+                    | (ArithmeticOp::Multiply, NumericType::Int32) => {
                         Instruction::MulI32 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Multiply, NumericType::Int64) => {
+                    (ArithmeticOp::Multiply, NumericType::Int64)
+                    | (ArithmeticOp::Multiply, NumericType::UInt8)
+                    | (ArithmeticOp::Multiply, NumericType::UInt16)
+                    | (ArithmeticOp::Multiply, NumericType::UInt32) => {
                         Instruction::MulI64 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Multiply, NumericType::Float64) => {
+                    (ArithmeticOp::Multiply, NumericType::UInt64) => {
+                        Instruction::WrappingMulI64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Multiply, NumericType::Float32)
+                    | (ArithmeticOp::Multiply, NumericType::Float64) => {
                         Instruction::MulF64 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Divide, NumericType::Int32) => {
+                    (ArithmeticOp::Divide, NumericType::Int8)
+                    | (ArithmeticOp::Divide, NumericType::Int16)
+                    | (ArithmeticOp::Divide, NumericType::Int32) => {
                         Instruction::DivI32 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Divide, NumericType::Int64) => {
+                    (ArithmeticOp::Divide, NumericType::Int64)
+                    | (ArithmeticOp::Divide, NumericType::UInt8)
+                    | (ArithmeticOp::Divide, NumericType::UInt16)
+                    | (ArithmeticOp::Divide, NumericType::UInt32) => {
                         Instruction::DivI64 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Divide, NumericType::Float64) => {
+                    (ArithmeticOp::Divide, NumericType::UInt64) => {
+                        Instruction::DivU64 { dst, lhs, rhs }
+                    }
+                    (ArithmeticOp::Divide, NumericType::Float32)
+                    | (ArithmeticOp::Divide, NumericType::Float64) => {
                         Instruction::DivF64 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Remainder, NumericType::Int32) => {
+                    (ArithmeticOp::Remainder, NumericType::Int8)
+                    | (ArithmeticOp::Remainder, NumericType::Int16)
+                    | (ArithmeticOp::Remainder, NumericType::Int32) => {
                         Instruction::RemI32 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Remainder, NumericType::Int64) => {
+                    (ArithmeticOp::Remainder, NumericType::Int64)
+                    | (ArithmeticOp::Remainder, NumericType::UInt8)
+                    | (ArithmeticOp::Remainder, NumericType::UInt16)
+                    | (ArithmeticOp::Remainder, NumericType::UInt32) => {
                         Instruction::RemI64 { dst, lhs, rhs }
                     }
-                    (ArithmeticOp::Remainder, NumericType::Float64) => {
-                        Instruction::RemF64 { dst, lhs, rhs }
+                    (ArithmeticOp::Remainder, NumericType::UInt64) => {
+                        Instruction::RemU64 { dst, lhs, rhs }
                     }
-                    _ => {
-                        return Err(unsupported(
-                            path,
-                            "arithmetic expression",
-                            "numeric type is not represented by the current bytecode",
-                        ));
+                    (ArithmeticOp::Remainder, NumericType::Float32)
+                    | (ArithmeticOp::Remainder, NumericType::Float64) => {
+                        Instruction::RemF64 { dst, lhs, rhs }
                     }
                 };
                 self.instructions.push(instruction);
-                Ok((dst, register_type))
+                self.wrap_numeric_value(dst, *ty, path)
             }
             _ => Err(unsupported(
                 path,
@@ -7306,6 +7561,90 @@ impl<'a> FunctionLowerer<'a> {
                 "expression is outside the current portable bytecode subset",
             )),
         }
+    }
+
+    /// ABI 11: wrap a canonical-register value into its narrow
+    /// numeric range (Int8/Int16 sign-extension, UInt8/16/32
+    /// zero-extension, Float32 rounding). Canonical types (Int32,
+    /// Int64, UInt64 bit patterns, Float64) pass through unchanged.
+    /// Producers call this so every narrow-typed value is in range at
+    /// every use site, matching the AOT wrap-at-width semantics.
+    fn wrap_numeric_value(
+        &mut self,
+        register: Register,
+        ty: NumericType,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        let (dst_ty, opcode) = match ty {
+            NumericType::Int8 => (RegisterType::I32, 0),
+            NumericType::Int16 => (RegisterType::I32, 1),
+            NumericType::UInt8 => (RegisterType::I64, 2),
+            NumericType::UInt16 => (RegisterType::I64, 3),
+            NumericType::UInt32 => (RegisterType::I64, 4),
+            NumericType::Float32 => (RegisterType::F64, 5),
+            NumericType::Int32
+            | NumericType::Int64
+            | NumericType::UInt64
+            | NumericType::Float64 => {
+                return Ok((
+                    register,
+                    numeric_register_type(ty).expect("canonical numeric type"),
+                ));
+            }
+        };
+        let dst = self.allocate(dst_ty.clone(), path)?;
+        self.instructions.push(match opcode {
+            0 => Instruction::WrapI8 { dst, src: register },
+            1 => Instruction::WrapI16 { dst, src: register },
+            2 => Instruction::WrapU8 { dst, src: register },
+            3 => Instruction::WrapU16 { dst, src: register },
+            4 => Instruction::WrapU32 { dst, src: register },
+            _ => Instruction::RoundF32 { dst, src: register },
+        });
+        Ok((dst, dst_ty))
+    }
+
+    /// Prepare a return value for the declared function result:
+    /// narrow-numeric wrap for numeric results (including the inner
+    /// type of optional results), then present-wrap into an optional
+    /// result when the value register is the inner type. Mismatches
+    /// fail with the caller's `return` construct wording via the
+    /// returned error from the check below.
+    fn wrap_return_value(
+        &mut self,
+        register: Register,
+        ty: &RegisterType,
+        result_ty: &RegisterType,
+        ir_return_type: &Type,
+        path: &str,
+    ) -> Result<Register, PortableCompileError> {
+        let numeric_ty = match ir_return_type {
+            Type::Numeric(numeric_ty) => Some(*numeric_ty),
+            Type::Optional(inner) => match &**inner {
+                Type::Numeric(numeric_ty) => Some(*numeric_ty),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut register = register;
+        if let Some(numeric_ty) = numeric_ty
+            && numeric_register_type(numeric_ty).as_ref() == Some(ty)
+        {
+            register = self.wrap_numeric_value(register, numeric_ty, path)?.0;
+        }
+        if ty == result_ty {
+            return Ok(register);
+        }
+        if let RegisterType::Optional(inner) = result_ty
+            && ty == inner.as_ref()
+        {
+            return self.wrap_present(register, ty, result_ty, path);
+        }
+        Err(unsupported(
+            path,
+            "return",
+            "returned value type does not match function result",
+        ))
     }
 
     /// ABI 10: if `actual_ty` is the present inner type of an optional
@@ -7512,7 +7851,12 @@ impl<'a> FunctionLowerer<'a> {
                 other => other,
             }
         };
-        if matches!(collection_type, Type::Map(_, _)) {
+        if matches!(collection_type, Type::Map(_, _))
+            || matches!(
+                collection_type,
+                Type::Optional(inner) if matches!(**inner, Type::Map(_, _))
+            )
+        {
             let (mut collection_reg, collection_ty) = self.lower_expr(collection, path)?;
             // `map?[k]` carries an optional map: unwrap on the present
             // path (guard emitted after the accumulator init below).
@@ -8126,6 +8470,60 @@ impl<'a> FunctionLowerer<'a> {
                 let (base_reg, base_ty) = self.lower_expr(base, path)?;
                 self.lower_field_get(base_reg, &base_ty, name, kind, field_type, path)
             }
+            // Class statics are module globals (`Class::field` slots in
+            // the states map); the Member base is the class type marker
+            // and is never evaluated.
+            MemberKind::ClassStaticField(field) => {
+                let Expr::State(
+                    _,
+                    Type::Class {
+                        name: class_name, ..
+                    },
+                ) = base
+                else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "class static access requires a class type marker",
+                    ));
+                };
+                let global_name = format!("{class_name}::{field}");
+                let Some(info) = self.states.get(&global_name) else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        &format!("class static `{global_name}` has no portable global slot"),
+                    ));
+                };
+                if self.types.register_type(field_type) != Some(info.register_type.clone()) {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "class static field type does not match its global slot",
+                    ));
+                }
+                let dst = self.allocate(info.register_type.clone(), path)?;
+                self.instructions.push(Instruction::LoadState {
+                    dst,
+                    state: info.id,
+                });
+                Ok((dst, info.register_type.clone()))
+            }
+            // ABI 11: `.trimmed` is sugar for the `trim()` String method.
+            MemberKind::StringTrimmed => {
+                let (base_reg, base_ty) = self.lower_expr(base, path)?;
+                if base_ty != RegisterType::String || *field_type != Type::String {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "`.trimmed` requires a String value in the portable subset",
+                    ));
+                }
+                let dst = self.allocate(RegisterType::String, path)?;
+                self.instructions
+                    .push(Instruction::StringTrim { dst, src: base_reg });
+                Ok((dst, RegisterType::String))
+            }
             MemberKind::CollectionCount => {
                 let (base_reg, base_ty) = self.lower_expr(base, path)?;
                 if !matches!(base_ty, RegisterType::List(_)) {
@@ -8709,14 +9107,67 @@ impl<'a> FunctionLowerer<'a> {
                 }
                 InterpolatedPart::Value(expr) => {
                     let (register, ty) = self.lower_expr(expr, path)?;
-                    if ty != RegisterType::String {
-                        return Err(unsupported(
-                            path,
-                            "interpolated value",
-                            "portable interpolation values must have String type; numeric/boolean display conversion has no ConcatString-compatible opcode",
-                        ));
+                    // ABI 11: scalar display conversions (opcodes
+                    // 67..=70, 85) render interpolated Bool/Int32/
+                    // Int64/Float64/UInt64 values exactly like AOT
+                    // string interpolation of the same value. UInt64
+                    // shares the I64 register, so its IR type is
+                    // recovered best-effort from typed IR nodes.
+                    match ty {
+                        RegisterType::String => register,
+                        RegisterType::Bool
+                        | RegisterType::I32
+                        | RegisterType::I64
+                        | RegisterType::F64 => {
+                            let dst = self.allocate(RegisterType::String, path)?;
+                            self.instructions.push(match ty {
+                                RegisterType::Bool => {
+                                    Instruction::DisplayBool { dst, src: register }
+                                }
+                                RegisterType::I32 => Instruction::DisplayI32 { dst, src: register },
+                                RegisterType::I64
+                                    if interpolated_numeric_type(expr)
+                                        == Some(NumericType::UInt64) =>
+                                {
+                                    Instruction::DisplayU64 { dst, src: register }
+                                }
+                                RegisterType::I64 => Instruction::DisplayI64 { dst, src: register },
+                                _ => Instruction::DisplayF64 { dst, src: register },
+                            });
+                            dst
+                        }
+                        RegisterType::ValueType(type_id) => {
+                            // ABI 11: payload-less enum display is the
+                            // variant name (String-backed Swift enums
+                            // and Kotlin enum toString agree).
+                            let payload_less_enum = self
+                                .types
+                                .descriptors
+                                .iter()
+                                .find(|descriptor| descriptor.id == type_id)
+                                .is_some_and(|descriptor| {
+                                    matches!(&descriptor.kind, TypeKind::Enum(variants) if variants.iter().all(|variant| variant.payload_type.is_none()))
+                                });
+                            if !payload_less_enum {
+                                return Err(unsupported(
+                                    path,
+                                    "interpolated value",
+                                    "portable interpolation values must have String, Bool, Int32, Int64, Float64, or payload-less enum type",
+                                ));
+                            }
+                            let dst = self.allocate(RegisterType::String, path)?;
+                            self.instructions
+                                .push(Instruction::DisplayEnum { dst, src: register });
+                            dst
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                path,
+                                "interpolated value",
+                                "portable interpolation values must have String, Bool, Int32, Int64, Float64, or payload-less enum type",
+                            ));
+                        }
                     }
-                    register
                 }
             };
             let dst = self.allocate(RegisterType::String, path)?;
@@ -9981,6 +10432,133 @@ impl<'a> FunctionLowerer<'a> {
                     path,
                     "plugin capability call",
                     &format!("internal `__NexaMap.{name}` form is outside the portable subset"),
+                )),
+            };
+        }
+        // ABI 11: pure String methods lower to dedicated String opcodes
+        // (60..=66) instead of host capabilities, matching the headless
+        // oracle semantics in testing.rs exactly.
+        if namespace == "__NexaString" {
+            let Some(receiver) = receiver else {
+                return Err(unsupported(
+                    path,
+                    "string method call",
+                    "internal `__NexaString` call without a string receiver",
+                ));
+            };
+            let (receiver_reg, receiver_ty) = self.lower_expr(receiver, path)?;
+            if receiver_ty != RegisterType::String {
+                return Err(unsupported(
+                    path,
+                    "string method call",
+                    "`__NexaString` receiver is not a portable String value",
+                ));
+            }
+            return match name {
+                "trim" | "toLowercase" | "toUppercase" => {
+                    if !arguments.is_empty() || *return_type != Type::String {
+                        return Err(unsupported(
+                            path,
+                            "string method call",
+                            &format!("`__NexaString.{name}` form is outside the portable subset"),
+                        ));
+                    }
+                    let dst = self.allocate(RegisterType::String, path)?;
+                    self.instructions.push(match name {
+                        "trim" => Instruction::StringTrim {
+                            dst,
+                            src: receiver_reg,
+                        },
+                        "toLowercase" => Instruction::StringLowercase {
+                            dst,
+                            src: receiver_reg,
+                        },
+                        _ => Instruction::StringUppercase {
+                            dst,
+                            src: receiver_reg,
+                        },
+                    });
+                    Ok((dst, RegisterType::String))
+                }
+                "contains" | "startsWith" | "endsWith" => {
+                    let Some((_, argument)) = arguments.first() else {
+                        return Err(unsupported(
+                            path,
+                            "string method call",
+                            &format!("`__NexaString.{name}` requires an argument"),
+                        ));
+                    };
+                    if arguments.len() != 1 || *return_type != Type::Bool {
+                        return Err(unsupported(
+                            path,
+                            "string method call",
+                            &format!("`__NexaString.{name}` form is outside the portable subset"),
+                        ));
+                    }
+                    let (arg_reg, arg_ty) = self.lower_expr(argument, path)?;
+                    if arg_ty != RegisterType::String {
+                        return Err(unsupported(
+                            path,
+                            "string method call",
+                            &format!("`__NexaString.{name}` argument is not a portable String"),
+                        ));
+                    }
+                    let dst = self.allocate(RegisterType::Bool, path)?;
+                    self.instructions.push(match name {
+                        "contains" => Instruction::StringContains {
+                            dst,
+                            src: receiver_reg,
+                            needle: arg_reg,
+                        },
+                        "startsWith" => Instruction::StringStartsWith {
+                            dst,
+                            src: receiver_reg,
+                            prefix: arg_reg,
+                        },
+                        _ => Instruction::StringEndsWith {
+                            dst,
+                            src: receiver_reg,
+                            suffix: arg_reg,
+                        },
+                    });
+                    Ok((dst, RegisterType::Bool))
+                }
+                "split" => {
+                    let Some((_, argument)) = arguments.first() else {
+                        return Err(unsupported(
+                            path,
+                            "string method call",
+                            "`__NexaString.split` requires a delimiter argument",
+                        ));
+                    };
+                    if arguments.len() != 1 || *return_type != Type::Array(Box::new(Type::String)) {
+                        return Err(unsupported(
+                            path,
+                            "string method call",
+                            "`__NexaString.split` form is outside the portable subset",
+                        ));
+                    }
+                    let (arg_reg, arg_ty) = self.lower_expr(argument, path)?;
+                    if arg_ty != RegisterType::String {
+                        return Err(unsupported(
+                            path,
+                            "string method call",
+                            "`__NexaString.split` delimiter is not a portable String",
+                        ));
+                    }
+                    let dst_ty = RegisterType::List(Box::new(RegisterType::String));
+                    let dst = self.allocate(dst_ty.clone(), path)?;
+                    self.instructions.push(Instruction::StringSplit {
+                        dst,
+                        src: receiver_reg,
+                        delimiter: arg_reg,
+                    });
+                    Ok((dst, dst_ty))
+                }
+                _ => Err(unsupported(
+                    path,
+                    "string method call",
+                    &format!("`__NexaString.{name}` is outside the portable subset"),
                 )),
             };
         }
@@ -13927,37 +14505,8 @@ fn lower_render_value(
             vec![],
         )),
         Expr::Number { raw, ty } => {
-            let raw = raw.replace('_', "");
-            let constant = match ty {
-                NumericType::Int32 => Constant::I32(
-                    raw.parse()
-                        .map_err(|_| unsupported(path, "text value", "invalid Int32 literal"))?,
-                ),
-                NumericType::Int64 => Constant::I64(
-                    raw.parse()
-                        .map_err(|_| unsupported(path, "text value", "invalid Int64 literal"))?,
-                ),
-                NumericType::Float64 => {
-                    let value: f64 = raw
-                        .parse()
-                        .map_err(|_| unsupported(path, "text value", "invalid Float64 literal"))?;
-                    if !value.is_finite() {
-                        return Err(unsupported(
-                            path,
-                            "text value",
-                            "non-finite Float64 literals are not portable",
-                        ));
-                    }
-                    Constant::F64(value)
-                }
-                _ => {
-                    return Err(unsupported(
-                        path,
-                        "text value",
-                        "only Int32, Int64, and Float64 literals are supported",
-                    ));
-                }
-            };
+            let constant = canonical_numeric_constant(raw, *ty)
+                .map_err(|why| unsupported(path, "text value", &why))?;
             Ok((
                 vec![TypedNodeValue::Constant(push_constant(
                     constants, constant, path,
@@ -14780,45 +15329,52 @@ fn lower_constant_expr(
         ),
         Expr::String(value) => (Constant::String(value.clone()), RegisterType::String),
         Expr::Bool(value) => (Constant::Bool(*value), RegisterType::Bool),
-        Expr::Number {
-            raw,
-            ty: NumericType::Int32,
-        } => (
-            Constant::I32(
-                raw.replace('_', "")
-                    .parse()
-                    .map_err(|_| "invalid Int32 state initializer".to_owned())?,
-            ),
-            RegisterType::I32,
-        ),
-        Expr::Number {
-            raw,
-            ty: NumericType::Int64,
-        } => (
-            Constant::I64(
-                raw.replace('_', "")
-                    .parse()
-                    .map_err(|_| "invalid Int64 state initializer".to_owned())?,
-            ),
-            RegisterType::I64,
-        ),
-        Expr::Number {
-            raw,
-            ty: NumericType::Float64,
-        } => {
-            let value: f64 = raw
-                .replace('_', "")
-                .parse()
-                .map_err(|_| "invalid Float64 state initializer".to_owned())?;
-            if !value.is_finite() {
-                return Err("non-finite Float64 state initializer".to_owned());
+        // ABI 11: literal Bytes constructors are state-initializer
+        // constants (UTF-8 text / wrapping byte values).
+        Expr::BytesFromText { text } => {
+            let (value, ty) = lower_constant_expr(text, types, &Type::String)?
+                .ok_or_else(|| "Bytes.fromText argument is not a constant".to_owned())?;
+            let Constant::String(text) = value else {
+                return Err("Bytes.fromText argument is not a string constant".to_owned());
+            };
+            if ty != RegisterType::String {
+                return Err("Bytes.fromText argument type mismatch".to_owned());
             }
-            (Constant::F64(value), RegisterType::F64)
+            (Constant::Bytes(text.into_bytes()), RegisterType::Bytes)
         }
-        Expr::Number { .. } => {
-            return Err(
-                "only Int32, Int64, and Float64 numeric initializers are supported".to_owned(),
-            );
+        Expr::BytesFromArray { values } => {
+            let (value, ty) = lower_constant_expr(
+                values,
+                types,
+                &Type::Array(Box::new(Type::Numeric(NumericType::UInt8))),
+            )?
+            .ok_or_else(|| "Bytes.fromArray argument is not a constant".to_owned())?;
+            let Constant::List(items) = value else {
+                return Err("Bytes.fromArray argument is not a list constant".to_owned());
+            };
+            if ty != RegisterType::List(Box::new(RegisterType::I64)) {
+                return Err("Bytes.fromArray argument type mismatch".to_owned());
+            }
+            let mut bytes = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Constant::I64(value) => bytes.push(value as u8),
+                    Constant::I32(value) => bytes.push(value as u8),
+                    _ => {
+                        return Err("Bytes.fromArray elements must be integer constants".to_owned());
+                    }
+                }
+            }
+            (Constant::Bytes(bytes), RegisterType::Bytes)
+        }
+        Expr::Number { raw, ty } => {
+            let register_ty = numeric_register_type(*ty)
+                .ok_or_else(|| "numeric initializer is outside the portable subset".to_owned())?;
+            (
+                canonical_numeric_constant(raw, *ty)
+                    .map_err(|why| format!("invalid numeric state initializer: {why}"))?,
+                register_ty,
+            )
         }
         Expr::Array(items) => {
             let Type::Array(element) = expected else {
@@ -15265,18 +15821,105 @@ fn portable_type(ty: &Type) -> Option<(RegisterType, u32)> {
 
 fn zero_constant(ty: NumericType) -> Constant {
     match ty {
-        NumericType::Int32 => Constant::I32(0),
-        NumericType::Int64 => Constant::I64(0),
-        _ => Constant::F64(0.0),
+        NumericType::Int8 | NumericType::Int16 | NumericType::Int32 => Constant::I32(0),
+        NumericType::Int64
+        | NumericType::UInt8
+        | NumericType::UInt16
+        | NumericType::UInt32
+        | NumericType::UInt64 => Constant::I64(0),
+        NumericType::Float32 | NumericType::Float64 => Constant::F64(0.0),
     }
 }
 
 fn numeric_register_type(ty: NumericType) -> Option<RegisterType> {
     match ty {
-        NumericType::Int32 => Some(RegisterType::I32),
-        NumericType::Int64 => Some(RegisterType::I64),
-        NumericType::Float64 => Some(RegisterType::F64),
+        NumericType::Int8 | NumericType::Int16 | NumericType::Int32 => Some(RegisterType::I32),
+        NumericType::Int64
+        | NumericType::UInt8
+        | NumericType::UInt16
+        | NumericType::UInt32
+        | NumericType::UInt64 => Some(RegisterType::I64),
+        NumericType::Float32 | NumericType::Float64 => Some(RegisterType::F64),
+    }
+}
+
+/// Best-effort IR numeric type of an interpolated expression, used
+/// only to pick the unsigned display opcode for UInt64 values
+/// (canonical I64 registers are shared with Int64). Covers the typed
+/// nodes that carry their result type directly.
+fn interpolated_numeric_type(expression: &Expr) -> Option<NumericType> {
+    match expression {
+        Expr::Located { expression, .. } => interpolated_numeric_type(expression),
+        Expr::Number { ty, .. } => Some(*ty),
+        Expr::Add(_, _, ty) => Some(*ty),
+        Expr::Negate { ty, .. } => Some(*ty),
+        Expr::Arithmetic { ty, .. } => Some(*ty),
+        Expr::State(_, Type::Numeric(ty)) | Expr::Local(_, Type::Numeric(ty)) => Some(*ty),
+        Expr::Member {
+            field_type: Type::Numeric(ty),
+            ..
+        } => Some(*ty),
+        Expr::Index {
+            element_type: Type::Numeric(ty),
+            ..
+        } => Some(*ty),
+        Expr::Call {
+            return_type: Type::Numeric(ty),
+            ..
+        } => Some(*ty),
+        Expr::Selection {
+            value_type: Type::Numeric(ty),
+            ..
+        } => Some(*ty),
+        Expr::Coalesce(lhs, _) => interpolated_numeric_type(lhs),
         _ => None,
+    }
+}
+
+/// Parse a numeric literal into its canonical portable constant
+/// (ABI 11 narrow mapping; see `descriptor_id`). Range validation
+/// already happened in semantic lowering, so parse failures here are
+/// defensive. Non-finite float results are rejected, matching the
+/// previous Float64-only rule.
+fn canonical_numeric_constant(raw: &str, ty: NumericType) -> Result<Constant, String> {
+    let raw = raw.replace('_', "");
+    let invalid = || "invalid numeric literal".to_owned();
+    match ty {
+        NumericType::Int8 => Ok(Constant::I32(i32::from(
+            raw.parse::<i8>().map_err(|_| invalid())?,
+        ))),
+        NumericType::Int16 => Ok(Constant::I32(i32::from(
+            raw.parse::<i16>().map_err(|_| invalid())?,
+        ))),
+        NumericType::Int32 => Ok(Constant::I32(raw.parse().map_err(|_| invalid())?)),
+        NumericType::Int64 => Ok(Constant::I64(raw.parse().map_err(|_| invalid())?)),
+        NumericType::UInt8 => Ok(Constant::I64(i64::from(
+            raw.parse::<u8>().map_err(|_| invalid())?,
+        ))),
+        NumericType::UInt16 => Ok(Constant::I64(i64::from(
+            raw.parse::<u16>().map_err(|_| invalid())?,
+        ))),
+        NumericType::UInt32 => Ok(Constant::I64(i64::from(
+            raw.parse::<u32>().map_err(|_| invalid())?,
+        ))),
+        NumericType::UInt64 => Ok(Constant::I64(
+            raw.parse::<u64>().map_err(|_| invalid())? as i64
+        )),
+        NumericType::Float32 => {
+            let value = raw.parse::<f32>().map_err(|_| invalid())?;
+            let value = f64::from(value);
+            if !value.is_finite() {
+                return Err("non-finite Float32 literal".to_owned());
+            }
+            Ok(Constant::F64(value))
+        }
+        NumericType::Float64 => {
+            let value: f64 = raw.parse().map_err(|_| invalid())?;
+            if !value.is_finite() {
+                return Err("non-finite Float64 literal".to_owned());
+            }
+            Ok(Constant::F64(value))
+        }
     }
 }
 

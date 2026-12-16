@@ -1048,7 +1048,7 @@ unsafe fn load_program_at_revision(
         Ok(program) => program,
         Err(_) => return NexaFfiStatus::InvalidProgram,
     };
-    if decoded.manifest.minimum_runtime_abi > 10 || decoded.manifest.semantic_contract_version != 1
+    if decoded.manifest.minimum_runtime_abi > 11 || decoded.manifest.semantic_contract_version != 1
     {
         return NexaFfiStatus::InvalidProgram;
     }
@@ -3106,15 +3106,15 @@ mod tests {
     }
 
     #[test]
-    fn load_program_gate_accepts_abi10_and_rejects_abi11_without_commit() {
+    fn load_program_gate_accepts_abi11_and_rejects_abi12_without_commit() {
         let runtime = NexaRuntime::new(0);
         let runtime_ptr = &runtime as *const _ as *mut _;
 
-        // ABI 10 is the current host ceiling (Step 1: optional values,
-        // closures, sortedBy/groupedBy, managed heap). ABI 11 is a future
-        // feature ABI and must be rejected without committing anything.
+        // ABI 11 is the current host ceiling (pure String methods and
+        // scalar display conversions, opcodes 60..=70). ABI 12 is a
+        // future feature ABI and must be rejected without committing.
         let mut future = portable_state_program();
-        future.manifest.minimum_runtime_abi = 11;
+        future.manifest.minimum_runtime_abi = 12;
         let future_bytes = future.encode().expect("encode ABI 11 program");
         assert_eq!(
             unsafe {
@@ -3129,8 +3129,8 @@ mod tests {
         );
 
         let mut abi10 = portable_state_program();
-        abi10.manifest.minimum_runtime_abi = 10;
-        let abi10_bytes = abi10.encode().expect("encode ABI 10 program");
+        abi10.manifest.minimum_runtime_abi = 11;
+        let abi10_bytes = abi10.encode().expect("encode ABI 11 program");
         assert_eq!(
             unsafe {
                 nexa_runtime_load_program_v1(

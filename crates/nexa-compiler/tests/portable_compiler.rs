@@ -470,45 +470,58 @@ fn rejects_async_forms_outside_the_single_empty_catch_sleep_subset() {
     // Non-empty flat catches around suspensions are supported by the
     // unified handler lowering (covered in portable_final_constructs);
     // the remaining cases stay precise blockers.
-    let cases = [
-        (
-            r#"
-async fn pause() -> Void {
-    Task.launch(executor: TaskExecutor.Main) { }
-}
-app UnsupportedTaskLaunch { Text("unsupported") }
-"#,
-            "async function body",
-        ),
-        (
-            r#"
+    let cases = [(
+        r#"
 async fn pause(handle: TaskHandle) -> Void {
     Task.cancel(handle: handle)
 }
 app UnsupportedTaskCancel { Text("unsupported") }
 "#,
-            "task cancellation",
-        ),
-        (
-            r#"
-async fn pause(values: Array<Int32>) -> Void {
-    try { await Time.sleep(milliseconds: 1) } catch { }
+        "task cancellation",
+    )];
+    // A Main-executor `Task.launch` inside a declared async function
+    // lowers (spawn inside an async body is supported); it was only
+    // rejected before when uncalled async functions were misclassified
+    // as startable entries requiring a suspension.
+    compile_portable(
+        r#"
+async fn pause() -> Void {
+    Task.launch(executor: TaskExecutor.Main) { }
 }
-app UnsupportedAsyncParameter { Text("unsupported") }
+app SupportedTaskLaunch { Text("supported") }
 "#,
-            "parameter type",
-        ),
-        (
-            r#"
+    )
+    .expect("Main task launch inside a declared async function lowers");
+    // Declared async functions with non-scalar parameters or non-Void
+    // results are awaited helpers (or dead code when uncalled) — never
+    // host entries — so they lower with the full register types,
+    // matching AOT. Cover the awaited forms positively here:
+    for source in [
+        r#"
+async fn pause(values: Array<Int32>) -> Int32 {
+    try { await Time.sleep(milliseconds: 1) } catch { }
+    return values.count
+}
+app AwaitedAsyncParameter {
+    state r: Int32 = 0
+    onAppear async { try { r = await pause([1, 2, 3]) } catch { r = -1 } }
+    Text("supported")
+}
+    "#,
+        r#"
 async fn pause() -> String {
     try { await Time.sleep(milliseconds: 1) } catch { }
     return "done"
 }
-app UnsupportedAsyncResult { Text("unsupported") }
-"#,
-            "async return type",
-        ),
-    ];
+app AwaitedAsyncResult {
+    state r: String = ""
+    onAppear async { try { r = await pause() } catch { r = "failed" } }
+    Text("supported")
+}
+    "#,
+    ] {
+        compile_portable(source).expect("awaited async helper lowers with full register types");
+    }
 
     for (source, expected_construct) in cases {
         let error = compile_portable(source).expect_err("unsupported async form fails closed");

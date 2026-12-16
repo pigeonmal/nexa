@@ -1981,7 +1981,34 @@ fn validate_function_indexes(
             | Instruction::UnwrapOptional { .. }
             | Instruction::OptionalIsSome { .. }
             | Instruction::SortList { .. }
-            | Instruction::GroupList { .. } => {
+            | Instruction::GroupList { .. }
+            | Instruction::StringTrim { .. }
+            | Instruction::StringLowercase { .. }
+            | Instruction::StringUppercase { .. }
+            | Instruction::StringContains { .. }
+            | Instruction::StringStartsWith { .. }
+            | Instruction::StringEndsWith { .. }
+            | Instruction::StringSplit { .. }
+            | Instruction::DisplayI32 { .. }
+            | Instruction::DisplayI64 { .. }
+            | Instruction::DisplayF64 { .. }
+            | Instruction::DisplayBool { .. }
+            | Instruction::BytesFromText { .. }
+            | Instruction::BytesFromArray { .. }
+            | Instruction::BytesCount { .. }
+            | Instruction::WrapI8 { .. }
+            | Instruction::WrapI16 { .. }
+            | Instruction::WrapU8 { .. }
+            | Instruction::WrapU16 { .. }
+            | Instruction::WrapU32 { .. }
+            | Instruction::RoundF32 { .. }
+            | Instruction::WrappingAddI64 { .. }
+            | Instruction::WrappingSubI64 { .. }
+            | Instruction::WrappingMulI64 { .. }
+            | Instruction::DivU64 { .. }
+            | Instruction::RemU64 { .. }
+            | Instruction::DisplayU64 { .. }
+            | Instruction::DisplayEnum { .. } => {
                 // Register shapes are enforced by FunctionBody::validate.
             }
             // ABI 10: closure targets must name declared functions.
@@ -4332,6 +4359,110 @@ fn write_instruction(w: &mut Writer, i: &Instruction) -> Result<(), ProgramError
             w.u16(*field);
             reg(w, *src)
         }
+        // ABI 11 opcodes (60..=70).
+        Instruction::StringTrim { dst, src }
+        | Instruction::StringLowercase { dst, src }
+        | Instruction::StringUppercase { dst, src }
+        | Instruction::DisplayI32 { dst, src }
+        | Instruction::DisplayI64 { dst, src }
+        | Instruction::DisplayF64 { dst, src }
+        | Instruction::DisplayBool { dst, src } => {
+            let opcode = match i {
+                Instruction::StringTrim { .. } => 60,
+                Instruction::StringLowercase { .. } => 61,
+                Instruction::StringUppercase { .. } => 62,
+                Instruction::DisplayI32 { .. } => 67,
+                Instruction::DisplayI64 { .. } => 68,
+                Instruction::DisplayF64 { .. } => 69,
+                _ => 70,
+            };
+            w.u8(opcode);
+            reg(w, *dst);
+            reg(w, *src)
+        }
+        Instruction::StringContains { dst, src, needle }
+        | Instruction::StringStartsWith {
+            dst,
+            src,
+            prefix: needle,
+        }
+        | Instruction::StringEndsWith {
+            dst,
+            src,
+            suffix: needle,
+        } => {
+            let opcode = match i {
+                Instruction::StringContains { .. } => 63,
+                Instruction::StringStartsWith { .. } => 64,
+                _ => 65,
+            };
+            w.u8(opcode);
+            reg(w, *dst);
+            reg(w, *src);
+            reg(w, *needle)
+        }
+        Instruction::StringSplit {
+            dst,
+            src,
+            delimiter,
+        } => {
+            w.u8(66);
+            reg(w, *dst);
+            reg(w, *src);
+            reg(w, *delimiter)
+        }
+        Instruction::BytesFromText { dst, src } => {
+            w.u8(71);
+            reg(w, *dst);
+            reg(w, *src)
+        }
+        Instruction::BytesFromArray { dst, src } => {
+            w.u8(72);
+            reg(w, *dst);
+            reg(w, *src)
+        }
+        Instruction::BytesCount { dst, src } => {
+            w.u8(73);
+            reg(w, *dst);
+            reg(w, *src)
+        }
+        Instruction::WrapI8 { dst, src }
+        | Instruction::WrapI16 { dst, src }
+        | Instruction::WrapU8 { dst, src }
+        | Instruction::WrapU16 { dst, src }
+        | Instruction::WrapU32 { dst, src }
+        | Instruction::RoundF32 { dst, src }
+        | Instruction::DisplayU64 { dst, src }
+        | Instruction::DisplayEnum { dst, src } => {
+            let opcode = match i {
+                Instruction::WrapI8 { .. } => 74,
+                Instruction::WrapI16 { .. } => 75,
+                Instruction::WrapU8 { .. } => 76,
+                Instruction::WrapU16 { .. } => 77,
+                Instruction::WrapU32 { .. } => 78,
+                Instruction::RoundF32 { .. } => 79,
+                Instruction::DisplayU64 { .. } => 85,
+                _ => 86,
+            };
+            w.u8(opcode);
+            reg(w, *dst);
+            reg(w, *src)
+        }
+        Instruction::WrappingAddI64 { dst, lhs, rhs }
+        | Instruction::WrappingSubI64 { dst, lhs, rhs }
+        | Instruction::WrappingMulI64 { dst, lhs, rhs }
+        | Instruction::DivU64 { dst, lhs, rhs }
+        | Instruction::RemU64 { dst, lhs, rhs } => {
+            let opcode = match i {
+                Instruction::WrappingAddI64 { .. } => 80,
+                Instruction::WrappingSubI64 { .. } => 81,
+                Instruction::WrappingMulI64 { .. } => 82,
+                Instruction::DivU64 { .. } => 83,
+                _ => 84,
+            };
+            w.u8(opcode);
+            three_reg(w, *dst, *lhs, *rhs)
+        }
     }
     Ok(())
 }
@@ -4578,6 +4709,97 @@ fn read_instruction(r: &mut Reader<'_>) -> Result<Instruction, ProgramError> {
             let field = r.u16()?;
             let src = read_reg(r)?;
             Instruction::SetObjectField { object, field, src }
+        }
+        // ABI 11 opcodes (60..=70).
+        60..=62 | 67..=70 => {
+            let tag = r.b[r.p - 1];
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            match tag {
+                60 => Instruction::StringTrim { dst, src },
+                61 => Instruction::StringLowercase { dst, src },
+                62 => Instruction::StringUppercase { dst, src },
+                67 => Instruction::DisplayI32 { dst, src },
+                68 => Instruction::DisplayI64 { dst, src },
+                69 => Instruction::DisplayF64 { dst, src },
+                _ => Instruction::DisplayBool { dst, src },
+            }
+        }
+        63..=65 => {
+            let tag = r.b[r.p - 1];
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            let third = read_reg(r)?;
+            match tag {
+                63 => Instruction::StringContains {
+                    dst,
+                    src,
+                    needle: third,
+                },
+                64 => Instruction::StringStartsWith {
+                    dst,
+                    src,
+                    prefix: third,
+                },
+                _ => Instruction::StringEndsWith {
+                    dst,
+                    src,
+                    suffix: third,
+                },
+            }
+        }
+        66 => {
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            let delimiter = read_reg(r)?;
+            Instruction::StringSplit {
+                dst,
+                src,
+                delimiter,
+            }
+        }
+        71 => {
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            Instruction::BytesFromText { dst, src }
+        }
+        72 => {
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            Instruction::BytesFromArray { dst, src }
+        }
+        73 => {
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            Instruction::BytesCount { dst, src }
+        }
+        74..=79 | 85..=86 => {
+            let tag = r.b[r.p - 1];
+            let dst = read_reg(r)?;
+            let src = read_reg(r)?;
+            match tag {
+                74 => Instruction::WrapI8 { dst, src },
+                75 => Instruction::WrapI16 { dst, src },
+                76 => Instruction::WrapU8 { dst, src },
+                77 => Instruction::WrapU16 { dst, src },
+                78 => Instruction::WrapU32 { dst, src },
+                79 => Instruction::RoundF32 { dst, src },
+                85 => Instruction::DisplayU64 { dst, src },
+                _ => Instruction::DisplayEnum { dst, src },
+            }
+        }
+        80..=84 => {
+            let tag = r.b[r.p - 1];
+            let dst = read_reg(r)?;
+            let lhs = read_reg(r)?;
+            let rhs = read_reg(r)?;
+            match tag {
+                80 => Instruction::WrappingAddI64 { dst, lhs, rhs },
+                81 => Instruction::WrappingSubI64 { dst, lhs, rhs },
+                82 => Instruction::WrappingMulI64 { dst, lhs, rhs },
+                83 => Instruction::DivU64 { dst, lhs, rhs },
+                _ => Instruction::RemU64 { dst, lhs, rhs },
+            }
         }
         _ => return Err(ProgramError::InvalidPayload("instruction opcode")),
     })

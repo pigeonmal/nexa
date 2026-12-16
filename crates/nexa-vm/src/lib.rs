@@ -2790,13 +2790,16 @@ impl VerifiedProgram {
                             })?;
                     context.state.set(identity, value);
                 }
+                // Integer arithmetic wraps at the declared width,
+                // matching the language guide and both AOT backends
+                // (Swift `&+`/`&-`/`&*`, Kotlin wrapping operators).
                 Instruction::AddI32 { dst, lhs, rhs } => {
                     let a = as_i32(self.read_register(id, *lhs, function, &registers)?)?;
                     let b = as_i32(self.read_register(id, *rhs, function, &registers)?)?;
                     self.write_register(
                         id,
                         *dst,
-                        Value::I32(a.checked_add(b).ok_or(VmError::IntegerOverflow)?),
+                        Value::I32(a.wrapping_add(b)),
                         function,
                         &mut registers,
                     )?;
@@ -2807,7 +2810,7 @@ impl VerifiedProgram {
                     self.write_register(
                         id,
                         *dst,
-                        Value::I64(a.checked_add(b).ok_or(VmError::IntegerOverflow)?),
+                        Value::I64(a.wrapping_add(b)),
                         function,
                         &mut registers,
                     )?;
@@ -2847,6 +2850,335 @@ impl VerifiedProgram {
                     joined.push_str(a);
                     joined.push_str(b);
                     self.write_register(id, *dst, Value::String(joined), function, &mut registers)?;
+                }
+                // ABI 11: pure String methods and display conversions.
+                // Semantics mirror the headless oracle in
+                // nexa-compiler's testing.rs (`trim`, `to_lowercase`,
+                // `to_uppercase`, `split`, `contains`, `starts_with`,
+                // `ends_with`); empty split delimiters split into
+                // characters.
+                Instruction::StringTrim { dst, src }
+                | Instruction::StringLowercase { dst, src }
+                | Instruction::StringUppercase { dst, src } => {
+                    let Value::String(text) =
+                        self.read_register(id, *src, function, &registers)?.clone()
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    let transformed = match instruction {
+                        Instruction::StringTrim { .. } => text.trim().to_owned(),
+                        Instruction::StringLowercase { .. } => text.to_lowercase(),
+                        _ => text.to_uppercase(),
+                    };
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String(transformed),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::StringContains { dst, src, needle }
+                | Instruction::StringStartsWith {
+                    dst,
+                    src,
+                    prefix: needle,
+                }
+                | Instruction::StringEndsWith {
+                    dst,
+                    src,
+                    suffix: needle,
+                } => {
+                    let text = self.read_register(id, *src, function, &registers)?.clone();
+                    let needle_value = self
+                        .read_register(id, *needle, function, &registers)?
+                        .clone();
+                    let (Value::String(text), Value::String(needle)) = (text, needle_value) else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    let result = match instruction {
+                        Instruction::StringContains { .. } => text.contains(&needle),
+                        Instruction::StringStartsWith { .. } => text.starts_with(&needle),
+                        _ => text.ends_with(&needle),
+                    };
+                    self.write_register(id, *dst, Value::Bool(result), function, &mut registers)?;
+                }
+                Instruction::StringSplit {
+                    dst,
+                    src,
+                    delimiter,
+                } => {
+                    let text = self.read_register(id, *src, function, &registers)?.clone();
+                    let delimiter_value = self
+                        .read_register(id, *delimiter, function, &registers)?
+                        .clone();
+                    let (Value::String(text), Value::String(delimiter)) = (text, delimiter_value)
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    let parts: Vec<Value> = if delimiter.is_empty() {
+                        text.chars().map(|c| Value::String(c.to_string())).collect()
+                    } else {
+                        text.split(&delimiter)
+                            .map(|part| Value::String(part.to_owned()))
+                            .collect()
+                    };
+                    if parts.len() > 100_000 {
+                        return Err(VmError::ValueLimitExceeded);
+                    }
+                    self.write_register(id, *dst, Value::List(parts), function, &mut registers)?;
+                }
+                Instruction::DisplayI32 { dst, src } => {
+                    let value = as_i32(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String(value.to_string()),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::DisplayI64 { dst, src } => {
+                    let value = as_i64(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String(value.to_string()),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::DisplayF64 { dst, src } => {
+                    let value = as_f64(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String(format!("{value:?}")),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::DisplayBool { dst, src } => {
+                    let Value::Bool(value) =
+                        self.read_register(id, *src, function, &registers)?.clone()
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String(value.to_string()),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::BytesFromText { dst, src } => {
+                    let Value::String(text) =
+                        self.read_register(id, *src, function, &registers)?.clone()
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    if text.len() > self.limits.max_value_bytes {
+                        return Err(VmError::ValueLimitExceeded);
+                    }
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::Bytes(text.into_bytes()),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::BytesFromArray { dst, src } => {
+                    let Value::List(items) =
+                        self.read_register(id, *src, function, &registers)?.clone()
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    let mut bytes = Vec::with_capacity(items.len());
+                    for item in &items {
+                        let value = match item {
+                            Value::I32(value) => i64::from(*value),
+                            Value::I64(value) => *value,
+                            _ => {
+                                return Err(VmError::RegisterTypeMismatch {
+                                    function: id,
+                                    register: *src,
+                                });
+                            }
+                        };
+                        bytes.push(value as u8);
+                    }
+                    self.write_register(id, *dst, Value::Bytes(bytes), function, &mut registers)?;
+                }
+                Instruction::BytesCount { dst, src } => {
+                    let Value::Bytes(bytes) =
+                        self.read_register(id, *src, function, &registers)?.clone()
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    let count =
+                        i32::try_from(bytes.len()).map_err(|_| VmError::ValueLimitExceeded)?;
+                    self.write_register(id, *dst, Value::I32(count), function, &mut registers)?;
+                }
+                // ABI 11: narrow-numeric wraps and UInt64 bit-pattern
+                // arithmetic/display. Canonical registers carry narrow
+                // values (Int8/16 sign-extended in I32, UInt8/16/32
+                // zero-extended in I64, UInt64 as I64 bits, Float32
+                // rounded in F64); producers wrap results here so every
+                // narrow value is in range at every use site.
+                Instruction::WrapI8 { dst, src } => {
+                    let value = as_i32(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I32(i32::from(value as i8)),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::WrapI16 { dst, src } => {
+                    let value = as_i32(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I32(i32::from(value as i16)),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::WrapU8 { dst, src } => {
+                    let value = as_i64(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I64(i64::from(value as u8)),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::WrapU16 { dst, src } => {
+                    let value = as_i64(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I64(i64::from(value as u16)),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::WrapU32 { dst, src } => {
+                    let value = as_i64(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I64(i64::from(value as u32)),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::RoundF32 { dst, src } => {
+                    let value = as_f64(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::F64(f64::from(value as f32)),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::WrappingAddI64 { dst, lhs, rhs }
+                | Instruction::WrappingSubI64 { dst, lhs, rhs }
+                | Instruction::WrappingMulI64 { dst, lhs, rhs } => {
+                    let a = as_i64(self.read_register(id, *lhs, function, &registers)?)?;
+                    let b = as_i64(self.read_register(id, *rhs, function, &registers)?)?;
+                    let result = match instruction {
+                        Instruction::WrappingAddI64 { .. } => a.wrapping_add(b),
+                        Instruction::WrappingSubI64 { .. } => a.wrapping_sub(b),
+                        _ => a.wrapping_mul(b),
+                    };
+                    self.write_register(id, *dst, Value::I64(result), function, &mut registers)?;
+                }
+                Instruction::DivU64 { dst, lhs, rhs } | Instruction::RemU64 { dst, lhs, rhs } => {
+                    let a = as_i64(self.read_register(id, *lhs, function, &registers)?)? as u64;
+                    let b = as_i64(self.read_register(id, *rhs, function, &registers)?)? as u64;
+                    if b == 0 {
+                        return Err(VmError::DivisionByZero);
+                    }
+                    let result = if matches!(instruction, Instruction::DivU64 { .. }) {
+                        a / b
+                    } else {
+                        a % b
+                    };
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::I64(result as i64),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::DisplayU64 { dst, src } => {
+                    let value = as_i64(self.read_register(id, *src, function, &registers)?)?;
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String((value as u64).to_string()),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::DisplayEnum { dst, src } => {
+                    let value = self.read_register(id, *src, function, &registers)?.clone();
+                    let Value::Enum {
+                        type_id, variant, ..
+                    } = value
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    let Some(TypeKind::Enum(variants)) = self.types.get(&type_id) else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    let Some(variant_decl) = variants.get(variant as usize) else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *src,
+                        });
+                    };
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String(variant_decl.name.clone()),
+                        function,
+                        &mut registers,
+                    )?;
                 }
                 Instruction::Less { dst, lhs, rhs }
                 | Instruction::LessEqual { dst, lhs, rhs }
@@ -2907,23 +3239,25 @@ impl VerifiedProgram {
                         0 | 3 | 6 | 9 => {
                             let a = as_i32(self.read_register(id, lhs, function, &registers)?)?;
                             let b = as_i32(self.read_register(id, rhs, function, &registers)?)?;
+                            // Wrap at width (guide/AOT): MIN / -1 wraps
+                            // to MIN and MIN % -1 is 0; only division
+                            // and remainder by zero fail.
                             let r = match kind {
-                                0 => a.checked_sub(b),
-                                3 => a.checked_mul(b),
+                                0 => a.wrapping_sub(b),
+                                3 => a.wrapping_mul(b),
                                 6 => {
                                     if b == 0 {
                                         return Err(VmError::DivisionByZero);
                                     }
-                                    a.checked_div(b)
+                                    a.wrapping_div(b)
                                 }
                                 _ => {
                                     if b == 0 {
                                         return Err(VmError::DivisionByZero);
                                     }
-                                    a.checked_rem(b)
+                                    a.wrapping_rem(b)
                                 }
-                            }
-                            .ok_or(VmError::IntegerOverflow)?;
+                            };
                             Value::I32(r)
                         }
                         2 | 5 | 8 | 11 => {
@@ -2940,22 +3274,21 @@ impl VerifiedProgram {
                             let a = as_i64(self.read_register(id, lhs, function, &registers)?)?;
                             let b = as_i64(self.read_register(id, rhs, function, &registers)?)?;
                             let r = match kind {
-                                1 => a.checked_sub(b),
-                                4 => a.checked_mul(b),
+                                1 => a.wrapping_sub(b),
+                                4 => a.wrapping_mul(b),
                                 7 => {
                                     if b == 0 {
                                         return Err(VmError::DivisionByZero);
                                     }
-                                    a.checked_div(b)
+                                    a.wrapping_div(b)
                                 }
                                 _ => {
                                     if b == 0 {
                                         return Err(VmError::DivisionByZero);
                                     }
-                                    a.checked_rem(b)
+                                    a.wrapping_rem(b)
                                 }
-                            }
-                            .ok_or(VmError::IntegerOverflow)?;
+                            };
                             Value::I64(r)
                         }
                     };
@@ -4559,6 +4892,150 @@ fn verify_aggregate_instruction(
                 return Err(mismatch(*src));
             }
         }
+        // ABI 11: String methods and display conversions.
+        Instruction::StringTrim { dst, src }
+        | Instruction::StringLowercase { dst, src }
+        | Instruction::StringUppercase { dst, src } => {
+            if register_type(*dst)? != RegisterType::String
+                || register_type(*src)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::StringContains { dst, src, needle }
+        | Instruction::StringStartsWith {
+            dst,
+            src,
+            prefix: needle,
+        }
+        | Instruction::StringEndsWith {
+            dst,
+            src,
+            suffix: needle,
+        } => {
+            if register_type(*dst)? != RegisterType::Bool
+                || register_type(*src)? != RegisterType::String
+                || register_type(*needle)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::StringSplit {
+            dst,
+            src,
+            delimiter,
+        } => {
+            let expected_dst = RegisterType::List(Box::new(RegisterType::String));
+            if register_type(*dst)? != expected_dst
+                || register_type(*src)? != RegisterType::String
+                || register_type(*delimiter)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::DisplayI32 { dst, src } => {
+            if register_type(*dst)? != RegisterType::String
+                || register_type(*src)? != RegisterType::I32
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::DisplayI64 { dst, src } => {
+            if register_type(*dst)? != RegisterType::String
+                || register_type(*src)? != RegisterType::I64
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::DisplayF64 { dst, src } => {
+            if register_type(*dst)? != RegisterType::String
+                || register_type(*src)? != RegisterType::F64
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::DisplayBool { dst, src } => {
+            if register_type(*dst)? != RegisterType::String
+                || register_type(*src)? != RegisterType::Bool
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::BytesFromText { dst, src } => {
+            if register_type(*dst)? != RegisterType::Bytes
+                || register_type(*src)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::BytesFromArray { dst, src } => {
+            let valid_src = matches!(
+                register_type(*src)?,
+                RegisterType::List(element)
+                    if matches!(*element, RegisterType::I32 | RegisterType::I64)
+            );
+            if register_type(*dst)? != RegisterType::Bytes || !valid_src {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::BytesCount { dst, src } => {
+            if register_type(*dst)? != RegisterType::I32
+                || register_type(*src)? != RegisterType::Bytes
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::WrapI8 { dst, src } | Instruction::WrapI16 { dst, src } => {
+            if register_type(*dst)? != RegisterType::I32
+                || register_type(*src)? != RegisterType::I32
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::WrapU8 { dst, src }
+        | Instruction::WrapU16 { dst, src }
+        | Instruction::WrapU32 { dst, src } => {
+            if register_type(*dst)? != RegisterType::I64
+                || register_type(*src)? != RegisterType::I64
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::RoundF32 { dst, src } => {
+            if register_type(*dst)? != RegisterType::F64
+                || register_type(*src)? != RegisterType::F64
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::WrappingAddI64 { dst, lhs, rhs }
+        | Instruction::WrappingSubI64 { dst, lhs, rhs }
+        | Instruction::WrappingMulI64 { dst, lhs, rhs }
+        | Instruction::DivU64 { dst, lhs, rhs }
+        | Instruction::RemU64 { dst, lhs, rhs } => {
+            if register_type(*dst)? != RegisterType::I64
+                || register_type(*lhs)? != RegisterType::I64
+                || register_type(*rhs)? != RegisterType::I64
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::DisplayU64 { dst, src } => {
+            if register_type(*dst)? != RegisterType::String
+                || register_type(*src)? != RegisterType::I64
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::DisplayEnum { dst, src } => {
+            let is_enum = matches!(
+                register_type(*src)?,
+                RegisterType::ValueType(type_id) if matches!(types.get(&type_id), Some(TypeKind::Enum(_)))
+            );
+            if register_type(*dst)? != RegisterType::String || !is_enum {
+                return Err(mismatch(*dst));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -4820,6 +5297,50 @@ fn for_each_read_register<F: FnMut(Register)>(instruction: &Instruction, mut f: 
             f(*object);
             f(*src);
         }
+        Instruction::StringTrim { src, .. }
+        | Instruction::StringLowercase { src, .. }
+        | Instruction::StringUppercase { src, .. }
+        | Instruction::DisplayI32 { src, .. }
+        | Instruction::DisplayI64 { src, .. }
+        | Instruction::DisplayF64 { src, .. }
+        | Instruction::DisplayBool { src, .. }
+        | Instruction::BytesFromText { src, .. }
+        | Instruction::BytesFromArray { src, .. }
+        | Instruction::BytesCount { src, .. }
+        | Instruction::WrapI8 { src, .. }
+        | Instruction::WrapI16 { src, .. }
+        | Instruction::WrapU8 { src, .. }
+        | Instruction::WrapU16 { src, .. }
+        | Instruction::WrapU32 { src, .. }
+        | Instruction::RoundF32 { src, .. }
+        | Instruction::DisplayU64 { src, .. }
+        | Instruction::DisplayEnum { src, .. } => f(*src),
+        Instruction::WrappingAddI64 { lhs, rhs, .. }
+        | Instruction::WrappingSubI64 { lhs, rhs, .. }
+        | Instruction::WrappingMulI64 { lhs, rhs, .. }
+        | Instruction::DivU64 { lhs, rhs, .. }
+        | Instruction::RemU64 { lhs, rhs, .. } => {
+            f(*lhs);
+            f(*rhs);
+        }
+        Instruction::StringContains { src, needle, .. }
+        | Instruction::StringStartsWith {
+            src,
+            prefix: needle,
+            ..
+        }
+        | Instruction::StringEndsWith {
+            src,
+            suffix: needle,
+            ..
+        } => {
+            f(*src);
+            f(*needle);
+        }
+        Instruction::StringSplit { src, delimiter, .. } => {
+            f(*src);
+            f(*delimiter);
+        }
         Instruction::Throw { src } => f(*src),
         Instruction::EnterTry { .. } | Instruction::ExitTry => {}
         Instruction::ListLen { list, .. } => f(*list),
@@ -4877,7 +5398,34 @@ fn for_each_written_register<F: FnMut(Register)>(instruction: &Instruction, mut 
         | Instruction::MakeClosure { dst, .. }
         | Instruction::MakeObject { dst, .. }
         | Instruction::GetObjectField { dst, .. }
+        | Instruction::StringTrim { dst, .. }
+        | Instruction::StringLowercase { dst, .. }
+        | Instruction::StringUppercase { dst, .. }
+        | Instruction::StringContains { dst, .. }
+        | Instruction::StringStartsWith { dst, .. }
+        | Instruction::StringEndsWith { dst, .. }
+        | Instruction::StringSplit { dst, .. }
+        | Instruction::DisplayI32 { dst, .. }
+        | Instruction::DisplayI64 { dst, .. }
+        | Instruction::DisplayF64 { dst, .. }
+        | Instruction::DisplayBool { dst, .. }
+        | Instruction::BytesFromText { dst, .. }
+        | Instruction::BytesFromArray { dst, .. }
+        | Instruction::BytesCount { dst, .. }
+        | Instruction::WrapI8 { dst, .. }
+        | Instruction::WrapI16 { dst, .. }
+        | Instruction::WrapU8 { dst, .. }
+        | Instruction::WrapU16 { dst, .. }
+        | Instruction::WrapU32 { dst, .. }
+        | Instruction::RoundF32 { dst, .. }
+        | Instruction::DisplayU64 { dst, .. }
+        | Instruction::DisplayEnum { dst, .. }
         | Instruction::ListGet { dst, .. } => f(*dst),
+        Instruction::WrappingAddI64 { dst, .. }
+        | Instruction::WrappingSubI64 { dst, .. }
+        | Instruction::WrappingMulI64 { dst, .. }
+        | Instruction::DivU64 { dst, .. }
+        | Instruction::RemU64 { dst, .. } => f(*dst),
         Instruction::Call { dst, .. }
         | Instruction::CallHost { dst, .. }
         | Instruction::CallHostAsync { dst, .. }
