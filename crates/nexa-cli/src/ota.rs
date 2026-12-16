@@ -2214,7 +2214,7 @@ mod tests {
 
         fs::write(
             &source,
-            "app Unsupported { Image(url: \"https://example.com/a.png\", description: \"a\") }",
+            "app Unsupported { Image(url: \"https://example.com/a.png\", description: \"a\").sharedElement(id: \"hero\") }",
         )
         .unwrap();
         let rejected = temp.path().join("unsupported.nxota");

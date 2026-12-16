@@ -186,9 +186,18 @@ internal fun NexaPortableNodeHost(
         }
         is NexaPortableNode.ImageNode -> {
             val resources = LocalNexaPortableResources.current
-            val image = produceState<Bitmap?>(null, resources, node.resourceIdentifier) {
+            val resolvedRemoteUrl = node.remoteUrl?.let {
+                resolveText(it, bindings, rowIndex, contentCatalogs, sectionIndex)
+            }
+            val image = produceState<Bitmap?>(null, resources, node.resourceIdentifier, resolvedRemoteUrl) {
                 value = withContext(Dispatchers.IO) {
-                    resources.file(node.resourceIdentifier)?.let(::decodePortableImage)
+                    if (node.resourceIdentifier.isNotEmpty()) {
+                        resources.file(node.resourceIdentifier)?.let(::decodePortableImage)
+                    } else if (!resolvedRemoteUrl.isNullOrEmpty()) {
+                        loadPortableRemoteImage(resolvedRemoteUrl)
+                    } else {
+                        null
+                    }
                 }
             }.value
             // The style background (when present) supersedes the catalog
@@ -204,8 +213,23 @@ internal fun NexaPortableNodeHost(
                 }
                 .then(if (placeholderColor != null) Modifier.background(placeholderColor) else Modifier)
             if (image == null) {
-                // Missing and malformed resources mount as an accessible empty surface.
-                Box(placeholderModifier)
+                // Missing, loading, or failed resources mount the placeholder node or an accessible empty surface.
+                if (node.placeholder != null) {
+                    Box(placeholderModifier) {
+                        NexaPortableNodeHost(
+                            node = node.placeholder,
+                            bindings = bindings,
+                            dispatch = dispatch,
+                            navigate = navigate,
+                            rowIndex = rowIndex,
+                            sectionIndex = sectionIndex,
+                            rowContext = rowContext,
+                            rowCollectionSource = rowCollectionSource,
+                        )
+                    }
+                } else {
+                    Box(placeholderModifier)
+                }
             } else {
                 Image(
                     bitmap = image.asImageBitmap(),
@@ -322,6 +346,51 @@ private fun decodePortableImage(file: java.io.File): Bitmap? {
             return null
         }
         file.inputStream().use { BitmapFactory.decodeStream(it) }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** Fetches and decodes bounded remote/local-file images; disallowed schemes/hosts or errors stay null. */
+private fun loadPortableRemoteImage(
+    urlString: String,
+    allowLocalFileUrls: Boolean = false,
+    allowedHosts: Set<String>? = null,
+): Bitmap? {
+    return try {
+        val uri = java.net.URI(urlString)
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme == "file") {
+            if (!allowLocalFileUrls) return null
+            val path = uri.path ?: return null
+            return decodePortableImage(java.io.File(path))
+        }
+        if (scheme != "https") return null
+        if (allowedHosts != null) {
+            val host = uri.host?.lowercase() ?: return null
+            if (host !in allowedHosts) return null
+        }
+        val connection = (java.net.URL(urlString).openConnection() as? java.net.HttpURLConnection)
+            ?: return null
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 10_000
+        connection.instanceFollowRedirects = true
+        try {
+            if (connection.responseCode !in 200..299) return null
+            val bytes = connection.inputStream.use { it.readBytes() }
+            if (bytes.isEmpty() || bytes.size > 16 * 1024 * 1024) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth !in 1..NEXA_PORTABLE_MAX_IMAGE_DIMENSION ||
+                bounds.outHeight !in 1..NEXA_PORTABLE_MAX_IMAGE_DIMENSION ||
+                bounds.outWidth.toLong() * bounds.outHeight.toLong() > NEXA_PORTABLE_MAX_IMAGE_PIXELS
+            ) {
+                return null
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } finally {
+            connection.disconnect()
+        }
     } catch (_: Exception) {
         null
     }
@@ -458,59 +527,114 @@ internal fun NexaPortableAppHost(
                 val backTitleText = resolveText(presentation.navigationBackTitle)
                 val tint = resolveText(presentation.navigationTint)?.let(::parsePortableHexColor)
                 val background = resolveText(presentation.navigationBackground)?.let(::parsePortableHexColor)
+                val screenDispatch: (UInt, ULong, ULong, List<NexaPortableValue>) -> Unit = { functionId, _, cancellationScope, arguments ->
+                    if (dispatchWithArguments != null) {
+                        dispatchWithArguments(functionId, screen.id.toULong(), cancellationScope, arguments)
+                    } else {
+                        dispatch(functionId, screen.id.toULong(), cancellationScope)
+                    }
+                }
+                val screenNavigate: (Long) -> Unit = { destination ->
+                    if (program.screens.any { candidate -> candidate.id == destination }) {
+                        navigation?.ordinaryPush()
+                        navController.navigate("screen/$destination")
+                    }
+                }
                 androidx.compose.material3.Scaffold(
                     topBar = {
-                        androidx.compose.material3.TopAppBar(
-                            title = {
-                                if (titleText != null && subtitleText != null) {
-                                    Column {
-                                        Text(titleText)
-                                        Text(subtitleText, style = androidx.compose.material3.MaterialTheme.typography.labelMedium)
-                                    }
-                                } else {
-                                    Text(
-                                        titleText ?: presentationCatalogs
-                                            .localizedText(screen.title, screen.title),
-                                    )
-                                }
-                            },
-                            navigationIcon = {
-                                if (presentation.hidesBackButton != true &&
-                                    (backTitleText != null || navController.previousBackStackEntry != null)
-                                ) {
-                                    androidx.compose.material3.IconButton(onClick = {
-                                        if (navController.popBackStack()) {
-                                            navigation?.back(NexaNavigationEvent("navigation.back", null), nativePop = true)
+                        Column {
+                            androidx.compose.material3.TopAppBar(
+                                title = {
+                                    if (presentation.customTitleContent.isNotEmpty()) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            presentation.customTitleContent.forEach { item ->
+                                                NexaPortableNodeHost(
+                                                    node = item,
+                                                    bindings = bindings,
+                                                    dispatch = screenDispatch,
+                                                    navigate = screenNavigate,
+                                                )
+                                            }
                                         }
-                                    }) { Text(backTitleText ?: "‹") }
-                                }
-                            },
-                            colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
-                                containerColor = background
-                                    ?: androidx.compose.material3.TopAppBarDefaults.topAppBarColors().containerColor,
-                                titleContentColor = tint
-                                    ?: androidx.compose.material3.TopAppBarDefaults.topAppBarColors().titleContentColor,
-                            ),
-                        )
+                                    } else if (titleText != null && subtitleText != null) {
+                                        Column {
+                                            Text(titleText)
+                                            Text(subtitleText, style = androidx.compose.material3.MaterialTheme.typography.labelMedium)
+                                        }
+                                    } else {
+                                        Text(
+                                            titleText ?: presentationCatalogs
+                                                .localizedText(screen.title, screen.title),
+                                        )
+                                    }
+                                },
+                                navigationIcon = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (presentation.hidesBackButton != true &&
+                                            (backTitleText != null || navController.previousBackStackEntry != null)
+                                        ) {
+                                            androidx.compose.material3.IconButton(onClick = {
+                                                if (navController.popBackStack()) {
+                                                    navigation?.back(NexaNavigationEvent("navigation.back", null), nativePop = true)
+                                                }
+                                            }) { Text(backTitleText ?: "‹") }
+                                        }
+                                        presentation.leadingToolbarItems.forEach { item ->
+                                            NexaPortableNodeHost(
+                                                node = item,
+                                                bindings = bindings,
+                                                dispatch = screenDispatch,
+                                                navigate = screenNavigate,
+                                            )
+                                        }
+                                    }
+                                },
+                                actions = {
+                                    presentation.trailingToolbarItems.forEach { item ->
+                                        NexaPortableNodeHost(
+                                            node = item,
+                                            bindings = bindings,
+                                            dispatch = screenDispatch,
+                                            navigate = screenNavigate,
+                                        )
+                                    }
+                                },
+                                colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
+                                    containerColor = background
+                                        ?: androidx.compose.material3.TopAppBarDefaults.topAppBarColors().containerColor,
+                                    titleContentColor = tint
+                                        ?: androidx.compose.material3.TopAppBarDefaults.topAppBarColors().titleContentColor,
+                                ),
+                            )
+                            val searchQuerySource = presentation.searchQuery
+                            val searchSetterId = presentation.searchQuerySetterFunctionId
+                            if (searchQuerySource != null && searchSetterId != null) {
+                                val currentSearch = resolveText(searchQuerySource).orEmpty()
+                                val promptText = resolveText(presentation.searchPrompt) ?: "Search"
+                                androidx.compose.material3.OutlinedTextField(
+                                    value = currentSearch,
+                                    onValueChange = { updated ->
+                                        screenDispatch(
+                                            searchSetterId,
+                                            screen.id.toULong(),
+                                            0uL,
+                                            listOf(NexaPortableValue.StringValue(updated)),
+                                        )
+                                    },
+                                    placeholder = { Text(promptText) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
                     },
                 ) {
                     Box(modifier = Modifier.padding(it)) {
                         NexaPortableNodeHost(
                             node = screen.content,
                             bindings = bindings,
-                            dispatch = { functionId, _, cancellationScope, arguments ->
-                                if (dispatchWithArguments != null) {
-                                    dispatchWithArguments(functionId, screen.id.toULong(), cancellationScope, arguments)
-                                } else {
-                                    dispatch(functionId, screen.id.toULong(), cancellationScope)
-                                }
-                            },
-                            navigate = { destination ->
-                                if (program.screens.any { candidate -> candidate.id == destination }) {
-                                    navigation?.ordinaryPush()
-                                    navController.navigate("screen/$destination")
-                                }
-                            },
+                            dispatch = screenDispatch,
+                            navigate = screenNavigate,
                         )
                     }
                 }

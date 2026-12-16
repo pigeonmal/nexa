@@ -1700,31 +1700,72 @@ enum NexaPortableProgramDecoder {
                     throw NexaPortableProgramDecodeError.unsupportedVersion
                 }
                 guard values.count == 3,
-                      node.childSlots.isEmpty,
-                      node.bindings.allSatisfy({ dynamicBindingIDs.contains($0) }),
                       node.functions.isEmpty,
-                      case .constant(let resourceConstantID) = values[0],
                       case .bool(let fill) = values[1],
                       case .constant(let descriptionConstantID) = values[2],
-                      let resourceValue = constants[safe: Int(resourceConstantID)],
                       let descriptionValue = constants[safe: Int(descriptionConstantID)],
-                      case .string(let resourceKey) = resourceValue,
-                      case .string(let description) = descriptionValue,
-                      let resource = resourceKeys[resourceKey],
-                      NexaPortableResourceDescriptor.imageMediaTypes.contains(resource.mediaType),
-                      resourceKey.hasPrefix("resource-") else {
+                      case .string(let description) = descriptionValue else {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape(
-                        "Image requires an ABI 4 packaged resource, fit flag, accessibility description, and no children or bindings"
+                        "Image requires a source, fit flag, accessibility description, and no functions"
                     )
                 }
-                output = .image(
-                    id: id,
-                    resourceKey: resourceKey,
-                    byteLength: resource.byteLength,
-                    sha256: resource.sha256,
-                    fill: fill,
-                    accessibilityDescription: description
-                )
+                if case .constant(let resourceConstantID) = values[0],
+                   let resourceValue = constants[safe: Int(resourceConstantID)],
+                   case .string(let resourceKey) = resourceValue,
+                   resourceKey.hasPrefix("resource-") {
+                    guard node.childSlots.isEmpty,
+                          node.bindings.allSatisfy({ dynamicBindingIDs.contains($0) }),
+                          let resource = resourceKeys[resourceKey],
+                          NexaPortableResourceDescriptor.imageMediaTypes.contains(resource.mediaType) else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "Image requires an ABI 4 packaged resource, fit flag, accessibility description, and no children or bindings"
+                        )
+                    }
+                    output = .image(
+                        id: id,
+                        resourceKey: resourceKey,
+                        byteLength: resource.byteLength,
+                        sha256: resource.sha256,
+                        fill: fill,
+                        accessibilityDescription: description
+                    )
+                } else {
+                    guard minimumRuntimeABI >= 12,
+                          node.childSlots.count <= 1 else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "Remote Image requires ABI 12 and at most one placeholder child slot"
+                        )
+                    }
+                    let remoteURL = try textArgument(values[0], nodeID: id)
+                    if case let .constant(urlString) = remoteURL,
+                       !urlString.hasPrefix("https://"),
+                       !urlString.hasPrefix("file://") {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "Remote Image URL must use https:// or file://"
+                        )
+                    }
+                    let placeholder: NexaPortableNode?
+                    if let slot = childSlots.first {
+                        guard slot.count == 1 else {
+                            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                                "Image placeholder slot must contain one node"
+                            )
+                        }
+                        placeholder = slot[0]
+                    } else {
+                        placeholder = nil
+                    }
+                    output = .image(
+                        id: id,
+                        resourceKey: "",
+                        byteLength: 0,
+                        sha256: Data(),
+                        fill: fill,
+                        accessibilityDescription: description,
+                        remoteURL: remoteURL,
+                        placeholder: placeholder
+                    )
+                }
             case 2:
                 guard values.count == 1,
                       node.childSlots.isEmpty,
@@ -2075,9 +2116,13 @@ enum NexaPortableProgramDecoder {
                     continue
                 }
                 if let first = abi8Tags.first, first == 29 {
-                    guard minimumRuntimeABI >= 12, values.count == 10, node.functions.isEmpty else {
+                    guard minimumRuntimeABI >= 12,
+                          values.count == 10 || values.count == 12,
+                          node.functions.count <= 1,
+                          childSlots.isEmpty || childSlots.count == 3 else {
                         throw NexaPortableProgramDecodeError.unsupportedProgramShape(
-                            "navigation title marker requires [29, mask, fields...]")
+                            "navigation title marker requires [29, mask, fields...]"
+                        )
                     }
                     guard case .i64(let mask) = values[1],
                           case .bool(let hidesBack) = values[5],
@@ -2103,6 +2148,28 @@ enum NexaPortableProgramDecoder {
                     }
                     if mask & 256 != 0 { presentation.titleDisplayLarge = mode == 1 }
                     if mask & 512 != 0 { presentation.titleLeadingAligned = alignment == 1 }
+                    if mask & 1024 != 0 {
+                        guard values.count == 12, let setterID = node.functions.first else {
+                            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                                "searchable navigation title requires search text argument and setter function"
+                            )
+                        }
+                        presentation.searchQuery = try textArgument(values[10], nodeID: id)
+                        presentation.searchQuerySetterFunctionID = setterID
+                    }
+                    if mask & 2048 != 0 {
+                        guard values.count == 12 else {
+                            throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                                "search prompt requires 12-argument navigation title marker"
+                            )
+                        }
+                        presentation.searchPrompt = try textArgument(values[11], nodeID: id)
+                    }
+                    if childSlots.count == 3 {
+                        presentation.customTitleContent = childSlots[0]
+                        presentation.leadingToolbarItems = childSlots[1]
+                        presentation.trailingToolbarItems = childSlots[2]
+                    }
                     built[id] = .stack(id: id, children: [])
                     continue
                 }

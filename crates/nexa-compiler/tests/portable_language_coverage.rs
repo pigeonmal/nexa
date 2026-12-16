@@ -1432,6 +1432,110 @@ app PresentationDemo {
 }
 
 #[test]
+fn remote_and_placeholder_images_lower_and_round_trip() {
+    let source = r#"
+app RemoteImages {
+    state avatarUrl: String = "https://example.com/avatar.png"
+    Column {
+        Image(url: "https://example.com/a.png", description: "a")
+        Image(url: "https://example.com/b.png", description: "b", placeholder: "x.png")
+        Image(url: avatarUrl, description: "dynamic")
+        Image(file: "file:///tmp/local.png", description: "local")
+    }
+}
+"#;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("remote and placeholder images must lower");
+    let roundtrip = decode(&program);
+    VerifiedProgram::verify_with_host(roundtrip.clone(), VmLimits::default(), &NoCapabilities)
+        .expect("verify remote/placeholder images");
+    assert_eq!(roundtrip.manifest.minimum_runtime_abi, 12);
+    let images: Vec<_> = roundtrip.templates[0]
+        .nodes
+        .iter()
+        .filter(|node| node.kind == nexa_program::BuiltinNodeKind::Image)
+        .collect();
+    assert_eq!(images.len(), 4);
+    assert!(images[0].child_slots.is_empty());
+    assert_eq!(images[1].child_slots.len(), 1);
+    assert!(matches!(
+        images[2].arguments.first(),
+        Some(nexa_program::TypedNodeValue::Binding(_))
+    ));
+}
+
+#[test]
+fn searchable_and_custom_toolbar_lower_and_execute_state_writeback() {
+    let source = r#"
+screen Home {
+    state query: String = ""
+    NavigationTitle(
+        searchable: query,
+        searchPrompt: "Filter items"
+    ) {
+        Text("Custom Principal")
+        Toolbar(placement: Leading) {
+            Button("Filter") { }
+        }
+        Toolbar(placement: Trailing) {
+            Button("Add") { }
+        }
+    }
+    Column {
+        Text(query)
+    }
+}
+app SearchableNav {
+    NavigationStack(root: Home)
+}
+"#;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("searchable and toolbar must lower");
+    let roundtrip = decode(&program);
+    let vm =
+        VerifiedProgram::verify_with_host(roundtrip.clone(), VmLimits::default(), &NoCapabilities)
+            .expect("verify searchable/toolbar");
+    assert_eq!(roundtrip.manifest.minimum_runtime_abi, 12);
+
+    let nav_marker = roundtrip.templates[0]
+        .nodes
+        .iter()
+        .find(|node| {
+            node.kind == nexa_program::BuiltinNodeKind::Other
+                && matches!(
+                    node.arguments.first(),
+                    Some(nexa_program::TypedNodeValue::I64(29))
+                )
+        })
+        .expect("nav title marker");
+    let nexa_program::TypedNodeValue::I64(mask) = nav_marker.arguments[1] else {
+        panic!("expected i64 mask");
+    };
+    assert_ne!(mask & 1024, 0, "searchable mask bit must be set");
+    assert_ne!(mask & 2048, 0, "searchPrompt mask bit must be set");
+    assert_eq!(nav_marker.arguments.len(), 12);
+    assert_eq!(nav_marker.child_slots.len(), 3);
+    assert_eq!(nav_marker.child_slots[0].len(), 1);
+    assert_eq!(nav_marker.child_slots[1].len(), 1);
+    assert_eq!(nav_marker.child_slots[2].len(), 1);
+    assert_eq!(nav_marker.functions.len(), 1);
+
+    let setter_fn = nav_marker.functions[0];
+    let mut state = VerifiedProgram::initial_state(&roundtrip);
+    vm.execute(
+        setter_fn,
+        &[Value::String("nexa".to_owned())],
+        &mut state,
+        &mut NoCapabilities,
+    )
+    .expect("search setter executes");
+    assert_eq!(
+        state_value(&vm, &roundtrip, &state, 0),
+        Value::String("nexa".to_owned())
+    );
+}
+
+#[test]
 fn known_gaps_fail_closed_with_precise_diagnostics() {
     // Each row: AOT (semantic) accepts the source, portable lowering
     // rejects it with the named construct. Closing a gap = delete the
@@ -1441,15 +1545,10 @@ fn known_gaps_fail_closed_with_precise_diagnostics() {
         ("background task declaration", "background tasks"),
         // ComponentRef needs a per-instance host surface.
         ("component ref instance", "custom component"),
-        // Remote/local images and placeholder options are not packaged assets.
-        ("remote image", "Image source"),
-        ("placeholder image", "Image source"),
     ];
     let sources: &[&str] = &[
         "app ProbeGap { background task Sync(identifier: \"dev.example.sync\", everyMinutes: 60) { }\n Text(\"x\") }",
         "component Stepper(startingQuantity: Int32) { state q: Int32 = startingQuantity\n fn add(amount: Int32) -> Int32 { q = q + amount\n return q }\n Text(\"q\") }\napp ProbeGap { let r = ComponentRef<Stepper>()\n Column { Stepper(startingQuantity: 1, ref: r) } }",
-        "app ProbeGap { Image(url: \"https://example.com/a.png\", description: \"a\") }",
-        "app ProbeGap { Image(url: \"https://example.com/a.png\", description: \"a\", placeholder: \"x.png\") }",
     ];
     assert_eq!(cases.len(), sources.len());
     for ((name, construct), source) in cases.iter().zip(sources.iter()) {

@@ -1655,7 +1655,9 @@ private fun buildRenderTree(
             }
             6 -> decodeImage(
                 node, constants, slotById, bindingById, valuesByState,
-                rowZeroValuesByState, initialBindings, stateBindings, resourceDescriptors,
+                rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings,
+                resourceDescriptors, minimumRuntimeAbi, rowIndexed,
+                node.childSlots.map { slot -> slot.map { built.getValue(it) } },
             )
             8 -> {
                 val split = splitStyleArgument(node, constants)
@@ -1865,7 +1867,12 @@ private fun buildRenderTree(
                         NexaPortableNode.StackNode(node.id, emptyList(), split.style)
                     }
                     tags.firstOrNull() == 29L -> {
-                        require(minimumRuntimeAbi >= 12u && values.size == 10 && node.functions.isEmpty()) {
+                        require(
+                            minimumRuntimeAbi >= 12u &&
+                                (values.size == 10 || values.size == 12) &&
+                                node.functions.size <= 1 &&
+                                (node.childSlots.isEmpty() || node.childSlots.size == 3),
+                        ) {
                             "navigation title marker requires [29, mask, fields...]"
                         }
                         val mask = (values[1] as? NxbTypedValue.I64Value)?.value
@@ -1896,6 +1903,24 @@ private fun buildRenderTree(
                         if (mask and 128L != 0L) presentation.navigationTint = textValue(values[7])
                         if (mask and 256L != 0L) presentation.titleDisplayLarge = mode == 1L
                         if (mask and 512L != 0L) presentation.titleLeadingAligned = alignment == 1L
+                        if (mask and 1024L != 0L) {
+                            require(values.size == 12 && node.functions.size == 1) {
+                                "searchable navigation title requires search text argument and setter function"
+                            }
+                            presentation.searchQuery = textValue(values[10])
+                            presentation.searchQuerySetterFunctionId = node.functions[0]
+                        }
+                        if (mask and 2048L != 0L) {
+                            require(values.size == 12) {
+                                "search prompt requires 12-argument navigation title marker"
+                            }
+                            presentation.searchPrompt = textValue(values[11])
+                        }
+                        if (node.childSlots.size == 3) {
+                            presentation.customTitleContent = buildSlot(node.childSlots[0])
+                            presentation.leadingToolbarItems = buildSlot(node.childSlots[1])
+                            presentation.trailingToolbarItems = buildSlot(node.childSlots[2])
+                        }
                         NexaPortableNode.StackNode(node.id, emptyList(), split.style)
                     }
                     values.isEmpty() -> {
@@ -2077,50 +2102,87 @@ private fun decodeImage(
     bindingById: Map<UInt, NxbBinding>,
     valuesByState: Map<UInt, NexaVmStateEntry>,
     rowZeroValuesByState: Map<UInt, NexaVmStateEntry>,
+    stateIdsWithEntries: Set<UInt>,
     initialBindings: MutableList<NexaPortableUpdate>,
     stateBindings: MutableMap<UInt, MutableList<NexaBindingKey>>,
     resourceDescriptors: Map<String, NexaPortableResourceDescriptor>,
+    minimumRuntimeAbi: UInt,
+    rowIndexed: Boolean,
+    childSlots: List<List<NexaPortableNode>>,
 ): NexaPortableNode.ImageNode {
     val split = splitStyleArgument(node, constants)
-    require(split.values.size == 3) { "Image requires asset, fill, and accessibility description arguments" }
-    require(node.childSlots.isEmpty()) { "Image cannot have children" }
-    // ABI 8: bindings may belong to dynamic style fields.
+    require(split.values.size == 3) { "Image requires source, fill, and accessibility description arguments" }
     require(node.functions.isEmpty()) { "Image cannot have functions" }
-    val asset = (split.values[0] as? NxbTypedValue.ConstantRef)?.index
-        ?.let { constants[it.toInt()] as? NxbConstant.Utf8Value }
-        ?.value
-        ?: throw IllegalArgumentException("Image asset must be a constant string")
-    val resourceId = asset.removePrefix("resource-")
-    require(
-        asset.startsWith("resource-") &&
-            resourceId.toUIntOrNull()?.toString() == resourceId,
-    ) {
-        "Image asset must reference a canonical packaged resource id"
-    }
-    val descriptor = resourceDescriptors[asset]
-        ?: throw IllegalArgumentException("Image asset has no packaged resource descriptor")
-    require(
-        descriptor.mediaType in setOf("image/png", "image/jpeg", "image/webp") &&
-            descriptor.byteLength in 1uL..NXB_MAX_RESOURCE_BYTES.toULong(),
-    ) {
-        "Image asset descriptor must be a bounded PNG, JPEG, or WebP resource"
-    }
     val fill = (split.values[1] as? NxbTypedValue.BoolValue)?.value
         ?: throw IllegalArgumentException("Image fill argument must be a constant bool")
     val accessibilityDescription = (split.values[2] as? NxbTypedValue.ConstantRef)?.index
         ?.let { constants[it.toInt()] as? NxbConstant.Utf8Value }
         ?.value
         ?: throw IllegalArgumentException("Image accessibility description must be a constant string")
+    val style = split.style.withDynamicFields(
+        split, node, constants, slotById, bindingById, valuesByState,
+        rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
+    )
+    val constantSource = (split.values[0] as? NxbTypedValue.ConstantRef)?.index
+        ?.let { constants.getOrNull(it.toInt()) as? NxbConstant.Utf8Value }
+        ?.value
+    if (constantSource != null && constantSource.startsWith("resource-")) {
+        require(node.childSlots.isEmpty()) { "Image cannot have children" }
+        val resourceId = constantSource.removePrefix("resource-")
+        require(resourceId.toUIntOrNull()?.toString() == resourceId) {
+            "Image asset must reference a canonical packaged resource id"
+        }
+        val descriptor = resourceDescriptors[constantSource]
+            ?: throw IllegalArgumentException("Image asset has no packaged resource descriptor")
+        require(
+            descriptor.mediaType in setOf("image/png", "image/jpeg", "image/webp") &&
+                descriptor.byteLength in 1uL..NXB_MAX_RESOURCE_BYTES.toULong(),
+        ) {
+            "Image asset descriptor must be a bounded PNG, JPEG, or WebP resource"
+        }
+        return NexaPortableNode.ImageNode(
+            node.id,
+            constantSource,
+            fill,
+            accessibilityDescription,
+            style,
+        )
+    }
+    require(minimumRuntimeAbi >= 12u) { "Remote Image requires ABI 12" }
+    require(childSlots.size <= 1) { "Remote Image allows at most one placeholder child slot" }
+    val remoteUrl = decodeTextValue(
+        node = node,
+        value = split.values[0],
+        constants = constants,
+        slotById = slotById,
+        bindingById = bindingById,
+        valuesByState = valuesByState,
+        rowZeroValuesByState = rowZeroValuesByState,
+        stateIdsWithEntries = stateIdsWithEntries,
+        initialBindings = initialBindings,
+        stateBindings = stateBindings,
+        stringOnly = true,
+        rowIndexed = rowIndexed,
+    )
+    if (remoteUrl is NexaPortableText.Constant) {
+        require(remoteUrl.value.startsWith("https://") || remoteUrl.value.startsWith("file://")) {
+            "Remote Image URL must use https:// or file://"
+        }
+    }
+    val placeholder = if (childSlots.isNotEmpty()) {
+        require(childSlots[0].size == 1) { "Image placeholder slot must contain one node" }
+        childSlots[0][0]
+    } else {
+        null
+    }
     return NexaPortableNode.ImageNode(
-        node.id,
-        asset,
-        fill,
-        accessibilityDescription,
-        split.style.withDynamicFields(
-            split, node, constants, slotById, bindingById, valuesByState,
-            // decodeImage has no row context; style fields resolve canonically.
-            rowZeroValuesByState, initialBindings, stateBindings, false,
-        ),
+        id = node.id,
+        resourceIdentifier = "",
+        fill = fill,
+        accessibilityDescription = accessibilityDescription,
+        style = style,
+        remoteUrl = remoteUrl,
+        placeholder = placeholder,
     )
 }
 
@@ -2527,7 +2589,8 @@ private fun validateNavigationDestinations(node: NexaPortableNode, screenIds: Se
             validateNavigationDestinations(node.rowTemplate, screenIds)
         }
         is NexaPortableNode.BranchNode -> validateNavigationDestinations(node.child, screenIds)
-        is NexaPortableNode.TextNode, is NexaPortableNode.ButtonNode, is NexaPortableNode.ImageNode -> Unit
+        is NexaPortableNode.ImageNode -> node.placeholder?.let { validateNavigationDestinations(it, screenIds) } ?: Unit
+        is NexaPortableNode.TextNode, is NexaPortableNode.ButtonNode -> Unit
     }
 }
 

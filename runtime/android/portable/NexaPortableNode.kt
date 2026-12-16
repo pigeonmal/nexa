@@ -257,6 +257,8 @@ internal sealed interface NexaPortableNode {
         val fill: Boolean,
         val accessibilityDescription: String,
         val style: NexaPortableStyleSpec? = null,
+        val remoteUrl: NexaPortableText? = null,
+        val placeholder: NexaPortableNode? = null,
     ) : NexaPortableNode
 
     data class ButtonNode(
@@ -332,6 +334,12 @@ internal data class NexaPortableScreenPresentation(
     var navigationTint: NexaPortableText? = null,
     var titleDisplayLarge: Boolean? = null,
     var titleLeadingAligned: Boolean? = null,
+    var searchQuery: NexaPortableText? = null,
+    var searchQuerySetterFunctionId: UInt? = null,
+    var searchPrompt: NexaPortableText? = null,
+    var customTitleContent: List<NexaPortableNode> = emptyList(),
+    var leadingToolbarItems: List<NexaPortableNode> = emptyList(),
+    var trailingToolbarItems: List<NexaPortableNode> = emptyList(),
 )
 
 /** Typed portable app entry point; decoders will construct this from `.nxb`. */

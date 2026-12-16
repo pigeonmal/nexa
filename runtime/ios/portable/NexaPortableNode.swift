@@ -207,7 +207,9 @@ indirect enum NexaPortableNode: Identifiable {
         byteLength: UInt64,
         sha256: Data,
         fill: Bool,
-        accessibilityDescription: String
+        accessibilityDescription: String,
+        remoteURL: NexaPortableText? = nil,
+        placeholder: NexaPortableNode? = nil
     )
     case column(id: UInt64, spacing: CGFloat, children: [NexaPortableNode])
     case row(id: UInt64, spacing: CGFloat, children: [NexaPortableNode])
@@ -242,7 +244,7 @@ indirect enum NexaPortableNode: Identifiable {
     var id: UInt64 {
         switch self {
         case let .text(id, _), let .column(id, _, _), let .row(id, _, _),
-             let .image(id, _, _, _, _, _),
+             let .image(id, _, _, _, _, _, _, _),
              let .button(id, _, _), let .stack(id, _), let .branch(id, _, _),
              let .navigate(id, _, _), let .virtualizedCount(id, _, _, _),
              let .virtualizedSections(id, _, _, _, _),
@@ -299,7 +301,7 @@ struct NexaPortableScreen: Identifiable {
 
 /// ABI 12 screen presentation configuration extracted from template
 /// marker nodes (Other tags 28 status bar / 29 navigation title).
-struct NexaPortableScreenPresentation: Equatable {
+struct NexaPortableScreenPresentation {
     // Status bar (tag 28): style code, hidden flag, static hex colors.
     var statusBarStyle: Int?
     var statusBarHidden: Bool?
@@ -314,6 +316,12 @@ struct NexaPortableScreenPresentation: Equatable {
     var navigationTint: NexaPortableText?
     var titleDisplayLarge: Bool?
     var titleLeadingAligned: Bool?
+    var searchQuery: NexaPortableText?
+    var searchQuerySetterFunctionID: UInt32?
+    var searchPrompt: NexaPortableText?
+    var customTitleContent: [NexaPortableNode] = []
+    var leadingToolbarItems: [NexaPortableNode] = []
+    var trailingToolbarItems: [NexaPortableNode] = []
 }
 
 struct NexaPortableAppProgram {

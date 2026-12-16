@@ -190,13 +190,15 @@ struct NexaPortableNodeHost: View {
             case .constant, .binding, .interpolated:
                 NexaPortableNativePrimitives.text(text(for: source))
             }
-        case let .image(_, resourceKey, byteLength, sha256, fill, accessibilityDescription):
+        case let .image(_, resourceKey, byteLength, sha256, fill, accessibilityDescription, remoteURL, placeholder):
+            let resolvedRemoteURL = remoteURL.map { text(for: $0) }
             NexaPortableImageHost(
-                resourceURL: resourceResolver?.url(
+                resourceURL: resourceKey.isEmpty ? nil : resourceResolver?.url(
                     for: resourceKey,
                     byteLength: byteLength,
                     sha256: sha256
                 ),
+                remoteURLString: resolvedRemoteURL,
                 fill: fill,
                 accessibilityDescription: accessibilityDescription,
                 // Portable templates carry no color arguments (styled nodes
@@ -205,7 +207,20 @@ struct NexaPortableNodeHost: View {
                 // else the historical placeholder fill.
                 placeholderColor: contentCatalogs?
                     .themeColor(forToken: "color.placeholder")
-                    .map(nexaPortableSwiftUIColor)
+                    .map(nexaPortableSwiftUIColor),
+                placeholderContent: placeholder.map { placeholderNode in
+                    AnyView(
+                        NexaPortableNodeHost(
+                            node: placeholderNode,
+                            bindings: bindings,
+                            dispatch: dispatch,
+                            rowIndex: rowIndex,
+                            sectionIndex: sectionIndex,
+                            rowContext: rowContext,
+                            rowCollectionSource: rowCollectionSource
+                        )
+                    )
+                }
             )
         case let .column(_, spacing, children):
             NexaPortableNativePrimitives.column(spacing: spacing) {
@@ -1144,12 +1159,18 @@ private func nexaPortableSwiftUIColor(_ color: NexaPortableThemeColor) -> Color 
 
 private struct NexaPortableImageHost: View {
     let resourceURL: URL?
+    var remoteURLString: String? = nil
     let fill: Bool
     let accessibilityDescription: String
     var placeholderColor: Color? = nil
+    var placeholderContent: AnyView? = nil
+    var allowLocalFileURLs: Bool = false
+    var allowedHosts: Set<String>? = nil
 
     #if canImport(UIKit)
-    private var decodedImage: UIImage? {
+    @State private var loadedRemoteImage: UIImage? = nil
+
+    private var decodedPackagedImage: UIImage? {
         guard let resourceURL,
               resourceURL.isFileURL,
               FileManager.default.isReadableFile(atPath: resourceURL.path) else {
@@ -1157,15 +1178,30 @@ private struct NexaPortableImageHost: View {
         }
         return UIImage(contentsOfFile: resourceURL.path)
     }
+
+    private var validatedRemoteURL: URL? {
+        guard let remoteURLString, !remoteURLString.isEmpty,
+              let url = URL(string: remoteURLString),
+              let scheme = url.scheme?.lowercased() else {
+            return nil
+        }
+        if scheme == "https" {
+            if let allowedHosts, let host = url.host?.lowercased(), !allowedHosts.contains(host) {
+                return nil
+            }
+            return url
+        }
+        if scheme == "file", allowLocalFileURLs {
+            return url
+        }
+        return nil
+    }
     #endif
 
     @ViewBuilder
-    var body: some View {
-        #if canImport(UIKit)
-        if let decodedImage {
-            Image(uiImage: decodedImage)
-                .resizable()
-                .aspectRatio(contentMode: fill ? .fill : .fit)
+    private var placeholderView: some View {
+        if let placeholderContent {
+            placeholderContent
                 .accessibilityLabel(accessibilityDescription)
                 .accessibilityHidden(accessibilityDescription.isEmpty)
         } else {
@@ -1174,11 +1210,44 @@ private struct NexaPortableImageHost: View {
                 .accessibilityLabel(accessibilityDescription)
                 .accessibilityHidden(accessibilityDescription.isEmpty)
         }
+    }
+
+    @ViewBuilder
+    var body: some View {
+        #if canImport(UIKit)
+        if let activeImage = decodedPackagedImage ?? loadedRemoteImage {
+            Image(uiImage: activeImage)
+                .resizable()
+                .aspectRatio(contentMode: fill ? .fill : .fit)
+                .accessibilityLabel(accessibilityDescription)
+                .accessibilityHidden(accessibilityDescription.isEmpty)
+        } else {
+            placeholderView
+                .task(id: remoteURLString) {
+                    loadedRemoteImage = nil
+                    guard let url = validatedRemoteURL else { return }
+                    if url.isFileURL {
+                        if FileManager.default.isReadableFile(atPath: url.path) {
+                            loadedRemoteImage = UIImage(contentsOfFile: url.path)
+                        }
+                        return
+                    }
+                    do {
+                        let (data, response) = try await URLSession.shared.data(from: url)
+                        if let httpResponse = response as? HTTPURLResponse,
+                           !(200..<300).contains(httpResponse.statusCode) {
+                            return
+                        }
+                        if let image = UIImage(data: data) {
+                            loadedRemoteImage = image
+                        }
+                    } catch {
+                        loadedRemoteImage = nil
+                    }
+                }
+        }
         #else
-        Rectangle()
-            .fill(placeholderColor ?? Color.secondary.opacity(0.12))
-            .accessibilityLabel(accessibilityDescription)
-            .accessibilityHidden(accessibilityDescription.isEmpty)
+        placeholderView
         #endif
     }
 }
@@ -1248,7 +1317,14 @@ struct NexaPortableAppHost: View {
             .modifier(NexaScreenPresentationModifier(
                 presentation: screen.presentation,
                 title: screen.title,
-                bindings: bindings
+                bindings: bindings,
+                dispatch: { functionID, cancellationScope, arguments in
+                    if let dispatchWithArguments {
+                        dispatchWithArguments(functionID, screen.id, cancellationScope, arguments)
+                    } else {
+                        dispatch(functionID, screen.id, cancellationScope)
+                    }
+                }
             ))
             .modifier(NexaRouteAppearance(action: screen.onAppear) { dispatch($0, screen.id, screen.id) })
             .onDisappear { if let action = screen.onDisappear { dispatch(action, screen.id, screen.id) } }
@@ -1264,6 +1340,7 @@ private struct NexaScreenPresentationModifier: ViewModifier {
     let presentation: NexaPortableScreenPresentation
     let title: String
     let bindings: NexaPortableBindingStore
+    let dispatch: (UInt32, UInt64, [NexaPortableAsyncValue]) -> Void
     @Environment(\.dismiss) private var dismiss
 
     private func resolve(_ source: NexaPortableText?) -> String? {
@@ -1301,6 +1378,15 @@ private struct NexaScreenPresentationModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        let searchBinding: Binding<String>? = if let query = presentation.searchQuery,
+                                                 let setterID = presentation.searchQuerySetterFunctionID {
+            Binding(
+                get: { resolve(query) ?? "" },
+                set: { newValue in dispatch(setterID, 0, [.utf8(newValue)]) }
+            )
+        } else {
+            nil
+        }
         content
             .modifier(NexaScreenBarChrome(presentation: presentation, title: title,
                                           titleText: resolve(presentation.navigationTitle),
@@ -1308,6 +1394,10 @@ private struct NexaScreenPresentationModifier: ViewModifier {
                                           backTitleText: resolve(presentation.navigationBackTitle),
                                           background: color(resolve(presentation.navigationBackground)),
                                           tint: color(resolve(presentation.navigationTint)),
+                                          searchBinding: searchBinding,
+                                          searchPrompt: resolve(presentation.searchPrompt),
+                                          bindings: bindings,
+                                          dispatch: dispatch,
                                           onBack: { dismiss() }))
     }
 }
@@ -1320,15 +1410,44 @@ private struct NexaScreenBarChrome: ViewModifier {
     let backTitleText: String?
     let background: Color?
     let tint: Color?
+    let searchBinding: Binding<String>?
+    let searchPrompt: String?
+    let bindings: NexaPortableBindingStore
+    let dispatch: (UInt32, UInt64, [NexaPortableAsyncValue]) -> Void
     let onBack: () -> Void
+
+    @ViewBuilder
+    private func renderNodes(_ nodes: [NexaPortableNode]) -> some View {
+        if nodes.count == 1 {
+            NexaPortableNodeHost(node: nodes[0], bindings: bindings, dispatch: dispatch)
+        } else {
+            HStack(spacing: 8) {
+                ForEach(nodes) { node in
+                    NexaPortableNodeHost(node: node, bindings: bindings, dispatch: dispatch)
+                }
+            }
+        }
+    }
 
     func body(content: Content) -> some View {
         #if os(iOS)
-        content
+        let base = content
             .navigationBarTitleDisplayMode(presentation.titleDisplayLarge == true ? .large : .inline)
             .navigationBarBackButtonHidden(presentation.hidesBackButton == true || backTitleText != nil)
             .toolbar {
-                if let backTitleText {
+                if !presentation.leadingToolbarItems.isEmpty {
+                    ToolbarItemGroup(placement: .navigationBarLeading) {
+                        if let backTitleText {
+                            Button(action: onBack) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "chevron.backward")
+                                    Text(backTitleText)
+                                }
+                            }
+                        }
+                        renderNodes(presentation.leadingToolbarItems)
+                    }
+                } else if let backTitleText {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button(action: onBack) {
                             HStack(spacing: 4) {
@@ -1338,7 +1457,11 @@ private struct NexaScreenBarChrome: ViewModifier {
                         }
                     }
                 }
-                if let titleText, let subtitleText {
+                if !presentation.customTitleContent.isEmpty {
+                    ToolbarItem(placement: .principal) {
+                        renderNodes(presentation.customTitleContent)
+                    }
+                } else if let titleText, let subtitleText {
                     ToolbarItem(placement: .principal) {
                         VStack(
                             alignment: presentation.titleLeadingAligned == true ? .leading : .center,
@@ -1353,9 +1476,23 @@ private struct NexaScreenBarChrome: ViewModifier {
                         Text(titleText).font(.headline).lineLimit(1)
                     }
                 }
+                if !presentation.trailingToolbarItems.isEmpty {
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        renderNodes(presentation.trailingToolbarItems)
+                    }
+                }
             }
             .modifier(NexaOptionalToolbarChrome(background: background, tint: tint))
             .modifier(NexaStatusBarChrome(presentation: presentation))
+        if let searchBinding {
+            if let searchPrompt {
+                base.searchable(text: searchBinding, prompt: Text(searchPrompt))
+            } else {
+                base.searchable(text: searchBinding)
+            }
+        } else {
+            base
+        }
         #else
         content
         #endif

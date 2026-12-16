@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use nexa_bytecode::{FunctionId, RegisterType};
-use nexa_compiler::{PortableCompileError, compile_portable, lower_portable};
+use nexa_compiler::{compile_portable, lower_portable};
 use nexa_program::{BuiltinNodeKind, PortableProgram, TypedNodeValue};
 use nexa_testkit::TestProject;
 use nexa_vm::{
@@ -778,9 +778,15 @@ app PresentDemo {
     // into screen-template presentation markers.
     let program = compile_portable(presented).expect("status bar presentation lowers");
     assert_eq!(program.manifest.minimum_runtime_abi, 12);
-    assert!(program.templates.iter().flat_map(|template| template.nodes.iter()).any(|node| {
-        node.arguments
+    assert!(
+        program
+            .templates
             .iter()
-            .any(|argument| matches!(argument, nexa_program::TypedNodeValue::I64(28)))
-    }));
+            .flat_map(|template| template.nodes.iter())
+            .any(|node| {
+                node.arguments
+                    .iter()
+                    .any(|argument| matches!(argument, nexa_program::TypedNodeValue::I64(28)))
+            })
+    );
 }

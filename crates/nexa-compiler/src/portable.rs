@@ -2017,23 +2017,7 @@ pub fn lower_portable_with_declarations_and_all_resources(
                         }
                     }};
                 }
-                // Searchable binds two-way text state, which the portable
-                // host ABI cannot write back yet; prompts only exist with
-                // it. Custom toolbar content needs a toolbar host surface.
-                if nav_title.searchable.is_some() || nav_title.search_prompt.is_some() {
-                    return Err(unsupported(
-                        &marker_path,
-                        "screen presentation",
-                        "searchable navigation titles need two-way state write-back in the portable host ABI",
-                    ));
-                }
-                if !nav_title.custom_content.is_empty() || !nav_title.toolbars.is_empty() {
-                    return Err(unsupported(
-                        &marker_path,
-                        "screen presentation",
-                        "custom navigation title content and toolbars are not represented in the portable render ABI",
-                    ));
-                }
+                let mut marker_functions = Vec::new();
                 text_field!(&nav_title.title, 1);
                 text_field!(&nav_title.subtitle, 2);
                 text_field!(&nav_title.back_title, 8);
@@ -2115,15 +2099,134 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     mask |= 512;
                 }
                 arguments.push(TypedNodeValue::I64(alignment_code));
+                if nav_title.searchable.is_some() || nav_title.search_prompt.is_some() {
+                    if let Some(searchable_var) = &nav_title.searchable {
+                        mask |= 1024;
+                        let search_expr = Expr::State(searchable_var.clone(), Type::String);
+                        let (value, field_bindings) = lower_single_render_value(
+                            &search_expr,
+                            &Type::String,
+                            &marker_path,
+                            &states,
+                            &function_infos,
+                            &mut constants,
+                            &mut portable_types,
+                            &mut extractions,
+                            &screen_scope,
+                        )?;
+                        arguments.push(value);
+                        marker_bindings.extend(field_bindings);
+                        let setter_name =
+                            format!("__portable_screen_{}_on_search_change", screen.name);
+                        let setter = function_infos.get(&setter_name).ok_or_else(|| {
+                            unsupported(
+                                &marker_path,
+                                "screen presentation",
+                                "missing searchable setter function",
+                            )
+                        })?;
+                        marker_functions.push(setter.id);
+                    } else {
+                        arguments.push(TypedNodeValue::Constant(push_constant(
+                            &mut constants,
+                            Constant::String(String::new()),
+                            &marker_path,
+                        )?));
+                    }
+                    text_field!(&nav_title.search_prompt, 2048);
+                }
+                let child_slots =
+                    if !nav_title.custom_content.is_empty() || !nav_title.toolbars.is_empty() {
+                        let mut principal_ids = Vec::new();
+                        for (idx, child) in nav_title.custom_content.iter().enumerate() {
+                            let child_path = format!("{marker_path}.custom_content[{idx}]");
+                            principal_ids.push(lower_render_node(
+                                child,
+                                &child_path,
+                                &module.app_name,
+                                &states,
+                                &function_infos,
+                                &mut constants,
+                                &mut functions,
+                                &mut nodes,
+                                &mut node_ids,
+                                &mut requires_abi2,
+                                &mut requires_abi4,
+                                image_resources,
+                                &mut resource_descriptors,
+                                &screens,
+                                &mut portable_types,
+                                &mut extractions,
+                                false,
+                                &module.components,
+                                &screen_scope,
+                                &mut state_slots,
+                                &mut bindings,
+                                &mut state_ids,
+                                &mut used_binding_ids,
+                            )?);
+                        }
+                        let mut leading_ids = Vec::new();
+                        let mut trailing_ids = Vec::new();
+                        for (tb_idx, toolbar) in nav_title.toolbars.iter().enumerate() {
+                            let Node::Toolbar {
+                                placement,
+                                children,
+                            } = toolbar
+                            else {
+                                return Err(unsupported(
+                                    &marker_path,
+                                    "screen presentation",
+                                    "expected Toolbar node in NavigationTitle toolbars",
+                                ));
+                            };
+                            let target = match placement {
+                                nexa_ir::ToolbarPlacement::Leading => &mut leading_ids,
+                                nexa_ir::ToolbarPlacement::Trailing => &mut trailing_ids,
+                            };
+                            for (child_idx, child) in children.iter().enumerate() {
+                                let child_path =
+                                    format!("{marker_path}.toolbars[{tb_idx}][{child_idx}]");
+                                target.push(lower_render_node(
+                                    child,
+                                    &child_path,
+                                    &module.app_name,
+                                    &states,
+                                    &function_infos,
+                                    &mut constants,
+                                    &mut functions,
+                                    &mut nodes,
+                                    &mut node_ids,
+                                    &mut requires_abi2,
+                                    &mut requires_abi4,
+                                    image_resources,
+                                    &mut resource_descriptors,
+                                    &screens,
+                                    &mut portable_types,
+                                    &mut extractions,
+                                    false,
+                                    &module.components,
+                                    &screen_scope,
+                                    &mut state_slots,
+                                    &mut bindings,
+                                    &mut state_ids,
+                                    &mut used_binding_ids,
+                                )?);
+                            }
+                        }
+                        vec![principal_ids, leading_ids, trailing_ids]
+                    } else {
+                        Vec::new()
+                    };
                 arguments[1] = TypedNodeValue::I64(mask);
                 roots.push(id);
                 nodes.push(RenderNode {
                     id,
                     kind: BuiltinNodeKind::Other,
                     arguments,
-                    child_slots: Vec::new(),
+                    child_slots,
                     bindings: marker_bindings,
-                    functions: vec![],
+                    functions: marker_functions,
                 });
             }
             // Screen hooks use the ABI 8 lifecycle marker without a child
@@ -2638,6 +2741,16 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     .any(|arg| matches!(arg, TypedNodeValue::I64(14 | 15))))
                 || (node.kind == BuiltinNodeKind::Other
                     && matches!(node.arguments.first(), Some(TypedNodeValue::I64(28 | 29))))
+                || (node.kind == BuiltinNodeKind::Image
+                    && (!node.child_slots.is_empty()
+                        || !matches!(
+                            node.arguments.first(),
+                            Some(TypedNodeValue::Constant(idx))
+                                if matches!(
+                                    constants.get(*idx as usize),
+                                    Some(Constant::String(s)) if s.starts_with("resource-")
+                                )
+                        )))
         })
     });
     let types_and_constants = TypesAndConstants {
@@ -3261,6 +3374,29 @@ fn synthetic_hook_functions(
                     false,
                     actions,
                 ));
+            }
+            if let Some(nav_title) = &screen.navigation_title
+                && let Some(searchable_var) = &nav_title.searchable
+            {
+                out.push(Function {
+                    name: format!("__portable_screen_{}_on_search_change", screen.name),
+                    receiver: None,
+                    class_initializers: Vec::new(),
+                    is_async: false,
+                    is_throwing: false,
+                    failure_type: None,
+                    parameters: vec![nexa_ir::FunctionParameter {
+                        name: "__value".to_owned(),
+                        ty: Type::String,
+                    }],
+                    locals: Vec::new(),
+                    return_type: Type::Void,
+                    body: Expr::Bool(false),
+                    body_actions: Some(vec![Action::Assign {
+                        name: searchable_var.clone(),
+                        value: Expr::Local("__value".to_owned(), Type::String),
+                    }]),
+                });
             }
         }
     }
@@ -14237,77 +14373,119 @@ fn lower_render_node(
             description,
             fit,
             placeholder,
-            show_loading_indicator,
+            show_loading_indicator: _,
             style,
             shared_element,
             ..
         } => {
-            let ImageSource::Asset(asset) = source else {
-                return Err(unsupported(
-                    path,
-                    "Image source",
-                    "portable images require a packaged static `asset`; URLs and local files are unsupported",
-                ));
-            };
-            if placeholder.is_some() || *show_loading_indicator || shared_element.is_some() {
+            if shared_element.is_some() {
                 return Err(unsupported(
                     path,
                     "Image options",
-                    "portable images reject placeholder, loading indicator, and shared-element transition; authored style encodes into StyleSpec",
+                    "portable images reject shared-element transition; authored style encodes into StyleSpec",
                 ));
             }
             let mut image_field_bindings: Vec<StyleFieldBinding> = Vec::new();
             let style_spec = view_style_spec(style, path, &mut image_field_bindings)?;
-            let media_type = image_media_type(asset).ok_or_else(|| {
-                unsupported(
-                    path,
-                    "Image asset",
-                    "portable OTA images support PNG, JPEG, and WebP files",
-                )
-            })?;
-            let metadata = image_resources.get(asset).ok_or_else(|| {
-                unsupported(
-                    path,
-                    "Image asset",
-                    "the project image is missing from the portable resource catalog",
-                )
-            })?;
-            if metadata.byte_length == 0 {
-                return Err(unsupported(
-                    path,
-                    "Image asset",
-                    "portable image resource bytes must not be empty",
-                ));
-            }
-            let resource_id = portable_image_resource_id(app_name, asset).0;
-            let descriptor = ResourceDescriptor {
-                id: ResourceId(resource_id),
-                media_type: media_type.to_owned(),
-                byte_length: metadata.byte_length,
-                sha256: metadata.sha256,
+            let mut source_bindings = Vec::new();
+            let source_arg = match source {
+                ImageSource::Asset(asset) => {
+                    if placeholder.is_some() {
+                        return Err(unsupported(
+                            path,
+                            "Image options",
+                            "Image `placeholder` is only supported with a remote URL",
+                        ));
+                    }
+                    let media_type = image_media_type(asset).ok_or_else(|| {
+                        unsupported(
+                            path,
+                            "Image asset",
+                            "portable OTA images support PNG, JPEG, and WebP files",
+                        )
+                    })?;
+                    let metadata = image_resources.get(asset).ok_or_else(|| {
+                        unsupported(
+                            path,
+                            "Image asset",
+                            "the project image is missing from the portable resource catalog",
+                        )
+                    })?;
+                    if metadata.byte_length == 0 {
+                        return Err(unsupported(
+                            path,
+                            "Image asset",
+                            "portable image resource bytes must not be empty",
+                        ));
+                    }
+                    let resource_id = portable_image_resource_id(app_name, asset).0;
+                    let descriptor = ResourceDescriptor {
+                        id: ResourceId(resource_id),
+                        media_type: media_type.to_owned(),
+                        byte_length: metadata.byte_length,
+                        sha256: metadata.sha256,
+                    };
+                    if let Some(previous) =
+                        resource_descriptors.insert(resource_id, descriptor.clone())
+                        && previous != descriptor
+                    {
+                        return Err(unsupported(
+                            path,
+                            "Image resource identity",
+                            "stable ResourceId collision",
+                        ));
+                    }
+                    *requires_abi4 = true;
+                    let resource_key = push_constant(
+                        constants,
+                        Constant::String(format!("resource-{resource_id}")),
+                        path,
+                    )?;
+                    TypedNodeValue::Constant(resource_key)
+                }
+                ImageSource::RemoteUrl(url_expr) | ImageSource::LocalFile(url_expr) => {
+                    let is_remote = matches!(source, ImageSource::RemoteUrl(_));
+                    if let Expr::String(url) = url_expr {
+                        let valid_scheme = if is_remote {
+                            url.starts_with("https://")
+                        } else {
+                            url.starts_with("file://")
+                        };
+                        if !valid_scheme {
+                            return Err(unsupported(
+                                path,
+                                "Image source",
+                                if is_remote {
+                                    "portable remote Image URL must use `https://`"
+                                } else {
+                                    "portable local Image file must use `file://`"
+                                },
+                            ));
+                        }
+                    }
+                    *requires_abi4 = true;
+                    let (value, expr_bindings) = lower_single_render_value(
+                        url_expr,
+                        &Type::String,
+                        path,
+                        states,
+                        function_infos,
+                        constants,
+                        types,
+                        extractions,
+                        scope,
+                    )?;
+                    source_bindings.extend(expr_bindings);
+                    value
+                }
             };
-            if let Some(previous) = resource_descriptors.insert(resource_id, descriptor.clone())
-                && previous != descriptor
-            {
-                return Err(unsupported(
-                    path,
-                    "Image resource identity",
-                    "stable ResourceId collision",
-                ));
-            }
-            *requires_abi4 = true;
-            let resource_key = push_constant(
-                constants,
-                Constant::String(format!("resource-{resource_id}")),
-                path,
-            )?;
             let fit = *fit == ImageScale::Fill;
-            let description =
+            let description_const =
                 push_constant(constants, Constant::String(description.clone()), path)?;
             let mut arguments = vec![
-                TypedNodeValue::Constant(resource_key),
+                source_arg,
                 TypedNodeValue::Bool(fit),
-                TypedNodeValue::Constant(description),
+                TypedNodeValue::Constant(description_const),
             ];
             if let Some(style_arg) = style_argument(&style_spec, constants, path)? {
                 arguments.push(style_arg);
@@ -14324,12 +14502,77 @@ fn lower_render_node(
                 scope,
             )?;
             arguments.extend(field_args);
+            let mut bindings = source_bindings;
+            bindings.extend(field_bindings);
+            let child_slots = if let Some(placeholder_asset) = placeholder {
+                let placeholder_id = NodeId(stable_u64(&format!("{path}::placeholder")));
+                if !node_ids.insert(placeholder_id) {
+                    return Err(unsupported(
+                        path,
+                        "node identity",
+                        "portable NodeId collision",
+                    ));
+                }
+                if let Some(metadata) = image_resources.get(placeholder_asset)
+                    && let Some(media_type) = image_media_type(placeholder_asset)
+                    && metadata.byte_length > 0
+                {
+                    let resource_id = portable_image_resource_id(app_name, placeholder_asset).0;
+                    let descriptor = ResourceDescriptor {
+                        id: ResourceId(resource_id),
+                        media_type: media_type.to_owned(),
+                        byte_length: metadata.byte_length,
+                        sha256: metadata.sha256,
+                    };
+                    if let Some(previous) =
+                        resource_descriptors.insert(resource_id, descriptor.clone())
+                        && previous != descriptor
+                    {
+                        return Err(unsupported(
+                            path,
+                            "Image resource identity",
+                            "stable ResourceId collision",
+                        ));
+                    }
+                    let resource_key = push_constant(
+                        constants,
+                        Constant::String(format!("resource-{resource_id}")),
+                        path,
+                    )?;
+                    let placeholder_desc =
+                        push_constant(constants, Constant::String(description.clone()), path)?;
+                    output.push(RenderNode {
+                        id: placeholder_id,
+                        kind: BuiltinNodeKind::Image,
+                        arguments: vec![
+                            TypedNodeValue::Constant(resource_key),
+                            TypedNodeValue::Bool(fit),
+                            TypedNodeValue::Constant(placeholder_desc),
+                        ],
+                        child_slots: vec![],
+                        bindings: vec![],
+                        functions: vec![],
+                    });
+                } else {
+                    output.push(RenderNode {
+                        id: placeholder_id,
+                        kind: BuiltinNodeKind::Stack,
+                        arguments: vec![],
+                        child_slots: vec![],
+                        bindings: vec![],
+                        functions: vec![],
+                    });
+                }
+                vec![vec![placeholder_id]]
+            } else {
+                vec![]
+            };
             RenderNode {
                 id: node_id,
                 kind: BuiltinNodeKind::Image,
                 arguments,
-                child_slots: vec![],
-                bindings: field_bindings,
+                child_slots,
+                bindings,
                 functions: vec![],
             }
         }

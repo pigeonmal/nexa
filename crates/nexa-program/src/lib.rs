@@ -2325,7 +2325,7 @@ fn validate_image_render_node(
         3
     };
     if node.arguments.len() < 3
-        || !node.child_slots.is_empty()
+        || node.child_slots.len() > 1
         || !node.functions.is_empty()
         || node
             .arguments
@@ -2338,44 +2338,61 @@ fn validate_image_render_node(
     {
         return Err(ProgramError::InvalidPayload("packaged Image node shape"));
     }
-    let [
-        TypedNodeValue::Constant(resource_index),
-        TypedNodeValue::Bool(_),
-        TypedNodeValue::Constant(description_index),
-        ..,
-    ] = node.arguments.as_slice()
-    else {
+    let Some(TypedNodeValue::Bool(_)) = node.arguments.get(1) else {
         return Err(ProgramError::InvalidPayload(
             "packaged Image arguments must be constants",
         ));
     };
-    let Some(Constant::String(resource_key)) = constants.get(*resource_index as usize) else {
-        return Err(ProgramError::InvalidPayload("packaged Image resource key"));
-    };
-    let Some(raw_id) = resource_key.strip_prefix("resource-") else {
-        return Err(ProgramError::InvalidPayload("packaged Image resource key"));
-    };
-    let resource_id = raw_id
-        .parse::<u32>()
-        .ok()
-        .filter(|id| raw_id == id.to_string())
-        .map(ResourceId)
-        .ok_or(ProgramError::InvalidPayload("packaged Image resource key"))?;
-    let Some(resource) = resources.get(&resource_id) else {
+    let Some(TypedNodeValue::Constant(description_index)) = node.arguments.get(2) else {
         return Err(ProgramError::InvalidPayload(
-            "packaged Image resource descriptor",
+            "packaged Image arguments must be constants",
         ));
     };
-    if resource.byte_length == 0 || !is_image_media_type(&resource.media_type) {
-        return Err(ProgramError::InvalidPayload(
-            "packaged Image resource format",
-        ));
-    }
     if !matches!(
         constants.get(*description_index as usize),
         Some(Constant::String(_))
     ) {
         return Err(ProgramError::InvalidPayload("packaged Image description"));
+    }
+    match &node.arguments[0] {
+        TypedNodeValue::Constant(resource_index) => {
+            let Some(Constant::String(source_str)) = constants.get(*resource_index as usize) else {
+                return Err(ProgramError::InvalidPayload("packaged Image resource key"));
+            };
+            if let Some(raw_id) = source_str.strip_prefix("resource-") {
+                if !node.child_slots.is_empty() {
+                    return Err(ProgramError::InvalidPayload("packaged Image node shape"));
+                }
+                let resource_id = raw_id
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|id| raw_id == id.to_string())
+                    .map(ResourceId)
+                    .ok_or(ProgramError::InvalidPayload("packaged Image resource key"))?;
+                let Some(resource) = resources.get(&resource_id) else {
+                    return Err(ProgramError::InvalidPayload(
+                        "packaged Image resource descriptor",
+                    ));
+                };
+                if resource.byte_length == 0 || !is_image_media_type(&resource.media_type) {
+                    return Err(ProgramError::InvalidPayload(
+                        "packaged Image resource format",
+                    ));
+                }
+            } else if source_str.starts_with("https://") || source_str.starts_with("file://") {
+                // ABI 12 remote/local-file image URL with optional placeholder slot.
+            } else {
+                return Err(ProgramError::InvalidPayload("packaged Image resource key"));
+            }
+        }
+        TypedNodeValue::Binding(_) | TypedNodeValue::Extraction { .. } => {
+            // ABI 12 dynamic remote/local-file image URL with optional placeholder slot.
+        }
+        _ => {
+            return Err(ProgramError::InvalidPayload(
+                "packaged Image arguments must be constants",
+            ));
+        }
     }
     Ok(())
 }

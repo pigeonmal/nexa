@@ -957,27 +957,25 @@ app HorizontalCount {
 }
 "#;
     let program = compile_portable(horizontal).expect("horizontal FastList lowers");
-    assert!(program.templates[0].nodes.iter().any(|node| node.kind
-        == BuiltinNodeKind::FastList
-        && node.arguments.iter().any(|arg| matches!(arg, TypedNodeValue::I64(15)))));
-    for (source, construct) in [
-        (
-            r#"
+    assert!(program.templates[0].nodes.iter().any(|node| {
+        node.kind == BuiltinNodeKind::FastList
+            && node
+                .arguments
+                .iter()
+                .any(|arg| matches!(arg, TypedNodeValue::I64(15)))
+    }));
+    let oversized = r#"
 app OversizedCount {
     FastList(count: 100001) {
         index in
         Text("row")
     }
 }
-"#,
-            "FastList count",
-        ),
-    ] {
-        let error = compile_portable(source).expect_err("unsupported form is rejected");
-        match error {
-            PortableCompileError::Unsupported(item) => assert_eq!(item.construct, construct),
-            other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-        }
+"#;
+    let error = compile_portable(oversized).expect_err("unsupported form is rejected");
+    match error {
+        PortableCompileError::Unsupported(item) => assert_eq!(item.construct, "FastList count"),
+        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
     }
 
     let mut module = nexa_compiler::compile(
