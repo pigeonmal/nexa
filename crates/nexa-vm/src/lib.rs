@@ -785,6 +785,10 @@ pub struct AsyncTask {
 pub struct SpawnedTask {
     pub handle: u64,
     pub effect: AsyncEffect,
+    /// Whether this spawn was launched on the background executor
+    /// (`SpawnTaskBackground`); hosts may drive its continuations
+    /// off the main executor.
+    pub background: bool,
     task: AsyncTask,
 }
 
@@ -823,11 +827,13 @@ impl fmt::Debug for SpawnedOutcome {
 struct StoredSpawn {
     task: AsyncTask,
     effect: AsyncEffect,
+    background: bool,
 }
 
 struct PendingSpawn {
     handle: u64,
     frame: SuspendedFrame,
+    background: bool,
 }
 
 impl fmt::Debug for AsyncTask {
@@ -1145,6 +1151,11 @@ fn check_call_edges(
                 return Err(VmError::ArgumentLimitExceeded);
             }
             if let Instruction::SpawnTask {
+                function: callee_id,
+                args,
+                ..
+            }
+            | Instruction::SpawnTaskBackground {
                 function: callee_id,
                 args,
                 ..
@@ -2258,7 +2269,14 @@ impl VerifiedProgram {
                 continue;
             }
             if let Ok((task, effect)) = self.frame_to_task(pending.frame) {
-                registry.insert(pending.handle, StoredSpawn { task, effect });
+                registry.insert(
+                    pending.handle,
+                    StoredSpawn {
+                        task,
+                        effect,
+                        background: pending.background,
+                    },
+                );
             }
         }
     }
@@ -2292,8 +2310,35 @@ impl VerifiedProgram {
         registry.remove(&handle).map(|stored| SpawnedTask {
             handle,
             effect: stored.effect,
+            background: stored.background,
             task: stored.task,
         })
+    }
+
+    /// Take one live spawned continuation's parts (task, pending
+    /// effect, background flag) for host registries that track
+    /// continuations themselves (the FFI effect queue).
+    pub fn take_spawned_parts(&self, handle: u64) -> Option<(AsyncTask, AsyncEffect, bool)> {
+        let mut registry = self
+            .spawn_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .remove(&handle)
+            .map(|stored| (stored.task, stored.effect, stored.background))
+    }
+
+    /// Peek a live spawned continuation's pending effect and
+    /// executor without taking it (hosts decide serviceability
+    /// before committing to resume).
+    pub fn peek_spawned(&self, handle: u64) -> Option<(AsyncEffect, bool)> {
+        let registry = self
+            .spawn_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .get(&handle)
+            .map(|stored| (stored.effect.clone(), stored.background))
     }
 
     /// Cancel one live spawned task; returns whether one was live.
@@ -2336,6 +2381,7 @@ impl VerifiedProgram {
         let SpawnedTask {
             handle,
             effect,
+            background,
             task,
         } = spawned;
         if request_id != effect.request_id {
@@ -2356,6 +2402,7 @@ impl VerifiedProgram {
                     StoredSpawn {
                         task,
                         effect: effect.clone(),
+                        background,
                     },
                 );
                 Ok(SpawnedOutcome::Pending { handle, effect })
@@ -3180,6 +3227,165 @@ impl VerifiedProgram {
                         &mut registers,
                     )?;
                 }
+                // ABI 12: Regex opcodes. Invalid patterns are inert
+                // (no match / unchanged text), matching AOT's
+                // Regex(pattern:) contract. Match ranges are UTF-16
+                // code-unit offsets, per the language guide.
+                Instruction::RegexMatches { dst, pattern, text } => {
+                    let (pattern, text) =
+                        read_regex_operands(id, *pattern, *text, function, &registers, self)?;
+                    let result = regex_compile(&pattern).is_some_and(|compiled| {
+                        compiled.find(&text).is_some_and(|matched| {
+                            matched.start() == 0 && matched.end() == text.len()
+                        })
+                    });
+                    self.write_register(id, *dst, Value::Bool(result), function, &mut registers)?;
+                }
+                Instruction::RegexFind { dst, pattern, text } => {
+                    let (pattern, text) =
+                        read_regex_operands(id, *pattern, *text, function, &registers, self)?;
+                    let match_type_id = match &function.registers[dst.0 as usize] {
+                        RegisterType::Optional(inner) => match &**inner {
+                            RegisterType::ValueType(type_id) => Some(*type_id),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let value = match (regex_compile(&pattern), match_type_id) {
+                        (Some(compiled), Some(type_id)) => compiled
+                            .captures(&text)
+                            .map(|captures| {
+                                regex_match_value(&self.types, type_id, &captures, &text)
+                            })
+                            .map(|record| Value::Optional(Some(Box::new(record)))),
+                        _ => None,
+                    };
+                    self.write_register(
+                        id,
+                        *dst,
+                        value.unwrap_or(Value::Optional(None)),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                Instruction::RegexFindAll { dst, pattern, text } => {
+                    let (pattern, text) =
+                        read_regex_operands(id, *pattern, *text, function, &registers, self)?;
+                    let match_type_id = match &function.registers[dst.0 as usize] {
+                        RegisterType::List(element) => match &**element {
+                            RegisterType::ValueType(type_id) => Some(*type_id),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let items = match (regex_compile(&pattern), match_type_id) {
+                        (Some(compiled), Some(type_id)) => compiled
+                            .captures_iter(&text)
+                            .map(|captures| {
+                                regex_match_value(&self.types, type_id, &captures, &text)
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if items.len() > 100_000 {
+                        return Err(VmError::ValueLimitExceeded);
+                    }
+                    self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
+                }
+                Instruction::RegexFindAllStrings { dst, pattern, text } => {
+                    let (pattern, text) =
+                        read_regex_operands(id, *pattern, *text, function, &registers, self)?;
+                    let items: Vec<Value> = regex_compile(&pattern)
+                        .map(|compiled| {
+                            compiled
+                                .find_iter(&text)
+                                .map(|matched| Value::String(matched.as_str().to_owned()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if items.len() > 100_000 {
+                        return Err(VmError::ValueLimitExceeded);
+                    }
+                    self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
+                }
+                Instruction::RegexReplace {
+                    dst,
+                    pattern,
+                    text,
+                    replacement,
+                } => {
+                    let pattern = read_string_register(id, *pattern, function, &registers, self)?;
+                    let text = read_string_register(id, *text, function, &registers, self)?;
+                    let replacement =
+                        read_string_register(id, *replacement, function, &registers, self)?;
+                    let replaced = regex_compile(&pattern)
+                        .map(|compiled| {
+                            compiled
+                                .replace_all(&text, replacement.as_str())
+                                .into_owned()
+                        })
+                        .unwrap_or(text);
+                    if replaced.len() > self.limits.max_value_bytes {
+                        return Err(VmError::ValueLimitExceeded);
+                    }
+                    self.write_register(
+                        id,
+                        *dst,
+                        Value::String(replaced),
+                        function,
+                        &mut registers,
+                    )?;
+                }
+                // ABI 12: deterministic shuffle/random driven by the
+                // seed register (LCG advance is also returned via the
+                // compiler-managed seed slot; these opcodes consume
+                // the current seed value only).
+                Instruction::ShuffleList { dst, list, seed } => {
+                    let seed_value = as_i64(self.read_register(id, *seed, function, &registers)?)?;
+                    let Value::List(mut items) =
+                        self.read_register(id, *list, function, &registers)?.clone()
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *list,
+                        });
+                    };
+                    let mut state = seed_value as u64;
+                    let mut next = move || {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        state
+                    };
+                    if items.len() > 1 {
+                        for index in (1..items.len()).rev() {
+                            let choice = (next() % (index as u64 + 1)) as usize;
+                            items.swap(index, choice);
+                        }
+                    }
+                    self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
+                }
+                Instruction::RandomElement { dst, list, seed } => {
+                    let seed_value = as_i64(self.read_register(id, *seed, function, &registers)?)?;
+                    let Value::List(items) =
+                        self.read_register(id, *list, function, &registers)?.clone()
+                    else {
+                        return Err(VmError::RegisterTypeMismatch {
+                            function: id,
+                            register: *list,
+                        });
+                    };
+                    let value = if items.is_empty() {
+                        Value::Optional(None)
+                    } else {
+                        let next = (seed_value as u64)
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let choice = (next % items.len() as u64) as usize;
+                        Value::Optional(Some(Box::new(items[choice].clone())))
+                    };
+                    self.write_register(id, *dst, value, function, &mut registers)?;
+                }
                 Instruction::Less { dst, lhs, rhs }
                 | Instruction::LessEqual { dst, lhs, rhs }
                 | Instruction::Greater { dst, lhs, rhs }
@@ -3836,7 +4042,13 @@ impl VerifiedProgram {
                     dst,
                     function: callee,
                     args,
+                }
+                | Instruction::SpawnTaskBackground {
+                    dst,
+                    function: callee,
+                    args,
                 } => {
+                    let background = matches!(instruction, Instruction::SpawnTaskBackground { .. });
                     let values = self.read_arguments(id, args, function, &registers)?;
                     let handle = self.allocate_spawn_handle();
                     match self.run_function_outcome(*callee, &values, context, true)? {
@@ -3850,7 +4062,11 @@ impl VerifiedProgram {
                             if frame.request_id.checked_add(1).is_none() {
                                 return Err(VmError::RequestIdExhausted);
                             }
-                            context.spawned.push(PendingSpawn { handle, frame });
+                            context.spawned.push(PendingSpawn {
+                                handle,
+                                frame,
+                                background,
+                            });
                         }
                     }
                     if let Some(dst) = dst {
@@ -5036,6 +5252,82 @@ fn verify_aggregate_instruction(
                 return Err(mismatch(*dst));
             }
         }
+        // ABI 12 regex opcodes: pattern/text are String registers;
+        // match-record destinations must name record descriptors.
+        Instruction::RegexMatches { dst, pattern, text } => {
+            if register_type(*dst)? != RegisterType::Bool
+                || register_type(*pattern)? != RegisterType::String
+                || register_type(*text)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::RegexFind { dst, pattern, text } => {
+            let is_match_record = matches!(
+                register_type(*dst)?,
+                RegisterType::Optional(inner)
+                    if matches!(&*inner, RegisterType::ValueType(type_id) if matches!(types.get(type_id), Some(TypeKind::Record(_))))
+            );
+            if !is_match_record
+                || register_type(*pattern)? != RegisterType::String
+                || register_type(*text)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::RegexFindAll { dst, pattern, text } => {
+            let is_match_list = matches!(
+                register_type(*dst)?,
+                RegisterType::List(element)
+                    if matches!(&*element, RegisterType::ValueType(type_id) if matches!(types.get(type_id), Some(TypeKind::Record(_))))
+            );
+            if !is_match_list
+                || register_type(*pattern)? != RegisterType::String
+                || register_type(*text)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::RegexFindAllStrings { dst, pattern, text } => {
+            let expected_dst = RegisterType::List(Box::new(RegisterType::String));
+            if register_type(*dst)? != expected_dst
+                || register_type(*pattern)? != RegisterType::String
+                || register_type(*text)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::RegexReplace {
+            dst,
+            pattern,
+            text,
+            replacement,
+        } => {
+            if register_type(*dst)? != RegisterType::String
+                || register_type(*pattern)? != RegisterType::String
+                || register_type(*text)? != RegisterType::String
+                || register_type(*replacement)? != RegisterType::String
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::ShuffleList { dst, list, seed } => {
+            if register_type(*dst)? != register_type(*list)?
+                || !matches!(register_type(*list)?, RegisterType::List(_))
+                || register_type(*seed)? != RegisterType::I64
+            {
+                return Err(mismatch(*dst));
+            }
+        }
+        Instruction::RandomElement { dst, list, seed } => {
+            let valid_dst = match (register_type(*list)?, register_type(*dst)?) {
+                (RegisterType::List(element), RegisterType::Optional(inner)) => *inner == *element,
+                _ => false,
+            };
+            if !valid_dst || register_type(*seed)? != RegisterType::I64 {
+                return Err(mismatch(*dst));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -5268,7 +5560,9 @@ fn for_each_read_register<F: FnMut(Register)>(instruction: &Instruction, mut f: 
             f(*end);
             step.iter().for_each(|item| f(*item));
         }
-        Instruction::SpawnTask { args, .. } => args.iter().for_each(|arg| f(*arg)),
+        Instruction::SpawnTask { args, .. } | Instruction::SpawnTaskBackground { args, .. } => {
+            args.iter().for_each(|arg| f(*arg))
+        }
         Instruction::CancelTask { src } => f(*src),
         Instruction::MapGet { map, key, .. } => {
             f(*map);
@@ -5340,6 +5634,28 @@ fn for_each_read_register<F: FnMut(Register)>(instruction: &Instruction, mut f: 
         Instruction::StringSplit { src, delimiter, .. } => {
             f(*src);
             f(*delimiter);
+        }
+        Instruction::RegexMatches { pattern, text, .. }
+        | Instruction::RegexFind { pattern, text, .. }
+        | Instruction::RegexFindAll { pattern, text, .. }
+        | Instruction::RegexFindAllStrings { pattern, text, .. } => {
+            f(*pattern);
+            f(*text);
+        }
+        Instruction::RegexReplace {
+            pattern,
+            text,
+            replacement,
+            ..
+        } => {
+            f(*pattern);
+            f(*text);
+            f(*replacement);
+        }
+        Instruction::ShuffleList { list, seed, .. }
+        | Instruction::RandomElement { list, seed, .. } => {
+            f(*list);
+            f(*seed);
         }
         Instruction::Throw { src } => f(*src),
         Instruction::EnterTry { .. } | Instruction::ExitTry => {}
@@ -5420,6 +5736,13 @@ fn for_each_written_register<F: FnMut(Register)>(instruction: &Instruction, mut 
         | Instruction::RoundF32 { dst, .. }
         | Instruction::DisplayU64 { dst, .. }
         | Instruction::DisplayEnum { dst, .. }
+        | Instruction::RegexMatches { dst, .. }
+        | Instruction::RegexFind { dst, .. }
+        | Instruction::RegexFindAll { dst, .. }
+        | Instruction::RegexFindAllStrings { dst, .. }
+        | Instruction::RegexReplace { dst, .. }
+        | Instruction::ShuffleList { dst, .. }
+        | Instruction::RandomElement { dst, .. }
         | Instruction::ListGet { dst, .. } => f(*dst),
         Instruction::WrappingAddI64 { dst, .. }
         | Instruction::WrappingSubI64 { dst, .. }
@@ -5430,7 +5753,8 @@ fn for_each_written_register<F: FnMut(Register)>(instruction: &Instruction, mut 
         | Instruction::CallHost { dst, .. }
         | Instruction::CallHostAsync { dst, .. }
         | Instruction::CallClosure { dst, .. }
-        | Instruction::SpawnTask { dst, .. } => dst.iter().for_each(|item| f(*item)),
+        | Instruction::SpawnTask { dst, .. }
+        | Instruction::SpawnTaskBackground { dst, .. } => dst.iter().for_each(|item| f(*item)),
         Instruction::SetObjectField { .. } => {}
         Instruction::CancelTask { .. }
         | Instruction::Throw { .. }
@@ -5507,6 +5831,89 @@ fn as_bool(value: &Value) -> Result<bool, VmError> {
         _ => Err(VmError::InvalidProgram("expected bool register".into())),
     }
 }
+fn regex_compile(pattern: &str) -> Option<regex::Regex> {
+    regex::Regex::new(pattern).ok()
+}
+
+fn read_string_register(
+    id: FunctionId,
+    register: Register,
+    function: &nexa_bytecode::FunctionBody,
+    registers: &[Option<Value>],
+    program: &VerifiedProgram,
+) -> Result<String, VmError> {
+    match program.read_register(id, register, function, registers)? {
+        Value::String(text) => Ok(text.clone()),
+        _ => Err(VmError::RegisterTypeMismatch {
+            function: id,
+            register,
+        }),
+    }
+}
+
+fn read_regex_operands(
+    id: FunctionId,
+    pattern: Register,
+    text: Register,
+    function: &nexa_bytecode::FunctionBody,
+    registers: &[Option<Value>],
+    program: &VerifiedProgram,
+) -> Result<(String, String), VmError> {
+    Ok((
+        read_string_register(id, pattern, function, registers, program)?,
+        read_string_register(id, text, function, registers, program)?,
+    ))
+}
+
+fn utf16_offset(text: &str, byte_index: usize) -> i64 {
+    text[..byte_index].encode_utf16().count() as i64
+}
+
+/// Build a RegexMatch record value: fields are (value, range, groups)
+/// per the compiler's synthetic descriptor; range is a
+/// (lowerBound, upperBound) record in UTF-16 code units.
+fn regex_match_value(
+    types: &std::collections::BTreeMap<u32, TypeKind>,
+    match_type_id: u32,
+    captures: &regex::Captures<'_>,
+    text: &str,
+) -> Value {
+    let whole = captures.get(0);
+    let (lower, upper) = whole
+        .map(|matched| {
+            (
+                utf16_offset(text, matched.start()),
+                utf16_offset(text, matched.end()),
+            )
+        })
+        .unwrap_or((0, 0));
+    let range_type_id = match types.get(&match_type_id) {
+        Some(TypeKind::Record(fields)) if fields.len() == 3 => fields[1].type_id,
+        _ => 0,
+    };
+    let groups: Vec<Value> = captures
+        .iter()
+        .skip(1)
+        .map(|group| match group {
+            Some(matched) => {
+                Value::Optional(Some(Box::new(Value::String(matched.as_str().to_owned()))))
+            }
+            None => Value::Optional(None),
+        })
+        .collect();
+    Value::Record {
+        type_id: match_type_id,
+        fields: vec![
+            Value::String(whole.map_or_else(String::new, |matched| matched.as_str().to_owned())),
+            Value::Record {
+                type_id: range_type_id,
+                fields: vec![Value::I64(lower), Value::I64(upper)],
+            },
+            Value::List(groups),
+        ],
+    }
+}
+
 fn as_i32(value: &Value) -> Result<i32, VmError> {
     match value {
         Value::I32(v) => Ok(*v),

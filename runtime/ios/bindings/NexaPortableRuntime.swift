@@ -391,6 +391,14 @@ final class NexaPortableRuntime {
         return (status, completed == 1)
     }
 
+    /// Whether a tracked task was spawned on the background executor
+    /// (ABI 12 `SpawnTaskBackground`); entry tasks report false.
+    func taskBackground(task: NexaPortableAsyncTaskToken) -> Bool {
+        var background: UInt8 = 0
+        let status = nexa_runtime_task_background_v1(handle, task.taskID, &background)
+        return status == NEXA_FFI_OK && background == 1
+    }
+
     /// Cancels a pending continuation. Cancellation cannot reverse an effect
     /// that the host already received from `pollAsyncEffect()`.
     func cancelAsync(task: NexaPortableAsyncTaskToken) -> NexaFfiStatus {

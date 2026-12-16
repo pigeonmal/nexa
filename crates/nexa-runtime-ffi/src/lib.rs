@@ -258,6 +258,9 @@ struct ActiveAsyncTask {
     effect: AsyncEffect,
     effect_wire: Vec<u8>,
     effect_delivered: bool,
+    /// Spawned tasks drained from the VM spawn registry carry their
+    /// executor here (entry tasks are always main-executor).
+    background: bool,
 }
 
 struct LoadedProgram {
@@ -382,6 +385,12 @@ impl CapabilityHost for RegistryCapabilityHost<'_> {
             }
             queue.push_back(event);
             return Ok(None);
+        }
+        // ABI 12: synchronous Time reads and Log writes are answered
+        // by the FFI host itself (auto-granted at load in
+        // `program_grants`, like navigation).
+        if stable_id.starts_with("nexa.core.time.") || stable_id.starts_with("nexa.core.log.") {
+            return invoke_core_capability(stable_id, arguments);
         }
         Err("native effects are dispatched through the async effect queue".to_owned())
     }
@@ -839,8 +848,309 @@ fn program_grants(
             }
         }
     }
+    // ABI 12: synchronous Time reads and Log writes are auto-granted
+    // (signatures derived from their call sites, like navigation)
+    // and answered by the FFI host in `invoke_core_capability`.
+    {
+        let mut core_channels = BTreeMap::new();
+        for cap in &program.capabilities {
+            let name = cap.stable_id.as_str();
+            let is_core = (name.starts_with("nexa.core.time.") && name != "nexa.core.time.sleep")
+                || name.starts_with("nexa.core.log.");
+            if !is_core {
+                continue;
+            }
+            if cap.abi_version != 1
+                || !valid_stable_capability_id(name)
+                || navigation_id(name) != cap.id.0
+                || grants
+                    .get(&cap.id)
+                    .is_some_and(|grant| grant.stable_id != name)
+            {
+                return Err(NexaFfiStatus::CapabilityDenied);
+            }
+            core_channels.insert(cap.id, name);
+            Arc::make_mut(&mut grants).insert(
+                cap.id,
+                CapabilityGrant {
+                    stable_id: name.into(),
+                    abi_version: 1,
+                    arguments: vec![],
+                    result: None,
+                    effect_flags: 0,
+                },
+            );
+        }
+        if !core_channels.is_empty() {
+            for body in &program.functions {
+                for op in &body.instructions {
+                    let (id, regs, dst) = match op {
+                        Instruction::CallHost {
+                            capability,
+                            args,
+                            dst,
+                        } => (capability, args, dst),
+                        _ => continue,
+                    };
+                    if !core_channels.contains_key(id) {
+                        continue;
+                    }
+                    let ty = |reg: &nexa_bytecode::Register| {
+                        body.registers
+                            .get(reg.0 as usize)
+                            .ok_or(NexaFfiStatus::InvalidProgram)
+                    };
+                    let args = regs.iter().map(ty).collect::<Result<Vec<_>, _>>()?;
+                    let result = dst.as_ref().map(ty).transpose()?;
+                    let grant = Arc::make_mut(&mut grants)
+                        .get_mut(id)
+                        .ok_or(NexaFfiStatus::CapabilityDenied)?;
+                    if grant.arguments.is_empty() && grant.result.is_none() {
+                        grant.arguments = args.into_iter().cloned().collect();
+                        grant.result = result.cloned();
+                    } else if grant.arguments != args.iter().cloned().cloned().collect::<Vec<_>>()
+                        || grant.result.as_ref() != result
+                    {
+                        return Err(NexaFfiStatus::TypeMismatch);
+                    }
+                }
+            }
+        }
+    }
     validate_capability_grants(program, &grants)?;
     Ok(grants)
+}
+
+/// ABI 12 synchronous core capabilities answered by the FFI host:
+/// `nexa.core.time.*` reads (except the pinned async sleep) and
+/// `nexa.core.log.*` writes. Formatting is UTC-based (the FFI has no
+/// device locale/timezone access); localized formatters use en-US
+/// patterns. This mirrors the navigation auto-grant precedent.
+fn invoke_core_capability(stable_id: &str, arguments: &[Value]) -> Result<Option<Value>, String> {
+    fn i64_arg(arguments: &[Value], index: usize) -> Result<i64, String> {
+        match arguments.get(index) {
+            Some(Value::I64(value)) => Ok(*value),
+            _ => Err("core capability argument type mismatch".to_owned()),
+        }
+    }
+    fn f64_arg(arguments: &[Value], index: usize) -> Result<f64, String> {
+        match arguments.get(index) {
+            Some(Value::F64(value)) => Ok(*value),
+            _ => Err("core capability argument type mismatch".to_owned()),
+        }
+    }
+    fn string_arg(arguments: &[Value], index: usize) -> Result<String, String> {
+        match arguments.get(index) {
+            Some(Value::String(value)) => Ok(value.clone()),
+            _ => Err("core capability argument type mismatch".to_owned()),
+        }
+    }
+    match stable_id {
+        "nexa.core.log.info" | "nexa.core.log.warning" | "nexa.core.log.error" => {
+            let level = stable_id.rsplit('.').next().unwrap_or("info");
+            eprintln!("[nexa {level}] {}", string_arg(arguments, 0)?);
+            Ok(None)
+        }
+        "nexa.core.time.now" => Ok(Some(Value::I64(now_millis()))),
+        "nexa.core.time.monotonic" => Ok(Some(Value::I64(monotonic_nanos()))),
+        "nexa.core.time.elapsed" => {
+            let since = i64_arg(arguments, 0)?;
+            Ok(Some(Value::I64(monotonic_nanos().wrapping_sub(since))))
+        }
+        "nexa.core.time.elapsed-seconds" => {
+            let since = i64_arg(arguments, 0)?;
+            let seconds = monotonic_nanos().wrapping_sub(since) as f64 / 1_000_000_000.0;
+            Ok(Some(Value::F64(seconds)))
+        }
+        "nexa.core.time.iso8601" => {
+            let timestamp = i64_arg(arguments, 0)?;
+            Ok(Some(Value::String(format_iso8601(timestamp))))
+        }
+        "nexa.core.time.iso8601-to-millis" => {
+            let text = string_arg(arguments, 0)?;
+            let millis = text
+                .parse::<jiff::Timestamp>()
+                .ok()
+                .map(|timestamp| Value::I64(timestamp.as_millisecond()));
+            Ok(Some(Value::Optional(millis.map(Box::new))))
+        }
+        "nexa.core.time.start-of-day" => {
+            let timestamp = i64_arg(arguments, 0)?;
+            Ok(Some(Value::I64(
+                timestamp.div_euclid(86_400_000) * 86_400_000,
+            )))
+        }
+        "nexa.core.time.add-calendar-days" => {
+            let timestamp = i64_arg(arguments, 0)?;
+            let days = match arguments.get(1) {
+                Some(Value::I32(value)) => i64::from(*value),
+                _ => return Err("core capability argument type mismatch".to_owned()),
+            };
+            Ok(Some(Value::I64(
+                timestamp.wrapping_add(days.wrapping_mul(86_400_000)),
+            )))
+        }
+        "nexa.core.time.format" => {
+            let timestamp = i64_arg(arguments, 0)?;
+            let pattern = string_arg(arguments, 1)?;
+            Ok(Some(Value::String(format_with_icu_pattern(
+                timestamp, &pattern,
+            ))))
+        }
+        "nexa.core.time.format-duration" => {
+            let seconds = f64_arg(arguments, 0)?;
+            Ok(Some(Value::String(format_duration(seconds))))
+        }
+        "nexa.core.time.localized-date" => Ok(Some(Value::String(format_zoned_utc(
+            i64_arg(arguments, 0)?,
+            "%b %-d, %Y",
+        )))),
+        "nexa.core.time.localized-long-date" => Ok(Some(Value::String(format_zoned_utc(
+            i64_arg(arguments, 0)?,
+            "%B %-d, %Y",
+        )))),
+        "nexa.core.time.localized-time" => Ok(Some(Value::String(format_zoned_utc(
+            i64_arg(arguments, 0)?,
+            "%-I:%M:%S %p",
+        )))),
+        "nexa.core.time.localized-date-time" => Ok(Some(Value::String(format_zoned_utc(
+            i64_arg(arguments, 0)?,
+            "%b %-d, %Y at %-I:%M:%S %p",
+        )))),
+        _ => Err(format!("unsupported core capability {stable_id}")),
+    }
+}
+
+fn now_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn monotonic_nanos() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
+}
+
+fn zoned_utc(timestamp_millis: i64) -> jiff::Zoned {
+    let timestamp =
+        jiff::Timestamp::from_millisecond(timestamp_millis).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    timestamp.to_zoned(jiff::tz::TimeZone::UTC)
+}
+
+fn format_iso8601(timestamp_millis: i64) -> String {
+    format!(
+        "{}",
+        zoned_utc(timestamp_millis).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+}
+
+fn format_zoned_utc(timestamp_millis: i64, pattern: &str) -> String {
+    format!("{}", zoned_utc(timestamp_millis).strftime(pattern))
+}
+
+fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "00:00".to_owned();
+    }
+    let whole = seconds.floor() as i64;
+    let minutes = whole / 60;
+    let remainder = whole % 60;
+    format!("{minutes:02}:{remainder:02}")
+}
+
+/// Convert the common ICU date-pattern tokens used by Nexa apps to a
+/// jiff strftime pattern and format in UTC. Quoted literals pass
+/// through (with `%` escaped); unknown letter runs pass through as
+/// literals.
+fn format_with_icu_pattern(timestamp_millis: i64, pattern: &str) -> String {
+    let mut converted = String::with_capacity(pattern.len() * 2);
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' {
+            if chars.get(index + 1) == Some(&'\'') {
+                converted.push('\'');
+                index += 2;
+                continue;
+            }
+            index += 1;
+            while index < chars.len() && chars[index] != '\'' {
+                if chars[index] == '%' {
+                    converted.push_str("%%");
+                } else {
+                    converted.push(chars[index]);
+                }
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() {
+            let mut count = 0usize;
+            while index < chars.len() && chars[index] == ch {
+                count += 1;
+                index += 1;
+            }
+            let token = match (ch, count) {
+                ('y', 1..=2) => "%y".to_owned(),
+                ('y', _) => "%Y".to_owned(),
+                ('M', 1) => "%-m".to_owned(),
+                ('M', 2) => "%m".to_owned(),
+                ('M', 3) => "%b".to_owned(),
+                ('M', _) => "%B".to_owned(),
+                ('d', 1) => "%-d".to_owned(),
+                ('d', _) => "%d".to_owned(),
+                ('H', 1) => "%-H".to_owned(),
+                ('H', _) => "%H".to_owned(),
+                ('h', 1) => "%-I".to_owned(),
+                ('h', _) => "%I".to_owned(),
+                ('m', 1) => "%-M".to_owned(),
+                ('m', _) => "%M".to_owned(),
+                ('s', 1) => "%-S".to_owned(),
+                ('s', _) => "%S".to_owned(),
+                ('S', 1..=2) => "%S".to_owned(),
+                ('S', _) => "%.3f".to_owned(),
+                ('a', _) => "%p".to_owned(),
+                ('E', 1..=3) => "%a".to_owned(),
+                ('E', _) => "%A".to_owned(),
+                _ => ch.to_string().repeat(count),
+            };
+            converted.push_str(&token);
+            continue;
+        }
+        if ch == '%' {
+            converted.push_str("%%");
+        } else {
+            converted.push(ch);
+        }
+        index += 1;
+    }
+    format_zoned_utc(timestamp_millis, &converted)
+}
+
+/// Recompute function ids from extension kind 9 (little-endian u32s),
+/// written by the compiler for ABI 12 computed/derived slots.
+fn extension_recompute_ids(program: &PortableProgram) -> Vec<nexa_bytecode::FunctionId> {
+    program
+        .extensions
+        .iter()
+        .filter(|extension| extension.kind == 9)
+        .flat_map(|extension| {
+            extension
+                .payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| nexa_bytecode::FunctionId(u32::from_le_bytes(*chunk)))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn validate_capability_grants(
@@ -1048,7 +1358,7 @@ unsafe fn load_program_at_revision(
         Ok(program) => program,
         Err(_) => return NexaFfiStatus::InvalidProgram,
     };
-    if decoded.manifest.minimum_runtime_abi > 11 || decoded.manifest.semantic_contract_version != 1
+    if decoded.manifest.minimum_runtime_abi > 12 || decoded.manifest.semantic_contract_version != 1
     {
         return NexaFfiStatus::InvalidProgram;
     }
@@ -1073,7 +1383,22 @@ unsafe fn load_program_at_revision(
         Ok(vm) => vm,
         Err(_) => return NexaFfiStatus::InvalidProgram,
     };
-    let initial_state = VerifiedProgram::initial_state(&decoded);
+    let mut initial_state = VerifiedProgram::initial_state(&decoded);
+    // ABI 12 computed slots start at type defaults; run the
+    // synthesized recompute functions once so first paint already
+    // shows current values (best-effort, like the delta path).
+    {
+        let recompute_ids = extension_recompute_ids(&decoded);
+        if !recompute_ids.is_empty() {
+            let mut recompute_host = RegistryCapabilityHost {
+                grants: &grants,
+                navigation_events: Default::default(),
+            };
+            for function_id in recompute_ids {
+                let _ = vm.execute(function_id, &[], &mut initial_state, &mut recompute_host);
+            }
+        }
+    }
     if state.program.is_some() && program_generation <= state.generation {
         return NexaFfiStatus::StaleGeneration;
     }
@@ -1272,10 +1597,25 @@ pub unsafe extern "C" fn nexa_runtime_apply_program_delta_v1(
             Ok(vm) => vm,
             Err(_) => return NexaFfiStatus::InvalidProgram,
         };
-        let next_vm_state = match next_vm.reconcile_state(&active.vm, &active.state) {
+        let mut next_vm_state = match next_vm.reconcile_state(&active.vm, &active.state) {
             Ok(state) => state,
             Err(_) => return NexaFfiStatus::InvalidProgram,
         };
+        // ABI 12 computed slots: re-run synthesized recompute
+        // functions (extension kind 9) so materialized values match
+        // the patched program before the candidate is published.
+        // Best-effort: a failing recompute keeps the reconciled
+        // slot value until the next mutation refreshes it.
+        let recompute_ids = extension_recompute_ids(&candidate.program);
+        if !recompute_ids.is_empty() {
+            let mut recompute_host = RegistryCapabilityHost {
+                grants: &grants,
+                navigation_events: Default::default(),
+            };
+            for function_id in recompute_ids {
+                let _ = next_vm.execute(function_id, &[], &mut next_vm_state, &mut recompute_host);
+            }
+        }
         let Some(next_generation) = state.generation.checked_add(1) else {
             return NexaFfiStatus::InvalidCount;
         };
@@ -2170,6 +2510,7 @@ pub unsafe extern "C" fn nexa_runtime_start_async_v1(
                         effect,
                         effect_wire,
                         effect_delivered: false,
+                        background: false,
                     },
                 );
                 state.effect_queue.push_back(task_id);
@@ -2179,6 +2520,71 @@ pub unsafe extern "C" fn nexa_runtime_start_async_v1(
             }
         }
     })
+}
+
+/// Drain VM spawn-registry continuations into the FFI effect queue
+/// so host pumps service spawned children through the same
+/// poll/resume path as entry tasks. Spawned task ids are namespaced
+/// with the top bit set to avoid entry-task collisions; the
+/// background-executor flag rides along for host routing.
+fn drain_spawned_into_queue(
+    state: &mut RuntimeState,
+    runtime: &NexaRuntime,
+) -> Result<(), NexaFfiStatus> {
+    let mut drained: Vec<(u64, nexa_vm::AsyncTask, nexa_vm::AsyncEffect, bool)> = Vec::new();
+    {
+        let Some(loaded) = state.program.as_ref() else {
+            return Ok(());
+        };
+        for handle in loaded.vm.spawned_handles() {
+            if state.effect_queue.len() + drained.len() >= MAX_ASYNC_TASKS {
+                break;
+            }
+            let task_id = handle | (1u64 << 63);
+            if state.async_tasks.contains_key(&task_id) {
+                continue;
+            }
+            let Some((effect, _background)) = loaded.vm.peek_spawned(handle) else {
+                continue;
+            };
+            if !state.capability_grants.contains_key(&effect.capability) {
+                return Err(NexaFfiStatus::CapabilityDenied);
+            }
+            let Some((task, taken_effect, background)) = loaded.vm.take_spawned_parts(handle)
+            else {
+                continue;
+            };
+            drained.push((task_id, task, taken_effect, background));
+        }
+    }
+    for (task_id, task, effect, background) in drained {
+        let Some(grant) = state.capability_grants.get(&effect.capability) else {
+            return Err(NexaFfiStatus::CapabilityDenied);
+        };
+        let effect_wire = encode_nxef(
+            effect_token_for(runtime, state.generation, task_id, effect.request_id),
+            effect.capability,
+            grant.effect_flags,
+            &effect.arguments,
+        )?;
+        state.async_tasks.insert(
+            task_id,
+            ActiveAsyncTask {
+                _owner: NexaTaskOwnerV1 {
+                    declaration_owner: 0,
+                    mounted_instance: 0,
+                    cancellation_scope: 0,
+                },
+                task,
+                effect,
+                effect_wire,
+                effect_delivered: false,
+                background,
+            },
+        );
+        state.effect_queue.push_back(task_id);
+    }
+    Ok(())
 }
 
 /// Returns one queued effect in canonical pointer-free NXEF v1 form. A short
@@ -2212,6 +2618,9 @@ pub unsafe extern "C" fn nexa_runtime_poll_effect_v1(
             Ok(state) => state,
             Err(_) => return NexaFfiStatus::LockPoisoned,
         };
+        if let Err(status) = drain_spawned_into_queue(&mut state, runtime) {
+            return status;
+        }
         loop {
             let Some(task_id) = state.effect_queue.front().copied() else {
                 return NexaFfiStatus::QueueEmpty;
@@ -2251,6 +2660,37 @@ pub unsafe extern "C" fn nexa_runtime_poll_effect_v1(
             }
             return NexaFfiStatus::Ok;
         }
+    })
+}
+
+/// Whether a tracked task (entry or drained spawned) runs on the
+/// background executor. Writes 1 for background, 0 otherwise;
+/// unknown tasks return `NEXA_FFI_INVALID_TOKEN`.
+///
+/// # Safety
+/// `runtime` must be live and `out_background` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_runtime_task_background_v1(
+    runtime: *mut NexaRuntime,
+    task_id: u64,
+    out_background: *mut u8,
+) -> NexaFfiStatus {
+    status_boundary(|| {
+        if runtime.is_null() || out_background.is_null() {
+            return NexaFfiStatus::NullArgument;
+        }
+        // SAFETY: Required by this function's handle contract.
+        let runtime = unsafe { &*runtime };
+        let state = match runtime.state.lock() {
+            Ok(state) => state,
+            Err(_) => return NexaFfiStatus::LockPoisoned,
+        };
+        let Some(active) = state.async_tasks.get(&task_id) else {
+            return NexaFfiStatus::InvalidToken;
+        };
+        // SAFETY: Caller guarantees writable output.
+        unsafe { ptr::write_unaligned(out_background, u8::from(active.background)) };
+        NexaFfiStatus::Ok
     })
 }
 
@@ -2496,6 +2936,7 @@ fn resume_decoded(
                         effect,
                         effect_wire,
                         effect_delivered: false,
+                        background: false,
                     },
                 );
                 state.effect_queue.push_back(task_id);
@@ -3106,16 +3547,17 @@ mod tests {
     }
 
     #[test]
-    fn load_program_gate_accepts_abi11_and_rejects_abi12_without_commit() {
+    fn load_program_gate_accepts_abi12_and_rejects_abi13_without_commit() {
         let runtime = NexaRuntime::new(0);
         let runtime_ptr = &runtime as *const _ as *mut _;
 
-        // ABI 11 is the current host ceiling (pure String methods and
-        // scalar display conversions, opcodes 60..=70). ABI 12 is a
-        // future feature ABI and must be rejected without committing.
+        // ABI 12 is the current host ceiling (ABI 11 string/display/
+        // bytes/narrow opcodes plus ABI 12 Regex opcodes 87..=91).
+        // ABI 13 is a future feature ABI and must be rejected
+        // without committing.
         let mut future = portable_state_program();
-        future.manifest.minimum_runtime_abi = 12;
-        let future_bytes = future.encode().expect("encode ABI 11 program");
+        future.manifest.minimum_runtime_abi = 13;
+        let future_bytes = future.encode().expect("encode ABI 13 program");
         assert_eq!(
             unsafe {
                 nexa_runtime_load_program_v1(
@@ -3129,8 +3571,8 @@ mod tests {
         );
 
         let mut abi10 = portable_state_program();
-        abi10.manifest.minimum_runtime_abi = 11;
-        let abi10_bytes = abi10.encode().expect("encode ABI 11 program");
+        abi10.manifest.minimum_runtime_abi = 12;
+        let abi10_bytes = abi10.encode().expect("encode ABI 12 program");
         assert_eq!(
             unsafe {
                 nexa_runtime_load_program_v1(
@@ -3141,6 +3583,140 @@ mod tests {
                 )
             },
             NexaFfiStatus::Ok
+        );
+    }
+
+    #[test]
+    fn core_time_and_log_capabilities_answer_deterministically() {
+        let call = |id: &str, args: &[Value]| invoke_core_capability(id, args).expect("core call");
+        assert_eq!(
+            call("nexa.core.time.iso8601", &[Value::I64(0)]),
+            Some(Value::String("1970-01-01T00:00:00Z".to_owned()))
+        );
+        assert_eq!(
+            call(
+                "nexa.core.time.iso8601-to-millis",
+                &[Value::String("2026-09-27T09:41:02.123Z".to_owned())]
+            ),
+            Some(Value::Optional(Some(Box::new(Value::I64(1790502062123)))))
+        );
+        assert_eq!(
+            call(
+                "nexa.core.time.iso8601-to-millis",
+                &[Value::String("not-a-date".to_owned())]
+            ),
+            Some(Value::Optional(None))
+        );
+        assert_eq!(
+            call(
+                "nexa.core.time.format",
+                &[Value::I64(0), Value::String("yyyy-MM-dd HH:mm".to_owned())]
+            ),
+            Some(Value::String("1970-01-01 00:00".to_owned()))
+        );
+        assert_eq!(
+            call("nexa.core.time.format-duration", &[Value::F64(65.9)]),
+            Some(Value::String("01:05".to_owned()))
+        );
+        assert_eq!(
+            call("nexa.core.time.format-duration", &[Value::F64(-3.0)]),
+            Some(Value::String("00:00".to_owned()))
+        );
+        assert_eq!(
+            call("nexa.core.time.start-of-day", &[Value::I64(90_061_000)]),
+            Some(Value::I64(86_400_000))
+        );
+        assert_eq!(
+            call(
+                "nexa.core.time.add-calendar-days",
+                &[Value::I64(0), Value::I32(2)]
+            ),
+            Some(Value::I64(172_800_000))
+        );
+        assert_eq!(
+            call(
+                "nexa.core.time.localized-long-date",
+                &[Value::I64(0), Value::String("en".to_owned())]
+            ),
+            Some(Value::String("January 1, 1970".to_owned()))
+        );
+        assert_eq!(
+            call("nexa.core.log.info", &[Value::String("ready".to_owned())]),
+            None
+        );
+        // now/monotonic are live clocks: only their shapes are pinned.
+        assert!(matches!(
+            call("nexa.core.time.now", &[]),
+            Some(Value::I64(value)) if value > 0
+        ));
+        let reading = call("nexa.core.time.monotonic", &[]);
+        assert!(matches!(reading, Some(Value::I64(_))));
+        assert!(matches!(
+            call("nexa.core.time.elapsed-seconds", &[Value::I64(0)]),
+            Some(Value::F64(seconds)) if seconds >= 0.0
+        ));
+    }
+
+    #[test]
+    fn load_runs_extension9_recompute_functions_for_initial_values() {
+        let runtime = NexaRuntime::new(0);
+        let runtime_ptr = &runtime as *const _ as *mut _;
+        let mut program = portable_state_program();
+        // Computed slot 9 starts at constant index 1 (I32 1); the
+        // recompute function (extension kind 9) must overwrite it
+        // with 41 during load.
+        program
+            .types_and_constants
+            .constants
+            .push(Constant::I32(41));
+        program.state_schema.slots.push(StateSlot {
+            id: nexa_bytecode::StateId(9),
+            declaration_owner: 1,
+            type_fingerprint: [9; 32],
+            initializer_constant: Some(1),
+            dependencies: vec![BindingId(9)],
+        });
+        program.state_schema.bindings.push(BindingDescriptor {
+            id: BindingId(9),
+            type_fingerprint: [9; 32],
+            dependencies: vec![nexa_bytecode::StateId(9)],
+        });
+        program.functions.push(FunctionBody {
+            id: FunctionId(42),
+            registers: vec![RegisterType::I32],
+            instructions: vec![
+                Instruction::Const {
+                    dst: Register(0),
+                    value: 2,
+                },
+                Instruction::StoreState {
+                    state: nexa_bytecode::StateId(9),
+                    src: Register(0),
+                },
+                Instruction::Return { value: None },
+            ],
+        });
+        program.extensions.push(nexa_program::ExtensionSection {
+            kind: 9,
+            payload: 42u32.to_le_bytes().to_vec(),
+        });
+        let bytes = program.encode().expect("encode program");
+        assert_eq!(
+            unsafe {
+                nexa_runtime_load_program_v1(runtime_ptr, bytes.as_ptr(), bytes.len() as u32, 1)
+            },
+            NexaFfiStatus::Ok
+        );
+        let state = runtime.state.lock().expect("lock");
+        let loaded = state.program.as_ref().expect("program loaded");
+        let identity = loaded
+            .vm
+            .state_identity(nexa_bytecode::StateId(9))
+            .expect("computed identity");
+        assert_eq!(
+            loaded.state.get(identity),
+            Some(&nexa_vm::Value::I32(41)),
+            "load-time recompute must materialize the computed slot"
         );
     }
 

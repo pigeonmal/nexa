@@ -12,7 +12,7 @@ private const val NXB_MAX_POOL_ITEMS = 1_000_000
 private const val NXB_MAX_RECORD_ITEMS = 65_536
 private const val NXB_MAX_CONSTANT_DEPTH = 16
 private const val NXB_MAX_RENDER_DEPTH = 256
-private const val NEXA_PORTABLE_RUNTIME_ABI = 11u
+private const val NEXA_PORTABLE_RUNTIME_ABI = 12u
 private const val NEXA_PORTABLE_MAX_LIST_COUNT = 100_000
 
 internal data class NexaPortableDecodedProgram(

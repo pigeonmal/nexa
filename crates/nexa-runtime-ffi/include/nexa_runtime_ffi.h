@@ -461,6 +461,11 @@ NexaFfiStatus nexa_runtime_resume_async_v1(
 NexaFfiStatus nexa_runtime_cancel_task_v1(
     NexaRuntime *runtime,
     const NexaTaskTokenV1 *task);
+/* Whether a tracked task runs on the background executor (ABI 12). */
+NexaFfiStatus nexa_runtime_task_background_v1(
+    NexaRuntime *runtime,
+    uint64_t task_id,
+    uint8_t *out_background);
 /* Copy just NXVS with exact length and tokens from program_snapshot_info_v1. */
 NexaFfiStatus nexa_runtime_copy_state_snapshot_v1(NexaRuntime *runtime, uint64_t generation, uint64_t revision, uint8_t *output, uint32_t length);
 

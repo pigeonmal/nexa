@@ -638,10 +638,10 @@ app StaticColor {
 }
 
 #[test]
-fn function_call_color_fails_closed_with_precise_site() {
-    // Computed colors through helper calls need render-time VM
-    // invocation with typed arguments; that ABI does not exist yet,
-    // so lowering rejects precisely instead of dropping the color.
+fn function_call_color_lowers_via_computed_slot() {
+    // ABI 12 computed bindings: helper-call colors materialize into
+    // a hidden slot recomputed at mutating exits (and at load), so
+    // the StyleField carries a plain binding instead of failing.
     let source = r##"
 fn colorFor(enabled: Bool) -> String { return enabled ? "#138FB3" : "#9660DA" }
 app CallColor {
@@ -649,11 +649,15 @@ app CallColor {
     Column { Text("x", color: colorFor(useAlt)) }
 }
 "##;
-    let error = compile_portable(source).expect_err("call colors fail closed");
-    assert!(
-        error
-            .to_string()
-            .contains("function calls in render values"),
-        "{error}"
+    let program = compile_portable(source).expect("call colors lower via computed slot");
+    // User slot (useAlt) + one materialized computed slot.
+    assert_eq!(program.state_schema.slots.len(), 2);
+    let encoded = program.encode().expect("program encodes");
+    assert_eq!(
+        PortableProgram::decode(&encoded)
+            .expect("program decodes")
+            .encode()
+            .expect("re-encodes"),
+        encoded
     );
 }

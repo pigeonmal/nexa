@@ -538,6 +538,15 @@ pub enum Instruction {
         function: FunctionId,
         args: Vec<Register>,
     },
+    /// ABI 12 (opcode 94): like `SpawnTask` but the child is retained
+    /// as a background-executor spawn (`TaskExecutor.Background`):
+    /// hosts drive its continuations off the main executor. The
+    /// child body still executes through the same VM spawn registry.
+    SpawnTaskBackground {
+        dst: Option<Register>,
+        function: FunctionId,
+        args: Vec<Register>,
+    },
     /// ABI 8 (opcode 44): cancel the spawned task whose handle token is in
     /// `src` (an I64 register). Unknown or completed handles are a no-op.
     /// Cancellation is applied when the enclosing execution commits, like
@@ -820,6 +829,60 @@ pub enum Instruction {
     DisplayEnum {
         dst: Register,
         src: Register,
+    },
+    /// ABI 12 (opcode 87): `dst = pattern matches the entire text`
+    /// (Bool). Invalid patterns are inert (false). Programs using
+    /// ABI 12 opcodes set `minimum_runtime_abi=12`.
+    RegexMatches {
+        dst: Register,
+        pattern: Register,
+        text: Register,
+    },
+    /// ABI 12 (opcode 88): `dst = first match of pattern in text` as
+    /// an optional RegexMatch record (value/range/groups fields).
+    RegexFind {
+        dst: Register,
+        pattern: Register,
+        text: Register,
+    },
+    /// ABI 12 (opcode 89): `dst = all non-overlapping RegexMatch
+    /// records for pattern in text`.
+    RegexFindAll {
+        dst: Register,
+        pattern: Register,
+        text: Register,
+    },
+    /// ABI 12 (opcode 90): `dst = all matched substrings` as
+    /// `List<String>` (static `Regex.matches(pattern:text:)`).
+    RegexFindAllStrings {
+        dst: Register,
+        pattern: Register,
+        text: Register,
+    },
+    /// ABI 12 (opcode 91): `dst = text with every match replaced`
+    /// using `$1`/`${name}` replacement syntax; invalid patterns
+    /// return the input unchanged.
+    RegexReplace {
+        dst: Register,
+        pattern: Register,
+        text: Register,
+        replacement: Register,
+    },
+    /// ABI 12 (opcode 92): `dst = shuffled(list)` with Fisher-Yates
+    /// driven by the I64 `seed` register value (deterministic;
+    /// the compiler advances and stores the seed separately).
+    ShuffleList {
+        dst: Register,
+        list: Register,
+        seed: Register,
+    },
+    /// ABI 12 (opcode 93): `dst = Optional(list[random_index])` with
+    /// the index derived from the I64 `seed` register; nil when the
+    /// list is empty.
+    RandomElement {
+        dst: Register,
+        list: Register,
+        seed: Register,
     },
 }
 
@@ -1188,7 +1251,8 @@ impl FunctionBody {
                         return Err(ValidationError::RegisterTypeMismatch(*dst));
                     }
                 }
-                Instruction::SpawnTask { dst, args, .. } => {
+                Instruction::SpawnTask { dst, args, .. }
+                | Instruction::SpawnTaskBackground { dst, args, .. } => {
                     if args.len() > u16::MAX as usize {
                         return Err(ValidationError::ArgumentCountTooLarge(args.len()));
                     }
@@ -1522,6 +1586,87 @@ impl FunctionBody {
                     if self.registers[dst.0 as usize] != RegisterType::String
                         || !matches!(self.registers[src.0 as usize], RegisterType::ValueType(_))
                     {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                // ABI 12 regex opcodes (87..=91). Destination record
+                // typing is descriptor-checked by the VM verifier.
+                Instruction::RegexMatches { dst, pattern, text }
+                | Instruction::RegexFind { dst, pattern, text }
+                | Instruction::RegexFindAll { dst, pattern, text }
+                | Instruction::RegexFindAllStrings { dst, pattern, text } => {
+                    check(*dst)?;
+                    check(*pattern)?;
+                    check(*text)?;
+                    let dst_valid = match instruction {
+                        Instruction::RegexMatches { .. } => {
+                            self.registers[dst.0 as usize] == RegisterType::Bool
+                        }
+                        Instruction::RegexFind { .. } => matches!(
+                            &self.registers[dst.0 as usize],
+                            RegisterType::Optional(inner)
+                                if matches!(**inner, RegisterType::ValueType(_))
+                        ),
+                        Instruction::RegexFindAll { .. } => matches!(
+                            &self.registers[dst.0 as usize],
+                            RegisterType::List(element)
+                                if matches!(**element, RegisterType::ValueType(_))
+                        ),
+                        _ => matches!(
+                            &self.registers[dst.0 as usize],
+                            RegisterType::List(element) if **element == RegisterType::String
+                        ),
+                    };
+                    if !dst_valid
+                        || self.registers[pattern.0 as usize] != RegisterType::String
+                        || self.registers[text.0 as usize] != RegisterType::String
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::RegexReplace {
+                    dst,
+                    pattern,
+                    text,
+                    replacement,
+                } => {
+                    check(*dst)?;
+                    check(*pattern)?;
+                    check(*text)?;
+                    check(*replacement)?;
+                    if self.registers[dst.0 as usize] != RegisterType::String
+                        || self.registers[pattern.0 as usize] != RegisterType::String
+                        || self.registers[text.0 as usize] != RegisterType::String
+                        || self.registers[replacement.0 as usize] != RegisterType::String
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::ShuffleList { dst, list, seed } => {
+                    check(*dst)?;
+                    check(*list)?;
+                    check(*seed)?;
+                    if self.registers[dst.0 as usize] != self.registers[list.0 as usize]
+                        || !matches!(self.registers[list.0 as usize], RegisterType::List(_))
+                        || self.registers[seed.0 as usize] != RegisterType::I64
+                    {
+                        return Err(ValidationError::RegisterTypeMismatch(*dst));
+                    }
+                }
+                Instruction::RandomElement { dst, list, seed } => {
+                    check(*dst)?;
+                    check(*list)?;
+                    check(*seed)?;
+                    let valid_dst = match (
+                        &self.registers[list.0 as usize],
+                        &self.registers[dst.0 as usize],
+                    ) {
+                        (RegisterType::List(element), RegisterType::Optional(inner)) => {
+                            inner.as_ref() == element.as_ref()
+                        }
+                        _ => false,
+                    };
+                    if !valid_dst || self.registers[seed.0 as usize] != RegisterType::I64 {
                         return Err(ValidationError::RegisterTypeMismatch(*dst));
                     }
                 }

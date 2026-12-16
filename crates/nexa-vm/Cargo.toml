@@ -7,3 +7,4 @@ license = "MPL-2.0"
 [dependencies]
 nexa-bytecode = { path = "../nexa-bytecode" }
 nexa-program = { path = "../nexa-program" }
+regex = "1"

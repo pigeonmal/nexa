@@ -185,15 +185,16 @@ class NexaPortableProgramDecoderTest {
     }
 
     @Test
-    fun acceptsRuntimeAbiUpTo11AndRejectsAbi12() {
-        // ABI 11 host support: manifests up to ABI 11 mount; ABI 12 fails closed.
+    fun acceptsRuntimeAbiUpTo12AndRejectsAbi13() {
+        // ABI 12 host support: manifests up to ABI 12 mount; ABI 13 fails closed.
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 6u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 7u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 8u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 10u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 11u))
+        decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 12u))
         assertThrows(IllegalArgumentException::class.java) {
-            decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 12u))
+            decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 13u))
         }
     }
 

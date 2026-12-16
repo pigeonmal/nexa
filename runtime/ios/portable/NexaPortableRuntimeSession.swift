@@ -241,6 +241,10 @@ final class NexaPortableRuntimeSession: ObservableObject {
             return
         }
         _ = refresh()
+        // Synchronous entries cannot suspend, but they may have
+        // spawned children whose effects are drained at the next
+        // poll; kick the pump so they are driven to completion.
+        startAsyncEffectPumpIfNeeded()
     }
 
     /// Starts a typed asynchronous action on the same MainActor runtime used
@@ -352,6 +356,11 @@ final class NexaPortableRuntimeSession: ObservableObject {
                 try await sleep(milliseconds)
             }
             let task = taskToken(for: effect.token)
+            // Spawned children drained into the effect queue by the
+            // FFI poll are not in `asyncTasks` (only entry tasks are
+            // inserted at start); track them like entry tasks so the
+            // sleep-servicing guards below apply uniformly.
+            asyncTasks.insert(task)
             hostSleepTasks[task] = waitTask
             defer { hostSleepTasks.removeValue(forKey: task) }
             do {

@@ -1924,7 +1924,10 @@ fn validate_function_indexes(
                 // FunctionBody::validate; descriptor consistency for nested
                 // value types is enforced by the VM verifier.
             }
-            Instruction::SpawnTask { function, .. } if !functions.contains(function) => {
+            Instruction::SpawnTask { function, .. }
+            | Instruction::SpawnTaskBackground { function, .. }
+                if !functions.contains(function) =>
+            {
                 return Err(ProgramError::InvalidPayload("spawn function index"));
             }
             Instruction::MakeMap { dst, pairs } => {
@@ -2008,7 +2011,14 @@ fn validate_function_indexes(
             | Instruction::DivU64 { .. }
             | Instruction::RemU64 { .. }
             | Instruction::DisplayU64 { .. }
-            | Instruction::DisplayEnum { .. } => {
+            | Instruction::DisplayEnum { .. }
+            | Instruction::RegexMatches { .. }
+            | Instruction::RegexFind { .. }
+            | Instruction::RegexFindAll { .. }
+            | Instruction::RegexFindAllStrings { .. }
+            | Instruction::RegexReplace { .. }
+            | Instruction::ShuffleList { .. }
+            | Instruction::RandomElement { .. } => {
                 // Register shapes are enforced by FunctionBody::validate.
             }
             // ABI 10: closure targets must name declared functions.
@@ -4264,6 +4274,16 @@ fn write_instruction(w: &mut Writer, i: &Instruction) -> Result<(), ProgramError
             w.u32(function.0);
             write_regs(w, args)?
         }
+        Instruction::SpawnTaskBackground {
+            dst,
+            function,
+            args,
+        } => {
+            w.u8(94);
+            opt_reg(w, *dst);
+            w.u32(function.0);
+            write_regs(w, args)?
+        }
         Instruction::CancelTask { src } => {
             w.u8(44);
             reg(w, *src)
@@ -4448,6 +4468,39 @@ fn write_instruction(w: &mut Writer, i: &Instruction) -> Result<(), ProgramError
             reg(w, *dst);
             reg(w, *src)
         }
+        Instruction::RegexMatches { dst, pattern, text }
+        | Instruction::RegexFind { dst, pattern, text }
+        | Instruction::RegexFindAll { dst, pattern, text }
+        | Instruction::RegexFindAllStrings { dst, pattern, text } => {
+            let opcode = match i {
+                Instruction::RegexMatches { .. } => 87,
+                Instruction::RegexFind { .. } => 88,
+                Instruction::RegexFindAll { .. } => 89,
+                _ => 90,
+            };
+            w.u8(opcode);
+            three_reg(w, *dst, *pattern, *text)
+        }
+        Instruction::RegexReplace {
+            dst,
+            pattern,
+            text,
+            replacement,
+        } => {
+            w.u8(91);
+            reg(w, *dst);
+            reg(w, *pattern);
+            reg(w, *text);
+            reg(w, *replacement)
+        }
+        Instruction::ShuffleList { dst, list, seed } => {
+            w.u8(92);
+            three_reg(w, *dst, *list, *seed)
+        }
+        Instruction::RandomElement { dst, list, seed } => {
+            w.u8(93);
+            three_reg(w, *dst, *list, *seed)
+        }
         Instruction::WrappingAddI64 { dst, lhs, rhs }
         | Instruction::WrappingSubI64 { dst, lhs, rhs }
         | Instruction::WrappingMulI64 { dst, lhs, rhs }
@@ -4610,6 +4663,11 @@ fn read_instruction(r: &mut Reader<'_>) -> Result<Instruction, ProgramError> {
             pairs: read_regs(r)?,
         },
         43 => Instruction::SpawnTask {
+            dst: read_opt_reg(r)?,
+            function: FunctionId(r.u32()?),
+            args: read_regs(r)?,
+        },
+        94 => Instruction::SpawnTaskBackground {
             dst: read_opt_reg(r)?,
             function: FunctionId(r.u32()?),
             args: read_regs(r)?,
@@ -4786,6 +4844,41 @@ fn read_instruction(r: &mut Reader<'_>) -> Result<Instruction, ProgramError> {
                 79 => Instruction::RoundF32 { dst, src },
                 85 => Instruction::DisplayU64 { dst, src },
                 _ => Instruction::DisplayEnum { dst, src },
+            }
+        }
+        87..=90 => {
+            let tag = r.b[r.p - 1];
+            let dst = read_reg(r)?;
+            let pattern = read_reg(r)?;
+            let text = read_reg(r)?;
+            match tag {
+                87 => Instruction::RegexMatches { dst, pattern, text },
+                88 => Instruction::RegexFind { dst, pattern, text },
+                89 => Instruction::RegexFindAll { dst, pattern, text },
+                _ => Instruction::RegexFindAllStrings { dst, pattern, text },
+            }
+        }
+        91 => {
+            let dst = read_reg(r)?;
+            let pattern = read_reg(r)?;
+            let text = read_reg(r)?;
+            let replacement = read_reg(r)?;
+            Instruction::RegexReplace {
+                dst,
+                pattern,
+                text,
+                replacement,
+            }
+        }
+        92..=93 => {
+            let tag = r.b[r.p - 1];
+            let dst = read_reg(r)?;
+            let list = read_reg(r)?;
+            let seed = read_reg(r)?;
+            if tag == 92 {
+                Instruction::ShuffleList { dst, list, seed }
+            } else {
+                Instruction::RandomElement { dst, list, seed }
             }
         }
         80..=84 => {

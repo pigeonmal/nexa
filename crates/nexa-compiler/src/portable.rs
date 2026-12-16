@@ -133,6 +133,9 @@ struct PortableTypes {
     task_handle_id: Option<u32>,
     /// ABI 11 Bytes descriptor (wire kind tag 6).
     bytes_id: Option<u32>,
+    /// ABI 12 RegexMatch/Range synthetic record descriptors.
+    regex_match_id: Option<u32>,
+    regex_range_id: Option<u32>,
     /// ComponentRef handle descriptor (one synthetic record shape).
     component_ref_id: Option<u32>,
     /// `ComponentRefError<Failure>` enum descriptors keyed by failure
@@ -147,6 +150,10 @@ struct PortableTypes {
     /// their declared (name, IR type) fields for member lowering.
     class_ids: BTreeMap<String, u32>,
     class_fields: BTreeMap<u32, Vec<(String, Type)>>,
+    /// Stored-property initializer expressions per class (from the
+    /// semantic class_initializers attached to each method), keyed by
+    /// class name, in field declaration order.
+    class_initializers: BTreeMap<String, Vec<nexa_ir::FunctionLocal>>,
     next_id: u32,
 }
 
@@ -167,14 +174,27 @@ impl PortableTypes {
             result_ids: BTreeMap::new(),
             task_handle_id: None,
             bytes_id: None,
+            regex_match_id: None,
+            regex_range_id: None,
             component_ref_id: None,
             component_ref_error_ids: BTreeMap::new(),
             plugin_error_ids: BTreeMap::new(),
             synthetic_record_ids: BTreeMap::new(),
             class_ids: BTreeMap::new(),
             class_fields: BTreeMap::new(),
+            class_initializers: BTreeMap::new(),
             next_id: 6,
         };
+        for function in &module.functions {
+            if let Some(Type::Class { name, .. }) = &function.receiver
+                && !function.class_initializers.is_empty()
+            {
+                types
+                    .class_initializers
+                    .entry(name.clone())
+                    .or_insert_with(|| function.class_initializers.clone());
+            }
+        }
         let mut names = BTreeSet::new();
         for decl in &module.structs {
             if !names.insert(decl.name.as_str()) {
@@ -352,6 +372,15 @@ impl PortableTypes {
             // tokens / lists / lists of pair records respectively.
             Type::TaskHandle => Some(self.task_handle_descriptor()),
             Type::Bytes => Some(self.bytes_descriptor()),
+            // ABI 12: Regex values ride String registers (the
+            // pattern, flags already encoded as `(?ims)` by the
+            // parser); matches are synthetic records.
+            Type::Plugin { namespace, name } if namespace == "Regex" => match name.as_str() {
+                "Regex" => Some(1),
+                "RegexMatch" => Some(self.regex_match_descriptor()),
+                "Range" => Some(self.regex_range_descriptor()),
+                _ => None,
+            },
             Type::ComponentRef { .. } => Some(self.component_ref_descriptor()),
             Type::ComponentRefError(inner) => {
                 let failure_id = if **inner == Type::Void {
@@ -453,6 +482,39 @@ impl PortableTypes {
             }
             _ => None,
         }
+    }
+
+    fn regex_range_descriptor(&mut self) -> u32 {
+        if let Some(id) = self.regex_range_id {
+            return id;
+        }
+        let fields = vec![
+            ("lowerBound".to_owned(), 4u32),
+            ("upperBound".to_owned(), 4u32),
+        ];
+        let id = self.synthetic_record(&fields);
+        self.regex_range_id = Some(id);
+        id
+    }
+
+    fn regex_match_descriptor(&mut self) -> u32 {
+        if let Some(id) = self.regex_match_id {
+            return id;
+        }
+        let range_id = self.regex_range_descriptor();
+        let groups_id = self
+            .descriptor_id(&Type::Array(Box::new(Type::Optional(Box::new(
+                Type::String,
+            )))))
+            .expect("regex groups descriptor");
+        let fields = vec![
+            ("value".to_owned(), 1u32),
+            ("range".to_owned(), range_id),
+            ("groups".to_owned(), groups_id),
+        ];
+        let id = self.synthetic_record(&fields);
+        self.regex_match_id = Some(id);
+        id
     }
 
     fn bytes_descriptor(&mut self) -> u32 {
@@ -949,6 +1011,10 @@ struct RenderScope {
     /// Screen ID -> screen name for `Navigation.pushForResult`
     /// destination resolution at every lowering site.
     navigation: std::sync::Arc<NavigationTable>,
+    /// Derived-slot recompute functions visible in this scope
+    /// (binding id -> recompute function id), for statement reads
+    /// inside synthesized action/component functions.
+    deriveds: BTreeMap<BindingId, FunctionId>,
 }
 
 #[derive(Clone)]
@@ -1053,6 +1119,37 @@ struct ContentScope {
 /// Each distinct `(base state, mode, path, fallback)` gets one stable
 /// section-3 binding descriptor whose fingerprint is the extracted scalar
 /// type; the base slot gains the binding as an additional dependency.
+/// A `derived` state whose value is materialized into its slot by a
+/// synthesized recompute function (see the computed-slot pipeline in
+/// `lower_portable_with_declarations_and_all_resources`).
+#[derive(Clone)]
+struct PendingDerived {
+    function: nexa_ir::Function,
+    function_id: FunctionId,
+    slot: StateInfo,
+    binding: BindingId,
+    scoped_locals: BTreeMap<String, StateInfo>,
+    props: BTreeMap<String, Expr>,
+    /// Owning scope tag: empty for app-level, screen name for
+    /// screen-scoped, instance path for component-scoped deriveds.
+    scope_tag: String,
+}
+
+/// A computed render-position expression materialized into a hidden
+/// state slot by a synthesized recompute function.
+#[derive(Clone)]
+struct PendingComputed {
+    key: String,
+    function: nexa_ir::Function,
+    function_id: FunctionId,
+    binding: BindingId,
+    result_ty: Type,
+    register_ty: RegisterType,
+    type_id: u32,
+    scoped_locals: BTreeMap<String, StateInfo>,
+    props: BTreeMap<String, Expr>,
+}
+
 #[derive(Default)]
 struct ExtractionRegistry {
     by_key: BTreeMap<String, BindingId>,
@@ -1061,6 +1158,13 @@ struct ExtractionRegistry {
     fallback_indices: BTreeMap<BindingId, Option<u32>>,
     slot_additions: BTreeMap<StateId, Vec<BindingId>>,
     used_ids: BTreeSet<BindingId>,
+    /// Derived/computed materialization state (Wave 1 computed
+    /// bindings): derived slots recompute on read in statement
+    /// contexts and land here for post-template lowering.
+    derived_pending: Vec<PendingDerived>,
+    derived_bindings: BTreeSet<BindingId>,
+    computed_pending: Vec<PendingComputed>,
+    computed_by_key: BTreeMap<String, BindingId>,
 }
 
 impl ExtractionRegistry {
@@ -1142,6 +1246,65 @@ impl ExtractionRegistry {
             },
             binding,
         ))
+    }
+
+    /// Register a computed render expression for materialization
+    /// into a hidden slot (lowered after templates; see the
+    /// recompute pipeline in the main portable lowering).
+    fn register_computed(
+        &mut self,
+        key: String,
+        expr: Expr,
+        result_ty: Type,
+        register_ty: RegisterType,
+        type_id: u32,
+        scope: &RenderScope,
+    ) -> BindingId {
+        if let Some(existing) = self.computed_by_key.get(&key).copied() {
+            return existing;
+        }
+        let mut attempt = 0u32;
+        let binding = loop {
+            let candidate_key = if attempt == 0 {
+                format!("computed-binding::{key}")
+            } else {
+                format!("computed-binding::{key}#{attempt}")
+            };
+            let candidate = BindingId(stable_u32(&candidate_key));
+            if candidate.0 != 0 && !self.used_ids.contains(&candidate) {
+                break candidate;
+            }
+            attempt += 1;
+        };
+        self.used_ids.insert(binding);
+        self.computed_by_key.insert(key.clone(), binding);
+        self.result_types.insert(binding, register_ty.clone());
+        self.fallback_indices.insert(binding, None);
+        let function_name = format!("__portable_computed_{}", binding.0);
+        self.computed_pending.push(PendingComputed {
+            key,
+            function: nexa_ir::Function {
+                name: function_name,
+                receiver: None,
+                class_initializers: Vec::new(),
+                is_async: false,
+                is_throwing: false,
+                failure_type: None,
+                parameters: Vec::new(),
+                locals: Vec::new(),
+                return_type: result_ty.clone(),
+                body: expr,
+                body_actions: None,
+            },
+            function_id: FunctionId(stable_u32(&format!("computed-function::{}", binding.0))),
+            binding,
+            result_ty,
+            register_ty,
+            type_id,
+            scoped_locals: scope.locals.clone(),
+            props: scope.props.clone(),
+        });
+        binding
     }
 }
 
@@ -1284,6 +1447,10 @@ pub fn lower_portable_with_declarations_and_all_resources(
     let mut requires_abi4 = false;
 
     let mut state_ids = BTreeSet::new();
+    // Created before state allocation so derived/computed
+    // materialization can register into it from every scope; seeded
+    // with app bindings as they are allocated below.
+    let mut extractions = ExtractionRegistry::new(std::iter::empty());
     for state in module.states.iter().chain(module.globals.iter()) {
         let path = format!("state `{}`", state.name);
         if states.contains_key(&state.name) {
@@ -1327,11 +1494,20 @@ pub fn lower_portable_with_declarations_and_all_resources(
             ));
         }
         let binding = BindingId(raw_id);
+        // Derived states materialize through recompute functions
+        // (see `allocate_scoped_state`); the slot starts at the type
+        // default and statement reads recompute on demand.
         let initializer = if matches!(state.ty, Type::ComponentRef { .. }) {
             Some((
                 Constant::I64(component_ref_state_token(id.0)),
                 RegisterType::I64,
             ))
+        } else if state.derived {
+            match zero_expr_for(&state.ty, &portable_types) {
+                Some(zero) => lower_constant_expr(&zero, &mut portable_types, &state.ty)
+                    .map_err(|why| unsupported(&path, "state initializer", &why))?,
+                None => None,
+            }
         } else {
             lower_constant_expr(&state.initial, &mut portable_types, &state.ty)
                 .map_err(|why| unsupported(&path, "state initializer", &why))?
@@ -1365,15 +1541,121 @@ pub fn lower_portable_with_declarations_and_all_resources(
             type_fingerprint,
             dependencies: vec![id],
         });
-        states.insert(
-            state.name.clone(),
-            StateInfo {
-                id,
+        let info = StateInfo {
+            id,
+            binding,
+            register_type: register_type.clone(),
+            type_id,
+        };
+        states.insert(state.name.clone(), info.clone());
+        extractions.used_ids.insert(binding);
+        if state.derived {
+            extractions.derived_bindings.insert(binding);
+            let function_name = format!("__portable_derived_{}", stable_u32(&state.name));
+            extractions.derived_pending.push(PendingDerived {
+                function: nexa_ir::Function {
+                    name: function_name,
+                    receiver: None,
+                    class_initializers: Vec::new(),
+                    is_async: false,
+                    is_throwing: false,
+                    failure_type: None,
+                    parameters: Vec::new(),
+                    locals: Vec::new(),
+                    return_type: state.ty.clone(),
+                    body: state.initial.clone(),
+                    body_actions: None,
+                },
+                function_id: FunctionId(stable_u32(&format!(
+                    "{}::function::__portable_derived_{}",
+                    module.app_name,
+                    stable_u32(&state.name)
+                ))),
+                slot: info,
                 binding,
-                register_type,
-                type_id,
-            },
-        );
+                scoped_locals: BTreeMap::new(),
+                props: BTreeMap::new(),
+                scope_tag: String::new(),
+            });
+        }
+    }
+
+    // ABI 12: hidden RNG seed slot (deterministic LCG state for
+    // shuffled()/random()), allocated only when the module uses
+    // them so other programs keep their exact slot layout.
+    {
+        let mut uses_rng = false;
+        let mut visit_expr = |expr: &Expr| {
+            if matches!(
+                expr,
+                Expr::CollectionUtility {
+                    operation: nexa_ir::CollectionUtilityKind::Random
+                        | nexa_ir::CollectionUtilityKind::Shuffled,
+                    ..
+                }
+            ) {
+                uses_rng = true;
+            }
+        };
+        for function in module.functions.iter().chain(all_hook_functions.iter()) {
+            nexa_ir::walk::walk_expression(&function.body, &mut visit_expr);
+            for local in &function.locals {
+                nexa_ir::walk::walk_expression(&local.initial, &mut visit_expr);
+            }
+            if let Some(actions) = &function.body_actions {
+                nexa_ir::walk::walk_actions(actions, &mut visit_expr);
+            }
+        }
+        for nodes in std::iter::once(module.body.as_slice())
+            .chain(module.screens.iter().map(|screen| screen.body.as_slice()))
+            .chain(
+                module
+                    .components
+                    .iter()
+                    .map(|component| component.body.as_slice()),
+            )
+        {
+            nexa_ir::walk::walk_ir(nodes, &mut |_| {}, &mut visit_expr);
+            nexa_ir::walk::walk_callback_actions(nodes, &mut |actions| {
+                nexa_ir::walk::walk_actions(actions, &mut visit_expr);
+            });
+        }
+        if uses_rng {
+            let raw_id = stable_u32(&format!("{}::state::__portable_rng_seed", module.app_name));
+            let id = StateId(raw_id);
+            let binding = BindingId(raw_id);
+            if !state_ids.insert(id) || bindings.iter().any(|existing| existing.id == binding) {
+                return Err(unsupported(
+                    "random seed slot",
+                    "state identity",
+                    "stable random seed identity collision",
+                ));
+            }
+            let initializer_constant =
+                push_constant(&mut constants, Constant::I64(0), "random seed slot")?;
+            state_slots.push(StateSlot {
+                id,
+                declaration_owner: stable_u32(&format!("{}::owner::app", module.app_name)),
+                type_fingerprint: fingerprint(4),
+                initializer_constant: Some(initializer_constant),
+                dependencies: vec![binding],
+            });
+            bindings.push(BindingDescriptor {
+                id: binding,
+                type_fingerprint: fingerprint(4),
+                dependencies: vec![id],
+            });
+            states.insert(
+                "__portable_rng_seed".to_owned(),
+                StateInfo {
+                    id,
+                    binding,
+                    register_type: RegisterType::I64,
+                    type_id: 4,
+                },
+            );
+            extractions.used_ids.insert(binding);
+        }
     }
 
     // ABI 8: root NavigationStack arguments (when present) are the
@@ -1418,6 +1700,7 @@ pub fn lower_portable_with_declarations_and_all_resources(
                 module.app_name, screen.name
             ));
             let mut locals = BTreeMap::new();
+            let derived_start = extractions.derived_pending.len();
             for state in &screen.states {
                 let path = format!("screen `{}` state `{}`", screen.name, state.name);
                 if locals.contains_key(&state.name) {
@@ -1444,8 +1727,10 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     &mut bindings,
                     &mut state_ids,
                     &mut used_binding_ids,
+                    &mut extractions,
                     &path,
                 )?;
+                extractions.used_ids.insert(info.binding);
                 locals.insert(state.name.clone(), info);
             }
             // ABI 8 screen parameters: state-like slots in the same
@@ -1497,9 +1782,15 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     &mut bindings,
                     &mut state_ids,
                     &mut used_binding_ids,
+                    &mut extractions,
                     &path,
                 )?;
+                extractions.used_ids.insert(info.binding);
                 locals.insert(parameter.name.clone(), info);
+            }
+            for pending in &mut extractions.derived_pending[derived_start..] {
+                pending.scoped_locals = locals.clone();
+                pending.scope_tag = screen.name.clone();
             }
             screen_states.insert(screen.name.clone(), locals);
         }
@@ -1532,6 +1823,15 @@ pub fn lower_portable_with_declarations_and_all_resources(
             })
             .collect(),
     });
+    // App-level derived recompute functions visible to every
+    // statement context; screen hooks additionally merge their
+    // screen's deriveds below.
+    let app_derived_by_binding: BTreeMap<BindingId, FunctionId> = extractions
+        .derived_pending
+        .iter()
+        .filter(|pending| pending.scope_tag.is_empty())
+        .map(|pending| (pending.binding, pending.function_id))
+        .collect();
     let mut functions = Vec::with_capacity(module.functions.len() + all_hook_functions.len());
     for function in module.functions.iter().chain(all_hook_functions.iter()) {
         let info = function_infos.get(&function.name).ok_or_else(|| {
@@ -1552,11 +1852,19 @@ pub fn lower_portable_with_declarations_and_all_resources(
         )?;
         // Screen lifecycle hooks resolve screen-local state by source name.
         lowerer.navigation = navigation.clone();
+        lowerer.derived_by_binding = app_derived_by_binding.clone();
         if let Some(rest) = function.name.strip_prefix("__portable_screen_") {
             for (screen_name, locals) in &screen_states {
                 if rest.starts_with(&format!("{screen_name}_on_")) {
                     lowerer.scoped_states = locals.clone();
                     lowerer.current_screen = Some(screen_name.clone());
+                    for pending in &extractions.derived_pending {
+                        if &pending.scope_tag == screen_name {
+                            lowerer
+                                .derived_by_binding
+                                .insert(pending.binding, pending.function_id);
+                        }
+                    }
                     break;
                 }
             }
@@ -1564,13 +1872,8 @@ pub fn lower_portable_with_declarations_and_all_resources(
         functions.push(lowerer.lower()?);
     }
 
-    let mut extractions = ExtractionRegistry::new(
-        states.values().map(|state| state.binding).chain(
-            screen_states
-                .values()
-                .flat_map(|locals| locals.values().map(|state| state.binding)),
-        ),
-    );
+    // `extractions` was created before state allocation (derived /
+    // computed materialization registers into it from every scope).
     let mut requires_abi2 = screens.is_some();
     let mut templates = Vec::new();
     let mut node_ids = BTreeSet::new();
@@ -1693,6 +1996,149 @@ pub fn lower_portable_with_declarations_and_all_resources(
             nodes,
         });
     }
+
+    // Wave 1 computed/derived materialization: allocate computed
+    // slots, lower synthesized recompute functions (derived +
+    // render-computed), insert recompute calls at every mutating
+    // function exit, and patch binding dependencies. Recompute
+    // function ids ride the program extensions (kind 1) so the FFI
+    // delta path can re-run them after a hot-reload patch.
+    let derived_pending = std::mem::take(&mut extractions.derived_pending);
+    let computed_pending = std::mem::take(&mut extractions.computed_pending);
+    let mut recompute_function_ids: Vec<FunctionId> = Vec::new();
+    let mut materialized: Vec<(BindingId, StateId, FunctionId)> = Vec::new();
+    for pending in &computed_pending {
+        let slot_id = StateId(stable_u32(&format!(
+            "{}::state::__portable_computed::{}",
+            module.app_name, pending.key
+        )));
+        if !state_ids.insert(slot_id) {
+            return Err(unsupported(
+                "computed slot identity",
+                "computed state",
+                "stable computed state ID collision",
+            ));
+        }
+        if !used_binding_ids.insert(pending.binding) {
+            return Err(unsupported(
+                "computed slot identity",
+                "computed state",
+                "stable computed binding ID collision",
+            ));
+        }
+        let initializer_constant = match zero_expr_for(&pending.result_ty, &portable_types) {
+            Some(zero) => {
+                let (constant, _) =
+                    lower_constant_expr(&zero, &mut portable_types, &pending.result_ty)
+                        .map_err(|why| unsupported("computed slot", "state initializer", &why))?
+                        .ok_or_else(|| {
+                            unsupported("computed slot", "state initializer", "no constant default")
+                        })?;
+                Some(push_constant(&mut constants, constant, "computed slot")?)
+            }
+            None => None,
+        };
+        state_slots.push(StateSlot {
+            id: slot_id,
+            declaration_owner: stable_u32(&format!("{}::owner::app", module.app_name)),
+            type_fingerprint: fingerprint(pending.type_id),
+            initializer_constant,
+            dependencies: vec![pending.binding],
+        });
+        bindings.push(BindingDescriptor {
+            id: pending.binding,
+            type_fingerprint: fingerprint(pending.type_id),
+            dependencies: Vec::new(),
+        });
+        materialized.push((pending.binding, slot_id, pending.function_id));
+    }
+    for pending in &derived_pending {
+        materialized.push((pending.binding, pending.slot.id, pending.function_id));
+    }
+    let mut all_infos = function_infos.clone();
+    for pending in &derived_pending {
+        all_infos.insert(
+            pending.function.name.clone(),
+            FunctionInfo {
+                id: pending.function_id,
+                arguments: Vec::new(),
+                result: Some(pending.slot.register_type.clone()),
+                failure: None,
+                task_body: None,
+            },
+        );
+    }
+    for pending in &computed_pending {
+        all_infos.insert(
+            pending.function.name.clone(),
+            FunctionInfo {
+                id: pending.function_id,
+                arguments: Vec::new(),
+                result: Some(pending.register_ty.clone()),
+                failure: None,
+                task_body: None,
+            },
+        );
+    }
+    let global_derived_by_binding: BTreeMap<BindingId, FunctionId> = derived_pending
+        .iter()
+        .map(|pending| (pending.binding, pending.function_id))
+        .collect();
+    for pending in &derived_pending {
+        let info = all_infos
+            .get(&pending.function.name)
+            .expect("derived recompute info registered")
+            .clone();
+        let mut lowerer = FunctionLowerer::new(
+            &pending.function,
+            &info,
+            &all_infos,
+            &states,
+            &module.app_name,
+            &mut constants,
+            &mut portable_types,
+        )?;
+        lowerer.scoped_states = pending.scoped_locals.clone();
+        lowerer.props = pending.props.clone();
+        lowerer.derived_by_binding = global_derived_by_binding.clone();
+        lowerer.navigation = navigation.clone();
+        let mut body = lowerer.lower()?;
+        materialize_store(&mut body, pending.slot.id, &pending.function.name)?;
+        functions.push(body);
+        recompute_function_ids.push(pending.function_id);
+    }
+    for pending in &computed_pending {
+        let slot_id = materialized
+            .iter()
+            .find(|(binding, _, _)| *binding == pending.binding)
+            .map(|(_, slot, _)| *slot)
+            .expect("computed slot allocated above");
+        let info = all_infos
+            .get(&pending.function.name)
+            .expect("computed recompute info registered")
+            .clone();
+        let mut lowerer = FunctionLowerer::new(
+            &pending.function,
+            &info,
+            &all_infos,
+            &states,
+            &module.app_name,
+            &mut constants,
+            &mut portable_types,
+        )?;
+        lowerer.scoped_states = pending.scoped_locals.clone();
+        lowerer.props = pending.props.clone();
+        lowerer.derived_by_binding = global_derived_by_binding.clone();
+        lowerer.navigation = navigation.clone();
+        let mut body = lowerer.lower()?;
+        materialize_store(&mut body, slot_id, &pending.function.name)?;
+        functions.push(body);
+        recompute_function_ids.push(pending.function_id);
+    }
+    let materialized_slots: BTreeSet<StateId> =
+        materialized.iter().map(|(_, slot, _)| *slot).collect();
+    insert_recompute_calls(&mut functions, &recompute_function_ids, &materialized_slots)?;
+    patch_materialized_dependencies(&functions, &materialized, &mut bindings, &mut state_slots);
 
     // Button action functions are synthesized during render lowering, so add
     // their capability after every node callback has been lowered.
@@ -1963,6 +2409,22 @@ pub fn lower_portable_with_declarations_and_all_resources(
             )
         })
     });
+    // ABI 12: Regex opcodes (87..=91). Mirrors the program validator.
+    let requires_abi12 = functions.iter().any(|function| {
+        function.instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                Instruction::RegexMatches { .. }
+                    | Instruction::RegexFind { .. }
+                    | Instruction::RegexFindAll { .. }
+                    | Instruction::RegexFindAllStrings { .. }
+                    | Instruction::RegexReplace { .. }
+                    | Instruction::ShuffleList { .. }
+                    | Instruction::RandomElement { .. }
+                    | Instruction::SpawnTaskBackground { .. }
+            )
+        })
+    });
     let types_and_constants = TypesAndConstants {
         types: std::mem::take(&mut portable_types.descriptors),
         constants,
@@ -1970,7 +2432,9 @@ pub fn lower_portable_with_declarations_and_all_resources(
     let program = PortableProgram {
         manifest: Manifest {
             app_identity: module.app_name.clone(),
-            minimum_runtime_abi: if requires_abi11 {
+            minimum_runtime_abi: if requires_abi12 {
+                12
+            } else if requires_abi11 {
                 11
             } else if requires_abi10 {
                 10
@@ -2006,7 +2470,20 @@ pub fn lower_portable_with_declarations_and_all_resources(
         capabilities,
         resources: resource_descriptors.into_values().collect(),
         source_map: None,
-        extensions: Vec::new(),
+        // Kind 9 (above reserved section kinds 1..=8): recompute
+        // function ids (little-endian u32s) the FFI delta path
+        // re-runs after a hot-reload patch commits.
+        extensions: if recompute_function_ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![nexa_program::ExtensionSection {
+                kind: 9,
+                payload: recompute_function_ids
+                    .iter()
+                    .flat_map(|id| id.0.to_le_bytes())
+                    .collect(),
+            }]
+        },
     };
     program
         .validate()
@@ -2112,6 +2589,7 @@ fn allocate_scoped_state(
     bindings: &mut Vec<BindingDescriptor>,
     used_state_ids: &mut BTreeSet<StateId>,
     used_binding_ids: &mut BTreeSet<BindingId>,
+    registry: &mut ExtractionRegistry,
     path: &str,
 ) -> Result<StateInfo, PortableCompileError> {
     let type_id = types.descriptor_id(&state.ty).ok_or_else(|| {
@@ -2144,11 +2622,21 @@ fn allocate_scoped_state(
             "stable scoped binding ID collision",
         ));
     }
+    // Derived states materialize through a synthesized recompute
+    // function (Wave 1 computed bindings): the slot starts at the
+    // type default and the recompute function overwrites it on every
+    // mutating-function exit and on every statement read.
     let initializer = if matches!(state.ty, Type::ComponentRef { .. }) {
         Some((
             Constant::I64(component_ref_state_token(id.0)),
             RegisterType::I64,
         ))
+    } else if state.derived {
+        match zero_expr_for(&state.ty, types) {
+            Some(zero) => lower_constant_expr(&zero, types, &state.ty)
+                .map_err(|why| unsupported(path, "scoped state initializer", &why))?,
+            None => None,
+        }
     } else {
         lower_constant_expr(&state.initial, types, &state.ty)
             .map_err(|why| unsupported(path, "scoped state initializer", &why))?
@@ -2180,12 +2668,39 @@ fn allocate_scoped_state(
         type_fingerprint,
         dependencies: vec![id],
     });
-    Ok(StateInfo {
+    let info = StateInfo {
         id,
         binding,
         register_type,
         type_id,
-    })
+    };
+    if state.derived {
+        registry.derived_bindings.insert(binding);
+        registry.used_ids.insert(binding);
+        let function_name = format!("__portable_derived_{}", stable_u32(id_key));
+        registry.derived_pending.push(PendingDerived {
+            function: nexa_ir::Function {
+                name: function_name,
+                receiver: None,
+                class_initializers: Vec::new(),
+                is_async: false,
+                is_throwing: false,
+                failure_type: None,
+                parameters: Vec::new(),
+                locals: Vec::new(),
+                return_type: state.ty.clone(),
+                body: state.initial.clone(),
+                body_actions: None,
+            },
+            function_id: FunctionId(stable_u32(&format!("derived-function::{id_key}"))),
+            slot: info.clone(),
+            binding,
+            scoped_locals: BTreeMap::new(),
+            props: BTreeMap::new(),
+            scope_tag: String::new(),
+        });
+    }
+    Ok(info)
 }
 
 fn declaration_registry(
@@ -2570,21 +3085,19 @@ fn collect_function_info(
         if function.is_async {
             validate_async_body(function, helper_treatment)?;
         }
-        // ABI 10: synchronous user-class methods without extra stored-
-        // property initializers lower with the receiver as register 0
-        // (a managed-heap handle); all other receiver forms remain
-        // precise blockers.
-        let user_class_method = matches!(function.receiver, Some(Type::Class { .. }))
-            && !function.is_async
-            && function.class_initializers.is_empty();
+        // ABI 10/11: user-class methods (sync or async) lower with
+        // the receiver as register 0 (a managed-heap handle) that the
+        // VM call-stack suspension preserves across awaits; stored-
+        // property initializers evaluate at construction. Other
+        // receiver forms remain precise blockers.
+        let user_class_method = matches!(function.receiver, Some(Type::Class { .. }));
         if (function.receiver.is_some() && !user_class_method)
             || (function.is_async && synthesized_entry && !function.locals.is_empty())
-            || (!function.class_initializers.is_empty() && !user_class_method)
         {
             return Err(unsupported(
                 &path,
                 "function form",
-                "only synchronous functions without receivers (or synchronous user-class methods without class initializers, ABI 10) are supported; `throws` functions (sync and async) lower through ABI 9 throw/catch with handlers persisting across suspension, async class methods and classes with stored-property initializers beyond constructor parameters remain blocked, and async entries remain the scalar subset, while awaited async helpers may use the full register types",
+                "only functions without receivers (or user-class methods with the receiver as register 0) are supported; async entries remain the scalar subset, while awaited async helpers may use the full register types",
             ));
         }
         // Throwing functions (sync and async) carry a typed failure
@@ -2959,11 +3472,34 @@ fn collect_capabilities(
     let mut plugin_calls: BTreeSet<(String, String)> = BTreeSet::new();
     let mut ref_calls: BTreeSet<(String, String)> = BTreeSet::new();
     let mut push_destinations: BTreeSet<u64> = BTreeSet::new();
+    let mut core_calls: BTreeSet<String> = BTreeSet::new();
     let mut nav_back_used = false;
     let visit = |expr: &Expr,
                  calls: &mut BTreeSet<(String, String)>,
                  refs: &mut BTreeSet<(String, String)>,
-                 pushes: &mut BTreeSet<u64>| {
+                 pushes: &mut BTreeSet<u64>,
+                 core_calls: &mut BTreeSet<String>| {
+        // ABI 12: synchronous Time reads / Log writes mint core
+        // capability descriptors answered by the FFI host.
+        match expr {
+            Expr::TimeCall { method, .. } if *method != nexa_ir::TimeMethod::Sleep => {
+                core_calls.insert(format!(
+                    "nexa.core.time.{}",
+                    stable_id_segment(method.idl_name())
+                ));
+            }
+            Expr::LogCall { method, .. } => {
+                core_calls.insert(format!(
+                    "nexa.core.log.{}",
+                    match method {
+                        nexa_ir::LogMethod::Info => "info",
+                        nexa_ir::LogMethod::Warning => "warning",
+                        nexa_ir::LogMethod::Error => "error",
+                    }
+                ));
+            }
+            _ => {}
+        }
         if let Expr::NativeCall {
             namespace,
             name,
@@ -2971,6 +3507,8 @@ fn collect_capabilities(
             ..
         } = expr
             && !namespace.starts_with("__")
+            // ABI 12: Regex lowers to VM opcodes, not capabilities.
+            && namespace != "Regex"
         {
             match receiver {
                 None => {
@@ -3000,6 +3538,7 @@ fn collect_capabilities(
                 &mut plugin_calls,
                 &mut ref_calls,
                 &mut push_destinations,
+                &mut core_calls,
             )
         });
         for local in &function.locals {
@@ -3009,6 +3548,7 @@ fn collect_capabilities(
                     &mut plugin_calls,
                     &mut ref_calls,
                     &mut push_destinations,
+                    &mut core_calls,
                 )
             });
         }
@@ -3019,6 +3559,7 @@ fn collect_capabilities(
                     &mut plugin_calls,
                     &mut ref_calls,
                     &mut push_destinations,
+                    &mut core_calls,
                 )
             });
             visit_actions_for_nav(actions, &mut nav_back_used);
@@ -3038,6 +3579,7 @@ fn collect_capabilities(
                 &mut plugin_calls,
                 &mut ref_calls,
                 &mut push_destinations,
+                &mut core_calls,
             )
         });
         nexa_ir::walk::walk_callback_actions(nodes, &mut |actions| {
@@ -3047,6 +3589,7 @@ fn collect_capabilities(
                     &mut plugin_calls,
                     &mut ref_calls,
                     &mut push_destinations,
+                    &mut core_calls,
                 )
             });
             visit_actions_for_nav(actions, &mut nav_back_used);
@@ -3056,6 +3599,16 @@ fn collect_capabilities(
         let path = format!("plugin capability `{namespace}.{name}`");
         let abi = plugin_abi_for(module, &namespace);
         let capability = plugin_capability_descriptor(&namespace, &name, abi, &path)?;
+        insert(capability, &mut by_id)?;
+    }
+    // ABI 12: synchronous Time/Log core capabilities (auto-granted
+    // and answered by the FFI host at load).
+    for stable_id in core_calls {
+        let capability = navigation_capability_descriptor(
+            &stable_id,
+            1,
+            &format!("core capability `{stable_id}`"),
+        )?;
         insert(capability, &mut by_id)?;
     }
     // ComponentRef method capabilities: the handle token rides as the
@@ -3323,18 +3876,11 @@ fn validate_async_actions(actions: &[Action], path: &str) -> Result<(), Portable
                 }
             }
             Action::TaskLaunch {
-                executor: TaskExecutor::Main,
+                executor: TaskExecutor::Main | TaskExecutor::Background,
                 actions: launched,
                 ..
             } => {
                 validate_async_actions(launched, &action_path)?;
-            }
-            Action::TaskLaunch { .. } => {
-                return Err(unsupported(
-                    &action_path,
-                    "task launch",
-                    "only `Task.launch` on `TaskExecutor.Main` is supported in portable async bodies",
-                ));
             }
             Action::TaskCancel { .. } => {}
             Action::If {
@@ -3413,6 +3959,10 @@ struct FunctionLowerer<'a> {
     /// Whether any lowering site read the receiver handle (see the
     /// unused-parameter entry reads in `lower`).
     receiver_used: bool,
+    /// Derived-slot recompute functions visible here (binding id ->
+    /// recompute function id). Statement reads of a derived slot
+    /// recompute first, matching AOT derived-on-read semantics.
+    derived_by_binding: BTreeMap<BindingId, FunctionId>,
 }
 
 #[derive(Default)]
@@ -3504,6 +4054,7 @@ impl<'a> FunctionLowerer<'a> {
             navigation: Default::default(),
             receiver_register,
             receiver_used: false,
+            derived_by_binding: BTreeMap::new(),
         })
     }
 
@@ -3815,13 +4366,7 @@ impl<'a> FunctionLowerer<'a> {
         actions: &[Action],
         path: &str,
     ) -> Result<(), PortableCompileError> {
-        if *executor != TaskExecutor::Main {
-            return Err(unsupported(
-                path,
-                "task launch",
-                "only `Task.launch` on `TaskExecutor.Main` is supported in the portable subset",
-            ));
-        }
+        let background = matches!(executor, TaskExecutor::Background);
         // Captures of enclosing locals/parameters/props cannot cross
         // into the synthesized spawn function; fail precisely instead
         // of silently dropping the binding.
@@ -3871,22 +4416,31 @@ impl<'a> FunctionLowerer<'a> {
             ));
         };
         let function_id = info.id;
+        // ABI 12: Background launches spawn through the background
+        // opcode so hosts can drive the continuation off-Main.
+        let spawn = |dst: Option<Register>| {
+            if background {
+                Instruction::SpawnTaskBackground {
+                    dst,
+                    function: function_id,
+                    args: Vec::new(),
+                }
+            } else {
+                Instruction::SpawnTask {
+                    dst,
+                    function: function_id,
+                    args: Vec::new(),
+                }
+            }
+        };
         match handle {
             Some(name) => {
                 let token = self.allocate(RegisterType::I64, path)?;
-                self.instructions.push(Instruction::SpawnTask {
-                    dst: Some(token),
-                    function: function_id,
-                    args: Vec::new(),
-                });
+                self.instructions.push(spawn(Some(token)));
                 self.assign_register_to_name(name, token, RegisterType::I64, path)?;
             }
             None => {
-                self.instructions.push(Instruction::SpawnTask {
-                    dst: None,
-                    function: function_id,
-                    args: Vec::new(),
-                });
+                self.instructions.push(spawn(None));
             }
         }
         Ok(())
@@ -6257,6 +6811,13 @@ impl<'a> FunctionLowerer<'a> {
                             "state expression type does not match its declaration",
                         ));
                     }
+                    if let Some(recompute) = self.derived_by_binding.get(&state.binding).copied() {
+                        self.instructions.push(Instruction::Call {
+                            dst: None,
+                            function: recompute,
+                            args: Vec::new(),
+                        });
+                    }
                     let register = self.allocate(state.register_type.clone(), path)?;
                     self.instructions.push(Instruction::LoadState {
                         dst: register,
@@ -6277,6 +6838,13 @@ impl<'a> FunctionLowerer<'a> {
                         "state read",
                         "state expression type does not match its declaration",
                     ));
+                }
+                if let Some(recompute) = self.derived_by_binding.get(&state.binding).copied() {
+                    self.instructions.push(Instruction::Call {
+                        dst: None,
+                        function: recompute,
+                        args: Vec::new(),
+                    });
                 }
                 let register = self.allocate(state.register_type.clone(), path)?;
                 self.instructions.push(Instruction::LoadState {
@@ -6445,6 +7013,49 @@ impl<'a> FunctionLowerer<'a> {
                     src: bytes_reg,
                 });
                 Ok((dst, RegisterType::I32))
+            }
+            // ABI 12: synchronous Time.* reads and Log.* writes lower
+            // to typed core capabilities answered by the FFI host
+            // (auto-granted at load, like navigation). Sleep stays on
+            // the pinned async effect path in the Await arm.
+            Expr::TimeCall {
+                method,
+                arguments,
+                return_type,
+                ..
+            } => {
+                if *method == nexa_ir::TimeMethod::Sleep {
+                    return Err(unsupported(
+                        path,
+                        "Time API call",
+                        "`Time.sleep` must be awaited",
+                    ));
+                }
+                let stable_id = format!("nexa.core.time.{}", stable_id_segment(method.idl_name()));
+                self.emit_core_capability(&stable_id, arguments, return_type, path)
+            }
+            Expr::LogCall { method, message } => {
+                let level = match method {
+                    nexa_ir::LogMethod::Info => "info",
+                    nexa_ir::LogMethod::Warning => "warning",
+                    nexa_ir::LogMethod::Error => "error",
+                };
+                let stable_id = format!("nexa.core.log.{level}");
+                let descriptor = navigation_capability_descriptor(&stable_id, 1, path)?;
+                let (message_reg, message_ty) = self.lower_expr(message, path)?;
+                if message_ty != RegisterType::String {
+                    return Err(unsupported(
+                        path,
+                        "log call",
+                        "log message must have String type",
+                    ));
+                }
+                self.instructions.push(Instruction::CallHost {
+                    dst: None,
+                    capability: descriptor.id,
+                    args: vec![message_reg],
+                });
+                self.emit_constant(Constant::Bool(false), RegisterType::Bool)
             }
             Expr::Interpolation(parts) => self.lower_interpolation(parts, path),
             Expr::AnimatedState(name, ty) => {
@@ -7680,10 +8291,11 @@ impl<'a> FunctionLowerer<'a> {
         return_type: &Type,
         path: &str,
     ) -> Result<(Register, RegisterType), PortableCompileError> {
-        // ABI 10: user-class construction allocates a managed-heap
-        // object. Bounded subset: every declared field is a
-        // constructor parameter (classes with additional stored-
-        // property initializers fail precisely below).
+        // ABI 10/11: user-class construction allocates a managed-heap
+        // object. Constructor parameters bind first (in the caller's
+        // scope), then stored-property initializers evaluate in
+        // declaration order with earlier fields bound, matching AOT
+        // initialization order.
         if let Type::Class {
             name: class_name,
             fields: declared_fields,
@@ -7697,14 +8309,7 @@ impl<'a> FunctionLowerer<'a> {
                     "constructor name does not match its declared class type",
                 ));
             }
-            if *constructor_parameter_count != declared_fields.len() {
-                return Err(unsupported(
-                    path,
-                    "class construction",
-                    "classes with stored-property initializers beyond constructor parameters are outside the portable subset",
-                ));
-            }
-            if arguments.len() != declared_fields.len() {
+            if arguments.len() != *constructor_parameter_count {
                 return Err(unsupported(
                     path,
                     "class construction",
@@ -7732,7 +8337,14 @@ impl<'a> FunctionLowerer<'a> {
                 ));
             }
             let object_ty = RegisterType::Object(type_id);
-            let mut fields = Vec::with_capacity(arguments.len());
+            let initializers = self
+                .types
+                .class_initializers
+                .get(class_name)
+                .cloned()
+                .unwrap_or_default();
+            let mut fields = Vec::with_capacity(canonical.len());
+            // Constructor arguments evaluate in the caller scope.
             for (argument, (_, field_ty)) in arguments.iter().zip(canonical.iter()) {
                 let expected = self.types.register_type(field_ty).ok_or_else(|| {
                     unsupported(
@@ -7754,6 +8366,74 @@ impl<'a> FunctionLowerer<'a> {
                 }
                 fields.push(register);
             }
+            // Stored-property initializers run in declaration order
+            // with constructor parameters and earlier fields bound.
+            self.scopes.push(BTreeMap::new());
+            for (index, (field_name, field_ty)) in canonical.iter().enumerate() {
+                if index < *constructor_parameter_count {
+                    let expected = self.types.register_type(field_ty).ok_or_else(|| {
+                        unsupported(
+                            path,
+                            "class construction",
+                            "constructor parameter type is outside the portable subset",
+                        )
+                    })?;
+                    self.bind_local(field_name, fields[index], expected, path)?;
+                    continue;
+                }
+                let expected = self.types.register_type(field_ty).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "class construction",
+                        "stored property type is outside the portable subset",
+                    )
+                })?;
+                let Some(initializer) = initializers.iter().find(|local| &local.name == field_name)
+                else {
+                    self.scopes.pop();
+                    return Err(unsupported(
+                        path,
+                        "class construction",
+                        &format!("stored property `{field_name}` has no initializer"),
+                    ));
+                };
+                let initial = initializer.initial.clone();
+                let (register, register_ty) = match self.lower_expr(&initial, path) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.scopes.pop();
+                        return Err(error);
+                    }
+                };
+                let register = if let Type::Numeric(numeric_ty) = field_ty {
+                    match self.wrap_numeric_value(register, *numeric_ty, path) {
+                        Ok((wrapped, _)) => wrapped,
+                        Err(error) => {
+                            self.scopes.pop();
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    register
+                };
+                let register = self.wrap_present(register, &register_ty, &expected, path)?;
+                if register_ty != expected
+                    && !matches!(&expected, RegisterType::Optional(inner) if **inner == register_ty)
+                {
+                    self.scopes.pop();
+                    return Err(unsupported(
+                        path,
+                        "class construction",
+                        "stored property initializer type does not match the field type",
+                    ));
+                }
+                if let Err(error) = self.bind_local(field_name, register, expected, path) {
+                    self.scopes.pop();
+                    return Err(error);
+                }
+                fields.push(register);
+            }
+            self.scopes.pop();
             let dst = self.allocate(object_ty.clone(), path)?;
             self.instructions
                 .push(Instruction::MakeObject { dst, fields });
@@ -8523,6 +9203,143 @@ impl<'a> FunctionLowerer<'a> {
                 self.instructions
                     .push(Instruction::StringTrim { dst, src: base_reg });
                 Ok((dst, RegisterType::String))
+            }
+            // ABI 12: RegexMatch/Range plugin fields ride synthetic
+            // record descriptors; read by descriptor field name.
+            // Optional bases (`m?.value`) guard/unwrap/rewrap like
+            // struct-field optional chains.
+            MemberKind::PluginField(field_name) => {
+                let (base_reg, base_ty) = self.lower_expr(base, path)?;
+                // Normalize optional bases: guard + unwrap here; the
+                // nil jump is patched to the MakeOptional(None) tail.
+                let (type_id, read_reg, nil_jump): (u32, Register, Option<usize>) = match &base_ty {
+                    RegisterType::ValueType(type_id) => (*type_id, base_reg, None),
+                    RegisterType::Optional(inner) => {
+                        let RegisterType::ValueType(type_id) = &**inner else {
+                            return Err(unsupported(
+                                path,
+                                "member access",
+                                &format!("member `{name}` is outside the portable subset"),
+                            ));
+                        };
+                        let inner_ty = RegisterType::ValueType(*type_id);
+                        let is_some = self.allocate(RegisterType::Bool, path)?;
+                        self.instructions.push(Instruction::OptionalIsSome {
+                            dst: is_some,
+                            src: base_reg,
+                        });
+                        let false_reg = self.allocate(RegisterType::Bool, path)?;
+                        let false_index =
+                            push_constant(self.constants, Constant::Bool(false), path)?;
+                        self.instructions.push(Instruction::Const {
+                            dst: false_reg,
+                            value: false_index,
+                        });
+                        let is_none = self.allocate(RegisterType::Bool, path)?;
+                        self.instructions.push(Instruction::Equal {
+                            dst: is_none,
+                            lhs: is_some,
+                            rhs: false_reg,
+                        });
+                        let nil_jump = self.instructions.len();
+                        self.instructions.push(Instruction::JumpIf {
+                            condition: is_none,
+                            target: 0,
+                        });
+                        let inner_reg = self.allocate(inner_ty, path)?;
+                        self.instructions.push(Instruction::UnwrapOptional {
+                            dst: inner_reg,
+                            src: base_reg,
+                        });
+                        (*type_id, inner_reg, Some(nil_jump))
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            path,
+                            "member access",
+                            &format!("member `{name}` is outside the portable subset"),
+                        ));
+                    }
+                };
+                let declared = self
+                    .types
+                    .descriptors
+                    .iter()
+                    .find(|descriptor| descriptor.id == type_id)
+                    .and_then(|descriptor| match &descriptor.kind {
+                        TypeKind::Record(fields) => Some(fields.clone()),
+                        _ => None,
+                    });
+                let Some(declared) = declared else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        &format!("member `{name}` is outside the portable subset"),
+                    ));
+                };
+                let Some((position, declared_field)) = declared
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field)| &field.name == field_name)
+                else {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        &format!("member `{name}` is outside the portable subset"),
+                    ));
+                };
+                let field_ty = descriptor_id_to_register_type(
+                    declared_field.type_id,
+                    &self.types.descriptors,
+                    0,
+                )
+                .ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "member access",
+                        "field type is outside the portable subset",
+                    )
+                })?;
+                let declared_register = self.types.register_type(field_type);
+                if declared_register.as_ref() != Some(&field_ty)
+                    && declared_register != Some(RegisterType::Optional(Box::new(field_ty.clone())))
+                {
+                    return Err(unsupported(
+                        path,
+                        "member access",
+                        "field type does not match its declaration",
+                    ));
+                }
+                let field_index = u16::try_from(position).map_err(|_| {
+                    unsupported(path, "member access", "field index limit exceeded")
+                })?;
+                let dst = self.allocate(field_ty.clone(), path)?;
+                self.instructions.push(Instruction::GetField {
+                    dst,
+                    record: read_reg,
+                    field: field_index,
+                });
+                if let Some(nil_jump) = nil_jump {
+                    let result_ty = RegisterType::Optional(Box::new(field_ty));
+                    let result = self.allocate(result_ty.clone(), path)?;
+                    self.instructions.push(Instruction::MakeOptional {
+                        dst: result,
+                        src: Some(dst),
+                    });
+                    let end_jump = self.instructions.len();
+                    self.instructions.push(Instruction::Jump { target: 0 });
+                    let nil_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump_if(nil_jump, nil_target, path)?;
+                    self.instructions.push(Instruction::MakeOptional {
+                        dst: result,
+                        src: None,
+                    });
+                    let end_target = instruction_target(self.instructions.len(), path)?;
+                    self.patch_jump(end_jump, end_target, path)?;
+                    Ok((result, result_ty))
+                } else {
+                    Ok((dst, field_ty))
+                }
             }
             MemberKind::CollectionCount => {
                 let (base_reg, base_ty) = self.lower_expr(base, path)?;
@@ -9874,6 +10691,58 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn rng_seed_info(&self, path: &str) -> Result<StateInfo, PortableCompileError> {
+        self.states
+            .get("__portable_rng_seed")
+            .cloned()
+            .ok_or_else(|| unsupported(path, "collection utility", "random seed slot is missing"))
+    }
+
+    fn load_rng_seed(
+        &mut self,
+        seed_info: &StateInfo,
+        path: &str,
+    ) -> Result<Register, PortableCompileError> {
+        let register = self.allocate(RegisterType::I64, path)?;
+        self.instructions.push(Instruction::LoadState {
+            dst: register,
+            state: seed_info.id,
+        });
+        Ok(register)
+    }
+
+    fn advance_rng_seed(
+        &mut self,
+        seed_info: &StateInfo,
+        seed_reg: Register,
+        path: &str,
+    ) -> Result<(), PortableCompileError> {
+        let multiplier = self
+            .emit_constant(Constant::I64(6364136223846793005), RegisterType::I64)?
+            .0;
+        let scaled = self.allocate(RegisterType::I64, path)?;
+        self.instructions.push(Instruction::MulI64 {
+            dst: scaled,
+            lhs: seed_reg,
+            rhs: multiplier,
+        });
+        let increment = self
+            .emit_constant(Constant::I64(1442695040888963407), RegisterType::I64)?
+            .0;
+        let next = self.allocate(RegisterType::I64, path)?;
+        self.instructions.push(Instruction::AddI64 {
+            dst: next,
+            lhs: scaled,
+            rhs: increment,
+        });
+        self.instructions.push(Instruction::StoreState {
+            state: seed_info.id,
+            src: next,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lower_collection_utility(
         &mut self,
         operation: nexa_ir::CollectionUtilityKind,
@@ -9887,15 +10756,10 @@ impl<'a> FunctionLowerer<'a> {
         use nexa_ir::CollectionUtilityKind as Utility;
         match operation {
             // ABI 10: first/last return Optional<elem> (nil when empty);
-            // lowered in the main utility match below.
+            // lowered in the main utility match below. ABI 12:
+            // shuffled/random lower to deterministic LCG opcodes
+            // driven by the hidden RNG seed slot (also below).
             Utility::First | Utility::Last => {}
-            Utility::Random | Utility::Shuffled => {
-                return Err(unsupported(
-                    path,
-                    "collection utility",
-                    "random/shuffled are nondeterministic and have no portable semantics",
-                ));
-            }
             _ => {}
         }
         let (collection_reg, collection_ty) =
@@ -9914,6 +10778,31 @@ impl<'a> FunctionLowerer<'a> {
         let element_reg = self.allocate(element_ty.clone(), path)?;
         let one = self.const_i32(1, path)?;
         match operation {
+            Utility::Shuffled => {
+                let seed_info = self.rng_seed_info(path)?;
+                let seed_reg = self.load_rng_seed(&seed_info, path)?;
+                let dst = self.allocate(collection_ty.clone(), path)?;
+                self.instructions.push(Instruction::ShuffleList {
+                    dst,
+                    list: collection_reg,
+                    seed: seed_reg,
+                });
+                self.advance_rng_seed(&seed_info, seed_reg, path)?;
+                Ok((dst, collection_ty.clone()))
+            }
+            Utility::Random => {
+                let seed_info = self.rng_seed_info(path)?;
+                let seed_reg = self.load_rng_seed(&seed_info, path)?;
+                let dst_ty = RegisterType::Optional(Box::new(element_ty.clone()));
+                let dst = self.allocate(dst_ty.clone(), path)?;
+                self.instructions.push(Instruction::RandomElement {
+                    dst,
+                    list: collection_reg,
+                    seed: seed_reg,
+                });
+                self.advance_rng_seed(&seed_info, seed_reg, path)?;
+                Ok((dst, dst_ty))
+            }
             Utility::Reverse => {
                 let (result_reg, result_ty) = self.empty_list(element_ty.clone(), path)?;
                 let len = self.allocate(RegisterType::I32, path)?;
@@ -10274,9 +11163,6 @@ impl<'a> FunctionLowerer<'a> {
                 self.patch_jump(end_jump, end_target, path)?;
                 Ok((dst, result_ty))
             }
-            Utility::Random | Utility::Shuffled => {
-                unreachable!("rejected above");
-            }
         }
     }
 
@@ -10562,6 +11448,11 @@ impl<'a> FunctionLowerer<'a> {
                 )),
             };
         }
+        // ABI 12: Regex construction/methods/statics lower to VM
+        // regex opcodes (pattern rides a String register).
+        if namespace == "Regex" {
+            return self.lower_regex_call(receiver, name, arguments, return_type, path);
+        }
         // ABI 10: user-class method calls arrive as NativeCalls under
         // the `__NexaUserClass:<Class>` namespace with the receiver as
         // a separate operand; they lower to direct `Call`s with the
@@ -10768,6 +11659,180 @@ impl<'a> FunctionLowerer<'a> {
             });
         }
         Ok((dst, result_ty))
+    }
+
+    /// Emit a synchronous core-capability call (Time reads) whose
+    /// descriptor was minted in `collect_capabilities`.
+    fn emit_core_capability(
+        &mut self,
+        stable_id: &str,
+        arguments: &[Expr],
+        return_type: &Type,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        let descriptor = navigation_capability_descriptor(stable_id, 1, path)?;
+        let mut registers = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            registers.push(self.lower_expr(argument, path)?.0);
+        }
+        if *return_type == Type::Void {
+            self.instructions.push(Instruction::CallHost {
+                dst: None,
+                capability: descriptor.id,
+                args: registers,
+            });
+            return self.emit_constant(Constant::Bool(false), RegisterType::Bool);
+        }
+        let result_ty = self.types.register_type(return_type).ok_or_else(|| {
+            unsupported(
+                path,
+                "core capability call",
+                &format!("`{stable_id}` result type is outside the portable subset"),
+            )
+        })?;
+        let dst = self.allocate(result_ty.clone(), path)?;
+        self.instructions.push(Instruction::CallHost {
+            dst: Some(dst),
+            capability: descriptor.id,
+            args: registers,
+        });
+        Ok((dst, result_ty))
+    }
+
+    /// ABI 12: Regex calls. Receiver-less `new` returns the pattern
+    /// register; instance methods take the pattern from the receiver;
+    /// statics take it as argument 0. Invalid patterns are inert in
+    /// the VM, matching AOT.
+    fn lower_regex_call(
+        &mut self,
+        receiver: Option<&Expr>,
+        name: &str,
+        arguments: &[(String, Expr)],
+        return_type: &Type,
+        path: &str,
+    ) -> Result<(Register, RegisterType), PortableCompileError> {
+        fn string_arg(
+            lowerer: &mut FunctionLowerer<'_>,
+            expr: &Expr,
+            path: &str,
+            what: &str,
+        ) -> Result<Register, PortableCompileError> {
+            let (register, ty) = lowerer.lower_expr(expr, path)?;
+            if ty != RegisterType::String {
+                return Err(unsupported(
+                    path,
+                    "Regex call",
+                    &format!("`Regex.{what}` requires String registers"),
+                ));
+            }
+            Ok(register)
+        }
+        let form_error = || {
+            unsupported(
+                path,
+                "plugin capability call",
+                &format!("`Regex.{name}` form is outside the portable subset"),
+            )
+        };
+        let (pattern_reg, rest): (Register, Vec<&Expr>) = match receiver {
+            Some(receiver_expr) => {
+                let (register, ty) = self.lower_expr(receiver_expr, path)?;
+                if ty != RegisterType::String {
+                    return Err(form_error());
+                }
+                (register, arguments.iter().map(|(_, expr)| expr).collect())
+            }
+            None => {
+                let Some((_, pattern_expr)) = arguments.first() else {
+                    return Err(form_error());
+                };
+                let register = string_arg(self, pattern_expr, path, name)?;
+                (
+                    register,
+                    arguments[1..].iter().map(|(_, expr)| expr).collect(),
+                )
+            }
+        };
+        macro_rules! arg {
+            ($index:expr) => {{
+                let Some(expr) = rest.get($index) else {
+                    return Err(form_error());
+                };
+                string_arg(self, expr, path, name)?
+            }};
+        }
+        match (receiver.is_some(), name) {
+            (false, "new") => {
+                if self.types.register_type(return_type) != Some(RegisterType::String) {
+                    return Err(form_error());
+                }
+                Ok((pattern_reg, RegisterType::String))
+            }
+            (true, "matches") | (false, "isMatch") => {
+                let text = arg!(0);
+                let dst = self.allocate(RegisterType::Bool, path)?;
+                self.instructions.push(Instruction::RegexMatches {
+                    dst,
+                    pattern: pattern_reg,
+                    text,
+                });
+                Ok((dst, RegisterType::Bool))
+            }
+            (false, "matches") => {
+                let text = arg!(0);
+                let dst_ty = RegisterType::List(Box::new(RegisterType::String));
+                let dst = self.allocate(dst_ty.clone(), path)?;
+                self.instructions.push(Instruction::RegexFindAllStrings {
+                    dst,
+                    pattern: pattern_reg,
+                    text,
+                });
+                Ok((dst, dst_ty))
+            }
+            (true, "find") => {
+                let text = arg!(0);
+                let dst_ty = self.types.register_type(return_type).ok_or_else(|| {
+                    unsupported(path, "Regex call", "find result type is outside the subset")
+                })?;
+                let dst = self.allocate(dst_ty.clone(), path)?;
+                self.instructions.push(Instruction::RegexFind {
+                    dst,
+                    pattern: pattern_reg,
+                    text,
+                });
+                Ok((dst, dst_ty))
+            }
+            (true, "findAll") => {
+                let text = arg!(0);
+                let dst_ty = self.types.register_type(return_type).ok_or_else(|| {
+                    unsupported(
+                        path,
+                        "Regex call",
+                        "findAll result type is outside the subset",
+                    )
+                })?;
+                let dst = self.allocate(dst_ty.clone(), path)?;
+                self.instructions.push(Instruction::RegexFindAll {
+                    dst,
+                    pattern: pattern_reg,
+                    text,
+                });
+                Ok((dst, dst_ty))
+            }
+            (_, "replace") => {
+                let text = arg!(0);
+                let replacement = arg!(1);
+                let dst = self.allocate(RegisterType::String, path)?;
+                self.instructions.push(Instruction::RegexReplace {
+                    dst,
+                    pattern: pattern_reg,
+                    text,
+                    replacement,
+                });
+                Ok((dst, RegisterType::String))
+            }
+            _ => Err(form_error()),
+        }
     }
 
     fn emit_constant(
@@ -11874,6 +12939,7 @@ fn synthesize_render_hook(
     )?;
     lowerer.scoped_states = scope.locals.clone();
     lowerer.props = scope.props.clone();
+    lowerer.derived_by_binding = scope.deriveds.clone();
     lowerer.with_scope_navigation(scope);
     functions.push(lowerer.lower()?);
     Ok(hook_id)
@@ -12489,6 +13555,7 @@ fn lower_render_node(
             }
             action_lowerer.scoped_states = scope.locals.clone();
             action_lowerer.props = scope.props.clone();
+            action_lowerer.derived_by_binding = scope.deriveds.clone();
             action_lowerer.with_scope_navigation(scope);
             let body = action_lowerer.lower()?;
             functions.push(body);
@@ -13128,6 +14195,7 @@ fn lower_render_node(
             // Per-instance local state slots (see `RenderScope` scheme).
             let mut locals = scope.locals.clone();
             let owner = stable_u32(&format!("{app_name}::owner::component::{name}"));
+            let derived_start = extractions.derived_pending.len();
             for state in &component.states {
                 let info = allocate_scoped_state(
                     state,
@@ -13146,14 +14214,24 @@ fn lower_render_node(
                     binding_sink,
                     used_state_ids,
                     used_binding_ids,
+                    extractions,
                     path,
                 )?;
                 extractions.used_ids.insert(info.binding);
                 locals.insert(state.name.clone(), info);
             }
+            for pending in &mut extractions.derived_pending[derived_start..] {
+                pending.scoped_locals = locals.clone();
+                pending.props = props.clone();
+            }
+            let mut deriveds = scope.deriveds.clone();
+            for pending in &extractions.derived_pending[derived_start..] {
+                deriveds.insert(pending.binding, pending.function_id);
+            }
             let inner_scope = RenderScope {
                 props,
                 locals,
+                deriveds,
                 row_item: scope.row_item.clone(),
                 section_name: scope.section_name.clone(),
                 screen_name: scope.screen_name.clone(),
@@ -13919,6 +14997,7 @@ fn lower_render_node(
                 )?;
                 lowerer.scoped_states = scope.locals.clone();
                 lowerer.props = scope.props.clone();
+                lowerer.derived_by_binding = scope.deriveds.clone();
                 lowerer.with_scope_navigation(scope);
                 functions.push(lowerer.lower()?);
                 handler_functions.push(handler_id);
@@ -14321,9 +15400,197 @@ fn row_binding_arg(
     Ok((vec![argument], vec![binding], vec![]))
 }
 
+/// Render-value lowering with computed-binding fallback: shapes the
+/// direct extraction path cannot represent (function calls, ternary,
+/// arithmetic, coalesce, transforms in render position, ...) are
+/// materialized into hidden state slots recomputed by synthesized
+/// VM functions at every mutating-function exit (Wave 1 computed
+/// bindings). Canonical-mode only for now; row-mode computed values
+/// keep the precise diagnostic until host-side evaluation lands.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 fn lower_render_value(
+    expression: &Expr,
+    path: &str,
+    states: &BTreeMap<String, StateInfo>,
+    function_infos: &BTreeMap<String, FunctionInfo>,
+    constants: &mut Vec<Constant>,
+    types: &mut PortableTypes,
+    extractions: &mut ExtractionRegistry,
+    mode: BindingMode,
+    scope: &RenderScope,
+) -> Result<(Vec<TypedNodeValue>, Vec<BindingId>, Vec<FunctionId>), PortableCompileError> {
+    // Snapshot mutable registries so a failed direct lowering can be
+    // rolled back before registering the computed fallback (no orphan
+    // descriptors/constants from the discarded attempt).
+    let constants_len = constants.len();
+    let descriptors_len = extractions.descriptors.len();
+    let by_key_snapshot = extractions.by_key.clone();
+    let result_types_snapshot = extractions.result_types.clone();
+    let fallback_snapshot = extractions.fallback_indices.clone();
+    let slot_additions_snapshot = extractions.slot_additions.clone();
+    let used_ids_snapshot = extractions.used_ids.clone();
+    let computed_by_key_snapshot = extractions.computed_by_key.clone();
+    let computed_len = extractions.computed_pending.len();
+    match lower_render_value_inner(
+        expression,
+        path,
+        states,
+        function_infos,
+        constants,
+        types,
+        extractions,
+        mode,
+        scope,
+    ) {
+        Ok(values) => Ok(values),
+        Err(original @ PortableCompileError::Unsupported(_)) => {
+            let Some((result_ty, register_ty, type_id)) =
+                computed_candidate(expression, types, mode)
+            else {
+                return Err(original);
+            };
+            constants.truncate(constants_len);
+            extractions.descriptors.truncate(descriptors_len);
+            extractions.by_key = by_key_snapshot;
+            extractions.result_types = result_types_snapshot;
+            extractions.fallback_indices = fallback_snapshot;
+            extractions.slot_additions = slot_additions_snapshot;
+            extractions.used_ids = used_ids_snapshot;
+            extractions.computed_by_key = computed_by_key_snapshot;
+            extractions.computed_pending.truncate(computed_len);
+            // Register after rollback (registration itself is the
+            // only mutation the fallback keeps).
+            let binding = extractions.register_computed(
+                computed_key(expression, &result_ty),
+                expression.clone(),
+                result_ty,
+                register_ty,
+                type_id,
+                scope,
+            );
+            Ok((
+                vec![TypedNodeValue::Binding(binding)],
+                vec![binding],
+                vec![],
+            ))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Eligibility + result typing for computed materialization.
+/// Returns `None` when the expression has no recoverable result type
+/// or is not eligible (row modes, constants, direct state reads).
+fn computed_candidate(
+    expression: &Expr,
+    types: &mut PortableTypes,
+    mode: BindingMode,
+) -> Option<(Type, RegisterType, u32)> {
+    if mode != BindingMode::Canonical {
+        return None;
+    }
+    if matches!(
+        expression,
+        Expr::String(_)
+            | Expr::Bool(_)
+            | Expr::Number { .. }
+            | Expr::State(..)
+            | Expr::Local(..)
+            | Expr::Interpolation(_)
+            | Expr::Located { .. }
+    ) {
+        return None;
+    }
+    let result_ty = expr_result_type(expression)?;
+    if result_ty == Type::Void {
+        return None;
+    }
+    let register_ty = types.register_type(&result_ty)?;
+    let type_id = types.descriptor_id(&result_ty)?;
+    Some((result_ty, register_ty, type_id))
+}
+
+fn computed_key(expression: &Expr, result_ty: &Type) -> String {
+    format!("computed:{result_ty:?}:{:?}", strip_located(expression))
+}
+
+fn strip_located(expression: &Expr) -> &Expr {
+    match expression {
+        Expr::Located { expression, .. } => strip_located(expression),
+        other => other,
+    }
+}
+
+/// Best-effort typed-IR result type of an expression, used to type
+/// synthesized computed-render and derived recompute functions.
+fn expr_result_type(expression: &Expr) -> Option<Type> {
+    match expression {
+        Expr::Located { expression, .. } => expr_result_type(expression),
+        Expr::String(_) => Some(Type::String),
+        Expr::Bool(_) => Some(Type::Bool),
+        Expr::Number { ty, .. } => Some(Type::Numeric(*ty)),
+        Expr::State(_, ty) | Expr::Local(_, ty) | Expr::AnimatedState(_, ty) => Some(ty.clone()),
+        Expr::This(ty) => Some(ty.clone()),
+        Expr::Add(_, _, ty) => Some(Type::Numeric(*ty)),
+        Expr::Arithmetic { ty, .. } => Some(Type::Numeric(*ty)),
+        Expr::Negate { ty, .. } => Some(Type::Numeric(*ty)),
+        Expr::Not(_) | Expr::Binary { .. } | Expr::Contains { .. } => Some(Type::Bool),
+        Expr::Concat(..) | Expr::Interpolation(_) => Some(Type::String),
+        Expr::LocalizedText { value, .. } => expr_result_type(value),
+        Expr::Conditional { value_type, .. } => Some(value_type.clone()),
+        Expr::Selection { value_type, .. } => Some(value_type.clone()),
+        Expr::Coalesce(lhs, _) => expr_result_type(lhs).map(|ty| match ty {
+            Type::Optional(inner) => *inner,
+            other => other,
+        }),
+        Expr::Call { return_type, .. } => Some(return_type.clone()),
+        Expr::NativeCall { return_type, .. } => Some(return_type.clone()),
+        Expr::Member { field_type, .. } => Some(field_type.clone()),
+        Expr::Index { element_type, .. } => Some(element_type.clone()),
+        Expr::EnumValue { enum_name, .. } | Expr::EnumPayloadValue { enum_name, .. } => {
+            Some(Type::Enum(enum_name.clone()))
+        }
+        Expr::PluginEnumValue {
+            namespace,
+            enum_name,
+            ..
+        } => Some(Type::Plugin {
+            namespace: namespace.clone(),
+            name: enum_name.clone(),
+        }),
+        Expr::Array(items) => items
+            .first()
+            .and_then(expr_result_type)
+            .map(|ty| Type::Array(Box::new(ty))),
+        Expr::Set(items) => items
+            .first()
+            .and_then(expr_result_type)
+            .map(|ty| Type::Set(Box::new(ty))),
+        Expr::Pair(first, second) => Some(Type::Pair(
+            Box::new(expr_result_type(first)?),
+            Box::new(expr_result_type(second)?),
+        )),
+        Expr::Triple(first, second, third) => Some(Type::Triple(
+            Box::new(expr_result_type(first)?),
+            Box::new(expr_result_type(second)?),
+            Box::new(expr_result_type(third)?),
+        )),
+        Expr::Await(inner) | Expr::TryAwait(inner) => expr_result_type(inner),
+        Expr::BytesFromText { .. } | Expr::BytesFromArray { .. } => Some(Type::Bytes),
+        Expr::BytesCount { .. } => Some(Type::Numeric(NumericType::Int32)),
+        Expr::TimeCall { return_type, .. } => Some(return_type.clone()),
+        Expr::Range { start, .. } => expr_result_type(start).map(|ty| Type::Array(Box::new(ty))),
+        Expr::NavigationPushForResult { result_type, .. } => {
+            Some(Type::Optional(Box::new(result_type.clone())))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+fn lower_render_value_inner(
     expression: &Expr,
     path: &str,
     states: &BTreeMap<String, StateInfo>,
@@ -14567,15 +15834,21 @@ fn lower_render_value(
                 ));
             };
             let state = &owned_state;
-            if portable_type(ty)
-                .as_ref()
-                .map(|(register_type, _)| register_type)
-                != Some(&state.register_type)
-            {
+            if types.register_type(ty).as_ref() != Some(&state.register_type) {
                 return Err(unsupported(
                     path,
                     "text state binding",
                     "state expression type does not match its declaration",
+                ));
+            }
+            // Derived slots are canonical materialized values in
+            // every row mode (recompute-on-read in statement contexts
+            // keeps them fresh; render reads the slot directly).
+            if extractions.derived_bindings.contains(&state.binding) {
+                return Ok((
+                    vec![TypedNodeValue::Binding(state.binding)],
+                    vec![state.binding],
+                    vec![],
                 ));
             }
             // Inside a count-FastList row a scalar state read resolves
@@ -14636,9 +15909,12 @@ fn render_value_matches(
         TypedNodeValue::Constant(index) => constants
             .get(*index as usize)
             .is_some_and(|constant| &value_type(constant) == expected),
-        TypedNodeValue::Binding(binding) => states
-            .values()
-            .any(|state| state.binding == *binding && &state.register_type == expected),
+        TypedNodeValue::Binding(binding) => {
+            states
+                .values()
+                .any(|state| state.binding == *binding && &state.register_type == expected)
+                || extractions.result_type(*binding) == Some(expected)
+        }
         TypedNodeValue::Extraction { binding, .. } => {
             extractions.result_type(*binding) == Some(expected)
         }
@@ -15270,6 +16546,254 @@ fn walk_payload_path(
 /// become section-2 aggregate constants; the expected type supplies the
 /// element/field/payload types, so empty list literals are representable
 /// here even though untyped array literals are not.
+/// Turn an expression-bodied recompute function (single value
+/// return) into a store-to-slot function: the value return becomes
+/// `StoreState` followed by a void return.
+fn materialize_store(
+    body: &mut nexa_bytecode::FunctionBody,
+    slot: StateId,
+    name: &str,
+) -> Result<(), PortableCompileError> {
+    let mut returns = body
+        .instructions
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, instruction)| match instruction {
+            Instruction::Return { value: Some(_) } => Some(pc),
+            _ => None,
+        });
+    let Some(pc) = returns.next() else {
+        return Err(unsupported(
+            name,
+            "computed store",
+            "recompute function has no value return to materialize",
+        ));
+    };
+    if returns.next().is_some() {
+        return Err(unsupported(
+            name,
+            "computed store",
+            "recompute function has multiple value returns",
+        ));
+    }
+    let Instruction::Return {
+        value: Some(register),
+    } = body.instructions[pc]
+    else {
+        unreachable!("return pc identified above");
+    };
+    body.instructions[pc] = Instruction::Return { value: None };
+    body.instructions.insert(
+        pc,
+        Instruction::StoreState {
+            state: slot,
+            src: register,
+        },
+    );
+    body.validate()
+        .map_err(|error| unsupported(name, "bytecode", &error.to_string()))
+}
+
+/// Insert recompute calls at every mutating function's exits
+/// (Return / CallHostAsync suspension / Throw), skipping functions
+/// reachable from the recompute functions themselves (their exits
+/// would recurse). Jump targets past each insertion point shift.
+fn insert_recompute_calls(
+    functions: &mut [nexa_bytecode::FunctionBody],
+    recompute_ids: &[FunctionId],
+    materialized_slots: &BTreeSet<StateId>,
+) -> Result<(), PortableCompileError> {
+    if recompute_ids.is_empty() {
+        return Ok(());
+    }
+    let recompute_set: BTreeSet<FunctionId> = recompute_ids.iter().copied().collect();
+    let callees = |body: &nexa_bytecode::FunctionBody| -> Vec<FunctionId> {
+        let mut out = Vec::new();
+        for instruction in &body.instructions {
+            match instruction {
+                Instruction::Call { function, .. } => out.push(*function),
+                Instruction::CallClosure { closure, .. } => {
+                    if let Some(RegisterType::Closure(target)) =
+                        body.registers.get(closure.0 as usize)
+                    {
+                        out.push(*target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    // Functions reachable from recompute functions: their exits must
+    // not re-trigger recomputation (infinite recursion).
+    let mut reachable: BTreeSet<FunctionId> = recompute_set.clone();
+    loop {
+        let mut grew = false;
+        for body in functions.iter() {
+            if reachable.contains(&body.id) {
+                for callee in callees(body) {
+                    if reachable.insert(callee) {
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // Mutating fixpoint: direct stores to non-materialized slots,
+    // propagated callee -> caller.
+    let mut mutating: BTreeSet<FunctionId> = functions
+        .iter()
+        .filter(|body| {
+            body.instructions.iter().any(|instruction| {
+                matches!(instruction, Instruction::StoreState { state, .. } if !materialized_slots.contains(state))
+            })
+        })
+        .map(|body| body.id)
+        .collect();
+    loop {
+        let mut grew = false;
+        for body in functions.iter() {
+            if !mutating.contains(&body.id) && callees(body).iter().any(|c| mutating.contains(c)) {
+                mutating.insert(body.id);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for body in functions.iter_mut() {
+        if recompute_set.contains(&body.id) || reachable.contains(&body.id) {
+            continue;
+        }
+        if !mutating.contains(&body.id) {
+            continue;
+        }
+        let pcs: Vec<usize> = body
+            .instructions
+            .iter()
+            .enumerate()
+            .filter_map(|(pc, instruction)| {
+                matches!(
+                    instruction,
+                    Instruction::Return { .. }
+                        | Instruction::CallHostAsync { .. }
+                        | Instruction::Throw { .. }
+                )
+                .then_some(pc)
+            })
+            .collect();
+        for pc in pcs.into_iter().rev() {
+            let block_len = u32::try_from(recompute_ids.len()).unwrap_or(u32::MAX);
+            for instruction in &mut body.instructions {
+                match instruction {
+                    Instruction::Jump { target } | Instruction::JumpIf { target, .. }
+                        if *target as usize > pc =>
+                    {
+                        *target += block_len;
+                    }
+                    Instruction::EnterTry { catch_target, .. } if *catch_target as usize > pc => {
+                        *catch_target += block_len;
+                    }
+                    _ => {}
+                }
+            }
+            let calls: Vec<Instruction> = recompute_ids
+                .iter()
+                .map(|function| Instruction::Call {
+                    dst: None,
+                    function: *function,
+                    args: Vec::new(),
+                })
+                .collect();
+            body.instructions.splice(pc..pc, calls);
+        }
+        body.validate().map_err(|error| {
+            unsupported(
+                &format!("function {:?}", body.id),
+                "bytecode",
+                &error.to_string(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Patch materialized (computed/derived) binding descriptors with
+/// the transitive state-read dependencies of their recompute
+/// functions, and register the binding on each dependency slot.
+fn patch_materialized_dependencies(
+    functions: &[nexa_bytecode::FunctionBody],
+    materialized: &[(BindingId, StateId, FunctionId)],
+    bindings: &mut [BindingDescriptor],
+    slots: &mut [StateSlot],
+) {
+    let mut direct: BTreeMap<FunctionId, BTreeSet<StateId>> = BTreeMap::new();
+    let mut edges: BTreeMap<FunctionId, Vec<FunctionId>> = BTreeMap::new();
+    for body in functions {
+        let mut reads = BTreeSet::new();
+        let mut calls = Vec::new();
+        for instruction in &body.instructions {
+            match instruction {
+                Instruction::LoadState { state, .. } => {
+                    reads.insert(*state);
+                }
+                Instruction::Call { function, .. } => calls.push(*function),
+                Instruction::SpawnTask { function, .. } => calls.push(*function),
+                Instruction::CallClosure { closure, .. } => {
+                    if let Some(RegisterType::Closure(target)) =
+                        body.registers.get(closure.0 as usize)
+                    {
+                        calls.push(*target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        direct.insert(body.id, reads);
+        edges.insert(body.id, calls);
+    }
+    let mut transitive: BTreeMap<FunctionId, BTreeSet<StateId>> = direct.clone();
+    loop {
+        let mut grew = false;
+        for (id, calls) in &edges {
+            let mut merged = transitive.get(id).cloned().unwrap_or_default();
+            for callee in calls {
+                if let Some(deps) = transitive.get(callee) {
+                    merged.extend(deps.iter().copied());
+                }
+            }
+            let entry = transitive.entry(*id).or_default();
+            if entry.len() != merged.len() {
+                *entry = merged;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for (binding, _, function_id) in materialized {
+        let deps: Vec<StateId> = transitive
+            .get(function_id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        if let Some(descriptor) = bindings.iter_mut().find(|d| d.id == *binding) {
+            descriptor.dependencies = deps.clone();
+        }
+        for dep in deps {
+            if let Some(slot) = slots.iter_mut().find(|s| s.id == dep)
+                && !slot.dependencies.contains(binding)
+            {
+                slot.dependencies.push(*binding);
+            }
+        }
+    }
+}
+
 fn lower_constant_expr(
     expression: &Expr,
     types: &mut PortableTypes,
@@ -15329,6 +16853,28 @@ fn lower_constant_expr(
         ),
         Expr::String(value) => (Constant::String(value.clone()), RegisterType::String),
         Expr::Bool(value) => (Constant::Bool(*value), RegisterType::Bool),
+        // ABI 12: `Regex(pattern:)` with a constant pattern is a
+        // state-initializer constant (the pattern string itself).
+        Expr::NativeCall {
+            namespace,
+            name,
+            receiver: None,
+            arguments,
+            ..
+        } if namespace == "Regex" && name == "new" => {
+            let Some((_, pattern_expr)) = arguments.first() else {
+                return Err("Regex.new requires a pattern argument".to_owned());
+            };
+            let (value, ty) = lower_constant_expr(pattern_expr, types, &Type::String)?
+                .ok_or_else(|| "Regex pattern initializer is not a constant".to_owned())?;
+            let Constant::String(pattern) = value else {
+                return Err("Regex pattern initializer is not a string constant".to_owned());
+            };
+            if ty != RegisterType::String {
+                return Err("Regex pattern initializer type mismatch".to_owned());
+            }
+            (Constant::String(pattern), RegisterType::String)
+        }
         // ABI 11: literal Bytes constructors are state-initializer
         // constants (UTF-8 text / wrapping byte values).
         Expr::BytesFromText { text } => {

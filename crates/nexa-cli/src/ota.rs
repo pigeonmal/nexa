@@ -2214,7 +2214,7 @@ mod tests {
 
         fs::write(
             &source,
-            "app Unsupported { state items: Array<String> = []\n Text(items)\n}",
+            "app Unsupported { Image(url: \"https://example.com/a.png\", description: \"a\") }",
         )
         .unwrap();
         let rejected = temp.path().join("unsupported.nxota");

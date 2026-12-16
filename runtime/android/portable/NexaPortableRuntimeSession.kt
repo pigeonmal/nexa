@@ -288,11 +288,64 @@ internal class NexaPortableRuntimeSession private constructor(
             owner = NexaPortableTaskOwner.forDispatch(functionId, mountedInstance, cancellationScope),
         )
         val mapped = NexaPortableAsyncActionMapping.toProgramResult(asyncResult)
-        if (mapped != null) return mapped
+        if (mapped != null) {
+            if (mapped == NexaPortableProgramResult.Loaded) driveSpawnedEffects()
+            return mapped
+        }
         if (arguments.isNotEmpty()) {
             return publishFailure(NexaPortableProgramResult.NativeFailure(3))
         }
-        return dispatchSynchronous(functionId)
+        val syncResult = dispatchSynchronous(functionId)
+        if (syncResult == NexaPortableProgramResult.Loaded) driveSpawnedEffects()
+        return syncResult
+    }
+
+    /**
+     * Drives spawned children drained into the FFI effect queue at
+     * poll time (ABI 12 background spawns included; their effect
+     * waits run on IO like entry-task effects and resumes serialize
+     * on the session lock). Unserviceable effects resume as host
+     * failures, matching the entry pump's unsupported-effect path.
+     */
+    private suspend fun driveSpawnedEffects() {
+        while (true) {
+            val polled = operationMutex.withLock {
+                val handle = runtimeHandle
+                if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                else withContext(Dispatchers.Default) {
+                    NexaPortableBindings.pollAsyncEffect(handle)
+                }
+            }
+            when (polled) {
+                NexaPortableAsyncResult.QueueEmpty -> return
+                is NexaPortableAsyncResult.Effect -> {
+                    val effect = polled.value
+                    val errorCode = try {
+                        withContext(Dispatchers.IO) {
+                            NexaPortableAsyncEffectExecutor.execute(effect) { delay(it) }
+                        } ?: 0u
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        NexaPortableAsyncEffectExecutor.HOST_ERROR_UNSUPPORTED
+                    }
+                    val resumed = operationMutex.withLock {
+                        val handle = runtimeHandle
+                        if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                        else withContext(Dispatchers.Default) {
+                            NexaPortableBindings.resumeAsync(
+                                runtimeHandle = handle,
+                                effect = effect.token,
+                                errorCode = errorCode,
+                            )
+                        }
+                    }
+                    if (resumed !is NexaPortableAsyncResult.Resumed) return
+                    if (refreshAfterAsync() != NexaPortableProgramResult.Loaded) return
+                }
+                else -> return
+            }
+        }
     }
 
     /** Convenience overload for callers that only need the canonical slot. */

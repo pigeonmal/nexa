@@ -445,7 +445,7 @@ app PortableAsyncButton {
 }
 
 #[test]
-fn rejects_unsupported_native_button_task_launch_forms() {
+fn accepts_background_native_button_task_launch() {
     let source = r#"
 app UnsupportedBackgroundButtonTask {
     Button("Wait") {
@@ -455,14 +455,17 @@ app UnsupportedBackgroundButtonTask {
     }
 }
 "#;
-    let error = compile_portable(source).expect_err("background task launch is not portable");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "task launch");
-            assert!(item.reason.contains("TaskExecutor.Main"));
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
+    // ABI 12: background launches lower through SpawnTaskBackground.
+    let program = compile_portable(source).expect("background task launch lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 12);
+    assert!(program.functions.iter().any(|function| {
+        function.instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                nexa_bytecode::Instruction::SpawnTaskBackground { .. }
+            )
+        })
+    }));
 }
 
 #[test]
@@ -652,7 +655,7 @@ app StackSpacing {
 }
 
 #[test]
-fn rejects_function_calls_in_render_values_until_typed_native_invocation_exists() {
+fn accepts_function_calls_in_render_values_via_computed_slots() {
     let source = r#"
 fn title(value: String) -> String {
     return value
@@ -662,14 +665,22 @@ app UnsupportedComputedText {
     Text(title("hello"))
 }
 "#;
-    let error = compile_portable(source).expect_err("render functions need typed native arguments");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "render function binding");
-            assert!(item.reason.contains("typed arguments"));
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
+    // ABI 12 computed bindings: the call materializes into a
+    // hidden slot recomputed at mutating exits and at load.
+    let program = compile_portable(source).expect("render function call lowers via computed slot");
+    assert_eq!(
+        program.state_schema.slots.len(),
+        1,
+        "one materialized computed slot"
+    );
+    let encoded = program.encode().expect("program encodes");
+    assert_eq!(
+        PortableProgram::decode(&encoded)
+            .expect("program decodes")
+            .encode()
+            .expect("re-encodes"),
+        encoded
+    );
 }
 
 #[test]
@@ -1225,8 +1236,8 @@ app PayloadRender {
     let decoded = PortableProgram::decode(&program.encode().expect("program encodes"))
         .expect("payload extraction program decodes");
 
-    // A computed payload result is outside the extraction subset and fails
-    // closed with a structured diagnostic.
+    // A computed payload result (payload + 1) is outside the
+    // extraction subset and lowers via an ABI 12 computed slot.
     let nexa_ir::Node::Text { value, .. } = &mut module.body[0] else {
         panic!("fixture root should be Text");
     };
@@ -1259,19 +1270,18 @@ app PayloadRender {
         })),
         value_type: Type::Numeric(NumericType::Int32),
     };
-    let error = nexa_compiler::lower_portable(&module)
-        .expect_err("computed payload selection results fail closed");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "aggregate extraction");
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
+    let computed_program =
+        nexa_compiler::lower_portable(&module).expect("computed payload selection lowers");
+    assert_eq!(
+        computed_program.state_schema.slots.len(),
+        2,
+        "shape slot + computed slot"
+    );
     let _ = decoded;
 }
 
 #[test]
-fn aggregate_extraction_results_must_be_scalar() {
+fn aggregate_extraction_results_lower_via_computed_slot() {
     let source = r#"
 struct Point { x: Int32, y: Int32 }
 struct Wrap { p: Point, tag: Int32 }
@@ -1281,14 +1291,14 @@ app AggregateResult {
     Text(wrap.p)
 }
 "#;
-    let error = compile_portable(source).expect_err("record-valued extraction fails closed");
-    match error {
-        PortableCompileError::Unsupported(item) => {
-            assert_eq!(item.construct, "aggregate extraction");
-            assert!(item.reason.contains("scalar"));
-        }
-        other => panic!("expected structured unsupported diagnostic, got {other:?}"),
-    }
+    // Record-valued render results materialize via ABI 12 computed
+    // slots instead of failing closed.
+    let program = compile_portable(source).expect("record-valued render result lowers");
+    assert_eq!(
+        program.state_schema.slots.len(),
+        2,
+        "wrap slot + computed slot"
+    );
 }
 
 /// Minimal valid 1x1 PNG signature+IEND-shaped payload (compiler sees only

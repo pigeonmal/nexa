@@ -13,6 +13,7 @@ default = []
 ota-store = ["dep:ed25519-dalek", "dep:nexa-updates", "dep:tokio", "dep:url"]
 
 [dependencies]
+jiff = "=0.2.46"
 nexa-bytecode = { path = "../nexa-bytecode" }
 nexa-program = { path = "../nexa-program" }
 nexa-vm = { path = "../nexa-vm" }

@@ -1678,6 +1678,7 @@ version = "0.3.2"
 dependencies = [
  "ed25519-dalek",
  "futures",
+ "jiff",
  "nexa-bytecode",
  "nexa-program",
  "nexa-testkit",
@@ -1736,6 +1737,7 @@ version = "0.3.2"
 dependencies = [
  "nexa-bytecode",
  "nexa-program",
+ "regex",
 ]
 
 [[package]]

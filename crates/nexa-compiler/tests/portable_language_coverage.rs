@@ -63,6 +63,45 @@ impl CapabilityHost for OracleHost {
         capability: &nexa_program::CapabilityDescriptor,
     ) -> Option<CapabilitySignature> {
         let id = capability.stable_id.as_str();
+        if let Some(method) = id.strip_prefix("nexa.core.time.") {
+            let (arguments, result) = match method {
+                "now" | "monotonic" => (vec![], Some(RegisterType::I64)),
+                "elapsed" => (vec![RegisterType::I64], Some(RegisterType::I64)),
+                "elapsed-seconds" => (vec![RegisterType::I64], Some(RegisterType::F64)),
+                "iso8601" | "start-of-day" => (vec![RegisterType::I64], Some(RegisterType::String)),
+                "iso8601-to-millis" => (
+                    vec![RegisterType::String],
+                    Some(RegisterType::Optional(Box::new(RegisterType::I64))),
+                ),
+                "add-calendar-days" => (
+                    vec![RegisterType::I64, RegisterType::I32],
+                    Some(RegisterType::I64),
+                ),
+                "format" | "localized-long-date" => (
+                    vec![RegisterType::I64, RegisterType::String],
+                    Some(RegisterType::String),
+                ),
+                "format-duration" => (vec![RegisterType::F64], Some(RegisterType::String)),
+                _ => (vec![RegisterType::I64], Some(RegisterType::String)),
+            };
+            let result = if method == "start-of-day" {
+                Some(RegisterType::I64)
+            } else {
+                result
+            };
+            return Some(CapabilitySignature {
+                abi_version: capability.abi_version,
+                arguments,
+                result,
+            });
+        }
+        if id.starts_with("nexa.core.log.") {
+            return Some(CapabilitySignature {
+                abi_version: capability.abi_version,
+                arguments: vec![RegisterType::String],
+                result: None,
+            });
+        }
         let (arguments, result) = if id.contains("format-currency") {
             (
                 vec![RegisterType::F64, RegisterType::String],
@@ -90,6 +129,25 @@ impl CapabilityHost for OracleHost {
         _arguments: &[Value],
     ) -> Result<Option<Value>, String> {
         let id = capability.stable_id.as_str();
+        if let Some(method) = id.strip_prefix("nexa.core.time.") {
+            let value = match method {
+                "now" => Value::I64(1_700_000_000_000),
+                "monotonic" => Value::I64(5000),
+                "elapsed" => Value::I64(7),
+                "elapsed-seconds" => Value::F64(0.25),
+                "iso8601" => Value::String("oracle-iso".to_owned()),
+                "iso8601-to-millis" => Value::Optional(Some(Box::new(Value::I64(123)))),
+                "start-of-day" => Value::I64(0),
+                "add-calendar-days" => Value::I64(86_400_000),
+                "format" => Value::String("oracle-format".to_owned()),
+                "format-duration" => Value::String("01:05".to_owned()),
+                _ => Value::String("oracle-localized".to_owned()),
+            };
+            return Ok(Some(value));
+        }
+        if id.starts_with("nexa.core.log.") {
+            return Ok(None);
+        }
         let value = if id.contains("sha256") {
             "oracle-sha256"
         } else if id.contains("format-currency") {
@@ -670,6 +728,103 @@ app ClassDemo {
 }
 
 #[test]
+fn class_stored_initializers_evaluate_in_declaration_order() {
+    let source = r##"
+class Counter(val start: Int32) {
+    let doubled: Int32 = start * 2
+    let tripled: Int32 = doubled + start
+    let label: String = "counter"
+    fn current() -> Int32 { return tripled }
+}
+app ClassInitDemo {
+    state total: Int32 = 0
+    state label: String = ""
+    state doubledRead: Int32 = 0
+    onAppear {
+        let counter = Counter(21)
+        total = counter.current()
+        label = counter.label
+        doubledRead = counter.doubled
+    }
+    Text("demo")
+}
+"##;
+    let (vm, program, state) = run_hook(source, "ClassInitDemo");
+    assert_eq!(state_value(&vm, &program, &state, 0), Value::I32(63));
+    assert_eq!(
+        state_value(&vm, &program, &state, 1),
+        Value::String("counter".to_owned())
+    );
+    assert_eq!(state_value(&vm, &program, &state, 2), Value::I32(42));
+}
+
+#[test]
+fn async_class_methods_execute_with_receiver_across_suspension() {
+    let source = r##"
+class Loader(val prefix: String) {
+    async fn load(suffix: String) -> String {
+        try { await Time.sleep(milliseconds: 1) } catch { }
+        return prefix + suffix
+    }
+    static async fn ping() -> String {
+        try { await Time.sleep(milliseconds: 1) } catch { }
+        return "pong"
+    }
+}
+app AsyncClassDemo {
+    state loaded: String = ""
+    state pong: String = ""
+    onAppear async {
+        let loader = Loader("pre-")
+        loaded = await loader.load("fix")
+        pong = await Loader.ping()
+    }
+    Text("demo")
+}
+"##;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("async class methods lower");
+    let decoded = decode(&program);
+    let vm =
+        VerifiedProgram::verify_with_host(decoded.clone(), VmLimits::default(), &TimeSleepHost)
+            .expect("async class program verifies");
+    let mut state = VerifiedProgram::initial_state(&decoded);
+    let hook_id = stable_function_id("AsyncClassDemo", "__portable_app_on_appear");
+    let (mut task, mut effect) = match vm.start_async(hook_id, &[], &mut state, &mut TimeSleepHost)
+    {
+        Ok(AsyncOutcome::Pending { task, effect }) => (task, effect),
+        other => panic!("hook must suspend: {other:?}"),
+    };
+    loop {
+        match vm.resume_async(
+            task,
+            effect.request_id,
+            Ok(None),
+            &mut state,
+            &mut TimeSleepHost,
+        ) {
+            Ok(AsyncOutcome::Pending {
+                task: next,
+                effect: next_effect,
+            }) => {
+                task = next;
+                effect = next_effect;
+            }
+            Ok(AsyncOutcome::Complete { .. }) => break,
+            Err(error) => panic!("resume failed: {error:?}"),
+        }
+    }
+    assert_eq!(
+        state_value(&vm, &decoded, &state, 0),
+        Value::String("pre-fix".to_owned())
+    );
+    assert_eq!(
+        state_value(&vm, &decoded, &state, 1),
+        Value::String("pong".to_owned())
+    );
+}
+
+#[test]
 fn unused_parameters_and_receivers_lower_and_execute() {
     // AOT accepts unused parameters; the inferred-arity signature
     // must still include them (entry dummy reads, ABI 11 era fix).
@@ -871,23 +1026,329 @@ screen Home {
 }
 
 #[test]
+fn computed_render_values_and_derived_execute_through_materialized_slots() {
+    // Wave 1: computed render-position expressions (function calls,
+    // ternary, arithmetic interpolation, coalesce) and `derived`
+    // values materialize into hidden slots recomputed at every
+    // mutating-function exit — the same observable values AOT
+    // renders from the same expressions.
+    let source = r##"
+fn title(v: String) -> String { return v + "!" }
+app ComputedDemo {
+    state a: Int32 = 1
+    state flag: Bool = true
+    state opt: String? = null
+    state xs: Array<Int32> = [1, 2, 3]
+    derived big = xs.filter { v -> v > 1 }
+    state bigCount: Int32 = 0
+    state snapshotA: Int32 = 0
+    Column {
+        Text(title("hi"))
+        Text(flag ? "yes" : "no")
+        Text("a=\(a + 1)")
+        Text(opt ?? "none")
+        Text("\(big.count)")
+    }
+    onAppear {
+        a = 41
+        bigCount = big.count
+        snapshotA = a
+    }
+}
+"##;
+    let (vm, program, state) = run_hook(source, "ComputedDemo");
+    // User slots in declaration order: a0 flag1 opt2 xs3 big4
+    // bigCount5 snapshotA6; computed slots appended in render order:
+    // title7 ternary8 interp9 coalesce10.
+    assert_eq!(state_value(&vm, &program, &state, 5), Value::I32(2));
+    assert_eq!(state_value(&vm, &program, &state, 6), Value::I32(41));
+    assert_eq!(
+        state_value(&vm, &program, &state, 7),
+        Value::String("hi!".to_owned())
+    );
+    assert_eq!(
+        state_value(&vm, &program, &state, 8),
+        Value::String("yes".to_owned())
+    );
+    assert_eq!(state_value(&vm, &program, &state, 9), Value::I32(42));
+    assert_eq!(
+        state_value(&vm, &program, &state, 10),
+        Value::String("none".to_owned())
+    );
+    // The derived slot itself holds the filtered list after recompute.
+    assert_eq!(state_value(&vm, &program, &state, 4), ints(&[2, 3]));
+}
+
+#[test]
+fn regex_values_matches_and_replacement_execute() {
+    let source = r##"
+app RegexDemo {
+    state expr: Regex = /([A-Z]+)-([0-9]+)/i
+    state whole: Bool = false
+    state firstVal: String = ""
+    state lo: Int64 = -1
+    state hi: Int64 = -1
+    state gcount: Int32 = 0
+    state allCount: Int32 = 0
+    state replaced: String = ""
+    state statics: Array<String> = []
+    state inert: Bool = true
+    state groupsFirst: String = ""
+    onAppear {
+        whole = expr.matches(text: "AB-1042")
+        let m = expr.find(text: "order AB-1042 shipped")
+        firstVal = m?.value ?? ""
+        let all = expr.findAll("order AB-1042 shipped")
+        lo = all[0].range.lowerBound
+        hi = all[0].range.upperBound
+        gcount = all[0].groups.count
+        groupsFirst = all[0].groups[0] ?? ""
+        allCount = expr.findAll("AB-1042 CD-3").count
+        replaced = expr.replace(text: "AB-1042", with: "XX-1")
+        statics = Regex.matches(pattern: "[0-9]+", text: "a12 b345")
+        inert = Regex(pattern: "[unclosed").matches(text: "x") == false
+    }
+    Text("demo")
+}
+"##;
+    let (vm, program, state) = run_hook(source, "RegexDemo");
+    assert_eq!(
+        program.manifest.minimum_runtime_abi, 12,
+        "Regex opcodes are ABI 12"
+    );
+    assert_eq!(state_value(&vm, &program, &state, 1), Value::Bool(true));
+    assert_eq!(
+        state_value(&vm, &program, &state, 2),
+        Value::String("AB-1042".to_owned())
+    );
+    assert_eq!(state_value(&vm, &program, &state, 3), Value::I64(6));
+    assert_eq!(state_value(&vm, &program, &state, 4), Value::I64(13));
+    assert_eq!(state_value(&vm, &program, &state, 5), Value::I32(2));
+    assert_eq!(state_value(&vm, &program, &state, 6), Value::I32(2));
+    assert_eq!(
+        state_value(&vm, &program, &state, 7),
+        Value::String("XX-1".to_owned())
+    );
+    assert_eq!(
+        state_value(&vm, &program, &state, 8),
+        strings(&["12", "345"])
+    );
+    assert_eq!(state_value(&vm, &program, &state, 9), Value::Bool(true));
+    assert_eq!(
+        state_value(&vm, &program, &state, 10),
+        Value::String("AB".to_owned())
+    );
+}
+
+#[test]
+fn shuffled_and_random_are_deterministic_under_the_seed_slot() {
+    let source = r##"
+app RandomDemo {
+    state xs: Array<Int32> = [1, 2, 3, 4, 5]
+    state shuffled: Array<Int32> = []
+    state picked: Int32 = -1
+    state emptyPick: Int32 = -7
+    state empty: Array<Int32> = []
+    onAppear {
+        shuffled = xs.shuffled()
+        picked = xs.random() ?? -1
+        emptyPick = empty.random() ?? -7
+    }
+    Text("demo")
+}
+"##;
+    let (vm, program, state) = run_hook(source, "RandomDemo");
+    assert_eq!(program.manifest.minimum_runtime_abi, 12);
+    // Exact Fisher-Yates/LCG permutation for seed 0 (the compiler
+    // advances the hidden seed slot once per shuffle/random call).
+    let mut expected = vec![1, 2, 3, 4, 5];
+    let mut lcg = 0u64;
+    let mut next = move || {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        lcg
+    };
+    for index in (1..expected.len()).rev() {
+        let choice = (next() % (index as u64 + 1)) as usize;
+        expected.swap(index, choice);
+    }
+    assert_eq!(state_value(&vm, &program, &state, 1), ints(&expected));
+    // After one shuffle the stored seed advanced exactly one LCG step.
+    let seed_after_shuffle = 6364136223846793005u64
+        .wrapping_mul(0)
+        .wrapping_add(1442695040888963407);
+    let random_next = seed_after_shuffle
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    // random() reads from the original list, not the shuffled copy.
+    let picked = state_value(&vm, &program, &state, 2);
+    assert!(
+        matches!(picked, Value::I32(1..=5)),
+        "picked {picked:?} in range"
+    );
+    assert_eq!(
+        picked,
+        Value::I32([1, 2, 3, 4, 5][(random_next % 5) as usize])
+    );
+    assert_eq!(state_value(&vm, &program, &state, 3), Value::I32(-7));
+    // Determinism: a fresh run reproduces the identical permutation.
+    let (vm2, program2, state2) = run_hook(source, "RandomDemo");
+    assert_eq!(
+        state_value(&vm2, &program2, &state2, 1),
+        state_value(&vm, &program, &state, 1)
+    );
+    assert_eq!(
+        state_value(&vm2, &program2, &state2, 2),
+        state_value(&vm, &program, &state, 2)
+    );
+}
+
+#[test]
+fn background_task_launch_spawns_and_resumes() {
+    let source = r##"
+app BackgroundDemo {
+    state handle: TaskHandle? = null
+    Column {
+        Text("bg")
+        Button("Go") {
+            Task.launch(handle: handle, executor: TaskExecutor.Background) {
+                try { await Time.sleep(milliseconds: 3) } catch { }
+            }
+        }
+    }
+}
+"##;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("background launch lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 12);
+    let decoded = decode(&program);
+    let vm =
+        VerifiedProgram::verify_with_host(decoded.clone(), VmLimits::default(), &TimeSleepHost)
+            .expect("background program verifies");
+    let buttons: Vec<FunctionId> = decoded.templates[0]
+        .nodes
+        .iter()
+        .filter(|node| node.kind == nexa_program::BuiltinNodeKind::Button)
+        .map(|node| node.functions[0])
+        .collect();
+    assert_eq!(buttons.len(), 1);
+    let mut state = VerifiedProgram::initial_state(&decoded);
+    vm.execute(buttons[0], &[], &mut state, &mut TimeSleepHost)
+        .expect("background launch executes");
+    let handles = vm.spawned_handles();
+    assert_eq!(handles.len(), 1);
+    let (effect, background) = vm.peek_spawned(handles[0]).expect("spawn is live");
+    assert!(background, "background spawn must carry the executor flag");
+    let spawned = vm.take_spawned(handles[0]).expect("spawn taken");
+    assert!(spawned.background);
+    match vm.resume_spawned(
+        spawned,
+        effect.request_id,
+        Ok(None),
+        &mut state,
+        &mut TimeSleepHost,
+    ) {
+        Ok(nexa_vm::SpawnedOutcome::Complete { value: None, .. }) => {}
+        other => panic!("background spawn resume must complete: {other:?}"),
+    }
+    assert!(vm.spawned_handles().is_empty());
+}
+
+#[test]
+fn time_and_log_capabilities_plumb_through_call_host() {
+    let source = r##"
+app TimeDemo {
+    state now: Int64 = 0
+    state mono: Int64 = 0
+    state elapsed: Int64 = 0
+    state stamp: String = ""
+    state millis: Int64 = -1
+    state day: Int64 = 0
+    state shifted: Int64 = 0
+    state formatted: String = ""
+    state duration: String = ""
+    state localized: String = ""
+    state logged: Bool = false
+    onAppear {
+        now = Time.now()
+        mono = Time.monotonic()
+        elapsed = Time.elapsed(since: mono)
+        stamp = Time.iso8601(timestamp: now)
+        millis = Time.iso8601ToMillis(text: "2026-09-27T09:41:02.123Z") ?? -1
+        day = Time.startOfDay(timestamp: now)
+        shifted = Time.addCalendarDays(timestamp: now, days: 1)
+        formatted = Time.format(timestamp: now, pattern: "yyyy-MM-dd")
+        duration = Time.formatDuration(seconds: 65.9)
+        localized = Time.localizedLongDate(timestamp: now, locale: "en")
+        Log.info(message: "ready")
+        logged = true
+    }
+    Text("demo")
+}
+"##;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("Time/Log lower to core capabilities");
+    assert!(
+        program
+            .capabilities
+            .iter()
+            .any(|cap| cap.stable_id == "nexa.core.time.now")
+    );
+    assert!(
+        program
+            .capabilities
+            .iter()
+            .any(|cap| cap.stable_id == "nexa.core.log.info")
+    );
+    let decoded = decode(&program);
+    let vm = VerifiedProgram::verify_with_host(decoded.clone(), VmLimits::default(), &OracleHost)
+        .expect("program verifies against oracle host");
+    let mut state = VerifiedProgram::initial_state(&decoded);
+    vm.execute(
+        stable_function_id("TimeDemo", "__portable_app_on_appear"),
+        &[],
+        &mut state,
+        &mut OracleHost,
+    )
+    .expect("Time/Log hook executes");
+    assert_eq!(
+        state_value(&vm, &decoded, &state, 0),
+        Value::I64(1_700_000_000_000)
+    );
+    assert_eq!(state_value(&vm, &decoded, &state, 1), Value::I64(5000));
+    assert_eq!(state_value(&vm, &decoded, &state, 2), Value::I64(7));
+    assert_eq!(
+        state_value(&vm, &decoded, &state, 3),
+        Value::String("oracle-iso".to_owned())
+    );
+    assert_eq!(state_value(&vm, &decoded, &state, 4), Value::I64(123));
+    assert_eq!(state_value(&vm, &decoded, &state, 5), Value::I64(0));
+    assert_eq!(
+        state_value(&vm, &decoded, &state, 6),
+        Value::I64(86_400_000)
+    );
+    assert_eq!(
+        state_value(&vm, &decoded, &state, 7),
+        Value::String("oracle-format".to_owned())
+    );
+    assert_eq!(
+        state_value(&vm, &program, &state, 8),
+        Value::String("01:05".to_owned())
+    );
+    assert_eq!(
+        state_value(&vm, &program, &state, 9),
+        Value::String("oracle-localized".to_owned())
+    );
+    assert_eq!(state_value(&vm, &program, &state, 10), Value::Bool(true));
+}
+
+#[test]
 fn known_gaps_fail_closed_with_precise_diagnostics() {
     // Each row: AOT (semantic) accepts the source, portable lowering
     // rejects it with the named construct. Closing a gap = delete the
     // row and cover it with execution assertions above.
     let cases: &[(&str, &str)] = &[
-        // Computed render values need a native invocation ABI.
-        ("render function call", "render function binding"),
-        // Render ternary/interpolation/transforms need computed bindings.
-        ("render ternary", "conditional expression"),
-        ("render interpolated arithmetic", "expression"),
-        ("render optional coalesce", "coalesce expression"),
-        // `derived` is a computed reactive binding.
-        ("derived binding", "state initializer"),
-        // Nondeterministic collection utilities have no portable semantics.
-        ("shuffled random", "collection utility"),
-        // Background executor needs host scheduling beyond Main.
-        ("background task launch", "task launch"),
         // OS-scheduled background tasks are host-registered declarations.
         ("background task declaration", "background tasks"),
         // ComponentRef needs a per-instance host surface.
@@ -903,23 +1364,8 @@ fn known_gaps_fail_closed_with_precise_diagnostics() {
             "navigation title component",
             "screen presentation configuration",
         ),
-        // Time/Log core APIs need host grants in both native sessions.
-        ("Time.format", "Time API call"),
-        ("Time.now", "Time API call"),
-        ("Log.info", "log call"),
-        // Regex values have no portable register representation yet.
-        ("regex state", "state type"),
-        // Classes with stored-property initializers beyond ctor params.
-        ("class stored initializer", "function form"),
     ];
     let sources: &[&str] = &[
-        "fn title(v: String) -> String { return v }\napp ProbeGap { Text(title(\"hi\")) }",
-        "app ProbeGap { state a: Int32 = 1\n Text(a > 0 ? \"pos\" : \"neg\") }",
-        "app ProbeGap { state a: Int32 = 1\n Text(\"v=\\(a + 1)\") }",
-        "struct P { name: String }\napp ProbeGap { state p: P? = P(\"x\")\n Text(p?.name ?? \"none\") }",
-        "app ProbeGap { state xs: Array<Int32> = [1,2,3]\n derived big = xs.filter { v -> v > 1 }\n state r: Int32 = 0\n onAppear { r = big.count }\n Text(\"x\") }",
-        "app ProbeGap { state xs: Array<Int32> = [1,2,3]\n state r: Array<Int32> = []\n onAppear { r = xs.shuffled() }\n Text(\"x\") }",
-        "app ProbeGap { Button(\"go\") { Task.launch(executor: TaskExecutor.Background) { try { await Time.sleep(milliseconds: 1) } catch { } } } }",
         "app ProbeGap { background task Sync(identifier: \"dev.example.sync\", everyMinutes: 60) { }\n Text(\"x\") }",
         "component Stepper(startingQuantity: Int32) { state q: Int32 = startingQuantity\n fn add(amount: Int32) -> Int32 { q = q + amount\n return q }\n Text(\"q\") }\napp ProbeGap { let r = ComponentRef<Stepper>()\n Column { Stepper(startingQuantity: 1, ref: r) } }",
         "app ProbeGap { FastList(count: 3, axis: Horizontal) { idx in Text(\"r\") } }",
@@ -927,11 +1373,6 @@ fn known_gaps_fail_closed_with_precise_diagnostics() {
         "app ProbeGap { Image(url: \"https://example.com/a.png\", description: \"a\", placeholder: \"x.png\") }",
         "screen Home { StatusBar(style: Light)\n Text(\"h\") }\napp ProbeGap { NavigationStack(root: Home) }",
         "screen Home { NavigationTitle(\"Home\")\n Text(\"h\") }\napp ProbeGap { NavigationStack(root: Home) }",
-        "app ProbeGap { state r: String = \"\"\n onAppear { r = Time.format(timestamp: 0, pattern: \"yyyy\") }\n Text(\"x\") }",
-        "app ProbeGap { state r: Int64 = 0\n onAppear { r = Time.now() }\n Text(\"x\") }",
-        "app ProbeGap { onAppear { Log.info(message: \"hi\") }\n Text(\"x\") }",
-        "app ProbeGap { state expr: Regex = /([A-Z]+)-([0-9]+)/\n state ok: Bool = false\n onAppear { ok = expr.matches(text: \"AB-1042\") }\n Text(\"x\") }",
-        "class C { let x: Int32 = 5\n fn get() -> Int32 { return x } }\napp ProbeGap { state r: Int32 = 0\n onAppear { r = C().get() }\n Text(\"x\") }",
     ];
     assert_eq!(cases.len(), sources.len());
     for ((name, construct), source) in cases.iter().zip(sources.iter()) {
