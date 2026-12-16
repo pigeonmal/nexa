@@ -876,16 +876,16 @@ mod portable_watcher_tests {
         let mut compiler = DevProjectCompiler::default();
         let server = bind_with_baseline(&mut compiler, first_portable);
 
-        // Background task execution still requires a native host rebuild.
+        // Shared-element image transitions remain outside the portable subset.
         let unsupported = compilation(
-            "app Watcher { state count: Int32 = 0\n background task Sync(identifier: \"dev.example.sync\", everyMinutes: 60) { }\n Column { Text(count) } }",
+            "app Watcher { state count: Int32 = 0\n Column { Image(url: \"https://example.com/a.png\", description: \"a\").sharedElement(id: \"hero\")\n Text(count) } }",
         );
         let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
-            .expect_err("background task declaration is outside the portable subset")
+            .expect_err("shared-element transition is outside the portable subset")
             .to_string();
         assert!(
-            portable_error.contains("background task"),
-            "expected the background task declaration blocker, got: {portable_error}"
+            portable_error.contains("shared-element"),
+            "expected the shared-element blocker, got: {portable_error}"
         );
         compiler
             .pending_portable
@@ -921,10 +921,10 @@ mod portable_watcher_tests {
     #[test]
     fn initial_unsupported_source_installs_no_baseline() {
         let unsupported = compilation(
-            "app Watcher { state count: Int32 = 0\n background task Sync(identifier: \"dev.example.sync\", everyMinutes: 60) { }\n Column { Text(count) } }",
+            "app Watcher { state count: Int32 = 0\n Column { Image(url: \"https://example.com/a.png\", description: \"a\").sharedElement(id: \"hero\")\n Text(count) } }",
         );
         let portable_error = nexa_compiler::lower_portable_with_declarations(&unsupported.module)
-            .expect_err("background task declaration is outside the portable subset")
+            .expect_err("shared-element transition is outside the portable subset")
             .to_string();
         let server = nexa_dev_server::DevServer::bind([TARGET]).expect("bind");
         let mut compiler = DevProjectCompiler::default();

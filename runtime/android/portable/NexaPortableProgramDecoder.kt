@@ -1657,7 +1657,7 @@ private fun buildRenderTree(
                 node, constants, slotById, bindingById, valuesByState,
                 rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings,
                 resourceDescriptors, minimumRuntimeAbi, rowIndexed,
-                node.childSlots.map { slot -> slot.map { built.getValue(it) } },
+                node.childSlots.map { slot -> slot.map { child -> build(child, depth + 1, rowIndexed) } },
             )
             8 -> {
                 val split = splitStyleArgument(node, constants)
@@ -1921,6 +1921,59 @@ private fun buildRenderTree(
                             presentation.leadingToolbarItems = buildSlot(node.childSlots[1])
                             presentation.trailingToolbarItems = buildSlot(node.childSlots[2])
                         }
+                        NexaPortableNode.StackNode(node.id, emptyList(), split.style)
+                    }
+                    tags.firstOrNull() == 30L -> {
+                        require(
+                            minimumRuntimeAbi >= 12u &&
+                                values.size == 2 &&
+                                node.functions.isEmpty() &&
+                                node.childSlots.size == 1 &&
+                                node.childSlots[0].isNotEmpty(),
+                        ) {
+                            "ComponentRef wrapper requires [30, token] and one child slot"
+                        }
+                        val token = when (val tokenVal = values[1]) {
+                            is NxbTypedValue.I64Value -> tokenVal.value
+                            is NxbTypedValue.ConstantRef -> (constants.getOrNull(tokenVal.index.toInt()) as? NxbConstant.I64Value)?.value
+                                ?: throw IllegalArgumentException("ComponentRef token constant must be I64")
+                            else -> throw IllegalArgumentException("ComponentRef token must be I64")
+                        }
+                        val slotChildren = buildSlot(node.childSlots[0])
+                        val child = if (slotChildren.size == 1) {
+                            slotChildren[0]
+                        } else {
+                            NexaPortableNode.StackNode(node.id, slotChildren)
+                        }
+                        NexaPortableNode.ComponentRefNode(node.id, token, child)
+                    }
+                    tags.firstOrNull() == 31L -> {
+                        require(
+                            minimumRuntimeAbi >= 12u &&
+                                values.size == 4 &&
+                                node.childSlots.isEmpty() &&
+                                node.functions.size == 1,
+                        ) {
+                            "background task marker requires [31, identifier, intervalMinutes, name] and one function"
+                        }
+                        val idIndex = (values[1] as? NxbTypedValue.ConstantRef)?.index?.toInt()
+                            ?: throw IllegalArgumentException("background task identifier must be constant")
+                        val identifier = (constants.getOrNull(idIndex) as? NxbConstant.Utf8Value)?.value
+                            ?: throw IllegalArgumentException("background task identifier must be String")
+                        val intervalMinutes = (values[2] as? NxbTypedValue.I64Value)?.value
+                            ?: throw IllegalArgumentException("background task interval must be I64")
+                        val nameIndex = (values[3] as? NxbTypedValue.ConstantRef)?.index?.toInt()
+                            ?: throw IllegalArgumentException("background task name must be constant")
+                        val taskName = (constants.getOrNull(nameIndex) as? NxbConstant.Utf8Value)?.value
+                            ?: throw IllegalArgumentException("background task name must be String")
+                        presentation.backgroundTasks.add(
+                            NexaPortableBackgroundTask(
+                                name = taskName,
+                                identifier = identifier,
+                                intervalMinutes = intervalMinutes,
+                                functionId = node.functions[0],
+                            ),
+                        )
                         NexaPortableNode.StackNode(node.id, emptyList(), split.style)
                     }
                     values.isEmpty() -> {
@@ -2589,6 +2642,7 @@ private fun validateNavigationDestinations(node: NexaPortableNode, screenIds: Se
             validateNavigationDestinations(node.rowTemplate, screenIds)
         }
         is NexaPortableNode.BranchNode -> validateNavigationDestinations(node.child, screenIds)
+        is NexaPortableNode.ComponentRefNode -> validateNavigationDestinations(node.child, screenIds)
         is NexaPortableNode.ImageNode -> node.placeholder?.let { validateNavigationDestinations(it, screenIds) } ?: Unit
         is NexaPortableNode.TextNode, is NexaPortableNode.ButtonNode -> Unit
     }

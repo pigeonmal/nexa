@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(BackgroundTasks)
+import BackgroundTasks
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -300,6 +303,22 @@ struct NexaPortableNodeHost: View {
                     horizontal: horizontal,
                     rowCollectionSource: rowCollectionSource
                 )
+            }
+        case let .componentRef(mountedInstance, token, child):
+            NexaPortableNodeHost(
+                node: child,
+                bindings: bindings,
+                dispatch: dispatch,
+                rowIndex: rowIndex,
+                sectionIndex: sectionIndex,
+                rowContext: rowContext,
+                rowCollectionSource: rowCollectionSource
+            )
+            .onAppear {
+                NexaPortableComponentRefRegistry.shared.attach(token: token, mountedInstance: mountedInstance)
+            }
+            .onDisappear {
+                NexaPortableComponentRefRegistry.shared.detach(token: token, mountedInstance: mountedInstance)
             }
         case let .virtualizedSections(_, sections, collection, headerTemplates, rowTemplate):
             // Re-render on collection state changes via the sections
@@ -1299,6 +1318,12 @@ struct NexaPortableAppHost: View {
                 if let screen = screensByID[screenID] { screenView(screen) }
             }
         }
+        .onAppear {
+            NexaPortableBackgroundTaskScheduler.shared.registerAndSchedule(
+                tasks: program.backgroundTasks,
+                dispatch: { functionID in dispatch(functionID, program.initialScreen, 0) }
+            )
+        }
     }
 
     @ViewBuilder
@@ -1544,6 +1569,73 @@ private struct NexaRouteAppearance: ViewModifier {
             guard let action, appeared != action else { return }
             appeared = action
             dispatch(action)
+        }
+    }
+}
+
+/// Per-instance handle registry mapping `ComponentRef` tokens to mounted
+/// component instance IDs in the portable host.
+final class NexaPortableComponentRefRegistry: @unchecked Sendable {
+    static let shared = NexaPortableComponentRefRegistry()
+    private let lock = NSLock()
+    private var instancesByToken: [Int64: UInt64] = [:]
+
+    func attach(token: Int64, mountedInstance: UInt64) {
+        lock.lock()
+        instancesByToken[token] = mountedInstance
+        lock.unlock()
+    }
+
+    func detach(token: Int64, mountedInstance: UInt64) {
+        lock.lock()
+        if instancesByToken[token] == mountedInstance {
+            instancesByToken.removeValue(forKey: token)
+        }
+        lock.unlock()
+    }
+
+    func mountedInstance(for token: Int64) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return instancesByToken[token]
+    }
+}
+
+/// Registers and schedules manifest-declared portable background tasks
+/// with `BGTaskScheduler` on iOS when `BackgroundTasks` is available.
+final class NexaPortableBackgroundTaskScheduler: @unchecked Sendable {
+    static let shared = NexaPortableBackgroundTaskScheduler()
+    private let lock = NSLock()
+    private var registeredIdentifiers: Set<String> = []
+    private var handlers: [String: () -> Void] = [:]
+
+    func registerAndSchedule(
+        tasks: [NexaPortableBackgroundTask],
+        dispatch: @escaping (UInt32) -> Void
+    ) {
+        guard !tasks.isEmpty else { return }
+        for task in tasks {
+            lock.lock()
+            handlers[task.identifier] = { dispatch(task.functionID) }
+            let alreadyRegistered = registeredIdentifiers.contains(task.identifier)
+            if !alreadyRegistered {
+                registeredIdentifiers.insert(task.identifier)
+            }
+            lock.unlock()
+            #if canImport(BackgroundTasks) && os(iOS)
+            if !alreadyRegistered {
+                BGTaskScheduler.shared.register(forTaskWithIdentifier: task.identifier, using: nil) { bgTask in
+                    self.lock.lock()
+                    let handler = self.handlers[task.identifier]
+                    self.lock.unlock()
+                    handler?()
+                    bgTask.setTaskCompleted(success: true)
+                }
+            }
+            let request = BGAppRefreshTaskRequest(identifier: task.identifier)
+            request.earliestBeginDate = Date(timeIntervalSinceNow: TimeInterval(max(1, task.intervalMinutes) * 60))
+            try? BGTaskScheduler.shared.submit(request)
+            #endif
         }
     }
 }

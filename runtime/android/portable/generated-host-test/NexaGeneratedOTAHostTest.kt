@@ -266,6 +266,7 @@ class NexaGeneratedOTAHostTest {
         is NexaPortableNode.VirtualizedSectionsNode ->
             node.headerTemplates.firstNotNullOfOrNull(::findImageNode) ?: findImageNode(node.rowTemplate)
         is NexaPortableNode.BranchNode -> findImageNode(node.child)
+        is NexaPortableNode.ComponentRefNode -> findImageNode(node.child)
         is NexaPortableNode.TextNode,
         is NexaPortableNode.ButtonNode,
         is NexaPortableNode.NavigateNode -> null

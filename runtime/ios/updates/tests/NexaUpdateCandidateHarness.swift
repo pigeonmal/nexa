@@ -245,11 +245,11 @@ struct NexaUpdateCandidateHarness {
         description: String
     )? {
         switch node {
-        case let .image(_, resourceKey, byteLength, sha256, fill, description):
+        case let .image(_, resourceKey, byteLength, sha256, fill, description, _, _):
             return (resourceKey, byteLength, sha256, fill, description)
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             return children.lazy.compactMap(imageNode(in:)).first
-        case let .branch(_, _, child), let .styled(_, _, child):
+        case let .branch(_, _, child), let .styled(_, _, child), let .componentRef(_, _, child):
             return imageNode(in: child)
         case let .virtualizedCount(_, _, rowTemplate, _):
             return imageNode(in: rowTemplate)

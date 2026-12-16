@@ -309,6 +309,13 @@ internal sealed interface NexaPortableNode {
         val source: NexaPortableValueSource,
         val child: NexaPortableNode,
     ) : NexaPortableNode
+
+    /** ABI 12 per-instance custom component handle wrapper (wire tag 30). */
+    data class ComponentRefNode(
+        override val id: Long,
+        val token: Long,
+        val child: NexaPortableNode,
+    ) : NexaPortableNode
 }
 
 /** One native screen boundary. Hook ids are dispatched by the VM host. */
@@ -319,6 +326,14 @@ internal data class NexaPortableScreen(
     val onAppear: UInt? = null,
     val onDisappear: UInt? = null,
     val presentation: NexaPortableScreenPresentation = NexaPortableScreenPresentation(),
+)
+
+/** ABI 12 manifest-declared background task bound to a verified VM entry function. */
+internal data class NexaPortableBackgroundTask(
+    val name: String,
+    val identifier: String,
+    val intervalMinutes: Long,
+    val functionId: UInt,
 )
 
 /** ABI 12 screen presentation extracted from template markers (Other tags 28/29). */
@@ -340,6 +355,7 @@ internal data class NexaPortableScreenPresentation(
     var customTitleContent: List<NexaPortableNode> = emptyList(),
     var leadingToolbarItems: List<NexaPortableNode> = emptyList(),
     var trailingToolbarItems: List<NexaPortableNode> = emptyList(),
+    val backgroundTasks: MutableList<NexaPortableBackgroundTask> = mutableListOf(),
 )
 
 /** Typed portable app entry point; decoders will construct this from `.nxb`. */
@@ -349,4 +365,7 @@ internal data class NexaPortableAppProgram(
     val onActive: UInt? = null,
     val onInactive: UInt? = null,
     val onBackground: UInt? = null,
-)
+) {
+    val backgroundTasks: List<NexaPortableBackgroundTask>
+        get() = screens.flatMap { it.presentation.backgroundTasks }
+}

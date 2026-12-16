@@ -2173,6 +2173,61 @@ enum NexaPortableProgramDecoder {
                     built[id] = .stack(id: id, children: [])
                     continue
                 }
+                if let first = abi8Tags.first, first == 30 {
+                    guard minimumRuntimeABI >= 12,
+                          values.count == 2,
+                          node.functions.isEmpty,
+                          childSlots.count == 1,
+                          !childSlots[0].isEmpty else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "ComponentRef wrapper requires [30, token] and one child slot"
+                        )
+                    }
+                    let token: Int64
+                    switch values[1] {
+                    case let .i64(value):
+                        token = value
+                    case let .constant(constantID):
+                        guard let constant = constants[safe: Int(constantID)],
+                              case let .i64(value) = constant else {
+                            throw NexaPortableProgramDecodeError.invalidPayload
+                        }
+                        token = value
+                    default:
+                        throw NexaPortableProgramDecodeError.invalidPayload
+                    }
+                    let child: NexaPortableNode = childSlots[0].count == 1
+                        ? childSlots[0][0]
+                        : .stack(id: id, children: childSlots[0])
+                    built[id] = .componentRef(id: id, token: token, child: child)
+                    continue
+                }
+                if let first = abi8Tags.first, first == 31 {
+                    guard minimumRuntimeABI >= 12,
+                          values.count == 4,
+                          node.childSlots.isEmpty,
+                          node.functions.count == 1,
+                          let functionID = node.functions.first,
+                          case .constant(let idConst) = values[1],
+                          case .i64(let intervalMinutes) = values[2],
+                          case .constant(let nameConst) = values[3],
+                          let idVal = constants[safe: Int(idConst)],
+                          let nameVal = constants[safe: Int(nameConst)],
+                          case .string(let identifier) = idVal,
+                          case .string(let taskName) = nameVal else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "background task marker requires [31, identifier, intervalMinutes, name] and one function"
+                        )
+                    }
+                    presentation.backgroundTasks.append(NexaPortableBackgroundTask(
+                        name: taskName,
+                        identifier: identifier,
+                        intervalMinutes: intervalMinutes,
+                        functionID: functionID
+                    ))
+                    built[id] = .stack(id: id, children: [])
+                    continue
+                }
                 if values.count == 2, abi8Tags.contains(10) {
                     guard minimumRuntimeABI >= 8,
                           values.count == 2,

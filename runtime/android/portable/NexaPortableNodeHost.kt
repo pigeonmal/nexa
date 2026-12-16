@@ -224,7 +224,6 @@ internal fun NexaPortableNodeHost(
                             rowIndex = rowIndex,
                             sectionIndex = sectionIndex,
                             rowContext = rowContext,
-                            rowCollectionSource = rowCollectionSource,
                         )
                     }
                 } else {
@@ -298,6 +297,23 @@ internal fun NexaPortableNodeHost(
                     navigate,
                 )
             }
+        }
+        is NexaPortableNode.ComponentRefNode -> {
+            androidx.compose.runtime.DisposableEffect(node.id, node.token) {
+                NexaPortableComponentRefRegistry.attach(node.token, node.id)
+                onDispose {
+                    NexaPortableComponentRefRegistry.detach(node.token, node.id)
+                }
+            }
+            NexaPortableNodeHost(
+                node = node.child,
+                bindings = bindings,
+                dispatch = dispatch,
+                navigate = navigate,
+                rowIndex = rowIndex,
+                sectionIndex = sectionIndex,
+                rowContext = rowContext,
+            )
         }
         is NexaPortableNode.BranchNode -> {
             val stackChildren = (node.child as? NexaPortableNode.StackNode)?.children
@@ -414,6 +430,14 @@ internal fun NexaPortableAppHost(
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestProgram = rememberUpdatedState(program)
     val latestDispatch = rememberUpdatedState(dispatch)
+    val backgroundTasks = program.backgroundTasks
+    LaunchedEffect(backgroundTasks) {
+        if (backgroundTasks.isNotEmpty()) {
+            NexaPortableBackgroundTaskScheduler.register(backgroundTasks) { functionId ->
+                latestDispatch.value(functionId, program.initialScreen.toULong(), 0uL)
+            }
+        }
+    }
     DisposableEffect(lifecycleOwner, program.onActive, program.onInactive, program.onBackground) {
         val observer = LifecycleEventObserver { _, event ->
             val current = latestProgram.value
@@ -546,7 +570,7 @@ internal fun NexaPortableAppHost(
                             androidx.compose.material3.TopAppBar(
                                 title = {
                                     if (presentation.customTitleContent.isNotEmpty()) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                        androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
                                             presentation.customTitleContent.forEach { item ->
                                                 NexaPortableNodeHost(
                                                     node = item,
@@ -569,7 +593,7 @@ internal fun NexaPortableAppHost(
                                     }
                                 },
                                 navigationIcon = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                    androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (presentation.hidesBackButton != true &&
                                             (backTitleText != null || navController.previousBackStackEntry != null)
                                         ) {
@@ -623,7 +647,7 @@ internal fun NexaPortableAppHost(
                                     },
                                     placeholder = { Text(promptText) },
                                     singleLine = true,
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                                 )
                             }
                         }
@@ -1247,4 +1271,49 @@ private fun parsePortableHexColor(hex: String): androidx.compose.ui.graphics.Col
     } catch (_: IllegalArgumentException) {
         null
     }
+}
+
+/**
+ * Per-instance handle registry mapping `ComponentRef` tokens to mounted
+ * component instance IDs in the Android portable host.
+ */
+internal object NexaPortableComponentRefRegistry {
+    private val instancesByToken = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
+    fun attach(token: Long, mountedInstance: Long) {
+        instancesByToken[token] = mountedInstance
+    }
+
+    fun detach(token: Long, mountedInstance: Long) {
+        instancesByToken.remove(token, mountedInstance)
+    }
+
+    fun mountedInstance(token: Long): Long? = instancesByToken[token]
+}
+
+/**
+ * Registry and scheduler bridge for manifest-declared portable background
+ * tasks (`background task X(identifier:, everyMinutes:)`). Generated Android
+ * WorkManager workers invoke [runTask] by identifier.
+ */
+internal object NexaPortableBackgroundTaskScheduler {
+    private val tasksByIdentifier = java.util.concurrent.ConcurrentHashMap<String, Pair<NexaPortableBackgroundTask, (UInt) -> Unit>>()
+    @Volatile
+    var onSchedule: ((List<NexaPortableBackgroundTask>) -> Unit)? = null
+
+    fun register(tasks: List<NexaPortableBackgroundTask>, dispatch: (UInt) -> Unit) {
+        for (task in tasks) {
+            tasksByIdentifier[task.identifier] = task to dispatch
+        }
+        onSchedule?.invoke(tasks)
+    }
+
+    fun runTask(identifier: String): Boolean {
+        val entry = tasksByIdentifier[identifier] ?: return false
+        entry.second(entry.first.functionId)
+        return true
+    }
+
+    fun registeredTasks(): List<NexaPortableBackgroundTask> =
+        tasksByIdentifier.values.map { it.first }
 }

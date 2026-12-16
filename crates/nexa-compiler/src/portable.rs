@@ -2304,6 +2304,49 @@ pub fn lower_portable_with_declarations_and_all_resources(
             nodes,
         });
     }
+    if let Some(root_template) = templates.first_mut() {
+        for task in &module.background_tasks {
+            let fn_name = format!("__portable_background_task_{}", task.name);
+            let task_fn = function_infos
+                .get(&fn_name)
+                .ok_or_else(|| unsupported(&fn_name, "background task", "missing function"))?;
+            let id = NodeId(stable_u64(&format!(
+                "{}::background-task::{}",
+                module.app_name, task.name
+            )));
+            if !node_ids.insert(id) {
+                return Err(unsupported(
+                    &fn_name,
+                    "background task",
+                    "node identity collision",
+                ));
+            }
+            let identifier_const = push_constant(
+                &mut constants,
+                Constant::String(task.identifier.clone()),
+                &fn_name,
+            )?;
+            let name_const = push_constant(
+                &mut constants,
+                Constant::String(task.name.clone()),
+                &fn_name,
+            )?;
+            root_template.roots.push(id);
+            root_template.nodes.push(RenderNode {
+                id,
+                kind: BuiltinNodeKind::Other,
+                arguments: vec![
+                    TypedNodeValue::I64(31),
+                    TypedNodeValue::Constant(identifier_const),
+                    TypedNodeValue::I64(i64::from(task.interval_minutes)),
+                    TypedNodeValue::Constant(name_const),
+                ],
+                child_slots: vec![],
+                bindings: vec![],
+                functions: vec![task_fn.id],
+            });
+        }
+    }
 
     // Wave 1 computed/derived materialization: allocate computed
     // slots, lower synthesized recompute functions (derived +
@@ -2740,7 +2783,7 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     .iter()
                     .any(|arg| matches!(arg, TypedNodeValue::I64(14 | 15))))
                 || (node.kind == BuiltinNodeKind::Other
-                    && matches!(node.arguments.first(), Some(TypedNodeValue::I64(28 | 29))))
+                    && matches!(node.arguments.first(), Some(TypedNodeValue::I64(28..=31))))
                 || (node.kind == BuiltinNodeKind::Image
                     && (!node.child_slots.is_empty()
                         || !matches!(
@@ -3159,7 +3202,6 @@ fn validate_module_scope(module: &Module) -> Result<(), PortableCompileError> {
     // site. Declaring a plugin without calling it portably is therefore
     // accepted, matching app-global programs that never use the plugin.
     for (active, construct) in [
-        (!module.background_tasks.is_empty(), "background tasks"),
         (!module.widgets.is_empty(), "widgets"),
         (module.status_bar.is_some(), "status bar configuration"),
         (module.direction.is_some(), "layout direction configuration"),
@@ -3343,6 +3385,13 @@ fn synthetic_hook_functions(
             "__portable_app_on_background".to_owned(),
             false,
             actions,
+        ));
+    }
+    for task in &module.background_tasks {
+        out.push(hook(
+            format!("__portable_background_task_{}", task.name),
+            false,
+            &task.actions,
         ));
     }
     if let Some(screens) = screens {
@@ -14589,22 +14638,10 @@ fn lower_render_node(
                     "component inlining depth exceeded (32)",
                 ));
             }
-            if component_ref.is_some() {
-                // Reusable `.nx` ref instances remain a precise
-                // blocker: portable custom components are inlined per
-                // call site, so there is no per-instance render surface
-                // to attach a handle token to (unlike plugin adapters
-                // and FastList, which carry trailing token arguments).
-                // Ref-method calls on handles from other creation
-                // forms still lower through component-ref capabilities.
-                return Err(unsupported(
-                    path,
-                    "custom component",
-                    &format!(
-                        "reusable component `{name}` instance with a component handle (`ComponentRef`) has no portable lowering: inlined instances expose no per-instance host surface to attach the handle token"
-                    ),
-                ));
-            }
+            let component_ref_token_arg = component_ref
+                .as_ref()
+                .map(|expr| component_ref_render_token(expr, states, scope, constants, path))
+                .transpose()?;
             let Some(component) = components.iter().find(|c| &c.name == name) else {
                 return Err(unsupported(
                     path,
@@ -14662,8 +14699,18 @@ fn lower_render_node(
             let owner = stable_u32(&format!("{app_name}::owner::component::{name}"));
             let derived_start = extractions.derived_pending.len();
             for state in &component.states {
+                let mut resolved_state = state.clone();
+                let mut initial_ref = &state.initial;
+                while let Expr::Located { expression, .. } = initial_ref {
+                    initial_ref = expression;
+                }
+                if let Expr::Local(param_name, _) | Expr::State(param_name, _) = initial_ref
+                    && let Some(prop_expr) = props.get(param_name)
+                {
+                    resolved_state.initial = prop_expr.clone();
+                }
                 let info = allocate_scoped_state(
-                    state,
+                    &resolved_state,
                     owner,
                     &format!(
                         "{app_name}::component-state::{path}::{name}::{}",
@@ -14776,16 +14823,27 @@ fn lower_render_node(
                 hook_wrappers.push((22, hook_id));
             }
             if hook_wrappers.is_empty() {
-                match ids.as_slice() {
-                    [single] => return Ok(*single),
-                    _ => RenderNode {
+                if let Some(token_arg) = component_ref_token_arg {
+                    RenderNode {
                         id: node_id,
                         kind: BuiltinNodeKind::Other,
-                        arguments: vec![],
+                        arguments: vec![TypedNodeValue::I64(30), token_arg],
                         child_slots: vec![ids],
                         bindings: vec![],
                         functions: vec![],
-                    },
+                    }
+                } else {
+                    match ids.as_slice() {
+                        [single] => return Ok(*single),
+                        _ => RenderNode {
+                            id: node_id,
+                            kind: BuiltinNodeKind::Other,
+                            arguments: vec![],
+                            child_slots: vec![ids],
+                            bindings: vec![],
+                            functions: vec![],
+                        },
+                    }
                 }
             } else {
                 // Wrap from the last hook inward so the first declared
@@ -14793,7 +14851,7 @@ fn lower_render_node(
                 let mut current_ids = ids;
                 let mut root_id = node_id;
                 for (position, (tag, hook_id)) in hook_wrappers.iter().enumerate().rev() {
-                    let wrapper_id = if position == 0 {
+                    let wrapper_id = if position == 0 && component_ref_token_arg.is_none() {
                         node_id
                     } else {
                         NodeId(stable_u64(&format!(
@@ -14818,11 +14876,21 @@ fn lower_render_node(
                     current_ids = vec![wrapper_id];
                     root_id = wrapper_id;
                 }
-                let _ = root_id;
-                // The outermost wrapper id is the ComponentCall node id
-                // already reserved above; return it via the render
-                // result path by pushing nothing else.
-                return Ok(node_id);
+                if let Some(token_arg) = component_ref_token_arg {
+                    RenderNode {
+                        id: node_id,
+                        kind: BuiltinNodeKind::Other,
+                        arguments: vec![TypedNodeValue::I64(30), token_arg],
+                        child_slots: vec![vec![root_id]],
+                        bindings: vec![],
+                        functions: vec![],
+                    }
+                } else {
+                    // The outermost wrapper id is the ComponentCall node id
+                    // already reserved above; return it via the render
+                    // result path by pushing nothing else.
+                    return Ok(node_id);
+                }
             }
         }
         Node::Content => {

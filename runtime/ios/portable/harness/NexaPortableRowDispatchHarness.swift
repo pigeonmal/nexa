@@ -39,16 +39,16 @@ enum NexaPortableRowDispatchHarness {
         switch node {
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             for child in children { result += allNodes(child) }
-        case let .styled(_, _, child):
-            result += allNodes(child)
-        case let .branch(_, _, child):
+        case let .styled(_, _, child), let .branch(_, _, child), let .componentRef(_, _, child):
             result += allNodes(child)
         case let .virtualizedCount(_, _, rowTemplate, _):
             result += allNodes(rowTemplate)
         case let .virtualizedSections(_, _, _, headers, rowTemplate):
             for header in headers { result += allNodes(header) }
             result += allNodes(rowTemplate)
-        case .text, .image, .button, .navigate:
+        case let .image(_, _, _, _, _, _, _, placeholder):
+            if let placeholder { result += allNodes(placeholder) }
+        case .text, .button, .navigate:
             break
         }
         return result

@@ -600,13 +600,13 @@ final class NexaPortableRuntimeSession: ObservableObject {
 
     private static func validateNode(_ node: NexaPortableNode) throws {
         switch node {
-        case .text, .image, .button, .navigate:
+        case .text, .button, .navigate:
             return
+        case let .image(_, _, _, _, _, _, _, placeholder):
+            if let placeholder { try validateNode(placeholder) }
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             for child in children { try validateNode(child) }
-        case let .styled(_, _, child):
-            try validateNode(child)
-        case let .branch(_, _, child):
+        case let .styled(_, _, child), let .branch(_, _, child), let .componentRef(_, _, child):
             try validateNode(child)
         case let .virtualizedCount(_, _, rowTemplate, _):
             try validateNode(rowTemplate)

@@ -167,11 +167,13 @@ enum NexaPortableDevReceiverHarness {
         func visit(_ node: NexaPortableNode) {
             ids.insert(node.id)
             switch node {
-            case .text, .image, .button, .navigate:
+            case .text, .button, .navigate:
                 break
+            case let .image(_, _, _, _, _, _, _, placeholder):
+                if let placeholder { visit(placeholder) }
             case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
                 children.forEach(visit)
-            case let .branch(_, _, child), let .styled(_, _, child):
+            case let .branch(_, _, child), let .styled(_, _, child), let .componentRef(_, _, child):
                 visit(child)
             case let .virtualizedCount(_, _, rowTemplate, _):
                 visit(rowTemplate)

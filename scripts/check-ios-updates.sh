@@ -36,7 +36,7 @@ if xcrun --sdk iphonesimulator swiftc -warnings-as-errors -typecheck \
   echo "OTA declarations were visible without NEXA_ENABLE_OTA_STORE" >&2
   exit 1
 fi
-if ! rg -q "cannot find type 'NexaUpdateStoreConfigV1' in scope" "$scratch/no-ota.out"; then
+if ! grep -Fq "cannot find type 'NexaUpdateStoreConfigV1' in scope" "$scratch/no-ota.out"; then
   cat "$scratch/no-ota.out"
   echo "OTA-disabled probe failed for an unexpected reason" >&2
   exit 1

@@ -394,14 +394,16 @@ struct NexaOTALiveHandoffHarness {
             return [destination]
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             return children.flatMap(navigateNodes(in:))
-        case let .branch(_, _, child), let .styled(_, _, child):
+        case let .branch(_, _, child), let .styled(_, _, child), let .componentRef(_, _, child):
             return navigateNodes(in: child)
         case let .virtualizedCount(_, _, rowTemplate, _):
             return navigateNodes(in: rowTemplate)
         case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
             return headerTemplates.flatMap(navigateNodes(in:))
                 + navigateNodes(in: rowTemplate)
-        case .text, .button, .image:
+        case let .image(_, _, _, _, _, _, _, placeholder):
+            return placeholder.map(navigateNodes(in:)) ?? []
+        case .text, .button:
             return []
         }
     }
@@ -410,11 +412,11 @@ struct NexaOTALiveHandoffHarness {
         resourceKey: String, byteLength: UInt64, sha256: Data
     )? {
         switch node {
-        case let .image(_, resourceKey, byteLength, sha256, _, _):
+        case let .image(_, resourceKey, byteLength, sha256, _, _, _, _):
             return (resourceKey, byteLength, sha256)
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             return children.lazy.compactMap(imageNode(in:)).first
-        case let .branch(_, _, child), let .styled(_, _, child):
+        case let .branch(_, _, child), let .styled(_, _, child), let .componentRef(_, _, child):
             return imageNode(in: child)
         case let .virtualizedCount(_, _, rowTemplate, _):
             return imageNode(in: rowTemplate)

@@ -240,6 +240,8 @@ indirect enum NexaPortableNode: Identifiable {
     /// ABI 7 styled node: the trailing style-constant argument of `child`
     /// (same node id), applied by the host in canonical order.
     case styled(id: UInt64, style: NexaPortableStyleSpec, child: NexaPortableNode)
+    /// ABI 12 per-instance custom component handle wrapper (wire tag 30).
+    case componentRef(id: UInt64, token: Int64, child: NexaPortableNode)
 
     var id: UInt64 {
         switch self {
@@ -248,7 +250,8 @@ indirect enum NexaPortableNode: Identifiable {
              let .button(id, _, _), let .stack(id, _), let .branch(id, _, _),
              let .navigate(id, _, _), let .virtualizedCount(id, _, _, _),
              let .virtualizedSections(id, _, _, _, _),
-             let .styled(id, _, _): id
+             let .styled(id, _, _),
+             let .componentRef(id, _, _): id
         }
     }
 }
@@ -299,6 +302,13 @@ struct NexaPortableScreen: Identifiable {
     var presentation = NexaPortableScreenPresentation()
 }
 
+struct NexaPortableBackgroundTask: Equatable, Sendable {
+    let name: String
+    let identifier: String
+    let intervalMinutes: Int64
+    let functionID: UInt32
+}
+
 /// ABI 12 screen presentation configuration extracted from template
 /// marker nodes (Other tags 28 status bar / 29 navigation title).
 struct NexaPortableScreenPresentation {
@@ -322,11 +332,16 @@ struct NexaPortableScreenPresentation {
     var customTitleContent: [NexaPortableNode] = []
     var leadingToolbarItems: [NexaPortableNode] = []
     var trailingToolbarItems: [NexaPortableNode] = []
+    var backgroundTasks: [NexaPortableBackgroundTask] = []
 }
 
 struct NexaPortableAppProgram {
     let initialScreen: UInt64
     let screens: [NexaPortableScreen]
+
+    var backgroundTasks: [NexaPortableBackgroundTask] {
+        screens.flatMap(\.presentation.backgroundTasks)
+    }
 }
 
 /// Substitutes placeholders in `template` with `arguments` in order:

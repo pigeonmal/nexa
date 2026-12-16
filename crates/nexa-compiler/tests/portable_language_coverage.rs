@@ -1536,20 +1536,92 @@ app SearchableNav {
 }
 
 #[test]
+fn component_ref_on_custom_component_preserves_instance_wrapper() {
+    let source = r#"
+component Stepper(startingQuantity: Int32) {
+    state q: Int32 = startingQuantity
+    fn add(amount: Int32) -> Int32 {
+        q = q + amount
+        return q
+    }
+    Text("q")
+}
+app ProbeComponentRef {
+    let r = ComponentRef<Stepper>()
+    Column {
+        Stepper(startingQuantity: 1, ref: r)
+    }
+}
+"#;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("ComponentRef on custom component must lower");
+    let roundtrip = decode(&program);
+    VerifiedProgram::verify_with_host(roundtrip.clone(), VmLimits::default(), &NoCapabilities)
+        .expect("verify ComponentRef instance wrapper");
+    assert_eq!(roundtrip.manifest.minimum_runtime_abi, 12);
+    let ref_wrapper = roundtrip.templates[0]
+        .nodes
+        .iter()
+        .find(|node| {
+            node.kind == nexa_program::BuiltinNodeKind::Other
+                && matches!(
+                    node.arguments.first(),
+                    Some(nexa_program::TypedNodeValue::I64(30))
+                )
+        })
+        .expect("tag 30 ComponentRef wrapper node");
+    assert_eq!(ref_wrapper.arguments.len(), 2);
+    assert_eq!(ref_wrapper.child_slots.len(), 1);
+    assert!(!ref_wrapper.child_slots[0].is_empty());
+}
+
+#[test]
+fn background_task_declarations_lower_and_execute_entry_function() {
+    let source = r#"
+app BackgroundSyncDemo {
+    background task Sync(identifier: "dev.example.sync", everyMinutes: 60) {
+        let x = 1 + 2
+    }
+    Text("x")
+}
+"#;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("background task declaration must lower");
+    let roundtrip = decode(&program);
+    let vm =
+        VerifiedProgram::verify_with_host(roundtrip.clone(), VmLimits::default(), &NoCapabilities)
+            .expect("verify background task");
+    assert_eq!(roundtrip.manifest.minimum_runtime_abi, 12);
+    let bg_marker = roundtrip.templates[0]
+        .nodes
+        .iter()
+        .find(|node| {
+            node.kind == nexa_program::BuiltinNodeKind::Other
+                && matches!(
+                    node.arguments.first(),
+                    Some(nexa_program::TypedNodeValue::I64(31))
+                )
+        })
+        .expect("tag 31 background task marker");
+    assert_eq!(bg_marker.arguments.len(), 4);
+    assert_eq!(
+        bg_marker.arguments[2],
+        nexa_program::TypedNodeValue::I64(60)
+    );
+    assert_eq!(bg_marker.functions.len(), 1);
+
+    let mut state = VerifiedProgram::initial_state(&roundtrip);
+    vm.execute(bg_marker.functions[0], &[], &mut state, &mut NoCapabilities)
+        .expect("background task entry executes");
+}
+
+#[test]
 fn known_gaps_fail_closed_with_precise_diagnostics() {
     // Each row: AOT (semantic) accepts the source, portable lowering
-    // rejects it with the named construct. Closing a gap = delete the
-    // row and cover it with execution assertions above.
-    let cases: &[(&str, &str)] = &[
-        // OS-scheduled background tasks are host-registered declarations.
-        ("background task declaration", "background tasks"),
-        // ComponentRef needs a per-instance host surface.
-        ("component ref instance", "custom component"),
-    ];
-    let sources: &[&str] = &[
-        "app ProbeGap { background task Sync(identifier: \"dev.example.sync\", everyMinutes: 60) { }\n Text(\"x\") }",
-        "component Stepper(startingQuantity: Int32) { state q: Int32 = startingQuantity\n fn add(amount: Int32) -> Int32 { q = q + amount\n return q }\n Text(\"q\") }\napp ProbeGap { let r = ComponentRef<Stepper>()\n Column { Stepper(startingQuantity: 1, ref: r) } }",
-    ];
+    // rejects it with the named construct. Wave 3 closed all remaining
+    // gaps, so `cases` is now empty (0 rows).
+    let cases: &[(&str, &str)] = &[];
+    let sources: &[&str] = &[];
     assert_eq!(cases.len(), sources.len());
     for ((name, construct), source) in cases.iter().zip(sources.iter()) {
         assert_aot_accepts(source);

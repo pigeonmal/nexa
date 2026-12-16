@@ -89,14 +89,15 @@ expressions plus `derived` values materialize into hidden state slots
 recomputed by synthesized functions at every mutating exit (extension
 kind 9 lets the FFI delta path re-run them).
 
-Still outside the portable subset, each failing closed with a precise
-`UnsupportedPortableConstruct` diagnostic (tracked as rows in the
-coverage suite): remote/local-file images and placeholder options,
-OS-scheduled background task declarations, and `ComponentRef` on
-inlined custom components (inlined instances expose no per-instance
-host surface for the handle). Searchable navigation titles and custom
-toolbar content also stay blocked pending a two-way state-write and
-toolbar host surface.
+Wave 3 closes the final remaining portable gaps (0 remaining `known_gaps`
+rows in `crates/nexa-compiler/tests/portable_language_coverage.rs`):
+remote (`https:`) and local-file (`file:`) `Image` sources with optional
+`placeholder` child slots, `searchable` navigation titles (two-way state
+write-back via synthesized setter functions) and custom principal/toolbar
+slots on tag 29, per-instance `ComponentRef` wrapper nodes on custom
+`.nx` components (Other tag 30), and manifest-declared `background task`
+entries (Other tag 31) wired to iOS `BGTaskScheduler` and Android
+`NexaPortableBackgroundTaskScheduler`.
 
 ## Step 2 verification (2026-12-15)
 
