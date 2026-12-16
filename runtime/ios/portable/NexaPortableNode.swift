@@ -222,7 +222,7 @@ indirect enum NexaPortableNode: Identifiable {
     /// renders its child (hosts dispatch the hook at transitions).
     case branch(id: UInt64, source: NexaPortableValueSource, child: NexaPortableNode)
     case navigate(id: UInt64, title: NexaPortableText, destination: UInt64)
-    case virtualizedCount(id: UInt64, count: NexaPortableCount, rowTemplate: NexaPortableNode)
+    case virtualizedCount(id: UInt64, count: NexaPortableCount, rowTemplate: NexaPortableNode, horizontal: Bool)
     /// ABI 8 sectioned FastList (wire tag 13): `sections` is the outer
     /// list length extraction, `collection` walks to the list-of-lists
     /// value for per-section row counts, header templates render once
@@ -244,7 +244,7 @@ indirect enum NexaPortableNode: Identifiable {
         case let .text(id, _), let .column(id, _, _), let .row(id, _, _),
              let .image(id, _, _, _, _, _),
              let .button(id, _, _), let .stack(id, _), let .branch(id, _, _),
-             let .navigate(id, _, _), let .virtualizedCount(id, _, _),
+             let .navigate(id, _, _), let .virtualizedCount(id, _, _, _),
              let .virtualizedSections(id, _, _, _, _),
              let .styled(id, _, _): id
         }
@@ -294,6 +294,26 @@ struct NexaPortableScreen: Identifiable {
     let content: NexaPortableNode
     let onAppear: UInt32?
     let onDisappear: UInt32?
+    var presentation = NexaPortableScreenPresentation()
+}
+
+/// ABI 12 screen presentation configuration extracted from template
+/// marker nodes (Other tags 28 status bar / 29 navigation title).
+struct NexaPortableScreenPresentation: Equatable {
+    // Status bar (tag 28): style code, hidden flag, static hex colors.
+    var statusBarStyle: Int?
+    var statusBarHidden: Bool?
+    var statusBarBackground: String?
+    var statusBarNavigationBackground: String?
+    // Navigation title (tag 29, mask-gated fields).
+    var navigationTitle: NexaPortableText?
+    var navigationSubtitle: NexaPortableText?
+    var navigationBackTitle: NexaPortableText?
+    var hidesBackButton: Bool?
+    var navigationBackground: NexaPortableText?
+    var navigationTint: NexaPortableText?
+    var titleDisplayLarge: Bool?
+    var titleLeadingAligned: Bool?
 }
 
 struct NexaPortableAppProgram {

@@ -251,7 +251,7 @@ struct NexaUpdateCandidateHarness {
             return children.lazy.compactMap(imageNode(in:)).first
         case let .branch(_, _, child), let .styled(_, _, child):
             return imageNode(in: child)
-        case let .virtualizedCount(_, _, rowTemplate):
+        case let .virtualizedCount(_, _, rowTemplate, _):
             return imageNode(in: rowTemplate)
         case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
             return (headerTemplates + [rowTemplate]).lazy.compactMap(imageNode(in:)).first

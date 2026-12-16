@@ -147,12 +147,16 @@ internal fun decodeNexaPortableProgram(
         // other template's built tree verbatim.
         val templateInitialBindings = mutableListOf<NexaPortableUpdate>()
         val templateStateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
+        val presentation = NexaPortableScreenPresentation()
         val screen = NexaPortableScreen(
                 onAppear = template.appearHook(),
             id = template.id.toLong(),
             title = manifest.appIdentity,
+            presentation = presentation,
             content = buildRenderTree(
                 template = template,
+                minimumRuntimeAbi = manifest.minimumRuntimeAbi,
+                presentation = presentation,
                 constants = constants,
                 slotById = slotById,
                 bindingById = bindingById,
@@ -1586,6 +1590,8 @@ private fun splitStyleArgument(
 
 private fun buildRenderTree(
     template: NxbTemplate,
+    minimumRuntimeAbi: UInt,
+    presentation: NexaPortableScreenPresentation = NexaPortableScreenPresentation(),
     constants: List<NxbConstant>,
     slotById: Map<UInt, NxbStateSlot>,
     bindingById: Map<UInt, NxbBinding>,
@@ -1699,7 +1705,10 @@ private fun buildRenderTree(
                             rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
                         ),
                     )
-                } else if (abi8Tag == 12L) {
+                } else if (abi8Tag == 12L || abi8Tag == 14L) {
+                    require(abi8Tag != 14L || minimumRuntimeAbi >= 12u) {
+                        "horizontal FastList requires ABI 12"
+                    }
                     require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
                         "FastList requires one row-template root"
                     }
@@ -1749,14 +1758,21 @@ private fun buildRenderTree(
                                 NexaPortableValueSource.ExtractionValue(countSource.copy(path = collection.path)),
                             ),
                         ),
+                        horizontal = abi8Tag == 14L,
                     )
                 } else {
                     require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
                         "FastList requires one row-template root"
                     }
+                    // ABI 12: trailing I64(15) marks the horizontal
+                    // count plan; strip it before count decoding.
+                    val horizontalCount = abi8Tag == 15L && split.values.size == 2
+                    require(!horizontalCount || minimumRuntimeAbi >= 12u) {
+                        "horizontal FastList requires ABI 12"
+                    }
                     val count = decodeListCount(
                         node = node,
-                        arguments = split.values,
+                        arguments = if (horizontalCount) split.values.dropLast(1) else split.values,
                         constants = constants,
                         slotById = slotById,
                         bindingById = bindingById,
@@ -1775,6 +1791,7 @@ private fun buildRenderTree(
                             split, node, constants, slotById, bindingById, valuesByState,
                             rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
                         ),
+                        horizontal = horizontalCount,
                     )
                 }
             }
@@ -1828,6 +1845,59 @@ private fun buildRenderTree(
                     slot.map { child -> build(child, depth + 1, rowIndexed) }
                 val tags = values.filterIsInstance<NxbTypedValue.I64Value>().map { it.value }
                 when {
+                    tags.firstOrNull() == 28L -> {
+                        require(minimumRuntimeAbi >= 12u && values.size == 5 && node.functions.isEmpty()) {
+                            "status bar marker requires [28, style, hidden, background, navigation background]"
+                        }
+                        val style = (values[1] as? NxbTypedValue.I64Value)?.value
+                            ?: throw IllegalArgumentException("status bar style must be I64")
+                        val hidden = (values[2] as? NxbTypedValue.BoolValue)?.value
+                            ?: throw IllegalArgumentException("status bar hidden must be Bool")
+                        fun colorText(value: NxbTypedValue): String? {
+                            val index = (value as? NxbTypedValue.ConstantRef)?.index
+                                ?: throw IllegalArgumentException("status bar colors must be constants")
+                            val text = portableValueText(constants[index.toInt()].toPortableValue(), true)
+                            return text.ifEmpty { null }
+                        }
+                        presentation.statusBarStyle = style.toInt()
+                        presentation.statusBarHidden = hidden
+                        presentation.statusBarBackground = colorText(values[3])
+                        NexaPortableNode.StackNode(node.id, emptyList(), split.style)
+                    }
+                    tags.firstOrNull() == 29L -> {
+                        require(minimumRuntimeAbi >= 12u && values.size == 10 && node.functions.isEmpty()) {
+                            "navigation title marker requires [29, mask, fields...]"
+                        }
+                        val mask = (values[1] as? NxbTypedValue.I64Value)?.value
+                            ?: throw IllegalArgumentException("navigation title mask must be I64")
+                        val hidesBack = (values[5] as? NxbTypedValue.BoolValue)?.value
+                            ?: throw IllegalArgumentException("hide back button must be Bool")
+                        val mode = (values[8] as? NxbTypedValue.I64Value)?.value ?: 0L
+                        val alignment = (values[9] as? NxbTypedValue.I64Value)?.value ?: 0L
+                        fun textValue(value: NxbTypedValue): NexaPortableText = decodeTextValue(
+                            node = node,
+                            value = value,
+                            constants = constants,
+                            slotById = slotById,
+                            bindingById = bindingById,
+                            valuesByState = valuesByState,
+                            rowZeroValuesByState = rowZeroValuesByState,
+                            stateIdsWithEntries = stateIdsWithEntries,
+                            initialBindings = initialBindings,
+                            stateBindings = stateBindings,
+                            stringOnly = true,
+                            rowIndexed = rowIndexed,
+                        )
+                        if (mask and 1L != 0L) presentation.navigationTitle = textValue(values[2])
+                        if (mask and 2L != 0L) presentation.navigationSubtitle = textValue(values[3])
+                        if (mask and 8L != 0L) presentation.navigationBackTitle = textValue(values[4])
+                        if (mask and 32L != 0L) presentation.hidesBackButton = hidesBack
+                        if (mask and 64L != 0L) presentation.navigationBackground = textValue(values[6])
+                        if (mask and 128L != 0L) presentation.navigationTint = textValue(values[7])
+                        if (mask and 256L != 0L) presentation.titleDisplayLarge = mode == 1L
+                        if (mask and 512L != 0L) presentation.titleLeadingAligned = alignment == 1L
+                        NexaPortableNode.StackNode(node.id, emptyList(), split.style)
+                    }
                     values.isEmpty() -> {
                         require(node.childSlots.size == 1) { "Other wrapper requires one child slot" }
                         NexaPortableNode.StackNode(
@@ -3209,12 +3279,16 @@ internal fun decodeNexaPortableProgramIncremental(
             require(template.roots.isNotEmpty()) { "portable template has no roots" }
             val templateInitialBindings = mutableListOf<NexaPortableUpdate>()
             val templateStateBindings = linkedMapOf<UInt, MutableList<NexaBindingKey>>()
+            val presentation = NexaPortableScreenPresentation()
             val screen = NexaPortableScreen(
                 onAppear = template.appearHook(),
                 id = template.id.toLong(),
                 title = manifest.appIdentity,
+                presentation = presentation,
                 content = buildRenderTree(
                     template = template,
+                    minimumRuntimeAbi = manifest.minimumRuntimeAbi,
+                    presentation = presentation,
                     constants = constants,
                     slotById = slotById,
                     bindingById = bindingById,

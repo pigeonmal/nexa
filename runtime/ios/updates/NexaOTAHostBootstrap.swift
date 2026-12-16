@@ -118,7 +118,7 @@ enum NexaLiveNavigationMapping {
             return children.flatMap(navigateDestinations(in:))
         case let .branch(_, _, child), let .styled(_, _, child):
             return navigateDestinations(in: child)
-        case let .virtualizedCount(_, _, rowTemplate):
+        case let .virtualizedCount(_, _, rowTemplate, _):
             return navigateDestinations(in: rowTemplate)
         case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
             return headerTemplates.flatMap(navigateDestinations(in:))

@@ -278,6 +278,7 @@ internal sealed interface NexaPortableNode {
         val count: NexaPortableListCount,
         val rowTemplate: NexaPortableNode,
         val style: NexaPortableStyleSpec? = null,
+        val horizontal: Boolean = false,
     ) : NexaPortableNode
 
     /** ABI 8 sectioned FastList (wire tag 13): [count] is the outer
@@ -315,6 +316,22 @@ internal data class NexaPortableScreen(
     val content: NexaPortableNode,
     val onAppear: UInt? = null,
     val onDisappear: UInt? = null,
+    val presentation: NexaPortableScreenPresentation = NexaPortableScreenPresentation(),
+)
+
+/** ABI 12 screen presentation extracted from template markers (Other tags 28/29). */
+internal data class NexaPortableScreenPresentation(
+    var statusBarStyle: Int? = null,
+    var statusBarHidden: Boolean? = null,
+    var statusBarBackground: String? = null,
+    var navigationTitle: NexaPortableText? = null,
+    var navigationSubtitle: NexaPortableText? = null,
+    var navigationBackTitle: NexaPortableText? = null,
+    var hidesBackButton: Boolean? = null,
+    var navigationBackground: NexaPortableText? = null,
+    var navigationTint: NexaPortableText? = null,
+    var titleDisplayLarge: Boolean? = null,
+    var titleLeadingAligned: Boolean? = null,
 )
 
 /** Typed portable app entry point; decoders will construct this from `.nxb`. */

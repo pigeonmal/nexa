@@ -1344,6 +1344,94 @@ app TimeDemo {
 }
 
 #[test]
+fn horizontal_fastlists_lower_with_axis_tags() {
+    // ABI 12 tags: 14 = items-horizontal, 15 = count-horizontal.
+    let count_source = r##"
+app HorizontalCountDemo {
+    state taps: Int32 = 0
+    Column {
+        FastList(count: 3, axis: Horizontal) {
+            index in
+            Button("b") { taps += 1 }
+        }
+    }
+}
+"##;
+    assert_aot_accepts(count_source);
+    let program = compile_portable(count_source).expect("horizontal count FastList lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 12);
+    let node = program.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.kind == nexa_program::BuiltinNodeKind::FastList)
+        .expect("FastList node emitted");
+    assert!(
+        node.arguments
+            .iter()
+            .any(|arg| matches!(arg, nexa_program::TypedNodeValue::I64(15))),
+        "count-horizontal tag 15 present: {:?}",
+        node.arguments
+    );
+    decode(&program);
+
+    let items_source = r##"
+app HorizontalItemsDemo {
+    state names: Array<String> = ["a", "b"]
+    FastList(names, axis: Horizontal) {
+        item, index in
+        Text(item)
+    }
+}
+"##;
+    assert_aot_accepts(items_source);
+    let program = compile_portable(items_source).expect("horizontal items FastList lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 12);
+    let node = program.templates[0]
+        .nodes
+        .iter()
+        .find(|node| node.kind == nexa_program::BuiltinNodeKind::FastList)
+        .expect("FastList node emitted");
+    assert!(
+        node.arguments
+            .iter()
+            .any(|arg| matches!(arg, nexa_program::TypedNodeValue::I64(14))),
+        "items-horizontal tag 14 present: {:?}",
+        node.arguments
+    );
+    decode(&program);
+}
+
+#[test]
+fn screen_presentation_markers_lower() {
+    let source = r##"
+screen Home {
+    StatusBar(style: Light)
+    NavigationTitle("Home", mode: Large)
+    Text("h")
+}
+app PresentationDemo {
+    NavigationStack(root: Home)
+}
+"##;
+    assert_aot_accepts(source);
+    let program = compile_portable(source).expect("screen presentation lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 12);
+    decode(&program);
+    let tags: Vec<i64> = program
+        .templates
+        .iter()
+        .flat_map(|template| template.nodes.iter())
+        .flat_map(|node| node.arguments.iter())
+        .filter_map(|argument| match argument {
+            nexa_program::TypedNodeValue::I64(value) => Some(*value),
+            _ => None,
+        })
+        .collect();
+    assert!(tags.contains(&28), "status bar marker tag: {tags:?}");
+    assert!(tags.contains(&29), "navigation title marker tag: {tags:?}");
+}
+
+#[test]
 fn known_gaps_fail_closed_with_precise_diagnostics() {
     // Each row: AOT (semantic) accepts the source, portable lowering
     // rejects it with the named construct. Closing a gap = delete the
@@ -1353,26 +1441,15 @@ fn known_gaps_fail_closed_with_precise_diagnostics() {
         ("background task declaration", "background tasks"),
         // ComponentRef needs a per-instance host surface.
         ("component ref instance", "custom component"),
-        // Horizontal FastList axis is not in the render ABI.
-        ("horizontal FastList", "FastList options"),
         // Remote/local images and placeholder options are not packaged assets.
         ("remote image", "Image source"),
         ("placeholder image", "Image source"),
-        // Screen presentation config is not in the render ABI.
-        ("status bar component", "screen presentation configuration"),
-        (
-            "navigation title component",
-            "screen presentation configuration",
-        ),
     ];
     let sources: &[&str] = &[
         "app ProbeGap { background task Sync(identifier: \"dev.example.sync\", everyMinutes: 60) { }\n Text(\"x\") }",
         "component Stepper(startingQuantity: Int32) { state q: Int32 = startingQuantity\n fn add(amount: Int32) -> Int32 { q = q + amount\n return q }\n Text(\"q\") }\napp ProbeGap { let r = ComponentRef<Stepper>()\n Column { Stepper(startingQuantity: 1, ref: r) } }",
-        "app ProbeGap { FastList(count: 3, axis: Horizontal) { idx in Text(\"r\") } }",
         "app ProbeGap { Image(url: \"https://example.com/a.png\", description: \"a\") }",
         "app ProbeGap { Image(url: \"https://example.com/a.png\", description: \"a\", placeholder: \"x.png\") }",
-        "screen Home { StatusBar(style: Light)\n Text(\"h\") }\napp ProbeGap { NavigationStack(root: Home) }",
-        "screen Home { NavigationTitle(\"Home\")\n Text(\"h\") }\napp ProbeGap { NavigationStack(root: Home) }",
     ];
     assert_eq!(cases.len(), sources.len());
     for ((name, construct), source) in cases.iter().zip(sources.iter()) {

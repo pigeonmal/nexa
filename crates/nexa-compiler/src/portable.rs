@@ -1921,6 +1921,211 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     &mut used_binding_ids,
                 )?);
             }
+            // ABI 12 screen presentation markers (Other tags 28/29):
+            // hosts extract them from the template into per-screen
+            // presentation state and render the marker as nothing.
+            let screen_scope = RenderScope {
+                locals: screen_states.get(&screen.name).cloned().unwrap_or_default(),
+                screen_name: Some(screen.name.clone()),
+                navigation: navigation.clone(),
+                ..RenderScope::default()
+            };
+            if let Some(status_bar) = &screen.status_bar {
+                let marker_path = format!("screen `{}` status bar", screen.name);
+                let id = NodeId(stable_u64(&format!(
+                    "{}::screen-presentation::{}::statusbar",
+                    module.app_name, screen.name
+                )));
+                if !node_ids.insert(id) {
+                    return Err(unsupported(
+                        &marker_path,
+                        "screen presentation",
+                        "marker identity collision",
+                    ));
+                }
+                let style_code = match status_bar.style {
+                    nexa_ir::StatusBarStyle::Default => 0,
+                    nexa_ir::StatusBarStyle::Light => 1,
+                    nexa_ir::StatusBarStyle::Dark => 2,
+                };
+                let mut arguments = vec![
+                    TypedNodeValue::I64(28),
+                    TypedNodeValue::I64(style_code),
+                    TypedNodeValue::Bool(status_bar.hidden),
+                ];
+                for color in [
+                    &status_bar.background,
+                    &status_bar.navigation_bar_background,
+                ] {
+                    let encoded = color.as_ref().map(encode_color_value).unwrap_or_default();
+                    arguments.push(TypedNodeValue::Constant(push_constant(
+                        &mut constants,
+                        Constant::String(encoded),
+                        &marker_path,
+                    )?));
+                }
+                roots.push(id);
+                nodes.push(RenderNode {
+                    id,
+                    kind: BuiltinNodeKind::Other,
+                    arguments,
+                    child_slots: vec![],
+                    bindings: vec![],
+                    functions: vec![],
+                });
+            }
+            if let Some(nav_title) = &screen.navigation_title {
+                let marker_path = format!("screen `{}` navigation title", screen.name);
+                let id = NodeId(stable_u64(&format!(
+                    "{}::screen-presentation::{}::navtitle",
+                    module.app_name, screen.name
+                )));
+                if !node_ids.insert(id) {
+                    return Err(unsupported(
+                        &marker_path,
+                        "screen presentation",
+                        "marker identity collision",
+                    ));
+                }
+                let mut arguments: Vec<TypedNodeValue> =
+                    vec![TypedNodeValue::I64(29), TypedNodeValue::I64(0)];
+                let mut mask: i64 = 0;
+                let mut marker_bindings: Vec<BindingId> = Vec::new();
+                macro_rules! text_field {
+                    ($expr:expr, $bit:expr) => {{
+                        if let Some(expr) = $expr {
+                            mask |= $bit;
+                            let (value, field_bindings) = lower_single_render_value(
+                                expr,
+                                &Type::String,
+                                &marker_path,
+                                &states,
+                                &function_infos,
+                                &mut constants,
+                                &mut portable_types,
+                                &mut extractions,
+                                &screen_scope,
+                            )?;
+                            arguments.push(value);
+                            marker_bindings.extend(field_bindings);
+                        } else {
+                            arguments.push(TypedNodeValue::Constant(push_constant(
+                                &mut constants,
+                                Constant::String(String::new()),
+                                &marker_path,
+                            )?));
+                        }
+                    }};
+                }
+                // Searchable binds two-way text state, which the portable
+                // host ABI cannot write back yet; prompts only exist with
+                // it. Custom toolbar content needs a toolbar host surface.
+                if nav_title.searchable.is_some() || nav_title.search_prompt.is_some() {
+                    return Err(unsupported(
+                        &marker_path,
+                        "screen presentation",
+                        "searchable navigation titles need two-way state write-back in the portable host ABI",
+                    ));
+                }
+                if !nav_title.custom_content.is_empty() || !nav_title.toolbars.is_empty() {
+                    return Err(unsupported(
+                        &marker_path,
+                        "screen presentation",
+                        "custom navigation title content and toolbars are not represented in the portable render ABI",
+                    ));
+                }
+                text_field!(&nav_title.title, 1);
+                text_field!(&nav_title.subtitle, 2);
+                text_field!(&nav_title.back_title, 8);
+                match &nav_title.hide_back_button {
+                    nexa_ir::PropertyValue::Static(hidden) => {
+                        mask |= 32;
+                        arguments.push(TypedNodeValue::Bool(*hidden));
+                    }
+                    nexa_ir::PropertyValue::Dynamic(expr) => {
+                        mask |= 32;
+                        let (value, field_bindings) = lower_single_render_value(
+                            expr,
+                            &Type::Bool,
+                            &marker_path,
+                            &states,
+                            &function_infos,
+                            &mut constants,
+                            &mut portable_types,
+                            &mut extractions,
+                            &screen_scope,
+                        )?;
+                        arguments.push(value);
+                        marker_bindings.extend(field_bindings);
+                    }
+                }
+                macro_rules! color_field {
+                    ($expr:expr, $bit:expr) => {{
+                        match $expr {
+                            Some(nexa_ir::PropertyValue::Static(value)) => {
+                                mask |= $bit;
+                                arguments.push(TypedNodeValue::Constant(push_constant(
+                                    &mut constants,
+                                    Constant::String(encode_color_value(value)),
+                                    &marker_path,
+                                )?));
+                            }
+                            Some(nexa_ir::PropertyValue::Dynamic(expr)) => {
+                                mask |= $bit;
+                                let (value, field_bindings) = lower_single_render_value(
+                                    expr,
+                                    &Type::String,
+                                    &marker_path,
+                                    &states,
+                                    &function_infos,
+                                    &mut constants,
+                                    &mut portable_types,
+                                    &mut extractions,
+                                    &screen_scope,
+                                )?;
+                                arguments.push(value);
+                                marker_bindings.extend(field_bindings);
+                            }
+                            None => {
+                                arguments.push(TypedNodeValue::Constant(push_constant(
+                                    &mut constants,
+                                    Constant::String(String::new()),
+                                    &marker_path,
+                                )?));
+                            }
+                        }
+                    }};
+                }
+                color_field!(&nav_title.background, 64);
+                color_field!(&nav_title.tint, 128);
+                let mode_code = match &nav_title.mode {
+                    Some(nexa_ir::NavigationTitleMode::Large) => 1,
+                    _ => 0,
+                };
+                if nav_title.mode.is_some() {
+                    mask |= 256;
+                }
+                arguments.push(TypedNodeValue::I64(mode_code));
+                let alignment_code = match &nav_title.alignment {
+                    Some(nexa_ir::NavigationTitleAlignment::Leading) => 1,
+                    Some(nexa_ir::NavigationTitleAlignment::Center) => 2,
+                    _ => 0,
+                };
+                if nav_title.alignment.is_some() {
+                    mask |= 512;
+                }
+                arguments.push(TypedNodeValue::I64(alignment_code));
+                arguments[1] = TypedNodeValue::I64(mask);
+                roots.push(id);
+                nodes.push(RenderNode {
+                    id,
+                    kind: BuiltinNodeKind::Other,
+                    arguments,
+                    child_slots: Vec::new(),
+                    bindings: marker_bindings,
+                    functions: vec![],
+                });
+            }
             // Screen hooks use the ABI 8 lifecycle marker without a child
             // slot, distinct from node/component markers that own a slot.
             if screen.on_appear.is_some()
@@ -2424,6 +2629,16 @@ pub fn lower_portable_with_declarations_and_all_resources(
                     | Instruction::SpawnTaskBackground { .. }
             )
         })
+    }) || templates.iter().any(|template| {
+        template.nodes.iter().any(|node| {
+            (node.kind == BuiltinNodeKind::FastList
+                && node
+                    .arguments
+                    .iter()
+                    .any(|arg| matches!(arg, TypedNodeValue::I64(14 | 15))))
+                || (node.kind == BuiltinNodeKind::Other
+                    && matches!(node.arguments.first(), Some(TypedNodeValue::I64(28 | 29))))
+        })
     });
     let types_and_constants = TypesAndConstants {
         types: std::mem::take(&mut portable_types.descriptors),
@@ -2917,13 +3132,9 @@ fn portable_screen_order(module: &Module) -> Result<Option<Vec<&Screen>>, Portab
         // suspended continuation as an `Optional` result. The declared
         // return type's register representability is validated during
         // screen-state allocation in `lower_portable_with_declarations_and_all_resources`.
-        if screen.status_bar.is_some() || screen.navigation_title.is_some() {
-            return Err(unsupported(
-                &path,
-                "screen presentation configuration",
-                "screen status bar and custom navigation title configuration are not represented in the portable render ABI",
-            ));
-        }
+        // ABI 12: status-bar / navigation-title configuration rides
+        // screen-template marker nodes (Other tags 28/29) emitted
+        // during template assembly below.
     }
     if !stack_configuration_supported {
         return Err(unsupported(
@@ -13764,7 +13975,13 @@ fn lower_render_node(
                         used_state_ids,
                         used_binding_ids,
                     )?;
-                    let mut list_arguments = vec![collection_arg, TypedNodeValue::I64(12)];
+                    // ABI 12 tags: 12 items-vertical, 14 items-horizontal.
+                    let items_tag = if matches!(common.axis, ListAxis::Horizontal) {
+                        14
+                    } else {
+                        12
+                    };
+                    let mut list_arguments = vec![collection_arg, TypedNodeValue::I64(items_tag)];
                     if let Some(component_ref) = &common.component_ref {
                         list_arguments.push(component_ref_render_token(
                             component_ref,
@@ -13992,6 +14209,11 @@ fn lower_render_node(
                 used_state_ids,
                 used_binding_ids,
             )?;
+            // ABI 12: horizontal count lists append tag 15 after the
+            // count argument (before any component-ref token).
+            if matches!(common.axis, ListAxis::Horizontal) {
+                arguments.push(TypedNodeValue::I64(15));
+            }
             if let Some(component_ref) = &common.component_ref {
                 arguments.push(component_ref_render_token(
                     component_ref,
@@ -15310,7 +15532,7 @@ fn validate_count_list_common_key(
     path: &str,
     allow_key: bool,
 ) -> Result<(), PortableCompileError> {
-    if common.axis != ListAxis::Vertical
+    if !matches!(common.axis, ListAxis::Vertical | ListAxis::Horizontal)
         || !common.show_dividers
         || common.hide_horizontal_scrollbar
         || common.hide_vertical_scrollbar
@@ -15332,7 +15554,7 @@ fn validate_count_list_common_key(
         return Err(unsupported(
             path,
             "FastList options",
-            "only default vertical count FastList options are represented in the portable render ABI",
+            "only default FastList options (vertical/horizontal) are represented in the portable render ABI",
         ));
     }
     Ok(())
@@ -15585,6 +15807,102 @@ fn expr_result_type(expression: &Expr) -> Option<Type> {
             Some(Type::Optional(Box::new(result_type.clone())))
         }
         _ => None,
+    }
+}
+
+/// Lower a presentation field to exactly one render value
+/// (constant/binding/extraction/computed-materialized binding).
+/// Multi-value shapes (interpolation templates) roll back and
+/// materialize through the computed-slot pipeline instead.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+fn lower_single_render_value(
+    expression: &Expr,
+    expected: &Type,
+    path: &str,
+    states: &BTreeMap<String, StateInfo>,
+    function_infos: &BTreeMap<String, FunctionInfo>,
+    constants: &mut Vec<Constant>,
+    types: &mut PortableTypes,
+    extractions: &mut ExtractionRegistry,
+    scope: &RenderScope,
+) -> Result<(TypedNodeValue, Vec<BindingId>), PortableCompileError> {
+    let constants_len = constants.len();
+    let descriptors_len = extractions.descriptors.len();
+    let by_key_snapshot = extractions.by_key.clone();
+    let result_types_snapshot = extractions.result_types.clone();
+    let fallback_snapshot = extractions.fallback_indices.clone();
+    let slot_additions_snapshot = extractions.slot_additions.clone();
+    let used_ids_snapshot = extractions.used_ids.clone();
+    let computed_by_key_snapshot = extractions.computed_by_key.clone();
+    let computed_len = extractions.computed_pending.len();
+    match lower_render_value(
+        expression,
+        path,
+        states,
+        function_infos,
+        constants,
+        types,
+        extractions,
+        BindingMode::Canonical,
+        scope,
+    ) {
+        Ok((mut values, bindings, _)) if values.len() == 1 => {
+            Ok((values.pop().expect("one value"), bindings))
+        }
+        _ => {
+            constants.truncate(constants_len);
+            extractions.descriptors.truncate(descriptors_len);
+            extractions.by_key = by_key_snapshot;
+            extractions.result_types = result_types_snapshot;
+            extractions.fallback_indices = fallback_snapshot;
+            extractions.slot_additions = slot_additions_snapshot;
+            extractions.used_ids = used_ids_snapshot;
+            extractions.computed_by_key = computed_by_key_snapshot;
+            extractions.computed_pending.truncate(computed_len);
+            let register_ty = types.register_type(expected).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "screen presentation value",
+                    "value type is outside the portable subset",
+                )
+            })?;
+            let type_id = types.descriptor_id(expected).ok_or_else(|| {
+                unsupported(
+                    path,
+                    "screen presentation value",
+                    "value type is outside the portable subset",
+                )
+            })?;
+            let binding = extractions.register_computed(
+                computed_key(expression, expected),
+                expression.clone(),
+                expected.clone(),
+                register_ty,
+                type_id,
+                scope,
+            );
+            Ok((TypedNodeValue::Binding(binding), vec![binding]))
+        }
+    }
+}
+
+fn encode_color_value(value: &nexa_ir::ColorValue) -> String {
+    fn hex(color: &nexa_ir::Color) -> String {
+        if color.alpha == 255 {
+            format!("#{:02X}{:02X}{:02X}", color.red, color.green, color.blue)
+        } else {
+            format!(
+                "#{:02X}{:02X}{:02X}{:02X}",
+                color.red, color.green, color.blue, color.alpha
+            )
+        }
+    }
+    match value {
+        nexa_ir::ColorValue::Static(color) => hex(color),
+        nexa_ir::ColorValue::Adaptive { light, dark } => {
+            format!("adaptive:{}:{}", hex(light), hex(dark))
+        }
     }
 }
 

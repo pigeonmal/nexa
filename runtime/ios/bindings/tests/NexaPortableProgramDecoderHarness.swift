@@ -213,7 +213,7 @@ struct NexaPortableProgramDecoderHarness {
             minimumRuntimeABI: 2
         )
         let decoded = try NexaPortableProgramDecoder.decode(snapshot)
-        guard case let .virtualizedCount(id, .constant(count), rowTemplate) = decoded.app.screens[0].content,
+        guard case let .virtualizedCount(id, .constant(count), rowTemplate, _) = decoded.app.screens[0].content,
               id == 100, count == 7,
               case let .text(rowID, .constant(value)) = rowTemplate,
               rowID == 200, value == "Row" else {
@@ -249,7 +249,7 @@ struct NexaPortableProgramDecoderHarness {
         )
         let decoded = try NexaPortableProgramDecoder.decode(snapshot)
         let key = NexaPortableBindingKey(nodeID: 100, bindingID: 7)
-        guard case let .virtualizedCount(_, countSource, _) = decoded.app.screens[0].content,
+        guard case let .virtualizedCount(_, countSource, _, _) = decoded.app.screens[0].content,
               case let .binding(countKey, fallback) = countSource,
               countKey == key, fallback == 42,
               countSource.resolvedCount(currentValue: .i32(42)) == 42,
@@ -675,7 +675,7 @@ struct NexaPortableProgramDecoderHarness {
             minimumRuntimeABI: 6
         )
         let decoded = try NexaPortableProgramDecoder.decode(snapshot)
-        guard case let .virtualizedCount(_, _, rowTemplate) = decoded.app.screens[0].content,
+        guard case let .virtualizedCount(_, _, rowTemplate, _) = decoded.app.screens[0].content,
               case let .text(_, .extraction(source, fallback)) = rowTemplate,
               source.rowIndexed,
               fallback == "7",

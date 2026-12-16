@@ -154,7 +154,8 @@ enum NexaPortableProgramDecoder {
                           case let .i64(tag)? = node.arguments.first, tag == 20 || tag == 21 else { return nil }
                     return node.functions.first
                 }.first,
-                onDisappear: nil
+                onDisappear: nil,
+                presentation: built.presentation
             ))
             for (stateID, keys) in built.stateBindings {
                 stateBindings[stateID, default: []].append(contentsOf: keys)
@@ -342,6 +343,7 @@ enum NexaPortableProgramDecoder {
         let roots: [NexaPortableNode]
         let initialBindings: [NexaPortableBindingUpdate]
         let stateBindings: [UInt32: [NexaPortableBindingKey]]
+        var presentation = NexaPortableScreenPresentation()
     }
 
     private static func decodeContainer(_ data: Data) throws -> [UInt16: Data] {
@@ -1240,6 +1242,7 @@ enum NexaPortableProgramDecoder {
         built.reserveCapacity(template.nodes.count)
         var initialBindings: [NexaPortableBindingUpdate] = []
         var stateBindings: [UInt32: [NexaPortableBindingKey]] = [:]
+        var presentation = NexaPortableScreenPresentation()
 
         // Nodes inside a count-FastList row subtree resolve extraction
         // bindings against their row-keyed instance; the wire mode flag
@@ -1409,6 +1412,37 @@ enum NexaPortableProgramDecoder {
         /// Resolve one section-4 node value to a runtime value source
         /// (ABI 8 conditional selectors, style fields, navigation and
         /// plugin arguments).
+        func textArgument(_ value: NodeValue, nodeID: UInt64) throws -> NexaPortableText {
+            switch value {
+            case .constant(let constantID):
+                guard let constant = constants[safe: Int(constantID)] else {
+                    throw NexaPortableProgramDecodeError.invalidPayload
+                }
+                return .constant(try textValue(constant))
+            case .binding(let bindingID):
+                guard let direct = directBindings[bindingID],
+                      bindingsByID[bindingID]?.dependencies == [direct.stateID] else {
+                    throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
+                }
+                let key = NexaPortableBindingKey(nodeID: nodeID, bindingID: bindingID)
+                stateBindings[direct.stateID, default: []].append(key)
+                initialBindings.append(NexaPortableBindingUpdate(key: key, value: direct.value))
+                return .binding(key, fallback: try textValue(direct.value))
+            case let .extraction(bindingID, rowIndexed, path, fallback):
+                let (source, extracted) = try resolveExtraction(
+                    bindingID: bindingID, rowIndexed: rowIndexed, path: path,
+                    fallback: fallback, nodeID: nodeID
+                )
+                guard case let .utf8(text) = extracted else {
+                    throw NexaPortableProgramDecodeError.invalidBinding(bindingID)
+                }
+                return .extraction(source, fallback: text)
+            default:
+                throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                    "presentation text must be a constant, binding, or extraction")
+            }
+        }
+
         func resolveValueSource(_ value: NodeValue, nodeID: UInt64) throws -> NexaPortableValueSource {
             switch value {
             case .constant(let constantID):
@@ -1787,8 +1821,14 @@ enum NexaPortableProgramDecoder {
                 // I64(12)] reuses the count path with a ListLength
                 // extraction count; I64(13) (sections) carries the
                 // header templates in child slot 0 and the single row
-                // template in child slot 1.
-                if values.count == 2, case .i64(let abi8Tag) = values[1] {
+                // template in child slot 1. ABI 12: I64(14) is the
+                // horizontal items plan; I64(15) is the horizontal
+                // count plan ([count, I64(15)]), handled below.
+                let horizontalCount: Bool = {
+                    if values.count == 2, case .i64(15) = values[1] { return true }
+                    return false
+                }()
+                if values.count == 2, case .i64(let abi8Tag) = values[1], abi8Tag != 15 {
                     guard minimumRuntimeABI >= 8 else {
                         throw NexaPortableProgramDecodeError.unsupportedVersion
                     }
@@ -1844,7 +1884,8 @@ enum NexaPortableProgramDecoder {
                         )
                         break
                     }
-                    guard abi8Tag == 12,
+                    guard abi8Tag == 12 || abi8Tag == 14,
+                          abi8Tag != 14 || minimumRuntimeABI >= 12,
                           node.childSlots.count == 1,
                           childSlots.count == 1,
                           childSlots[0].count == 1,
@@ -1876,12 +1917,16 @@ enum NexaPortableProgramDecoder {
                         child: .virtualizedCount(
                             id: id,
                             count: .extraction(countSource, fallback: Int(itemCount)),
-                            rowTemplate: childSlots[0][0]
+                            rowTemplate: childSlots[0][0],
+                            horizontal: abi8Tag == 14
                         )
                     )
                     break
                 }
-                guard values.count == 1,
+                if horizontalCount && minimumRuntimeABI < 12 {
+                    throw NexaPortableProgramDecodeError.unsupportedVersion
+                }
+                guard values.count == 1 || horizontalCount,
                       node.childSlots.count == 1,
                       childSlots.count == 1,
                       childSlots[0].count == 1,
@@ -1936,7 +1981,7 @@ enum NexaPortableProgramDecoder {
                 guard let rowTemplate = childSlots[0].first else {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList requires one row template")
                 }
-                output = .virtualizedCount(id: id, count: count, rowTemplate: rowTemplate)
+                output = .virtualizedCount(id: id, count: count, rowTemplate: rowTemplate, horizontal: horizontalCount)
             case 9:
                 guard minimumRuntimeABI >= 2 else {
                     throw NexaPortableProgramDecodeError.unsupportedVersion
@@ -2002,6 +2047,65 @@ enum NexaPortableProgramDecoder {
                     if case .i64(let tag) = argument { return tag }
                     return nil
                 }
+                // ABI 12 screen presentation markers (tags 28/29):
+                // extracted into `presentation`; the marker renders as
+                // an empty stack.
+                if let first = abi8Tags.first, first == 28 {
+                    guard minimumRuntimeABI >= 12, values.count == 5, node.functions.isEmpty else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "status bar marker requires [28, style, hidden, background, navigation background]")
+                    }
+                    guard case .i64(let style) = values[1],
+                          case .bool(let hidden) = values[2] else {
+                        throw NexaPortableProgramDecodeError.invalidPayload
+                    }
+                    func colorText(_ value: NodeValue) throws -> String? {
+                        guard case .constant(let constantID) = value,
+                              let constant = constants[safe: Int(constantID)] else {
+                            throw NexaPortableProgramDecodeError.invalidPayload
+                        }
+                        let text = try textValue(constant)
+                        return text.isEmpty ? nil : text
+                    }
+                    presentation.statusBarStyle = Int(style)
+                    presentation.statusBarHidden = hidden
+                    presentation.statusBarBackground = try colorText(values[3])
+                    presentation.statusBarNavigationBackground = try colorText(values[4])
+                    built[id] = .stack(id: id, children: [])
+                    continue
+                }
+                if let first = abi8Tags.first, first == 29 {
+                    guard minimumRuntimeABI >= 12, values.count == 10, node.functions.isEmpty else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "navigation title marker requires [29, mask, fields...]")
+                    }
+                    guard case .i64(let mask) = values[1],
+                          case .bool(let hidesBack) = values[5],
+                          case .i64(let mode) = values[8],
+                          case .i64(let alignment) = values[9] else {
+                        throw NexaPortableProgramDecodeError.invalidPayload
+                    }
+                    if mask & 1 != 0 {
+                        presentation.navigationTitle = try textArgument(values[2], nodeID: id)
+                    }
+                    if mask & 2 != 0 {
+                        presentation.navigationSubtitle = try textArgument(values[3], nodeID: id)
+                    }
+                    if mask & 8 != 0 {
+                        presentation.navigationBackTitle = try textArgument(values[4], nodeID: id)
+                    }
+                    if mask & 32 != 0 { presentation.hidesBackButton = hidesBack }
+                    if mask & 64 != 0 {
+                        presentation.navigationBackground = try textArgument(values[6], nodeID: id)
+                    }
+                    if mask & 128 != 0 {
+                        presentation.navigationTint = try textArgument(values[7], nodeID: id)
+                    }
+                    if mask & 256 != 0 { presentation.titleDisplayLarge = mode == 1 }
+                    if mask & 512 != 0 { presentation.titleLeadingAligned = alignment == 1 }
+                    built[id] = .stack(id: id, children: [])
+                    continue
+                }
                 if values.count == 2, abi8Tags.contains(10) {
                     guard minimumRuntimeABI >= 8,
                           values.count == 2,
@@ -2037,7 +2141,8 @@ enum NexaPortableProgramDecoder {
                         child: .virtualizedCount(
                             id: id,
                             count: .extraction(countSource, fallback: Int(itemCount)),
-                            rowTemplate: rowTemplate
+                            rowTemplate: rowTemplate,
+                            horizontal: false
                         )
                     )
                     break
@@ -2152,7 +2257,8 @@ enum NexaPortableProgramDecoder {
         return BuiltTree(
             roots: roots,
             initialBindings: initialBindings,
-            stateBindings: stateBindings
+            stateBindings: stateBindings,
+            presentation: presentation
         )
     }
 

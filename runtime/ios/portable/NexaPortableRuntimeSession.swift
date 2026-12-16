@@ -608,7 +608,7 @@ final class NexaPortableRuntimeSession: ObservableObject {
             try validateNode(child)
         case let .branch(_, _, child):
             try validateNode(child)
-        case let .virtualizedCount(_, _, rowTemplate):
+        case let .virtualizedCount(_, _, rowTemplate, _):
             try validateNode(rowTemplate)
         case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
             for header in headerTemplates { try validateNode(header) }

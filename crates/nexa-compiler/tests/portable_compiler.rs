@@ -945,6 +945,21 @@ app ConstantCountList {
 
 #[test]
 fn rejects_unsupported_screen_and_list_forms_with_structured_diagnostics() {
+    // ABI 12: horizontal FastLists now lower (tag 15 for count plans);
+    // only genuinely unsupported list forms remain in the rejection
+    // table below.
+    let horizontal = r#"
+app HorizontalCount {
+    FastList(count: 1, axis: Horizontal) {
+        index in
+        Text("row")
+    }
+}
+"#;
+    let program = compile_portable(horizontal).expect("horizontal FastList lowers");
+    assert!(program.templates[0].nodes.iter().any(|node| node.kind
+        == BuiltinNodeKind::FastList
+        && node.arguments.iter().any(|arg| matches!(arg, TypedNodeValue::I64(15)))));
     for (source, construct) in [
         (
             r#"
@@ -956,17 +971,6 @@ app OversizedCount {
 }
 "#,
             "FastList count",
-        ),
-        (
-            r#"
-app HorizontalCount {
-    FastList(count: 1, axis: Horizontal) {
-        index in
-        Text("row")
-    }
-}
-"#,
-            "FastList options",
         ),
     ] {
         let error = compile_portable(source).expect_err("unsupported form is rejected");

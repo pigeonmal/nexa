@@ -173,7 +173,7 @@ enum NexaPortableDevReceiverHarness {
                 children.forEach(visit)
             case let .branch(_, _, child), let .styled(_, _, child):
                 visit(child)
-            case let .virtualizedCount(_, _, rowTemplate):
+            case let .virtualizedCount(_, _, rowTemplate, _):
                 visit(rowTemplate)
             case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
                 headerTemplates.forEach(visit)

@@ -1,6 +1,7 @@
 package dev.nexa.runtime.portable
 
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 
@@ -18,6 +19,8 @@ internal fun NexaPortableFastList(
     // whose actions take no hidden arguments. Per-row contexts are
     // minted here so button taps read the live item at tap time.
     rowCollectionSource: NexaPortableExtractionSource? = null,
+    // ABI 12 horizontal axis (tags 14/15): rows lay out in a LazyRow.
+    horizontal: Boolean = false,
 ) {
     val count = when (sourceCount) {
         is NexaPortableListCount.Constant -> sourceCount.value
@@ -32,7 +35,7 @@ internal fun NexaPortableFastList(
             else -> sourceCount.fallback
         }
     }.takeIf { it in 0..MAX_PORTABLE_LIST_COUNT } ?: 0
-    LazyColumn {
+    val rowContent: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
         items(
             count = count,
             key = { index -> index.toLong() },
@@ -46,6 +49,11 @@ internal fun NexaPortableFastList(
                 )
             }
         }
+    }
+    if (horizontal) {
+        LazyRow(content = rowContent)
+    } else {
+        LazyColumn(content = rowContent)
     }
 }
 

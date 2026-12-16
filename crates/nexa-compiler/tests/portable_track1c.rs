@@ -774,10 +774,13 @@ app PresentDemo {
     NavigationStack(root: Picker)
 }
 "##;
-    match compile_portable(presented) {
-        Err(PortableCompileError::Unsupported(item)) => {
-            assert_eq!(item.construct, "screen presentation configuration");
-        }
-        other => panic!("expected precise presentation blocker, got {other:?}"),
-    }
+    // ABI 12: status bar and navigation title configuration now lower
+    // into screen-template presentation markers.
+    let program = compile_portable(presented).expect("status bar presentation lowers");
+    assert_eq!(program.manifest.minimum_runtime_abi, 12);
+    assert!(program.templates.iter().flat_map(|template| template.nodes.iter()).any(|node| {
+        node.arguments
+            .iter()
+            .any(|argument| matches!(argument, nexa_program::TypedNodeValue::I64(28)))
+    }));
 }

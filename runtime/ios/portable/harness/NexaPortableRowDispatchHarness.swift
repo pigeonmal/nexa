@@ -43,7 +43,7 @@ enum NexaPortableRowDispatchHarness {
             result += allNodes(child)
         case let .branch(_, _, child):
             result += allNodes(child)
-        case let .virtualizedCount(_, _, rowTemplate):
+        case let .virtualizedCount(_, _, rowTemplate, _):
             result += allNodes(rowTemplate)
         case let .virtualizedSections(_, _, _, headers, rowTemplate):
             for header in headers { result += allNodes(header) }

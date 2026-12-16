@@ -259,7 +259,7 @@ struct NexaPortableNodeHost: View {
                     NexaPortableNativePrimitives.text(text(for: title))
                 }
             }
-        case let .virtualizedCount(_, count, rowTemplate):
+        case let .virtualizedCount(_, count, rowTemplate, horizontal):
             switch count {
             case let .extraction(extraction, _):
                 NexaPortableExtractionReader(
@@ -272,6 +272,7 @@ struct NexaPortableNodeHost: View {
                         rowTemplate: rowTemplate,
                         bindings: bindings,
                         dispatch: dispatch,
+                        horizontal: horizontal,
                         rowCollectionSource: rowCollectionSource
                     )
                 }
@@ -281,6 +282,7 @@ struct NexaPortableNodeHost: View {
                     rowTemplate: rowTemplate,
                     bindings: bindings,
                     dispatch: dispatch,
+                    horizontal: horizontal,
                     rowCollectionSource: rowCollectionSource
                 )
             }
@@ -1243,9 +1245,153 @@ struct NexaPortableAppHost: View {
                 }
             }
         )
-            .navigationTitle(screen.title)
+            .modifier(NexaScreenPresentationModifier(
+                presentation: screen.presentation,
+                title: screen.title,
+                bindings: bindings
+            ))
             .modifier(NexaRouteAppearance(action: screen.onAppear) { dispatch($0, screen.id, screen.id) })
             .onDisappear { if let action = screen.onDisappear { dispatch(action, screen.id, screen.id) } }
+    }
+}
+
+/// ABI 12 screen presentation: status bar and navigation title
+/// configuration extracted from template markers, applied with the
+/// same SwiftUI modifiers as AOT output (custom principal item for
+/// title + subtitle, display mode, tint/background toolbars, back
+/// button hiding).
+private struct NexaScreenPresentationModifier: ViewModifier {
+    let presentation: NexaPortableScreenPresentation
+    let title: String
+    let bindings: NexaPortableBindingStore
+    @Environment(\.dismiss) private var dismiss
+
+    private func resolve(_ source: NexaPortableText?) -> String? {
+        guard let source else { return nil }
+        switch source {
+        case let .constant(value):
+            return value.isEmpty ? nil : value
+        case let .binding(key, fallback):
+            switch bindings.value(for: key) {
+            case let .utf8(text): return text
+            case .none: return fallback
+            default: return fallback
+            }
+        case let .extraction(extraction, fallback):
+            switch bindings.extractedValue(for: extraction, rowIndex: nil) {
+            case let .utf8(text): return text
+            case .none: return fallback
+            default: return fallback
+            }
+        case .interpolated:
+            return nil
+        }
+    }
+
+    private func color(_ hex: String?) -> Color? {
+        guard let hex, !hex.isEmpty else { return nil }
+        let body = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+        guard body.count == 6 || body.count == 8,
+              let value = UInt64(body, radix: 16) else { return nil }
+        let r = Double((value >> (body.count == 8 ? 24 : 16)) & 0xFF) / 255
+        let g = Double((value >> (body.count == 8 ? 16 : 8)) & 0xFF) / 255
+        let b = Double((value >> (body.count == 8 ? 8 : 0)) & 0xFF) / 255
+        let a = body.count == 8 ? Double(value & 0xFF) / 255 : 1
+        return Color(red: r, green: g, blue: b, opacity: a)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(NexaScreenBarChrome(presentation: presentation, title: title,
+                                          titleText: resolve(presentation.navigationTitle),
+                                          subtitleText: resolve(presentation.navigationSubtitle),
+                                          backTitleText: resolve(presentation.navigationBackTitle),
+                                          background: color(resolve(presentation.navigationBackground)),
+                                          tint: color(resolve(presentation.navigationTint)),
+                                          onBack: { dismiss() }))
+    }
+}
+
+private struct NexaScreenBarChrome: ViewModifier {
+    let presentation: NexaPortableScreenPresentation
+    let title: String
+    let titleText: String?
+    let subtitleText: String?
+    let backTitleText: String?
+    let background: Color?
+    let tint: Color?
+    let onBack: () -> Void
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .navigationBarTitleDisplayMode(presentation.titleDisplayLarge == true ? .large : .inline)
+            .navigationBarBackButtonHidden(presentation.hidesBackButton == true || backTitleText != nil)
+            .toolbar {
+                if let backTitleText {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button(action: onBack) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.backward")
+                                Text(backTitleText)
+                            }
+                        }
+                    }
+                }
+                if let titleText, let subtitleText {
+                    ToolbarItem(placement: .principal) {
+                        VStack(
+                            alignment: presentation.titleLeadingAligned == true ? .leading : .center,
+                            spacing: 0
+                        ) {
+                            Text(titleText).font(.headline).lineLimit(1)
+                            Text(subtitleText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                } else if let titleText {
+                    ToolbarItem(placement: .principal) {
+                        Text(titleText).font(.headline).lineLimit(1)
+                    }
+                }
+            }
+            .modifier(NexaOptionalToolbarChrome(background: background, tint: tint))
+            .modifier(NexaStatusBarChrome(presentation: presentation))
+        #else
+        content
+        #endif
+    }
+}
+
+private struct NexaOptionalToolbarChrome: ViewModifier {
+    let background: Color?
+    let tint: Color?
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .toolbarBackground(background ?? Color.clear, for: .navigationBar)
+            .toolbarBackground(background != nil ? .visible : .automatic, for: .navigationBar)
+            .tint(tint)
+        #else
+        content
+        #endif
+    }
+}
+
+/// Status bar configuration: SwiftUI has no per-screen status-bar API
+/// in this host, so hidden/style map to the standard view modifiers.
+private struct NexaStatusBarChrome: ViewModifier {
+    let presentation: NexaPortableScreenPresentation
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .statusBarHidden(presentation.statusBarHidden == true)
+            .preferredColorScheme(presentation.statusBarStyle == 1 ? .dark
+                : presentation.statusBarStyle == 2 ? .light : nil)
+        #else
+        content
+        #endif
     }
 }
 

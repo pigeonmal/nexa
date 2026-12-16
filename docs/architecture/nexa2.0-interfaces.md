@@ -71,17 +71,32 @@ AOT and the portable VM (coverage: `portable_language_coverage.rs`):
   bindings, and `map[key] ?? fallback` uses a nil-on-absent scan
   (ABI 8 opcodes) instead of trapping.
 
+ABI 12 (opcodes 87-94) adds Regex matching/find/findAll/replace over
+String-register patterns with record-typed match values, deterministic
+LCG-seeded `shuffled()`/`random()` backed by a hidden seed slot,
+`SpawnTaskBackground` for `TaskExecutor.Background` launches (the VM
+retains the background flag for hosts; the FFI drains spawned children
+into its effect queue at poll), and horizontal FastList tags (14
+items / 15 count). Synchronous `Time.*` reads and `Log.*` writes lower
+to typed core capabilities auto-granted by the FFI host at load (like
+navigation); their stable IDs are kebab-case `nexa.core.time.*` /
+`nexa.core.log.*`. Class stored-property initializers evaluate at
+construction in declaration order, async class methods suspend through
+the ordinary `Call` stack, screen presentation configuration rides
+template marker nodes (Other tags 28 status bar / 29 navigation title)
+applied by both portable navigation hosts, and computed render-position
+expressions plus `derived` values materialize into hidden state slots
+recomputed by synthesized functions at every mutating exit (extension
+kind 9 lets the FFI delta path re-run them).
+
 Still outside the portable subset, each failing closed with a precise
 `UnsupportedPortableConstruct` diagnostic (tracked as rows in the
-coverage suite): computed render values (function calls, ternary,
-arithmetic interpolation, optional chains and transforms in render
-position, `derived`), remote/local-file images and placeholder
-options, screen presentation configuration (status bar, custom
-navigation title), horizontal FastList, background executors and
-OS-scheduled background tasks, `ComponentRef` on inlined custom
-components, Regex values, class stored-property initializers beyond
-constructor parameters, async class methods, `Time.*` (except sleep)
-and `Log.*` host grants, and `shuffled()`/`random()`.
+coverage suite): remote/local-file images and placeholder options,
+OS-scheduled background task declarations, and `ComponentRef` on
+inlined custom components (inlined instances expose no per-instance
+host surface for the handle). Searchable navigation titles and custom
+toolbar content also stay blocked pending a two-way state-write and
+toolbar host surface.
 
 ## Step 2 verification (2026-12-15)
 

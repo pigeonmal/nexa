@@ -2,6 +2,8 @@ package dev.nexa.runtime.portable
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.foundation.Image
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -256,6 +258,7 @@ internal fun NexaPortableNodeHost(
                 NexaPortableFastList(
                     node.count, node.rowTemplate, bindings, dispatch, navigate, rowIndex,
                     rowCollectionSource = rowCollection,
+                    horizontal = node.horizontal,
                 )
             }
         }
@@ -406,14 +409,89 @@ internal fun NexaPortableAppHost(
                         screen.onDisappear?.let { dispatch(it, screen.id.toULong(), screen.id.toULong()) }
                     }
                 }
+                val presentation = screen.presentation
+                val hostView = androidx.compose.ui.platform.LocalView.current
+                androidx.compose.runtime.SideEffect {
+                    val activity = hostView.context as? android.app.Activity ?: return@SideEffect
+                    val window = activity.window
+                    if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        val controller = window.insetsController
+                        if (controller != null) {
+                            when (presentation.statusBarHidden) {
+                                true -> controller.hide(android.view.WindowInsets.Type.statusBars())
+                                false -> controller.show(android.view.WindowInsets.Type.statusBars())
+                                null -> {}
+                            }
+                            when (presentation.statusBarStyle) {
+                                // Dark icons on a light bar for `Dark`.
+                                2 -> controller.setSystemBarsAppearance(
+                                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                                )
+                                1 -> controller.setSystemBarsAppearance(
+                                    0,
+                                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                                )
+                                else -> {}
+                            }
+                        }
+                    }
+                    parsePortableHexColor(presentation.statusBarBackground.orEmpty())?.let {
+                        @Suppress("DEPRECATION")
+                        window.statusBarColor = it.toArgb()
+                    }
+                }
+                val presentationCatalogs = LocalNexaPortableContentCatalogs.current
+                fun resolveText(source: NexaPortableText?): String? {
+                    if (source == null) return null
+                    return when (source) {
+                        is NexaPortableText.Constant -> source.value.ifEmpty { null }
+                        is NexaPortableText.Binding -> when (val value = bindings.valueFor(source.key)) {
+                            is NexaPortableValue.StringValue -> value.value
+                            else -> source.fallback
+                        }
+                        else -> null
+                    }
+                }
+                val titleText = resolveText(presentation.navigationTitle)
+                val subtitleText = resolveText(presentation.navigationSubtitle)
+                val backTitleText = resolveText(presentation.navigationBackTitle)
+                val tint = resolveText(presentation.navigationTint)?.let(::parsePortableHexColor)
+                val background = resolveText(presentation.navigationBackground)?.let(::parsePortableHexColor)
                 androidx.compose.material3.Scaffold(
                     topBar = {
-                        androidx.compose.material3.TopAppBar(title = {
-                            Text(
-                                LocalNexaPortableContentCatalogs.current
-                                    .localizedText(screen.title, screen.title),
-                            )
-                        })
+                        androidx.compose.material3.TopAppBar(
+                            title = {
+                                if (titleText != null && subtitleText != null) {
+                                    Column {
+                                        Text(titleText)
+                                        Text(subtitleText, style = androidx.compose.material3.MaterialTheme.typography.labelMedium)
+                                    }
+                                } else {
+                                    Text(
+                                        titleText ?: presentationCatalogs
+                                            .localizedText(screen.title, screen.title),
+                                    )
+                                }
+                            },
+                            navigationIcon = {
+                                if (presentation.hidesBackButton != true &&
+                                    (backTitleText != null || navController.previousBackStackEntry != null)
+                                ) {
+                                    androidx.compose.material3.IconButton(onClick = {
+                                        if (navController.popBackStack()) {
+                                            navigation?.back(NexaNavigationEvent("navigation.back", null), nativePop = true)
+                                        }
+                                    }) { Text(backTitleText ?: "‹") }
+                                }
+                            },
+                            colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
+                                containerColor = background
+                                    ?: androidx.compose.material3.TopAppBarDefaults.topAppBarColors().containerColor,
+                                titleContentColor = tint
+                                    ?: androidx.compose.material3.TopAppBarDefaults.topAppBarColors().titleContentColor,
+                            ),
+                        )
                     },
                 ) {
                     Box(modifier = Modifier.padding(it)) {
@@ -1023,4 +1101,26 @@ internal fun Modifier.applyPortableStyle(
     style.clipRounded?.let { modifier = modifier.clip(RoundedCornerShape(it.toFloat().dp)) }
     style.zIndex?.let { modifier = modifier.zIndex(it.toFloat()) }
     return modifier
+}
+
+/** Parses `#RRGGBB` / `#RRGGBBAA` portable presentation colors; `adaptive:` forms use the host default. */
+private fun parsePortableHexColor(hex: String): androidx.compose.ui.graphics.Color? {
+    val body = hex.removePrefix("#")
+    return try {
+        when (body.length) {
+            6 -> androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor("#$body"))
+            8 -> {
+                val value = body.toLong(16)
+                androidx.compose.ui.graphics.Color(
+                    red = ((value shr 24) and 0xFF).toInt(),
+                    green = ((value shr 16) and 0xFF).toInt(),
+                    blue = ((value shr 8) and 0xFF).toInt(),
+                    alpha = (value and 0xFF).toInt(),
+                )
+            }
+            else -> null
+        }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 }
