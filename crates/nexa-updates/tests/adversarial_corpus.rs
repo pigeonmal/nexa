@@ -19,9 +19,10 @@ use nexa_program::{
     PortableProgram, ResourceDescriptor, ResourceId, StateSchema, TypesAndConstants,
 };
 use nexa_updates::{
-    ArtifactDigest, BundleArtifact, BundleManifest, CapabilityRequirement, HostPolicy, Platform,
-    ResourceDigest, RuntimeCompatibility, SectionDigest, Sha256Digest, StorageMigration,
-    TrustedBundleKey, UpdateError, sign_bundle_manifest, verify_bundle, verify_tuf_bundle_target,
+    ActivationPolicy, ArtifactDigest, BundleArtifact, BundleManifest, CapabilityRequirement,
+    HostPolicy, InstallStore, Platform, ResourceDigest, RuntimeCompatibility, SectionDigest,
+    Sha256Digest, StorageMigration, TrustedBundleKey, UpdateError, sign_bundle_manifest,
+    verify_bundle, verify_tuf_bundle_target,
 };
 
 struct Rng(u64);
@@ -396,6 +397,87 @@ fn bundle_unapproved_capability_is_denied_at_verify() {
         verify(&artifact, BTreeMap::from([("device.evil".to_owned(), 1)])).is_ok(),
         "approved capability at the right ABI verifies"
     );
+}
+
+#[test]
+fn signed_resource_descriptor_mismatches_cannot_stage_or_displace_baseline() {
+    let payload = b"expected render resource";
+    let candidate = program(
+        vec![],
+        vec![ResourceDescriptor {
+            id: ResourceId(4),
+            media_type: "application/octet-stream".into(),
+            byte_length: payload.len() as u64,
+            sha256: Sha256Digest::of(payload).0,
+        }],
+    );
+    let baseline = program(vec![], vec![]);
+    let directory = tempfile::tempdir().expect("store directory");
+    let mut store = InstallStore::initialize(
+        directory.path(),
+        1,
+        &baseline,
+        ActivationPolicy::NextLaunch,
+        trusted(),
+        host_policy(BTreeMap::new()),
+    )
+    .expect("valid baseline");
+    let mismatch_cases = [
+        (
+            BTreeMap::from([("resource-5".to_owned(), payload.to_vec())]),
+            UpdateError::Invalid("portable program resource is missing from signed bundle"),
+        ),
+        (
+            BTreeMap::from([("resource-4".to_owned(), b"wrong size".to_vec())]),
+            UpdateError::Invalid(
+                "signed resource byte length differs from portable program descriptor",
+            ),
+        ),
+        (
+            BTreeMap::from([("resource-4".to_owned(), vec![b'X'; payload.len()])]),
+            UpdateError::DigestMismatch("portable program resource"),
+        ),
+    ];
+    let record_path = directory.path().join("install-state.json");
+    let baseline_record = std::fs::read(&record_path).expect("baseline persisted");
+    for (resources, expected) in mismatch_cases {
+        // Deliberately sign each externally consistent table and payload;
+        // the embedded program descriptor still names the correct bytes.
+        let bundle = signed_bundle(&candidate, resources, 2);
+        let error = store
+            .stage_bundle(&bundle)
+            .expect_err("a signed but inconsistent resource must fail before staging");
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(std::fs::read(&record_path).unwrap(), baseline_record);
+        assert!(store.ledger().candidate().is_none());
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("artifacts"))
+                .unwrap()
+                .count(),
+            1,
+            "only the embedded baseline was persisted",
+        );
+    }
+    let recovery = store
+        .select_for_startup()
+        .expect("baseline remains bootable");
+    assert_eq!(recovery.release_sequence, 1);
+    assert_eq!(recovery.program_bytes, baseline);
+
+    // Rejection does not consume sequence 2. A corrected artifact, with an
+    // unrelated supplemental signed resource for legacy format users, stages.
+    let corrected = signed_bundle(
+        &candidate,
+        BTreeMap::from([
+            ("resource-4".to_owned(), payload.to_vec()),
+            ("supplement".to_owned(), b"opaque resource".to_vec()),
+        ]),
+        2,
+    );
+    store
+        .stage_bundle(&corrected)
+        .expect("corrected release can stage");
+    assert_eq!(store.verified_candidate().unwrap().release_sequence, 2);
 }
 
 #[test]

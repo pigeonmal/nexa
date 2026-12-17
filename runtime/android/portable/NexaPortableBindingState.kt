@@ -12,6 +12,24 @@ import androidx.compose.runtime.snapshots.Snapshot
  */
 internal class NexaPortableStateBox(initial: NexaPortableValue) {
     var value by mutableStateOf(initial)
+        private set
+
+    // Publication writes are serialized on the UI executor. A shared box
+    // stays frozen for the rest of its lifetime; this monotonic marker need
+    // not invalidate any Compose readers or be undone on an aborted mount.
+    @Volatile
+    private var shared = false
+
+    fun markShared() {
+        shared = true
+    }
+
+    /** Keep observation continuity unless another projection also owns this box. */
+    fun withChangedValue(next: NexaPortableValue): NexaPortableStateBox {
+        if (shared) return NexaPortableStateBox(next)
+        value = next
+        return this
+    }
 }
 
 /**
@@ -95,7 +113,12 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
     internal class Changes(val entries: List<NexaVmStateEntry>, val updates: List<NexaPortableUpdate>)
 
     internal fun publish(changes: Changes) {
-        for (entry in changes.entries) valuesByIdentity.getValue(entry.identity).value = entry.value
+        for (entry in changes.entries) {
+            val identity = entry.identity
+            val previous = valuesByIdentity.getValue(identity)
+            val updated = previous.withChangedValue(entry.value)
+            if (updated !== previous) valuesByIdentity[identity] = updated
+        }
         for (update in changes.updates) values[update.key] = update.value
     }
 
@@ -136,9 +159,9 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
      * Carries boxes from the previous generation's projection when the complete
      * entry (identity, type fingerprint, value) is unchanged. A live delta then
      * leaves unchanged Compose readers observing the exact same box, so native
-     * focus and scroll state is not invalidated by the session swap. The source
-     * boxes are only read, never mutated, so the retained last-known-good
-     * projection stays intact.
+     * focus and scroll state is not invalidated by the session swap. Freeze
+     * shared boxes: on first divergent update, the writing projection replaces
+     * only its own box, leaving the other projection intact.
      */
     private fun adoptUnchangedInSnapshot(
         previous: NexaPortableBindingState,
@@ -153,6 +176,7 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
             if (portableValueEquals(box.value, entry.value) &&
                 previous.fingerprintsByIdentity[identity]?.contentEquals(entry.typeFingerprint) == true
             ) {
+                box.markShared()
                 valuesByIdentity[identity] = box
                 fingerprintsByIdentity[identity] = entry.typeFingerprint
             }
@@ -162,8 +186,8 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
     /**
      * Joins the enclosing tree activation transaction used by the session.
      * Only changed slots notify their Compose readers: unchanged identities
-     * keep the exact same box object, and the identity map itself is mutated
-     * only when entries are added or removed.
+     * keep the exact same box object. The identity map changes only on
+     * insertion, removal, or first divergence of a shared box.
      */
     internal fun replaceAllInSnapshot(
         updates: List<NexaPortableUpdate>,
@@ -195,7 +219,8 @@ internal class NexaPortableBindingState : NexaPortableBindingSink {
             if (box == null) {
                 valuesByIdentity[identity] = NexaPortableStateBox(entry.value)
             } else if (!portableValueEquals(box.value, entry.value)) {
-                box.value = entry.value
+                val updated = box.withChangedValue(entry.value)
+                if (updated !== box) valuesByIdentity[identity] = updated
             }
             if (fingerprintsByIdentity[identity]?.contentEquals(entry.typeFingerprint) != true) {
                 fingerprintsByIdentity[identity] = entry.typeFingerprint

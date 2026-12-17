@@ -486,19 +486,20 @@ pub fn lower_with_warnings(
 pub(crate) fn lower_with_portable_async_roots(
     app: ast::App,
     target: Target,
-) -> Result<Module, CompileError> {
+    custom_icons: Option<&nexa_icon_font::IconRegistry>,
+) -> Result<(Module, Vec<CompileWarning>, crate::testing::TestSuite), CompileError> {
     let roots = app
         .functions
         .iter()
         .filter(|function| function.is_async)
         .map(|function| function.name.clone())
         .collect::<HashSet<_>>();
-    let (module, _, _, _) = lower_with_warnings_in_mode(
+    let (module, warnings, tests, _) = lower_with_warnings_in_mode(
         app,
         target,
         false,
         false,
-        None,
+        custom_icons,
         None,
         None,
         None,
@@ -506,7 +507,7 @@ pub(crate) fn lower_with_portable_async_roots(
         None,
         Some(&roots),
     )?;
-    Ok(module)
+    Ok((module, warnings, tests))
 }
 
 pub(super) fn lower_with_project_targets(

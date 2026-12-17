@@ -7,6 +7,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshots.Snapshot
@@ -75,6 +76,32 @@ internal sealed interface NexaPortableDevForkResult {
     data class Failed(val failure: NexaPortableProgramResult) : NexaPortableDevForkResult
 }
 
+/** Complete last-published projection metadata, updated with its Compose tree. */
+internal class NexaPortablePublishedProjection(
+    entries: List<NexaVmStateEntry>,
+    revision: ULong,
+    decodeCache: NexaPortableProgramDecodeCache?,
+) {
+    data class Committed(
+        val entries: List<NexaVmStateEntry>,
+        val revision: ULong,
+        val decodeCache: NexaPortableProgramDecodeCache?,
+    )
+
+    // These are decoder-owned read-only results. Use reference equality so
+    // publishing a new revision never compares the complete state tree.
+    var current by mutableStateOf(Committed(entries, revision, decodeCache), referentialEqualityPolicy())
+        private set
+
+    fun replace(decoded: NexaPortableDecodedProgram) {
+        current = Committed(decoded.stateEntries, decoded.stateRevision, decoded.decodeCache)
+    }
+
+    fun refresh(snapshot: NexaVmStateSnapshot) {
+        current = current.copy(entries = snapshot.entries, revision = snapshot.stateRevision)
+    }
+}
+
 /**
  * Owns an already-loaded Rust runtime and the native tree projected from its
  * consistent program/state snapshot. Open only after the FFI has accepted the
@@ -135,27 +162,47 @@ internal class NexaPortableRuntimeSession private constructor(
     private var generationValue by mutableLongStateOf(decoded.generation.toLong())
     override val generation: ULong get() = generationValue.toULong()
 
-    /**
-     * Latest decoded snapshot's full-identity entries and state revision,
-     * retained for the generated OTA host's Live handoff export. Updated
-     * inside the same snapshot transactions that publish [bindings], so
-     * the export always matches a published projection.
-     */
-    private var latestStateEntries: List<NexaVmStateEntry> = decoded.stateEntries
-    private var latestStateRevision: ULong = decoded.stateRevision
+    // Published in the same Compose transaction as the native projection.
+    // Readers on IO get one committed record even as UI publishes a new one.
+    private val publishedProjection = NexaPortablePublishedProjection(
+        decoded.stateEntries, decoded.stateRevision, decoded.decodeCache,
+    )
 
     /** Snapshot entries + revision for NXAH Live export (host wiring). */
     internal fun liveExportSnapshot(): Pair<List<NexaVmStateEntry>, ULong> =
-        latestStateEntries to latestStateRevision
+        publishedProjection.current.let { it.entries to it.revision }
+
+    internal class LiveHandoffSource(
+        internal val handle: Long,
+        val snapshot: NexaVmStateSnapshot,
+    )
+
+    /** Capture authoritative VM state without mixing a Compose binding overlay. */
+    internal suspend fun captureLiveHandoffSource(): LiveHandoffSource? = operationMutex.withLock {
+        val handle = runtimeHandle
+        val sourceGeneration = generation
+        if (handle == 0L || pendingPreviousRuntimeHandle != 0L) return@withLock null
+        withContext(Dispatchers.Default) {
+            NexaPortableBindings.stateSnapshot(handle, sourceGeneration, snapshotBuffers)
+                ?.let { LiveHandoffSource(handle, it) }
+        }
+    }
 
     /**
-     * Decoded-program cache of the currently committed program, used to
-     * patch candidate deltas incrementally. Replaced only inside the same
-     * snapshot transaction that swaps [program] (Live activation commit,
-     * rollback restore, post-invoke refresh), so a rejected or rolled-back
-     * candidate never disturbs the confirmed cache.
+     * Read-only freshness check. The session lock covers only its own VM
+     * reader, never an update-store operation or a Compose callback.
      */
-    private var decodeCache: NexaPortableProgramDecodeCache? = decoded.decodeCache
+    internal suspend fun isCurrentLiveHandoffSource(captured: LiveHandoffSource): Boolean =
+        operationMutex.withLock {
+            val snapshot = captured.snapshot
+            if (runtimeHandle != captured.handle || generation != snapshot.generation ||
+                pendingPreviousRuntimeHandle != 0L
+            ) return@withLock false
+            val revision = withContext(Dispatchers.Default) {
+                NexaPortableBindings.stateSnapshotRevision(captured.handle, snapshot.generation, snapshotBuffers)
+            }
+            revision == snapshot.stateRevision
+        }
 
     /** Last structured VM, FFI, or decoder failure; cleared after recovery. */
     var lastFailure by mutableStateOf<NexaPortableProgramResult?>(null)
@@ -172,6 +219,15 @@ internal class NexaPortableRuntimeSession private constructor(
     private var focusedTextInput by mutableStateOf(false)
     private var criticalFlowDepth by mutableIntStateOf(0)
     private var asyncWorkDepth by mutableIntStateOf(0)
+    private val secureStorage = java.util.concurrent.ConcurrentHashMap<String, String>()
+    var customAsyncEffectHandler: (suspend (NexaPortableAsyncEffect) -> NexaGenericCompletion?)? = null
+    var coreEventObserver: ((NexaNavigationEvent) -> Unit)? = null
+
+    init {
+        val sandboxDir = java.io.File(System.getProperty("java.io.tmpdir"), "nexa-portable-sandbox")
+        sandboxDir.mkdirs()
+        NexaPortableBindings.setSandboxRoot(runtimeHandle, sandboxDir.absolutePath)
+    }
 
     fun setTextInputFocused(focused: Boolean) {
         focusedTextInput = focused
@@ -292,12 +348,55 @@ internal class NexaPortableRuntimeSession private constructor(
             if (mapped == NexaPortableProgramResult.Loaded) driveSpawnedEffects()
             return mapped
         }
-        if (arguments.isNotEmpty()) {
-            return publishFailure(NexaPortableProgramResult.NativeFailure(3))
-        }
-        val syncResult = dispatchSynchronous(functionId)
+        val syncResult = dispatchSynchronous(functionId, arguments)
         if (syncResult == NexaPortableProgramResult.Loaded) driveSpawnedEffects()
         return syncResult
+    }
+
+    private suspend fun executeAsyncEffectAndResume(
+        effect: NexaPortableAsyncEffect,
+        sleep: suspend (Long) -> Unit,
+    ): NexaPortableAsyncResult {
+        val grant = NexaPortableBuiltInCapabilities.TIME_SLEEP
+        if (effect.capabilityId == grant.capabilityId) {
+            val errorCode = try {
+                withContext(Dispatchers.IO) {
+                    NexaPortableAsyncEffectExecutor.execute(effect, sleep)
+                } ?: 0u
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                NexaPortableAsyncEffectExecutor.HOST_ERROR_UNSUPPORTED
+            }
+            return operationMutex.withLock {
+                val handle = runtimeHandle
+                if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+                else withContext(Dispatchers.Default) {
+                    NexaPortableBindings.resumeAsync(
+                        runtimeHandle = handle,
+                        effect = effect.token,
+                        errorCode = errorCode,
+                    )
+                }
+            }
+        }
+        val completion = try {
+            customAsyncEffectHandler?.invoke(effect)
+                ?: withContext(Dispatchers.IO) {
+                    NexaPortableAsyncEffectExecutor.executeExtended(effect, secureStorage)
+                }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            NexaGenericCompletion.Failure(e.message ?: "host effect failure")
+        }
+        return operationMutex.withLock {
+            val handle = runtimeHandle
+            if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
+            else withContext(Dispatchers.Default) {
+                NexaPortableBindings.resumeGeneric(handle, effect.token, completion)
+            }
+        }
     }
 
     /**
@@ -319,27 +418,7 @@ internal class NexaPortableRuntimeSession private constructor(
             when (polled) {
                 NexaPortableAsyncResult.QueueEmpty -> return
                 is NexaPortableAsyncResult.Effect -> {
-                    val effect = polled.value
-                    val errorCode = try {
-                        withContext(Dispatchers.IO) {
-                            NexaPortableAsyncEffectExecutor.execute(effect) { delay(it) }
-                        } ?: 0u
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        NexaPortableAsyncEffectExecutor.HOST_ERROR_UNSUPPORTED
-                    }
-                    val resumed = operationMutex.withLock {
-                        val handle = runtimeHandle
-                        if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
-                        else withContext(Dispatchers.Default) {
-                            NexaPortableBindings.resumeAsync(
-                                runtimeHandle = handle,
-                                effect = effect.token,
-                                errorCode = errorCode,
-                            )
-                        }
-                    }
+                    val resumed = executeAsyncEffectAndResume(polled.value) { delay(it) }
                     if (resumed !is NexaPortableAsyncResult.Resumed) return
                     if (refreshAfterAsync() != NexaPortableProgramResult.Loaded) return
                 }
@@ -352,13 +431,16 @@ internal class NexaPortableRuntimeSession private constructor(
     suspend fun dispatch(functionId: UInt): NexaPortableProgramResult =
         dispatch(functionId, 0uL, 0uL)
 
-    private suspend fun dispatchSynchronous(functionId: UInt): NexaPortableProgramResult = operationMutex.withLock {
+    private suspend fun dispatchSynchronous(
+        functionId: UInt,
+        arguments: List<NexaPortableValue> = emptyList(),
+    ): NexaPortableProgramResult = operationMutex.withLock {
         val handle = runtimeHandle
         if (handle == 0L) {
             return@withLock publishFailure(NexaPortableProgramResult.InvalidBuffer)
         }
 
-        val invocation = withContext(Dispatchers.Default) { invokeWithBoundedResult(handle, functionId) }
+        val invocation = withContext(Dispatchers.Default) { invokeWithBoundedResult(handle, functionId, arguments) }
         if (invocation !is NexaPortableProgramResult.Invocation) return@withLock publishFailure(invocation)
         val refresh = refreshLocked(handle)
         if (refresh == NexaPortableProgramResult.Loaded) invocation else refresh
@@ -452,26 +534,7 @@ internal class NexaPortableRuntimeSession private constructor(
                             if (resumed.completed) return resumed
                             continue
                         }
-                        val errorCode = try {
-                            withContext(Dispatchers.IO) {
-                                NexaPortableAsyncEffectExecutor.execute(effect, sleep)
-                            } ?: 0u
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            NexaPortableAsyncEffectExecutor.HOST_ERROR_UNSUPPORTED
-                        }
-                        val resumed = operationMutex.withLock {
-                            val handle = runtimeHandle
-                            if (handle == 0L) NexaPortableAsyncResult.InvalidBuffer
-                            else withContext(Dispatchers.Default) {
-                                NexaPortableBindings.resumeAsync(
-                                    runtimeHandle = handle,
-                                    effect = effect.token,
-                                    errorCode = errorCode,
-                                )
-                            }
-                        }
+                        val resumed = executeAsyncEffectAndResume(effect, sleep)
                         deliveredEffect = null
                         if (resumed !is NexaPortableAsyncResult.Resumed) return resumed
                         val refreshed = refreshAfterAsync()
@@ -748,9 +811,7 @@ internal class NexaPortableRuntimeSession private constructor(
                             stateBindings = preparation.decoded.stateBindings
                             // Promote the candidate cache atomically with the
                             // program swap; a failed commit never reaches here.
-                            decodeCache = preparation.decoded.decodeCache
-                            latestStateEntries = preparation.decoded.stateEntries
-                            latestStateRevision = preparation.decoded.stateRevision
+                            publishedProjection.replace(preparation.decoded)
                             lastFailure = null
                         }
                         committed = true
@@ -846,9 +907,7 @@ internal class NexaPortableRuntimeSession private constructor(
                         resourceDescriptors = rollbackProgram.resourceDescriptors
                         bindings = rollbackBindings
                         stateBindings = rollbackProgram.stateBindings
-                        decodeCache = rollbackProgram.decodeCache
-                        latestStateEntries = rollbackProgram.stateEntries
-                        latestStateRevision = rollbackProgram.stateRevision
+                        publishedProjection.replace(rollbackProgram)
                         lastFailure = null
                     }
                     rolledBack = true
@@ -901,6 +960,11 @@ internal class NexaPortableRuntimeSession private constructor(
     private fun drainNavigation(handle: Long) {
         while (true) {
             val event = NexaPortableBindings.pollNavigation(handle, navigationSize) ?: return
+            if (NexaPortableFastListScrollRegistry.dispatch(event)) continue
+            if (event.stableId.startsWith("nexa.core.")) {
+                coreEventObserver?.invoke(event)
+                continue
+            }
             navigation.back(event)
         }
     }
@@ -923,8 +987,7 @@ internal class NexaPortableRuntimeSession private constructor(
             withContext(uiDispatcher) {
                 Snapshot.withMutableSnapshot {
                     bindings.publish(changes)
-                    latestStateEntries = snapshot.entries
-                    latestStateRevision = snapshot.stateRevision
+                    publishedProjection.refresh(snapshot)
                     lastFailure = null
                 }
             }
@@ -937,10 +1000,8 @@ internal class NexaPortableRuntimeSession private constructor(
                     program = refreshed.value.app
                     resourceDescriptors = refreshed.value.resourceDescriptors
                     stateBindings = refreshed.value.stateBindings
-                    decodeCache = refreshed.value.decodeCache
                     bindings.replaceAllInSnapshot(refreshed.value.initialBindings, refreshed.value.stateEntries)
-                    latestStateEntries = refreshed.value.stateEntries
-                    latestStateRevision = refreshed.value.stateRevision
+                    publishedProjection.replace(refreshed.value)
                     lastFailure = null
                 }
             }
@@ -952,10 +1013,12 @@ internal class NexaPortableRuntimeSession private constructor(
     private fun invokeWithBoundedResult(
         handle: Long,
         functionId: UInt,
+        arguments: List<NexaPortableValue> = emptyList(),
     ): NexaPortableProgramResult {
         val first = NexaPortableBindings.invoke(
             handle,
             functionId,
+            arguments,
             ByteBuffer.allocateDirect(0),
         )
         if (first !is NexaPortableProgramResult.BufferTooSmall) return first
@@ -964,6 +1027,7 @@ internal class NexaPortableRuntimeSession private constructor(
         return NexaPortableBindings.invoke(
             handle,
             functionId,
+            arguments,
             ByteBuffer.allocateDirect(requiredBytes.toInt()),
         )
     }
@@ -989,7 +1053,7 @@ internal class NexaPortableRuntimeSession private constructor(
                 val decoded = try {
                     decodeNexaPortableProgramIncremental(
                         candidate.snapshot,
-                        decodeCache,
+                        publishedProjection.current.decodeCache,
                         encodedDelta,
                     ) ?: decodeNexaPortableProgram(candidate.snapshot)
                 } catch (_: Exception) {

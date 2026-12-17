@@ -3,6 +3,7 @@ app IosInteractionSmoke {
     state taps: Int32 = 0
 
     screen Home {
+        NavigationTitle("Home", backTitle: "Invalid Root Back")
         Column {
             Text("Home Screen")
             Row(gap: 24) {
@@ -36,7 +37,7 @@ app IosInteractionSmoke {
 
     screen Details {
         state picked: String = "No result"
-        NavigationTitle("Details") {
+        NavigationTitle("Details", backTitle: "Return to Home") {
             Toolbar(placement: Trailing) {
                 Button("Pick contact", style: Plain) {
                     Task.launch(executor: TaskExecutor.Main) {
@@ -60,7 +61,7 @@ app IosInteractionSmoke {
     }
 
     screen ContactPicker -> String {
-        NavigationTitle("Contacts")
+        NavigationTitle("Contacts", hideBackButton: true, backTitle: "Hidden Picker Back")
         Column {
             Button("Choose Alice") {
                 Navigation.back(result: "Alice")

@@ -185,16 +185,18 @@ class NexaPortableProgramDecoderTest {
     }
 
     @Test
-    fun acceptsRuntimeAbiUpTo12AndRejectsAbi13() {
-        // ABI 12 host support: manifests up to ABI 12 mount; ABI 13 fails closed.
+    fun acceptsRuntimeAbiUpTo13AndRejectsAbi14() {
+        // ABI 13 host support: manifests up to ABI 13 mount; ABI 14 fails closed.
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 6u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 7u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 8u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 10u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 11u))
         decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 12u))
+        decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 14u))
+        decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 15u))
         assertThrows(IllegalArgumentException::class.java) {
-            decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 13u))
+            decodeNexaPortableProgram(snapshotFor(strings = listOf("First"), minimumRuntimeAbi = 16u))
         }
     }
 
@@ -1129,6 +1131,171 @@ class NexaPortableProgramDecoderTest {
         assertEquals(NexaPortableText.Constant("Open"), link.title)
         assertEquals(8L, link.destination)
         assertEquals("Details", ((decoded.screens.last().content as NexaPortableNode.TextNode).value as NexaPortableText.Constant).value)
+    }
+
+    /** Compiler-generated fixture also consumed by the Swift decoder suite. */
+    @Test
+    fun decodesSharedNavigationLabelFixture() {
+        val path = System.getProperty("nexa.navigationLabelFixture") ?: return
+        val program = File(path).readBytes()
+        val snapshot = NexaPortableRuntimeSnapshot(1uL, 0uL, program, NexaVmStateSnapshot(1uL, 0uL, emptyList()))
+        val app = decodeNexaPortableProgram(snapshot).app
+        assertEquals(2, app.screens.size)
+        val column = app.screens[0].content as NexaPortableNode.ColumnNode
+        assertEquals(4f, column.spacing)
+        assertEquals(3, column.children.size)
+        val (plain, styled, rich) = column.children.map { it as NexaPortableNode.NavigateNode }
+        assertEquals(NexaPortableText.Constant("Plain link"), plain.title)
+        assertEquals(null, plain.richLabel)
+        val styledText = styled.richLabel as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("Styled link"), styledText.value)
+        assertEquals(20.0, requireNotNull(styledText.style?.fontSize), 0.0)
+        val row = rich.richLabel as NexaPortableNode.RowNode
+        assertEquals(8f, row.spacing)
+        assertEquals(2, row.children.size)
+        assertEquals(NexaPortableText.Constant("Rich prefix"), (row.children[0] as NexaPortableNode.TextNode).value)
+        val suffix = row.children[1] as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("Rich suffix"), suffix.value)
+        assertEquals(24.0, requireNotNull(suffix.style?.fontSize), 0.0)
+        for (link in listOf(plain, styled, rich)) assertEquals(app.screens[1].id, link.destination)
+        assertEquals(NexaPortableText.Constant("Destination"), (app.screens[1].content as NexaPortableNode.TextNode).value)
+    }
+
+    private fun richNavigationLinkSnapshot(
+        abi: UInt,
+        destination: Long = 8L,
+        interactive: Boolean = false,
+        destinationArguments: List<TypedValueFixture> = emptyList(),
+    ): NexaPortableRuntimeSnapshot = snapshotFor(
+        strings = emptyList(),
+        minimumRuntimeAbi = abi,
+        constantsSection = section {
+            u32(0u) // types
+            u32(3u) // constants: stack gap, label, destination text
+            u8(4); f64(0.0)
+            u8(5); utf8("Details")
+            u8(5); utf8("Open")
+        },
+        renderTemplates = listOf(
+            TemplateFixture(
+                7u,
+                listOf(100L),
+                listOf(
+                    RenderNodeFixture(
+                        100L, 9, listOf(TypedValueFixture.I64(destination)) + destinationArguments,
+                        listOf(listOf(101L)),
+                    ),
+                    RenderNodeFixture(101L, 5, listOf(TypedValueFixture.ConstantRef(0u)), listOf(listOf(102L, 103L))),
+                    RenderNodeFixture(102L, 1, listOf(TypedValueFixture.ConstantRef(1u))),
+                    if (interactive) {
+                        RenderNodeFixture(
+                            103L, 9, listOf(TypedValueFixture.I64(8L)), listOf(listOf(104L)),
+                        )
+                    } else {
+                        RenderNodeFixture(103L, 1, listOf(TypedValueFixture.ConstantRef(2u)))
+                    },
+                ) + if (interactive) {
+                    listOf(RenderNodeFixture(104L, 1, listOf(TypedValueFixture.ConstantRef(2u))))
+                } else {
+                    emptyList()
+                },
+            ),
+            TemplateFixture(
+                8u, listOf(200L),
+                listOf(RenderNodeFixture(200L, 1, listOf(TypedValueFixture.ConstantRef(1u)))),
+            ),
+        ),
+    )
+
+    @Test
+    fun decodesAbi13PassiveRichNavigationLabel() {
+        val link = decodeNexaPortableProgram(richNavigationLinkSnapshot(13u))
+            .app.screens.first().content as NexaPortableNode.NavigateNode
+        assertEquals(8L, link.destination)
+        val label = link.richLabel as NexaPortableNode.StackNode
+        assertEquals(101L, label.id)
+        val text = label.children[0] as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("Details"), text.value)
+        val secondText = label.children[1] as NexaPortableNode.TextNode
+        assertEquals(NexaPortableText.Constant("Open"), secondText.value)
+        assertEquals(listOf(8L), NexaLiveNavigationMapping.navigateDestinations(link))
+    }
+
+    @Test
+    fun rejectsRichNavigationLabelsWithoutRequiredAbiOrWithInteractiveDescendants() {
+        val old = assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(richNavigationLinkSnapshot(12u))
+        }
+        assertTrue(old.message.orEmpty().contains("requires minimum runtime ABI 13"))
+        val badNested = assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(richNavigationLinkSnapshot(13u, interactive = true))
+        }
+        assertTrue(badNested.message.orEmpty().contains("must be passive"))
+        val badDestination = assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(richNavigationLinkSnapshot(13u, destination = 999L))
+        }
+        assertTrue(badDestination.message.orEmpty().contains("unknown screen template"))
+    }
+
+    @Test
+    fun rejectsDestinationArgumentsForNewRichLabels() {
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(
+                richNavigationLinkSnapshot(13u, destinationArguments = listOf(TypedValueFixture.I64(9L))),
+            )
+        }
+        assertTrue(error.message.orEmpty().contains("does not support destination arguments"))
+    }
+
+    @Test
+    fun preservesStyledTextLabelBindingsOnlyWithNewAbi() {
+        val fingerprint = ByteArray(32) { 7 }
+        fun fixture(abi: UInt, labelStyleField: Int = 16) = snapshotFor(
+            strings = listOf("Open", "Details"),
+            stateSlots = listOf(StateSlotFixture(5u, 2u, fingerprint, null, listOf(7u))),
+            stateBindings = listOf(BindingFixture(7u, fingerprint, listOf(5u))),
+            stateEntries = listOf(
+                NexaVmStateEntry(5u, 2u, fingerprint, NexaPortableValue.StringValue("#112233")),
+            ),
+            minimumRuntimeAbi = abi,
+            renderTemplates = listOf(
+                TemplateFixture(
+                    7u, listOf(100L),
+                    listOf(
+                        RenderNodeFixture(100L, 9, listOf(TypedValueFixture.I64(8L)), listOf(listOf(101L))),
+                        RenderNodeFixture(
+                            101L, 1,
+                            listOf(
+                                TypedValueFixture.ConstantRef(0u),
+                                TypedValueFixture.StyleField(field = labelStyleField, value = TypedValueFixture.BindingRef(7u)),
+                            ),
+                            bindings = listOf(7u),
+                        ),
+                    ),
+                ),
+                TemplateFixture(
+                    8u, listOf(200L),
+                    listOf(RenderNodeFixture(200L, 1, listOf(TypedValueFixture.ConstantRef(1u)))),
+                ),
+            ),
+        )
+        val old = decodeNexaPortableProgram(fixture(12u)).app.screens.first().content as NexaPortableNode.NavigateNode
+        assertEquals(NexaPortableText.Constant("Open"), old.title)
+        assertEquals(null, old.richLabel)
+        val new = decodeNexaPortableProgram(fixture(13u))
+        val link = new.app.screens.first().content as NexaPortableNode.NavigateNode
+        val label = link.richLabel as NexaPortableNode.TextNode
+        assertEquals(old.title, label.value)
+        val field = label.style?.dynamicFields?.single() ?: error("missing label style binding")
+        val source = field.source as NexaPortableValueSource.BindingValue
+        assertEquals(16, field.field)
+        assertEquals(NexaBindingKey(101L, 7), source.key)
+        assertEquals(NexaPortableValue.StringValue("#112233"), source.fallback)
+        assertEquals(listOf(source.key), new.stateBindings[5u])
+        val adapter = assertThrows(IllegalArgumentException::class.java) {
+            decodeNexaPortableProgram(fixture(13u, labelStyleField = 200))
+        }
+        assertTrue(adapter.message.orEmpty().contains("non-visual style fields"))
     }
 
     @Test

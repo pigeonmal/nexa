@@ -114,6 +114,8 @@ enum NexaLiveNavigationMapping {
         switch node {
         case let .navigate(_, _, destination):
             return [destination]
+        case let .navigateLabel(_, label, destination):
+            return [destination] + navigateDestinations(in: label)
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             return children.flatMap(navigateDestinations(in:))
         case let .branch(_, _, child), let .styled(_, _, child), let .componentRef(_, _, child):
@@ -218,12 +220,14 @@ enum NexaOTAHostBootstrap {
                 return .runtimeUnavailable
 
             case let .failed(failure):
-                return await failAndRecover(
-                    selection,
-                    store: store,
-                    mount: mount,
-                    failure: failure
-                )
+                guard selection.slot != .baseline else { return failure }
+                do {
+                    try await store.reportActiveFailure()
+                } catch let error as NexaUpdateStoreError {
+                    return .recoveryFailed(error)
+                } catch {
+                    return .recoveryFailed(.invalidConfiguration("unexpected recovery error: \(error)"))
+                }
             }
         }
         return .recoveryFailed(.invalidSelection)
@@ -350,12 +354,20 @@ enum NexaOTAHostBootstrap {
         let selection: NexaUpdateSelection
         let artifact: NexaUpdateArtifact
         do {
-            healthToken = try await store.commitLive(ticket)
+            _ = try await store.commitLive(ticket)
             selection = try await store.selectStartup()
-            guard selection.releaseSequence == candidateGeneration else {
-                return .invalidProgram
+            guard selection.slot == .candidate,
+                  selection.releaseSequence == candidateGeneration,
+                  let selectedHealthToken = selection.healthConfirmation else {
+                return .storeFailure(.invalidSelection)
             }
             artifact = try await store.copySelected(for: selection)
+            // The navigation mapping and catalog were prepared from the
+            // preview. A sequence alone does not identify those bytes.
+            guard artifact == candidateArtifact else {
+                return .storeFailure(.invalidSelection)
+            }
+            healthToken = selectedHealthToken
         } catch let error as NexaUpdateStoreError {
             return .storeFailure(error)
         } catch {
@@ -386,10 +398,7 @@ enum NexaOTAHostBootstrap {
             return .mountFailed
         }
         do {
-            // selectStartup mints the selection's own health-confirmation
-            // token for the pending-health candidate; the commit token is
-            // superseded by it, so confirm the selection's token when present.
-            try await store.confirmHealthy(selection.healthConfirmation ?? healthToken)
+            try await store.confirmHealthy(healthToken)
         } catch let error as NexaUpdateStoreError {
             return .storeFailure(error)
         } catch {
@@ -501,23 +510,6 @@ enum NexaOTAHostBootstrap {
             return .failed(.runtimeUnavailable)
         case .invalidProgram:
             return .failed(.invalidProgram)
-        }
-    }
-
-    private static func failAndRecover(
-        _ selection: NexaUpdateSelection,
-        store: NexaUpdateStoreClient,
-        mount: Mount,
-        failure: NexaOTAHostBootstrapResult
-    ) async -> NexaOTAHostBootstrapResult {
-        guard selection.slot != .baseline else { return failure }
-        do {
-            try await store.reportActiveFailure()
-            return await mountStartup(using: store, mount: mount)
-        } catch let error as NexaUpdateStoreError {
-            return .recoveryFailed(error)
-        } catch {
-            return .recoveryFailed(.invalidConfiguration("unexpected recovery error: \(error)"))
         }
     }
 }

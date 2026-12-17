@@ -1,5 +1,5 @@
 use crate::line_index::LineIndex;
-use crate::protocol::{Diagnostic, DiagnosticSeverity, Range};
+use crate::protocol::{Diagnostic, DiagnosticSeverity};
 use std::{
     collections::HashMap,
     fs,
@@ -7,7 +7,7 @@ use std::{
 };
 
 use nexa_compiler::{IncrementalProjectCompiler, Target};
-use nexa_diagnostics::{CompileError, CompileWarning, Span};
+use nexa_diagnostics::{CompileError, CompileWarning};
 use nexa_syntax::ast::PluginDependencyConfig;
 
 /// Converts a Nexa source span into an LSP 0-based range for `source`.
@@ -16,9 +16,7 @@ use nexa_syntax::ast::PluginDependencyConfig;
 /// [`LineIndex`] into UTF-16 columns, so multi-line spans and non-ASCII text
 /// map correctly. The lexer's scalar line/column are display hints only and
 /// are not used here.
-pub fn span_to_range(span: &Span, source: &str) -> Range {
-    LineIndex::new(source).span_range(source, span)
-}
+pub use crate::line_index::span_to_range;
 
 /// Converts a Nexa compiler error to an LSP diagnostic for `source`.
 pub fn compile_error_to_diagnostic(error: &CompileError, source: &str) -> Diagnostic {
@@ -33,8 +31,16 @@ pub fn compile_error_to_diagnostic(error: &CompileError, source: &str) -> Diagno
 
 /// Converts a Nexa compiler warning to an LSP diagnostic for `source`.
 pub fn compile_warning_to_diagnostic(warning: &CompileWarning, source: &str) -> Diagnostic {
+    indexed_warning_to_diagnostic(warning, source, &LineIndex::new(source))
+}
+
+fn indexed_warning_to_diagnostic(
+    warning: &CompileWarning,
+    source: &str,
+    index: &LineIndex,
+) -> Diagnostic {
     Diagnostic {
-        range: span_to_range(&warning.span, source),
+        range: index.span_range(source, &warning.span),
         severity: Some(DiagnosticSeverity::Warning),
         message: warning.message.clone(),
         code: Some(warning.code.as_str().to_owned()),
@@ -66,8 +72,10 @@ pub fn check_source(source: &str) -> Vec<Diagnostic> {
     // 2. Full semantic checking and warnings
     match nexa_compiler::compile_with_warnings(source) {
         Ok(compilation) => {
+            let mut index = None;
             for warning in compilation.warnings {
-                diagnostics.push(compile_warning_to_diagnostic(&warning, source));
+                let index = index.get_or_insert_with(|| LineIndex::new(source));
+                diagnostics.push(indexed_warning_to_diagnostic(&warning, source, index));
             }
         }
         Err(err) => {
@@ -126,6 +134,7 @@ pub fn check_project_document(
         &overrides,
     ) {
         Ok(compilations) => {
+            let mut index = None;
             for warning in compilations
                 .into_iter()
                 .flat_map(|compile| compile.warnings)
@@ -133,7 +142,8 @@ pub fn check_project_document(
                 if diagnostic_belongs_to(&warning.file, &active_path)
                     || (warning.file.is_none() && entry_path == active_path)
                 {
-                    diagnostics.push(compile_warning_to_diagnostic(&warning, source));
+                    let index = index.get_or_insert_with(|| LineIndex::new(source));
+                    diagnostics.push(indexed_warning_to_diagnostic(&warning, source, index));
                 }
             }
         }

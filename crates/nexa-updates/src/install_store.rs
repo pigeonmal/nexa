@@ -7,25 +7,39 @@
 //! (see [`InstallStore::collect_garbage`]); the healthy open/select path never
 //! scans the directory.
 
+#[cfg(unix)]
+use crate::install_rollout_bucket;
 use crate::{
     ActivationPolicy, BundleArtifact, HostPolicy, LiveActivationOutcome, LiveActivationTicket,
     LiveDeferReason, RecoveryError, RecoveryLedger, RecoveryOutcome, RecoveryProgram, RecoverySlot,
-    Sha256Digest, StartupSelection, StorageMigration, TrustedBundleKey, UpdateError,
-    VerifiedBundle, rollout_admits, rollout_bucket, storage_transition, verify_bundle,
+    RolloutCohort, Sha256Digest, StartupSelection, StorageMigration, StorageTransition,
+    TrustedBundleKey, UpdateError, VerifiedBundle, rollout_admits, rollout_bucket,
+    storage_transition, verify_bundle,
 };
 use nexa_program::PortableProgram;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const STORE_SCHEMA_VERSION: u16 = 2;
 const MAX_STORE_RECORD_BYTES: u64 = 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+mod cohort_sidecar;
+
+fn discard_inline_cohort_identity<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +72,21 @@ struct StoreRecord {
     /// existed (admitted as 100%).
     #[serde(default)]
     candidate_rollout_percent: Option<u8>,
+    /// Never import an inline seed from an older experimental ledger;
+    /// after restore it would represent the source device's identity.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "discard_inline_cohort_identity",
+        rename = "install_rollout_identity"
+    )]
+    _discarded_inline_cohort_identity: (),
+    /// Only a candidate-scoped commitment may enter the backup-eligible ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_install_commitment: Option<Sha256Digest>,
+    /// Absent in older stores and after staging a legacy v1 manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_rollout_cohort: Option<RolloutCohort>,
     /// True while the staged candidate declares `ResetRequired`: the host
     /// must clear app storage on first launch of that artifact. Cleared
     /// when the candidate leaves the candidate slot (promotion, failure,
@@ -142,9 +171,16 @@ pub struct StartupProgram {
 /// calls on this instance additionally require `&mut self`.
 pub struct InstallStore {
     root: PathBuf,
+    #[cfg(unix)]
+    protected_cohort_directory: Option<PathBuf>,
     _lock: StoreLock,
     trusted_keys: Vec<TrustedBundleKey>,
     host: HostPolicy,
+    storage_carry_only: bool,
+    // A visible but unconfirmed ledger publication quarantines this handle.
+    ledger_quarantined: bool,
+    // A reopened handle syncs its current ledger before any destructive GC.
+    ledger_root_synced: bool,
     record: StoreRecord,
 }
 
@@ -217,14 +253,22 @@ impl InstallStore {
             candidate_storage_schema_version: None,
             candidate_storage_migration: None,
             candidate_rollout_percent: None,
+            _discarded_inline_cohort_identity: (),
+            candidate_install_commitment: None,
+            candidate_rollout_cohort: None,
             candidate_storage_reset_pending: false,
         };
-        persist_record(&root, &record)?;
-        let mut store = Self {
+        persist_record(&root, &record).map_err(AtomicWriteFailure::into_update_error)?;
+        let store = Self {
             root,
+            #[cfg(unix)]
+            protected_cohort_directory: None,
             _lock: lock,
             trusted_keys,
             host,
+            storage_carry_only: false,
+            ledger_quarantined: false,
+            ledger_root_synced: true,
             record,
         };
         // A previous aborted initialize may have left artifact bytes behind
@@ -253,15 +297,34 @@ impl InstallStore {
             return Err(UpdateError::Incompatible("embedded baseline identity"));
         }
         validate_program_for_host(embedded_baseline, &host)?;
-        let stored_baseline = read_artifact(&root, baseline.digest)?;
-        if stored_baseline != embedded_baseline {
-            return Err(UpdateError::DigestMismatch("embedded baseline"));
+        match read_artifact(&root, baseline.digest) {
+            Ok(stored_baseline) if stored_baseline == embedded_baseline => {}
+            Ok(_) => return Err(UpdateError::DigestMismatch("embedded baseline")),
+            Err(error) => {
+                let path = artifact_path(&root, baseline.digest);
+                if matches!(fs::symlink_metadata(&path), Err(ref missing) if missing.kind() == std::io::ErrorKind::NotFound)
+                {
+                    // This cache has an independent, verified source in the
+                    // installed host. Repair absence without resetting the
+                    // ledger or disturbing a retained signed release.
+                    write_artifact(&root, baseline.digest, embedded_baseline)?;
+                } else {
+                    // A present-but-invalid or unreadable entry is not
+                    // absence. Preserve it and report the original error.
+                    return Err(error);
+                }
+            }
         }
         let mut store = Self {
             root,
+            #[cfg(unix)]
+            protected_cohort_directory: None,
             _lock: lock,
             trusted_keys,
             host,
+            storage_carry_only: false,
+            ledger_quarantined: false,
+            ledger_root_synced: false,
             record,
         };
         if store.record.pending_health.is_some() {
@@ -275,8 +338,7 @@ impl InstallStore {
             if next.ledger.last_known_good().is_none() {
                 next.last_known_good_storage_schema_version = None;
             }
-            persist_record(&store.root, &next)?;
-            store.record = next;
+            store.commit_record(next)?;
             // The fallback ledger is already durable; now prune the rejected
             // candidate. A healthy reopen takes no GC branch, so the measured
             // cold-start path gains no directory scan.
@@ -285,6 +347,79 @@ impl InstallStore {
         Ok(store)
     }
 
+    /// Configure a separate *existing*, app-private, backup-excluded host
+    /// directory before selecting or staging schema-2 candidates. The
+    /// trusted host is responsible for native backup exclusion. A store
+    /// without this configuration can still run and stage v1 releases.
+    #[cfg(unix)]
+    pub fn configure_install_rollout_directory(
+        &mut self,
+        directory: &Path,
+    ) -> Result<(), UpdateError> {
+        let checked = cohort_sidecar::checked_directory(&self.root, directory)?;
+        if self
+            .protected_cohort_directory
+            .as_ref()
+            .is_some_and(|previous| previous != &checked)
+        {
+            return Err(UpdateError::Invalid(
+                "rollout cohort directory cannot change while open",
+            ));
+        }
+        self.protected_cohort_directory = Some(checked);
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn configure_install_rollout_directory(
+        &mut self,
+        _directory: &Path,
+    ) -> Result<(), UpdateError> {
+        Err(UpdateError::Incompatible(
+            "protected installation rollout is unavailable",
+        ))
+    }
+
+    /// Restrict new activation to data carried at the existing schema
+    /// version. Call before selecting/staging when the host does not execute
+    /// migrations or resets. The Rust default still supports an external
+    /// migration executor; setting this host restriction is irreversible
+    /// for the lifetime of the opened store.
+    pub fn require_carry_only_storage(&mut self) {
+        self.storage_carry_only = true;
+    }
+
+    fn check_candidate_storage(
+        &self,
+        candidate_version: u64,
+        migration: StorageMigration,
+    ) -> Result<(), UpdateError> {
+        let transition = storage_transition(
+            candidate_version,
+            migration,
+            fallback_active_storage_version(&self.record),
+        )?;
+        if self.storage_carry_only && transition != StorageTransition::Carry {
+            return Err(UpdateError::Incompatible(
+                "host cannot execute persistent storage migrations or resets",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_cached_storage_for_native_activation(&self) -> Result<(), UpdateError> {
+        if self.storage_carry_only && self.record.ledger.candidate().is_some() {
+            self.check_candidate_storage(
+                self.record
+                    .candidate_storage_schema_version
+                    .unwrap_or_else(|| fallback_active_storage_version(&self.record)),
+                self.record.candidate_storage_migration.unwrap_or_default(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Last confirmed in-memory ledger; diagnostic only while quarantined.
     pub fn ledger(&self) -> &RecoveryLedger {
         &self.record.ledger
     }
@@ -341,6 +476,7 @@ impl InstallStore {
     /// Verify a complete signed bundle before storing it and adding its digest
     /// to the candidate recovery position.
     pub fn stage_bundle(&mut self, bundle_bytes: &[u8]) -> Result<RecoveryOutcome, UpdateError> {
+        self.ensure_ledger_available()?;
         let artifact = BundleArtifact::decode(bundle_bytes)?;
         let verified = verify_bundle(
             &artifact.signed_manifest,
@@ -357,22 +493,37 @@ impl InstallStore {
         // membership deliberately does NOT reject here: an out-of-cohort
         // candidate stays staged (ledger-reachable, never GC'd) until a
         // later bundle raises the percent for a newer release.
-        let active_version = fallback_active_storage_version(&self.record);
-        storage_transition(
-            verified.storage_schema_version,
-            verified.storage_migration,
-            active_version,
-        )?;
+        self.check_candidate_storage(verified.storage_schema_version, verified.storage_migration)?;
         let digest = Sha256Digest::of(bundle_bytes);
         let recovery_program = RecoveryProgram::new(verified.release_sequence, digest);
         let mut next = self.record.clone();
-        let outcome = next
-            .ledger
-            .stage_candidate(recovery_program)
-            .map_err(recovery_error)?;
+        // A retained excluded v2 release has never produced a native preview
+        // or activation ticket. Allow a verified newer v2 release to replace
+        // it, otherwise those installations could never receive a raise.
+        let replacing_excluded = verified.rollout_cohort == RolloutCohort::InstallV1
+            && next.candidate_rollout_cohort == Some(RolloutCohort::InstallV1)
+            && next.ledger.candidate().is_some_and(|candidate| {
+                !self.candidate_rollout_admits(
+                    candidate.release_sequence,
+                    next.candidate_rollout_percent.unwrap_or(100),
+                )
+            });
+        let outcome = if replacing_excluded {
+            next.ledger.advance_staged_candidate(recovery_program)
+        } else {
+            next.ledger.stage_candidate(recovery_program)
+        }
+        .map_err(recovery_error)?;
         next.candidate_storage_schema_version = Some(verified.storage_schema_version);
         next.candidate_storage_migration = Some(verified.storage_migration);
         next.candidate_rollout_percent = Some(verified.rollout_percent.unwrap_or(100).min(100));
+        next.candidate_install_commitment = match verified.rollout_cohort {
+            RolloutCohort::LegacyHostRelease => None,
+            RolloutCohort::InstallV1 => Some(self.create_candidate_commitment(digest)?),
+        };
+        next.candidate_rollout_cohort = next
+            .candidate_install_commitment
+            .map(|_| RolloutCohort::InstallV1);
         next.candidate_storage_reset_pending =
             verified.storage_migration == StorageMigration::ResetRequired;
         next.candidate_policy = Some(
@@ -385,8 +536,12 @@ impl InstallStore {
             },
         );
         write_artifact(&self.root, digest, bundle_bytes)?;
-        persist_record(&self.root, &next)?;
-        self.record = next;
+        self.commit_record(next)?;
+
+        if replacing_excluded {
+            // The new ledger is durable before pruning the old artifact.
+            let _ = self.collect_garbage();
+        }
         Ok(outcome)
     }
 
@@ -394,6 +549,7 @@ impl InstallStore {
     /// bytes are marked pending health so the next process start can roll back
     /// an interrupted launch.
     pub fn select_for_startup(&mut self) -> Result<StartupProgram, UpdateError> {
+        self.ensure_ledger_available()?;
         for _ in 0..3 {
             let mut next = self.record.clone();
             // A merely staged candidate is gated on its verified manifest
@@ -413,14 +569,10 @@ impl InstallStore {
             if let Some(candidate) = staged_candidate {
                 match self.read_verified_program(candidate, false, false) {
                     Ok(mut output) => {
-                        let bucket = rollout_bucket(
-                            &self.host.runtime.host_id,
-                            &self.host.app_id,
-                            &self.host.channel,
+                        let admitted = self.candidate_rollout_admits(
                             candidate.release_sequence,
+                            output.rollout_percent.unwrap_or(100),
                         );
-                        let admitted =
-                            rollout_admits(bucket, output.rollout_percent.unwrap_or(100));
                         let storage_ok = storage_transition(
                             output.storage_schema_version,
                             output.storage_migration,
@@ -432,10 +584,9 @@ impl InstallStore {
                             let health_attempt =
                                 allocate_health_attempt(&mut next, candidate.digest)?;
                             next.pending_health = Some(health_attempt);
-                            persist_record(&self.root, &next)?;
+                            self.commit_record(next)?;
                             output.selection = Some(selection);
                             output.health_attempt = Some(health_attempt);
-                            self.record = next;
                             return Ok(output);
                         }
                         let selection = next.ledger.select_on_startup_without_candidate();
@@ -451,10 +602,9 @@ impl InstallStore {
                         match self.read_verified_program(program, is_baseline, true) {
                             Ok(mut fallback) => {
                                 next.pending_health = None;
-                                persist_record(&self.root, &next)?;
+                                self.commit_record(next)?;
                                 fallback.selection = Some(selection);
                                 fallback.health_attempt = None;
-                                self.record = next;
                                 return Ok(fallback);
                             }
                             Err(error) if !is_baseline => {
@@ -465,8 +615,7 @@ impl InstallStore {
                                 next.ledger.report_active_failure();
                                 next.pending_health = None;
                                 next.last_known_good_storage_schema_version = None;
-                                persist_record(&self.root, &next)?;
-                                self.record = next;
+                                self.commit_record(next)?;
                                 let _ = self.collect_garbage();
                                 let _ = error;
                                 continue;
@@ -483,8 +632,7 @@ impl InstallStore {
                         if next.ledger.last_known_good().is_none() {
                             next.last_known_good_storage_schema_version = None;
                         }
-                        persist_record(&self.root, &next)?;
-                        self.record = next;
+                        self.commit_record(next)?;
                         let _ = self.collect_garbage();
                         let _ = error;
                         continue;
@@ -510,10 +658,9 @@ impl InstallStore {
                         None
                     };
                     next.pending_health = health_attempt;
-                    persist_record(&self.root, &next)?;
+                    self.commit_record(next)?;
                     output.selection = Some(selection);
                     output.health_attempt = health_attempt;
-                    self.record = next;
                     return Ok(output);
                 }
                 Err(error) if !is_baseline => {
@@ -524,8 +671,7 @@ impl InstallStore {
                     if next.ledger.last_known_good().is_none() {
                         next.last_known_good_storage_schema_version = None;
                     }
-                    persist_record(&self.root, &next)?;
-                    self.record = next;
+                    self.commit_record(next)?;
                     // Only this unverifiable-artifact fallback prunes; the
                     // successful selection path above performs no GC work.
                     let _ = self.collect_garbage();
@@ -543,15 +689,8 @@ impl InstallStore {
         &mut self,
         attempt: HealthAttemptToken,
     ) -> Result<RecoveryOutcome, UpdateError> {
-        if self.record.pending_health != Some(attempt)
-            || self.record.ledger.active_slot() != RecoverySlot::Candidate
-            || self
-                .record
-                .ledger
-                .candidate()
-                .map(|candidate| candidate.digest)
-                != Some(attempt.artifact_digest)
-        {
+        self.ensure_ledger_available()?;
+        if !self.has_exact_pending_health(attempt) {
             return Err(UpdateError::Invalid("stale OTA health confirmation"));
         }
         let mut next = self.record.clone();
@@ -571,15 +710,44 @@ impl InstallStore {
         clear_candidate_storage(&mut next);
         next.pending_health = None;
         next.candidate_policy = None;
-        persist_record(&self.root, &next)?;
-        self.record = next;
+        self.commit_record(next)?;
+
         // Promotion replaced the previous last-known-good slot; its artifact
         // (and any other orphan) is now unreachable and is pruned.
         let _ = self.collect_garbage();
         Ok(outcome)
     }
 
+    fn has_exact_pending_health(&self, attempt: HealthAttemptToken) -> bool {
+        self.record.pending_health == Some(attempt)
+            && self.record.ledger.active_slot() == RecoverySlot::Candidate
+            && self
+                .record
+                .ledger
+                .candidate()
+                .map(|candidate| candidate.digest)
+                == Some(attempt.artifact_digest)
+    }
+
+    /// Rejects only the still-pending candidate activation identified by `attempt`.
+    /// A superseded or already-resolved attempt cannot reject the current program.
+    pub fn reject_pending_health(
+        &mut self,
+        attempt: HealthAttemptToken,
+    ) -> Result<RecoveryOutcome, UpdateError> {
+        self.ensure_ledger_available()?;
+        if !self.has_exact_pending_health(attempt) {
+            return Err(UpdateError::Invalid("stale OTA health rejection"));
+        }
+        self.persist_active_failure()
+    }
+
     pub fn report_active_failure(&mut self) -> Result<RecoveryOutcome, UpdateError> {
+        self.ensure_ledger_available()?;
+        self.persist_active_failure()
+    }
+
+    fn persist_active_failure(&mut self) -> Result<RecoveryOutcome, UpdateError> {
         let mut next = self.record.clone();
         let outcome = next.ledger.report_active_failure();
         next.pending_health = None;
@@ -590,14 +758,15 @@ impl InstallStore {
         if next.ledger.last_known_good().is_none() {
             next.last_known_good_storage_schema_version = None;
         }
-        persist_record(&self.root, &next)?;
-        self.record = next;
+        self.commit_record(next)?;
+
         // The failed candidate/last-known-good is no longer referenced.
         let _ = self.collect_garbage();
         Ok(outcome)
     }
 
     pub fn rollback(&mut self) -> Result<RecoveryOutcome, UpdateError> {
+        self.ensure_ledger_available()?;
         let mut next = self.record.clone();
         let outcome = next.ledger.rollback().map_err(recovery_error)?;
         next.pending_health = None;
@@ -608,8 +777,8 @@ impl InstallStore {
         if next.ledger.last_known_good().is_none() {
             next.last_known_good_storage_schema_version = None;
         }
-        persist_record(&self.root, &next)?;
-        self.record = next;
+        self.commit_record(next)?;
+
         // The rolled-back candidate/last-known-good is no longer referenced.
         let _ = self.collect_garbage();
         Ok(outcome)
@@ -634,21 +803,17 @@ impl InstallStore {
         &mut self,
         defer_reason: Option<crate::LiveDeferReason>,
     ) -> Result<LiveActivationOutcome, UpdateError> {
+        self.ensure_ledger_available()?;
         if self.record.candidate_policy != Some(ActivationPolicy::Live) {
             return Err(UpdateError::Invalid(
                 "signed bundle policy does not permit Live activation",
             ));
         }
+        self.check_cached_storage_for_native_activation()?;
         let mut effective_defer_reason = defer_reason;
         if let Some(candidate) = self.record.ledger.candidate() {
-            let bucket = rollout_bucket(
-                &self.host.runtime.host_id,
-                &self.host.app_id,
-                &self.host.channel,
-                candidate.release_sequence,
-            );
             let effective_percent = self.record.candidate_rollout_percent.unwrap_or(100);
-            if !rollout_admits(bucket, effective_percent) {
+            if !self.candidate_rollout_admits(candidate.release_sequence, effective_percent) {
                 return Err(UpdateError::Incompatible(
                     "candidate release is outside the staged rollout cohort",
                 ));
@@ -680,6 +845,20 @@ impl InstallStore {
         &mut self,
         ticket: LiveActivationTicket,
     ) -> Result<CommittedLiveActivation, UpdateError> {
+        self.ensure_ledger_available()?;
+        self.check_cached_storage_for_native_activation()?;
+        if self.record.candidate_rollout_cohort == Some(RolloutCohort::InstallV1)
+            && !self.record.ledger.candidate().is_some_and(|candidate| {
+                self.candidate_rollout_admits(
+                    candidate.release_sequence,
+                    self.record.candidate_rollout_percent.unwrap_or(100),
+                )
+            })
+        {
+            return Err(UpdateError::Incompatible(
+                "candidate is not bound to the local installation rollout identity",
+            ));
+        }
         let mut next = self.record.clone();
         let outcome = next.ledger.commit_live(ticket).map_err(recovery_error)?;
         let candidate = next
@@ -688,8 +867,8 @@ impl InstallStore {
             .ok_or(UpdateError::Invalid("live candidate disappeared"))?;
         let health_attempt = allocate_health_attempt(&mut next, candidate.digest)?;
         next.pending_health = Some(health_attempt);
-        persist_record(&self.root, &next)?;
-        self.record = next;
+        self.commit_record(next)?;
+
         Ok(CommittedLiveActivation {
             outcome,
             health_attempt,
@@ -706,6 +885,7 @@ impl InstallStore {
     /// remains staged. A candidate that is already active-pending-health
     /// was admitted at selection/commit time and is returned as before.
     pub fn verified_candidate(&self) -> Result<StartupProgram, UpdateError> {
+        self.ensure_ledger_available()?;
         let candidate = self
             .record
             .ledger
@@ -713,13 +893,10 @@ impl InstallStore {
             .ok_or(UpdateError::Invalid("no OTA candidate is staged"))?;
         let program = self.read_verified_program(candidate, false, false)?;
         if self.record.ledger.active_slot() != RecoverySlot::Candidate {
-            let bucket = rollout_bucket(
-                &self.host.runtime.host_id,
-                &self.host.app_id,
-                &self.host.channel,
+            if !self.candidate_rollout_admits(
                 candidate.release_sequence,
-            );
-            if !rollout_admits(bucket, program.rollout_percent.unwrap_or(100)) {
+                program.rollout_percent.unwrap_or(100),
+            ) {
                 return Err(UpdateError::Incompatible(
                     "candidate release is outside the staged rollout cohort",
                 ));
@@ -731,6 +908,72 @@ impl InstallStore {
             )?;
         }
         Ok(program)
+    }
+
+    fn candidate_rollout_admits(&self, release_sequence: u64, percent: u8) -> bool {
+        let bucket = match self.record.candidate_rollout_cohort {
+            Some(RolloutCohort::InstallV1) => {
+                let Some(bucket) = self.bound_install_bucket(release_sequence) else {
+                    return false;
+                };
+                bucket
+            }
+            None | Some(RolloutCohort::LegacyHostRelease) => rollout_bucket(
+                &self.host.runtime.host_id,
+                &self.host.app_id,
+                &self.host.channel,
+                release_sequence,
+            ),
+        };
+        rollout_admits(bucket, percent)
+    }
+
+    #[cfg(unix)]
+    fn create_candidate_commitment(
+        &self,
+        digest: Sha256Digest,
+    ) -> Result<Sha256Digest, UpdateError> {
+        let directory =
+            self.protected_cohort_directory
+                .as_deref()
+                .ok_or(UpdateError::Incompatible(
+                    "protected installation rollout directory is unavailable",
+                ))?;
+        Ok(cohort_sidecar::load_or_create(directory)?.commitment(digest))
+    }
+
+    #[cfg(not(unix))]
+    fn create_candidate_commitment(&self, _: Sha256Digest) -> Result<Sha256Digest, UpdateError> {
+        Err(UpdateError::Incompatible(
+            "protected installation rollout is unavailable",
+        ))
+    }
+
+    #[cfg(unix)]
+    fn bound_install_bucket(&self, release_sequence: u64) -> Option<u8> {
+        let candidate = self
+            .record
+            .ledger
+            .candidate()
+            .filter(|item| item.release_sequence == release_sequence)?;
+        let expected = self.record.candidate_install_commitment?;
+        let directory = self.protected_cohort_directory.as_deref()?;
+        // Losing the identity (e.g. after backup restore) cannot enroll a
+        // staged candidate. For availability, callers fall back to LKG.
+        let identity = cohort_sidecar::load(directory).ok()??;
+        if identity.commitment(candidate.digest) != expected {
+            return None;
+        }
+        Some(install_rollout_bucket(
+            identity.seed(),
+            &self.host.app_id,
+            &self.host.channel,
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn bound_install_bucket(&self, _: u64) -> Option<u8> {
+        None
     }
 
     /// Physically prune every artifact under `artifacts/` that the ledger
@@ -762,8 +1005,52 @@ impl InstallStore {
     /// crash-safe because it always follows the durable ledger transition:
     /// interrupting it leaves unreachable entries for the next GC, and a
     /// partially removed orphan directory remains unreachable by name.
-    pub fn collect_garbage(&mut self) -> usize {
+    pub fn collect_garbage(&self) -> usize {
+        if self.ledger_quarantined
+            || (!self.ledger_root_synced && sync_directory(&self.root).is_err())
+        {
+            return 0;
+        }
         collect_unreachable_artifacts(&self.root, &self.record)
+    }
+
+    /// Reject new activation, preview and ledger mutations after an
+    /// indeterminate publication. Close and reopen to recover from disk.
+    /// Observation of the last known record is not activation evidence.
+    pub fn ensure_ledger_available(&self) -> Result<(), UpdateError> {
+        if self.ledger_quarantined {
+            return Err(UpdateError::Storage(
+                "OTA ledger durability is uncertain; close and reopen the update store".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_record(&mut self, next: StoreRecord) -> Result<(), UpdateError> {
+        self.commit_record_with(next, persist_record)
+    }
+
+    fn commit_record_with(
+        &mut self,
+        next: StoreRecord,
+        persist: impl FnOnce(&Path, &StoreRecord) -> Result<(), AtomicWriteFailure>,
+    ) -> Result<(), UpdateError> {
+        self.ensure_ledger_available()?;
+        match persist(&self.root, &next) {
+            Ok(()) => {
+                self.record = next;
+                self.ledger_root_synced = true;
+                Ok(())
+            }
+            Err(AtomicWriteFailure::BeforePublish(error)) => Err(error),
+            Err(AtomicWriteFailure::AfterPublish(error)) => {
+                self.ledger_quarantined = true;
+                self.ledger_root_synced = false;
+                Err(UpdateError::Storage(format!(
+                    "OTA ledger directory sync failed after publication; close and reopen the update store ({error})"
+                )))
+            }
+        }
     }
 
     fn read_verified_program(
@@ -822,6 +1109,26 @@ impl InstallStore {
             &artifact.program_bytes,
             &artifact.resources,
         )?;
+        if !allow_rollback
+            && (self
+                .record
+                .candidate_rollout_cohort
+                .unwrap_or(RolloutCohort::LegacyHostRelease)
+                != verified.rollout_cohort
+                || (verified.rollout_cohort == RolloutCohort::InstallV1
+                    && self.record.candidate_rollout_percent != verified.rollout_percent))
+        {
+            return Err(UpdateError::Incompatible("stored rollout cohort policy"));
+        }
+        if self.storage_carry_only && !allow_rollback {
+            // Re-evaluate the freshly signed manifest before preview or boot.
+            // A non-carry bundle staged by an older host must not mount.
+            // Confirmed fallback releases are not re-migrated.
+            self.check_candidate_storage(
+                verified.storage_schema_version,
+                verified.storage_migration,
+            )?;
+        }
         Ok(startup_program(recovery, verified, artifact))
     }
 }
@@ -877,6 +1184,8 @@ fn clear_candidate_storage(record: &mut StoreRecord) {
     record.candidate_storage_schema_version = None;
     record.candidate_storage_migration = None;
     record.candidate_rollout_percent = None;
+    record.candidate_rollout_cohort = None;
+    record.candidate_install_commitment = None;
     record.candidate_storage_reset_pending = false;
 }
 
@@ -895,6 +1204,16 @@ fn validate_program_for_host(
         return Err(UpdateError::Incompatible("component contract version"));
     }
     for capability in &program.capabilities {
+        let is_builtin_abi15_cap = host.runtime.vm_abi >= nexa_program::UNIVERSAL_OTA_RUNTIME_ABI
+            && capability.abi_version == 1
+            && (capability.stable_id.starts_with("nexa.core.")
+                || capability.stable_id.starts_with("navigation.")
+                || capability
+                    .stable_id
+                    .starts_with("component-ref.nexa-fast-list-ref."));
+        if is_builtin_abi15_cap {
+            continue;
+        }
         match host.allowed_capabilities.get(&capability.stable_id) {
             Some(version) if *version == capability.abi_version => (),
             _ => return Err(UpdateError::CapabilityDenied(capability.stable_id.clone())),
@@ -1003,6 +1322,22 @@ fn validate_record(record: &StoreRecord) -> Result<(), UpdateError> {
             "OTA candidate rollout percent is invalid",
         ));
     }
+    if record.candidate_rollout_cohort.is_some()
+        && (!has_candidate
+            || record.candidate_rollout_cohort != Some(RolloutCohort::InstallV1)
+            || record.candidate_rollout_percent.is_none())
+    {
+        return Err(UpdateError::Invalid(
+            "invalid stored installation rollout cohort",
+        ));
+    }
+    if record.candidate_install_commitment.is_some()
+        && record.candidate_rollout_cohort != Some(RolloutCohort::InstallV1)
+    {
+        return Err(UpdateError::Invalid(
+            "orphan installation rollout commitment",
+        ));
+    }
     if record.last_known_good_storage_schema_version.is_some()
         && record.ledger.last_known_good().is_none()
     {
@@ -1014,13 +1349,12 @@ fn validate_record(record: &StoreRecord) -> Result<(), UpdateError> {
 }
 
 fn read_record(root: &Path) -> Result<StoreRecord, UpdateError> {
-    let path = root.join("install-state.json");
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(storage_error)?
-        .take(MAX_STORE_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(storage_error)?;
+    let bytes = crate::bounded_file::read_regular_file(
+        &root.join("install-state.json"),
+        MAX_STORE_RECORD_BYTES,
+        "OTA install-state bytes",
+        false,
+    )?;
     decode_record(&bytes)
 }
 
@@ -1031,39 +1365,62 @@ fn decode_record(bytes: &[u8]) -> Result<StoreRecord, UpdateError> {
     serde_json::from_slice(bytes).map_err(|_| UpdateError::Invalid("OTA install-state encoding"))
 }
 
-fn persist_record(root: &Path, record: &StoreRecord) -> Result<(), UpdateError> {
+fn persist_record(root: &Path, record: &StoreRecord) -> Result<(), AtomicWriteFailure> {
+    persist_record_with_sync(root, record, sync_directory)
+}
+
+fn persist_record_with_sync(
+    root: &Path,
+    record: &StoreRecord,
+    sync: impl FnOnce(&Path) -> Result<(), UpdateError>,
+) -> Result<(), AtomicWriteFailure> {
     validate_record(record)?;
     let bytes =
         serde_json::to_vec(record).map_err(|error| UpdateError::Storage(error.to_string()))?;
     if bytes.len() as u64 > MAX_STORE_RECORD_BYTES {
-        return Err(UpdateError::Limit("OTA install-state bytes"));
+        return Err(UpdateError::Limit("OTA install-state bytes").into());
     }
-    atomic_write(&root.join("install-state.json"), &bytes)
+    atomic_write(&root.join("install-state.json"), &bytes, sync)
 }
 
 fn write_artifact(root: &Path, digest: Sha256Digest, bytes: &[u8]) -> Result<(), UpdateError> {
     if bytes.len() > crate::MAX_BUNDLE_ARTIFACT_BYTES {
         return Err(UpdateError::Limit("OTA install artifact bytes"));
     }
-    fs::create_dir_all(root.join("artifacts")).map_err(storage_error)?;
+    let artifacts = root.join("artifacts");
+    fs::create_dir_all(&artifacts).map_err(storage_error)?;
     let path = artifact_path(root, digest);
     if path.exists() {
-        let existing = read_artifact(root, digest)?;
-        if existing != bytes {
-            return Err(UpdateError::DigestMismatch("content-addressed artifact"));
-        }
-        return Ok(());
+        return reuse_artifact(root, &artifacts, digest, bytes, sync_directory);
     }
-    atomic_write(&path, bytes)
+    atomic_write(&path, bytes, sync_directory).map_err(AtomicWriteFailure::into_update_error)
+}
+
+fn reuse_artifact(
+    root: &Path,
+    artifacts_directory: &Path,
+    digest: Sha256Digest,
+    bytes: &[u8],
+    sync_directory: impl FnOnce(&Path) -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
+    let existing = read_artifact(root, digest)?;
+    if existing != bytes {
+        return Err(UpdateError::DigestMismatch("content-addressed artifact"));
+    }
+    // A previous attempt can leave a visible but not durable rename after
+    // file fsync succeeds and the artifacts-directory fsync fails. The
+    // subsequent ledger commit fsyncs a different directory. Make this
+    // entry durable first; a failed check must not allow ledger publication.
+    sync_directory(artifacts_directory)
 }
 
 fn read_artifact(root: &Path, digest: Sha256Digest) -> Result<Vec<u8>, UpdateError> {
-    let path = artifact_path(root, digest);
-    let metadata = fs::metadata(&path).map_err(storage_error)?;
-    if metadata.len() > crate::MAX_BUNDLE_ARTIFACT_BYTES as u64 {
-        return Err(UpdateError::Limit("OTA stored artifact bytes"));
-    }
-    fs::read(path).map_err(storage_error)
+    crate::bounded_file::read_regular_file(
+        &artifact_path(root, digest),
+        crate::MAX_BUNDLE_ARTIFACT_BYTES as u64,
+        "OTA stored artifact bytes",
+        false,
+    )
 }
 
 fn artifact_path(root: &Path, digest: Sha256Digest) -> PathBuf {
@@ -1159,7 +1516,37 @@ fn collect_unreachable_artifacts(root: &Path, record: &StoreRecord) -> usize {
     removed
 }
 
-fn atomic_write(destination: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
+#[derive(Debug)]
+enum AtomicWriteFailure {
+    BeforePublish(UpdateError),
+    AfterPublish(UpdateError),
+}
+
+impl From<UpdateError> for AtomicWriteFailure {
+    fn from(error: UpdateError) -> Self {
+        Self::BeforePublish(error)
+    }
+}
+
+impl AtomicWriteFailure {
+    fn into_update_error(self) -> UpdateError {
+        match self {
+            Self::BeforePublish(error) | Self::AfterPublish(error) => error,
+        }
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<(), UpdateError> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(storage_error)
+}
+
+fn atomic_write(
+    destination: &Path,
+    bytes: &[u8],
+    sync: impl FnOnce(&Path) -> Result<(), UpdateError>,
+) -> Result<(), AtomicWriteFailure> {
     let parent = destination
         .parent()
         .ok_or(UpdateError::Invalid("OTA storage path has no parent"))?;
@@ -1169,29 +1556,30 @@ fn atomic_write(destination: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
             ".nexa-install-{}-{sequence}.tmp",
             std::process::id()
         ));
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = match options.open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(storage_error(error)),
+            Err(error) => return Err(storage_error(error).into()),
         };
         let result = (|| {
             file.write_all(bytes).map_err(storage_error)?;
             file.sync_all().map_err(storage_error)?;
             drop(file);
-            fs::rename(&temp, destination).map_err(storage_error)?;
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(storage_error)?;
-            Ok(())
+            fs::rename(&temp, destination).map_err(storage_error)
         })();
-        if result.is_err() {
+        if let Err(error) = result {
             let _ = fs::remove_file(temp);
+            return Err(error.into());
         }
-        return result;
+        // After rename the new contents are visible even when durability is
+        // uncertain; never let callers interpret this as a pre-rename error.
+        return sync(parent).map_err(AtomicWriteFailure::AfterPublish);
     }
-    Err(UpdateError::Storage(
-        "could not allocate a unique atomic-write file".into(),
-    ))
+    Err(UpdateError::Storage("could not allocate a unique atomic-write file".into()).into())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -1251,6 +1639,9 @@ mod malformed_recovery_corpus_tests {
             candidate_storage_schema_version: None,
             candidate_storage_migration: None,
             candidate_rollout_percent: None,
+            _discarded_inline_cohort_identity: (),
+            candidate_install_commitment: None,
+            candidate_rollout_cohort: None,
             candidate_storage_reset_pending: false,
         }
     }
@@ -1264,6 +1655,132 @@ mod malformed_recovery_corpus_tests {
                 assert!(record.ledger.validate().is_ok());
             }
         }
+    }
+
+    #[test]
+    fn reusing_visible_artifacts_requires_directory_sync_before_ledger_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let artifacts = root.join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let bytes = b"content-addressed fixture";
+        let digest = Sha256Digest::of(bytes);
+        let path = artifact_path(root, digest);
+        fs::write(&path, bytes).unwrap();
+
+        // Simulate a visible prior publish whose directory sync still
+        // cannot finish. The caller must not advance the install ledger.
+        let result = reuse_artifact(root, &artifacts, digest, bytes, |path| {
+            assert_eq!(path, artifacts.as_path());
+            Err(UpdateError::Storage("fixture directory sync failed".into()))
+        });
+        assert!(matches!(result, Err(UpdateError::Storage(_))));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        // A later retry can adopt the exact orphan after the sync succeeds.
+        assert!(
+            reuse_artifact(root, &artifacts, digest, bytes, |path| {
+                assert_eq!(path, artifacts.as_path());
+                Ok(())
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ledger_sync_failure_after_rename_blocks_mutations_and_gc_until_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let baseline = nexa_compiler::compile_portable(r#"app Quarantine { Text("ready") }"#)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let platform = Platform::Android;
+        let host = HostPolicy {
+            app_id: "Quarantine".into(),
+            platform,
+            channel: "test".into(),
+            runtime: RuntimeCompatibility {
+                host_id: "quarantine-test".into(),
+                platform,
+                vm_abi: 1,
+                render_contract: 1,
+                bytecode_major: nexa_program::FORMAT_MAJOR,
+                bytecode_minor: nexa_program::FORMAT_MINOR,
+            },
+            minimum_release_sequence: 0,
+            allowed_capabilities: BTreeMap::new(),
+        };
+        let mut store = InstallStore::initialize(
+            root,
+            1,
+            &baseline,
+            ActivationPolicy::NextLaunch,
+            vec![],
+            host.clone(),
+        )
+        .unwrap();
+        let stale_health_counter = store.record.next_health_attempt;
+        let mut next = store.record.clone();
+        next.next_health_attempt += 1;
+
+        // A pre-rename failure is safe to retry on the same handle.
+        let result = store.commit_record_with(next.clone(), |_, _| {
+            Err(AtomicWriteFailure::BeforePublish(UpdateError::Storage(
+                "fixture pre-rename error".into(),
+            )))
+        });
+        assert!(result.is_err());
+        assert!(store.ensure_ledger_available().is_ok());
+        assert_eq!(
+            read_record(root).unwrap().next_health_attempt,
+            stale_health_counter
+        );
+
+        let orphan_bytes = b"orphan fixture";
+        let orphan = Sha256Digest::of(orphan_bytes);
+        write_artifact(root, orphan, orphan_bytes).unwrap();
+        let result = store.commit_record_with(next.clone(), |path, record| {
+            persist_record_with_sync(path, record, |directory| {
+                assert_eq!(
+                    read_record(directory).unwrap().next_health_attempt,
+                    next.next_health_attempt
+                );
+                Err(UpdateError::Storage(
+                    "fixture post-rename sync error".into(),
+                ))
+            })
+        });
+        assert!(
+            matches!(result, Err(UpdateError::Storage(message)) if message.contains("close and reopen"))
+        );
+        assert_eq!(store.record.next_health_attempt, stale_health_counter);
+        assert!(store.ensure_ledger_available().is_err());
+        assert!(matches!(
+            store.select_for_startup(),
+            Err(UpdateError::Storage(_))
+        ));
+        assert!(matches!(
+            store.verified_candidate(),
+            Err(UpdateError::Storage(_))
+        ));
+        assert!(matches!(
+            store.report_active_failure(),
+            Err(UpdateError::Storage(_))
+        ));
+        assert!(matches!(store.rollback(), Err(UpdateError::Storage(_))));
+        assert_eq!(store.collect_garbage(), 0);
+        assert!(artifact_path(root, orphan).is_file());
+
+        drop(store);
+        let reopened = InstallStore::open(root, 1, &baseline, vec![], host).unwrap();
+        assert_eq!(
+            reopened.record.next_health_attempt,
+            next.next_health_attempt
+        );
+        assert!(!reopened.ledger_root_synced);
+        assert_eq!(reopened.collect_garbage(), 1);
+        assert!(!artifact_path(root, orphan).exists());
     }
 
     #[test]

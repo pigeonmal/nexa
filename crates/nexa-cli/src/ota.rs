@@ -3,13 +3,13 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use nexa_compiler::PortableImageResource;
 use nexa_ir::{ImageSource, Module, Node};
-use nexa_program::PortableProgram;
+use nexa_program::{BuiltinNodeKind, Constant, PortableProgram, TypedNodeValue};
 use nexa_updates::{
     ActivationPolicy, ArtifactDigest, BundleArtifact, BundleManifest, CapabilityRequirement,
-    HostPolicy, Platform, ResourceDigest, RuntimeCompatibility, SectionDigest, Sha256Digest,
-    StorageMigration, StorageTransition, TrustedBundleKey, UpdateError, VerifiedBundle,
-    publish_tuf_bundle, sign_bundle_manifest, storage_transition, verify_bundle,
-    verify_tuf_bundle_target,
+    HostPolicy, Platform, ResourceDigest, RolloutCohort, RuntimeCompatibility, SectionDigest,
+    Sha256Digest, StorageMigration, StorageTransition, TrustedBundleKey, UpdateError,
+    VerifiedBundle, publish_tuf_bundle_bytes, sign_bundle_manifest, storage_transition,
+    verify_bundle, verify_tuf_bundle_target,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HELP: &str = "Usage:
-  nexa ota build (--source <App.nx> | --program <file.nxb>) [--resource n=<file> ...] --signing-key <raw-32-byte-seed> --key-id <id> --release-sequence <n> --platform <ios|android> --channel <name> --host-id <id> --out <file.nxota> [--vm-abi <n>] [--activation next-launch|live] [--rollout-percent <0-100>] [--storage-schema-version <u64>] [--storage-migration <none|from:<v>|reset>]
+  nexa ota build (--source <App.nx> | --program <file.nxb>) [--resource n=<file> ...] --signing-key <raw-32-byte-seed> --key-id <id> --release-sequence <n> --platform <ios|android> --channel <name> --host-id <id> --out <file.nxota> [--vm-abi <n>] [--activation next-launch|live] [--rollout-percent <0-100>] [--install-cohort] [--storage-schema-version <u64>] [--storage-migration <none|from:<v>|reset>]
   nexa ota verify (--bundle <file.nxota> | TUF options) --public-key <raw-32-byte-key> [host compatibility options] [--previous <file.nxota>] [--json]
   nexa ota publish --bundle <file.nxota> --public-key <raw-32-byte-key> --channel-dir <dir> [--previous <file.nxota>] [--json] [host compatibility options]
     TUF options: --trusted-root <root.json> --metadata-url <https-or-file-url> --targets-url <https-or-file-url> --datastore <dir> --target <name>
@@ -29,7 +29,7 @@ const HELP: &str = "Usage:
   nexa ota publish --confirm-candidate --channel-dir <dir>
   nexa ota rollback --channel-dir <dir>
 
-ota build compiles the supported portable subset from --source, including referenced static images from assets/images, or accepts an already compiled .nxb with --program. For --program, repeated --resource n=<file> inputs must exactly match the .nxb resource descriptors and their declared byte lengths and SHA-256 digests. Native OTA host compilation is not available. TUF verification requires all five TUF options; repository URLs must use https: (or file: for local fixtures and development), and plain http: is rejected. Local TUF publish verifies the bundle with --public-key, signs metadata with separate PEM role keys authorized by the supplied trusted root, requires an RFC3339 --expires-at and a new repository directory, and writes no remote state. Local channel publish writes an atomic channel index and content-addressed bundles; no remote transport is configured. The first channel publish requires a signed baseline. Confirm a candidate only after an external health check. publish (both forms) and rollback are explicitly local-only filesystem operations; only verify with TUF options fetches over https: (file: is accepted there for local fixtures). Source-image packaging validates PNG/JPEG/WebP magic bytes against the declared asset extension and fails closed on mismatch.";
+ota build compiles the supported portable subset from --source, including referenced static images from assets/images, or accepts an already compiled .nxb with --program. For --program, repeated --resource n=<file> inputs must exactly match the .nxb resource descriptors and their declared byte lengths and SHA-256 digests. --install-cohort requires an explicit --rollout-percent and installed-host --vm-abi. This is a preview for hosts that support manifest schema 2 and exclude the installation cohort seed from device backup. Older hosts reject these bundles. Generated native hosts support only unchanged storage schemas; --storage-migration from:<v> and reset are for custom hosts with a migration executor. Native OTA host compilation is not available. TUF verification requires all five TUF options; repository URLs must use https: (or file: for local fixtures and development), and plain http: is rejected. Local TUF publish verifies the bundle with --public-key, signs metadata with separate PEM role keys authorized by the supplied trusted root, requires an RFC3339 --expires-at and a new repository directory, and writes no remote state. Local channel publish writes an atomic channel index and content-addressed bundles; no remote transport is configured. The first channel publish requires a signed baseline. Confirm a candidate only after an external health check. publish (both forms) and rollback are explicitly local-only filesystem operations; only verify with TUF options fetches over https: (file: is accepted there for local fixtures). Source-image packaging validates PNG/JPEG/WebP magic bytes against the declared asset extension and fails closed on mismatch.";
 
 #[derive(Debug)]
 enum OtaError {
@@ -182,8 +182,19 @@ fn build(args: &[String]) -> Result<String, OtaError> {
             "--storage-schema-version",
             "--storage-migration",
         ],
-        &[],
+        &["--install-cohort"],
     )?;
+    let install_cohort = args.flag("--install-cohort");
+    if install_cohort && args.one("--rollout-percent")?.is_none() {
+        return Err(OtaError::Missing(
+            "--rollout-percent (required with --install-cohort)".to_owned(),
+        ));
+    }
+    if install_cohort && args.one("--vm-abi")?.is_none() {
+        return Err(OtaError::Missing(
+            "--vm-abi (installed host ABI, required with --install-cohort)".to_owned(),
+        ));
+    }
     let program_path = args.path("--program")?;
     let source_path = args.path("--source")?;
     let mut source_resources = None;
@@ -201,7 +212,11 @@ fn build(args: &[String]) -> Result<String, OtaError> {
                 .map_err(|_| OtaError::Invalid("source file must be valid UTF-8"))?;
             let module = nexa_compiler::compile(source)
                 .map_err(|error| OtaError::Compiler(error.to_string()))?;
-            let (image_catalog, payloads) = read_source_image_resources(&path, &module)?;
+            let project_root = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let (image_catalog, payloads) = read_source_image_resources(project_root, &module)?;
             let program = nexa_compiler::lower_portable_with_declarations_and_resources(
                 &module,
                 &image_catalog,
@@ -249,6 +264,33 @@ fn build(args: &[String]) -> Result<String, OtaError> {
 
     let program = PortableProgram::decode(&program_bytes)
         .map_err(|error| OtaError::Update(UpdateError::PortableProgram(error)))?;
+    // Both `--source` and imported `--program` reach this preflight.
+    // The old tag-9 wire accepts arguments, but installed portable hosts
+    // still navigate by template ID and do not deliver them per route.
+    for template in &program.templates {
+        for node in &template.nodes {
+            if node.kind == BuiltinNodeKind::NavigationLink
+                && node
+                    .arguments
+                    .iter()
+                    .filter(|value| match value {
+                        TypedNodeValue::StyleField { .. } => false,
+                        TypedNodeValue::Constant(index) => !matches!(
+                            program.types_and_constants.constants.get(*index as usize),
+                            Some(Constant::Style(_))
+                        ),
+                        _ => true,
+                    })
+                    .nth(1)
+                    .is_some()
+            {
+                return Err(OtaError::Compiler(format!(
+                    "portable release cannot deliver NavigationLink destination arguments (template {}, node {}); remove the destination arguments or distribute a native AOT build instead",
+                    template.id.0, node.id.0
+                )));
+            }
+        }
+    }
     let resources = read_program_resources(&args, &program, source_resources.as_ref())?;
     let render_contract =
         u16::try_from(program.manifest.semantic_contract_version).map_err(|_| {
@@ -258,6 +300,15 @@ fn build(args: &[String]) -> Result<String, OtaError> {
         Some(value) => parse_num("--vm-abi", value)?,
         None => program.manifest.minimum_runtime_abi,
     };
+    if vm_abi < program.manifest.minimum_runtime_abi {
+        return Err(OtaError::InvalidOption(
+            "--vm-abi",
+            format!(
+                "{vm_abi} is below the program minimum {}",
+                program.manifest.minimum_runtime_abi
+            ),
+        ));
+    }
     let mut capabilities = program
         .capabilities
         .iter()
@@ -277,7 +328,11 @@ fn build(args: &[String]) -> Result<String, OtaError> {
         })
         .collect();
     let manifest = BundleManifest {
-        schema_version: BundleManifest::SCHEMA_VERSION,
+        schema_version: if install_cohort {
+            BundleManifest::INSTALL_COHORT_SCHEMA_VERSION
+        } else {
+            BundleManifest::SCHEMA_VERSION
+        },
         app_id: program.manifest.app_identity,
         platform,
         channel,
@@ -437,7 +492,7 @@ fn read_program_resources(
 
 #[allow(clippy::type_complexity)]
 fn read_source_image_resources(
-    source_path: &Path,
+    project_root: &Path,
     module: &Module,
 ) -> Result<
     (
@@ -447,31 +502,68 @@ fn read_source_image_resources(
     OtaError,
 > {
     let mut names = BTreeSet::new();
-    for nodes in std::iter::once(module.body.as_slice())
-        .chain(module.screens.iter().map(|screen| screen.body.as_slice()))
-    {
+    let components = module
+        .components
+        .iter()
+        .map(|component| (component.name.as_str(), component.body.as_slice()))
+        .collect::<BTreeMap<_, _>>();
+    let mut visited_components = BTreeSet::new();
+    let mut bodies = vec![module.body.as_slice()];
+    for screen in &module.screens {
+        bodies.push(&screen.body);
+        if let Some(title) = &screen.navigation_title {
+            bodies.push(&title.custom_content);
+            bodies.push(&title.toolbars);
+        }
+    }
+    // The portable compiler inlines component bodies at call sites and
+    // rejects catalog entries it never emits. Follow calls from render roots
+    // rather than requiring assets for unused component declarations.
+    while let Some(nodes) = bodies.pop() {
         nexa_ir::walk::walk_ir(
             nodes,
-            &mut |node| {
-                if let Node::Image {
-                    source: ImageSource::Asset(name),
+            &mut |node| match node {
+                Node::Image {
+                    source,
+                    placeholder,
                     ..
-                } = node
-                {
-                    names.insert(name.clone());
+                } => {
+                    if let ImageSource::Asset(name) = source {
+                        names.insert(name.clone());
+                    }
+                    if let Some(name) = placeholder {
+                        // Named placeholders are real packaged assets; do not
+                        // let a signed source build silently emit an empty slot.
+                        names.insert(name.clone());
+                    }
                 }
+                Node::ComponentCall { name, .. } => {
+                    if let Some((&name, &body)) = components.get_key_value(name.as_str())
+                        && visited_components.insert(name)
+                    {
+                        bodies.push(body);
+                    }
+                }
+                _ => {}
             },
             &mut |_| {},
         );
     }
-    let project_root = source_path.parent().unwrap_or_else(|| Path::new("."));
-    let image_directory = project_root.join("assets/images");
+    if names.len() > nexa_updates::MAX_RESOURCE_COUNT {
+        return Err(OtaError::Update(UpdateError::Limit("resource count")));
+    }
+    let assets_directory = project_root.join("assets");
+    if !names.is_empty() {
+        require_real_source_image_dir(&assets_directory)?;
+    }
+    let image_directory = assets_directory.join("images");
     let mut catalog = BTreeMap::new();
     let mut payloads = BTreeMap::new();
     let mut total_bytes = 0u64;
     for name in names {
         let path = find_project_image(&image_directory, &name)?;
-        let bytes = read_limited(&path, nexa_updates::MAX_BUNDLE_RESOURCE_BYTES as usize)?;
+        let remaining = (nexa_updates::MAX_BUNDLE_RESOURCE_BYTES - total_bytes) as usize;
+        let bytes = read_limited(&path, remaining)?;
         validate_packaged_image_magic(&name, &bytes)?;
         let byte_length = u64::try_from(bytes.len())
             .map_err(|_| OtaError::Update(UpdateError::Limit("resource byte total")))?;
@@ -523,12 +615,7 @@ fn validate_packaged_image_magic(asset_name: &str, bytes: &[u8]) -> Result<(), O
     Ok(())
 }
 
-fn find_project_image(directory: &Path, asset_name: &str) -> Result<PathBuf, OtaError> {
-    let Some((stem, extension)) = asset_name.rsplit_once('.') else {
-        return Err(OtaError::Invalid(
-            "portable image asset requires a file extension",
-        ));
-    };
+fn require_real_source_image_dir(directory: &Path) -> Result<(), OtaError> {
     let directory_metadata =
         fs::symlink_metadata(directory).map_err(|error| io_error(directory, error))?;
     if !directory_metadata.file_type().is_dir() {
@@ -537,6 +624,16 @@ fn find_project_image(directory: &Path, asset_name: &str) -> Result<PathBuf, Ota
             directory.display()
         )));
     }
+    Ok(())
+}
+
+fn find_project_image(directory: &Path, asset_name: &str) -> Result<PathBuf, OtaError> {
+    let Some((stem, extension)) = asset_name.rsplit_once('.') else {
+        return Err(OtaError::Invalid(
+            "portable image asset requires a file extension",
+        ));
+    };
+    require_real_source_image_dir(directory)?;
     let entries = fs::read_dir(directory).map_err(|error| io_error(directory, error))?;
     let mut matches = Vec::new();
     for entry in entries {
@@ -782,6 +879,8 @@ struct InspectionReport {
     rollout_percent: Option<u8>,
     effective_rollout_percent: u8,
     previous_rollout_percent: Option<u8>,
+    rollout_cohort: &'static str,
+    previous_rollout_cohort: Option<&'static str>,
     rollout_changed: bool,
 }
 
@@ -903,8 +1002,15 @@ fn build_inspection(
         prev.storage_schema_version != manifest.storage_schema_version
             || prev.storage_migration != manifest.storage_migration
     });
-    let rollout_changed =
-        prev_manifest.is_some_and(|prev| prev.rollout_percent != manifest.rollout_percent);
+    let rollout_cohort = rollout_cohort_label(manifest.rollout_cohort()?);
+    let previous_rollout_cohort = prev_manifest
+        .map(BundleManifest::rollout_cohort)
+        .transpose()?
+        .map(rollout_cohort_label);
+    let rollout_changed = prev_manifest.is_some_and(|prev| {
+        prev.rollout_percent != manifest.rollout_percent
+            || previous_rollout_cohort != Some(rollout_cohort)
+    });
 
     let classification = match (previous, prev_manifest) {
         (None, _) => "initial",
@@ -913,7 +1019,7 @@ fn build_inspection(
                 && prev_manifest.required_capabilities == manifest.required_capabilities
                 && prev_manifest.storage_schema_version == manifest.storage_schema_version
                 && prev_manifest.storage_migration == manifest.storage_migration
-                && prev_manifest.rollout_percent == manifest.rollout_percent;
+                && !rollout_changed;
             if identical {
                 "identical"
             } else if manifest.release_sequence <= prev_manifest.release_sequence {
@@ -946,6 +1052,8 @@ fn build_inspection(
         rollout_percent: manifest.rollout_percent,
         effective_rollout_percent: manifest.effective_rollout_percent(),
         previous_rollout_percent: prev_manifest.and_then(|prev| prev.rollout_percent),
+        rollout_cohort,
+        previous_rollout_cohort,
         rollout_changed,
     })
 }
@@ -985,7 +1093,7 @@ templates added={} removed={} changed={}\n\
 functions added={} removed={} changed={}\n\
 capabilities added={} removed={} changed={}\n\
 storage version={} previous_version={} migration={} transition={} changed={}\n\
-rollout percent={} effective_percent={} previous_percent={} changed={}",
+rollout percent={} effective_percent={} previous_percent={} changed={} cohort={} previous_cohort={}",
         report.release_sequence,
         previous,
         report.classification,
@@ -1007,11 +1115,20 @@ rollout percent={} effective_percent={} previous_percent={} changed={}",
         report.effective_rollout_percent,
         previous_rollout,
         report.rollout_changed,
+        report.rollout_cohort,
+        report.previous_rollout_cohort.unwrap_or("-"),
     )
 }
 
 fn inspection_json(report: &InspectionReport) -> Result<String, OtaError> {
     serde_json::to_string(report).map_err(|_| OtaError::Channel("cannot encode inspection report"))
+}
+
+fn rollout_cohort_label(cohort: RolloutCohort) -> &'static str {
+    match cohort {
+        RolloutCohort::LegacyHostRelease => "legacy-host-release",
+        RolloutCohort::InstallV1 => "install-v1",
+    }
 }
 
 fn format_verified(value: &VerifiedBundle) -> String {
@@ -1020,12 +1137,13 @@ fn format_verified(value: &VerifiedBundle) -> String {
         None => "absent(100)".to_owned(),
     };
     format!(
-        "verified release {} program {} rollout_percent={} storage_schema_version={} storage_migration={}",
+        "verified release {} program {} rollout_percent={} storage_schema_version={} storage_migration={} rollout_cohort={}",
         value.release_sequence,
         hex_digest(value.program_digest),
         rollout,
         value.storage_schema_version,
         value.storage_migration.label(),
+        rollout_cohort_label(value.rollout_cohort),
     )
 }
 
@@ -1255,12 +1373,23 @@ fn publish_tuf(args: &Options) -> Result<String, OtaError> {
         None => None,
     };
     let report = build_inspection(&artifact, previous.as_ref())?;
+    let target_name = bundle
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or(OtaError::Invalid("TUF bundle needs a UTF-8 file name"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| OtaError::Invalid("cannot initialize TUF publishing runtime"))?;
-    runtime.block_on(publish_tuf_bundle(
-        &bundle, root, &repo, targets, snapshot, timestamp, expires,
+    runtime.block_on(publish_tuf_bundle_bytes(
+        target_name,
+        &bytes,
+        root,
+        &repo,
+        targets,
+        snapshot,
+        timestamp,
+        expires,
     ))?;
     if args.flag("--json") {
         inspection_json(&report)
@@ -1655,6 +1784,62 @@ mod tests {
     }
 
     #[test]
+    fn source_image_parent_directory_requires_a_directory() {
+        let temp = TempDir::new("nexa-source-image-parent");
+        let assets = temp.path().join("assets");
+        fs::write(&assets, b"not a directory").unwrap();
+        assert!(matches!(
+            require_real_source_image_dir(&assets),
+            Err(OtaError::Compiler(message)) if message.contains("real directory")
+        ));
+        fs::remove_file(&assets).unwrap();
+        fs::create_dir(&assets).unwrap();
+        assert!(require_real_source_image_dir(&assets).is_ok());
+    }
+
+    #[test]
+    fn build_rejects_parameterized_navigation_links_from_source_and_program() {
+        let directory = TempDir::new("nexa-ota-route-arguments");
+        let source = r#"app RouteArgumentBoundary {
+            screen Home { NavigationLink(destination: Detail(7)) { Text("Open") } }
+            screen Detail(orderId: Int32) { Text(orderId) }
+            NavigationStack(root: Home)
+        }"#;
+        let source_file = directory.path().join("App.nx");
+        fs::write(&source_file, source).expect("write source");
+        let program_file = directory.path().join("App.nxb");
+        let program = nexa_compiler::compile_portable(source)
+            .expect("legacy program can encode a destination argument");
+        fs::write(&program_file, program.encode().expect("encode .nxb")).expect("write .nxb");
+        let missing_key = directory.path().join("not-present.seed");
+        let bundle_file = directory.path().join("release.nxota");
+
+        for (flag, input) in [("--source", &source_file), ("--program", &program_file)] {
+            let mut args = build_args(input, &missing_key, &bundle_file, 1);
+            args[1] = flag.to_owned();
+            let error = execute(&args).expect_err("must not sign a route with dropped arguments");
+            assert!(
+                error.to_string().contains(
+                    "portable release cannot deliver NavigationLink destination arguments"
+                ),
+                "{flag}: {error}"
+            );
+            assert!(!bundle_file.exists(), "{flag} wrote a bundle");
+        }
+
+        let fixed_source = source.replace("Detail(7)", "Detail").replace(
+            "Detail(orderId: Int32) { Text(orderId) }",
+            "Detail { Text(\"Details\") }",
+        );
+        fs::write(&source_file, fixed_source).expect("write argument-free link");
+        let (key, _) = keys(directory.path(), 42);
+        let mut args = build_args(&source_file, &key, &bundle_file, 1);
+        args[1] = "--source".to_owned();
+        execute(&args).expect("argument-free links can still be signed");
+        assert!(bundle_file.is_file());
+    }
+
+    #[test]
     fn build_verify_publish_health_confirmation_and_rollback_are_local() {
         let temp = TempDir::new("nexa-ota-cli-local");
         let program = portable(temp.path());
@@ -1767,6 +1952,58 @@ mod tests {
         .expect("verify reset bundle");
         assert!(verify.contains("rollout_percent=absent(100)"), "{verify}");
         assert!(verify.contains("storage_migration=reset"), "{verify}");
+    }
+
+    #[test]
+    fn install_cohort_is_explicit_and_reported_as_a_signed_policy_change() {
+        let temp = TempDir::new("nexa-ota-install-cohort");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 45);
+        let baseline = temp.path().join("legacy.nxota");
+        let candidate = temp.path().join("install.nxota");
+
+        let legacy = ["--vm-abi", "13", "--rollout-percent", "25"];
+        let mut args = build_args(&program, &secret, &baseline, 7);
+        args.extend(legacy.map(str::to_owned));
+        execute(&args).expect("build legacy cohort");
+
+        for (incomplete, missing) in [
+            (["--vm-abi", "13"], "--rollout-percent"),
+            (["--rollout-percent", "25"], "--vm-abi"),
+        ] {
+            let mut args = build_args(&program, &secret, &candidate, 8);
+            args.push("--install-cohort".to_owned());
+            args.extend(incomplete.map(str::to_owned));
+            let error = execute(&args).unwrap_err().to_string();
+            assert!(error.contains(missing), "{error}");
+            assert!(!candidate.exists());
+        }
+
+        let mut args = build_args(&program, &secret, &candidate, 8);
+        args.push("--install-cohort".to_owned());
+        args.extend(legacy.map(str::to_owned));
+        execute(&args).expect("build install cohort");
+        let manifest = load_artifact(&candidate).unwrap().signed_manifest.manifest;
+        assert_eq!(
+            manifest.schema_version,
+            BundleManifest::INSTALL_COHORT_SCHEMA_VERSION
+        );
+        assert_eq!(manifest.runtime.vm_abi, 13);
+        assert_eq!(manifest.rollout_cohort().unwrap(), RolloutCohort::InstallV1);
+
+        let json = execute(&verify_args(
+            &candidate,
+            &public,
+            Some(&baseline),
+            true,
+            &[],
+        ))
+        .expect("verify install cohort upgrade");
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(report["classification"], "upgrade");
+        assert_eq!(report["rollout_cohort"], "install-v1");
+        assert_eq!(report["previous_rollout_cohort"], "legacy-host-release");
+        assert_eq!(report["rollout_changed"], true);
     }
 
     #[test]
@@ -2187,6 +2424,60 @@ mod tests {
     }
 
     #[test]
+    fn tuf_publish_can_use_an_already_verified_bundle_snapshot() {
+        let temp = TempDir::new("nexa-ota-tuf-snapshot");
+        let program = portable(temp.path());
+        let (secret, public) = keys(temp.path(), 50);
+        let bundle = temp.path().join("release.nxota");
+        execute(&build_args(&program, &secret, &bundle, 1)).unwrap();
+        let snapshot = fs::read(&bundle).unwrap();
+        execute(&[
+            "verify".into(),
+            "--bundle".into(),
+            bundle.display().to_string(),
+            "--public-key".into(),
+            public.display().to_string(),
+        ])
+        .unwrap();
+        fs::remove_file(&bundle).unwrap();
+
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tuf-publish");
+        let root = fixtures.join("root.json");
+        let role_key = fixtures.join("role-key.pem");
+        let repo = temp.path().join("repository");
+        let datastore = temp.path().join("tuf-state");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(publish_tuf_bundle_bytes(
+                "release.nxota",
+                &snapshot,
+                &root,
+                &repo,
+                &role_key,
+                &role_key,
+                &role_key,
+                "2999-01-01T00:00:00Z",
+            ))
+            .unwrap();
+        fs::create_dir(&datastore).unwrap();
+        let verified = runtime
+            .block_on(verify_tuf_bundle_target(
+                &fs::read(&root).unwrap(),
+                url::Url::from_directory_path(repo.join("metadata")).unwrap(),
+                url::Url::from_directory_path(repo.join("targets")).unwrap(),
+                datastore,
+                "release.nxota",
+            ))
+            .unwrap();
+        assert_eq!(verified, snapshot);
+        assert!(!bundle.exists());
+        assert!(!repo.join(".verified-target").exists());
+    }
+
+    #[test]
     fn source_build_compiles_supported_subset_and_rejects_unsupported_source_without_artifact() {
         let temp = TempDir::new("nexa-ota-cli-source");
         let (secret, public) = keys(temp.path(), 47);
@@ -2282,6 +2573,95 @@ mod tests {
         missing_args[source_slot] = "--source".into();
         assert!(execute(&missing_args).is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn source_build_packages_placeholder_and_reachable_component_images() {
+        let temp = TempDir::new("nexa-ota-component-images");
+        let image_directory = temp.path().join("assets/images");
+        fs::create_dir_all(&image_directory).expect("create app image directory");
+        let placeholder = b"\x89PNG\r\n\x1a\nplaceholder";
+        let primary = b"\x89PNG\r\n\x1a\nprimary";
+        fs::write(image_directory.join("fallback.png"), placeholder).unwrap();
+        fs::write(image_directory.join("primary.png"), primary).unwrap();
+        let source = temp.path().join("App.nx");
+        let app = r#"component Feed() { Card() }
+component Card() {
+    Column {
+        Image(asset: "primary.png", description: "Primary")
+        Image(url: "https://example.com/image.png", placeholder: "fallback.png", description: "Remote")
+    }
+}
+component Unused() { Image(asset: "never_loaded.png", description: "Unused") }
+app ImageOTA { Feed() }
+"#;
+        fs::write(&source, app).unwrap();
+        let (secret, _) = keys(temp.path(), 52);
+        let build = |name| {
+            let output = temp.path().join(name);
+            let mut args = build_args(&source, &secret, &output, 5);
+            let source_slot = args.iter().position(|value| value == "--program").unwrap();
+            args[source_slot] = "--source".into();
+            (execute(&args), output)
+        };
+        let (result, output) = build("with-placeholder.nxota");
+        result.expect("package both real images");
+        let artifact = load_artifact(&output).unwrap();
+        let program = PortableProgram::decode(&artifact.program_bytes).unwrap();
+        assert_eq!(program.resources.len(), 2);
+        assert_eq!(artifact.resources.len(), 2);
+        let fallback_id = nexa_compiler::portable_image_resource_id("ImageOTA", "fallback.png");
+        let primary_id = nexa_compiler::portable_image_resource_id("ImageOTA", "primary.png");
+        for (resource_id, bytes) in [
+            (fallback_id, placeholder.as_slice()),
+            (primary_id, primary.as_slice()),
+        ] {
+            let descriptor = program
+                .resources
+                .iter()
+                .find(|descriptor| descriptor.id == resource_id)
+                .expect("asset descriptor");
+            let key = format!("resource-{}", resource_id.0);
+            assert_eq!(descriptor.sha256, Sha256Digest::of(bytes).0);
+            assert_eq!(artifact.resources[&key], bytes);
+        }
+        let nodes = &program.templates[0].nodes;
+        let remote = nodes
+            .iter()
+            .find(|node| {
+                node.kind == nexa_program::BuiltinNodeKind::Image && !node.child_slots.is_empty()
+            })
+            .expect("remote image has a placeholder slot");
+        let fallback = nodes
+            .iter()
+            .find(|node| node.id == remote.child_slots[0][0])
+            .expect("placeholder slot resolves");
+        assert_eq!(fallback.kind, nexa_program::BuiltinNodeKind::Image);
+        let Some(nexa_program::TypedNodeValue::Constant(index)) = fallback.arguments.first() else {
+            panic!("placeholder must use its packaged resource key");
+        };
+        assert_eq!(
+            program.types_and_constants.constants[*index as usize],
+            nexa_program::Constant::String(format!("resource-{}", fallback_id.0))
+        );
+
+        fs::remove_file(image_directory.join("fallback.png")).unwrap();
+        let (missing, missing_output) = build("without-placeholder.nxota");
+        assert!(
+            matches!(missing, Err(OtaError::Compiler(message)) if message.contains("fallback.png"))
+        );
+        assert!(!missing_output.exists());
+
+        fs::write(image_directory.join("fallback.gif"), b"GIF89a").unwrap();
+        fs::write(&source, app.replace("fallback.png", "fallback.gif")).unwrap();
+        let (unsupported, unsupported_output) = build("unsupported-placeholder.nxota");
+        assert!(matches!(
+            unsupported,
+            Err(OtaError::Invalid(
+                "portable image asset must use a .png, .jpg, .jpeg, or .webp extension"
+            ))
+        ));
+        assert!(!unsupported_output.exists());
     }
 
     #[test]

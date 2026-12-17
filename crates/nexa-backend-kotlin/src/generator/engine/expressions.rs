@@ -146,21 +146,26 @@ fn expression_with_locals(expr: &Expr, locals: &[String]) -> String {
             arguments,
             result_type,
         } => {
-            let route_id = nexa_codegen::names::navigation_route_name(*destination);
             let target_type = crate::generator::engine::types::kotlin_type(result_type);
-            let mut route_expr = format!("\"{route_id}\"");
-            if !arguments.is_empty() {
-                if arguments.len() == 1 && !matches!(result_type, Type::Void) {
-                    // Use the same route_value convention: check if non-scalar or scalar
-                }
+            let route_expr = crate::generator::navigation::structured_action_route_value(
+                *destination,
+                arguments,
+                &render,
+            )
+            .unwrap_or_else(|| {
+                let route_id = nexa_codegen::names::navigation_route_name(*destination);
+                let mut value = format!("\"{route_id}\"");
                 for arg in arguments {
-                    route_expr.push_str(" + \"/\" + android.net.Uri.encode((");
-                    route_expr.push_str(&render(arg));
-                    route_expr.push_str(").toString())");
+                    value.push_str(" + \"/\" + android.net.Uri.encode((");
+                    value.push_str(&render(arg));
+                    value.push_str(").toString())");
                 }
-            }
+                value
+            });
+            // The caller owns registration even if navigate throws or its
+            // awaiting coroutine is cancelled before the destination returns.
             format!(
-                "run {{ val nexaResultId = java.util.UUID.randomUUID().toString(); val nexaDeferred = NexaNavigationResultRegistry.register(nexaResultId); navController.navigate({route_expr} + \"?__nexaResultId=\" + nexaResultId); (nexaDeferred.await() as? {target_type}) }}"
+                "run {{ val nexaResultId = java.util.UUID.randomUUID().toString(); val nexaDeferred = NexaNavigationResultRegistry.register(nexaResultId); try {{ navController.navigate({route_expr} + \"?__nexaResultId=\" + nexaResultId); (nexaDeferred.await() as? {target_type}) }} finally {{ NexaNavigationResultRegistry.cancelIfPending(nexaResultId) }} }}"
             )
         }
         Expr::SystemInset(edge) => format!(
@@ -2118,6 +2123,22 @@ mod tests {
             expression(&sorted),
             "nexa_values.sortedBy { value -> value }"
         );
+    }
+
+    #[test]
+    fn push_for_result_releases_registration_if_navigation_or_await_does_not_finish() {
+        let rendered = expression(&Expr::NavigationPushForResult {
+            destination: nexa_ir::ScreenId(7),
+            arguments: vec![Expr::String("entry".to_owned())],
+            result_type: Type::String,
+        });
+        assert!(rendered.contains(concat!(
+            "NexaNavigationResultRegistry.register(nexaResultId); ",
+            "try { navController.navigate(\"nexa_screen_7\" + \"/\" + ",
+            "android.net.Uri.encode((\"entry\").toString()) + \"?__nexaResultId=\" + nexaResultId); ",
+            "(nexaDeferred.await() as? String) } ",
+            "finally { NexaNavigationResultRegistry.cancelIfPending(nexaResultId) }",
+        )));
     }
 
     #[test]

@@ -458,9 +458,16 @@ pub(super) fn coalesce_source_changes(
     // arrive as follow-up batches that recompile incrementally. Multi-path
     // bursts keep the full window so cross-file state is never compiled
     // half-saved (which would tear the portable session via RebuildRequired).
-    let quiet_window = Duration::from_millis(if paths.len() <= 1 { 15 } else { 40 });
-    let mut seen_source = paths.iter().any(|path| !is_translation_catalog(path));
+    let short_window = Duration::from_millis(15);
+    let multi_window = Duration::from_millis(40);
     let mut changed = paths.into_iter().collect::<BTreeSet<_>>();
+    let mut source_paths = changed.iter().filter(|path| !is_translation_catalog(path));
+    let mut seen_source = source_paths.next().is_some();
+    let mut quiet_window = if source_paths.next().is_some() {
+        multi_window
+    } else {
+        short_window
+    };
     let mut first_detected_at = detected_at;
     let mut deadline = detected_at + quiet_window;
     loop {
@@ -470,11 +477,21 @@ pub(super) fn coalesce_source_changes(
                 if detected_at <= deadline =>
             {
                 let has_source = paths.iter().any(|path| !is_translation_catalog(path));
+                changed.extend(paths);
+                if has_source
+                    && quiet_window == short_window
+                    && changed
+                        .iter()
+                        .filter(|path| !is_translation_catalog(path))
+                        .nth(1)
+                        .is_some()
+                {
+                    quiet_window = multi_window;
+                }
                 if has_source || !seen_source {
                     deadline = deadline.max(detected_at + quiet_window);
                 }
                 seen_source |= has_source;
-                changed.extend(paths);
                 first_detected_at = first_detected_at.min(detected_at);
             }
             Ok(command @ DevConsoleCommand::SourceChanges { .. }) => {

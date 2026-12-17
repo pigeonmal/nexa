@@ -1,0 +1,24 @@
+app PortableNavigationLabelConformance {
+    screen Home {
+        Column(gap: 4) {
+            NavigationLink(destination: Detail) {
+                Text("Plain link")
+            }
+            NavigationLink(destination: Detail) {
+                Text("Styled link", fontSize: 20)
+            }
+            NavigationLink(destination: Detail) {
+                Row(gap: 8) {
+                    Text("Rich prefix")
+                    Text("Rich suffix", fontSize: 24)
+                }
+            }
+        }
+    }
+
+    screen Detail {
+        Text("Destination")
+    }
+
+    NavigationStack(root: Home)
+}

@@ -138,6 +138,16 @@ struct NexaUpdateCandidateHarness {
         try require(!FileManager.default.fileExists(atPath: rejectedResourceURL.path),
                     "rejected candidate resources are pruned only after baseline mounts")
 
+        var terminalAttempts: [NexaUpdateSlot] = []
+        let terminal = await NexaOTAHostBootstrap.mountStartup(using: mountFailureStore) { _, selection, _ in
+            terminalAttempts.append(selection.slot)
+            return false
+        }
+        guard case .mountFailed = terminal else {
+            throw HarnessFailure.assertion("failed baseline is terminal")
+        }
+        try require(terminalAttempts == [.baseline], "failed baseline is not retried")
+
         let restartDirectory = root.appendingPathComponent("restart", isDirectory: true)
         do {
             let firstLaunch = try NexaUpdateStoreClient(configuration: configuration(
@@ -255,6 +265,8 @@ struct NexaUpdateCandidateHarness {
             return imageNode(in: rowTemplate)
         case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
             return (headerTemplates + [rowTemplate]).lazy.compactMap(imageNode(in:)).first
+        case let .navigateLabel(_, label, _):
+            return imageNode(in: label)
         case .text, .button, .navigate:
             return nil
         }

@@ -145,6 +145,71 @@ private func verifySharedLoads(at url: URL) async throws {
     }
 }
 
+private actor RetiredDecodeGate {
+    let target: URL
+    let stale: Data
+    let current: Data
+    private(set) var targetReads = 0
+    private(set) var waiting = false
+    private var release: CheckedContinuation<Void, Never>?
+
+    init(target: URL, stale: Data, current: Data) {
+        self.target = target
+        self.stale = stale
+        self.current = current
+    }
+
+    func read(_ url: URL) async throws -> Data {
+        guard url == target else { return current }
+        targetReads += 1
+        return targetReads == 1 ? stale : current
+    }
+
+    func decode(_ data: Data, height: Int) async throws -> UIImage {
+        if data == stale {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                waiting = true
+            }
+        }
+        // Model ImageIO completing even after the caller was canceled.
+        return try nexaDownsampleImage(data, height: height)
+    }
+
+    func finishRetiredDecode() {
+        let continuation = release
+        release = nil
+        continuation?.resume()
+    }
+}
+
+@MainActor
+private func verifyRetiredDecodeDoesNotCache(at base: URL) async throws {
+    let target = base.appendingPathExtension("retired-image")
+    let barrier = base.appendingPathExtension("decode-barrier")
+    let stale = try encodedImage(width: 64, height: 32, png: true, orientation: 1)
+    let current = try encodedImage(width: 48, height: 24, png: true, orientation: 1)
+    let gate = RetiredDecodeGate(target: target, stale: stale, current: current)
+    let loader = NexaImageLoader(localLoadLimit: 1, read: gate.read, decode: gate.decode)
+    let request = Task { @MainActor in
+        try staticImage(await loader.image(for: target, height: 96))
+    }
+    while !(await gate.waiting) { await Task.yield() }
+    do {
+        try await expectCancellation(request)
+    } catch {
+        await gate.finishRetiredDecode()
+        throw error
+    }
+    await gate.finishRetiredDecode()
+    // The single file slot makes completion of this separate URL a barrier.
+    _ = try await loader.image(for: barrier, height: 96)
+    let image = try staticImage(await loader.image(for: target, height: 96))
+    guard await gate.targetReads == 2, image.cgImage?.width == 48 else {
+        throw NSError(domain: "Retired decode published stale pixels to the cache", code: 1)
+    }
+}
+
 @MainActor
 private func verifyFileLoadScheduling(data: Data, baseURL: URL) async throws {
     let gate = ImageLoadGate(data: data)
@@ -268,6 +333,7 @@ private func verifyFileLoadScheduling(data: Data, baseURL: URL) async throws {
         catch is CancellationError {}
         try await verifySharedLoads(at: path)
         try await verifyFileLoadScheduling(data: large, baseURL: path)
+        try await verifyRetiredDecodeDoesNotCache(at: path)
         print("{\"pixelAndGeometryCases\":\(cases),\"invalidDataRejected\":true,\"oversizedFileRejected\":true,\"mainActorProgressed\":true,\"sharedLoadAndCancellationVerified\":true,\"fileLoadSchedulingVerified\":true}")
     }
 }

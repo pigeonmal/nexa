@@ -69,13 +69,11 @@ pub(crate) fn function_optimization_facts(
         &mut facts.called_functions,
     );
     if let Some(actions) = &function.body_actions {
-        nexa_ir::walk::walk_actions(actions, &mut |expression| {
-            collect_expression_function_references(
-                expression,
-                declared_functions,
-                &mut facts.called_functions,
-            );
-        });
+        collect_action_function_references(
+            actions,
+            declared_functions,
+            &mut facts.called_functions,
+        );
     }
     collect_function_struct_names(function, &mut facts.struct_names);
     facts
@@ -397,7 +395,6 @@ fn screen_optimization_facts(screen: &nexa_ir::Screen, module: &Module) -> Scree
             &declared_functions,
             &mut facts.called_functions,
         );
-        collect_expression_struct_names(&state.initial, &mut facts.struct_names);
         let mut references = HashSet::new();
         collect_expression_state_references(&state.initial, &mut references);
         facts
@@ -410,7 +407,6 @@ fn screen_optimization_facts(screen: &nexa_ir::Screen, module: &Module) -> Scree
         &mut facts.called_functions,
     );
     collect_node_state_references(&screen.body, &mut facts.state_references);
-    collect_node_struct_names(&screen.body, &mut facts.struct_names);
     collect_screen_plugin_names(screen, &declared_plugins, &mut facts.plugin_names);
     if let Some(config) = &screen.navigation_title {
         nexa_ir::walk::visit_navigation_title_config(
@@ -1196,9 +1192,7 @@ fn prune_unused_functions(
             }
             collect_expression_function_references(&function.body, &declared, &mut references);
             if let Some(actions) = &function.body_actions {
-                nexa_ir::walk::walk_actions(actions, &mut |expression| {
-                    collect_expression_function_references(expression, &declared, &mut references)
-                });
+                collect_action_function_references(actions, &declared, &mut references);
             }
             for reference in references {
                 if used.insert(reference.clone()) {
@@ -1409,20 +1403,6 @@ fn prune_unused_structs(
             collect_type_struct_names(&state.ty, &mut used);
             collect_expression_struct_names(&state.initial, &mut used);
         }
-        for actions in component
-            .on_appear
-            .iter()
-            .chain(component.on_disappear.iter())
-        {
-            nexa_ir::walk::walk_action_tree(actions, &mut |action| {
-                if let Action::Let { ty, .. } = action {
-                    collect_type_struct_names(ty, &mut used);
-                }
-            });
-            nexa_ir::walk::walk_actions(actions, &mut |expression| {
-                collect_expression_struct_names(expression, &mut used)
-            });
-        }
         collect_node_struct_names(&component.body, &mut used);
         for method in &component.ref_methods {
             for parameter in &method.parameters {
@@ -1508,16 +1488,32 @@ fn prune_unused_structs(
 }
 
 fn collect_screen_struct_names(screen: &nexa_ir::Screen, used: &mut HashSet<String>) {
+    for parameter in &screen.parameters {
+        collect_type_struct_names(&parameter.ty, used);
+    }
+    if let Some(ty) = &screen.return_type {
+        collect_type_struct_names(ty, used);
+    }
     for state in &screen.states {
         collect_type_struct_names(&state.ty, used);
         collect_expression_struct_names(&state.initial, used);
     }
     collect_node_struct_names(&screen.body, used);
-    if let Some(actions) = &screen.on_appear {
-        collect_action_struct_names(actions, used);
+    visit_screen_presentation(screen, &mut StructNameCollector { used });
+}
+
+fn visit_screen_presentation(screen: &nexa_ir::Screen, visitor: &mut impl IrVisitor) {
+    if let Some(config) = &screen.navigation_title {
+        nexa_ir::walk::visit_navigation_title_config(config, visitor);
     }
-    if let Some(actions) = &screen.on_disappear {
-        collect_action_struct_names(actions, used);
+    for actions in screen
+        .on_appear
+        .iter()
+        .chain(screen.on_disappear.iter())
+        .chain(screen.on_focus.iter())
+        .chain(screen.on_blur.iter())
+    {
+        visitor.visit_actions(actions);
     }
 }
 
@@ -1536,14 +1532,7 @@ fn collect_function_struct_names(function: &Function, used: &mut HashSet<String>
     }
     collect_expression_struct_names(&function.body, used);
     if let Some(actions) = &function.body_actions {
-        nexa_ir::walk::walk_action_tree(actions, &mut |action| {
-            if let Action::Let { ty, .. } = action {
-                collect_type_struct_names(ty, used);
-            }
-        });
-        nexa_ir::walk::walk_actions(actions, &mut |expression| {
-            collect_expression_struct_names(expression, used)
-        });
+        collect_action_struct_names(actions, used);
     }
 }
 
@@ -1557,12 +1546,7 @@ fn collect_screen_plugin_names(
         collector.visit_expr(&state.initial);
     }
     collector.visit_nodes(&screen.body);
-    for actions in [screen.on_appear.as_deref(), screen.on_disappear.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        collector.visit_actions(actions);
-    }
+    visit_screen_presentation(screen, &mut collector);
 }
 
 struct PluginUsageCollector<'a> {
@@ -1614,6 +1598,11 @@ fn prune_unused_plugins(
         .flat_map(|facts| facts.values())
         .flat_map(|facts| facts.plugin_names.iter().cloned())
         .collect::<HashSet<_>>();
+    for screen in &module.screens {
+        if !cached_screen_facts.is_some_and(|facts| facts.contains_key(&screen.name)) {
+            collect_screen_plugin_names(screen, &declared, &mut used);
+        }
+    }
     let mut used_by_component = HashSet::new();
     let mut collect_node = |node: &nexa_ir::Node| {
         if let nexa_ir::Node::NativeComponentCall { namespace, .. } = node
@@ -1673,21 +1662,6 @@ fn prune_unused_plugins(
         .chain(module.on_background.iter())
     {
         nexa_ir::walk::walk_actions(actions, &mut collect);
-    }
-    for screen in &module.screens {
-        if cached_screen_facts.is_some_and(|facts| facts.contains_key(&screen.name)) {
-            continue;
-        }
-        for state in &screen.states {
-            nexa_ir::walk::walk_expression(&state.initial, &mut collect);
-        }
-        nexa_ir::walk::walk_ir(&screen.body, &mut collect_node, &mut collect);
-        if let Some(actions) = &screen.on_appear {
-            nexa_ir::walk::walk_actions(actions, &mut collect);
-        }
-        if let Some(actions) = &screen.on_disappear {
-            nexa_ir::walk::walk_actions(actions, &mut collect);
-        }
     }
     for component in &module.components {
         nexa_ir::walk::walk_ir(&component.body, &mut collect_node, &mut collect);
@@ -1773,6 +1747,21 @@ struct StructNameCollector<'a> {
 }
 
 impl IrVisitor for StructNameCollector<'_> {
+    fn visit_action(&mut self, action: &Action) {
+        match action {
+            Action::Let { ty, .. } => collect_type_struct_names(ty, self.used),
+            Action::TryCatch { error_catches, .. } => {
+                for arm in error_catches {
+                    for (_, _, ty) in &arm.parameters {
+                        collect_type_struct_names(ty, self.used);
+                    }
+                }
+            }
+            _ => {}
+        }
+        walk_action_children(action, self);
+    }
+
     fn visit_expr(&mut self, expr: &Expr) {
         collect_expression_type_struct_names(expr, self.used);
         nexa_ir::walk::walk_expr_children(expr, self);
@@ -3323,11 +3312,15 @@ fn wrap_unsigned(value: u128, bits: u32) -> u128 {
 
 fn evaluate_binary(op: BinaryOp, left: &Expr, right: &Expr) -> Option<Expr> {
     match (op, left, right) {
-        (BinaryOp::Equal, Expr::String(left), Expr::String(right)) => {
-            Some(Expr::Bool(left == right))
-        }
-        (BinaryOp::NotEqual, Expr::String(left), Expr::String(right)) => {
-            Some(Expr::Bool(left != right))
+        (op @ (BinaryOp::Equal | BinaryOp::NotEqual), Expr::String(left), Expr::String(right)) => {
+            // Swift String equality recognizes canonically equivalent Unicode,
+            // while Kotlin and the Rust optimizer do not. Keep ambiguous
+            // comparisons live so folding never changes a target's result.
+            if left == right || left.is_ascii() && right.is_ascii() {
+                Some(Expr::Bool((left == right) == (op == BinaryOp::Equal)))
+            } else {
+                None
+            }
         }
         (BinaryOp::Equal, Expr::Bool(left), Expr::Bool(right)) => Some(Expr::Bool(left == right)),
         (BinaryOp::NotEqual, Expr::Bool(left), Expr::Bool(right)) => {
@@ -3361,47 +3354,53 @@ fn evaluate_contains(
     collection: &Expr,
     collection_type: &nexa_ir::Type,
 ) -> Option<Expr> {
+    // Both targets evaluate the needle and construct the whole collection
+    // before comparing membership. An unknown comparison must not become
+    // false, and a known match must not erase later operand evaluation.
+    scalar_equal(value, value)?;
     let matches = match (collection_type, collection) {
         (
             nexa_ir::Type::Array(_) | nexa_ir::Type::Set(_),
             Expr::Array(items) | Expr::Set(items),
-        ) => items.iter().any(|item| scalar_equal(value, item)),
+        ) => items.iter().try_fold(false, |matched, item| {
+            let equal = scalar_equal(value, item)?;
+            Some(matched || equal)
+        })?,
         (nexa_ir::Type::Map(_, _), Expr::Map(entries)) => {
-            entries.iter().any(|(key, _)| scalar_equal(value, key))
+            entries
+                .iter()
+                .try_fold(false, |matched, (key, entry_value)| {
+                    // A map value is not compared by membership, but is still
+                    // evaluated when constructing the map. Only elide literals.
+                    if !matches!(
+                        entry_value,
+                        Expr::Bool(_) | Expr::Number { .. } | Expr::String(_) | Expr::Null(_)
+                    ) {
+                        return None;
+                    }
+                    let equal = scalar_equal(value, key)?;
+                    Some(matched || equal)
+                })?
         }
         _ => return None,
     };
     Some(Expr::Bool(matches))
 }
 
-fn scalar_equal(left: &Expr, right: &Expr) -> bool {
+fn scalar_equal(left: &Expr, right: &Expr) -> Option<bool> {
     match (left, right) {
-        (Expr::String(left), Expr::String(right)) => left == right,
-        (Expr::Bool(left), Expr::Bool(right)) => left == right,
-        (
-            Expr::Number {
-                raw: left_raw,
-                ty: left_ty,
-            },
-            Expr::Number {
-                raw: right_raw,
-                ty: right_ty,
-            },
-        ) if left_ty == right_ty => match left_ty {
-            NumericType::Int8 | NumericType::Int16 | NumericType::Int32 | NumericType::Int64 => {
-                left_raw.parse::<i128>().ok() == right_raw.parse::<i128>().ok()
-            }
-            NumericType::UInt8
-            | NumericType::UInt16
-            | NumericType::UInt32
-            | NumericType::UInt64 => {
-                left_raw.parse::<u128>().ok() == right_raw.parse::<u128>().ok()
-            }
-            NumericType::Float32 | NumericType::Float64 => {
-                left_raw.parse::<f64>().ok() == right_raw.parse::<f64>().ok()
-            }
-        },
-        _ => false,
+        (Expr::String(left), Expr::String(right)) if left.is_ascii() && right.is_ascii() => {
+            Some(left == right)
+        }
+        (Expr::Bool(left), Expr::Bool(right)) => Some(left == right),
+        (Expr::Number { ty, .. }, Expr::Number { .. })
+            if !matches!(ty, NumericType::Float32 | NumericType::Float64) =>
+        {
+            numeric_constants(left, right).map(|(left, right)| left == right)
+        }
+        // The native collections can differ in non-ASCII string comparison
+        // and floating equality (for example signed zero). Keep them live.
+        _ => None,
     }
 }
 
@@ -3456,6 +3455,103 @@ impl ConstantNumber {
 mod tests {
     use super::*;
     use nexa_ir::Alignment;
+
+    #[test]
+    fn literal_string_equality_preserves_target_unicode_semantics() {
+        let composed = "\u{00e9}";
+        let decomposed = "e\u{0301}";
+        let source = format!(
+            r#"app Comparison {{
+                if "{composed}" == "{decomposed}" {{ Text("Equal") }} else {{ Text("Different") }}
+                if "{composed}" != "{decomposed}" {{ Text("Different") }} else {{ Text("Equal") }}
+            }}"#
+        );
+        for target in [crate::Target::Swift, crate::Target::Kotlin] {
+            let module = crate::compile_for_target(&source, target).expect("comparison compiles");
+            let [
+                Node::If {
+                    condition: equal, ..
+                },
+                Node::If {
+                    condition: unequal, ..
+                },
+            ] = module.body.as_slice()
+            else {
+                panic!("different Unicode encodings must remain runtime branches");
+            };
+            assert!(matches!(
+                equal,
+                Expr::Binary {
+                    op: BinaryOp::Equal,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                unequal,
+                Expr::Binary {
+                    op: BinaryOp::NotEqual,
+                    ..
+                }
+            ));
+        }
+
+        let ascii_left = Expr::String("Adam".into());
+        let ascii_right = Expr::String("Nexa".into());
+        let identical_unicode = Expr::String(composed.into());
+        assert_eq!(
+            evaluate_binary(BinaryOp::NotEqual, &ascii_left, &ascii_right),
+            Some(Expr::Bool(true))
+        );
+        assert_eq!(
+            evaluate_binary(BinaryOp::Equal, &identical_unicode, &identical_unicode),
+            Some(Expr::Bool(true))
+        );
+    }
+
+    #[test]
+    fn membership_folds_only_if_all_operands_can_be_elided() {
+        let int = Type::Numeric(NumericType::Int32);
+        let array = Type::Array(Box::new(int.clone()));
+        let map = Type::Map(Box::new(int.clone()), Box::new(int.clone()));
+        let literal = |value: i32| Expr::Number {
+            raw: value.to_string(),
+            ty: NumericType::Int32,
+        };
+        let dynamic = Expr::State("current".into(), int);
+
+        assert_eq!(
+            evaluate_contains(
+                &literal(1),
+                &Expr::Array(vec![literal(1), literal(2)]),
+                &array
+            ),
+            Some(Expr::Bool(true))
+        );
+        assert_eq!(
+            evaluate_contains(
+                &literal(3),
+                &Expr::Array(vec![literal(1), literal(2)]),
+                &array
+            ),
+            Some(Expr::Bool(false))
+        );
+        assert_eq!(
+            evaluate_contains(&dynamic, &Expr::Array(vec![]), &array),
+            None
+        );
+        assert_eq!(
+            evaluate_contains(
+                &literal(1),
+                &Expr::Array(vec![literal(1), dynamic.clone()]),
+                &array
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_contains(&literal(1), &Expr::Map(vec![(literal(1), dynamic)]), &map),
+            None
+        );
+    }
 
     #[test]
     fn animation_action_probe_only_short_circuits_without_with_animation() {

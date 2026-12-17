@@ -66,3 +66,6 @@ For a release that changes shared UI or interaction behavior, run
 [`tests/hot-reload-aot-parity.sh`](../tests/hot-reload-aot-parity.sh) on the supported iOS Simulator and Android emulator. Confirm that the same route, values, accessibility labels, and actions work in AOT and the portable dev host before collecting screenshots.
 
 Record platform version, device model, route, and platform-specific behavior. Track manual visual acceptance separately from automated review evidence.
+
+For hybrid OTA, record paired physical-device Release AOT, Release OTA portable,
+and Release OTA hybrid evidence using the [capture and validation procedure](architecture/release-ota-performance-evidence.md).

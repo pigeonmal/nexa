@@ -60,6 +60,9 @@ pub(super) fn measure_release_sizes(
         generated_root.display().to_string(),
         "--name".to_owned(),
         AUDIT_APP_NAME.to_owned(),
+        "--host-mode".to_owned(),
+        "aot".to_owned(),
+        "--subset-icon-fonts".to_owned(),
     ];
     let generation_error = crate::project::run_quiet(&generation_args).err();
 
@@ -80,7 +83,7 @@ pub(super) fn measure_release_sizes(
 
 fn measurements_json(ios: &IosResult, android: &AndroidResult) -> String {
     format!(
-        "{{\n      \"ios\": {},\n      \"android\": {}\n    }}",
+        "{{\n      \"hostMode\": \"aot\",\n      \"distribution\": \"unsigned-local\",\n      \"iconFontSubsettingRequested\": true,\n      \"ios\": {},\n      \"android\": {}\n    }}",
         ios.json(),
         android.json()
     )
@@ -175,7 +178,41 @@ fn android_toolchain() -> Result<AndroidToolchain, String> {
         "Android SDK was not found in ANDROID_HOME, ANDROID_SDK_ROOT, or its default location"
             .to_owned()
     })?;
+    check_android_compile_platform(&sdk)?;
     Ok(AndroidToolchain { sdk })
+}
+
+fn check_android_compile_platform(sdk: &Path) -> Result<(), String> {
+    let api = crate::config::ANDROID_COMPILE_SDK;
+    let expected = format!("android-{api}");
+    let platforms = sdk.join("platforms");
+    let entries = fs::read_dir(&platforms).map_err(|error| {
+        format!(
+            "cannot inspect Android SDK platforms at {}: {error}",
+            platforms.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", platforms.display()))?;
+        let name = entry.file_name();
+        let matches_api = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(expected.as_str()))
+            .is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix.strip_prefix('.').is_some_and(|version| {
+                        !version.is_empty()
+                            && version.split('.').all(|part| part.parse::<u32>() == Ok(0))
+                    })
+            });
+        if matches_api && entry.path().join("android.jar").is_file() {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "Android SDK {} is missing compile platform API {api} (android.jar); install that platform in Android Studio's SDK Manager before measuring Release sizes",
+        sdk.display()
+    ))
 }
 
 fn android_sdk() -> Option<PathBuf> {
@@ -963,6 +1000,16 @@ mod tests {
             temp.0.join("gradlew")
         };
         assert_eq!(gradle_wrapper_path(&temp.0), expected);
+    }
+
+    #[test]
+    fn native_size_report_labels_measurement_scope() {
+        let text =
+            super::measurements_json(&IosResult::not_requested(), &AndroidResult::not_requested());
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["hostMode"], "aot");
+        assert_eq!(report["distribution"], "unsigned-local");
+        assert_eq!(report["iconFontSubsettingRequested"], true);
     }
 
     #[test]

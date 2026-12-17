@@ -36,6 +36,7 @@ Dependency flow: syntax → compiler → IR → both backends → CLI; IR → po
 - Keep properties, arguments, and results statically typed in IR. Generated code must not use reflection, `AnyMap`, or untyped parameter maps.
 - Return structured `Result` errors on user compilation paths; propagate with `?` and never `unwrap()` there.
 - Avoid generated UI type erasure: no `AnyView` in hot paths or virtualized Swift lists; use specialized generic views. Use Kotlin primitive state APIs (`mutableIntStateOf`, `mutableLongStateOf`, `mutableDoubleStateOf`) instead of boxed state.
+- Maintain one canonical path. Remove retired syntax, flags, shims and workflows once callers, fixtures and documentation use the current path. Do not retain duplicate implementations just in case. A documented installed-host compatibility contract, migrations for supported data, and last-known-good recovery are active behavior, not obsolete code. Retire a supported format only with an explicit compatibility cutoff and deployment plan.
 - Use one canonical spelling and form for each language feature. App, screen, and component declarations own state, lifecycle hooks, and rendered nodes. Hooks use lower camel case (`onAppear`, `onDisappear`, `onFocus`, `onBlur`, `onActive`, `onInactive`, `onBackground`). Update parser, formatter, editor tooling, tests, examples, and docs together; reject old syntax with a diagnostic pointing to the canonical form.
 - Keep component APIs small and typed, with native defaults. Route shared parameters through IR, both AOT backends, and both portable hosts; cover defaults and custom values on both platforms.
 - For a cross-platform UI mismatch, establish which behavior is intended and identify the first divergent layer before editing. Preserve the platform that matches the request, change the faulty path, and verify the same inputs and defaults across AOT and the portable host.
@@ -58,9 +59,21 @@ Use the focused guide when the task fits; shared rules and verification remain h
 
 Use the relevant Argent skills for device setup (`argent-targets`), UI checks and screenshots, repeatable e2e flows (`argent-create-e2e`), design variants (`argent-lens`), or performance profiling (`argent-profiler`).
 
+For OTA, VM, rendering parity, or Release work, start with
+[runtime and release engineering](docs/architecture/nexa2.0-runtime-and-release.md).
+It maps symptoms to source files and existing diagnostics and separates checks
+of the compiler, the hosts, and physical-device behavior.
+
 ## Verification
 
 Choose the smallest check that covers the change. Route Cargo commands through `python3 scripts/cargo-safe.py`.
+
+Use `python3 scripts/check-changed.py --dry-run` to see which Rust crates a
+local diff selects. To run one focused test loop, use
+`python3 scripts/check-changed.py --crate nexa-vm --lib-tests --filter state_only_batch`
+or choose a named integration target with `--test <name>`. Check that a filter
+matched tests. This does not cover dependent crates or native Release gates;
+use the matrix below for broader changes.
 
 | Change | Check |
 |---|---|

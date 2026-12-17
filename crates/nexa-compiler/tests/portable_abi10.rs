@@ -167,6 +167,38 @@ app Abi10OptionalMember {
 }
 
 #[test]
+fn ordinary_map_subscript_preserves_present_and_missing_optional_values() {
+    let source = r#"
+app Abi10MapSubscript {
+    state scores: Map<String, Int32> = ["present": 7]
+    state present: Int32? = null
+    state absent: Int32? = 99
+    state fallback: Int32 = 0
+    Button("Read") {
+        present = scores["present"]
+        absent = scores["missing"]
+        fallback = absent ?? 11
+    }
+}
+"#;
+    for target in [nexa_compiler::Target::Swift, nexa_compiler::Target::Kotlin] {
+        nexa_compiler::compile_for_target(source, target)
+            .expect("ordinary map subscripts are valid AOT source");
+    }
+    let (program, vm, state) = run_button(source);
+    assert_eq!(program.manifest.minimum_runtime_abi, 10);
+    assert_eq!(
+        state_value(&vm, &program, &state, 1),
+        Some(Value::Optional(Some(Box::new(Value::I32(7)))))
+    );
+    assert_eq!(
+        state_value(&vm, &program, &state, 2),
+        Some(Value::Optional(None))
+    );
+    assert_eq!(state_value(&vm, &program, &state, 3), Some(Value::I32(11)));
+}
+
+#[test]
 fn heap_class_construction_methods_and_aliasing() {
     let source = r#"
 class Counter(val start: Int32) {

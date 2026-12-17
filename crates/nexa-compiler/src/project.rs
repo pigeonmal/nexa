@@ -15,9 +15,13 @@ use nexa_plugin_compiler_api::{
 use nexa_plugin_idl::{
     manifest::parse_file as parse_plugin_manifest, parse_file as parse_plugin_idl,
 };
-use nexa_syntax::ast::{App, ClassDecl, ComponentDecl, ImportDecl, PluginDecl, StructDecl};
+use nexa_syntax::ast::{self, App, ClassDecl, ComponentDecl, ImportDecl, PluginDecl, StructDecl};
 
 use crate::{Target, semantic};
+
+#[path = "signing_sources.rs"]
+mod signing_sources;
+pub use signing_sources::PortableSigningSources;
 
 pub fn compile_file(path: impl AsRef<Path>) -> Result<nexa_ir::Module, CompileError> {
     Ok(compile_file_with_warnings(path)?.module)
@@ -71,6 +75,33 @@ pub fn compile_file_with_warnings_for_targets_and_plugin_roots(
     )
 }
 
+/// Type-check an on-disk project for one shared portable baseline, resolving
+/// relative imports, local plugin contracts, and the project's icon registry.
+/// This retains declared async entry points like the bare portable compiler;
+/// it does not lower bytecode or bind packaged resource bytes. External plugin
+/// analyzers are not run; the target-specific host build owns their diagnostics.
+pub fn compile_portable_project_with_plugin_roots(
+    path: impl AsRef<Path>,
+    plugin_roots: &HashMap<String, PathBuf>,
+) -> Result<crate::Compilation, CompileError> {
+    let path = path.as_ref();
+    let mut output = IncrementalProjectCompiler::default()
+        .compile_file_with_warnings_for_targets_and_plugin_roots_in_mode(
+            path,
+            &[Target::All],
+            plugin_roots,
+            ProjectCompileMode::Portable,
+            &HashMap::new(),
+        )?;
+    output.pop().ok_or_else(|| {
+        CompileError::new(
+            file_level_span(),
+            "portable project produced no typed module",
+        )
+        .with_file(path.display().to_string())
+    })
+}
+
 /// Compiles a project and returns an optimizer report when the IR is lowered
 /// for each requested target. Ordinary compilation does not collect this data.
 pub fn compile_file_with_optimization_report_for_targets_and_plugin_roots(
@@ -111,6 +142,14 @@ struct PluginWarning {
 #[derive(Clone, Default)]
 struct PluginAnalysis {
     warnings: Vec<PluginWarning>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectCompileMode {
+    Native,
+    NativeWithReport,
+    DevRuntime,
+    Portable,
 }
 
 /// Reuses parsed source files across builds in a long-lived development
@@ -332,8 +371,7 @@ impl IncrementalProjectCompiler {
             path,
             targets,
             plugin_roots,
-            false,
-            false,
+            ProjectCompileMode::Native,
             &HashMap::new(),
         )
     }
@@ -348,8 +386,7 @@ impl IncrementalProjectCompiler {
             path,
             targets,
             plugin_roots,
-            false,
-            true,
+            ProjectCompileMode::NativeWithReport,
             &HashMap::new(),
         )
     }
@@ -368,8 +405,7 @@ impl IncrementalProjectCompiler {
             path,
             targets,
             plugin_roots,
-            false,
-            false,
+            ProjectCompileMode::Native,
             source_overrides,
         )
     }
@@ -387,8 +423,7 @@ impl IncrementalProjectCompiler {
             path,
             targets,
             plugin_roots,
-            true,
-            false,
+            ProjectCompileMode::DevRuntime,
             &HashMap::new(),
         )
     }
@@ -398,10 +433,10 @@ impl IncrementalProjectCompiler {
         path: impl AsRef<Path>,
         targets: &[Target],
         plugin_roots: &HashMap<String, PathBuf>,
-        dev_runtime: bool,
-        include_optimization_report: bool,
+        mode: ProjectCompileMode,
         source_overrides: &HashMap<PathBuf, String>,
     ) -> Result<Vec<crate::Compilation>, CompileError> {
+        let dev_runtime = mode == ProjectCompileMode::DevRuntime;
         let t_mode_start = Instant::now();
         self.last_stats = ProjectCompileStats::default();
         self.modified_paths.clear();
@@ -434,6 +469,8 @@ impl IncrementalProjectCompiler {
             use_watch,
             plugin_roots,
             source_overrides,
+            signing_sources: None,
+            signing_imports: 0,
             compiler: self,
         };
         load_file(entry_path, true, None, &mut context)?;
@@ -448,23 +485,10 @@ impl IncrementalProjectCompiler {
             .retain(|path| loaded_paths.contains(path));
 
         let t_after_load = Instant::now();
-        let mut app = loaded.app.ok_or_else(|| {
-            CompileError::new(
-                file_level_span(),
-                "entry file is missing an `app` declaration",
-            )
-            .with_file(entry_path.display().to_string())
-        })?;
-        app.plugins = loaded.plugins;
-        app.components = loaded.components;
-        app.enums.extend(loaded.enums);
-        app.structs = loaded.structs;
-        app.classes = loaded.classes;
-        app.screens.extend(loaded.screens);
-        app.widgets.extend(loaded.widgets);
-        app.functions.extend(loaded.functions);
-        app.globals.extend(loaded.globals);
-        app.tests = loaded.tests;
+        let app = loaded.into_app(entry_path)?;
+        if mode == ProjectCompileMode::Portable {
+            validate_portable_project_platforms(&app, entry_path)?;
+        }
         let t_after_assemble = Instant::now();
         let function_sources = function_source_snippets(&app.functions, &self.parsed_sources);
         let screen_sources = screen_source_snippets(&app.screens, &self.parsed_sources);
@@ -478,10 +502,14 @@ impl IncrementalProjectCompiler {
         });
         let t_after_snippets = Instant::now();
         let project_load_elapsed = project_load_started.elapsed();
-        let plugin_analysis = if app
-            .plugins
-            .iter()
-            .any(|plugin| !plugin.compiler_analyzer.is_empty())
+        // The portable baseline is built alongside the native host targets.
+        // Parse and type-check the same plugin contracts, but do not launch
+        // external analyzer processes a second time for the shared target.
+        let plugin_analysis = if mode != ProjectCompileMode::Portable
+            && app
+                .plugins
+                .iter()
+                .any(|plugin| !plugin.compiler_analyzer.is_empty())
         {
             let can_reuse = dev_runtime
                 && self.cached_plugin_analysis.is_some()
@@ -538,7 +566,10 @@ impl IncrementalProjectCompiler {
                 })
             });
             let plugins = target_app.plugins.clone();
-            let lowered = if include_optimization_report {
+            let lowered = if mode == ProjectCompileMode::Portable {
+                semantic::lower_with_portable_async_roots(target_app, target, Some(&custom_icons))
+                    .map(|(module, warnings, tests)| (module, warnings, tests, None))
+            } else if mode == ProjectCompileMode::NativeWithReport {
                 semantic::lower_with_project_targets_and_optimization_report(
                     target_app,
                     target,
@@ -956,6 +987,90 @@ fn analyzer_target_configurations(
     configurations
 }
 
+fn validate_portable_project_platforms(app: &App, entry: &Path) -> Result<(), CompileError> {
+    let bodies = std::iter::once((app.body.as_slice(), app.source_file.as_deref()))
+        .chain(
+            app.components
+                .iter()
+                .map(|item| (item.body.as_slice(), item.source_file.as_deref())),
+        )
+        .chain(
+            app.screens
+                .iter()
+                .map(|item| (item.body.as_slice(), item.source_file.as_deref())),
+        )
+        .chain(
+            app.widgets
+                .iter()
+                .map(|item| (item.body.as_slice(), item.source_file.as_deref())),
+        );
+    for (body, file) in bodies {
+        if let Some(span) = platform_block_in(body) {
+            // Target::All's normal lowering excludes platform containers.
+            // That is not equivalent to either native app's intended UI.
+            return Err(CompileError::new(
+                span,
+                "a shared portable project cannot include platform-specific UI blocks; move separate platform UI into a native build",
+            )
+            .with_file(file.map(str::to_owned).unwrap_or_else(|| entry.display().to_string())));
+        }
+    }
+    Ok(())
+}
+
+fn platform_block_in(nodes: &[ast::Node]) -> Option<Span> {
+    nodes.iter().find_map(|node| match node {
+        ast::Node::Platform { span, .. } => Some(*span),
+        ast::Node::If {
+            then_body,
+            else_body,
+            ..
+        } => platform_block_in(then_body)
+            .or_else(|| else_body.as_deref().and_then(platform_block_in)),
+        ast::Node::When {
+            cases, else_body, ..
+        } => cases
+            .iter()
+            .find_map(|case| platform_block_in(&case.body))
+            .or_else(|| platform_block_in(else_body)),
+        ast::Node::ComponentCall { children, .. }
+        | ast::Node::NativeComponentCall { children, .. } => {
+            children.as_deref().and_then(platform_block_in)
+        }
+        ast::Node::ComponentInvocation(invocation) => {
+            let body = match &invocation.children {
+                ast::ChildBody::None | ast::ChildBody::Actions(_) => None,
+                ast::ChildBody::Nodes(children) => platform_block_in(children),
+                ast::ChildBody::Tabs(tabs) => {
+                    tabs.iter().find_map(|tab| platform_block_in(&tab.children))
+                }
+                ast::ChildBody::AppBottomBar { tabs, custom_bar } => tabs
+                    .iter()
+                    .find_map(|tab| platform_block_in(&tab.children))
+                    .or_else(|| custom_bar.as_deref().and_then(platform_block_in)),
+                ast::ChildBody::SplitPanes { sidebar, detail } => {
+                    platform_block_in(sidebar).or_else(|| platform_block_in(detail))
+                }
+                ast::ChildBody::Rows(rows) | ast::ChildBody::ForEachRows(rows) => {
+                    platform_block_in(&rows.children)
+                }
+            };
+            body.or_else(|| {
+                invocation
+                    .modifiers
+                    .iter()
+                    .find_map(|modifier| match &modifier.body {
+                        ast::ModifierBody::Nodes(nodes)
+                        | ast::ModifierBody::BoundNodes { nodes, .. } => platform_block_in(nodes),
+                        ast::ModifierBody::None
+                        | ast::ModifierBody::Actions(_)
+                        | ast::ModifierBody::EventActions { .. } => None,
+                    })
+            })
+        }
+    })
+}
+
 fn compile_file_with_target(
     path: impl AsRef<Path>,
     target: Target,
@@ -1072,7 +1187,7 @@ mod target_config_tests {
 mod plugin_analyzer_tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    use super::IncrementalProjectCompiler;
+    use super::{IncrementalProjectCompiler, compile_portable_project_with_plugin_roots};
     use crate::Target;
     use nexa_testkit::TestProject;
 
@@ -1134,6 +1249,32 @@ mod plugin_analyzer_tests {
                 &std::collections::HashMap::new(),
             )
             .expect("the retained analyzer accepts a second request");
+
+        fs::remove_file(analyzer).expect("make launching a new analyzer impossible");
+        let portable =
+            compile_portable_project_with_plugin_roots(&entry, &std::collections::HashMap::new())
+                .expect("portable baseline does not launch a second analyzer");
+        assert_eq!(
+            portable.plugins[0].package_id.as_deref(),
+            Some("dev.example.analyzer")
+        );
+        assert!(
+            !portable
+                .warnings
+                .iter()
+                .any(|warning| warning.message == "analyzer warning")
+        );
+
+        fs::remove_file(package.join("native.nxid")).expect("remove declared plugin contract");
+        let Err(error) =
+            compile_portable_project_with_plugin_roots(&entry, &std::collections::HashMap::new())
+        else {
+            panic!("portable baseline still validates plugin contracts");
+        };
+        assert!(
+            error.message.contains("cannot resolve plugin IDL"),
+            "{error}"
+        );
     }
 }
 
@@ -1197,6 +1338,29 @@ struct LoadedProject {
     plugins: Vec<PluginDecl>,
 }
 
+impl LoadedProject {
+    fn into_app(self, entry_path: &Path) -> Result<App, CompileError> {
+        let mut app = self.app.ok_or_else(|| {
+            CompileError::new(
+                file_level_span(),
+                "entry file is missing an `app` declaration",
+            )
+            .with_file(entry_path.display().to_string())
+        })?;
+        app.plugins = self.plugins;
+        app.components = self.components;
+        app.enums.extend(self.enums);
+        app.structs = self.structs;
+        app.classes = self.classes;
+        app.screens.extend(self.screens);
+        app.widgets.extend(self.widgets);
+        app.functions.extend(self.functions);
+        app.globals.extend(self.globals);
+        app.tests = self.tests;
+        Ok(app)
+    }
+}
+
 struct ProjectLoadContext<'a> {
     active: HashSet<PathBuf>,
     loaded_paths: HashSet<PathBuf>,
@@ -1204,6 +1368,8 @@ struct ProjectLoadContext<'a> {
     use_watch: bool,
     plugin_roots: &'a HashMap<String, PathBuf>,
     source_overrides: &'a HashMap<PathBuf, String>,
+    signing_sources: Option<&'a PortableSigningSources>,
+    signing_imports: usize,
     compiler: &'a mut IncrementalProjectCompiler,
 }
 
@@ -1213,7 +1379,11 @@ fn load_file(
     import_site: Option<(&str, Span)>,
     context: &mut ProjectLoadContext<'_>,
 ) -> Result<(), CompileError> {
-    let canonical_path = if let Some(cached) = context.compiler.canonical_paths.get(path) {
+    let canonical_path = if context.signing_sources.is_some() {
+        // Signing paths are already normalized logical member names, not
+        // disk addresses. In particular, do not canonicalize or suggest files.
+        path.to_owned()
+    } else if let Some(cached) = context.compiler.canonical_paths.get(path) {
         cached.clone()
     } else {
         let canonical = fs::canonicalize(path).map_err(|error| {
@@ -1259,11 +1429,22 @@ fn load_file(
         return Ok(());
     }
 
-    let mut program = match context.source_overrides.get(&canonical_path) {
-        Some(source) => context
-            .compiler
-            .parse_source(&canonical_path, source.clone(), None, 0)?,
-        None => {
+    let mut program = match (
+        context.signing_sources,
+        context.source_overrides.get(&canonical_path),
+    ) {
+        (Some(sources), _) => {
+            let source = sources.source(&canonical_path, import_site, context.active.len())?;
+            context
+                .compiler
+                .parse_source(&canonical_path, source.to_owned(), None, 0)?
+        }
+        (None, Some(source)) => {
+            context
+                .compiler
+                .parse_source(&canonical_path, source.clone(), None, 0)?
+        }
+        (None, None) => {
             let trusted_path = context.use_watch
                 && context
                     .compiler
@@ -1303,6 +1484,19 @@ fn load_file(
             }
         }
     };
+
+    if context.signing_sources.is_some()
+        && let Some(plugin) = program
+            .plugins
+            .first()
+            .or_else(|| program.app.as_ref().and_then(|app| app.plugins.first()))
+    {
+        return Err(CompileError::new(
+            plugin.span,
+            "portable signing source graphs do not support plugin declarations; plugin contracts and analyzers are not loaded",
+        )
+        .with_file(canonical_path.display().to_string()));
+    }
 
     if !program.plugins.is_empty() {
         for plugin in &mut program.plugins {
@@ -1514,6 +1708,16 @@ fn load_file(
 
     context.active.insert(canonical_path.clone());
     for import in &program.imports {
+        if context.signing_sources.is_some() {
+            if context.signing_imports >= PortableSigningSources::MAX_IMPORTS {
+                return Err(CompileError::new(
+                    import.span,
+                    "portable signing source graph exceeds 4096 import declarations",
+                )
+                .with_file(canonical_path.display().to_string()));
+            }
+            context.signing_imports += 1;
+        }
         load_import(import, &canonical_path, context)?;
     }
 
@@ -1645,11 +1849,15 @@ fn load_import(
     importing_file: &Path,
     context: &mut ProjectLoadContext<'_>,
 ) -> Result<(), CompileError> {
-    let imported_path = importing_file
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(&import.path);
     let importing_path = importing_file.display().to_string();
+    let imported_path = if context.signing_sources.is_some() {
+        signing_sources::resolve_import(&importing_path, import)?
+    } else {
+        importing_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(&import.path)
+    };
     load_file(
         &imported_path,
         false,

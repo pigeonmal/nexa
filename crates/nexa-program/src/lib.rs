@@ -10,12 +10,17 @@ pub use nexa_bytecode::{
 use sha2::{Digest, Sha256};
 
 mod aot_state_handoff;
+mod native_compatibility;
+pub mod navigation_link;
+pub mod route_handoff;
 mod state_transfer;
 
 pub use aot_state_handoff::{
     AotStateHandoff, AotStateHandoffContext, AotStateHandoffError, MAX_AOT_STATE_HANDOFF_BYTES,
     MAX_AOT_STATE_NAVIGATION_ROUTES,
 };
+
+pub use native_compatibility::NativeFunctionCompatibility;
 
 pub use state_transfer::{
     AotStateActivationError, CollectionItemKey, IncompatibleStateSlot, MAX_PORTABLE_SNAPSHOT_SLOTS,
@@ -438,6 +443,17 @@ pub struct ExtensionSection {
     pub kind: u16,
     pub payload: Vec<u8>,
 }
+
+/// First portable host ABI supporting a rich NavigationLink label.
+pub const RICH_NAVIGATION_LINK_RUNTIME_ABI: u32 = 13;
+
+/// First portable host ABI supporting extended FastList options (rowHeight/gap/etc.)
+/// and ComponentRef<FastList> scroll commands.
+pub const FAST_LIST_EXTENDED_RUNTIME_ABI: u32 = 14;
+
+/// First portable host ABI supporting universal Nexa language parity (all core APIs,
+/// dynamic state initialization, adaptive colors/dimensions, animations, and UI nodes).
+pub const UNIVERSAL_OTA_RUNTIME_ABI: u32 = 15;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PortableProgram {
@@ -1543,6 +1559,25 @@ impl PortableProgram {
                 "minimum runtime ABI is too low for ABI 8 collections, task handles, dynamic styles, or collection bindings",
             ));
         }
+        let requires_runtime_abi14 = self.capabilities.iter().any(|capability| {
+            capability
+                .stable_id
+                .starts_with("component-ref.nexa-fast-list-ref.")
+        }) || self.templates.iter().any(|template| {
+            template.nodes.iter().any(|node| {
+                node.kind == BuiltinNodeKind::FastList
+                    && node.arguments.windows(2).any(|pair| {
+                        matches!(pair, [TypedNodeValue::I64(16), TypedNodeValue::Constant(_)])
+                    })
+            })
+        });
+        if requires_runtime_abi14
+            && self.manifest.minimum_runtime_abi < FAST_LIST_EXTENDED_RUNTIME_ABI
+        {
+            return Err(ProgramError::InvalidPayload(
+                "extended FastList options and FastList ComponentRef require minimum runtime ABI 14",
+            ));
+        }
         // ABI 9 adds the list-append opcode (46) and the typed
         // throw/catch opcodes (47..=49) used by collection transforms
         // and throwing bodies. The container stays .nxb v1.0 and the
@@ -1585,6 +1620,7 @@ impl PortableProgram {
                 &function_ids,
                 &binding_ids,
                 &resources_by_id,
+                self.manifest.minimum_runtime_abi,
             )?;
         }
         let cap_ids: BTreeSet<_> = self.capabilities.iter().map(|c| c.id).collect();
@@ -2236,22 +2272,57 @@ fn validate_template(
     functions: &BTreeSet<FunctionId>,
     bindings: &BTreeSet<BindingId>,
     resources: &BTreeMap<ResourceId, &ResourceDescriptor>,
+    minimum_runtime_abi: u32,
 ) -> Result<(), ProgramError> {
     bounded(t.nodes.len(), MAX_POOL_ENTRIES, "render node count")?;
-    let ids: BTreeSet<_> = t.nodes.iter().map(|n| n.id).collect();
-    if ids.len() != t.nodes.len() {
+    let nodes_by_id: BTreeMap<_, _> = t.nodes.iter().map(|n| (n.id, n)).collect();
+    let mut rich_labels = Vec::new();
+    if nodes_by_id.len() != t.nodes.len() {
         return Err(ProgramError::InvalidPayload("duplicate render node id"));
     }
     for root in &t.roots {
-        if !ids.contains(root) {
+        if !nodes_by_id.contains_key(root) {
             return Err(ProgramError::InvalidPayload("unknown template root"));
         }
     }
     for node in &t.nodes {
+        if minimum_runtime_abi >= RICH_NAVIGATION_LINK_RUNTIME_ABI
+            && node.kind == BuiltinNodeKind::NavigationLink
+            && (!matches!(node.child_slots.as_slice(), [slot] if slot.len() == 1)
+                || !node.functions.is_empty()
+                || !matches!(node.arguments.first(), Some(TypedNodeValue::I64(id)) if *id >= 0))
+        {
+            return Err(ProgramError::InvalidPayload(
+                "invalid NavigationLink label or destination shape",
+            ));
+        }
         for slot in &node.child_slots {
             for child in slot {
-                if !ids.contains(child) {
-                    return Err(ProgramError::InvalidPayload("unknown child node"));
+                let label = nodes_by_id
+                    .get(child)
+                    .ok_or(ProgramError::InvalidPayload("unknown child node"))?;
+                // Older hosts accept a Text title and ignore the Text node's
+                // styling. Keep these older bundles compatible, but prevent a
+                // non-Text label from being sent to a legacy decoder.
+                if node.kind == BuiltinNodeKind::NavigationLink {
+                    if minimum_runtime_abi < RICH_NAVIGATION_LINK_RUNTIME_ABI {
+                        if label.kind != BuiltinNodeKind::Text {
+                            return Err(ProgramError::InvalidPayload(
+                                "non-Text NavigationLink label requires minimum runtime ABI 13",
+                            ));
+                        }
+                    } else if navigation_link::requires_rich_label(label, constants) {
+                        if minimum_runtime_abi < UNIVERSAL_OTA_RUNTIME_ABI
+                            && !node.arguments[1..]
+                                .iter()
+                                .all(|arg| navigation_link::is_visual_style_argument(arg, constants))
+                        {
+                            return Err(ProgramError::InvalidPayload(
+                                "rich NavigationLink route arguments are not supported",
+                            ));
+                        }
+                        rich_labels.push(*child);
+                    }
                 }
             }
         }
@@ -2269,8 +2340,40 @@ fn validate_template(
             }
         }
         if node.kind == BuiltinNodeKind::Image {
-            validate_image_render_node(node, constants, resources)?;
+            validate_image_render_node(node, constants, resources, minimum_runtime_abi)?;
         }
+    }
+    if !rich_labels.is_empty() {
+        validate_rich_navigation_labels(
+            rich_labels,
+            &nodes_by_id,
+            constants,
+            minimum_runtime_abi,
+        )?;
+    }
+    Ok(())
+}
+
+/// A NavigationLink tap target may contain styled visual content, but not
+/// interactive controls, effect hooks, or dynamic adapter/control metadata.
+fn validate_rich_navigation_labels(
+    mut labels: Vec<NodeId>,
+    nodes_by_id: &BTreeMap<NodeId, &RenderNode>,
+    constants: &[Constant],
+    minimum_runtime_abi: u32,
+) -> Result<(), ProgramError> {
+    let mut visited = BTreeSet::new();
+    while let Some(id) = labels.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let node = nodes_by_id[&id];
+        if !navigation_link::is_inert_label_node_for_abi(node, constants, minimum_runtime_abi) {
+            return Err(ProgramError::InvalidPayload(
+                "rich NavigationLink label must be noninteractive visual content",
+            ));
+        }
+        labels.extend(node.child_slots.iter().flatten().copied());
     }
     Ok(())
 }
@@ -2311,12 +2414,24 @@ fn validate_image_render_node(
     node: &RenderNode,
     constants: &[Constant],
     resources: &BTreeMap<ResourceId, &ResourceDescriptor>,
+    minimum_runtime_abi: u32,
 ) -> Result<(), ProgramError> {
     // ABI 7: an optional fourth argument carries a Style constant.
     // ABI 8: trailing StyleField arguments may follow it.
-    let trailing_start = if node.arguments.len() > 3
+    // ABI 15: optional trailing `[I64(83), <shared-element-id>]` pair.
+    let args_without_shared = if minimum_runtime_abi >= UNIVERSAL_OTA_RUNTIME_ABI
+        && node.arguments.len() >= 5
         && matches!(
-            &node.arguments[3],
+            node.arguments.get(node.arguments.len() - 2),
+            Some(TypedNodeValue::I64(83))
+        ) {
+        &node.arguments[..node.arguments.len() - 2]
+    } else {
+        node.arguments.as_slice()
+    };
+    let trailing_start = if args_without_shared.len() > 3
+        && matches!(
+            &args_without_shared[3],
             TypedNodeValue::Constant(style_index)
                 if matches!(constants.get(*style_index as usize), Some(Constant::Style(_)))
         ) {
@@ -2324,17 +2439,16 @@ fn validate_image_render_node(
     } else {
         3
     };
-    if node.arguments.len() < 3
+    if args_without_shared.len() < 3
         || node.child_slots.len() > 1
         || !node.functions.is_empty()
-        || node
-            .arguments
+        || args_without_shared
             .iter()
             .skip(trailing_start)
             .any(|arg| !matches!(arg, TypedNodeValue::StyleField { .. }))
-        || node.arguments.len() > 3
+        || args_without_shared.len() > 3
             && trailing_start == 3
-            && !matches!(&node.arguments[3], TypedNodeValue::StyleField { .. })
+            && !matches!(&args_without_shared[3], TypedNodeValue::StyleField { .. })
     {
         return Err(ProgramError::InvalidPayload("packaged Image node shape"));
     }
@@ -2683,13 +2797,18 @@ impl<'a> Reader<'a> {
         ))
     }
     fn count(&mut self) -> Result<usize, ProgramError> {
+        self.count_with_minimum(1)
+    }
+    /// Reject a truncated fixed-prefix collection before reserving its
+    /// decoded entries. Use a wire minimum, not the in-memory type size:
+    /// Rust container layout is not part of the .nxb encoding.
+    fn count_with_minimum(&mut self, min_wire_bytes: usize) -> Result<usize, ProgramError> {
+        debug_assert!(min_wire_bytes > 0);
         let n = self.u32()? as usize;
         bounded(n, MAX_POOL_ENTRIES, "payload count")?;
-        // Every counted entry occupies at least one payload byte, so a
-        // claim larger than the remaining payload can never decode.
-        // Reject it here, before callers reserve `Vec::with_capacity(n)`,
-        // so a tiny malformed payload cannot force outsized allocations.
-        if n > self.b.len() - self.p {
+        if n.checked_mul(min_wire_bytes)
+            .is_none_or(|required| required > self.b.len() - self.p)
+        {
             return Err(ProgramError::Truncated);
         }
         Ok(n)
@@ -3635,7 +3754,8 @@ fn encode_state_schema(v: &StateSchema) -> Result<Vec<u8>, ProgramError> {
 }
 fn decode_state_schema(b: &[u8]) -> Result<StateSchema, ProgramError> {
     parse(b, |r| {
-        let n = r.count()?;
+        // ID, owner, fingerprint, option tag and dependency count.
+        let n = r.count_with_minimum(4 + 4 + 32 + 1 + 4)?;
         let mut slots = Vec::with_capacity(n);
         for _ in 0..n {
             let id = StateId(r.u32()?);
@@ -3645,7 +3765,7 @@ fn decode_state_schema(b: &[u8]) -> Result<StateSchema, ProgramError> {
                 .try_into()
                 .map_err(|_| ProgramError::Truncated)?;
             let initializer_constant = read_opt_u32(r)?;
-            let c = r.count()?;
+            let c = r.count_with_minimum(4)?;
             let mut dependencies = Vec::with_capacity(c);
             for _ in 0..c {
                 dependencies.push(BindingId(r.u32()?))
@@ -3658,7 +3778,8 @@ fn decode_state_schema(b: &[u8]) -> Result<StateSchema, ProgramError> {
                 dependencies,
             })
         }
-        let n = r.count()?;
+        // ID, fingerprint and dependency count.
+        let n = r.count_with_minimum(4 + 32 + 4)?;
         let mut bindings = Vec::with_capacity(n);
         for _ in 0..n {
             let id = BindingId(r.u32()?);
@@ -3666,7 +3787,7 @@ fn decode_state_schema(b: &[u8]) -> Result<StateSchema, ProgramError> {
                 .take(32)?
                 .try_into()
                 .map_err(|_| ProgramError::Truncated)?;
-            let c = r.count()?;
+            let c = r.count_with_minimum(4)?;
             let mut dependencies = Vec::with_capacity(c);
             for _ in 0..c {
                 dependencies.push(StateId(r.u32()?))
@@ -3719,16 +3840,18 @@ fn encode_templates(v: &[RenderTemplate]) -> Result<Vec<u8>, ProgramError> {
 }
 fn decode_templates(b: &[u8]) -> Result<Vec<RenderTemplate>, ProgramError> {
     parse(b, |r| {
-        let n = r.count()?;
+        // Template ID and the root/node counts.
+        let n = r.count_with_minimum(4 + 4 + 4)?;
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let id = TemplateId(r.u32()?);
-            let c = r.count()?;
+            let c = r.count_with_minimum(8)?;
             let mut roots = Vec::with_capacity(c);
             for _ in 0..c {
                 roots.push(NodeId(r.u64()?))
             }
-            let c = r.count()?;
+            // Node ID, kind and four vector counts.
+            let c = r.count_with_minimum(8 + 2 + 4 * 4)?;
             let mut nodes = Vec::with_capacity(c);
             for _ in 0..c {
                 let id = NodeId(r.u64()?);
@@ -3750,22 +3873,23 @@ fn decode_templates(b: &[u8]) -> Result<Vec<RenderTemplate>, ProgramError> {
                 for _ in 0..c {
                     arguments.push(read_node_value(r)?)
                 }
-                let c = r.count()?;
+                // Even an empty child slot carries a four-byte count.
+                let c = r.count_with_minimum(4)?;
                 let mut child_slots = Vec::with_capacity(c);
                 for _ in 0..c {
-                    let n = r.count()?;
+                    let n = r.count_with_minimum(8)?;
                     let mut slot = Vec::with_capacity(n);
                     for _ in 0..n {
                         slot.push(NodeId(r.u64()?))
                     }
                     child_slots.push(slot)
                 }
-                let c = r.count()?;
+                let c = r.count_with_minimum(4)?;
                 let mut bindings = Vec::with_capacity(c);
                 for _ in 0..c {
                     bindings.push(BindingId(r.u32()?))
                 }
-                let c = r.count()?;
+                let c = r.count_with_minimum(4)?;
                 let mut functions = Vec::with_capacity(c);
                 for _ in 0..c {
                     functions.push(FunctionId(r.u32()?))
@@ -3966,7 +4090,8 @@ fn encode_functions(v: &[FunctionBody]) -> Result<Vec<u8>, ProgramError> {
 }
 fn decode_functions(b: &[u8]) -> Result<Vec<FunctionBody>, ProgramError> {
     parse(b, |r| {
-        let n = r.count()?;
+        // Function ID and the register/instruction counts.
+        let n = r.count_with_minimum(4 + 4 + 4)?;
         let mut fs = Vec::with_capacity(n);
         for _ in 0..n {
             let id = FunctionId(r.u32()?);
@@ -4967,7 +5092,8 @@ fn encode_capabilities(v: &[CapabilityDescriptor]) -> Result<Vec<u8>, ProgramErr
 }
 fn decode_capabilities(b: &[u8]) -> Result<Vec<CapabilityDescriptor>, ProgramError> {
     parse(b, |r| {
-        let n = r.count()?;
+        // Capability ID, string length and ABI version.
+        let n = r.count_with_minimum(4 + 4 + 4)?;
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
             v.push(CapabilityDescriptor {
@@ -4993,7 +5119,8 @@ fn encode_resources(v: &[ResourceDescriptor]) -> Result<Vec<u8>, ProgramError> {
 }
 fn decode_resources(b: &[u8]) -> Result<Vec<ResourceDescriptor>, ProgramError> {
     parse(b, |r| {
-        let n = r.count()?;
+        // Resource ID, media-type length, byte length and digest.
+        let n = r.count_with_minimum(4 + 4 + 8 + 32)?;
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
             v.push(ResourceDescriptor {
@@ -5136,6 +5263,49 @@ mod tests {
             source_map: None,
             extensions: vec![],
         }
+    }
+
+    #[test]
+    fn wire_count_uses_fixed_entry_footprint() {
+        let wire = payload(|w| {
+            w.count(2)?;
+            w.u64(3);
+            w.u64(7);
+            Ok(())
+        })
+        .expect("encode IDs");
+        let mut exact = Reader { b: &wire, p: 0 };
+        assert_eq!(exact.count_with_minimum(8).unwrap(), 2);
+        assert_eq!((exact.u64().unwrap(), exact.u64().unwrap()), (3, 7));
+        assert!(exact.finish().is_ok());
+
+        let mut shortened = Reader {
+            b: &wire[..wire.len() - 1],
+            p: 0,
+        };
+        assert!(matches!(
+            shortened.count_with_minimum(8),
+            Err(ProgramError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn fixed_prefix_template_and_state_sections_round_trip() {
+        let mut program = sample();
+        // Exercise both an empty slot and one with a fixed-width node ID.
+        program.templates[0].nodes[0].child_slots = vec![vec![], vec![NodeId(11)]];
+        program.templates[0].nodes.push(RenderNode {
+            id: NodeId(11),
+            kind: BuiltinNodeKind::Text,
+            arguments: vec![TypedNodeValue::Constant(0)],
+            child_slots: vec![],
+            bindings: vec![],
+            functions: vec![],
+        });
+        let templates = encode_templates(&program.templates).unwrap();
+        assert_eq!(decode_templates(&templates).unwrap(), program.templates);
+        let schema = encode_state_schema(&program.state_schema).unwrap();
+        assert_eq!(decode_state_schema(&schema).unwrap(), program.state_schema);
     }
 
     fn sample_declarations() -> BTreeMap<DeclarationId, Declaration> {
@@ -5713,6 +5883,65 @@ d748ea778adc52bc498ce80524c014b811190000000000000100000001000000
             p.validate(),
             Err(ProgramError::InvalidPayload(
                 "minimum runtime ABI is too low for render features"
+            ))
+        ));
+
+        p.templates[0].nodes[1].kind = BuiltinNodeKind::Column;
+        p.templates[0].nodes[1].arguments.clear();
+        p.manifest.minimum_runtime_abi = 12;
+        assert!(matches!(
+            p.validate(),
+            Err(ProgramError::InvalidPayload(
+                "non-Text NavigationLink label requires minimum runtime ABI 13"
+            ))
+        ));
+        p.manifest.minimum_runtime_abi = RICH_NAVIGATION_LINK_RUNTIME_ABI;
+        let encoded = p.encode().unwrap();
+        assert_eq!(get_u16(&encoded, 4).unwrap(), 1);
+        assert_eq!(get_u16(&encoded, 6).unwrap(), 0);
+        let decoded = PortableProgram::decode(&encoded).unwrap();
+        assert_eq!(decoded.templates[0].nodes[1].kind, BuiltinNodeKind::Column);
+
+        // Gate effects even when they are nested below an allowed label root.
+        let mut nested = p.templates[0].nodes[1].clone();
+        nested.id = NodeId(12);
+        nested.kind = BuiltinNodeKind::Button;
+        p.templates[0].nodes[1].child_slots = vec![vec![nested.id]];
+        p.templates[0].nodes.push(nested);
+        assert!(matches!(
+            p.validate(),
+            Err(ProgramError::InvalidPayload(
+                "rich NavigationLink label must be noninteractive visual content"
+            ))
+        ));
+        p.templates[0].nodes[2].kind = BuiltinNodeKind::Text;
+        p.types_and_constants
+            .constants
+            .push(Constant::Style(StyleSpec {
+                selectable: true,
+                ..StyleSpec::default()
+            }));
+        p.templates[0].nodes[2].arguments =
+            vec![TypedNodeValue::Constant(1), TypedNodeValue::Constant(2)];
+        assert!(p.validate().is_err());
+        p.templates[0].nodes[2].arguments.pop();
+        p.templates[0].nodes[2]
+            .arguments
+            .push(TypedNodeValue::StyleField {
+                field: 200,
+                value: Box::new(TypedNodeValue::I64(1)),
+            });
+        assert!(p.validate().is_err());
+        p.templates[0].nodes[2].arguments.pop();
+        assert!(p.validate().is_ok());
+
+        p.templates[0].nodes[0]
+            .arguments
+            .push(TypedNodeValue::I64(5));
+        assert!(matches!(
+            p.validate(),
+            Err(ProgramError::InvalidPayload(
+                "rich NavigationLink route arguments are not supported"
             ))
         ));
     }

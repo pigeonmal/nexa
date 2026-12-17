@@ -10,7 +10,10 @@ pub fn signature_help(source: &str, position: Position) -> Option<Value> {
     let cursor = LineIndex::new(source).to_offset(source, position)?;
     let mut open_calls = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        if token.span.start > cursor {
+        // The cursor is an insertion point, before any token at the same
+        // offset. In particular, an auto-inserted `)` hasn't closed the call
+        // from the user's current position.
+        if token.span.start >= cursor {
             break;
         }
         match token.kind {
@@ -150,7 +153,7 @@ fn type_label(ty: &ast::TypeSyntax) -> String {
 #[cfg(test)]
 mod tests {
     use super::signature_help;
-    use crate::protocol::Position;
+    use crate::{line_index::LineIndex, protocol::Position};
 
     #[test]
     fn resolves_user_function_parameters_and_nested_argument_index() {
@@ -192,5 +195,32 @@ mod tests {
                 .expect("signature label")
                 .starts_with("Text(value")
         );
+    }
+
+    #[test]
+    fn keeps_the_inner_signature_until_the_cursor_passes_its_closing_paren() {
+        let source = "fn choose(label: String, enabled: Bool) -> String { return label }\napp A { Text(choose(\"🙂\", true)) }\n";
+        let inner_close = source.find("))").expect("nested call");
+        let index = LineIndex::new(source);
+
+        let inner = signature_help(source, index.to_position(source, inner_close))
+            .expect("cursor before the inner close is still in choose");
+        assert!(
+            inner["signatures"][0]["label"]
+                .as_str()
+                .expect("signature label")
+                .starts_with("fn choose(")
+        );
+        assert_eq!(inner["activeParameter"], 1);
+
+        let outer = signature_help(source, index.to_position(source, inner_close + 1))
+            .expect("cursor between the two closers is still in Text");
+        assert!(
+            outer["signatures"][0]["label"]
+                .as_str()
+                .expect("signature label")
+                .starts_with("Text(")
+        );
+        assert!(signature_help(source, index.to_position(source, inner_close + 2)).is_none());
     }
 }

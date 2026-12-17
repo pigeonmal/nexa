@@ -11,6 +11,9 @@ if [[ $target_dir != /* ]]; then target_dir="$root/$target_dir"; fi
 python3 scripts/cargo-safe.py build --locked -p nexa-runtime-ffi
 python3 scripts/cargo-safe.py run --quiet --locked -p nexa-compiler --example emit_portable_fixture -- \
     runtime/ios/portable/harness/NexaPortableReturnFixture.nx "$scratch/return.nxb" - 10
+# The Swift decoder gate generates these same ABI-13 bytes from this source.
+python3 scripts/cargo-safe.py run --quiet --locked -p nexa-compiler --example emit_portable_fixture -- \
+    crates/nexa-compiler/tests/fixtures/portable-navigation-label-abi13.nx "$scratch/navigation-label.nxb" - 13
 lib="$target_dir/debug/libnexa_runtime_ffi.a"
 include="$root/crates/nexa-runtime-ffi/include"
 native="$root/runtime/android/portable/native"
@@ -27,6 +30,7 @@ cat >>app/build.gradle.kts <<KOTLIN
 tasks.withType<Test>().configureEach {
     systemProperty("java.library.path", "$scratch")
     systemProperty("nexa.fixture", "$scratch/return.nxb")
+    systemProperty("nexa.navigationLabelFixture", "$scratch/navigation-label.nxb")
 }
 KOTLIN
 ./gradlew --no-daemon -PnexaFfiInclude="$include" -PnexaFfiLib="$lib" \

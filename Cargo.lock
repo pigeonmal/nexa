@@ -1712,6 +1712,7 @@ dependencies = [
  "aws-lc-rs",
  "ed25519-dalek",
  "futures",
+ "getrandom 0.4.3",
  "jiff",
  "libc",
  "nexa-compiler",

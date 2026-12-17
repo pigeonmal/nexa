@@ -64,7 +64,9 @@ CANDIDATE = r'''app LiveProof {
             Text(Locale.localized("Hello, \(greeting)!"))
             Button("Increment") { counter = counter + 1 }
             NavigationLink(destination: Details) {
-                Text("Details")
+                Row(gap: 8) {
+                    Text("Details", fontSize: 20)
+                }
             }
         }
     }

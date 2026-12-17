@@ -40,8 +40,8 @@ Dev-only widget set.
   succeeds. `NexaPortableRuntimeHost` mounts the decoded app through the
   existing Compose host, invokes VM actions off the UI thread, and publishes
   the refreshed tree and binding projection in one Compose snapshot. This is
-  an opt-in portable host adapter; generated AOT and DevRuntime project hosts
-  do not select it yet. The bounded `.nxb` v1 decoder supports runtime ABIs 1–7
+  the adapter used by generated OTA hosts; generated DevRuntime uses the same
+  renderer through NexaPortableDevHost, and pure AOT does not load it. The bounded `.nxb` v1 decoder supports runtime ABIs 1–7
   and maps the current subset into `Text`, default `Button`, `Column`, `Row`,
   zero-spacing `Stack`, screen declarations, navigation links, visibility
   branches, count-based `FastList`, and ABI 4 packaged `Image`. Image nodes
@@ -68,8 +68,7 @@ Dev-only widget set.
   `NexaPortableAppHost` in Compose. This single two-screen sample combines
   `NavigationStack`/`NavigationLink`, shared mutable `count` state, built-in
   `Text` and `Button` controls, a `Time.sleep` async Button callback, and a
-  count-based `FastList` driven by mutable `rowCount`. Generated AOT and
-  DevRuntime hosts remain unwired to this typed portable renderer. The
+  count-based `FastList` driven by mutable `rowCount`. The
   instrumentation tests cover native loading and stateful actions, receiver
   baseline/delta confirmation and rollback, and async task completion. Set
   `NEXA_ANDROID_INSTALL_FIXTURE=1` with the gate to install the fixture app.
@@ -83,12 +82,12 @@ Dev-only widget set.
   envelopes. `NXPF` baseline revision is carried through
   `NexaPortableAppBootstrap.openBaseline` into the revision-aware Rust load
   entry point; `NXPD` remains an opaque candidate until Rust verifies it during
-  activation. The generated DevRuntime host does not yet negotiate this typed
-  transport or mount the portable session.
+  activation. Generated DevRuntime negotiates this typed transport and mounts
+  the resulting portable session.
 - `NexaPortableDevConnection` is a separate binary WebSocket client. Its Hello
   advertises only `program_delta_v1`; callers pass the generated host's protocol
-  and Dev IR format versions. It rejects a Welcome with mismatched versions or
-  update format, decodes `NXPF`/`NXPD` frames, and stages them through
+  version. It rejects a Welcome with a mismatched protocol version or update
+  format, decodes `NXPF`/`NXPD` frames, and stages them through
   `NexaPortableDevReceiver`. Rejected frames request a fresh full baseline.
   The receive loop waits for each candidate's mount decision before consuming
   another program frame, so it cannot overrun the receiver's single pending
@@ -97,8 +96,8 @@ Dev-only widget set.
   after Compose draws its content. Only then does the connection commit and send
   `Acknowledge`; when the server enables the frame fence, it sends a separate
   `FramePresented` event for that same draw. Staging and ACK therefore do not
-  stand in for a presented frame. The adapter is available to generated hosts,
-  but CLI-generated Activities do not yet select it.
+  stand in for a presented frame. CLI-generated Dev Activities select this adapter via
+  NexaPortableDevRuntimeRoot.
 - `NexaPortableUpdateStore` wraps the optional `NexaUpdateStore` v1 ABI in a
   separate owner from the portable VM. Its config accepts host-supplied keys and
   capability grants, and its C++ JNI adapter validates direct-buffer slices,

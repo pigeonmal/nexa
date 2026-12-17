@@ -609,7 +609,7 @@ const COMMANDS: &[CommandDoc] = &[
     CommandDoc {
         command: "`nexa plugin <subcommand>`",
         flags: &[
-            "`init <plugin.id> --out <directory>`",
+            "`new <plugin.id> --out <directory>`",
             "`check <package-directory\\|native.nxid>`",
             "`generate <package-directory\\|native.nxid> --target <swift\\|kotlin\\|cpp>`",
             "`doc <package-directory\\|native.nxid> [--out <file>]`",

@@ -18,6 +18,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -46,6 +47,7 @@ class NexaGeneratedOTAHostTest {
             .asSubclass(Activity::class.java)
 
         val validStage = launchAndObserve(activityClass)
+        withTimeout(15_000) { NexaOTAUpdateObserver.awaitStoreRelease() }
         assertEquals(NexaPortableUpdateStoreResult.Sequence(2uL), validStage)
         val candidateStore = openGeneratedStore(updates)
         try {
@@ -65,6 +67,7 @@ class NexaGeneratedOTAHostTest {
         // capture the on-device frame.
         NexaOTAUpdateObserver.onTufStageFinished = null
         val magentaPixels = launchAndCaptureImage(activityClass, "ABI 4 magenta test image")
+        withTimeout(15_000) { NexaOTAUpdateObserver.awaitStoreRelease() }
         assertTrue(
             "verified ABI 4 OTA image must render magenta pixels; found $magentaPixels",
             magentaPixels > 1_000,
@@ -79,6 +82,7 @@ class NexaGeneratedOTAHostTest {
             ?: throw AssertionError("local TUF repository has no $GENERATED_TUF_TARGET target")
         target.writeBytes(target.readBytes().also { bytes -> bytes[bytes.lastIndex] = (bytes.last().toInt() xor 1).toByte() })
         val rejected = launchAndObserve(activityClass)
+        withTimeout(15_000) { NexaOTAUpdateObserver.awaitStoreRelease() }
         assertTrue("generated root must report invalid TUF target: $rejected", rejected is NexaPortableUpdateStoreResult.Failure)
 
         val store = openGeneratedStore(updates)

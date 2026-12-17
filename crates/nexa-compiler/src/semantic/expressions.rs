@@ -1092,9 +1092,13 @@ fn lower_expr_inner(
                         lowered.push(InterpolatedPart::Value(Box::new(value)));
                     }
                     ast::StringPart::Expression(expression) => {
-                        lowered.push(InterpolatedPart::Value(Box::new(lower_expr(
-                            expression, None, ctx,
-                        )?)));
+                        let value = lower_expr(expression, None, ctx).map_err(|mut error| {
+                            // Interpolation's AST was parsed from decoded
+                            // content, not from an absolute source slice.
+                            error.span = *span;
+                            error
+                        })?;
+                        lowered.push(InterpolatedPart::Value(Box::new(value)));
                     }
                 }
             }

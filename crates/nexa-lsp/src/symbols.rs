@@ -1,4 +1,4 @@
-use crate::line_index::span_to_range;
+use crate::line_index::LineIndex;
 use crate::protocol::{DocumentSymbol, SymbolKind};
 
 /// Extracts hierarchical document symbols for the outline view.
@@ -8,10 +8,11 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
     };
 
     let mut symbols = Vec::new();
+    let index = LineIndex::new(source);
 
     // 1. Top-level components
     for comp in &program.components {
-        let range = span_to_range(&comp.span, source);
+        let range = index.span_range(source, &comp.span);
         symbols.push(DocumentSymbol {
             name: comp.name.clone(),
             detail: Some("component".to_string()),
@@ -24,7 +25,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
 
     // 2. Top-level structs
     for st in &program.structs {
-        let range = span_to_range(&st.span, source);
+        let range = index.span_range(source, &st.span);
         symbols.push(DocumentSymbol {
             name: st.name.clone(),
             detail: Some("struct".to_string()),
@@ -37,7 +38,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
 
     // 3. Top-level functions
     for func in &program.functions {
-        let range = span_to_range(&func.span, source);
+        let range = index.span_range(source, &func.span);
         symbols.push(DocumentSymbol {
             name: func.name.clone(),
             detail: Some(format!("fn {}", func.name)),
@@ -50,7 +51,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
 
     // 4. Standalone screens exported by source modules
     for screen in &program.screens {
-        let range = span_to_range(&screen.span, source);
+        let range = index.span_range(source, &screen.span);
         symbols.push(DocumentSymbol {
             name: screen.name.clone(),
             detail: Some("screen".to_string()),
@@ -66,7 +67,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         let mut app_children = Vec::new();
 
         for state in &app.states {
-            let range = span_to_range(&state.span, source);
+            let range = index.span_range(source, &state.span);
             app_children.push(DocumentSymbol {
                 name: state.name.clone(),
                 detail: Some("state".to_string()),
@@ -78,7 +79,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         }
 
         for func in &app.functions {
-            let range = span_to_range(&func.span, source);
+            let range = index.span_range(source, &func.span);
             app_children.push(DocumentSymbol {
                 name: func.name.clone(),
                 detail: Some(format!("fn {}", func.name)),
@@ -90,10 +91,10 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         }
 
         for en in &app.enums {
-            let range = span_to_range(&en.span, source);
+            let range = index.span_range(source, &en.span);
             let mut enum_children = Vec::new();
             for case in &en.cases {
-                let c_range = span_to_range(&case.span, source);
+                let c_range = index.span_range(source, &case.span);
                 enum_children.push(DocumentSymbol {
                     name: case.name.clone(),
                     detail: Some("case".to_string()),
@@ -118,7 +119,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         }
 
         for st in &app.structs {
-            let range = span_to_range(&st.span, source);
+            let range = index.span_range(source, &st.span);
             app_children.push(DocumentSymbol {
                 name: st.name.clone(),
                 detail: Some("struct".to_string()),
@@ -130,7 +131,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         }
 
         for screen in &app.screens {
-            let range = span_to_range(&screen.span, source);
+            let range = index.span_range(source, &screen.span);
             app_children.push(DocumentSymbol {
                 name: screen.name.clone(),
                 detail: Some("screen".to_string()),
@@ -141,7 +142,7 @@ pub fn get_document_symbols(source: &str) -> Vec<DocumentSymbol> {
             });
         }
 
-        let app_range = span_to_range(&app.span, source);
+        let app_range = index.span_range(source, &app.span);
         symbols.push(DocumentSymbol {
             name: app.name.clone(),
             detail: Some("app".to_string()),

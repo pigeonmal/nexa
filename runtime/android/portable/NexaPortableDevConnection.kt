@@ -21,11 +21,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
@@ -38,8 +40,24 @@ import java.util.concurrent.atomic.AtomicReference
 private const val PORTABLE_UPDATE_FORMAT = "program_delta_v1"
 private const val PORTABLE_MAX_WEBSOCKET_MESSAGE_BYTES = 32 * 1024 * 1024
 private const val PORTABLE_CONNECT_TIMEOUT_MS = 5_000
+private const val PORTABLE_MOUNT_TIMEOUT_MS = 10_000L
 
-private data class NexaPortableMountSchedule(val revision: ULong)
+private data class NexaPortableMountSchedule(val revision: ULong, val session: NexaPortableDevSession)
+
+private class NexaPortableMountAttempt(
+    val stream: BufferedOutputStream,
+    val frameFenceEnabled: Boolean,
+) {
+    val presented = CompletableDeferred<Unit>()
+}
+
+internal suspend fun awaitPortableDevMount(
+    presented: CompletableDeferred<Unit>,
+    timeoutMs: Long,
+): Boolean = withTimeoutOrNull(timeoutMs) {
+    presented.await()
+    true
+} ?: false
 
 internal data class NexaPortableWelcome(
     val protocolVersion: Int,
@@ -70,7 +88,7 @@ internal class NexaPortableDevConnection(
     @Volatile private var output: BufferedOutputStream? = null
     @Volatile private var frameFenceEnabled = false
     private var worker: Thread? = null
-    private val mountGate = AtomicReference<CompletableDeferred<Unit>?>(null)
+    private val mountGate = AtomicReference<NexaPortableMountAttempt?>(null)
 
     /**
      * Non-null when the server did not negotiate `program_delta_v1` (or asked
@@ -106,21 +124,22 @@ internal class NexaPortableDevConnection(
      * Commits and acknowledges the currently mounted candidate. A stale draw
      * callback cannot confirm a newer candidate or send an acknowledgement.
      */
-    suspend fun confirmMountedCandidate(revision: ULong): Boolean {
-        if (receiver.pendingRevision != revision) return false
-        val kind = receiver.pendingCandidateKind ?: return false
-        val result = when (kind) {
-            NexaPortableCandidateKind.BASELINE -> receiver.confirmPendingBaseline()
-            NexaPortableCandidateKind.LIVE_DELTA -> receiver.confirmPendingLiveDelta()
+    suspend fun confirmMountedCandidate(
+        revision: ULong,
+        mountedSession: NexaPortableDevSession,
+    ): Boolean {
+        val attempt = mountGate.get()
+        if (attempt == null && outboundTextForTesting == null) return false
+        val result = receiver.confirmPresentedCandidate(revision, mountedSession) {
+            attempt == null || (active.get() && mountGate.get() === attempt)
         }
-        if (result !is NexaPortableReceiverResult.CandidateConfirmed || result.revision != revision) {
-            return false
+        if (result !is NexaPortableReceiverResult.CandidateConfirmed) return false
+        // A slow callback must never acknowledge on a replacement stream.
+        sendText(acknowledgeMessage(revision.toString()), attempt?.stream)
+        if (attempt?.frameFenceEnabled == true) {
+            sendText(framePresentedMessage(revision.toString(), frameIds.getAndIncrement()), attempt.stream)
         }
-        sendText(acknowledgeMessage(revision.toString()))
-        if (frameFenceEnabled) {
-            sendText(framePresentedMessage(revision.toString(), frameIds.getAndIncrement()))
-        }
-        mountGate.get()?.complete(Unit)
+        attempt?.presented?.complete(Unit)
         return true
     }
 
@@ -219,8 +238,8 @@ internal class NexaPortableDevConnection(
                 }
                 OPCODE_BINARY -> {
                     if (!welcomed) throw PortableHandshakeException("portable program arrived before Welcome")
-                    val gate = CompletableDeferred<Unit>()
-                    mountGate.set(gate)
+                    val attempt = NexaPortableMountAttempt(stream, frameFenceEnabled)
+                    mountGate.set(attempt)
                     try {
                         val result = runBlocking { receiveProgramFrame(message.payload) }
                         val candidateRevision = when (result) {
@@ -229,12 +248,13 @@ internal class NexaPortableDevConnection(
                             else -> null
                         }
                         if (candidateRevision != null && receiver.pendingRevision == candidateRevision) {
-                            runBlocking { gate.await() }
-                        } else {
-                            gate.complete(Unit)
+                            val presented = runBlocking {
+                                awaitPortableDevMount(attempt.presented, PORTABLE_MOUNT_TIMEOUT_MS)
+                            }
+                            if (!presented) throw IOException("portable candidate did not mount before the draw deadline")
                         }
                     } finally {
-                        mountGate.compareAndSet(gate, null)
+                        mountGate.compareAndSet(attempt, null)
                     }
                 }
                 else -> Unit
@@ -282,16 +302,17 @@ internal class NexaPortableDevConnection(
         active.set(false)
     }
 
-    private fun sendText(text: String) {
+    private fun sendText(text: String, expectedStream: BufferedOutputStream? = null) {
         outboundTextForTesting?.let {
             it(text)
             return
         }
         if (!active.get()) return
         val stream = output ?: return
+        if (expectedStream != null && stream !== expectedStream) return
         runCatching {
             writer.execute {
-                if (!active.get()) return@execute
+                if (!active.get() || output !== stream) return@execute
                 runCatching { writeWebSocketFrame(stream, OPCODE_TEXT, text.toByteArray(Charsets.UTF_8)) }
                     .onFailure { Log.w(TAG, "could not send portable dev control message", it) }
             }
@@ -299,7 +320,7 @@ internal class NexaPortableDevConnection(
     }
 
     private fun releaseMountWaiter() {
-        mountGate.getAndSet(null)?.complete(Unit)
+        mountGate.getAndSet(null)?.presented?.complete(Unit)
     }
 
     private fun websocketUpgrade(
@@ -568,12 +589,12 @@ internal fun NexaPortableDevHost(
     Box(
         Modifier.fillMaxSize().drawWithContent {
             drawContent()
-            if (pendingRevision == null) {
+            if (pendingRevision == null || session == null) {
                 scheduledRevision.set(null)
             } else {
                 val previous = scheduledRevision.get()
-                if (previous?.revision != pendingRevision) {
-                    val next = NexaPortableMountSchedule(pendingRevision)
+                if (previous?.revision != pendingRevision || previous?.session !== session) {
+                    val next = NexaPortableMountSchedule(pendingRevision, session)
                     if (scheduledRevision.compareAndSet(previous, next)) {
                         // Launch on the composition scope (Main): confirm
                         // suspends into its own IO/Default hops for the
@@ -581,7 +602,7 @@ internal fun NexaPortableDevHost(
                         // only added emulator scheduling variance between
                         // the draw fence and the ack.
                         actionScope.launch {
-                            if (!connection.confirmMountedCandidate(pendingRevision)) {
+                            if (!connection.confirmMountedCandidate(next.revision, next.session)) {
                                 scheduledRevision.compareAndSet(next, null)
                             }
                         }

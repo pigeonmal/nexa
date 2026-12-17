@@ -88,10 +88,55 @@ typedef struct NexaUpdateSelectionV1 {
     uint64_t health_token;
 } NexaUpdateSelectionV1;
 
+typedef struct NexaMountedRuntimeIdentityV2 {
+    uint64_t runtime_instance;
+    uint64_t generation;
+    uint64_t program_revision;
+    uint8_t original_program_digest[32];
+} NexaMountedRuntimeIdentityV2;
+
+/* Nonmutating observation. Match the exact current selection, its scoped
+ * health attempt, and a tracked native runtime loaded with the selected
+ * release sequence as its generation. OK is not a mount or authorization
+ * receipt; do not cache it or use it to bypass the existing health step. */
+NexaUpdateStatusV1 nexa_update_store_validate_mounted_selection_v2(
+    NexaUpdateStore *store,
+    NexaRuntime *runtime,
+    const NexaUpdateSelectionV1 *expected_selection,
+    const NexaMountedRuntimeIdentityV2 *expected_runtime);
+
+/* Trusted first-mount acknowledgment. Rechecks the exact observation and
+ * if pending confirms that attempt before returning a nonzero process-local
+ * receipt. One successful acknowledgement per selection. No Live admission
+ * is performed. Output must be separately writable and is zero on error. */
+NexaUpdateStatusV1 nexa_update_store_acknowledge_mounted_v2(
+    NexaUpdateStore *store,
+    NexaRuntime *runtime,
+    const NexaUpdateSelectionV1 *expected_selection,
+    const NexaMountedRuntimeIdentityV2 *expected_runtime,
+    uint64_t *out_receipt);
+
+/* Observation only; requires the original live runtime and current source. */
+NexaUpdateStatusV1 nexa_update_store_check_mount_receipt_v2(
+    NexaUpdateStore *store,
+    NexaRuntime *runtime,
+    uint64_t receipt);
+
+/* Does not affect health or active state; old tokens cannot retire newer mounts. */
+NexaUpdateStatusV1 nexa_update_store_retire_mount_receipt_v2(
+    NexaUpdateStore *store,
+    uint64_t receipt);
+
 /* Resource identities in NXRS v1 correspond to .nxb ResourceId(n) as
  * "resource-n". The resource frame is always present, including when empty. */
 NexaUpdateStatusV1 nexa_update_store_open_v1(
     const NexaUpdateStoreConfigV1 *config,
+    NexaUpdateStore **out_store);
+/* Only the installation seed uses this app-private backup-excluded directory.
+ * The existing config.private_directory and legacy store format stay put. */
+NexaUpdateStatusV1 nexa_update_store_open_with_cohort_directory_v1(
+    const NexaUpdateStoreConfigV1 *config,
+    NexaByteSlice protected_cohort_directory,
     NexaUpdateStore **out_store);
 void nexa_update_store_destroy_v1(NexaUpdateStore *store);
 NexaUpdateStatusV1 nexa_update_store_stage_bundle_v1(
@@ -223,6 +268,23 @@ typedef enum NexaFfiStatus {
     NEXA_FFI_PANIC = 255
 } NexaFfiStatus;
 
+typedef enum NexaLiveDeferralSignalV1 {
+    NEXA_LIVE_SIGNAL_NATIVE_TRANSITION = 1u << 0,
+    NEXA_LIVE_SIGNAL_CRITICAL_FLOW_ACTIVE = 1u << 1,
+    NEXA_LIVE_SIGNAL_ASYNC_WORK_IN_FLIGHT = 1u << 2,
+    NEXA_LIVE_SIGNAL_TEXT_INPUT_FOCUSED = 1u << 3,
+    NEXA_LIVE_SIGNAL_NAVIGATION_INCOMPATIBLE = 1u << 4,
+    NEXA_LIVE_SIGNAL_STATE_SCHEMA_INCOMPATIBLE = 1u << 5,
+    NEXA_LIVE_SIGNAL_PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE = 1u << 6
+} NexaLiveDeferralSignalV1;
+
+/* Stateless host-observation arbitration; does not authorize or mutate a
+ * store. On OK, the byte uses the same 0..6 vocabulary as prepare_live.
+ * Unknown required bits return INVALID_VALUE and write 255, never 0. */
+NexaFfiStatus nexa_runtime_arbitrate_live_deferral_v1(
+    uint32_t signal_bits,
+    uint8_t *out_defer_reason);
+
 typedef enum NexaValueTag {
     NEXA_VALUE_NULL = 0,
     NEXA_VALUE_BOOL = 1,
@@ -336,6 +398,19 @@ NexaFfiStatus nexa_runtime_load_program_at_revision_v1(
     uint64_t program_generation,
     uint64_t program_revision);
 
+#ifdef NEXA_ENABLE_OTA_STORE
+/* Opt-in full program load with original input byte identity. Like the
+ * v1 loader, failure leaves the runtime unchanged. Output storage must be
+ * writable and distinct from input. An NXPD delta clears this identity. */
+NexaFfiStatus nexa_runtime_load_program_for_mount_v2(
+    NexaRuntime *runtime,
+    const uint8_t *program,
+    uint32_t program_length,
+    uint64_t generation,
+    uint64_t program_revision,
+    NexaMountedRuntimeIdentityV2 *out_identity);
+#endif
+
 /* Seed the just-loaded candidate program's VM state from one bounded NXVS
  * v1/v2 snapshot (for example the bytes staged by
  * nexa_update_store_copy_aot_handoff_snapshot_v1), atomically and before
@@ -432,6 +507,34 @@ NexaFfiStatus nexa_runtime_invoke_v1(
     uint8_t *output,
     uint32_t output_capacity,
     uint32_t *required_length);
+
+/* Executes a verified VM function with explicit typed arguments. */
+NexaFfiStatus nexa_runtime_invoke_args_v1(
+    NexaRuntime *runtime,
+    uint32_t function_id,
+    const NexaValueV1 *arguments,
+    uint32_t argument_count,
+    NexaVmResult *out_value,
+    uint8_t *output,
+    uint32_t output_capacity,
+    uint32_t *required_length);
+
+/* Configures the host sandbox root used by Path/File/Storage core capabilities. */
+NexaFfiStatus nexa_runtime_set_sandbox_root_v1(
+    NexaRuntime *runtime,
+    NexaByteSlice root_path);
+
+/* Updates host screen/layout environment metrics queried by Env capabilities. */
+NexaFfiStatus nexa_runtime_set_env_metrics_v1(
+    NexaRuntime *runtime,
+    double screen_width,
+    double screen_height,
+    uint8_t is_dark_mode,
+    uint8_t can_go_back,
+    double inset_top,
+    double inset_bottom,
+    double inset_leading,
+    double inset_trailing);
 
 /* ABI 3 async entry points. `poll_effect` writes the canonical pointer-free
  * NXEF v1 wire record. Resume requires a previously delivered full token and

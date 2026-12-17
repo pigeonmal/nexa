@@ -334,6 +334,63 @@ struct NexaPortableTLV: Equatable {
         payload.append(contentsOf: result.bytes)
         return Self(tag: 8, bytes: payload)
     }
+
+    static func bool(_ value: Bool) -> Self { Self(tag: 1, bytes: [value ? 1 : 0]) }
+    static func i32(_ value: Int32) -> Self {
+        Self(tag: 2, bytes: withUnsafeBytes(of: value.littleEndian) { Array($0) })
+    }
+    static func utf8(_ value: String) -> Self { Self(tag: 6, bytes: Array(value.utf8)) }
+    static func bytes(_ data: Data) -> Self { Self(tag: 7, bytes: Array(data)) }
+
+    private static func appendInner(_ tlv: Self, to out: inout [UInt8]) {
+        if tlv.tag != 8 { out.append(tlv.tag) }
+        if tlv.tag == 6 || tlv.tag == 7 {
+            withUnsafeBytes(of: UInt32(tlv.bytes.count).littleEndian) { out.append(contentsOf: $0) }
+        }
+        out.append(contentsOf: tlv.bytes)
+    }
+
+    static func enumValue(typeID: UInt32, variant: UInt32) -> Self {
+        var bytes: [UInt8] = [9]
+        withUnsafeBytes(of: typeID.littleEndian) { bytes.append(contentsOf: $0) }
+        withUnsafeBytes(of: variant.littleEndian) { bytes.append(contentsOf: $0) }
+        bytes.append(0)
+        return Self(tag: 8, bytes: bytes)
+    }
+
+    static func networkResponse(
+        typeID: UInt32,
+        pairTypeID: UInt32,
+        statusCode: Int32,
+        body: String,
+        headers: [(String, String)]
+    ) -> Self {
+        var headerItems: [UInt8] = [10]
+        withUnsafeBytes(of: UInt32(headers.count).littleEndian) { headerItems.append(contentsOf: $0) }
+        for (k, v) in headers {
+            headerItems.append(8)
+            withUnsafeBytes(of: pairTypeID.littleEndian) { headerItems.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt32(2).littleEndian) { headerItems.append(contentsOf: $0) }
+            appendInner(.utf8(k), to: &headerItems)
+            appendInner(.utf8(v), to: &headerItems)
+        }
+        var bytes: [UInt8] = [8]
+        withUnsafeBytes(of: typeID.littleEndian) { bytes.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(3).littleEndian) { bytes.append(contentsOf: $0) }
+        appendInner(.i32(statusCode), to: &bytes)
+        appendInner(.utf8(body), to: &bytes)
+        bytes.append(contentsOf: headerItems)
+        return Self(tag: 8, bytes: bytes)
+    }
+}
+
+func nexaStableCapabilityID32(_ stableID: String) -> UInt32 {
+    var value: UInt64 = 0xcbf29ce484222325
+    for byte in stableID.utf8 {
+        value ^= UInt64(byte)
+        value = value &* 0x100000001b3
+    }
+    return UInt32(truncatingIfNeeded: value)
 }
 
 enum NexaGenericCompletion {
@@ -368,8 +425,13 @@ struct NexaNavigationEvent {
               let name = reader.readBytes(count: Int(count)),
               let id = String(bytes: name, encoding: .utf8),
               let payload = reader.readBytes(count: Int(size)), reader.offset == bytes.count else { return nil }
-        if id == "navigation.back", tag == 0, size == 0 { return Self(stableID: id, result: nil) }
-        guard id.hasPrefix("navigation.back-with-result."), id.count > "navigation.back-with-result.".count,
+        if (id == "navigation.back" || id.hasPrefix("nexa.core.")), tag == 0, size == 0 {
+            return Self(stableID: id, result: nil)
+        }
+        let isNavigationResult = id.hasPrefix("navigation.back-with-result.") && id.count > "navigation.back-with-result.".count
+        let isFastListCommand = id.hasPrefix("component-ref.nexa-fast-list-ref.") && id.count > "component-ref.nexa-fast-list-ref.".count
+        let isCoreEvent = id.hasPrefix("nexa.core.") && id.count > "nexa.core.".count
+        guard isNavigationResult || isFastListCommand || isCoreEvent,
               decodeStateValue(tag: tag, payload: payload, allowComposite: true) != nil else { return nil }
         return Self(stableID: id, result: .init(tag: tag, bytes: payload))
     }

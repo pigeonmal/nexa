@@ -67,6 +67,36 @@ fn ordinary_strings_keep_escape_processing_with_raw_strings_available() {
 }
 
 #[test]
+fn raw_strings_keep_interpolation_markers_literal() {
+    let app = nexa_syntax::parse(
+        r#"app Demo {
+            Text("""$HOME and \(verbatim)
+next""")
+            Text("Hello $name, \(1 + 2)")
+        }"#,
+    )
+    .expect("raw and ordinary strings parse side by side");
+
+    let [
+        Node::ComponentInvocation(raw),
+        Node::ComponentInvocation(ordinary),
+    ] = app.body.as_slice()
+    else {
+        panic!("expected two Text invocations");
+    };
+    assert!(matches!(
+        &raw.positional[0],
+        Expr::String(value, _) if value == "$HOME and \\(verbatim)\nnext"
+    ));
+    assert!(matches!(
+        &ordinary.positional[0],
+        Expr::Interpolation(parts, _) if parts.iter().any(|part| matches!(
+            part, nexa_syntax::ast::StringPart::Name(name) if name == "name"
+        )) && parts.iter().any(|part| matches!(part, nexa_syntax::ast::StringPart::Expression(_)))
+    ));
+}
+
+#[test]
 fn parses_regex_literals_with_portable_flags_and_keeps_division() {
     let app = nexa_syntax::parse(
         r#"app RegexApp {
@@ -799,6 +829,21 @@ fn parses_if_expressions_as_typed_value_branches() {
             && matches!(then_value.as_ref(), Expr::String(value, _) if value == "enabled")
             && matches!(else_value.as_ref(), Expr::String(value, _) if value == "disabled")
     ));
+}
+
+#[test]
+fn interpolation_syntax_errors_point_to_the_enclosing_source_literal() {
+    for (expression, message) in [("`", "unexpected character"), ("1 +", "expected a string")] {
+        let literal = format!(r#""Préambule \t \({expression})""#);
+        let source = format!("app Broken {{\n\n  Text({literal})\n}}");
+        let error = nexa_syntax::parse(&source).expect_err("invalid interpolation expression");
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!((error.span.line, error.span.column), (3, 8));
+        assert_eq!(
+            source.get(error.span.start..error.span.end),
+            Some(literal.as_str())
+        );
+    }
 }
 
 #[test]

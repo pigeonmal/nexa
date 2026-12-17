@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
 import statistics
 import subprocess
@@ -16,6 +17,58 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ("counter", "todo_app", "virtual_list", "showcase")
+
+
+# key: (unit, budget class, zero is a valid measurement)
+DEVICE_METRICS = {
+    "tapToFrameLatencyP95Ms": ("ms", "latency", False),
+    "jankyFramePercent": ("%", "latency", True),
+    "gcPauseMs": ("ms", "latency", True),
+    "steadyMemoryMb": ("MB", "size", False),
+    "binarySizeKb": ("KB", "size", False),
+}
+
+
+def valid_device_metric(name: str, value: object) -> bool:
+    try:
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return False
+    except OverflowError:
+        return False
+    if value < 0 or (value == 0 and not DEVICE_METRICS[name][2]):
+        return False
+    return name != "jankyFramePercent" or value <= 100
+
+
+def release_fixtures(
+    report: dict[str, object], label: str, failures: list[str]
+) -> dict[str, object]:
+    fixtures = report.get("fixtures")
+    if not isinstance(fixtures, dict) or not fixtures:
+        failures.append(f"{label}: missing or malformed fixtures (required in release budget mode)")
+        return {}
+    return fixtures
+
+
+def validate_device_evidence(
+    fixtures: dict[str, object], label: str, failures: list[str]
+) -> None:
+    for name, fixture in fixtures.items():
+        median = fixture.get("median") if isinstance(fixture, dict) else None
+        if not isinstance(median, dict):
+            failures.append(f"{label} {name}: missing or malformed median evidence")
+            continue
+        metrics = median.get("deviceMetrics")
+        if not isinstance(metrics, dict) or not metrics:
+            failures.append(
+                f"{label} {name}: missing deviceMetrics section (required in release budget mode)"
+            )
+            continue
+        for key in DEVICE_METRICS:
+            if key not in metrics:
+                failures.append(f"{label} {name}: missing required device metric '{key}'")
+            elif not valid_device_metric(key, metrics[key]):
+                failures.append(f"{label} {name}: invalid required device metric '{key}'")
 
 
 def git_revision() -> str | None:
@@ -54,8 +107,20 @@ def compare_against_baseline(
 ) -> list[str]:
     """Compare current benchmark results against baseline and return list of regressions."""
     regressions: list[str] = []
-    current_fixtures = current.get("fixtures", {})
-    baseline_fixtures = baseline.get("fixtures", {})
+    if require_device_metrics:
+        current_fixtures = release_fixtures(current, "current", regressions)
+        baseline_fixtures = release_fixtures(baseline, "baseline", regressions)
+        for missing in sorted(baseline_fixtures.keys() - current_fixtures.keys()):
+            regressions.append(f"current: missing fixture '{missing}'")
+        for missing in sorted(current_fixtures.keys() - baseline_fixtures.keys()):
+            regressions.append(f"baseline: missing fixture '{missing}'")
+        validate_device_evidence(current_fixtures, "current", regressions)
+        validate_device_evidence(baseline_fixtures, "baseline", regressions)
+        if regressions:
+            return regressions
+    else:
+        current_fixtures = current.get("fixtures", {})
+        baseline_fixtures = baseline.get("fixtures", {})
 
     for fixture_name, current_data in current_fixtures.items():
         if not isinstance(current_data, dict):
@@ -115,77 +180,48 @@ def compare_against_baseline(
         curr_device = current_median.get("deviceMetrics", {})
         base_device = base_median.get("deviceMetrics", {})
 
-        if require_device_metrics:
-            required_metrics = [
-                "tapToFrameLatencyP95Ms",
-                "jankyFramePercent",
-                "gcPauseMs",
-                "steadyMemoryMb",
-                "binarySizeKb",
-            ]
-            if not isinstance(curr_device, dict) or not curr_device:
-                regressions.append(
-                    f"{fixture_name}: missing deviceMetrics section (required in release budget mode)"
-                )
-            else:
-                for req in required_metrics:
-                    if req not in curr_device:
+        if isinstance(curr_device, dict) and isinstance(base_device, dict):
+            for key, (unit, budget_class, _) in DEVICE_METRICS.items():
+                curr = curr_device.get(key, 0)
+                base = base_device.get(key, 0)
+                budget = size_budget_percent if budget_class == "size" else latency_budget_percent
+                if require_device_metrics and base == 0 and curr > 0:
+                    regressions.append(
+                        f"{fixture_name}: {key} regressed from zero (current {curr}{unit})"
+                    )
+                elif isinstance(curr, (int, float)) and isinstance(base, (int, float)) and base > 0:
+                    diff_pct = (curr - base) / base * 100.0
+                    if diff_pct > budget:
                         regressions.append(
-                            f"{fixture_name}: missing required device metric '{req}' (required in release budget mode)"
+                            f"{fixture_name}: {key} regressed by {diff_pct:.1f}% "
+                            f"(baseline {base}{unit} -> current {curr}{unit}, budget +{budget}%)"
                         )
 
-        if isinstance(curr_device, dict) and isinstance(base_device, dict):
-            curr_tap_p95 = curr_device.get("tapToFrameLatencyP95Ms", 0)
-            base_tap_p95 = base_device.get("tapToFrameLatencyP95Ms", 0)
-            if isinstance(curr_tap_p95, (int, float)) and isinstance(base_tap_p95, (int, float)) and base_tap_p95 > 0:
-                diff_pct = (curr_tap_p95 - base_tap_p95) / base_tap_p95 * 100.0
-                if diff_pct > latency_budget_percent:
-                    regressions.append(
-                        f"{fixture_name}: tapToFrameLatencyP95Ms regressed by {diff_pct:.1f}% "
-                        f"(baseline {base_tap_p95}ms -> current {curr_tap_p95}ms, budget +{latency_budget_percent}%)"
-                    )
-
-            curr_jank = curr_device.get("jankyFramePercent", 0)
-            base_jank = base_device.get("jankyFramePercent", 0)
-            if isinstance(curr_jank, (int, float)) and isinstance(base_jank, (int, float)) and base_jank > 0:
-                diff_pct = (curr_jank - base_jank) / base_jank * 100.0
-                if diff_pct > latency_budget_percent:
-                    regressions.append(
-                        f"{fixture_name}: jankyFramePercent regressed by {diff_pct:.1f}% "
-                        f"(baseline {base_jank}% -> current {curr_jank}%, budget +{latency_budget_percent}%)"
-                    )
-
-            curr_gc = curr_device.get("gcPauseMs", 0)
-            base_gc = base_device.get("gcPauseMs", 0)
-            if isinstance(curr_gc, (int, float)) and isinstance(base_gc, (int, float)) and base_gc > 0:
-                diff_pct = (curr_gc - base_gc) / base_gc * 100.0
-                if diff_pct > latency_budget_percent:
-                    regressions.append(
-                        f"{fixture_name}: gcPauseMs regressed by {diff_pct:.1f}% "
-                        f"(baseline {base_gc}ms -> current {curr_gc}ms, budget +{latency_budget_percent}%)"
-                    )
-
-            curr_mem = curr_device.get("steadyMemoryMb", 0)
-            base_mem = base_device.get("steadyMemoryMb", 0)
-            if isinstance(curr_mem, (int, float)) and isinstance(base_mem, (int, float)) and base_mem > 0:
-                diff_pct = (curr_mem - base_mem) / base_mem * 100.0
-                if diff_pct > size_budget_percent:
-                    regressions.append(
-                        f"{fixture_name}: steadyMemoryMb regressed by {diff_pct:.1f}% "
-                        f"(baseline {base_mem}MB -> current {curr_mem}MB, budget +{size_budget_percent}%)"
-                    )
-
-            curr_bin = curr_device.get("binarySizeKb", 0)
-            base_bin = base_device.get("binarySizeKb", 0)
-            if isinstance(curr_bin, (int, float)) and isinstance(base_bin, (int, float)) and base_bin > 0:
-                diff_pct = (curr_bin - base_bin) / base_bin * 100.0
-                if diff_pct > size_budget_percent:
-                    regressions.append(
-                        f"{fixture_name}: binarySizeKb regressed by {diff_pct:.1f}% "
-                        f"(baseline {base_bin}KB -> current {curr_bin}KB, budget +{size_budget_percent}%)"
-                    )
-
     return regressions
+
+
+def _without_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def load_json_object(
+    path: Path, label: str, parser: argparse.ArgumentParser, *, strict: bool = False
+) -> dict:
+    try:
+        data = json.loads(
+            path.expanduser().read_text(),
+            object_pairs_hook=_without_duplicate_keys if strict else None,
+        )
+    except (OSError, UnicodeError, ValueError) as error:
+        parser.error(f"Cannot read {label} evidence: {error}")
+    if not isinstance(data, dict):
+        parser.error(f"{label} evidence must be a JSON object")
+    return data
 
 
 def main() -> int:
@@ -230,6 +266,46 @@ def main() -> int:
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be at least 1")
+
+    if args.require_device_metrics:
+        if args.baseline is None or args.device_metrics is None:
+            parser.error("--require-device-metrics requires --baseline and --device-metrics")
+        if args.alert_only:
+            parser.error("--alert-only cannot be combined with --require-device-metrics")
+    for option, value in (
+        ("--budget-percent", args.budget_percent),
+        ("--size-budget-percent", args.size_budget_percent),
+    ):
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"{option} must be finite and nonnegative")
+
+    baseline_data = None
+    if args.baseline is not None:
+        baseline_data = load_json_object(
+            args.baseline, "baseline", parser, strict=args.require_device_metrics
+        )
+    metrics_data = None
+    if args.device_metrics is not None:
+        if args.require_device_metrics or args.device_metrics.expanduser().is_file():
+            metrics_data = load_json_object(
+                args.device_metrics, "device metrics", parser, strict=args.require_device_metrics
+            )
+    if args.require_device_metrics:
+        failures: list[str] = []
+        baseline_fixtures = release_fixtures(baseline_data, "baseline", failures)
+        expected = set(FIXTURES)
+        for fixture in sorted(expected - baseline_fixtures.keys()):
+            failures.append(f"baseline: missing fixture '{fixture}'")
+        for fixture in sorted(baseline_fixtures.keys() - expected):
+            failures.append(f"baseline: unexpected fixture '{fixture}'")
+        validate_device_evidence(baseline_fixtures, "baseline", failures)
+        current_fixtures = {
+            fixture: {"median": {"deviceMetrics": metrics_data.get(fixture)}}
+            for fixture in FIXTURES
+        }
+        validate_device_evidence(current_fixtures, "current", failures)
+        if failures:
+            parser.error("\n".join(failures))
 
     nexa = args.nexa.expanduser().resolve()
     if not nexa.is_file():
@@ -289,16 +365,12 @@ def main() -> int:
                 "samples": samples,
             }
 
-    if args.device_metrics is not None:
-        metrics_file = args.device_metrics.expanduser().resolve()
-        if metrics_file.is_file():
-            metrics_data = json.loads(metrics_file.read_text())
-            for fixture_key, fixture_val in fixtures.items():
-                if isinstance(fixture_val, dict) and "median" in fixture_val:
-                    if fixture_key in metrics_data:
-                        fixture_val["median"]["deviceMetrics"] = metrics_data[fixture_key]
-                    elif "deviceMetrics" in metrics_data:
-                        fixture_val["median"]["deviceMetrics"] = metrics_data["deviceMetrics"]
+    if metrics_data is not None:
+        for fixture_key, fixture_val in fixtures.items():
+            if fixture_key in metrics_data:
+                fixture_val["median"]["deviceMetrics"] = metrics_data[fixture_key]
+            elif not args.require_device_metrics and "deviceMetrics" in metrics_data:
+                fixture_val["median"]["deviceMetrics"] = metrics_data["deviceMetrics"]
 
     result = {
         "format": 1,
@@ -319,12 +391,7 @@ def main() -> int:
     destination.write_text(json.dumps(result, indent=2) + "\n")
     print(destination)
 
-    if args.baseline is not None:
-        baseline_path = args.baseline.expanduser().resolve()
-        if not baseline_path.is_file():
-            print(f"Baseline benchmark file not found: {baseline_path}", file=sys.stderr)
-            return 1
-        baseline_data = json.loads(baseline_path.read_text())
+    if baseline_data is not None:
         regressions = compare_against_baseline(
             result,
             baseline_data,

@@ -388,3 +388,64 @@ fn healthy_candidate_survives_reopen_as_last_known_good() {
         assert_eq!(&selected.resources, &lkg_resources);
     }
 }
+
+#[test]
+fn exact_pending_health_rejection_persists_last_known_good() {
+    let fx = fixture();
+    let dir = nexa_testkit::TempDir::new("nexa-reject-pending-lkg");
+    let known_good = resources(&[("assets/hero.bin", patterned(0x10, 1024))]);
+    let rejected = resources(&[("assets/hero.bin", patterned(0x20, 1024))]);
+    let mut store = initialize(&fx, dir.path());
+    promote_to_last_known_good(&fx, &mut store, 2, &known_good);
+    store.stage_bundle(&bundle(&fx, 3, rejected)).unwrap();
+    let first = store.select_for_startup().unwrap();
+    let current = store.select_for_startup().unwrap();
+    let old = first.health_attempt.unwrap();
+    let exact = current.health_attempt.unwrap();
+    assert_eq!(first.artifact_digest, current.artifact_digest);
+    assert_ne!(old, exact);
+    let ledger = dir.path().join("install-state.json");
+    let pending = std::fs::read(&ledger).unwrap();
+    assert!(store.reject_pending_health(old).is_err());
+    assert_eq!(std::fs::read(&ledger).unwrap(), pending);
+    assert_eq!(store.ledger().active_slot(), RecoverySlot::Candidate);
+    assert!(matches!(
+        store.reject_pending_health(exact).unwrap(),
+        nexa_updates::RecoveryOutcome::FailedCandidateRemoved { rejected, fallback: RecoverySlot::LastKnownGood, selected }
+            if rejected.release_sequence == 3 && selected.release_sequence == 2
+    ));
+    assert!(store.reject_pending_health(exact).is_err());
+    assert!(store.confirm_healthy(exact).is_err());
+    assert!(store.ledger().candidate().is_none());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(ledger).unwrap()).unwrap();
+    assert_eq!(record.get("pending_health"), Some(&serde_json::Value::Null));
+    drop(store);
+    let mut reopened = reopen(&fx, dir.path());
+    assert!(reopened.reject_pending_health(exact).is_err());
+    let selected = reopened.select_for_startup().unwrap();
+    assert_eq!(selected.release_sequence, 2);
+    assert_eq!(selected.resources, known_good);
+    assert!(matches!(
+        selected.selection,
+        Some(StartupSelection::LastKnownGood(_))
+    ));
+}
+
+#[test]
+fn rejection_after_health_confirmation_cannot_demote_last_known_good() {
+    let fx = fixture();
+    let dir = nexa_testkit::TempDir::new("nexa-reject-confirmed-health");
+    let mut store = initialize(&fx, dir.path());
+    store
+        .stage_bundle(&bundle(&fx, 2, BTreeMap::new()))
+        .unwrap();
+    let attempt = store.select_for_startup().unwrap().health_attempt.unwrap();
+    store.confirm_healthy(attempt).unwrap();
+    assert!(store.reject_pending_health(attempt).is_err());
+    assert_eq!(store.ledger().active_slot(), RecoverySlot::LastKnownGood);
+    assert_eq!(
+        store.ledger().last_known_good().unwrap().release_sequence,
+        2
+    );
+}

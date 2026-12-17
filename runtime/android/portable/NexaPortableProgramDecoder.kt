@@ -12,7 +12,8 @@ private const val NXB_MAX_POOL_ITEMS = 1_000_000
 private const val NXB_MAX_RECORD_ITEMS = 65_536
 private const val NXB_MAX_CONSTANT_DEPTH = 16
 private const val NXB_MAX_RENDER_DEPTH = 256
-private const val NEXA_PORTABLE_RUNTIME_ABI = 12u
+internal const val NEXA_PORTABLE_RUNTIME_ABI = 15u
+private const val NEXA_PORTABLE_RICH_NAVIGATION_LINK_ABI = 13u
 private const val NEXA_PORTABLE_MAX_LIST_COUNT = 100_000
 
 internal data class NexaPortableDecodedProgram(
@@ -442,12 +443,6 @@ private class CheckedReader(buffer: ByteBuffer) {
         val output = ByteArray(length)
         need(length).get(output)
         return output
-    }
-
-    /** Advances without copying; used by the incremental pool range scan. */
-    fun skipBytes(length: Int) {
-        require(length >= 0 && length <= remaining) { "truncated .nxb payload" }
-        input.position(input.position() + length)
     }
 
     fun lengthPrefixedBytes(maximum: Int = NXB_MAX_BYTES): ByteArray {
@@ -1609,14 +1604,36 @@ private fun buildRenderTree(
     val visiting = mutableSetOf<Long>()
     val visited = mutableSetOf<Long>()
 
-    fun build(id: Long, depth: Int = 0, rowIndexed: Boolean = false): NexaPortableNode {
+    fun build(
+        id: Long,
+        depth: Int = 0,
+        rowIndexed: Boolean = false,
+        passiveNavigationLabel: Boolean = false,
+    ): NexaPortableNode {
         require(depth <= NXB_MAX_RENDER_DEPTH) { "render tree exceeds its maximum depth" }
         require(visiting.add(id)) { "render tree contains a cycle" }
         require(visited.add(id)) { "render node is referenced more than once" }
         val node = nodes[id] ?: throw IllegalArgumentException("child node reference is missing")
+        if (passiveNavigationLabel) {
+            // The navigation row must be the one input and accessibility
+            // action. Default-deny controls, adapters and unidentified nodes
+            // even in downloaded programs that did not come from our compiler.
+            require(node.kind == 1 || node.kind in 3..6) {
+                "NavigationLink label must be passive Text, layout, or Image"
+            }
+            require(node.functions.isEmpty()) { "NavigationLink label cannot contain actions" }
+            val labelStyle = splitStyleArgument(node, constants)
+            require(labelStyle.style?.selectable != true && labelStyle.dynamicFields.all { (field, _) ->
+                field in 1..35 || field in 40..41 || field in 50..64
+            }) {
+                "NavigationLink label cannot be selectable or contain non-visual style fields"
+            }
+        }
         fun children(): List<NexaPortableNode> {
             require(node.childSlots.size == 1) { "container requires exactly one child slot" }
-            return node.childSlots.single().map { child -> build(child, depth + 1, rowIndexed) }
+            return node.childSlots.single().map { child ->
+                build(child, depth + 1, rowIndexed, passiveNavigationLabel)
+            }
         }
         val result = when (node.kind) {
             1 -> decodeText(node, constants, slotById, bindingById, valuesByState, rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings, rowIndexed)
@@ -1657,12 +1674,36 @@ private fun buildRenderTree(
                 node, constants, slotById, bindingById, valuesByState,
                 rowZeroValuesByState, stateIdsWithEntries, initialBindings, stateBindings,
                 resourceDescriptors, minimumRuntimeAbi, rowIndexed,
-                node.childSlots.map { slot -> slot.map { child -> build(child, depth + 1, rowIndexed) } },
+                node.childSlots.map { slot ->
+                    slot.map { child -> build(child, depth + 1, rowIndexed, passiveNavigationLabel) }
+                },
             )
             8 -> {
-                val split = splitStyleArgument(node, constants)
+                val rawSplit = splitStyleArgument(node, constants)
+                val listValues = rawSplit.values.toMutableList()
+                var fastListComponentRefToken: Long? = null
+                var fastListOptions: NexaPortableFastListOptions? = null
+                if (minimumRuntimeAbi >= 14u) {
+                    val last = listValues.lastOrNull() as? NxbTypedValue.ConstantRef
+                    val lastConst = last?.let { constants.getOrNull(it.index.toInt()) } as? NxbConstant.I64Value
+                    if (lastConst != null) {
+                        fastListComponentRefToken = lastConst.value
+                        listValues.removeAt(listValues.lastIndex)
+                    }
+                    if (listValues.size >= 2) {
+                        val tag = (listValues[listValues.size - 2] as? NxbTypedValue.I64Value)?.value
+                        val optRef = listValues.last() as? NxbTypedValue.ConstantRef
+                        val optStr = optRef?.let { constants.getOrNull(it.index.toInt()) } as? NxbConstant.Utf8Value
+                        if (tag == 16L && optStr != null) {
+                            fastListOptions = NexaPortableFastListOptions.parse(optStr.value)
+                            listValues.removeAt(listValues.lastIndex)
+                            listValues.removeAt(listValues.lastIndex)
+                        }
+                    }
+                }
+                val split = NodeArgumentSplit(listValues, rawSplit.style, rawSplit.dynamicFields)
                 val abi8Tag = (split.values.getOrNull(1) as? NxbTypedValue.I64Value)?.value
-                if (abi8Tag == 13L) {
+                val decodedList: NexaPortableNode = if (abi8Tag == 13L) {
                     // ABI 8 sections: child slot 0 = header templates,
                     // child slot 1 = the single row template.
                     require(split.values.size == 2 && node.functions.isEmpty()) {
@@ -1789,19 +1830,26 @@ private fun buildRenderTree(
                         node.id,
                         count,
                         build(node.childSlots.single().single(), depth + 1, rowIndexed = true),
-                        split.style.withDynamicFields(
+                        (split.style.withDynamicFields(
                             split, node, constants, slotById, bindingById, valuesByState,
                             rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
-                        ),
+                        ) ?: NexaPortableStyleSpec()).let { base ->
+                            if (fastListOptions != null) base.copy(fastListOptions = fastListOptions) else base
+                        }.takeIf { it != NexaPortableStyleSpec() },
                         horizontal = horizontalCount,
                     )
+                }
+                if (fastListComponentRefToken != null) {
+                    NexaPortableNode.ComponentRefNode(node.id, fastListComponentRefToken, decodedList)
+                } else {
+                    decodedList
                 }
             }
             9 -> {
                 val split = splitStyleArgument(node, constants)
                 require(split.values.isNotEmpty()) { "NavigationLink requires one destination template id" }
                 require(node.childSlots.size == 1 && node.childSlots.single().size == 1) {
-                    "NavigationLink requires one Text label child"
+                    "NavigationLink requires one label child"
                 }
                 require(node.functions.isEmpty()) {
                     "NavigationLink has unsupported function references"
@@ -1811,8 +1859,16 @@ private fun buildRenderTree(
                 val destination = (split.values.first() as? NxbTypedValue.I64Value)?.value
                     ?: throw IllegalArgumentException("NavigationLink destination must be I64")
                 require(destination >= 0L) { "NavigationLink destination template id is invalid" }
-                val label = build(node.childSlots.single().single(), depth + 1, rowIndexed) as? NexaPortableNode.TextNode
-                    ?: throw IllegalArgumentException("NavigationLink label must be one Text node")
+                val supportsRichLabel = minimumRuntimeAbi >= NEXA_PORTABLE_RICH_NAVIGATION_LINK_ABI
+                val label = build(node.childSlots.single().single(), depth + 1, rowIndexed, supportsRichLabel)
+                val textLabel = label as? NexaPortableNode.TextNode
+                require(supportsRichLabel || textLabel != null) {
+                    "NavigationLink with a non-Text label requires minimum runtime ABI 13"
+                }
+                val richLabel = label.takeIf { supportsRichLabel && (textLabel == null || textLabel.style != null) }
+                require(richLabel == null || split.values.size == 1) {
+                    "NavigationLink with a rich label does not support destination arguments"
+                }
                 val baseStyle = split.style.withDynamicFields(
                     split, node, constants, slotById, bindingById, valuesByState,
                     rowZeroValuesByState, initialBindings, stateBindings, rowIndexed,
@@ -1833,7 +1889,13 @@ private fun buildRenderTree(
                 } else {
                     baseStyle
                 }
-                NexaPortableNode.NavigateNode(node.id, label.value, destination, navStyle)
+                NexaPortableNode.NavigateNode(
+                    node.id,
+                    textLabel?.value ?: NexaPortableText.Constant(""),
+                    destination,
+                    navStyle,
+                    richLabel,
+                )
             }
             255 -> {
                 // ABI 8 `Other` shapes (see BranchNode docs in
@@ -2630,8 +2692,11 @@ private fun decodeListCount(
 
 private fun validateNavigationDestinations(node: NexaPortableNode, screenIds: Set<Long>) {
     when (node) {
-        is NexaPortableNode.NavigateNode -> require(node.destination in screenIds) {
-            "NavigationLink references an unknown screen template"
+        is NexaPortableNode.NavigateNode -> {
+            require(node.destination in screenIds) {
+                "NavigationLink references an unknown screen template"
+            }
+            node.richLabel?.let { validateNavigationDestinations(it, screenIds) }
         }
         is NexaPortableNode.ColumnNode -> node.children.forEach { validateNavigationDestinations(it, screenIds) }
         is NexaPortableNode.RowNode -> node.children.forEach { validateNavigationDestinations(it, screenIds) }

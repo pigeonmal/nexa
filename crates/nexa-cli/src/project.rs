@@ -9,6 +9,7 @@
 use std::{
     collections::HashMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -99,6 +100,16 @@ pub(crate) fn build_runtime_artifacts(
         None => workspace.join("target"),
     };
 
+    // Cargo locks compilation, but the caller packages the output after
+    // that lock is released. Dev and OTA must never publish to the same
+    // top-level archive path, even when they share CARGO_TARGET_DIR.
+    let cargo_target_dir = cargo_target_dir
+        .join(".nexa-runtime-artifacts")
+        .join(match mode {
+            RuntimeArtifactMode::Dev => "dev",
+            RuntimeArtifactMode::Ota => "ota",
+        });
+
     if matches!(platform, "android" | "all") {
         let ndk = android_ndk_path()?;
         let host_tag = match std::env::consts::OS {
@@ -180,7 +191,25 @@ pub(crate) fn build_runtime_artifacts(
 
     if matches!(platform, "ios" | "all") {
         let app_directory = output.join("ios").join(app_name);
-        let build_directory = app_directory.join(".nexa-runtime-build");
+        // Keep the staging tree outside the generated app source inventory.
+        // Leave the lock in place so successive publishers share the same inode.
+        let staging = output.join("ios/.nexa-runtime-staging").join(app_name);
+        fs::create_dir_all(&staging).map_err(|error| format!("{}: {error}", staging.display()))?;
+        let lock_path = staging.join("publish.lock");
+        let publication_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
+        publication_lock
+            .lock()
+            .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
+        let build_directory = staging.join("build");
+        let xcframework = app_directory.join("NexaRuntime.xcframework");
+        let previous = staging.join("previous.xcframework");
+        recover_previous_xcframework(&xcframework, &previous)?;
         // AWS-LC's C build otherwise picks the current SDK's deployment target
         // (27.2 here), while Rust's iOS target links with its older default
         // (10.0). The generated runtime framework declares iOS 15 as its
@@ -234,11 +263,7 @@ pub(crate) fn build_runtime_artifacts(
             )
             .map_err(|error| format!("{}: {error}", framework.display()))?;
         }
-        let xcframework = app_directory.join("NexaRuntime.xcframework");
-        if xcframework.exists() {
-            fs::remove_dir_all(&xcframework)
-                .map_err(|error| format!("{}: {error}", xcframework.display()))?;
-        }
+        let staged_xcframework = build_directory.join("NexaRuntime.xcframework");
         let mut command = Command::new("xcodebuild");
         command
             .args(["-create-xcframework", "-framework"])
@@ -246,10 +271,96 @@ pub(crate) fn build_runtime_artifacts(
             .arg("-framework")
             .arg(&device_framework)
             .arg("-output")
-            .arg(&xcframework);
+            .arg(&staged_xcframework);
         run_ota_command(command, "create NexaRuntime.xcframework")?;
+        if !is_runtime_framework_dir(&staged_xcframework)?
+            || !staged_xcframework.join("Info.plist").is_file()
+        {
+            return Err(format!(
+                "xcodebuild did not produce an XCFramework at {}",
+                staged_xcframework.display()
+            ));
+        }
+        publish_runtime_xcframework(&staged_xcframework, &xcframework, &previous)?;
         fs::remove_dir_all(&build_directory)
             .map_err(|error| format!("{}: {error}", build_directory.display()))?;
+    }
+    Ok(())
+}
+
+fn is_runtime_framework_dir(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(format!(
+            "runtime artifact must be a real directory: {}",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+// The backup survives cleanup of build intermediates after an interruption.
+fn recover_previous_xcframework(final_path: &Path, previous: &Path) -> Result<(), String> {
+    if !is_runtime_framework_dir(previous)? {
+        return Ok(());
+    }
+    if !is_runtime_framework_dir(final_path)? {
+        return fs::rename(previous, final_path).map_err(|error| {
+            format!(
+                "restore previous XCFramework from {} to {}: {error}",
+                previous.display(),
+                final_path.display()
+            )
+        });
+    }
+    if !final_path.join("Info.plist").is_file() {
+        return Err(format!(
+            "XCFramework at {} is incomplete; the previous copy remains at {}",
+            final_path.display(),
+            previous.display()
+        ));
+    }
+    fs::remove_dir_all(previous).map_err(|error| {
+        format!(
+            "remove stale XCFramework backup {}: {error}",
+            previous.display()
+        )
+    })
+}
+
+fn publish_runtime_xcframework(
+    staged: &Path,
+    final_path: &Path,
+    previous: &Path,
+) -> Result<(), String> {
+    let has_previous = is_runtime_framework_dir(final_path)?;
+    if has_previous {
+        fs::rename(final_path, previous).map_err(|error| {
+            format!(
+                "retain previous XCFramework {}: {error}",
+                final_path.display()
+            )
+        })?;
+    }
+    if let Err(error) = fs::rename(staged, final_path) {
+        if has_previous && let Err(restore_error) = fs::rename(previous, final_path) {
+            return Err(format!(
+                "publish XCFramework {}: {error}; restore failed: {restore_error}; previous copy remains at {}",
+                final_path.display(),
+                previous.display()
+            ));
+        }
+        return Err(format!(
+            "publish XCFramework {}: {error}",
+            final_path.display()
+        ));
+    }
+    if has_previous && let Err(error) = fs::remove_dir_all(previous) {
+        eprintln!(
+            "warning: generated XCFramework is ready; remove backup {}: {error}",
+            previous.display()
+        );
     }
     Ok(())
 }
@@ -284,6 +395,19 @@ fn android_ndk_path() -> Result<PathBuf, String> {
     }
 }
 
+fn parse_runtime_rustc_path(stdout: &[u8]) -> Result<PathBuf, &'static str> {
+    let path = std::str::from_utf8(stdout).map_err(|_| "non-UTF-8 path")?;
+    let path = path.trim_end_matches(['\r', '\n']);
+    if path.is_empty() || path.contains(['\r', '\n', '\0']) {
+        return Err("empty or multiline path");
+    }
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err("relative path");
+    }
+    Ok(path)
+}
+
 fn build_runtime_archive(
     workspace: &Path,
     target_dir: &Path,
@@ -291,35 +415,61 @@ fn build_runtime_archive(
     environment: &[(String, String)],
     mode: RuntimeArtifactMode,
 ) -> Result<PathBuf, String> {
-    let target_libdir = Command::new("rustc")
-        .args(["--print", "target-libdir", "--target", target])
-        .output()
-        .map_err(|error| format!("find Rust target `{target}`: {error}"))?;
-    let target_libdir = String::from_utf8_lossy(&target_libdir.stdout)
-        .trim()
-        .to_owned();
-    let standard_installed = fs::read_dir(&target_libdir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .any(|entry| {
-            entry.file_name().to_string_lossy().starts_with("libcore-")
-                && entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "rlib")
-        });
-    let rust_src = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .map_err(|error| format!("find Rust sysroot: {error}"))?;
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&rust_src.stdout).trim());
-    let rust_std_sources = sysroot.join("lib/rustlib/src/rust/library/std/Cargo.toml");
-    if !standard_installed && !rust_std_sources.is_file() {
-        return Err(format!(
-            "Rust target `{target}` is not installed and rust-src is unavailable; install the target or rust-src explicitly"
-        ));
+    let rustc = environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "RUSTC")
+        .map(|(_, value)| std::ffi::OsString::from(value.as_str()))
+        .or_else(|| std::env::var_os("RUSTC"))
+        .unwrap_or_else(|| "rustc".into());
+    let probe_path = |args: &[&str]| {
+        let output = Command::new(&rustc)
+            .current_dir(workspace)
+            .envs(environment.iter().map(|(key, value)| (key, value)))
+            .args(args)
+            .output()
+            .map_err(|error| format!("probe Rust toolchain in {}: {error}", workspace.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Rust toolchain probe '{}' failed in {} ({}): {}",
+                args.join(" "),
+                workspace.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim(),
+            ));
+        }
+        parse_runtime_rustc_path(&output.stdout)
+            .map_err(|error| format!("Rust toolchain probe '{}': {error}", args.join(" ")))
+    };
+    let target_libdir = probe_path(&["--print", "target-libdir", "--target", target])?;
+    let standard_installed = match fs::read_dir(&target_libdir) {
+        Ok(entries) => {
+            let mut found = false;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|error| format!("{}: {error}", target_libdir.display()))?;
+                if entry.file_name().to_string_lossy().starts_with("libcore-")
+                    && entry.path().extension().is_some_and(|ext| ext == "rlib")
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("{}: {error}", target_libdir.display())),
+    };
+    if !standard_installed {
+        let sysroot = probe_path(&["--print", "sysroot"])?;
+        if !sysroot
+            .join("lib/rustlib/src/rust/library/std/Cargo.toml")
+            .is_file()
+        {
+            return Err(format!(
+                "Rust target `{target}` is not installed and rust-src is unavailable; install the target or rust-src explicitly"
+            ));
+        }
     }
 
     let run_build = |build_std: bool| -> Result<std::process::Output, String> {
@@ -713,6 +863,7 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
     } else {
         project_target
     };
+    let project_target = format!("{project_target}-name-{app_name}");
     let project_root = input.parent().unwrap_or_else(|| Path::new("."));
     let config_path = input
         .parent()
@@ -815,14 +966,15 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
         )
     }
     .map_err(|error| error.to_string())?;
-    // OTA projects embed the exact same portable program that the update
-    // builder emits. Compile it before touching generated host files so an
-    // unsupported portable construct cannot leave a half-switched project.
+    // Resolve the baseline from the project graph, not just the entry file.
+    // Compile it before touching generated host files so an unsupported
+    // portable construct cannot leave a half-switched project.
     let ota_baseline = if ota_host {
-        let source =
-            fs::read_to_string(&input).map_err(|error| format!("{}: {error}", input.display()))?;
+        let project =
+            nexa_compiler::compile_portable_project_with_plugin_roots(&input, plugin_roots)
+                .map_err(|error| format!("OTA host baseline is not portable: {error}"))?;
         Some(
-            nexa_compiler::compile_portable(&source)
+            nexa_compiler::lower_portable(&project.module)
                 .map_err(|error| format!("OTA host baseline is not portable: {error}"))?
                 .encode()
                 .map_err(|error| format!("encode OTA host baseline: {error}"))?,
@@ -969,8 +1121,11 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
             .join(&app_name)
             .join("PrivacyInfo.xcprivacy")
             .is_file();
+    let ota_baseline_metadata = ota_baseline.as_deref().map_or(serde_json::Value::Null, |bytes| {
+        serde_json::json!({ "bytes": bytes.len(), "sha256": nexa_updates::Sha256Digest::of(bytes) })
+    });
     let manifest = format!(
-        "{{\n  \"format\": 1,\n  \"entry\": \"{}\",\n  \"name\": \"{}\",\n  \"targets\": [{}],\n  \"sourceManifest\": \"nexa.sources.json\",\n  \"iosPrivacyManifest\": {},\n  \"cacheKey\": \"{}\"\n}}\n",
+        "{{\n  \"format\": 1,\n  \"entry\": \"{}\",\n  \"name\": \"{}\",\n  \"targets\": [{}],\n  \"sourceManifest\": \"nexa.sources.json\",\n  \"iosPrivacyManifest\": {},\n  \"otaBaseline\": {},\n  \"cacheKey\": \"{}\"\n}}\n",
         json_escape(&entry.display().to_string()),
         json_escape(&app_name),
         generated_targets
@@ -979,6 +1134,7 @@ fn run_with_summary(args: &[String], print_summary: bool) -> Result<(), String> 
             .collect::<Vec<_>>()
             .join(", "),
         has_ios_privacy_manifest,
+        ota_baseline_metadata,
         cache_key,
     );
     write_if_changed(&output.join("nexa.project.json"), &manifest)?;
@@ -3462,6 +3618,85 @@ fn source_app_name(path: &Path) -> Option<String> {
         .map(|app| app.name)
 }
 
+fn cached_source_inventory_is_intact(output: &Path, app_name: &str, target: ProjectTarget) -> bool {
+    const MAX_SOURCE_INVENTORY_BYTES: u64 = 4 * 1024 * 1024;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Inventory {
+        format: u8,
+        generated_by: String,
+        units: Vec<Unit>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Unit {
+        target: String,
+        path: String,
+    }
+
+    let inventory_path = output.join("nexa.sources.json");
+    if !inventory_path.is_file() {
+        return false;
+    }
+    let Ok(file) = fs::File::open(inventory_path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_SOURCE_INVENTORY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_SOURCE_INVENTORY_BYTES
+    {
+        return false;
+    }
+    let Ok(inventory) = serde_json::from_slice::<Inventory>(&bytes) else {
+        return false;
+    };
+    if inventory.format != 1 || inventory.generated_by != "nexa" {
+        return false;
+    }
+
+    let needs_ios = matches!(target, ProjectTarget::Ios | ProjectTarget::All);
+    let needs_android = matches!(target, ProjectTarget::Android | ProjectTarget::All);
+    let ios_root = Path::new("ios").join(app_name);
+    let mut has_ios = false;
+    let mut has_android = false;
+    let mut seen = std::collections::BTreeSet::new();
+    for unit in &inventory.units {
+        let path = Path::new(&unit.path);
+        if unit.path.as_bytes().contains(&b'\\')
+            || unit
+                .path
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            || !seen.insert(unit.path.as_str())
+            || path
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        match unit.target.as_str() {
+            "ios" if needs_ios && path.starts_with(&ios_root) => has_ios = true,
+            "android"
+                if needs_android
+                    && (path.starts_with("android/app/src/main")
+                        || path.starts_with("android/app/src/debug")) =>
+            {
+                has_android = true
+            }
+            _ => return false,
+        }
+        if !output.join(path).is_file() {
+            return false;
+        }
+    }
+    has_ios == needs_ios && has_android == needs_android
+}
+
 fn project_cache_is_current(
     output: &Path,
     app_name: &str,
@@ -3473,17 +3708,59 @@ fn project_cache_is_current(
     let Ok(manifest) = fs::read_to_string(output.join("nexa.project.json")) else {
         return false;
     };
-    if !manifest.contains(&format!("\"cacheKey\": \"{cache_key}\"")) {
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest) else {
+        return false;
+    };
+    if manifest["format"].as_u64() != Some(1)
+        || manifest["cacheKey"].as_str() != Some(cache_key)
+        || manifest["name"].as_str() != Some(app_name)
+    {
         return false;
     }
     if !output.join("README.md").is_file() {
         return false;
     }
-    if !output.join("nexa.sources.json").is_file() {
+    if !cached_source_inventory_is_intact(output, app_name, target) {
         return false;
     }
     let needs_ios = matches!(target, ProjectTarget::Ios | ProjectTarget::All);
     let needs_android = matches!(target, ProjectTarget::Android | ProjectTarget::All);
+    if ota_host {
+        let baseline = &manifest["otaBaseline"];
+        let Some(len) = baseline["bytes"]
+            .as_u64()
+            .filter(|len| *len > 0 && *len <= nexa_program::MAX_PROGRAM_BYTES as u64)
+        else {
+            return false;
+        };
+        let Ok(digest) =
+            serde_json::from_value::<nexa_updates::Sha256Digest>(baseline["sha256"].clone())
+        else {
+            return false;
+        };
+        let matches = |path: PathBuf| {
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if !metadata.file_type().is_file() || metadata.len() != len {
+                return false;
+            }
+            let Ok(file) = fs::File::open(path) else {
+                return false;
+            };
+            nexa_updates::Sha256Digest::of_reader(file.take(len + 1))
+                .is_ok_and(|actual| actual == (digest, len))
+        };
+        if (needs_ios
+            && !matches(output.join(format!(
+                "ios/{app_name}/Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb"
+            ))))
+            || (needs_android
+                && !matches(output.join("android/app/src/main/assets/nexa-baseline.nxb")))
+        {
+            return false;
+        }
+    }
     if needs_ios {
         for path in [
             output
@@ -3503,7 +3780,7 @@ fn project_cache_is_current(
                 return false;
             }
         }
-        if manifest.contains("\"iosPrivacyManifest\": true")
+        if manifest["iosPrivacyManifest"].as_bool() == Some(true)
             && !output
                 .join("ios")
                 .join(app_name)
@@ -3560,10 +3837,38 @@ fn project_cache_is_current(
                     .join("android/app/src/main/java/dev/nexa/runtime/portable/NexaOTAAppRoot.kt"),
                 output.join("android/app/src/main/cpp/CMakeLists.txt"),
                 output.join("android/app/src/main/cpp/NexaPortableBindingsJni.cpp"),
+                output.join("android/app/src/main/cpp/NexaPortableUpdateStoreJni.cpp"),
                 output.join("android/app/src/main/cpp/nexa-runtime/include/nexa_runtime_ffi.h"),
             ]
             .iter()
             .any(|path| !path.is_file())
+        {
+            return false;
+        }
+    }
+    if ota_host && let Some(repository) = &config.ota_repository {
+        let root_matches = |path: PathBuf| {
+            if !path.is_file() {
+                return false;
+            }
+            let Ok(file) = fs::File::open(path) else {
+                return false;
+            };
+            let mut bytes = Vec::with_capacity(repository.trusted_root_json.len());
+            file.take(repository.trusted_root_json.len() as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes == repository.trusted_root_json
+        };
+        if needs_ios
+            && !root_matches(output.join(format!(
+                "ios/{app_name}/Assets.xcassets/NexaTufRoot.dataset/NexaTufRoot.json"
+            )))
+        {
+            return false;
+        }
+        if needs_android
+            && !root_matches(output.join("android/app/src/main/assets/nexa-tuf-root.json"))
         {
             return false;
         }
@@ -3583,6 +3888,48 @@ mod tests {
         KotlinBackend, ProjectPlan, SwiftBackend, generate_splash, ios_runtime_build_environment,
         kotlin_network_plugin_bridge_source, plugin_package, plugins, writers,
     };
+
+    #[test]
+    fn xcframework_publish_failure_keeps_previous_successful_output() {
+        let root = nexa_testkit::TempDir::new("nexa-xcframework-publish-rollback");
+        let final_path = root.path().join("NexaRuntime.xcframework");
+        let staged = root.path().join("missing.xcframework");
+        let backup = root.path().join("backup.xcframework");
+        std::fs::create_dir(&final_path).unwrap();
+        std::fs::write(final_path.join("Info.plist"), b"last-good").unwrap();
+        assert!(super::publish_runtime_xcframework(&staged, &final_path, &backup).is_err());
+        assert_eq!(
+            std::fs::read(final_path.join("Info.plist")).unwrap(),
+            b"last-good"
+        );
+        assert!(!backup.exists());
+        std::fs::rename(&final_path, &backup).unwrap();
+        super::recover_previous_xcframework(&final_path, &backup).unwrap();
+        assert_eq!(
+            std::fs::read(final_path.join("Info.plist")).unwrap(),
+            b"last-good"
+        );
+        assert!(!backup.exists());
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("Info.plist"), b"replacement").unwrap();
+        super::publish_runtime_xcframework(&staged, &final_path, &backup).unwrap();
+        assert_eq!(
+            std::fs::read(final_path.join("Info.plist")).unwrap(),
+            b"replacement"
+        );
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn runtime_toolchain_probe_rejects_non_paths() {
+        use super::parse_runtime_rustc_path;
+        for invalid in [b"\n".as_slice(), b"relative\n", b"a\nb\n"] {
+            assert!(parse_runtime_rustc_path(invalid).is_err());
+        }
+        let path = std::env::temp_dir();
+        let stdout = format!("{}\r\n", path.display());
+        assert_eq!(parse_runtime_rustc_path(stdout.as_bytes()).unwrap(), path);
+    }
 
     #[test]
     fn ios_ota_runtime_build_uses_the_framework_deployment_floor() {
@@ -3612,6 +3959,107 @@ mod tests {
         let ota = super::android_portable_cmake("", true);
         assert!(ota.contains("NexaPortableUpdateStoreJni.cpp"));
         assert!(ota.contains("NEXA_ENABLE_OTA_STORE=1"));
+    }
+
+    #[test]
+    fn android_project_cache_regenerates_for_changed_native_name_with_same_application_id() {
+        let fixture = TestProject::new("nexa-project-cache-name");
+        let entry = fixture.write_app("app CacheDemo { Text(\"hello\") }\n");
+        fixture.write_config("config { android { applicationId: \"dev.nexa.cachefixture\" } }\n");
+        let output = fixture.join("generated");
+        let mut args = vec![
+            entry.display().to_string(),
+            "--target".into(),
+            "android".into(),
+            "--out".into(),
+            output.display().to_string(),
+            "--name".into(),
+            "FirstHost".into(),
+        ];
+        super::run_with_summary(&args, false).unwrap();
+        let gradle = output.join("android/settings.gradle.kts");
+        assert!(
+            std::fs::read_to_string(&gradle)
+                .unwrap()
+                .contains("rootProject.name = \"FirstHost\"")
+        );
+
+        *args.last_mut().unwrap() = "SecondHost".into();
+        super::run_with_summary(&args, false).unwrap();
+        assert!(
+            std::fs::read_to_string(&gradle)
+                .unwrap()
+                .contains("rootProject.name = \"SecondHost\"")
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("nexa.project.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["name"].as_str(), Some("SecondHost"));
+        assert!(
+            output
+                .join("android/app/src/main/java/dev/nexa/cachefixture/MainActivity.kt")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn generated_ota_baseline_resolves_and_rebuilds_imported_sources() {
+        let fixture = TestProject::new("nexa-embedded-ota-imports");
+        let entry = fixture.write_app("import \"Caption.nx\"\napp ImportedOta { Caption() }\n");
+        fixture.write(
+            "Caption.nx",
+            "component Caption() { Text(\"Fresh imported caption\") }\n",
+        );
+        let output = fixture.join("generated");
+        let args = vec![
+            entry.display().to_string(),
+            "--target".into(),
+            "all".into(),
+            "--out".into(),
+            output.display().to_string(),
+            "--name".into(),
+            "ImportedOta".into(),
+            "--host-mode".into(),
+            "ota".into(),
+        ];
+        let android = output.join("android/app/src/main/assets/nexa-baseline.nxb");
+        let ios =
+            output.join("ios/ImportedOta/Assets.xcassets/NexaBaseline.dataset/NexaBaseline.nxb");
+        super::run_with_summary(&args, false).unwrap();
+        let before = std::fs::read(&android).unwrap();
+        assert_eq!(std::fs::read(&ios).unwrap(), before);
+        let program = nexa_program::PortableProgram::decode(&before).unwrap();
+        assert!(
+            program
+                .types_and_constants
+                .constants
+                .contains(&nexa_program::Constant::String(
+                    "Fresh imported caption".into()
+                ))
+        );
+
+        fixture.write(
+            "Caption.nx",
+            "component Caption() { Text(\"Changed imported caption\") }\n",
+        );
+        super::run_with_summary(&args, false).unwrap();
+        let after = std::fs::read(&android).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(std::fs::read(&ios).unwrap(), after);
+
+        // Inputs are unchanged: the stale/corrupt generated bytes must cause
+        // a cache miss by themselves and both hosts must recover exact bytes.
+        std::fs::write(&android, &before).unwrap();
+        super::run_with_summary(&args, false).unwrap();
+        assert_eq!(std::fs::read(&android).unwrap(), after);
+        assert_eq!(std::fs::read(&ios).unwrap(), after);
+
+        let mut corrupt = after.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        std::fs::write(&ios, corrupt).unwrap();
+        super::run_with_summary(&args, false).unwrap();
+        assert_eq!(std::fs::read(&android).unwrap(), after);
+        assert_eq!(std::fs::read(&ios).unwrap(), after);
     }
 
     #[test]
@@ -3786,6 +4234,24 @@ mod tests {
         assert_ne!(original_cache_key, read_cache_key());
         assert_eq!(
             std::fs::read(android.join("app/src/main/assets/nexa-tuf-root.json")).unwrap(),
+            std::fs::read(&rotated_root).unwrap()
+        );
+
+        for generated in [
+            output.join("ios/PortableOTA/NexaOTAHostBootstrap.swift"),
+            android.join("app/src/main/cpp/NexaPortableUpdateStoreJni.cpp"),
+            android.join("app/src/main/assets/nexa-tuf-root.json"),
+        ] {
+            let expected = std::fs::read(&generated).unwrap();
+            std::fs::remove_file(&generated).unwrap();
+            super::run_with_summary(&ota_args, false).expect("repair incomplete cached host");
+            assert_eq!(std::fs::read(&generated).unwrap(), expected);
+        }
+        let generated_trust = android.join("app/src/main/assets/nexa-tuf-root.json");
+        std::fs::write(&generated_trust, b"invalid generated TUF trust root").unwrap();
+        super::run_with_summary(&ota_args, false).expect("repair stale generated trust root");
+        assert_eq!(
+            std::fs::read(generated_trust).unwrap(),
             std::fs::read(&rotated_root).unwrap()
         );
 

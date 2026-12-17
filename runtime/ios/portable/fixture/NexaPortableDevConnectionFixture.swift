@@ -24,6 +24,7 @@ enum NexaPortableDevConnectionFixture {
                 delta: confirmedDelta,
                 baselineRevision: 40
             )
+            try await verifyImmediateReappearReconnects(baselineProgram: baselineProgram)
             try await verifyPortableFallbackWhenNotNegotiated()
             try await verifyRebuildRequiredFallsBack()
             try await verifyUnsupportedBaselineFallsBack()
@@ -106,8 +107,9 @@ enum NexaPortableDevConnectionFixture {
             throw FixtureFailure("NXPD lost per-instance or collection-item state values it did not change")
         }
         for (identity, box) in baselineBoxes {
-            guard liveMount.bindings.stateBox(forIdentity: identity) === box else {
-                throw FixtureFailure("NXPD replaced an unchanged per-identity box, invalidating focus/scroll observers")
+            guard let liveBox = liveMount.bindings.stateBox(forIdentity: identity),
+                  liveBox !== box, liveBox.value == box.value else {
+                throw FixtureFailure("NXPD did not isolate unchanged mutable boxes across runtime owners")
             }
         }
         guard baselineNodes.isSubset(of: nodeIDs(liveMount.app)) else {
@@ -175,6 +177,8 @@ enum NexaPortableDevConnectionFixture {
         func visit(_ node: NexaPortableNode) {
             ids.insert(node.id)
             switch node {
+            case let .navigateLabel(_, label, _):
+                visit(label)
             case .text, .button, .navigate:
                 break
             case let .image(_, _, _, _, _, _, _, placeholder):
@@ -297,6 +301,46 @@ enum NexaPortableDevConnectionFixture {
             }
         }
         connection.stop()
+    }
+
+    private static func verifyImmediateReappearReconnects(baselineProgram: Data) async throws {
+        let first = FixtureSocket()
+        let second = FixtureSocket()
+        var created = 0
+        let connection = NexaPortableDevConnection(
+            serverURL: "ws://portable-fixture.invalid:8080",
+            sessionToken: "fixture-session-token",
+            protocolVersion: 1,
+            socketFactory: { _ in
+                created += 1
+                return created == 1 ? first : second
+            }
+        )
+        defer { connection.stop() }
+        connection.start()
+        try await first.waitForSentCount(1)
+        first.receive(.string(try welcome(revision: 40)))
+        first.receive(.data(baselineFrame(baselineProgram, revision: 40)))
+        try await waitUntil { connection.receiver.hasPendingLiveActivation }
+        connection.stop()
+        connection.start() // Same actor turn, old task is still unwinding.
+        connection.start() // Coalesces without creating a third socket.
+        try await second.waitForSentCount(1)
+        try expectHello(second.sentMessages[0])
+        guard created == 2, !connection.receiver.hasPendingLiveActivation,
+              connection.receiver.committedRevision == nil, first.sentMessages.count == 1 else {
+            throw FixtureFailure("canceled socket did not finish rollback before the replacement started")
+        }
+        second.receive(.string(try welcome(revision: 41)))
+        second.receive(.data(baselineFrame(baselineProgram, revision: 41)))
+        try await waitUntil {
+            connection.receiver.hasPendingLiveActivation && connection.receiver.revision == 41
+        }
+        guard await connection.confirmMountedCandidate() else {
+            throw FixtureFailure("replacement candidate did not mount")
+        }
+        try await second.waitForSentCount(2)
+        try expectAcknowledgement(second.sentMessages[1], revision: 41)
     }
 
     private static func makeConnection(socket: FixtureSocket) -> NexaPortableDevConnection {

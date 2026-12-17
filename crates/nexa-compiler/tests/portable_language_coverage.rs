@@ -223,6 +223,44 @@ fn ints(values: &[i32]) -> Value {
     Value::List(values.iter().map(|value| Value::I32(*value)).collect())
 }
 
+#[test]
+fn literal_collections_with_dynamic_membership_keep_runtime_values() {
+    let source = r#"
+app MembershipDemo {
+    state needle: Int32 = 2
+    state key: String = "present"
+    state entry: Int32 = 9
+    state arrayHit: Bool = false
+    state mapHit: Bool = false
+    onAppear {
+        arrayHit = needle in [1, 2]
+        mapHit = key in ["present": entry]
+    }
+    Text("demo")
+}
+"#;
+    let (vm, program, mut state) = run_hook(source, "MembershipDemo");
+    assert_eq!(state_value(&vm, &program, &state, 3), Value::Bool(true));
+    assert_eq!(state_value(&vm, &program, &state, 4), Value::Bool(true));
+
+    for (slot, value) in [(0, Value::I32(3)), (1, Value::String("missing".into()))] {
+        let id = program.state_schema.slots[slot].id;
+        state.set(
+            vm.state_identity(id).expect("state identity").clone(),
+            value,
+        );
+    }
+    vm.execute(
+        stable_function_id("MembershipDemo", "__portable_app_on_appear"),
+        &[],
+        &mut state,
+        &mut NoCapabilities,
+    )
+    .expect("membership reads new runtime values");
+    assert_eq!(state_value(&vm, &program, &state, 3), Value::Bool(false));
+    assert_eq!(state_value(&vm, &program, &state, 4), Value::Bool(false));
+}
+
 fn strings(values: &[&str]) -> Value {
     Value::List(
         values
@@ -1445,7 +1483,17 @@ app RemoteImages {
 }
 "#;
     assert_aot_accepts(source);
-    let program = compile_portable(source).expect("remote and placeholder images must lower");
+    let module = compile(source).expect("image source type checks");
+    let catalog = std::collections::BTreeMap::from([(
+        "x.png".into(),
+        nexa_compiler::PortableImageResource {
+            byte_length: 12,
+            sha256: [42; 32],
+        },
+    )]);
+    let program = nexa_compiler::lower_portable_with_declarations_and_resources(&module, &catalog)
+        .expect("remote and packaged placeholder images must lower")
+        .program;
     let roundtrip = decode(&program);
     VerifiedProgram::verify_with_host(roundtrip.clone(), VmLimits::default(), &NoCapabilities)
         .expect("verify remote/placeholder images");
@@ -1455,13 +1503,28 @@ app RemoteImages {
         .iter()
         .filter(|node| node.kind == nexa_program::BuiltinNodeKind::Image)
         .collect();
-    assert_eq!(images.len(), 4);
-    assert!(images[0].child_slots.is_empty());
-    assert_eq!(images[1].child_slots.len(), 1);
-    assert!(matches!(
-        images[2].arguments.first(),
+    assert_eq!(images.len(), 5);
+    let remote = images
+        .iter()
+        .find(|image| !image.child_slots.is_empty())
+        .expect("named placeholder slot");
+    assert_eq!(remote.child_slots.len(), 1);
+    assert_eq!(remote.child_slots[0].len(), 1);
+    assert!(
+        images
+            .iter()
+            .any(|image| image.id == remote.child_slots[0][0])
+    );
+    assert!(images.iter().any(|image| matches!(
+        image.arguments.first(),
         Some(nexa_program::TypedNodeValue::Binding(_))
-    ));
+    )));
+    assert_eq!(roundtrip.resources.len(), 1);
+    assert_eq!(
+        roundtrip.resources[0].id,
+        nexa_compiler::portable_image_resource_id("RemoteImages", "x.png")
+    );
+    assert_eq!(roundtrip.resources[0].sha256, [42; 32]);
 }
 
 #[test]

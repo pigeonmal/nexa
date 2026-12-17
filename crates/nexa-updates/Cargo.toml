@@ -15,6 +15,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jiff = "=0.2.46"
 libc = "=0.2.189"
+getrandom = "=0.4.3"
+futures = "0.3"
 
 [dev-dependencies]
 nexa-testkit = { path = "../nexa-testkit" }
@@ -26,6 +28,5 @@ tempfile = "3"
 rcgen = "0.13"
 rustls = { version = "0.23", features = ["ring"] }
 tokio-rustls = "0.26"
-futures = "0.3"
 aws-lc-rs = "1"
 

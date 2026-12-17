@@ -324,6 +324,33 @@ impl RecoveryLedger {
         Ok(RecoveryOutcome::CandidateStaged(candidate))
     }
 
+    /// Replaces an unactivated staged release without selecting it. The
+    /// caller owns rollout policy and must establish that replacement is
+    /// authorized; in-progress or already-active candidates are immutable.
+    pub(crate) fn advance_staged_candidate(
+        &mut self,
+        candidate: RecoveryProgram,
+    ) -> Result<RecoveryOutcome, RecoveryError> {
+        let retained = self.candidate.ok_or(RecoveryError::NoCandidate)?;
+        if retained.activation != CandidateActivation::Staged
+            || self.active_slot == RecoverySlot::Candidate
+            || self.prepared_live.is_some()
+        {
+            return Err(RecoveryError::CandidateAlreadyPresent);
+        }
+        if candidate.release_sequence <= retained.program.release_sequence {
+            return Err(RecoveryError::CandidateSequenceNotIncreasing);
+        }
+        self.candidate = None;
+        match self.stage_candidate(candidate) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                self.candidate = Some(retained);
+                Err(error)
+            }
+        }
+    }
+
     /// Prepares a safe live switch or reports why the candidate remains staged.
     /// An unsafe outcome changes no retained position or active selection.
     pub fn prepare_live(

@@ -132,6 +132,12 @@ xcrun --sdk macosx swiftc -warnings-as-errors -parse-as-library \
   runtime/ios/portable/NexaPortableContentCatalogs.swift \
   runtime/ios/bindings/tests/NexaPortableProgramDecoderHarness.swift \
   -o "$module_dir/portable-decoder-harness"
+# The Kotlin decoder gate generates these same ABI-13 bytes from this source.
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked \
+  -p nexa-compiler --example emit_portable_fixture -- \
+  crates/nexa-compiler/tests/fixtures/portable-navigation-label-abi13.nx \
+  "$module_dir/navigation-label.nxb" - 13
+export NEXA_NAVIGATION_LABEL_FIXTURE="$module_dir/navigation-label.nxb"
 decoder_fixture_args=()
 if [[ -f crates/nexa-compiler/tests/fixtures/portable-extraction-abi6.nxb ]]; then
   decoder_fixture_args+=(crates/nexa-compiler/tests/fixtures/portable-extraction-abi6.nxb)
@@ -142,6 +148,8 @@ if [[ ${#decoder_fixture_args[@]} -gt 0 ]]; then
 else
   "$module_dir/portable-decoder-harness"
 fi
+
+unset NEXA_NAVIGATION_LABEL_FIXTURE
 
 # Per-identity publication: unchanged entries keep their exact observed box,
 # changed entries update only their own box, and structure changes are the

@@ -60,6 +60,32 @@ class NexaPortableInstalledResourcesTest {
     }
 
     @Test
+    fun missingTargetRecoversVerifiedBackupEvenWithAnIncompleteBackup() {
+        val root = File(temporaryFolder.root, "nexa-resources")
+        val resource = NexaPortableResource("resource-safe", byteArrayOf(31, 32, 33))
+        val first = installed(root, 3, resource)
+        val target = first.file(resource.identifier)!!.parentFile!!
+        val sets = target.parentFile!!
+        val prefix = ".replaced-${first.artifactDigest}-"
+        assertTrue(File(sets, "${prefix}a").mkdir())
+        assertTrue(File(sets, "${prefix}b").mkdir())
+        val backups = sets.listFiles()!!.filter { it.name.startsWith(prefix) }
+        assertEquals(2, backups.size)
+        val verified = backups[1]
+        target.listFiles()!!.forEach { it.copyTo(File(verified, it.name)) }
+        val recoveryProof = ".verified-backup-was-used"
+        File(verified, recoveryProof).writeText("preserved")
+        assertTrue(target.deleteRecursively())
+
+        val repaired = installed(root, 3, resource)
+
+        assertArrayEquals(resource.bytes, repaired.open(resource.identifier)?.use { it.readBytes() })
+        assertEquals("preserved", File(target, recoveryProof).readText())
+        assertNull(repaired.file(recoveryProof))
+        assertTrue(backups[0].isDirectory)
+    }
+
+    @Test
     fun emptyFrameInstallsAnEmptySetWithoutFabricatingResourceFiles() {
         val root = File(temporaryFolder.root, "nexa-resources")
         val result = NexaPortableResourceInstaller.install(root, digest(4), emptyList())

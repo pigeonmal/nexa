@@ -183,7 +183,6 @@ private final class NexaImageLoader {
                     while let height = nextHeight {
                         try Task.checkCancellation()
                         let decoded = try await decode(data, height)
-                        await self?.storeCached(decoded, url: url, height: height)
                         nextHeight = await self?.resolve(
                             url, loadID: id, through: height, result: .success(.staticImage(decoded))
                         )
@@ -237,6 +236,9 @@ private final class NexaImageLoader {
     ) -> Int? {
         // A canceled task may finish after a replacement request has started.
         guard let load = inFlight[url], load.id == loadID, let largest = load.largestHeight else { return nil }
+        if case let .success(.staticImage(image)) = result {
+            storeCached(image, url: url, height: height)
+        }
         if largest <= height {
             inFlight.removeValue(forKey: url)
             for waiter in load.waiters.values {

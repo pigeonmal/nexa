@@ -65,6 +65,11 @@ struct NexaNativeTextInput: UIViewRepresentable {
             owner.onChange?(value)
         }
 
+        private func refreshMultilinePresentation(_ view: UITextView) {
+            (view.superview as? NexaTextInputHost)?.refreshPlaceholder()
+            view.superview?.invalidateIntrinsicContentSize()
+        }
+
         private func edit(_ input: UIView & UITextInput, previous: String, range: NSRange, replacement: String) -> Bool {
             let previousNSString = previous as NSString
             let previousLength = previousNSString.length
@@ -81,7 +86,10 @@ struct NexaNativeTextInput: UIViewRepresentable {
             guard value != proposal else { return true }
             if value == previous { return false }
             if let field = input as? UITextField { field.text = value }
-            if let view = input as? UITextView { view.text = value; view.superview?.invalidateIntrinsicContentSize() }
+            if let view = input as? UITextView {
+                view.text = value
+                refreshMultilinePresentation(view)
+            }
             let suffixLength = previous.utf16.count - range.location - range.length
             let caret = max(0, min(value.utf16.count, value.utf16.count - suffixLength))
             if let position = input.position(from: input.beginningOfDocument, offset: caret) {
@@ -117,15 +125,17 @@ struct NexaNativeTextInput: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            let host = textView.superview as? NexaTextInputHost
-            host?.refreshPlaceholder()
-            host?.invalidateIntrinsicContentSize()
-            guard !isApplyingModel && textView.markedTextRange == nil else { return }
-            let value = accepted(owner.text, textView.text)
-            if textView.text != value { textView.text = value }
-            (textView.superview as? NexaTextInputHost)?.refreshPlaceholder()
-            textView.superview?.invalidateIntrinsicContentSize()
-            publish(value)
+            var valueToPublish: String?
+            if !isApplyingModel && textView.markedTextRange == nil {
+                let proposed = textView.text ?? ""
+                let value = accepted(owner.text, proposed)
+                if proposed != value { textView.text = value }
+                valueToPublish = value
+            }
+            // Refresh placeholder and geometry for provisional input too,
+            // without publishing an unfinished text composition.
+            refreshMultilinePresentation(textView)
+            if let valueToPublish { publish(valueToPublish) }
         }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {

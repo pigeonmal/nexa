@@ -11,30 +11,54 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val NEXA_OTA_HAS_TUF_REPOSITORY = false
+private const val NEXA_OTA_MAX_BASELINE_BYTES = 64 * 1024 * 1024
+private const val NEXA_OTA_MAX_TUF_ROOT_BYTES = 1_048_576
+
+// The generated roots in this app share one private OTA store.
+private val nexaOTAStoreLifetime = Mutex()
 
 /** Internal integration-test observation point; it does not affect host policy. */
 internal object NexaOTAUpdateObserver {
     @Volatile
     var onTufStageFinished: ((NexaPortableUpdateStoreResult?) -> Unit)? = null
+
+    // Instrumentation reopens the raw native store only after UI teardown.
+    suspend fun awaitStoreRelease() {
+        nexaOTAStoreLifetime.withLock {}
+    }
 }
 
-private data class NexaOTAOpenedHost(
+private class NexaOTAOpenedHost(
     val startup: NexaPortableStartupSession,
     val store: NexaPortableUpdateStore,
-)
+) {
+    private val sessionCloseRequested = AtomicBoolean()
+
+    fun retireSession() {
+        if (sessionCloseRequested.compareAndSet(false, true)) {
+            // The composition scope may already have been canceled.
+            CoroutineScope(Dispatchers.IO).launch { startup.session.close() }
+        }
+    }
+}
 
 private class NexaLiveStaged(
     // Null selection marks the stale-state retry signal (see attemptLive).
@@ -86,24 +110,42 @@ internal fun NexaOTAAppRoot() {
     var backgroundUpdateCheckStarted by remember { mutableStateOf(false) }
 
     LaunchedEffect(context) {
-        if (openedHost != null || failure != null) return@LaunchedEffect
-        val baseline = try {
-            context.assets.open("nexa-baseline.nxb").use { it.readBytes() }
+        if (failure != null) return@LaunchedEffect
+        val baselineBuffer = try {
+            withContext(Dispatchers.IO) {
+                context.assets.open("nexa-baseline.nxb").use { stream ->
+                    readPortableBoundedBytes(stream, NEXA_OTA_MAX_BASELINE_BYTES)?.directBuffer()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             failure = "The embedded Nexa OTA baseline is missing."
             return@LaunchedEffect
         }
-        if (baseline.isEmpty() || baseline.size > 64 * 1024 * 1024) {
+        if (baselineBuffer == null) {
             failure = "The embedded Nexa OTA baseline is invalid."
             return@LaunchedEffect
         }
 
-        val baselineBuffer = ByteBuffer.allocateDirect(baseline.size).apply {
-            put(baseline)
-            flip()
+        // Preserve the OTA store location. Only the local installation
+        // seed uses the Android directory excluded from backup/transfer.
+        val protectedCohortDirectory = try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
+                context.noBackupFilesDir?.let { noBackup ->
+                    val directory = File(noBackup, "nexa-ota-cohort-v1")
+                    if (!directory.exists()) directory.mkdirs()
+                    directory.absolutePath.takeIf { directory.isDirectory }
+                }
+            } else {
+                null
+            }
+        } catch (_: SecurityException) {
+            null
         }
         val config = NexaPortableUpdateStoreConfig(
             privateDirectory = File(context.filesDir, "nexa-updates").absolutePath,
+            protectedCohortDirectory = protectedCohortDirectory,
             embeddedBaseline = baselineBuffer,
             baselineReleaseSequence = 1uL,
             // Host permits Live activation. The store only prepares a Live
@@ -113,64 +155,73 @@ internal fun NexaOTAAppRoot() {
             appId = "__NEXA_OTA_APP_ID__",
             channel = "__NEXA_OTA_CHANNEL__",
             hostId = "__NEXA_OTA_HOST_ID__",
-            vmAbi = 12u,
+            vmAbi = NEXA_PORTABLE_RUNTIME_ABI,
             renderContract = 1,
             bytecodeMajor = 1,
             bytecodeMinor = 0,
             trustedKeys = emptyList(),
             allowedCapabilities = listOf(
                 NexaPortableAllowedCapability("nexa.core.time.sleep", 1u),
+                NexaPortableAllowedCapability("component-ref.nexa-fast-list-ref.scroll-to-index", 1u),
+                NexaPortableAllowedCapability("component-ref.nexa-fast-list-ref.scroll-to-top", 1u),
+                NexaPortableAllowedCapability("component-ref.nexa-fast-list-ref.scroll-to-end", 1u),
             ),
         )
-        val opened = when (val result = NexaPortableUpdateStore.open(config)) {
-            is NexaPortableUpdateStoreOpenResult.Opened -> result.store
-            is NexaPortableUpdateStoreOpenResult.Failure -> {
-                failure = "Nexa could not open its update store (status ${result.status})."
-                return@LaunchedEffect
-            }
-            NexaPortableUpdateStoreOpenResult.InvalidBuffer -> {
-                failure = "Nexa update store configuration is invalid."
-                return@LaunchedEffect
-            }
-        }
-        when (val result = NexaPortableAppBootstrap.openSelected(
-            store = opened,
-            resourceDirectory = File(context.filesDir, "nexa-updates/resources"),
-        )) {
-            is NexaPortableStoreBootstrapResult.Ready -> {
-                openedHost = NexaOTAOpenedHost(result.startup, opened)
-            }
-            is NexaPortableStoreBootstrapResult.ProgramRejected -> {
-                opened.close()
-                failure = "Nexa rejected the ${slotName(result.slot)} portable program."
-            }
-            is NexaPortableStoreBootstrapResult.StoreFailure -> {
-                opened.close()
-                failure = "Nexa could not select an app version (${result.failure})."
-            }
-            NexaPortableStoreBootstrapResult.RuntimeUnavailable -> {
-                opened.close()
-                failure = "Nexa portable runtime is unavailable."
+        nexaOTAStoreLifetime.withLock {
+            var ownedStore: NexaPortableUpdateStore? = null
+            try {
+                val opened = when (val result = withContext(Dispatchers.IO) {
+                    NexaPortableUpdateStore.open(config).also {
+                        // Cancellation may discard the I/O result on return.
+                        if (it is NexaPortableUpdateStoreOpenResult.Opened) ownedStore = it.store
+                    }
+                }) {
+                    is NexaPortableUpdateStoreOpenResult.Opened -> result.store
+                    is NexaPortableUpdateStoreOpenResult.Failure -> {
+                        failure = "Nexa could not open its update store (status ${result.status})."
+                        return@withLock
+                    }
+                    NexaPortableUpdateStoreOpenResult.InvalidBuffer -> {
+                        failure = "Nexa update store configuration is invalid."
+                        return@withLock
+                    }
+                }
+                when (val result = NexaPortableAppBootstrap.openSelected(
+                    store = opened,
+                    resourceDirectory = File(context.filesDir, "nexa-updates/resources"),
+                )) {
+                    is NexaPortableStoreBootstrapResult.Ready -> {
+                        openedHost = NexaOTAOpenedHost(result.startup, opened)
+                        awaitCancellation()
+                    }
+                    is NexaPortableStoreBootstrapResult.ProgramRejected -> {
+                        failure = "Nexa rejected the ${slotName(result.slot)} portable program."
+                    }
+                    is NexaPortableStoreBootstrapResult.StoreFailure -> {
+                        failure = "Nexa could not select an app version (${result.failure})."
+                    }
+                    NexaPortableStoreBootstrapResult.RuntimeUnavailable -> {
+                        failure = "Nexa portable runtime is unavailable."
+                    }
+                }
+            } finally {
+                ownedStore?.let { store ->
+                    // Also handles cancellation before DisposableEffect mounts.
+                    openedHost?.takeIf { it.store === store }?.let { retiring ->
+                        openedHost = null
+                        retiring.retireSession()
+                    }
+                    // Release the native lock before the next root can open.
+                    withContext(NonCancellable + Dispatchers.IO) { store.close() }
+                }
             }
         }
     }
 
-    val currentHost by rememberUpdatedState(openedHost)
     DisposableEffect(openedHost) {
-        // Capture the handles for this effect generation. Reading the mutable
-        // state properties inside onDispose can observe the newly assigned
-        // store when the key changes and close it before startup has copied
-        // its first selection.
         val ownedHost = openedHost
-        onDispose {
-            // A Live swap replaces the startup session but reuses the same
-            // store handle; only close the store when the replacement does
-            // not own it.
-            if (ownedHost != null && currentHost?.store !== ownedHost.store) {
-                ownedHost.store.close()
-            }
-            ownedHost?.startup?.let { active -> scope.launch { active.session.close() } }
-        }
+        // Live swaps retire the replaced session, not the shared store.
+        onDispose { ownedHost?.retireSession() }
     }
 
     // Seeded Live activation for a just-staged candidate: export the
@@ -193,12 +244,17 @@ internal fun NexaOTAAppRoot() {
         driftRetriesRemaining: Int = 2,
     ) {
         if (current.selection.slot != 1) return
+        val source = current.session.captureLiveHandoffSource() ?: return
+        val sourceGeneration = source.snapshot.generation
+        val revision = source.snapshot.stateRevision
         val appId = "__NEXA_OTA_APP_ID__"
         val hostId = "__NEXA_OTA_HOST_ID__"
         // Export + import + prepare/commit on IO; all store calls are
         // @Synchronized in the bridge.
         val staged = withContext(Dispatchers.IO) {
-            val baselineBytes = context.assets.open("nexa-baseline.nxb").use { it.readBytes() }
+            val baselineBytes = context.assets.open("nexa-baseline.nxb").use { stream ->
+                readPortableBoundedBytes(stream, NEXA_OTA_MAX_BASELINE_BYTES)
+            } ?: return@withContext null
             val schemaDigest = sha256(baselineBytes)
             // Candidate program bytes (for its artifact digest).
             val candidateQuery = store.copyCandidate()
@@ -212,21 +268,18 @@ internal fun NexaOTAAppRoot() {
             val candidateDigest = sha256(candidateProgram.duplicate().let { buffer ->
                 ByteArray(buffer.remaining()).also { buffer.get(it) }
             })
-            val (entries, revision) = current.session.liveExportSnapshot()
             val input = NexaAotStateHandoffInput(
                 context = NexaAotStateHandoffContext(
                     appIdentity = appId,
                     hostId = hostId,
                     sourceReleaseSequence = current.selection.releaseSequence,
-                    sourceGeneration = current.session.generation,
+                    sourceGeneration = sourceGeneration,
                     snapshotRevision = revision,
                     sourceSchemaDigest = schemaDigest,
                     candidateArtifactDigest = candidateDigest,
                 ),
                 navigationPath = emptyList(),
-                entries = entries.map { entry ->
-                    val liveValue = current.session.bindingState.valueForIdentity(entry.identity)
-                        ?: entry.value
+                entries = source.snapshot.entries.map { entry ->
                     NexaAotStateEntry(
                         identity = NexaAotStateIdentity(
                             appIdentity = entry.identity.app.ifEmpty { appId },
@@ -236,7 +289,7 @@ internal fun NexaOTAAppRoot() {
                             stateDeclaration = entry.identity.stateId,
                         ),
                         typeFingerprint = entry.typeFingerprint,
-                        value = try { liveValue.toAotStateValue() } catch (_: IllegalStateException) { return@withContext null },
+                        value = try { entry.value.toAotStateValue() } catch (_: IllegalStateException) { return@withContext null },
                     )
                 },
             )
@@ -244,7 +297,7 @@ internal fun NexaOTAAppRoot() {
             val prepared = store.importAotHandoff(
                 handoff = handoff.directBuffer(),
                 sourceReleaseSequence = current.selection.releaseSequence,
-                sourceGeneration = current.session.generation,
+                sourceGeneration = sourceGeneration,
                 snapshotRevision = revision,
                 sourceSchemaDigest = schemaDigest.directBuffer(),
             ) as? NexaPortableUpdateStoreResult.PreparedToken ?: return@withContext null
@@ -256,13 +309,20 @@ internal fun NexaOTAAppRoot() {
                 as? NexaPortableUpdateStoreResult.SnapshotCopied ?: return@withContext null
             seedBuffer.rewind()
             seedBuffer.limit(seedCopied.requiredBytes.toInt())
-            // State may have advanced while the handoff was imported;
-            // seeding a stale snapshot would lose those edits. Signal a
-            // retry (re-export) instead of committing stale state.
-            if (current.session.liveExportSnapshot().second != revision) {
+            val reason = withContext(Dispatchers.Main.immediate) {
+                if (openedHost?.startup === current && openedHost?.store === store) {
+                    current.session.liveDeferReason()
+                } else {
+                    null
+                }
+            } ?: return@withContext null
+            // Recheck the authoritative VM revision rather than the UI
+            // projection. This is a read-only stale check, not a commit
+            // fence: no session lock is held during store or mount work.
+            if (!current.session.isCurrentLiveHandoffSource(source)) {
                 return@withContext NexaLiveStaged(null, null, null, null, revision)
             }
-            val ticket = store.prepareLive(current.session.liveDeferReason())
+            val ticket = store.prepareLive(reason)
                 as? NexaPortableUpdateStoreResult.Ticket ?: return@withContext null
             if (store.commitLive(ticket.value) !is NexaPortableUpdateStoreResult.HealthToken) {
                 return@withContext null
@@ -307,49 +367,53 @@ internal fun NexaOTAAppRoot() {
             withContext(Dispatchers.IO) { store.reportActiveFailure() }
             return
         }
-        val frameResources = (NexaPortableResourceFrame.decode(resourcesBuffer) as? NexaPortableResourceFrameResult.Decoded)?.resources
-        val descriptors = newSession.resourceDescriptors
-        val frameById = frameResources?.associateBy { it.identifier }
-        val descriptorsMatch = frameResources != null && frameById != null &&
-            frameById.size == frameResources.size &&
-            frameById.keys == descriptors.keys &&
-            descriptors.all { (identifier, descriptor) ->
-                val resource = frameById[identifier]
-                resource != null &&
-                    resource.bytes.size.toULong() == descriptor.byteLength &&
-                    java.security.MessageDigest.isEqual(sha256(resource.bytes), descriptor.sha256)
-            }
-        val catalogs = if (descriptorsMatch) {
-            withContext(Dispatchers.IO) {
+        // A decoded JNI session is still locally owned until resources
+        // finish preparing. Cancellation or an exception must close it;
+        // it has not been published to the Compose owner yet.
+        val startup = transferPortableStartupResource(release = { newSession.close() }) {
+            val frameResources = (NexaPortableResourceFrame.decode(resourcesBuffer) as? NexaPortableResourceFrameResult.Decoded)
+                ?.resources ?: return@transferPortableStartupResource null
+            val descriptors = newSession.resourceDescriptors
+            val frameById = frameResources.associateBy { it.identifier }
+            val descriptorsMatch = frameById.size == frameResources.size &&
+                frameById.keys == descriptors.keys &&
+                descriptors.all { (identifier, descriptor) ->
+                    val resource = frameById[identifier]
+                    resource != null &&
+                        resource.bytes.size.toULong() == descriptor.byteLength &&
+                        java.security.MessageDigest.isEqual(sha256(resource.bytes), descriptor.sha256)
+                }
+            if (!descriptorsMatch) return@transferPortableStartupResource null
+            val catalogs = withContext(Dispatchers.IO) {
                 validateNexaPortableContentCatalogs(
                     artifactDigest = selection.artifactDigest,
                     descriptors = descriptors,
-                    resources = frameResources.orEmpty(),
+                    resources = frameResources,
                     hostLocale = java.util.Locale.getDefault().toLanguageTag(),
                 )
-            }
-        } else {
-            null
+            } ?: return@transferPortableStartupResource null
+
+            newSession.contentCatalogs = catalogs
+            val installed = withContext(Dispatchers.IO) {
+                NexaPortableResourceInstaller.install(
+                    root = File(context.filesDir, "nexa-updates/resources"),
+                    artifactDigest = selection.artifactDigest,
+                    resources = frameResources,
+                )
+            } as? NexaPortableResourceInstallResult.Installed
+                ?: return@transferPortableStartupResource null
+            NexaPortableStartupSession(newSession, selection, installed.resources, store, catalogs)
         }
-        if (!descriptorsMatch || catalogs == null) {
-            newSession.close()
+        if (startup == null) {
+            // The owned session is already closed. Preserve the existing
+            // rejection policy; cancellation is not a rejection verdict.
             withContext(Dispatchers.IO) { store.reportActiveFailure() }
             return
         }
-        newSession.contentCatalogs = catalogs
-        val installed = withContext(Dispatchers.IO) {
-            NexaPortableResourceInstaller.install(
-                root = File(context.filesDir, "nexa-updates/resources"),
-                artifactDigest = selection.artifactDigest,
-                resources = frameResources.orEmpty(),
-            )
-        }
-        if (installed !is NexaPortableResourceInstallResult.Installed) {
-            newSession.close()
-            withContext(Dispatchers.IO) { store.reportActiveFailure() }
+        if (openedHost?.store !== store || openedHost?.startup !== current) {
+            withContext(NonCancellable) { startup.session.close() }
             return
         }
-        val startup = NexaPortableStartupSession(newSession, selection, installed.resources, store, catalogs)
         openedHost = NexaOTAOpenedHost(startup, store)
     }
 
@@ -374,9 +438,7 @@ internal fun NexaOTAAppRoot() {
                                         try {
                                             val result = withContext(Dispatchers.IO) {
                                                 val trustedRoot = context.assets.open("nexa-tuf-root.json").use { stream ->
-                                                    val bytes = stream.readBytes()
-                                                    require(bytes.isNotEmpty() && bytes.size <= 1_048_576)
-                                                    bytes
+                                                    requireNotNull(readPortableBoundedBytes(stream, NEXA_OTA_MAX_TUF_ROOT_BYTES))
                                                 }
                                                 activeStore.stageTufTarget(
                                                     trustedRoot = trustedRoot,

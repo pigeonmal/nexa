@@ -11,19 +11,21 @@ private let nexaOTAHasTufRepository = false
 @MainActor
 struct NexaOTAAppRoot: View {
     @State private var updateStore: NexaUpdateStoreClient?
-    @State private var resourceInstaller: NexaOTAResourceInstaller?
     @State private var mountedResources: NexaOTAInstalledResourceSet?
     @State private var session: NexaPortableRuntimeSession?
-    @State private var mountContinuation: CheckedContinuation<Bool, Never>?
+    private struct PendingMount {
+        let boundary: NexaOTAMountBoundary<NexaPortableRuntimeSession>
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    @State private var pendingMount: PendingMount?
     @State private var failure: String?
 
     var body: some View {
         Group {
             if let session {
                 NexaPortableRuntimeHost(session: session, onMounted: {
-                    let continuation = mountContinuation
-                    mountContinuation = nil
-                    continuation?.resume(returning: true)
+                    finishMounted(session)
                 })
                 .environment(\.nexaOTAResources, mountedResources)
                 .environment(\.nexaPortableResourceResolver, mountedResources.map {
@@ -45,6 +47,17 @@ struct NexaOTAAppRoot: View {
             }
         }
         .task { await start() }
+    }
+
+    private func finishMounted(_ rendered: NexaPortableRuntimeSession) {
+        guard let pending = pendingMount,
+              pending.boundary.matches(
+                  renderedOwner: rendered,
+                  visibleOwner: session,
+                  generation: rendered.state.mountedProgram?.generation
+              ) else { return }
+        pendingMount = nil
+        pending.continuation.resume(returning: true)
     }
 
     private func start() async {
@@ -70,7 +83,7 @@ struct NexaOTAAppRoot: View {
             appID: "__NEXA_OTA_APP_ID__",
             channel: "__NEXA_OTA_CHANNEL__",
             hostID: "__NEXA_OTA_HOST_ID__",
-            vmABI: 12,
+            vmABI: 15,
             renderContract: 1,
             bytecodeMajor: 1,
             bytecodeMinor: 0,
@@ -79,14 +92,16 @@ struct NexaOTAAppRoot: View {
             ],
             allowedCapabilities: [
                 NexaAllowedCapability(stableID: "nexa.core.time.sleep", abiVersion: 1),
+                NexaAllowedCapability(stableID: "component-ref.nexa-fast-list-ref.scroll-to-index", abiVersion: 1),
+                NexaAllowedCapability(stableID: "component-ref.nexa-fast-list-ref.scroll-to-top", abiVersion: 1),
+                NexaAllowedCapability(stableID: "component-ref.nexa-fast-list-ref.scroll-to-end", abiVersion: 1),
             ]
         )
 
         do {
-            let store = try NexaUpdateStoreClient(configuration: config)
+            let store = try NexaUpdateStoreClient(configuration: config, cohortSupportDirectory: support)
             let installer = NexaOTAResourceInstaller(privateDirectory: support)
             updateStore = store
-            resourceInstaller = installer
             // One mount publication used by NextLaunch startup and by the
             // seeded Live candidate mount below.
             let mountCandidate: NexaOTAHostBootstrap.Mount = { nextSession, selection, resources in
@@ -99,8 +114,13 @@ struct NexaOTAAppRoot: View {
                     #endif
                     return false
                 }
+                guard !Task.isCancelled, case nil = pendingMount,
+                      let generation = nextSession.state.mountedProgram?.generation else { return false }
                 return await withCheckedContinuation { continuation in
-                    mountContinuation = continuation
+                    pendingMount = PendingMount(
+                        boundary: NexaOTAMountBoundary(owner: nextSession, generation: generation),
+                        continuation: continuation
+                    )
                     mountedResources = installedResources
                     session = nextSession
                 }
@@ -120,7 +140,7 @@ struct NexaOTAAppRoot: View {
                         #endif
                     }
                 }
-                if nexaOTAHasTufRepository,
+                if !Task.isCancelled, nexaOTAHasTufRepository,
                    let trustedRoot = NSDataAsset(name: "NexaTufRoot")?.data,
                    let metadataURL = URL(string: "__NEXA_OTA_METADATA_URL__"),
                    let targetsURL = URL(string: "__NEXA_OTA_TARGETS_URL__") {
@@ -281,7 +301,7 @@ struct NexaOTAAppRoot: View {
                 #endif
             case .storeFailure, .runtimeFailure, .runtimeUnavailable, .invalidProgram, .mountFailed:
                 #if DEBUG
-                print("Nexa OTA Live activation did not complete; previous root remains mounted")
+                print("Nexa OTA Live activation did not complete")
                 #endif
             }
         } catch {

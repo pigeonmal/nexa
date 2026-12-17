@@ -684,6 +684,50 @@ app UnsupportedComputedText {
 }
 
 #[test]
+fn scoped_computed_text_keeps_distinct_stable_component_bindings() {
+    let source = r#"
+fn title(value: String) -> String {
+    return value + "!"
+}
+
+component Badge(initial: String) {
+    Text(title(initial))
+}
+
+app ComponentCapture {
+    Column {
+        Badge(initial: "left")
+        Badge(initial: "right")
+    }
+}
+"#;
+    let bindings = |program: &PortableProgram| {
+        let mut ids = Vec::new();
+        for template in &program.templates {
+            for node in &template.nodes {
+                if node.kind == BuiltinNodeKind::Text {
+                    for argument in &node.arguments {
+                        if let TypedNodeValue::Binding(id) = argument {
+                            ids.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids
+    };
+    let original = compile_portable(source).expect("component calls lower");
+    let ids = bindings(&original);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "instances must not share a captured result");
+
+    let edited = compile_portable(&source.replace("right", "changed"))
+        .expect("editing the prop value does not change call-site identity");
+    assert_eq!(ids, bindings(&edited));
+}
+
+#[test]
 fn compiles_default_button_actions_to_verified_zero_argument_vm_functions() {
     let source = r#"
 app PortableCounter {
@@ -940,6 +984,105 @@ app ConstantCountList {
     assert_eq!(
         program.types_and_constants.constants[*constant as usize],
         nexa_bytecode::Constant::I32(12)
+    );
+}
+
+#[test]
+fn portable_navigation_link_labels_preserve_tree_and_abi_compatibility() {
+    let app = |label: &str| {
+        format!(
+            "app RichNavigationLabel {{
+                state title: String = \"Details\"
+                screen Home {{ NavigationLink(destination: Details) {{ {label} }} }}
+                screen Details {{ Text(\"Destination\") }}
+                NavigationStack(root: Home)
+            }}"
+        )
+    };
+    let plain = compile_portable(&app(r#"Text("Details")"#)).expect("legacy text label lowers");
+    assert!(plain.manifest.minimum_runtime_abi < 13);
+
+    let program = compile_portable(&app(r#"Row {
+            Text(title)
+            Text("Open")
+        }"#))
+    .expect("custom label tree lowers");
+    let wire = program.encode().expect("encode navigation label tree");
+    let program = PortableProgram::decode(&wire).expect("decode navigation label tree");
+    assert_eq!(program.manifest.minimum_runtime_abi, 13);
+    let (home, link) = program
+        .templates
+        .iter()
+        .find_map(|template| {
+            template
+                .nodes
+                .iter()
+                .find(|node| node.kind == BuiltinNodeKind::NavigationLink)
+                .map(|node| (template, node))
+        })
+        .expect("link node exists in its screen template");
+    let [label_slot] = link.child_slots.as_slice() else {
+        panic!("expected one label slot");
+    };
+    let [label_id] = label_slot.as_slice() else {
+        panic!("expected one label root");
+    };
+    let label = home.nodes.iter().find(|node| node.id == *label_id);
+    let label = label.expect("label node survives round trip");
+    assert_eq!(label.kind, BuiltinNodeKind::Row);
+    assert_eq!(label.child_slots.iter().flatten().count(), 2);
+    assert!(label.child_slots.iter().flatten().any(|id| {
+        home.nodes
+            .iter()
+            .any(|node| node.id == *id && !node.bindings.is_empty())
+    }));
+
+    let styled = compile_portable(&app(r##"Text("Details", color: "#475569")"##))
+        .expect("styled text label lowers");
+    assert_eq!(styled.manifest.minimum_runtime_abi, 13);
+
+    let error = compile_portable(&app("Text(\"One\")\nText(\"Two\")"))
+        .expect_err("multiple label roots require an explicit layout");
+    assert!(
+        error
+            .to_string()
+            .contains("wrap multiple label views in a Row, Column, or Stack"),
+        "{error}"
+    );
+
+    for label in [
+        r#"Row { Button("Nested") { } }"#,
+        r#"Text("Selectable", selectable: true)"#,
+    ] {
+        let error = compile_portable(&app(label)).expect_err("interactive label fails closed");
+        assert!(
+            error
+                .to_string()
+                .contains("move controls or selectable text outside the link"),
+            "{error}"
+        );
+    }
+
+    let parameterized = |label| {
+        app(label)
+            .replace("destination: Details", "destination: Details(7)")
+            .replace("screen Details {", "screen Details(orderId: Int32) {")
+    };
+    let legacy_arguments = compile_portable(&parameterized(r#"Text("Details")"#))
+        .expect("legacy text link wire shape is unchanged");
+    assert!(legacy_arguments.manifest.minimum_runtime_abi < 13);
+    let error = compile_portable(&parameterized(
+        r#"Row {
+            Text("Open")
+            Text("details")
+        }"#,
+    ))
+    .expect_err("new rich labels must not silently drop route arguments");
+    assert!(
+        error
+            .to_string()
+            .contains("rich portable labels do not yet support destination arguments"),
+        "{error}"
     );
 }
 
@@ -1592,5 +1735,126 @@ app PortableLocalized {
     assert_eq!(
         vm.content_catalogs().theme_color("color.primary"),
         Some((0x11, 0x22, 0x33, 0xff))
+    );
+}
+
+#[test]
+fn while_loop_promotes_pure_scalar_states_and_hoists_constants() {
+    let source = r#"
+app LoopBench {
+    state runs: Int32 = 0
+    state acc: Int32 = 17
+    state i: Int32 = 0
+
+    Column {
+        Text("Runs: $runs | Acc: $acc")
+        Button("Run") {
+            acc = 17
+            i = 0
+            while i < 10000 {
+                acc = (acc * 31 + i) % 1000003
+                i += 1
+            }
+            runs += 1
+        }
+    }
+}
+"#;
+    let program = nexa_compiler::compile_portable(source).expect("lower LoopBench");
+
+    let run_fn_id = program
+        .functions
+        .iter()
+        .find(|f| !f.instructions.is_empty() && f.instructions.len() > 10)
+        .expect("button action function")
+        .id;
+    let run_fn = program
+        .functions
+        .iter()
+        .find(|f| f.id == run_fn_id)
+        .unwrap();
+    let load_count = run_fn
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, nexa_bytecode::Instruction::LoadState { .. }))
+        .count();
+    let store_count = run_fn
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, nexa_bytecode::Instruction::StoreState { .. }))
+        .count();
+    assert!(
+        load_count == 3 && store_count == 5,
+        "expected promoted state access outside loop, got {load_count} loads and {store_count} stores"
+    );
+
+    let runs_slot = program.state_schema.slots[0].id;
+    let mut state = VerifiedProgram::initial_state(&program);
+    let vm = VerifiedProgram::verify(program, VmLimits::default()).expect("verify LoopBench");
+    vm.execute(run_fn_id, &[], &mut state, &mut NoCapabilities)
+        .expect("execute 10,000-iteration loop under default VM limits");
+    let runs_id = vm.state_identity(runs_slot).unwrap();
+    assert_eq!(state.get(runs_id), Some(&Value::I32(1)));
+}
+
+#[test]
+fn fast_list_abi14_options_and_component_ref_lower_and_verify() {
+    let source = r#"
+app FastListAbi14 {
+    state items = ["A", "B", "C"]
+    let listRef = ComponentRef<FastList>()
+
+    Column {
+        Button("Jump") {
+            listRef.scrollToIndex(2, animated: true)
+        }
+        Button("Top") {
+            listRef.scrollToTop(animated: false)
+        }
+        FastList(items, ref: listRef, rowHeight: 48, gap: 8) { item, index in
+            Text(item)
+        }
+    }
+}
+"#;
+    let program = nexa_compiler::compile_portable(source).expect("lower FastListAbi14");
+    assert_eq!(
+        program.manifest.minimum_runtime_abi,
+        nexa_program::FAST_LIST_EXTENDED_RUNTIME_ABI
+    );
+    assert!(
+        program
+            .capabilities
+            .iter()
+            .any(|c| c.stable_id == "component-ref.nexa-fast-list-ref.scroll-to-index"),
+        "expected scroll-to-index capability, got {:?}",
+        program.capabilities
+    );
+    assert!(
+        program
+            .capabilities
+            .iter()
+            .any(|c| c.stable_id == "component-ref.nexa-fast-list-ref.scroll-to-top"),
+        "expected scroll-to-top capability, got {:?}",
+        program.capabilities
+    );
+    let _vm = VerifiedProgram::verify(program, VmLimits::default()).expect("verify FastListAbi14");
+
+    let plain_source = r#"
+app FastListPlain {
+    state items = ["A", "B"]
+
+    Column {
+        FastList(items) { item, index in
+            Text(item)
+        }
+    }
+}
+"#;
+    let plain = nexa_compiler::compile_portable(plain_source).expect("lower FastListPlain");
+    assert!(
+        plain.manifest.minimum_runtime_abi < nexa_program::FAST_LIST_EXTENDED_RUNTIME_ABI,
+        "plain FastList without ABI 14 options must not bump minimum_runtime_abi to {}",
+        plain.manifest.minimum_runtime_abi
     );
 }

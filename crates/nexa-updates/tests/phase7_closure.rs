@@ -710,6 +710,73 @@ fn snapshot_seed_is_visible_before_any_invoke_and_rejections_are_atomic() {
     assert_eq!(state_store.revision(), 2);
 }
 
+#[test]
+fn deferred_live_update_keeps_last_known_good_until_restart_and_health_confirmation() {
+    let fx = compile_fixture();
+    let release_b = CANDIDATE_RELEASE;
+    let release_c = release_b + 1;
+    let (directory, mut store) = staged_store(
+        &fx,
+        "phase7-deferred-from-last-known-good",
+        &fx.bundle(release_b, None, 0, StorageMigration::SameOrNewerCompatible),
+    );
+    let boot_b = store.select_for_startup().expect("B selected on restart");
+    assert_eq!(boot_b.release_sequence, release_b);
+    store
+        .confirm_healthy(boot_b.health_attempt.expect("B requires confirmation"))
+        .expect("B promoted to last-known-good");
+    let known_good = store.ledger().last_known_good().expect("B retained");
+    store
+        .stage_bundle(&fx.bundle(release_c, None, 0, StorageMigration::SameOrNewerCompatible))
+        .expect("signed live C stages while B remains healthy");
+    assert_eq!(store.ledger().active_slot(), RecoverySlot::LastKnownGood);
+    assert_eq!(store.ledger().last_known_good(), Some(known_good));
+
+    // An incompatible continuation/navigation snapshot must not produce a
+    // Live commit ticket while B is mounted. A host that skips Live entirely
+    // leaves these same ledger slots unchanged.
+    assert!(matches!(
+        store.prepare_live(Some(LiveDeferReason::IncompatibleContinuation)),
+        Ok(LiveActivationOutcome::Deferred { candidate, reason: LiveDeferReason::IncompatibleContinuation })
+            if candidate.release_sequence == release_c
+    ));
+    assert_eq!(store.ledger().active_slot(), RecoverySlot::LastKnownGood);
+    assert_eq!(store.ledger().last_known_good(), Some(known_good));
+    assert_eq!(
+        store.verified_candidate().unwrap().release_sequence,
+        release_c
+    );
+    drop(store);
+
+    let reopen = || {
+        InstallStore::open(
+            directory.path(),
+            1,
+            &fx.v1_bytes,
+            vec![fx.trusted.clone()],
+            fx.host.clone(),
+        )
+        .expect("store reopens")
+    };
+    let mut restarted = reopen();
+    let boot_c = restarted
+        .select_for_startup()
+        .expect("C available at restart");
+    assert_eq!(boot_c.release_sequence, release_c);
+    assert!(boot_c.health_attempt.is_some());
+    drop(restarted); // Simulate exit before C confirms its mount.
+    let mut recovery = reopen();
+    let recovered = recovery
+        .select_for_startup()
+        .expect("healthy B remains bootable");
+    assert_eq!(recovered.release_sequence, release_b);
+    assert!(matches!(
+        recovered.selection,
+        Some(StartupSelection::LastKnownGood(_))
+    ));
+    assert!(recovered.health_attempt.is_none());
+}
+
 /// (b) Navigation preservation against the candidate registry, with
 /// the removed-route deferral recorded by `prepare_live`.
 #[test]

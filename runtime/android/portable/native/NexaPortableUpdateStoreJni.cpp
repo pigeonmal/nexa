@@ -215,10 +215,8 @@ jint copy_artifact(JNIEnv *env,
 
 }  // namespace
 
-extern "C" JNIEXPORT jint JNICALL
-Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeOpen(
+static jint open_update_store(
     JNIEnv *env,
-    jclass,
     jobject private_directory,
     jobject embedded_baseline,
     jlong baseline_release_sequence,
@@ -238,7 +236,8 @@ Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeOpen(
     jbooleanArray trusted_key_has_revoked_at,
     jobjectArray allowed_capability_ids,
     jintArray allowed_capability_abis,
-    jobject out_store) noexcept {
+    jobject out_store,
+    jobject protected_cohort_directory) noexcept {
     if (env == nullptr || env->ExceptionCheck()) {
         clear_exception(env);
         return update_status(NEXA_UPDATE_INVALID_VALUE);
@@ -334,7 +333,19 @@ Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeOpen(
         config.allowed_capability_count = static_cast<std::uint32_t>(capabilities.size());
 
         NexaUpdateStore *store = nullptr;
-        const auto status = nexa_update_store_open_v1(&config, &store);
+        BufferView protected_cohort;
+        if (protected_cohort_directory != nullptr &&
+            (!direct_buffer(env, protected_cohort_directory, &protected_cohort) ||
+             !valid_slice(protected_cohort, kMaxConfigBytes, true) ||
+             protected_cohort.capacity > UINT32_MAX)) {
+            return update_status(NEXA_UPDATE_INVALID_VALUE);
+        }
+        const auto status = protected_cohort_directory == nullptr
+            ? nexa_update_store_open_v1(&config, &store)
+            : nexa_update_store_open_with_cohort_directory_v1(
+                &config,
+                NexaByteSlice{protected_cohort.data, static_cast<std::uint32_t>(protected_cohort.capacity)},
+                &store);
         if (status == NEXA_UPDATE_OK && store == nullptr) return update_status(NEXA_UPDATE_PANIC);
         if (status == NEXA_UPDATE_OK) {
             const auto handle = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(store));
@@ -345,6 +356,105 @@ Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeOpen(
         clear_exception(env);
         return update_status(NEXA_UPDATE_PANIC);
     }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeOpen(
+    JNIEnv *env,
+    jclass,
+    jobject private_directory,
+    jobject embedded_baseline,
+    jlong baseline_release_sequence,
+    jint activation_policy,
+    jobject app_id,
+    jobject channel,
+    jobject host_id,
+    jint vm_abi,
+    jint render_contract,
+    jint bytecode_major,
+    jint bytecode_minor,
+    jlong minimum_release_sequence,
+    jobjectArray trusted_key_ids,
+    jobjectArray trusted_key_public_keys,
+    jlongArray trusted_key_valid_from,
+    jlongArray trusted_key_revoked_at,
+    jbooleanArray trusted_key_has_revoked_at,
+    jobjectArray allowed_capability_ids,
+    jintArray allowed_capability_abis,
+    jobject out_store) noexcept {
+    return open_update_store(
+        env,
+        private_directory,
+        embedded_baseline,
+        baseline_release_sequence,
+        activation_policy,
+        app_id,
+        channel,
+        host_id,
+        vm_abi,
+        render_contract,
+        bytecode_major,
+        bytecode_minor,
+        minimum_release_sequence,
+        trusted_key_ids,
+        trusted_key_public_keys,
+        trusted_key_valid_from,
+        trusted_key_revoked_at,
+        trusted_key_has_revoked_at,
+        allowed_capability_ids,
+        allowed_capability_abis,
+        out_store,
+        nullptr);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableUpdateStoreBindings_nativeOpenWithCohortDirectory(
+    JNIEnv *env,
+    jclass,
+    jobject private_directory,
+    jobject embedded_baseline,
+    jlong baseline_release_sequence,
+    jint activation_policy,
+    jobject app_id,
+    jobject channel,
+    jobject host_id,
+    jint vm_abi,
+    jint render_contract,
+    jint bytecode_major,
+    jint bytecode_minor,
+    jlong minimum_release_sequence,
+    jobjectArray trusted_key_ids,
+    jobjectArray trusted_key_public_keys,
+    jlongArray trusted_key_valid_from,
+    jlongArray trusted_key_revoked_at,
+    jbooleanArray trusted_key_has_revoked_at,
+    jobjectArray allowed_capability_ids,
+    jintArray allowed_capability_abis,
+    jobject out_store,
+    jobject protected_cohort_directory) noexcept {
+    return open_update_store(
+        env,
+        private_directory,
+        embedded_baseline,
+        baseline_release_sequence,
+        activation_policy,
+        app_id,
+        channel,
+        host_id,
+        vm_abi,
+        render_contract,
+        bytecode_major,
+        bytecode_minor,
+        minimum_release_sequence,
+        trusted_key_ids,
+        trusted_key_public_keys,
+        trusted_key_valid_from,
+        trusted_key_revoked_at,
+        trusted_key_has_revoked_at,
+        allowed_capability_ids,
+        allowed_capability_abis,
+        out_store,
+        protected_cohort_directory);
 }
 
 extern "C" JNIEXPORT jint JNICALL

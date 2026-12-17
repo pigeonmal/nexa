@@ -168,8 +168,19 @@ internal class NexaPortableDevReceiver(
         null
     }
 
-    suspend fun confirmPendingCandidate(): NexaPortableReceiverResult =
-        operationMutex.withLock { confirmPendingLocked(expectedKind = null) }
+    /** Verify the exact presented tree under the same lock as its promotion. */
+    suspend fun confirmPresentedCandidate(
+        revision: ULong,
+        mountedSession: NexaPortableDevSession,
+        isCurrentConnection: () -> Boolean = { true },
+    ): NexaPortableReceiverResult = operationMutex.withLock {
+        if (pendingRevision != revision || presentedSession !== mountedSession || !isCurrentConnection()) {
+            return@withLock NexaPortableReceiverResult.Rejected(
+                NexaPortableReceiverRejection.NO_PENDING_CANDIDATE,
+            )
+        }
+        confirmPendingLocked(expectedKind = null)
+    }
 
     suspend fun confirmPendingBaseline(): NexaPortableReceiverResult =
         operationMutex.withLock {

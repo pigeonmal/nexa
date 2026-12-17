@@ -133,6 +133,46 @@ class NexaPortableBindingStateTest {
     }
 
     @Test
+    fun adoptedProjectionCopiesOnIncrementalPublicationWithoutMutatingSource() {
+        val entry = stateEntry(5u, NexaPortableValue.IntValue(1))
+        val unchanged = stateEntry(6u, NexaPortableValue.StringValue("stable"))
+        val source = NexaPortableBindingState()
+        val candidate = NexaPortableBindingState()
+        source.replaceAll(emptyList(), listOf(entry, unchanged))
+        candidate.replaceAll(emptyList(), listOf(entry, unchanged), adoptFrom = source)
+        val shared = requireNotNull(source.boxForIdentity(entry.identity))
+        assertSame(shared, candidate.boxForIdentity(entry.identity))
+
+        val changed = entry.copy(value = NexaPortableValue.IntValue(2))
+        val changes = requireNotNull(candidate.changes(listOf(changed, unchanged), emptyMap()))
+        Snapshot.withMutableSnapshot { candidate.publish(changes) }
+
+        assertSame(shared, source.boxForIdentity(entry.identity))
+        assertNotSame(shared, candidate.boxForIdentity(entry.identity))
+        assertEquals(entry.value, source.valueForIdentity(entry.identity))
+        assertEquals(changed.value, candidate.valueForIdentity(entry.identity))
+        assertSame(source.boxForIdentity(unchanged.identity), candidate.boxForIdentity(unchanged.identity))
+    }
+
+    @Test
+    fun retainedSourceCopiesOnFullReplacementWithoutMutatingCandidate() {
+        val entry = stateEntry(5u, NexaPortableValue.IntValue(1))
+        val source = NexaPortableBindingState()
+        val candidate = NexaPortableBindingState()
+        source.replaceAll(emptyList(), listOf(entry))
+        candidate.replaceAll(emptyList(), listOf(entry), adoptFrom = source)
+        val shared = requireNotNull(candidate.boxForIdentity(entry.identity))
+
+        val changed = entry.copy(value = NexaPortableValue.IntValue(3))
+        source.replaceAll(emptyList(), listOf(changed))
+
+        assertSame(shared, candidate.boxForIdentity(entry.identity))
+        assertNotSame(shared, source.boxForIdentity(entry.identity))
+        assertEquals(entry.value, candidate.valueForIdentity(entry.identity))
+        assertEquals(changed.value, source.valueForIdentity(entry.identity))
+    }
+
+    @Test
     fun failedMountSnapshotTransactionRollsBackPreviousValues() {
         val original = stateEntry(5u, NexaPortableValue.IntValue(1))
         val added = stateEntry(6u, NexaPortableValue.StringValue("new"))

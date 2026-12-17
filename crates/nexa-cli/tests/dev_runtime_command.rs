@@ -119,6 +119,57 @@ fn build_help_documents_the_explicit_aot_and_ota_modes() {
 }
 
 #[test]
+fn ota_build_reports_unsupported_construct_before_signing_or_writing_bundle() {
+    let root = nexa_testkit::TempDir::new("nexa-ota-unsupported-diagnostic");
+    let source = root.path().join("App.nx");
+    fs::write(
+        &source,
+        r#"app RuntimeSmoke {
+    Image(url: "https://example.com/hero.png", description: "hero")
+        .sharedElement(id: "hero")
+}
+"#,
+    )
+    .expect("write source with unsupported portable image transition");
+    let missing_key = root.path().join("not-present.seed");
+    let bundle = root.path().join("release.nxota");
+    let output = Command::new(env!("CARGO_BIN_EXE_nexa"))
+        .args(["ota", "build", "--source"])
+        .arg(&source)
+        .arg("--signing-key")
+        .arg(&missing_key)
+        .args([
+            "--key-id",
+            "local-test",
+            "--release-sequence",
+            "2",
+            "--platform",
+            "ios",
+            "--channel",
+            "development",
+            "--host-id",
+            "ios.runtime-smoke",
+            "--out",
+        ])
+        .arg(&bundle)
+        .output()
+        .expect("run ota build");
+
+    assert!(!output.status.success(), "{output:?}");
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("module.body[0]: unsupported Image options:"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("shared-element transition"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("not-present.seed"), "{diagnostic}");
+    assert!(!bundle.exists(), "unsupported source wrote a bundle");
+}
+
+#[test]
 fn dev_rejects_conflicting_once_and_compile_only_modes() {
     let root = temporary_project();
     let output = Command::new(env!("CARGO_BIN_EXE_nexa"))

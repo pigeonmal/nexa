@@ -30,7 +30,13 @@ pub(crate) fn render_on_appear(
     }
     out.push('\n');
     if asynchronous {
-        controls::render_task_body(actions, depth + 2, out, controls::TaskScopeMode::None);
+        // SwiftUI cancels the outer .task, not explicit unstructured children.
+        controls::render_task_body(
+            actions,
+            depth + 2,
+            out,
+            controls::TaskScopeMode::HandlelessOnly,
+        );
     } else {
         controls::render_actions(actions, depth + 2, out);
     }
@@ -198,9 +204,37 @@ pub(crate) fn render_scene_phase(module: &Module, depth: usize, out: &mut Source
 #[cfg(test)]
 mod tests {
     use nexa_codegen::SourceWriter;
-    use nexa_ir::{Expr, State, Type};
+    use nexa_ir::{Expr, State, TaskExecutor, Type};
 
-    use super::{render_on_disappear, render_screen_focus_state, task_handles};
+    use super::{render_on_appear, render_on_disappear, render_screen_focus_state, task_handles};
+
+    #[test]
+    fn async_appearance_tracks_explicit_unnamed_children_but_not_named_handles() {
+        let actions = [
+            nexa_ir::Action::TaskLaunch {
+                handle: None,
+                executor: TaskExecutor::Main,
+                actions: vec![nexa_ir::Action::Expression(Expr::Bool(true))],
+            },
+            nexa_ir::Action::TaskLaunch {
+                handle: None,
+                executor: TaskExecutor::Background,
+                actions: vec![nexa_ir::Action::Expression(Expr::Bool(false))],
+            },
+            nexa_ir::Action::TaskLaunch {
+                handle: Some("refreshTask".to_owned()),
+                executor: TaskExecutor::Main,
+                actions: vec![],
+            },
+        ];
+        let mut output = SourceWriter::new();
+        render_on_appear(Some(&actions), true, 1, &mut output);
+        assert!(output.contains(".task {"));
+        assert!(output.contains("nexaTaskScope.track(Task { @MainActor in"));
+        assert!(output.contains("nexaTaskScope.track(Task.detached {"));
+        assert!(output.contains("nexa_refreshTask = Task { @MainActor in"));
+        assert_eq!(output.as_str().matches("nexaTaskScope.track(").count(), 2);
+    }
 
     #[test]
     fn task_handles_cancel_when_their_view_scope_disappears() {

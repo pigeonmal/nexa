@@ -32,8 +32,8 @@ import org.junit.Test
  *    caller-owned registry) to the applied initial path `[Details]`,
  *    rejects a removed declaration as `MissingDeclaration` and a
  *    non-root first route as `RootMismatch`, and the production
- *    `NexaLiveDeferralArbitration` maps incompatibility to
- *    `INCOMPATIBLE_CONTINUATION`. The production NXAH encoder enforces
+ *    `NexaLiveDeferralArbitration` sends the navigation incompatibility
+ *    signal to the shared arbiter. The production NXAH encoder enforces
  *    the bounded route count.
  * 3. Closed-handle behaviour: `NexaPortableUpdateStore(0L)` fails every
  *    Live/import/copy transition closed with `InvalidBuffer` without
@@ -129,7 +129,7 @@ class NexaPortablePhase7ClosureTest {
         )
 
         // Removed route: unresolvable declaration, incompatible mapping,
-        // and the production arbitration defers Live activation.
+        // and the JNI adapter encodes the incompatibility observation.
         assertEquals(
             NexaLiveNavigationMappingResult.Incompatible(
                 NexaLiveNavigationIncompatibility.MissingDeclaration(REMOVED_DECLARATION),
@@ -143,21 +143,18 @@ class NexaPortablePhase7ClosureTest {
             NexaLiveNavigationMapping.map(listOf(DETAILS_DECLARATION, HOME_DECLARATION), registry, program),
         )
         assertEquals(
-            NexaPortableLiveDeferReason.INCOMPATIBLE_CONTINUATION,
-            NexaLiveDeferralArbitration.reasonFor(
+            1 shl 4,
+            NexaLiveDeferralArbitration.signalBits(
                 NexaLiveDeferralSignals(navigationIncompatible = true),
             ),
         )
         assertEquals(
-            NexaPortableLiveDeferReason.PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE,
-            NexaLiveDeferralArbitration.reasonFor(
+            1 shl 6,
+            NexaLiveDeferralArbitration.signalBits(
                 NexaLiveDeferralSignals(persistentMigrationNotRollbackSafe = true),
             ),
         )
-        assertEquals(
-            NexaPortableLiveDeferReason.SAFE,
-            NexaLiveDeferralArbitration.reasonFor(NexaLiveDeferralSignals()),
-        )
+        assertEquals(0, NexaLiveDeferralArbitration.signalBits(NexaLiveDeferralSignals()))
 
         // Production NXAH encoder: bounded navigation route count.
         val input = minimalHandoffInput()

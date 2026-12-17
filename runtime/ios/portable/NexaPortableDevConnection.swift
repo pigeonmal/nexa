@@ -98,6 +98,7 @@ final class NexaPortableDevConnection: ObservableObject {
     /// `frame_presented` so save→frame timings cover the portable path.
     private var frameFenceEnabled = false
     private var nextFrameId: UInt64 = 1
+    private var wantsConnection = false
     private var connectionTask: Task<Void, Never>?
     private var mountConfirmationContinuation: CheckedContinuation<Bool, Never>?
     private let socketFactory: (URL) -> NexaPortableDevSocket
@@ -117,14 +118,25 @@ final class NexaPortableDevConnection: ObservableObject {
     }
 
     func start() {
-        guard connectionTask == nil, fallbackReason == nil else { return }
+        wantsConnection = true
+        launchConnectionIfNeeded()
+    }
+
+    private func launchConnectionIfNeeded() {
+        guard wantsConnection, connectionTask == nil, fallbackReason == nil else { return }
         connectionTask = Task { [weak self] in
             await self?.runConnectionLoop()
             self?.connectionTask = nil
+            // A new appearance may have called start while stop was still
+            // draining the old task. Only then can another loop own the socket.
+            if Task.isCancelled {
+                self?.launchConnectionIfNeeded()
+            }
         }
     }
 
     func stop() {
+        wantsConnection = false
         connectionTask?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
@@ -137,29 +149,29 @@ final class NexaPortableDevConnection: ObservableObject {
     /// acknowledged to the server.
     @discardableResult
     func confirmMountedCandidate() async -> Bool {
-        guard receiver.confirmMountedCandidate(),
+        guard let confirmingSocket = socket,
+              receiver.confirmMountedCandidate(),
               let revision = receiver.committedRevision else { return false }
-        if let socket {
-            do {
-                try await sendAcknowledge(revision, on: socket)
-            } catch {
+        do {
+            try await sendAcknowledge(revision, on: confirmingSocket)
+        } catch {
+            if socket === confirmingSocket {
                 statusMessage = "Portable program mounted; acknowledgement will retry after reconnect."
             }
-            // Release the socket loop as soon as the acknowledge is on the
-            // wire: the frame-presented fence is diagnostic and must not
-            // delay receiving the next delta. Both messages are token-keyed
-            // by revision, so a later frame send cannot alias the next ack.
-            finishMountConfirmation(true)
-            if frameFenceEnabled {
-                do {
-                    try await sendFramePresented(revision, on: socket)
-                } catch {
-                    statusMessage = "Portable program mounted; acknowledgement will retry after reconnect."
+        }
+        // A canceled send may finish after a replacement socket is installed.
+        // Never release its waiter or send its frame fence for the old mount.
+        guard socket === confirmingSocket else { return true }
+        finishMountConfirmation(true)
+        if frameFenceEnabled {
+            do {
+                try await sendFramePresented(revision, on: confirmingSocket)
+            } catch {
+                if socket === confirmingSocket {
+                    statusMessage = "Portable program mounted; frame diagnostic could not be sent."
                 }
             }
-            return true
         }
-        finishMountConfirmation(true)
         return true
     }
 
@@ -226,7 +238,7 @@ final class NexaPortableDevConnection: ObservableObject {
                             throw NexaPortableDevConnectionError.revisionRegressed
                         }
                         statusMessage = "Mounting Nexa portable update…"
-                        guard await waitForMountConfirmation() else {
+                        guard await waitForMountConfirmation(on: connection) else {
                             _ = receiver.rollbackMountedCandidate()
                             if Task.isCancelled { throw CancellationError() }
                             try await requestFullBaseline(on: connection)
@@ -320,8 +332,9 @@ final class NexaPortableDevConnection: ObservableObject {
         try await connection.send(.string(try encode(["type": "request_full_module"])))
     }
 
-    private func waitForMountConfirmation() async -> Bool {
-        await withTaskCancellationHandler {
+    private func waitForMountConfirmation(on connection: NexaPortableDevSocket) async -> Bool {
+        nonisolated(unsafe) let waitingSocket = connection
+        return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled {
                     continuation.resume(returning: false)
@@ -331,7 +344,8 @@ final class NexaPortableDevConnection: ObservableObject {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.finishMountConfirmation(false)
+                guard let self, self.socket === waitingSocket else { return }
+                self.finishMountConfirmation(false)
             }
         }
     }

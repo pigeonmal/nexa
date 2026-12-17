@@ -1424,13 +1424,13 @@ fn route_pattern(screen: &nexa_ir::Screen) -> String {
     let mut route = navigation_route_name(screen.id);
     if screen_has_non_scalar_route_params(screen) {
         route.push_str("/{__nexaArgToken}");
-        return route;
-    }
-    for parameter in &screen.parameters {
-        route.push('/');
-        route.push('{');
-        route.push_str(&state_name(&parameter.name));
-        route.push('}');
+    } else {
+        for parameter in &screen.parameters {
+            route.push('/');
+            route.push('{');
+            route.push_str(&state_name(&parameter.name));
+            route.push('}');
+        }
     }
     if screen.return_type.is_some() {
         route.push_str("?__nexaResultId={__nexaResultId}");
@@ -1468,18 +1468,29 @@ fn route_value(module: &Module, destination: ScreenId, arguments: &[Expr]) -> St
     value
 }
 
+pub(crate) fn structured_action_route_value(
+    destination: ScreenId,
+    arguments: &[Expr],
+    render: impl Fn(&Expr) -> String,
+) -> Option<String> {
+    if arguments.is_empty() || !super::controls::is_non_scalar_route_screen(destination) {
+        return None;
+    }
+    let rendered_args = arguments.iter().map(render).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "{} + \"/\" + NexaRuntime.putRouteArg(NexaRouteArgs{}({rendered_args}))",
+        kotlin_string(&navigation_route_name(destination)),
+        destination.0
+    ))
+}
+
 pub(crate) fn action_route_value(destination: ScreenId, arguments: &[Expr]) -> String {
-    if !arguments.is_empty() && super::controls::is_non_scalar_route_screen(destination) {
-        let rendered_args = arguments
-            .iter()
-            .map(crate::generator::engine::expressions::expression)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return format!(
-            "{} + \"/\" + NexaRuntime.putRouteArg(NexaRouteArgs{}({rendered_args}))",
-            kotlin_string(&navigation_route_name(destination)),
-            destination.0
-        );
+    if let Some(value) = structured_action_route_value(
+        destination,
+        arguments,
+        crate::generator::engine::expressions::expression,
+    ) {
+        return value;
     }
     let mut value = kotlin_string(&navigation_route_name(destination));
     for argument in arguments {

@@ -4,6 +4,9 @@ import java.io.File
 import java.nio.ByteBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -71,6 +74,22 @@ internal class NexaPortableStartupSession internal constructor(
     }
 }
 
+/** Acquires no resources itself; finishes or releases ownership held across startup suspensions. */
+internal suspend fun <T : Any> transferPortableStartupResource(
+    release: suspend () -> Unit,
+    prepare: suspend () -> T?,
+): T? {
+    var transferred = false
+    return try {
+        val prepared = prepare()
+        currentCoroutineContext().ensureActive()
+        transferred = prepared != null
+        prepared
+    } finally {
+        if (!transferred) withContext(NonCancellable) { release() }
+    }
+}
+
 /** Creates the initial host runtime and transfers ownership only after load and decode succeed. */
 internal object NexaPortableAppBootstrap {
     private const val MAX_STARTUP_ATTEMPTS = 3
@@ -114,48 +133,35 @@ internal object NexaPortableAppBootstrap {
                 ?: openProgram(payload.program, runtimeFactory = runtimeFactory)
             when (result) {
                 is NexaPortableBootstrapResult.Ready -> {
-                    val frameResources = decodedResources.orEmpty()
-                    // The frame must match the program's section-7 descriptors
-                    // exactly (images and unreferenced content catalogs alike):
-                    // same identifier set, and every entry's length + SHA-256
-                    // must equal its descriptor. Content catalogs are then
-                    // parsed/validated on IO before anything is installed, so
-                    // a malformed candidate rejects without touching the
-                    // last-known-good artifact's resource set.
-                    val descriptors = result.session.resourceDescriptors
-                    val frameById = frameResources.associateBy { it.identifier }
-                    val descriptorsMatch = frameById.size == frameResources.size &&
-                        frameById.keys == descriptors.keys &&
-                        descriptors.all { (identifier, descriptor) ->
-                            val resource = frameById[identifier]
-                            resource != null &&
-                                resource.bytes.size.toULong() == descriptor.byteLength &&
-                                java.security.MessageDigest.isEqual(
-                                    java.security.MessageDigest.getInstance("SHA-256").digest(resource.bytes),
-                                    descriptor.sha256,
-                                )
-                        }
-                    val contentCatalogs = if (descriptorsMatch) {
-                        withContext(Dispatchers.IO) {
+                    val startup = transferPortableStartupResource(release = { result.session.close() }) {
+                        val frameResources = decodedResources.orEmpty()
+                        // The frame must match the program's section-7 descriptors
+                        // exactly (images and unreferenced content catalogs alike).
+                        val descriptors = result.session.resourceDescriptors
+                        val frameById = frameResources.associateBy { it.identifier }
+                        val descriptorsMatch = frameById.size == frameResources.size &&
+                            frameById.keys == descriptors.keys &&
+                            descriptors.all { (identifier, descriptor) ->
+                                val resource = frameById[identifier]
+                                resource != null &&
+                                    resource.bytes.size.toULong() == descriptor.byteLength &&
+                                    java.security.MessageDigest.isEqual(
+                                        java.security.MessageDigest.getInstance("SHA-256").digest(resource.bytes),
+                                        descriptor.sha256,
+                                    )
+                            }
+                        if (!descriptorsMatch) return@transferPortableStartupResource null
+
+                        val contentCatalogs = withContext(Dispatchers.IO) {
                             validateNexaPortableContentCatalogs(
                                 artifactDigest = selection.artifactDigest,
                                 descriptors = descriptors,
                                 resources = frameResources,
                                 hostLocale = java.util.Locale.getDefault().toLanguageTag(),
                             )
-                        }
-                    } else {
-                        null
-                    }
-                    if (!descriptorsMatch || contentCatalogs == null) {
-                        result.session.close()
-                        rejectSelected(selection, store, it, NexaPortableProgramResult.InvalidProgram)?.let {
-                            return it
-                        }
-                    } else {
-                        // Scope this artifact's parsed catalogs to its session
-                        // before install/mount; a later rejection closes the
-                        // session with them, leaving LKG catalogs intact.
+                        } ?: return@transferPortableStartupResource null
+                        // Scope catalogs and installed files to this artifact
+                        // before the session can be mounted.
                         result.session.contentCatalogs = contentCatalogs
                         val installed = withContext(Dispatchers.IO) {
                             NexaPortableResourceInstaller.install(
@@ -163,26 +169,19 @@ internal object NexaPortableAppBootstrap {
                                 artifactDigest = selection.artifactDigest,
                                 resources = frameResources,
                             )
-                        }
-                        when (installed) {
-                            is NexaPortableResourceInstallResult.Installed -> {
-                                return NexaPortableStoreBootstrapResult.Ready(
-                                    NexaPortableStartupSession(
-                                        result.session,
-                                        selection,
-                                        installed.resources,
-                                        store,
-                                        contentCatalogs,
-                                    ),
-                                )
-                            }
-                            NexaPortableResourceInstallResult.StorageFailure -> {
-                                result.session.close()
-                                rejectSelected(selection, store, it, NexaPortableProgramResult.InvalidProgram)?.let {
-                                    return it
-                                }
-                            }
-                        }
+                        } as? NexaPortableResourceInstallResult.Installed
+                            ?: return@transferPortableStartupResource null
+                        NexaPortableStartupSession(
+                            result.session,
+                            selection,
+                            installed.resources,
+                            store,
+                            contentCatalogs,
+                        )
+                    }
+                    if (startup != null) return NexaPortableStoreBootstrapResult.Ready(startup)
+                    rejectSelected(selection, store, it, NexaPortableProgramResult.InvalidProgram)?.let {
+                        return it
                     }
                 }
                 NexaPortableBootstrapResult.RuntimeUnavailable ->

@@ -186,6 +186,13 @@ fn ensure_toolchain(version: &str) -> Result<PathBuf, String> {
     Ok(binary)
 }
 
+fn toolchain_download_paths(binary: &Path, pid: u32, nonce: u64) -> (PathBuf, PathBuf) {
+    (
+        binary.with_extension(format!("download-{pid}-{nonce}")),
+        binary.with_extension(format!("sha256-{pid}-{nonce}")),
+    )
+}
+
 fn download_toolchain(version: &str, binary: &Path) -> Result<(), String> {
     let parent = binary
         .parent()
@@ -198,8 +205,11 @@ fn download_toolchain(version: &str, binary: &Path) -> Result<(), String> {
     );
     let url = release_asset_url(version, &filename);
     let checksum_url = format!("{url}.sha256");
-    let temporary = binary.with_extension(format!("download-{}", std::process::id()));
-    let checksum_path = temporary.with_extension("sha256");
+    let (temporary, checksum_path) = toolchain_download_paths(
+        binary,
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+    );
     let result = (|| {
         fetch(&url, &temporary)?;
         fetch(&checksum_url, &checksum_path)?;
@@ -451,6 +461,21 @@ mod tests {
         for version in ["", "0.3", "v0.3.0", "0.03.0", "0.3.0-beta.1", "0.3.0\n"] {
             assert!(validate_version(version).is_err(), "accepted {version:?}");
         }
+    }
+
+    #[test]
+    fn parallel_toolchain_downloads_never_share_staging_paths() {
+        let destination = std::path::Path::new("toolchains/0.3.2/x86_64-pc-windows-msvc/nexa.exe");
+        let mut staging_paths = std::collections::BTreeSet::new();
+        for (pid, nonce) in [(7, 0), (8, 0), (7, 1)] {
+            let (binary, checksum) = super::toolchain_download_paths(destination, pid, nonce);
+            for path in [binary, checksum] {
+                assert_eq!(path.parent(), destination.parent());
+                assert_ne!(path, destination);
+                assert!(staging_paths.insert(path));
+            }
+        }
+        assert_eq!(staging_paths.len(), 6);
     }
 
     #[test]

@@ -160,6 +160,53 @@ internal sealed interface NexaPortableStyleButtonShape {
  * Small/Regular/Large). Edge insets are [top, bottom, leading, trailing].
  * Hosts apply present fields in declaration order.
  */
+internal data class NexaPortableFastListOptions(
+    val itemExtent: Double? = null,
+    val gap: Double = 0.0,
+    val reverseLayout: Boolean = false,
+    val showDividers: Boolean = true,
+    val hideHorizontalScrollbar: Boolean = false,
+    val hideVerticalScrollbar: Boolean = false,
+    val pageSnap: Boolean = false,
+) {
+    companion object {
+        fun parse(raw: String): NexaPortableFastListOptions {
+            var itemExtent: Double? = null
+            var gap = 0.0
+            var reverseLayout = false
+            var showDividers = true
+            var hideHorizontalScrollbar = false
+            var hideVerticalScrollbar = false
+            var pageSnap = false
+            for (part in raw.split(';')) {
+                if (part.isEmpty()) continue
+                val idx = part.indexOf('=')
+                if (idx <= 0) continue
+                val key = part.substring(0, idx)
+                val value = part.substring(idx + 1)
+                when (key) {
+                    "itemExtent" -> value.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }?.let { itemExtent = it }
+                    "gap" -> value.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let { gap = it }
+                    "reverse" -> reverseLayout = value == "1"
+                    "dividers" -> showDividers = value == "1"
+                    "hideH" -> hideHorizontalScrollbar = value == "1"
+                    "hideV" -> hideVerticalScrollbar = value == "1"
+                    "pageSnap" -> pageSnap = value == "1"
+                }
+            }
+            return NexaPortableFastListOptions(
+                itemExtent = itemExtent,
+                gap = gap,
+                reverseLayout = reverseLayout,
+                showDividers = showDividers,
+                hideHorizontalScrollbar = hideHorizontalScrollbar,
+                hideVerticalScrollbar = hideVerticalScrollbar,
+                pageSnap = pageSnap,
+            )
+        }
+    }
+}
+
 internal data class NexaPortableStyleSpec(
     val padding: List<Double>? = null,
     val margin: List<Double>? = null,
@@ -205,6 +252,7 @@ internal data class NexaPortableStyleSpec(
     val glass: Boolean = false,
     /** ABI 8 runtime-evaluated fields applied over this static spec. */
     val dynamicFields: List<NexaPortableStyleFieldValue> = emptyList(),
+    val fastListOptions: NexaPortableFastListOptions? = null,
 )
 
 /** Count for a virtualized row template, resolved without expanding rows. */
@@ -273,6 +321,9 @@ internal sealed interface NexaPortableNode {
         val title: NexaPortableText,
         val destination: Long,
         val style: NexaPortableStyleSpec? = null,
+        // ABI 13 keeps an actual node tree for styled or non-Text labels.
+        // The text title remains the ABI <= 12 rendering path.
+        val richLabel: NexaPortableNode? = null,
     ) : NexaPortableNode
 
     data class VirtualizedCountNode(

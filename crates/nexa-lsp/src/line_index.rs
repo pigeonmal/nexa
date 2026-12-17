@@ -10,11 +10,17 @@ use crate::protocol::{Position, Range};
 use nexa_diagnostics::Span;
 
 /// Line table for one document version.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LineIndex {
     /// Byte offset at which each 0-based line starts. Always non-empty with
     /// `line_starts[0] == 0`.
     line_starts: Vec<usize>,
+}
+
+impl Default for LineIndex {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
 
 impl LineIndex {
@@ -125,6 +131,22 @@ pub fn span_to_range(span: &Span, source: &str) -> Range {
 mod tests {
     use super::LineIndex;
     use crate::protocol::Position;
+
+    #[test]
+    fn default_index_represents_one_empty_line() {
+        let index = LineIndex::default();
+        assert_eq!(index.line_count(), 1);
+        assert_eq!(
+            index.to_offset(
+                "",
+                Position {
+                    line: 0,
+                    character: 0
+                }
+            ),
+            Some(0)
+        );
+    }
 
     #[test]
     fn ascii_positions_round_trip() {

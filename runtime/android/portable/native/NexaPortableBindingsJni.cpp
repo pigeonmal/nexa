@@ -963,6 +963,145 @@ Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeInvoke(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeInvokeArgs(
+    JNIEnv *env,
+    jclass,
+    jlong runtime_handle,
+    jlong function_id,
+    jobject encoded_arguments,
+    jint argument_count,
+    jobject output_result,
+    jobject output_bytes) noexcept {
+    if (env == nullptr || env->ExceptionCheck()) {
+        clear_pending_exception(env);
+        return status(NEXA_FFI_INVALID_VALUE);
+    }
+    if (runtime_handle == 0 || function_id < 0 ||
+        static_cast<std::uint64_t>(function_id) > std::numeric_limits<std::uint32_t>::max() ||
+        argument_count < 0 || static_cast<std::size_t>(argument_count) > kMaxAsyncValueCount) {
+        return status(NEXA_FFI_INVALID_COUNT);
+    }
+    std::uint8_t *arguments = nullptr;
+    std::uint8_t *result_bytes = nullptr;
+    std::uint8_t *output = nullptr;
+    std::size_t argument_capacity = 0;
+    std::size_t result_capacity = 0;
+    std::size_t output_capacity = 0;
+    if (!direct_buffer(env, encoded_arguments, &arguments, &argument_capacity) ||
+        !direct_buffer(env, output_result, &result_bytes, &result_capacity) ||
+        result_capacity != kInvokeResultWireBytes ||
+        !direct_buffer(env, output_bytes, &output, &output_capacity) ||
+        output_capacity > std::numeric_limits<std::uint32_t>::max() ||
+        argument_capacity > kMaxAsyncPayloadBytes ||
+        (argument_capacity > 0 && arguments == nullptr)) {
+        return status(NEXA_FFI_INVALID_VALUE);
+    }
+
+    try {
+        std::vector<OwnedAsyncValue> owned_values;
+        std::vector<NexaValueV1> records;
+        if (!decode_async_values(
+                arguments,
+                argument_capacity,
+                static_cast<std::uint32_t>(argument_count),
+                &owned_values,
+                &records)) {
+            return status(NEXA_FFI_INVALID_VALUE);
+        }
+        NexaVmResult value{};
+        std::uint32_t required_length = 0;
+        const auto ffi_status = nexa_runtime_invoke_args_v1(
+            reinterpret_cast<NexaRuntime *>(static_cast<std::uintptr_t>(runtime_handle)),
+            static_cast<std::uint32_t>(function_id),
+            records.empty() ? nullptr : records.data(),
+            static_cast<std::uint32_t>(records.size()),
+            &value,
+            output,
+            static_cast<std::uint32_t>(output_capacity),
+            &required_length);
+        if (ffi_status == NEXA_FFI_OK || ffi_status == NEXA_FFI_BUFFER_TOO_SMALL) {
+            result_bytes[0] = ffi_status == NEXA_FFI_OK ? value.value_tag : kTagNull;
+            result_bytes[1] = 0;
+            result_bytes[2] = 0;
+            result_bytes[3] = 0;
+            std::uint64_t payload = 0;
+            if (ffi_status == NEXA_FFI_OK) {
+                switch (value.value_tag) {
+                    case kTagBool: payload = value.value.boolean_value; break;
+                    case kTagI32: payload = static_cast<std::uint64_t>(
+                        static_cast<std::int64_t>(value.value.i32_value)); break;
+                    case kTagI64: payload = static_cast<std::uint64_t>(value.value.i64_value); break;
+                    case kTagF32: {
+                        std::uint32_t bits = 0;
+                        std::memcpy(&bits, &value.value.f32_value, sizeof(bits));
+                        payload = bits;
+                        break;
+                    }
+                    case kTagF64: std::memcpy(&payload, &value.value.f64_value, sizeof(payload)); break;
+                    default: break;
+                }
+            }
+            write_u64_le(result_bytes + 4, payload);
+            write_u32_le(result_bytes + 12, required_length);
+        }
+        if (env->ExceptionCheck()) {
+            clear_pending_exception(env);
+            return status(NEXA_FFI_INVALID_VALUE);
+        }
+        return status(ffi_status);
+    } catch (...) {
+        clear_pending_exception(env);
+        return status(NEXA_FFI_PANIC);
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeSetSandboxRoot(
+    JNIEnv *env,
+    jclass,
+    jlong runtime_handle,
+    jobject utf8_path) noexcept {
+    if (env == nullptr || env->ExceptionCheck()) {
+        clear_pending_exception(env);
+        return status(NEXA_FFI_INVALID_VALUE);
+    }
+    std::uint8_t *bytes = nullptr;
+    std::size_t len = 0;
+    if (!direct_buffer(env, utf8_path, &bytes, &len) || len > 4096) {
+        return status(NEXA_FFI_INVALID_VALUE);
+    }
+    NexaByteSlice slice{bytes, static_cast<std::uint32_t>(len)};
+    return status(nexa_runtime_set_sandbox_root_v1(
+        reinterpret_cast<NexaRuntime *>(static_cast<std::uintptr_t>(runtime_handle)),
+        slice));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeSetEnvMetrics(
+    JNIEnv *,
+    jclass,
+    jlong runtime_handle,
+    jdouble screen_width,
+    jdouble screen_height,
+    jboolean is_dark_mode,
+    jboolean can_go_back,
+    jdouble inset_top,
+    jdouble inset_bottom,
+    jdouble inset_leading,
+    jdouble inset_trailing) noexcept {
+    return status(nexa_runtime_set_env_metrics_v1(
+        reinterpret_cast<NexaRuntime *>(static_cast<std::uintptr_t>(runtime_handle)),
+        screen_width,
+        screen_height,
+        is_dark_mode ? 1 : 0,
+        can_go_back ? 1 : 0,
+        inset_top,
+        inset_bottom,
+        inset_leading,
+        inset_trailing));
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_dev_nexa_runtime_portable_NexaPortableBindings_nativeStartAsync(
     JNIEnv *env,
     jclass,

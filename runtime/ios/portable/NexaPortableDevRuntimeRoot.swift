@@ -56,6 +56,10 @@ private struct NexaPortableDevRuntimeRootContent: View {
                     .task(id: generation) {
                         guard receiver.hasPendingLiveActivation else { return }
                         await Task.yield()
+                        guard !Task.isCancelled,
+                              receiver.presentedSession === session,
+                              session.state.mountedProgram?.generation == generation,
+                              receiver.hasPendingLiveActivation else { return }
                         _ = await connection.confirmMountedCandidate()
                     }
             } else {

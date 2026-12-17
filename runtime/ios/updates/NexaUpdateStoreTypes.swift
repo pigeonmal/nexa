@@ -218,33 +218,36 @@ public struct NexaLiveDeferralSignals: Sendable, Equatable {
     }
 }
 
-/// Deterministic mapping from host signals to a `NexaLiveDeferReason`.
-/// Precedence (first match wins): native transition in progress, then
-/// non-interruptible work (critical flow or suspended async work), then a
-/// focused text input at an unsafe transaction boundary, then structural
-/// navigation incompatibility, then state-schema incompatibility, then an
-/// unsafe persistent migration. No signal defers.
+/// Pack host observations for the shared Rust Live deferral policy. An
+/// unrecognized result fails closed; the InstallStore still checks admission.
 public enum NexaLiveDeferralArbitration {
     public static func reason(for signals: NexaLiveDeferralSignals) -> NexaLiveDeferReason {
+        var bits: UInt32 = 0
         if signals.nativeTransitionInProgress {
-            return .nativeTransition
+            bits |= UInt32(NEXA_LIVE_SIGNAL_NATIVE_TRANSITION.rawValue)
         }
-        if signals.criticalFlowDepth > 0 || signals.asyncWorkInFlight {
-            return .noninterruptibleOperation
+        if signals.criticalFlowDepth > 0 {
+            bits |= UInt32(NEXA_LIVE_SIGNAL_CRITICAL_FLOW_ACTIVE.rawValue)
+        }
+        if signals.asyncWorkInFlight {
+            bits |= UInt32(NEXA_LIVE_SIGNAL_ASYNC_WORK_IN_FLIGHT.rawValue)
         }
         if signals.textInputFocused {
-            return .unsafeBoundary
+            bits |= UInt32(NEXA_LIVE_SIGNAL_TEXT_INPUT_FOCUSED.rawValue)
         }
         if signals.navigationIncompatible {
-            return .incompatibleContinuation
+            bits |= UInt32(NEXA_LIVE_SIGNAL_NAVIGATION_INCOMPATIBLE.rawValue)
         }
         if signals.stateSchemaIncompatible {
-            return .incompatibleState
+            bits |= UInt32(NEXA_LIVE_SIGNAL_STATE_SCHEMA_INCOMPATIBLE.rawValue)
         }
         if signals.persistentMigrationNotRollbackSafe {
-            return .unsafePersistentMigration
+            bits |= UInt32(NEXA_LIVE_SIGNAL_PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE.rawValue)
         }
-        return .safe
+        var rawReason = NexaLiveDeferReason.unsafeBoundary.rawValue
+        let status = nexa_runtime_arbitrate_live_deferral_v1(bits, &rawReason)
+        guard status.rawValue == NEXA_FFI_OK.rawValue else { return .unsafeBoundary }
+        return NexaLiveDeferReason(rawValue: rawReason) ?? .unsafeBoundary
     }
 }
 
@@ -297,6 +300,16 @@ extension NexaUpdateStoreError: CustomStringConvertible {
         case .invalidResourceFrame(let error): "Invalid OTA resource frame: \(error)"
         case .updateStoreStatus(let status): "OTA store operation failed: \(status)."
         }
+    }
+}
+/// A first-render signal is meaningful only for the published candidate.
+struct NexaOTAMountBoundary<Owner: AnyObject> {
+    let owner: Owner
+    let generation: UInt64
+
+    func matches(renderedOwner: Owner, visibleOwner: Owner?, generation renderedGeneration: UInt64?) -> Bool {
+        guard let visibleOwner, let renderedGeneration else { return false }
+        return owner === renderedOwner && owner === visibleOwner && generation == renderedGeneration
     }
 }
 #endif

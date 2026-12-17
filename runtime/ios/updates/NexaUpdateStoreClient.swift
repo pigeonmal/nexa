@@ -7,18 +7,72 @@ public actor NexaUpdateStoreClient {
     private let handle: NexaUpdateStoreHandle
 
     public init(configuration: NexaUpdateStoreConfiguration) throws {
+        self.handle = try Self.openHandle(configuration: configuration, protectedCohort: nil)
+    }
+
+    init(configuration: NexaUpdateStoreConfiguration, cohortSupportDirectory support: URL) throws {
+        self.handle = try Self.openHandle(
+            configuration: configuration,
+            protectedCohort: Self.prepareProtectedCohortDirectory(in: support)
+        )
+    }
+
+    private static func openHandle(
+        configuration: NexaUpdateStoreConfiguration,
+        protectedCohort: URL?
+    ) throws -> NexaUpdateStoreHandle {
         let prepared = try PreparedConfiguration(configuration)
+        let cohortBytes = protectedCohort.map { Data($0.path.utf8) }
         var openedHandle: OpaquePointer?
         let status = prepared.withCConfiguration { cConfiguration in
             withUnsafePointer(to: cConfiguration) { configPointer in
-                nexa_update_store_open_v1(configPointer, &openedHandle)
+                guard let cohortBytes, !cohortBytes.isEmpty, cohortBytes.count <= 1_048_576,
+                      !cohortBytes.contains(where: { $0 < 0x20 || $0 == 0x7f }) else {
+                    return nexa_update_store_open_v1(configPointer, &openedHandle)
+                }
+                return cohortBytes.withUnsafeBytes { bytes in
+                    nexa_update_store_open_with_cohort_directory_v1(
+                        configPointer,
+                        NexaByteSlice(data: bytes.bindMemory(to: UInt8.self).baseAddress,
+                                      length: UInt32(cohortBytes.count)),
+                        &openedHandle
+                    )
+                }
             }
         }
         try Self.requireSuccess(status)
         guard let openedHandle else {
             throw NexaUpdateStoreError.updateStoreStatus(.panic)
         }
-        self.handle = NexaUpdateStoreHandle(pointer: openedHandle)
+        return NexaUpdateStoreHandle(pointer: openedHandle)
+    }
+
+    /// Exclude only the installation seed, not the OTA ledger or app data.
+    static func prepareProtectedCohortDirectory(in support: URL) -> URL? {
+        guard support.isFileURL, support.path.hasPrefix("/") else { return nil }
+        let manager = FileManager.default
+        let parent = support.appendingPathComponent("Nexa", isDirectory: true)
+        let sidecar = parent.appendingPathComponent("Cohort-v1", isDirectory: true)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        do {
+            try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+            let parentValues = try parent.resourceValues(forKeys: keys)
+            guard parentValues.isDirectory == true, parentValues.isSymbolicLink == false else { return nil }
+            if !manager.fileExists(atPath: sidecar.path) {
+                try manager.createDirectory(at: sidecar, withIntermediateDirectories: false)
+            }
+            let existing = try sidecar.resourceValues(forKeys: keys)
+            guard existing.isDirectory == true, existing.isSymbolicLink == false else { return nil }
+            var marked = URL(fileURLWithPath: sidecar.path, isDirectory: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try marked.setResourceValues(values)
+            let checked = URL(fileURLWithPath: sidecar.path, isDirectory: true)
+            let actual = try checked.resourceValues(forKeys: keys.union([.isExcludedFromBackupKey]))
+            guard actual.isDirectory == true, actual.isSymbolicLink == false,
+                  actual.isExcludedFromBackup == true else { return nil }
+            return checked
+        } catch { return nil }
     }
 
     @discardableResult

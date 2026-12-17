@@ -1,8 +1,10 @@
 package dev.nexa.runtime.portable
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.foundation.Image
 import androidx.compose.material3.Text
@@ -28,6 +30,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.compose.foundation.layout.padding
 import android.os.Build
@@ -48,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -187,32 +191,40 @@ internal fun NexaPortableNodeHost(
         is NexaPortableNode.ImageNode -> {
             val resources = LocalNexaPortableResources.current
             val resolvedRemoteUrl = node.remoteUrl?.let {
-                resolveText(it, bindings, rowIndex, contentCatalogs, sectionIndex)
+                resolveText(it, bindings, rowIndex, sectionIndex = sectionIndex)
             }
-            val image = produceState<Bitmap?>(null, resources, node.resourceIdentifier, resolvedRemoteUrl) {
-                value = withContext(Dispatchers.IO) {
-                    if (node.resourceIdentifier.isNotEmpty()) {
-                        resources.file(node.resourceIdentifier)?.let(::decodePortableImage)
-                    } else if (!resolvedRemoteUrl.isNullOrEmpty()) {
-                        loadPortableRemoteImage(resolvedRemoteUrl)
-                    } else {
-                        null
+            // A producer key restarts loading but does not reset its
+            // remembered value. A new source gets a fresh placeholder,
+            // not the previous row or artifact's still-loaded bitmap.
+            val image = key(resources, node.resourceIdentifier, resolvedRemoteUrl) {
+                produceState<Bitmap?>(initialValue = null) {
+                    value = withContext(Dispatchers.IO) {
+                        if (node.resourceIdentifier.isNotEmpty()) {
+                            resources.file(node.resourceIdentifier)?.let(::decodePortableImage)
+                        } else if (!resolvedRemoteUrl.isNullOrEmpty()) {
+                            loadPortableRemoteImage(resolvedRemoteUrl)
+                        } else {
+                            null
+                        }
                     }
-                }
-            }.value
-            // The style background (when present) supersedes the catalog
-            // placeholder token below; otherwise theming applies at this
-            // native-default seam: catalog `color.placeholder`, else the
-            // historical transparent placeholder.
-            val placeholderColor = contentCatalogs.themeColor("color.placeholder")
-                ?.let { androidx.compose.ui.graphics.Color(it.argb) }
-            val styledModifier = Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs), contentCatalogs)
-            val placeholderModifier = styledModifier
-                .semantics {
+                }.value
+            }
+            // The catalog color is a fallback, not a second layer over
+            // an authored background (even an explicitly transparent one).
+            val placeholderColor = if (image == null) {
+                contentCatalogs.themeColor("color.placeholder")?.let { Color(it.argb) }
+            } else {
+                null
+            }
+            val styledModifier = Modifier.applyPortableStyle(
+                node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs),
+                contentCatalogs,
+                backgroundFallback = placeholderColor,
+            )
+            if (image == null) {
+                val placeholderModifier = styledModifier.semantics {
                     contentDescription = node.accessibilityDescription
                 }
-                .then(if (placeholderColor != null) Modifier.background(placeholderColor) else Modifier)
-            if (image == null) {
                 // Missing, loading, or failed resources mount the placeholder node or an accessible empty surface.
                 if (node.placeholder != null) {
                     Box(placeholderModifier) {
@@ -260,15 +272,33 @@ internal fun NexaPortableNodeHost(
         }
         is NexaPortableNode.NavigateNode -> {
             val style = node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs)
-            NexaPortableNativePrimitives.button(
-                resolveText(node.title, bindings, rowIndex, contentCatalogs, sectionIndex),
-                modifier = Modifier.applyPortableStyle(style, contentCatalogs),
-                textStyle = style?.toPortableTextStyle(contentCatalogs),
-                containerColor = style?.tint?.resolvePortableColor(contentCatalogs),
-                shape = style.buttonShape(),
-                outlined = style?.buttonStyle == 1,
-                contentPadding = style.buttonContentPadding(),
-            ) { navigate(node.destination) }
+            val modifier = Modifier.applyPortableStyle(style, contentCatalogs)
+            val label = node.richLabel
+            if (label == null) {
+                NexaPortableNativePrimitives.button(
+                    resolveText(node.title, bindings, rowIndex, contentCatalogs, sectionIndex),
+                    modifier = modifier,
+                    textStyle = style?.toPortableTextStyle(contentCatalogs),
+                    containerColor = style?.tint?.resolvePortableColor(contentCatalogs),
+                    shape = style.buttonShape(),
+                    outlined = style?.buttonStyle == 1,
+                    contentPadding = style.buttonContentPadding(),
+                ) { navigate(node.destination) }
+            } else {
+                // Use an AOT-style clickable row. The validated label is
+                // passive, so Compose can merge its accessibility semantics
+                // into a single navigation action.
+                Box(
+                    modifier = modifier.fillMaxWidth().clickable(role = Role.Button) {
+                        navigate(node.destination)
+                    },
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    key(label.id) {
+                        NexaPortableNodeHost(label, bindings, dispatch, navigate, rowIndex, sectionIndex, rowContext)
+                    }
+                }
+            }
         }
         is NexaPortableNode.VirtualizedCountNode -> {
             Box(Modifier.applyPortableStyle(node.style.resolvedWithDynamicFields(bindings, rowIndex, sectionIndex, contentCatalogs), contentCatalogs)) {
@@ -282,6 +312,8 @@ internal fun NexaPortableNodeHost(
                     node.count, node.rowTemplate, bindings, dispatch, navigate, rowIndex,
                     rowCollectionSource = rowCollection,
                     horizontal = node.horizontal,
+                    nodeId = node.id,
+                    options = node.style?.fastListOptions ?: NexaPortableFastListOptions(),
                 )
             }
         }
@@ -316,27 +348,8 @@ internal fun NexaPortableNodeHost(
             )
         }
         is NexaPortableNode.BranchNode -> {
-            val stackChildren = (node.child as? NexaPortableNode.StackNode)?.children
-            val selected: NexaPortableNode? = when (val source = node.source) {
-                is NexaPortableValueSource.ChoiceValue -> {
-                    val selectedValue = portableValueForSource(source.selector, bindings, rowIndex, sectionIndex)
-                    val matchIndex = source.cases.indexOfFirst {
-                        portableValueForSource(it, bindings, rowIndex, sectionIndex) == selectedValue
-                    }.let { if (it < 0) source.cases.size else it }
-                    stackChildren?.getOrNull(matchIndex)
-                }
-                is NexaPortableValueSource.ConstantValue ->
-                    if (source.value is NexaPortableValue.LongValue) node.child else null
-                else -> {
-                    val visible = (portableValueForSource(source, bindings, rowIndex, sectionIndex)
-                        as? NexaPortableValue.BooleanValue)?.value == true
-                    when {
-                        stackChildren != null && stackChildren.size == 2 ->
-                            if (visible) stackChildren[0] else stackChildren[1]
-                        visible -> node.child
-                        else -> null
-                    }
-                }
+            val selected = selectPortableBranch(node) { source ->
+                portableValueForSource(source, bindings, rowIndex, sectionIndex)
             }
             if (selected != null) {
                 key(selected.id) {
@@ -347,8 +360,56 @@ internal fun NexaPortableNodeHost(
     }
 }
 
+internal fun selectPortableBranch(
+    node: NexaPortableNode.BranchNode,
+    resolve: (NexaPortableValueSource) -> NexaPortableValue?,
+): NexaPortableNode? {
+    val source = node.source
+    val stackChildren = (node.child as? NexaPortableNode.StackNode)?.children
+    if (source is NexaPortableValueSource.ChoiceValue) {
+        val selected = resolve(source.selector)
+        val matchIndex = source.cases.indexOfFirst { resolve(it) == selected }
+            .let { if (it < 0) source.cases.size else it }
+        return stackChildren?.getOrNull(matchIndex)
+    }
+    if (source is NexaPortableValueSource.ConstantValue) {
+        // Constant I64 is the lifecycle-marker encoding. A constant Bool
+        // selects a branch like a binding.
+        when (source.value) {
+            is NexaPortableValue.LongValue -> return node.child
+            is NexaPortableValue.BooleanValue -> Unit
+            else -> return null
+        }
+    }
+    val visible = (resolve(source) as? NexaPortableValue.BooleanValue)?.value == true
+    return when {
+        stackChildren != null && stackChildren.size == 2 ->
+            if (visible) stackChildren[0] else stackChildren[1]
+        visible -> node.child
+        else -> null
+    }
+}
+
 private const val NEXA_PORTABLE_MAX_IMAGE_PIXELS = 16_777_216L
 private const val NEXA_PORTABLE_MAX_IMAGE_DIMENSION = 16_384
+private const val NEXA_PORTABLE_MAX_REMOTE_IMAGE_BYTES = 16 * 1024 * 1024
+
+/** Bounds the streamed body itself; Content-Length may be unknown. */
+internal fun readPortableBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+    require(maxBytes > 0)
+    val chunk = ByteArray(minOf(DEFAULT_BUFFER_SIZE, maxBytes))
+    val output = java.io.ByteArrayOutputStream(chunk.size)
+    while (true) {
+        val remaining = maxBytes - output.size()
+        // Probe at most one byte past the cap so an exact-limit payload can
+        // succeed, but never append those excess bytes to the staging buffer.
+        val requested = if (remaining < chunk.size) remaining + 1 else chunk.size
+        val count = input.read(chunk, 0, requested)
+        if (count < 0) return if (output.size() == 0) null else output.toByteArray()
+        if (count == 0 || count > remaining) return null
+        output.write(chunk, 0, count)
+    }
+}
 
 /** Decodes only bounded raster images on IO; unsupported/corrupt formats stay empty. */
 private fun decodePortableImage(file: java.io.File): Bitmap? {
@@ -393,8 +454,10 @@ private fun loadPortableRemoteImage(
         connection.instanceFollowRedirects = true
         try {
             if (connection.responseCode !in 200..299) return null
-            val bytes = connection.inputStream.use { it.readBytes() }
-            if (bytes.isEmpty() || bytes.size > 16 * 1024 * 1024) return null
+            if (connection.contentLengthLong > NEXA_PORTABLE_MAX_REMOTE_IMAGE_BYTES.toLong()) return null
+            val bytes = connection.inputStream.use {
+                readPortableBoundedBytes(it, NEXA_PORTABLE_MAX_REMOTE_IMAGE_BYTES)
+            } ?: return null
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth !in 1..NEXA_PORTABLE_MAX_IMAGE_DIMENSION ||
@@ -411,6 +474,12 @@ private fun loadPortableRemoteImage(
         null
     }
 }
+
+internal fun portableRouteCanGoBack(
+    renderedEntryId: String,
+    currentEntryId: String?,
+    hasPreviousEntry: Boolean,
+): Boolean = renderedEntryId == currentEntryId && hasPreviousEntry
 
 /** Mounts a complete typed program using Compose Navigation's native back stack. */
 @Composable
@@ -483,12 +552,25 @@ internal fun NexaPortableAppHost(
         program.screens.forEach { screen ->
             composable(
                 route = "screen/${screen.id}",
-            ) {
-                androidx.activity.compose.BackHandler(
-                    enabled = navigation != null && navController.previousBackStackEntry != null,
-                ) {
-                    if (navController.popBackStack()) navigation?.back(NexaNavigationEvent("navigation.back", null), nativePop = true)
+            ) { entry ->
+                val currentEntry = navController.currentBackStackEntryAsState().value
+                val canGoBack = portableRouteCanGoBack(
+                    entry.id, currentEntry?.id, navController.previousBackStackEntry != null,
+                )
+                fun popThisEntry() {
+                    if (
+                        portableRouteCanGoBack(
+                            entry.id, navController.currentBackStackEntry?.id,
+                            navController.previousBackStackEntry != null,
+                        ) && navController.popBackStack()
+                    ) {
+                        navigation?.back(NexaNavigationEvent("navigation.back", null), nativePop = true)
+                    }
                 }
+                androidx.activity.compose.BackHandler(
+                    enabled = navigation != null && canGoBack,
+                    onBack = ::popThisEntry,
+                )
                 // Returning to a suspended caller remounts its composition, not its route.
                 val appeared = androidx.compose.runtime.saveable.rememberSaveable(screen.onAppear) {
                     androidx.compose.runtime.mutableStateOf(false)
@@ -594,14 +676,10 @@ internal fun NexaPortableAppHost(
                                 },
                                 navigationIcon = {
                                     androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (presentation.hidesBackButton != true &&
-                                            (backTitleText != null || navController.previousBackStackEntry != null)
-                                        ) {
-                                            androidx.compose.material3.IconButton(onClick = {
-                                                if (navController.popBackStack()) {
-                                                    navigation?.back(NexaNavigationEvent("navigation.back", null), nativePop = true)
-                                                }
-                                            }) { Text(backTitleText ?: "‹") }
+                                        if (presentation.hidesBackButton != true && canGoBack) {
+                                            androidx.compose.material3.IconButton(onClick = ::popThisEntry) {
+                                                Text(backTitleText ?: "‹")
+                                            }
                                         }
                                         presentation.leadingToolbarItems.forEach { item ->
                                             NexaPortableNodeHost(
@@ -933,12 +1011,14 @@ internal fun NexaPortableStyleSpec?.resolvedWithDynamicFields(
         return parsed
     }
     fun edge(base: Int, current: List<Double>?): List<Double>? {
-        val edges = (current ?: listOf(0.0, 0.0, 0.0, 0.0)).toMutableList()
-        var changed = current != null
+        var changed: MutableList<Double>? = null
         for (offset in 0..3) {
-            number(base + offset)?.let { edges[offset] = it; changed = true }
+            val value = number(base + offset) ?: continue
+            val edges = changed ?: (current?.toMutableList() ?: MutableList(4) { 0.0 })
+                .also { changed = it }
+            edges[offset] = value
         }
-        return if (changed) edges else null
+        return changed ?: current
     }
     // ABI 9 dynamic shadow parts (codes 61..=64) over the static
     // shadow placeholder.
@@ -957,7 +1037,8 @@ internal fun NexaPortableStyleSpec?.resolvedWithDynamicFields(
         )
         else -> null
     }
-    val resolved = copy(
+    val dynamicTint = color(41)
+    return copy(
         shadow = resolvedShadow,
         width = number(1) ?: width,
         height = number(2) ?: height,
@@ -975,7 +1056,7 @@ internal fun NexaPortableStyleSpec?.resolvedWithDynamicFields(
         lineHeight = number(14) ?: lineHeight,
         letterSpacing = number(15) ?: letterSpacing,
         textColor = color(16) ?: textColor,
-        tint = color(41) ?: tint,
+        tint = dynamicTint ?: tint,
         zIndex = number(18)?.toInt() ?: zIndex,
         lineLimit = number(19)?.toInt() ?: lineLimit,
         scale = number(20) ?: scale,
@@ -994,9 +1075,9 @@ internal fun NexaPortableStyleSpec?.resolvedWithDynamicFields(
         strikethrough = dynamicFields.firstOrNull { it.field == 35 }
             ?.let { portableValueForSource(it.source, bindings, rowIndex, sectionIndex) as? NexaPortableValue.BooleanValue }
             ?.value ?: strikethrough,
-        glass = glass || color(41) != null,
+        glass = glass || dynamicTint != null,
+        dynamicFields = emptyList(),
     )
-    return resolved.copy(dynamicFields = emptyList())
 }
 
 internal fun NexaPortableStyleSpec?.gapValue(
@@ -1170,12 +1251,23 @@ private fun String.portableFontFamily(): FontFamily {
     }
 }
 
+internal fun portableSurfaceCornerShape(topRadius: Double?, bottomRadius: Double?): Shape {
+    if (topRadius == null && bottomRadius == null) return RectangleShape
+    fun radius(value: Double) = value.toFloat().takeIf { it.isFinite() && it >= 0f }?.dp ?: 0.dp
+    val top = radius(topRadius ?: 0.0)
+    val bottom = bottomRadius?.let(::radius) ?: top
+    return RoundedCornerShape(
+        topStart = top, topEnd = top, bottomEnd = bottom, bottomStart = bottom,
+    )
+}
+
 @Composable
 internal fun Modifier.applyPortableStyle(
     style: NexaPortableStyleSpec?,
     contentCatalogs: NexaPortableContentCatalogSet,
+    backgroundFallback: Color? = null,
 ): Modifier {
-    if (style == null) return this
+    if (style == null) return backgroundFallback?.let { background(it) } ?: this
     var modifier = this
     // Margin (outer) then padding, in [top, bottom, leading, trailing].
     style.margin?.let { edge ->
@@ -1201,13 +1293,9 @@ internal fun Modifier.applyPortableStyle(
     style.maxWidth?.let { modifier = modifier.widthIn(max = it.toFloat().dp) }
     style.minHeight?.let { modifier = modifier.heightIn(min = it.toFloat().dp) }
     style.maxHeight?.let { modifier = modifier.heightIn(max = it.toFloat().dp) }
-    style.background?.resolvePortableColor(contentCatalogs)?.let {
-        modifier = modifier.background(it)
-    }
-    val cornerShape: Shape = if (style.cornerRadius != null) {
-        RoundedCornerShape(style.cornerRadius.toFloat().dp)
-    } else {
-        RoundedCornerShape(0.dp)
+    val cornerShape = portableSurfaceCornerShape(style.cornerRadius, style.cornerRadiusBottom)
+    (style.background?.resolvePortableColor(contentCatalogs) ?: backgroundFallback)?.let {
+        modifier = modifier.background(it, cornerShape)
     }
     if (style.borderWidth != null || style.borderColor != null) {
         val borderColor = style.borderColor?.resolvePortableColor(contentCatalogs) ?: Color.Unspecified

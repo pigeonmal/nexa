@@ -48,6 +48,8 @@ enum NexaPortableRowDispatchHarness {
             result += allNodes(rowTemplate)
         case let .image(_, _, _, _, _, _, _, placeholder):
             if let placeholder { result += allNodes(placeholder) }
+        case let .navigateLabel(_, label, _):
+            result += allNodes(label)
         case .text, .button, .navigate:
             break
         }
@@ -327,6 +329,9 @@ struct NexaPortableRowDispatchMain {
             fputs("usage: NexaPortableRowDispatchHarness <program.nxb>\n", stderr)
             exit(EXIT_FAILURE)
         }
+        let row = NexaPortableSectionRowID(section: 1, row: 23)
+        precondition(row == NexaPortableSectionRowID(section: 1, row: 23))
+        precondition(Set([row, NexaPortableSectionRowID(section: 12, row: 3)]).count == 2)
         do {
             try await NexaPortableRowDispatchHarness.run(programPath: CommandLine.arguments[1])
             try await NexaPortableRowDispatchHarness.returns(CommandLine.arguments[2])

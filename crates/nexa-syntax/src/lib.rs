@@ -25,13 +25,13 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
 pub use format::{format_source, format_source_with_options};
 
 pub fn parse(source: &str) -> Result<ast::App, CompileError> {
-    parser::parse(lexer::lex(source)?)
+    parser::parse(source, lexer::lex(source)?)
 }
 
 pub fn parse_program(source: &str) -> Result<ast::Program, CompileError> {
-    parser::parse_program(lexer::lex(source)?)
+    parser::parse_program(source, lexer::lex(source)?)
 }
 
 pub fn parse_config(source: &str) -> Result<ast::Config, CompileError> {
-    parser::parse_config(lexer::lex(source)?)
+    parser::parse_config(source, lexer::lex(source)?)
 }

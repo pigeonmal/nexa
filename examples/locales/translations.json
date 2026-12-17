@@ -2,42 +2,24 @@
   "format": 1,
   "sourceLanguage": "en",
   "strings": {
-    "Reader font size: {fontSize}": {
-      "source": "Reader font size: {fontSize}",
-      "arguments": [
-        "fontSize"
-      ],
-      "argument_types": [
-        "Float64"
-      ],
+    "Jump to 100": {
+      "source": "Jump to 100",
       "translations": {}
     },
-    "Recent books saved: {count}": {
-      "source": "Recent books saved: {count}",
-      "arguments": [
-        "count"
-      ],
-      "argument_types": [
-        "Int32"
-      ],
+    "Jump to 1000": {
+      "source": "Jump to 1000",
       "translations": {}
     },
-    "Reset weekly goal": {
-      "source": "Reset weekly goal",
+    "Jump to Top": {
+      "source": "Jump to Top",
       "translations": {}
     },
-    "Save reader preferences": {
-      "source": "Save reader preferences",
+    "Nexa FastList Virtualization (50,000 Rows)": {
+      "source": "Nexa FastList Virtualization (50,000 Rows)",
       "translations": {}
     },
-    "Weekly reading goal: {weeklyGoal}": {
-      "source": "Weekly reading goal: {weeklyGoal}",
-      "arguments": [
-        "weeklyGoal"
-      ],
-      "argument_types": [
-        "Int64"
-      ],
+    "Virtualized Row Item": {
+      "source": "Virtualized Row Item",
       "translations": {}
     }
   }

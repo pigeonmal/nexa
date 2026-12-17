@@ -75,9 +75,16 @@ internal object NexaPortableResourceInstaller {
             val artifactKey = artifactDigest.toHex()
             val target = File(sets, artifactKey)
             if (!target.exists()) {
-                sets.listFiles()
-                    ?.firstOrNull { it.isDirectory && it.name.startsWith(".replaced-$artifactKey-") }
-                    ?.renameTo(target)
+                // Do not let an incomplete backup shadow a verified set.
+                for (previous in sets.listFiles().orEmpty()) {
+                    if (!previous.name.startsWith(".replaced-$artifactKey-")) continue
+                    val complete = try {
+                        isComplete(previous, artifactKey, resources)
+                    } catch (_: IOException) {
+                        false
+                    }
+                    if (complete && previous.renameTo(target)) break
+                }
             }
             if (isComplete(target, artifactKey, resources)) {
                 return NexaPortableResourceInstallResult.Installed(resourceSet(target, artifactKey, resources))

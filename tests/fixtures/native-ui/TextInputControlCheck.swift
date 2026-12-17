@@ -66,6 +66,19 @@ struct TextInputControlCheck {
         check(middle.value == "abcd" && middleHost.textField?.text == "abcd")
         check(middle.changes.isEmpty)
 
+        let pasted = InputCheckModel()
+        let (_, pasteCoordinator, pasteHost) = make(pasted, multiline: true, length: 3)
+        guard let pasteView = pasteHost.textView,
+              let label = pasteView.subviews.compactMap({ $0 as? UILabel }).first(where: { $0.text == "Message" }) else {
+            preconditionFailure("fixture multiline placeholder is missing")
+        }
+        check(!label.isHidden && !label.isAccessibilityElement)
+        insert(pasteHost, pasteCoordinator, "abcdef")
+        check(pasted.value == "abc" && pasteView.text == "abc" && pasted.changes == ["abc"])
+        check(label.isHidden, "clipped paste is applied by the delegate and must hide the placeholder immediately")
+        insert(pasteHost, pasteCoordinator, "", range: NSRange(location: 0, length: 3))
+        check(pasted.value.isEmpty && !label.isHidden && pasted.changes == ["abc", ""])
+
         let multiline = InputCheckModel()
         let (multiOwner, multiCoordinator, multiHost) = make(multiline, multiline: true, minimum: 3, maximum: 5)
         let emptyHeight = multiHost.measuredSize(width: 240).height

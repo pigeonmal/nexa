@@ -82,10 +82,19 @@ internal object NexaPortableBuiltInCapabilities {
     }
 }
 
-/** Host executor for the one async capability currently admitted by the VM. */
+/** Host executor for the built-in async capabilities admitted by the VM. */
 internal object NexaPortableAsyncEffectExecutor {
     const val HOST_ERROR_UNSUPPORTED: UInt = 1u
     const val HOST_ERROR_INVALID_ARGUMENT: UInt = 2u
+
+    fun stableCapabilityId32(stableId: String): UInt {
+        var value = -0x340d631b7bdddcdbL // 0xcbf29ce484222325u
+        val prime = 0x100000001b3L
+        for (b in stableId.encodeToByteArray()) {
+            value = (value xor (b.toLong() and 0xffL)) * prime
+        }
+        return value.toUInt()
+    }
 
     /** Returns null on success, otherwise a stable nonzero VM host error code. */
     suspend fun execute(
@@ -104,6 +113,181 @@ internal object NexaPortableAsyncEffectExecutor {
         if (milliseconds < 0L) return HOST_ERROR_INVALID_ARGUMENT
         sleep(milliseconds)
         return null
+    }
+
+    suspend fun executeExtended(
+        effect: NexaPortableAsyncEffect,
+        secureStorage: MutableMap<String, String>,
+    ): NexaGenericCompletion {
+        val capId = effect.capabilityId
+        val args = effect.arguments
+        return when (capId) {
+            stableCapabilityId32("nexa.core.file.read-text") -> {
+                val path = (args.firstOrNull() as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid path")
+                try {
+                    NexaGenericCompletion.Value(NexaPortableTLV.utf8(java.io.File(path).readText(Charsets.UTF_8)))
+                } catch (e: Exception) {
+                    NexaGenericCompletion.Failure(e.message ?: "file read failed")
+                }
+            }
+            stableCapabilityId32("nexa.core.file.read-bytes") -> {
+                val path = (args.firstOrNull() as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid path")
+                try {
+                    NexaGenericCompletion.Value(NexaPortableTLV.bytes(java.io.File(path).readBytes()))
+                } catch (e: Exception) {
+                    NexaGenericCompletion.Failure(e.message ?: "file read failed")
+                }
+            }
+            stableCapabilityId32("nexa.core.file.write-text") -> {
+                val path = (args.getOrNull(0) as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid path")
+                val contents = (args.getOrNull(1) as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid contents")
+                try {
+                    val file = java.io.File(path)
+                    file.parentFile?.mkdirs()
+                    file.writeText(contents, Charsets.UTF_8)
+                    NexaGenericCompletion.Value(NexaPortableTLV.bool(true))
+                } catch (e: Exception) {
+                    NexaGenericCompletion.Failure(e.message ?: "file write failed")
+                }
+            }
+            stableCapabilityId32("nexa.core.file.write-bytes") -> {
+                val path = (args.getOrNull(0) as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid path")
+                val contents = (args.getOrNull(1) as? NexaPortableValue.BytesValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid bytes")
+                try {
+                    val file = java.io.File(path)
+                    file.parentFile?.mkdirs()
+                    file.writeBytes(contents)
+                    NexaGenericCompletion.Value(NexaPortableTLV.bool(true))
+                } catch (e: Exception) {
+                    NexaGenericCompletion.Failure(e.message ?: "file write failed")
+                }
+            }
+            stableCapabilityId32("nexa.core.file.delete") -> {
+                val path = (args.firstOrNull() as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid path")
+                try {
+                    val file = java.io.File(path)
+                    val deleted = if (file.exists()) file.delete() else false
+                    NexaGenericCompletion.Value(NexaPortableTLV.bool(deleted))
+                } catch (e: Exception) {
+                    NexaGenericCompletion.Failure(e.message ?: "file delete failed")
+                }
+            }
+            stableCapabilityId32("nexa.core.permissions.status"),
+            stableCapabilityId32("nexa.core.permissions.request") -> {
+                val typeId = (args.getOrNull(1) as? NexaPortableValue.LongValue)?.value?.toUInt()
+                    ?: return NexaGenericCompletion.Failure("invalid permissions type ID")
+                NexaGenericCompletion.Value(NexaPortableTLV.enumValue(typeId, 0u))
+            }
+            stableCapabilityId32("nexa.core.secure-storage.get") -> {
+                val key = (args.getOrNull(0) as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid key")
+                val scope = (args.getOrNull(1) as? NexaPortableValue.StringValue)?.value ?: ""
+                val stored = secureStorage["$scope::$key"]
+                NexaGenericCompletion.Value(NexaPortableTLV.optional(stored?.let { NexaPortableTLV.utf8(it) }))
+            }
+            stableCapabilityId32("nexa.core.secure-storage.set") -> {
+                val key = (args.getOrNull(0) as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid key")
+                val value = (args.getOrNull(1) as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid value")
+                val scope = (args.getOrNull(2) as? NexaPortableValue.StringValue)?.value ?: ""
+                secureStorage["$scope::$key"] = value
+                NexaGenericCompletion.Void
+            }
+            stableCapabilityId32("nexa.core.secure-storage.delete") -> {
+                val key = (args.getOrNull(0) as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid key")
+                val scope = (args.getOrNull(1) as? NexaPortableValue.StringValue)?.value ?: ""
+                secureStorage.remove("$scope::$key")
+                NexaGenericCompletion.Void
+            }
+            stableCapabilityId32("nexa.core.secure-storage.clear") -> {
+                val scope = (args.getOrNull(0) as? NexaPortableValue.StringValue)?.value
+                if (!scope.isNullOrEmpty()) {
+                    val prefix = "$scope::"
+                    secureStorage.keys.filter { it.startsWith(prefix) }.forEach { secureStorage.remove(it) }
+                } else {
+                    secureStorage.clear()
+                }
+                NexaGenericCompletion.Void
+            }
+            stableCapabilityId32("nexa.core.app-icon.set") -> NexaGenericCompletion.Void
+            stableCapabilityId32("nexa.core.network.fetch") -> performNetworkFetch(args, destination = null)
+            stableCapabilityId32("nexa.core.network.download") -> {
+                val dest = (args.firstOrNull() as? NexaPortableValue.StringValue)?.value
+                    ?: return NexaGenericCompletion.Failure("invalid download path")
+                performNetworkFetch(args.drop(1), destination = dest)
+            }
+            else -> NexaGenericCompletion.Failure("unsupported capability $capId")
+        }
+    }
+
+    private fun performNetworkFetch(args: List<NexaPortableValue>, destination: String?): NexaGenericCompletion {
+        if (args.size < 11) return NexaGenericCompletion.Failure("invalid network arguments")
+        val urlString = (args[0] as? NexaPortableValue.StringValue)?.value
+            ?: return NexaGenericCompletion.Failure("invalid URL")
+        val method = (args[1] as? NexaPortableValue.StringValue)?.value?.ifEmpty { "GET" } ?: "GET"
+        val netTypeId = (args[args.size - 2] as? NexaPortableValue.LongValue)?.value?.toUInt()
+            ?: return NexaGenericCompletion.Failure("missing NetworkResponse type ID")
+        val pairTypeId = (args[args.size - 1] as? NexaPortableValue.LongValue)?.value?.toUInt()
+            ?: return NexaGenericCompletion.Failure("missing pair type ID")
+        return try {
+            val conn = java.net.URL(urlString).openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = method
+            val timeoutMs = when (val t = args[3]) {
+                is NexaPortableValue.IntValue -> t.value
+                is NexaPortableValue.LongValue -> t.value.toInt()
+                is NexaPortableValue.DoubleValue -> t.value.toInt()
+                else -> 0
+            }
+            if (timeoutMs > 0) {
+                conn.connectTimeout = timeoutMs
+                conn.readTimeout = timeoutMs
+            }
+            val headersList = args[2] as? NexaPortableValue.ListValue
+            if (headersList != null) {
+                for (item in headersList.items) {
+                    val rec = item as? NexaPortableValue.RecordValue ?: continue
+                    val k = (rec.fields.getOrNull(0) as? NexaPortableValue.StringValue)?.value ?: continue
+                    val v = (rec.fields.getOrNull(1) as? NexaPortableValue.StringValue)?.value ?: ""
+                    conn.setRequestProperty(k, v)
+                }
+            }
+            val bodyStr = (args[8] as? NexaPortableValue.StringValue)?.value
+            if (!bodyStr.isNullOrEmpty()) {
+                conn.doOutput = true
+                conn.outputStream.use { it.write(bodyStr.encodeToByteArray()) }
+            }
+            val statusCode = conn.responseCode
+            val stream = if (statusCode in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val data = stream?.use { it.readBytes() } ?: ByteArray(0)
+            val headers = mutableListOf<Pair<String, String>>()
+            conn.headerFields?.forEach { (k, values) ->
+                if (k != null && values.isNotEmpty()) {
+                    headers.add(k to values.joinToString(", "))
+                }
+            }
+            val responseBody = if (destination != null) {
+                val file = java.io.File(destination)
+                file.parentFile?.mkdirs()
+                file.writeBytes(data)
+                destination
+            } else {
+                data.decodeToString()
+            }
+            NexaGenericCompletion.Value(
+                NexaPortableTLV.networkResponse(netTypeId, pairTypeId, statusCode, responseBody, headers)
+            )
+        } catch (e: Exception) {
+            NexaGenericCompletion.Failure(e.message ?: "network request failed")
+        }
     }
 }
 
@@ -511,6 +695,62 @@ internal data class NexaPortableTLV(val tag: Int, val bytes: ByteArray) {
             if (prefix == 7) out.putInt(value.bytes.size)
             return NexaPortableTLV(8, out.put(value.bytes).array())
         }
+
+        fun bool(value: Boolean): NexaPortableTLV = NexaPortableTLV(1, byteArrayOf(if (value) 1 else 0))
+
+        fun i32(value: Int): NexaPortableTLV =
+            NexaPortableTLV(2, ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array())
+
+        fun utf8(value: String): NexaPortableTLV = NexaPortableTLV(6, value.encodeToByteArray())
+
+        fun bytes(value: ByteArray): NexaPortableTLV = NexaPortableTLV(7, value)
+
+        private fun appendInner(tlv: NexaPortableTLV, out: java.io.ByteArrayOutputStream) {
+            if (tlv.tag != 8) out.write(tlv.tag)
+            if (tlv.tag == 6 || tlv.tag == 7) {
+                val len = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(tlv.bytes.size).array()
+                out.write(len)
+            }
+            out.write(tlv.bytes)
+        }
+
+        private fun putUInt32(value: UInt, out: java.io.ByteArrayOutputStream) {
+            out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value.toInt()).array())
+        }
+
+        fun enumValue(typeId: UInt, variant: UInt): NexaPortableTLV {
+            val out = java.io.ByteArrayOutputStream()
+            out.write(9)
+            putUInt32(typeId, out)
+            putUInt32(variant, out)
+            out.write(0)
+            return NexaPortableTLV(8, out.toByteArray())
+        }
+
+        fun networkResponse(
+            typeId: UInt,
+            pairTypeId: UInt,
+            statusCode: Int,
+            body: String,
+            headers: List<Pair<String, String>>,
+        ): NexaPortableTLV {
+            val out = java.io.ByteArrayOutputStream()
+            out.write(8)
+            putUInt32(typeId, out)
+            putUInt32(3u, out)
+            appendInner(i32(statusCode), out)
+            appendInner(utf8(body), out)
+            out.write(10)
+            putUInt32(headers.size.toUInt(), out)
+            for ((k, v) in headers) {
+                out.write(8)
+                putUInt32(pairTypeId, out)
+                putUInt32(2u, out)
+                appendInner(utf8(k), out)
+                appendInner(utf8(v), out)
+            }
+            return NexaPortableTLV(8, out.toByteArray())
+        }
     }
 }
 
@@ -533,9 +773,13 @@ internal data class NexaNavigationEvent(val stableId: String, val result: NexaPo
             val size = data.int
             require(count in 1..128 && size in 0..1_048_576 && data.int == 0 && data.remaining() == count + size)
             val name = ByteArray(count).also { data.get(it) }.decodeToString(throwOnInvalidSequence = true)
-            if (name == "navigation.back" && tag == 0 && size == 0) return NexaNavigationEvent(name, null)
-            val prefix = "navigation.back-with-result."
-            require(name.startsWith(prefix) && name.length > prefix.length)
+            if ((name == "navigation.back" || name.startsWith("nexa.core.")) && tag == 0 && size == 0) {
+                return NexaNavigationEvent(name, null)
+            }
+            val isNavResult = name.startsWith("navigation.back-with-result.") && name.length > "navigation.back-with-result.".length
+            val isFastListCmd = name.startsWith("component-ref.nexa-fast-list-ref.") && name.length > "component-ref.nexa-fast-list-ref.".length
+            val isCoreEvent = name.startsWith("nexa.core.") && name.length > "nexa.core.".length
+            require(isNavResult || isFastListCmd || isCoreEvent)
             val payload = ByteArray(size).also { data.get(it) }
             NexaVmStateSnapshotCodec.decodeValue(tag, payload)
             return NexaNavigationEvent(name, NexaPortableTLV(tag, payload))

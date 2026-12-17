@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod bounded_file;
 mod install_store;
 mod recovery;
 
@@ -30,6 +31,8 @@ pub const NXB_MAJOR: u16 = nexa_program::FORMAT_MAJOR;
 pub const NXB_MINOR: u16 = nexa_program::FORMAT_MINOR;
 pub const NXB_HEADER_SIZE: usize = nexa_program::HEADER_SIZE;
 pub const NXB_SECTION_ENTRY_SIZE: usize = nexa_program::SECTION_TABLE_ENTRY_SIZE;
+/// Maximum byte size of a pinned trusted TUF root.
+pub const MAX_TUF_ROOT_BYTES: usize = 1024 * 1024;
 pub const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SECTION_COUNT: usize = 64;
 pub const MAX_BUNDLE_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
@@ -137,6 +140,9 @@ pub async fn verify_tuf_bundle_target_with_transport<T>(
 where
     T: tough::Transport + Send + Sync + 'static,
 {
+    if trusted_root_json.len() > MAX_TUF_ROOT_BYTES {
+        return Err(UpdateError::Limit("TUF trusted root bytes"));
+    }
     for url in [&metadata_base_url, &targets_base_url] {
         if !matches!(url.scheme(), "https" | "file") {
             return Err(UpdateError::Invalid(
@@ -163,8 +169,8 @@ where
         }
         Err(error) => return Err(UpdateError::Tuf(error.to_string())),
     };
-    validate_tuf_target_size(signed_target.length)?;
-    use tough::IntoVec;
+    let target_limit = signed_target.length;
+    validate_tuf_target_size(target_limit)?;
     let target = repository
         .read_target(&target_name)
         .await
@@ -172,11 +178,39 @@ where
         .ok_or(UpdateError::Invalid(
             "TUF repository does not contain bundle target",
         ))?;
-    let bytes = target
-        .into_vec()
-        .await
-        .map_err(|error| UpdateError::Tuf(error.to_string()))?;
-    validate_tuf_target_size(bytes.len() as u64)?;
+    collect_tuf_target(target, target_limit).await
+}
+
+async fn collect_tuf_target<S, B, E>(stream: S, target_limit: u64) -> Result<Vec<u8>, UpdateError>
+where
+    S: futures::Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: fmt::Display,
+{
+    use futures::StreamExt;
+    validate_tuf_target_size(target_limit)?;
+    let limit =
+        usize::try_from(target_limit).map_err(|_| UpdateError::Limit("TUF bundle target bytes"))?;
+    let mut bytes = Vec::<u8>::new();
+    let mut stream = std::pin::pin!(stream);
+    // Keep consuming through EOF: tough reports digest errors at the end,
+    // including after body length already reaches the authenticated maximum.
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| UpdateError::Tuf(error.to_string()))?;
+        let chunk = chunk.as_ref();
+        let wanted = bytes
+            .len()
+            .checked_add(chunk.len())
+            .filter(|wanted| *wanted <= limit)
+            .ok_or(UpdateError::Limit("TUF bundle target bytes"))?;
+        if wanted > bytes.capacity() {
+            let allocation = wanted.max(bytes.capacity().saturating_mul(2)).min(limit);
+            bytes
+                .try_reserve_exact(allocation - bytes.len())
+                .map_err(|_| UpdateError::Limit("TUF bundle target allocation"))?;
+        }
+        bytes.extend_from_slice(chunk);
+    }
     Ok(bytes)
 }
 
@@ -199,12 +233,57 @@ pub async fn publish_tuf_bundle(
     timestamp_key: impl AsRef<std::path::Path>,
     expires_at: &str,
 ) -> Result<(), UpdateError> {
+    let path = bundle_path.as_ref();
+    let target_name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or(UpdateError::Invalid("TUF bundle needs a UTF-8 file name"))?;
+    let bytes = bounded_file::read_regular_file(
+        path,
+        MAX_BUNDLE_ARTIFACT_BYTES as u64,
+        "TUF bundle target bytes",
+        true,
+    )?;
+    publish_tuf_bundle_bytes(
+        target_name,
+        &bytes,
+        trusted_root_path,
+        repository_path,
+        targets_key,
+        snapshot_key,
+        timestamp_key,
+        expires_at,
+    )
+    .await
+}
+
+/// Publish the exact caller-provided bytes under a single target basename.
+/// A caller that verifies a signed bundle should pass that same byte snapshot,
+/// rather than reopen the original file after verification. This function
+/// signs the TUF metadata; it does not verify the bundle's own signature.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_tuf_bundle_bytes(
+    target_name: &str,
+    bundle_bytes: &[u8],
+    trusted_root_path: impl AsRef<std::path::Path>,
+    repository_path: impl AsRef<std::path::Path>,
+    targets_key: impl AsRef<std::path::Path>,
+    snapshot_key: impl AsRef<std::path::Path>,
+    timestamp_key: impl AsRef<std::path::Path>,
+    expires_at: &str,
+) -> Result<(), UpdateError> {
     use std::{num::NonZeroU64, path::PathBuf};
     use tough::{
         editor::{RepositoryEditor, signed::PathExists},
         key_source::{KeySource, LocalKeySource},
     };
 
+    if target_name.contains(['/', '\\', '\0'])
+        || std::path::Path::new(target_name).file_name() != Some(std::ffi::OsStr::new(target_name))
+    {
+        return Err(UpdateError::Invalid("TUF target name must be a basename"));
+    }
+    validate_tuf_target_size(bundle_bytes.len() as u64)?;
     let destination = repository_path.as_ref();
     if destination.exists() {
         return Err(UpdateError::Invalid(
@@ -223,8 +302,12 @@ pub async fn publish_tuf_bundle(
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent).map_err(|error| UpdateError::Tuf(error.to_string()))?;
-    let root_bytes = std::fs::read(trusted_root_path.as_ref())
-        .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+    let root_bytes = bounded_file::read_regular_file(
+        trusted_root_path.as_ref(),
+        MAX_TUF_ROOT_BYTES as u64,
+        "TUF trusted root bytes",
+        true,
+    )?;
     let root: tough::schema::Signed<tough::schema::Root> =
         serde_json::from_slice(&root_bytes).map_err(|error| UpdateError::Tuf(error.to_string()))?;
     if root.signed.expires <= jiff::Timestamp::now() {
@@ -244,12 +327,51 @@ pub async fn publish_tuf_bundle(
     }
     std::fs::create_dir(&staging).map_err(|error| UpdateError::Tuf(error.to_string()))?;
     let result = async {
-        let bundle_path = bundle_path.as_ref();
-        let mut editor = RepositoryEditor::new(trusted_root_path.as_ref())
+        // tough's file-based editor must consume the exact root bytes
+        // checked above, not reopen the operator-controlled source path.
+        let root_snapshot = staging.join(".verified-root.json");
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&root_snapshot)
+                .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+            file.write_all(&root_bytes)
+                .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+        }
+        let mut editor = RepositoryEditor::new(&root_snapshot)
             .await
             .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+        std::fs::remove_file(&root_snapshot)
+            .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+        // The editor hashes and copies by path. Both operations must use
+        // the private snapshot, preserving the original advertised basename.
+        let target_inputs = staging.join(".verified-target");
+        let directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let directory = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut directory = directory;
+            directory.mode(0o700);
+            directory
+        };
+        directory
+            .create(&target_inputs)
+            .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+        let bundle_snapshot = target_inputs.join(target_name);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&bundle_snapshot)
+                .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+            file.write_all(bundle_bytes)
+                .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+        }
         editor
-            .add_target_path(bundle_path)
+            .add_target_path(&bundle_snapshot)
             .await
             .map_err(|error| UpdateError::Tuf(error.to_string()))?;
         editor
@@ -288,14 +410,10 @@ pub async fn publish_tuf_bundle(
             .map_err(|error| UpdateError::Tuf(error.to_string()))?;
         let targets = staging.join("targets");
         signed
-            .copy_targets(
-                bundle_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new(".")),
-                &targets,
-                PathExists::Fail,
-            )
+            .copy_targets(&target_inputs, &targets, PathExists::Fail)
             .await
+            .map_err(|error| UpdateError::Tuf(error.to_string()))?;
+        std::fs::remove_dir_all(&target_inputs)
             .map_err(|error| UpdateError::Tuf(error.to_string()))?;
         if destination.exists() {
             return Err(UpdateError::Invalid(
@@ -319,6 +437,25 @@ pub struct Sha256Digest(pub [u8; 32]);
 impl Sha256Digest {
     pub fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    /// Hashes a stream and returns its byte count without allocating a copy.
+    /// Callers handling bounded input should apply `Read::take` first.
+    pub fn of_reader(mut reader: impl std::io::Read) -> std::io::Result<(Self, u64)> {
+        let mut digest = Sha256::new();
+        let mut bytes = 0u64;
+        let mut buffer = [0; 16 * 1024];
+        loop {
+            let count = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            digest.update(&buffer[..count]);
+            bytes += count as u64;
+        }
+        Ok((Self(digest.finalize().into()), bytes))
     }
 }
 
@@ -469,6 +606,29 @@ pub fn rollout_bucket(host_id: &str, app_id: &str, channel: &str, release_sequen
     (u64::from_le_bytes(digest[0..8].try_into().expect("eight digest bytes")) % 100) as u8
 }
 
+/// Signed cohort choice implied by the bundle manifest schema version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutCohort {
+    /// Historical cohort based on host/app/channel/release identifiers.
+    LegacyHostRelease,
+    /// App-private installation cohort, stable across release sequence changes.
+    InstallV1,
+}
+
+#[cfg(unix)]
+fn install_rollout_bucket(identity: &[u8; 32], app_id: &str, channel: &str) -> u8 {
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"NEXA-OTA-INSTALL-COHORT-V1\0");
+    hash.update(identity);
+    for domain in [app_id, channel] {
+        hash.update((domain.len() as u64).to_le_bytes());
+        hash.update(domain.as_bytes());
+    }
+    let digest = hash.finalize();
+    (u64::from_le_bytes(digest[..8].try_into().expect("eight digest bytes")) % 100) as u8
+}
+
 /// Whether `bucket` is admitted by an effective rollout percent.
 /// `0` admits nobody, `100` (or an absent manifest percent) admits everybody.
 pub fn rollout_admits(bucket: u8, effective_percent: u8) -> bool {
@@ -549,12 +709,25 @@ pub struct BundleManifest {
 }
 
 impl BundleManifest {
+    /// Legacy default; callers must opt in explicitly to installation cohorts.
     pub const SCHEMA_VERSION: u16 = 1;
+    pub const INSTALL_COHORT_SCHEMA_VERSION: u16 = 2;
+
+    pub fn rollout_cohort(&self) -> Result<RolloutCohort, UpdateError> {
+        match self.schema_version {
+            Self::SCHEMA_VERSION => Ok(RolloutCohort::LegacyHostRelease),
+            Self::INSTALL_COHORT_SCHEMA_VERSION if self.rollout_percent.is_some() => {
+                Ok(RolloutCohort::InstallV1)
+            }
+            Self::INSTALL_COHORT_SCHEMA_VERSION => Err(UpdateError::Invalid(
+                "installation cohort requires an explicit rollout percent",
+            )),
+            _ => Err(UpdateError::Invalid("unsupported bundle manifest version")),
+        }
+    }
 
     pub fn validate(&self) -> Result<(), UpdateError> {
-        if self.schema_version != Self::SCHEMA_VERSION {
-            return Err(UpdateError::Invalid("unsupported bundle manifest version"));
-        }
+        self.rollout_cohort()?;
         validate_text(
             &self.app_id,
             "application ID",
@@ -689,7 +862,7 @@ impl BundleManifest {
         // Trailing optional extension section (rollout + persistent
         // storage), appended only when a field is non-default.
         //
-        // Compatibility decision: `schema_version` stays 1 and a manifest
+        // The extension did not change v1's schema version. A v1 manifest
         // with all-default extension fields produces exactly the legacy
         // canonical bytes, so every pre-extension signature still verifies
         // and old bundles (whose JSON header omits the new fields, via the
@@ -742,8 +915,9 @@ impl BundleManifest {
         Ok(out)
     }
 
-    /// Deterministic rollout bucket for `host_id` on this manifest's
-    /// app/channel/release. See [`rollout_bucket`] for the exact hash.
+    /// Historical v1 bucket for `host_id` on this manifest's
+    /// app/channel/release. This is not an installation-cohort evaluation.
+    /// See [`rollout_bucket`] for the exact hash.
     pub fn rollout_bucket_for(&self, host_id: &str) -> u8 {
         rollout_bucket(host_id, &self.app_id, &self.channel, self.release_sequence)
     }
@@ -753,12 +927,14 @@ impl BundleManifest {
         self.rollout_percent.unwrap_or(100)
     }
 
-    /// Whether `host_id` is in this release's staged-rollout cohort.
+    /// Legacy host-only admission. Installation-cohort manifests require an
+    /// app-private store identity; this helper does not admit them.
     pub fn admits_rollout_host(&self, host_id: &str) -> bool {
-        rollout_admits(
-            self.rollout_bucket_for(host_id),
-            self.effective_rollout_percent(),
-        )
+        matches!(self.rollout_cohort(), Ok(RolloutCohort::LegacyHostRelease))
+            && rollout_admits(
+                self.rollout_bucket_for(host_id),
+                self.effective_rollout_percent(),
+            )
     }
 }
 
@@ -894,16 +1070,27 @@ impl BundleArtifact {
         }
         validate_key_id(&header.key_id)?;
         header.manifest.validate()?;
+        if program_len as u64 != header.manifest.program.size {
+            return Err(UpdateError::Invalid(
+                "bundle program byte length differs from manifest",
+            ));
+        }
+        if resource_count != header.manifest.resources.len() {
+            return Err(UpdateError::Invalid(
+                "resource set differs from signed manifest",
+            ));
+        }
         let signature: [u8; 64] = header
             .signature
             .try_into()
             .map_err(|_| UpdateError::Invalid("bundle artifact signature length"))?;
-        let program_bytes = reader
-            .take(program_len, "bundle artifact program")?
-            .to_vec();
-        let mut resources = BTreeMap::new();
-        let mut previous_resource_id: Option<String> = None;
-        for _ in 0..resource_count {
+        let program = reader.take(program_len, "bundle artifact program")?;
+        let mut resource_slices = Vec::new();
+        resource_slices
+            .try_reserve_exact(resource_count)
+            .map_err(|_| UpdateError::Limit("bundle artifact resource index allocation"))?;
+        let mut previous_resource_id = None::<&str>;
+        for expected in &header.manifest.resources {
             let id_len = reader.u16("bundle artifact resource ID length")? as usize;
             let byte_len = usize::try_from(reader.u64("bundle artifact resource length")?)
                 .map_err(|_| UpdateError::Limit("bundle artifact resource length"))?;
@@ -911,32 +1098,38 @@ impl BundleArtifact {
                 return Err(UpdateError::Limit("bundle artifact resource"));
             }
             let id = std::str::from_utf8(reader.take(id_len, "bundle artifact resource ID")?)
-                .map_err(|_| UpdateError::Invalid("bundle artifact resource ID UTF-8"))?
-                .to_owned();
-            validate_resource_id(&id)?;
-            // The canonical encoder emits resources in strictly
-            // increasing ID order (BTreeMap iteration); reject duplicate
-            // or unsorted wire order so one resource set has exactly one
-            // valid bundle encoding.
-            if previous_resource_id
-                .as_deref()
-                .is_some_and(|prev| prev >= id.as_str())
-            {
+                .map_err(|_| UpdateError::Invalid("bundle artifact resource ID UTF-8"))?;
+            validate_resource_id(id)?;
+            // Preserve explicit rejection of duplicate or unsorted wire IDs.
+            if previous_resource_id.is_some_and(|prev| prev >= id) {
                 return Err(UpdateError::Invalid(
                     "bundle artifact resources must be strictly increasing",
                 ));
             }
-            previous_resource_id = Some(id.clone());
-            let data = reader
-                .take(byte_len, "bundle artifact resource bytes")?
-                .to_vec();
-            if resources.insert(id, data).is_some() {
-                return Err(UpdateError::Invalid("duplicate bundle artifact resource"));
+            previous_resource_id = Some(id);
+            if id != expected.id.as_str() {
+                return Err(UpdateError::Invalid(
+                    "resource set differs from signed manifest",
+                ));
             }
+            if byte_len as u64 != expected.size {
+                return Err(UpdateError::Invalid(
+                    "resource byte length differs from signed size",
+                ));
+            }
+            let data = reader.take(byte_len, "bundle artifact resource bytes")?;
+            resource_slices.push((id, data));
         }
         if !reader.is_empty() {
             return Err(UpdateError::Invalid("trailing bundle artifact bytes"));
         }
+        // Only a complete, manifest-shaped envelope is copied. Large input
+        // buffers use fallible allocation and no unchecked growth.
+        let program_bytes = copy_artifact_bytes(program)?;
+        let resources = resource_slices
+            .into_iter()
+            .map(|(id, data)| Ok((id.to_owned(), copy_artifact_bytes(data)?)))
+            .collect::<Result<BTreeMap<_, _>, UpdateError>>()?;
         validate_artifact_payload(&header.manifest, &program_bytes, &resources)?;
         Ok(Self {
             signed_manifest: SignedBundleManifest {
@@ -948,6 +1141,15 @@ impl BundleArtifact {
             resources,
         })
     }
+}
+
+fn copy_artifact_bytes(data: &[u8]) -> Result<Vec<u8>, UpdateError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(data.len())
+        .map_err(|_| UpdateError::Limit("bundle artifact payload allocation"))?;
+    bytes.extend_from_slice(data);
+    Ok(bytes)
 }
 
 fn validate_artifact_payload(
@@ -1044,6 +1246,8 @@ pub struct VerifiedBundle {
     pub program_digest: Sha256Digest,
     /// Signed staged-rollout percent (`None` = absent/100%).
     pub rollout_percent: Option<u8>,
+    /// The signed cohort derivation, never an installation identity.
+    pub rollout_cohort: RolloutCohort,
     /// Signed persistent-storage schema version of this release.
     pub storage_schema_version: u64,
     /// Signed persistent-storage migration declaration of this release.
@@ -1129,6 +1333,29 @@ pub fn verify_bundle(
             "external section digests differ from the embedded manifest",
         ));
     }
+    // Bind render-program resource descriptors to the signed payload table
+    // before staging rather than leaving this incompatibility for the native
+    // host's mount step. Legacy supplemental signed resources may remain,
+    // but no declared resource can be absent or differ in length or digest.
+    for descriptor in &program.resources {
+        let id = format!("resource-{}", descriptor.id.0);
+        let index = signed
+            .manifest
+            .resources
+            .binary_search_by(|resource| resource.id.as_str().cmp(id.as_str()))
+            .map_err(|_| {
+                UpdateError::Invalid("portable program resource is missing from signed bundle")
+            })?;
+        let signed_resource = &signed.manifest.resources[index];
+        if signed_resource.size != descriptor.byte_length {
+            return Err(UpdateError::Invalid(
+                "signed resource byte length differs from portable program descriptor",
+            ));
+        }
+        if signed_resource.sha256.0 != descriptor.sha256 {
+            return Err(UpdateError::DigestMismatch("portable program resource"));
+        }
+    }
     verify_resources(&signed.manifest.resources, resources)?;
     let manifest_digest = Sha256Digest::of(&payload);
     Ok(VerifiedBundle {
@@ -1136,6 +1363,7 @@ pub fn verify_bundle(
         manifest_digest,
         program_digest: signed.manifest.program.sha256,
         rollout_percent: signed.manifest.rollout_percent,
+        rollout_cohort: signed.manifest.rollout_cohort()?,
         storage_schema_version: signed.manifest.storage_schema_version,
         storage_migration: signed.manifest.storage_migration,
     })
@@ -1576,6 +1804,49 @@ mod tests {
             Err(UpdateError::Invalid(
                 "TUF repository URLs must use HTTPS (HTTP is forbidden)"
             ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tuf_root_size_is_capped_before_parsing_or_fetching() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = url::Url::from_directory_path(&scratch).unwrap();
+        let result = verify_tuf_bundle_target(
+            &vec![b' '; MAX_TUF_ROOT_BYTES + 1],
+            base.clone(),
+            base,
+            scratch.path().join("datastore"),
+            "application.nxota",
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(UpdateError::Limit("TUF trusted root bytes"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tuf_collection_respects_maximum_and_propagates_final_integrity_result() {
+        use futures::stream;
+        let complete = stream::iter([Ok::<_, &str>(&b"one"[..]), Ok(&b"two"[..])]);
+        assert_eq!(collect_tuf_target(complete, 6).await.unwrap(), b"onetwo");
+
+        let shorter = stream::iter([Ok::<_, &str>(&b"one"[..])]);
+        assert_eq!(collect_tuf_target(shorter, 6).await.unwrap(), b"one");
+
+        let exceeds = stream::iter([Ok::<_, &str>(&b"one"[..]), Ok(&b"two"[..])]);
+        assert!(matches!(
+            collect_tuf_target(exceeds, 5).await,
+            Err(UpdateError::Limit("TUF bundle target bytes"))
+        ));
+
+        let verification_failed = stream::iter([
+            Ok(&b"one"[..]),
+            Err("digest verification did not complete successfully"),
+        ]);
+        assert!(matches!(
+            collect_tuf_target(verification_failed, 3).await,
+            Err(UpdateError::Tuf(_))
         ));
     }
 

@@ -47,11 +47,9 @@ internal enum class NexaPortableLiveDeferReason(val wireValue: Int) {
 }
 
 /**
- * Host-observed signals consulted before a Live activation. The portable
- * hosts track no focus or critical-flow state today, so the session-level
- * flags are the minimal host-tracked signals: a generated host (or the
- * portable session) sets [textInputFocused] while a text input is focused
- * and brackets non-interruptible work with the critical-flow depth.
+ * Host-observed signals consulted before a Live activation. The generated
+ * host or portable session observes [textInputFocused] and brackets
+ * non-interruptible work with the critical-flow depth.
  * Async-in-flight and native-transition signals come from the session
  * itself; structural incompatibilities are supplied by the caller.
  */
@@ -66,28 +64,36 @@ internal data class NexaLiveDeferralSignals(
 )
 
 /**
- * Deterministic mapping from host signals to a defer reason. Precedence
- * (first match wins): native transition in progress, then
- * non-interruptible work (critical flow or suspended async work), then a
- * focused text input at an unsafe transaction boundary, then structural
- * navigation incompatibility, then state-schema incompatibility, then an
- * unsafe persistent migration. No signal defers.
+ * Pack host observations for the shared Rust arbiter. The Kotlin adapter
+ * does not choose precedence. A missing bridge or unknown wire value keeps
+ * the current generation mounted.
  */
 internal object NexaLiveDeferralArbitration {
-    fun reasonFor(signals: NexaLiveDeferralSignals): NexaPortableLiveDeferReason = when {
-        signals.nativeTransitionInProgress ->
-            NexaPortableLiveDeferReason.NATIVE_TRANSITION_IN_PROGRESS
-        signals.criticalFlowDepth > 0 || signals.asyncWorkInFlight ->
-            NexaPortableLiveDeferReason.NONINTERRUPTIBLE_OPERATION
-        signals.textInputFocused ->
-            NexaPortableLiveDeferReason.UNSAFE_TRANSACTION_BOUNDARY
-        signals.navigationIncompatible ->
-            NexaPortableLiveDeferReason.INCOMPATIBLE_CONTINUATION
-        signals.stateSchemaIncompatible ->
-            NexaPortableLiveDeferReason.INCOMPATIBLE_STATE
-        signals.persistentMigrationNotRollbackSafe ->
-            NexaPortableLiveDeferReason.PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE
-        else -> NexaPortableLiveDeferReason.SAFE
+    // Wire positions mirror NexaLiveDeferralSignal in nexa_runtime_ffi.h.
+    internal fun signalBits(signals: NexaLiveDeferralSignals): Int {
+        var bits = 0
+        if (signals.nativeTransitionInProgress) bits = bits or (1 shl 0)
+        if (signals.criticalFlowDepth > 0) bits = bits or (1 shl 1)
+        if (signals.asyncWorkInFlight) bits = bits or (1 shl 2)
+        if (signals.textInputFocused) bits = bits or (1 shl 3)
+        if (signals.navigationIncompatible) bits = bits or (1 shl 4)
+        if (signals.stateSchemaIncompatible) bits = bits or (1 shl 5)
+        if (signals.persistentMigrationNotRollbackSafe) bits = bits or (1 shl 6)
+        return bits
+    }
+
+    fun reasonFor(
+        signals: NexaLiveDeferralSignals,
+        bridge: (Int) -> Int = { NexaPortableBindings.arbitrateLiveDeferral(it) },
+    ): NexaPortableLiveDeferReason {
+        val rawReason = try {
+            bridge(signalBits(signals))
+        } catch (_: LinkageError) {
+            // An older/missing native bridge must not authorize activation.
+            return NexaPortableLiveDeferReason.UNSAFE_TRANSACTION_BOUNDARY
+        }
+        return NexaPortableLiveDeferReason.entries.firstOrNull { it.wireValue == rawReason }
+            ?: NexaPortableLiveDeferReason.UNSAFE_TRANSACTION_BOUNDARY
     }
 }
 
@@ -119,6 +125,7 @@ internal data class NexaPortableUpdateStoreConfig(
     val minimumReleaseSequence: ULong = 0uL,
     val trustedKeys: List<NexaPortableTrustedBundleKey> = emptyList(),
     val allowedCapabilities: List<NexaPortableAllowedCapability> = emptyList(),
+    val protectedCohortDirectory: String? = null,
 )
 
 internal data class NexaPortableUpdateSelection(
@@ -472,29 +479,63 @@ internal object NexaPortableUpdateStoreBindings {
             config.allowedCapabilities[index].abiVersion.toInt()
         }
         val outStore = directBuffer(Long.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val cohortDirectory = config.protectedCohortDirectory?.let {
+            directUtf8(it) ?: return NexaPortableUpdateStoreOpenResult.InvalidBuffer
+        }
         val status = try {
-            nativeOpen(
-                directory,
-                baseline,
-                config.baselineReleaseSequence.toLong(),
-                config.activationPolicy.wireValue,
-                appId,
-                channel,
-                hostId,
-                config.vmAbi.toInt(),
-                config.renderContract,
-                config.bytecodeMajor,
-                config.bytecodeMinor,
-                config.minimumReleaseSequence.toLong(),
-                keyIds,
-                keyBytes,
-                keyValidFrom,
-                keyRevokedAt,
-                keyHasRevokedAt,
-                capabilityIds,
-                capabilityAbis,
-                outStore,
-            )
+            if (cohortDirectory == null) {
+                // Older hosts without protected storage need only the v1
+                // JNI symbol. Do not retry an opted-in open with weaker
+                // configuration after a bridge or backend failure.
+                nativeOpen(
+                    directory,
+                    baseline,
+                    config.baselineReleaseSequence.toLong(),
+                    config.activationPolicy.wireValue,
+                    appId,
+                    channel,
+                    hostId,
+                    config.vmAbi.toInt(),
+                    config.renderContract,
+                    config.bytecodeMajor,
+                    config.bytecodeMinor,
+                    config.minimumReleaseSequence.toLong(),
+                    keyIds,
+                    keyBytes,
+                    keyValidFrom,
+                    keyRevokedAt,
+                    keyHasRevokedAt,
+                    capabilityIds,
+                    capabilityAbis,
+                    outStore,
+                )
+            } else {
+                nativeOpenWithCohortDirectory(
+                    directory,
+                    baseline,
+                    config.baselineReleaseSequence.toLong(),
+                    config.activationPolicy.wireValue,
+                    appId,
+                    channel,
+                    hostId,
+                    config.vmAbi.toInt(),
+                    config.renderContract,
+                    config.bytecodeMajor,
+                    config.bytecodeMinor,
+                    config.minimumReleaseSequence.toLong(),
+                    keyIds,
+                    keyBytes,
+                    keyValidFrom,
+                    keyRevokedAt,
+                    keyHasRevokedAt,
+                    capabilityIds,
+                    capabilityAbis,
+                    outStore,
+                    cohortDirectory,
+                )
+            }
+        } catch (_: UnsatisfiedLinkError) {
+            return NexaPortableUpdateStoreOpenResult.InvalidBuffer
         } catch (_: Exception) {
             return NexaPortableUpdateStoreOpenResult.InvalidBuffer
         }
@@ -532,6 +573,31 @@ internal object NexaPortableUpdateStoreBindings {
         allowedCapabilityIds: Array<ByteBuffer>,
         allowedCapabilityAbis: IntArray,
         outStore: ByteBuffer,
+    ): Int
+
+    @JvmStatic
+    external fun nativeOpenWithCohortDirectory(
+        privateDirectory: ByteBuffer,
+        embeddedBaseline: ByteBuffer,
+        baselineReleaseSequence: Long,
+        activationPolicy: Int,
+        appId: ByteBuffer,
+        channel: ByteBuffer,
+        hostId: ByteBuffer,
+        vmAbi: Int,
+        renderContract: Int,
+        bytecodeMajor: Int,
+        bytecodeMinor: Int,
+        minimumReleaseSequence: Long,
+        trustedKeyIds: Array<ByteBuffer>,
+        trustedKeyPublicKeys: Array<ByteBuffer>,
+        trustedKeyValidFrom: LongArray,
+        trustedKeyRevokedAt: LongArray,
+        trustedKeyHasRevokedAt: BooleanArray,
+        allowedCapabilityIds: Array<ByteBuffer>,
+        allowedCapabilityAbis: IntArray,
+        outStore: ByteBuffer,
+        protectedCohortDirectory: ByteBuffer?,
     ): Int
 
     @JvmStatic

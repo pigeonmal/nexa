@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "sourceLanguage": "en",
+  "strings": {
+    "Message": {
+      "source": "Message",
+      "translations": {}
+    },
+    "Nexa Chat": {
+      "source": "Nexa Chat",
+      "translations": {}
+    },
+    "Send": {
+      "source": "Send",
+      "translations": {}
+    }
+  }
+}

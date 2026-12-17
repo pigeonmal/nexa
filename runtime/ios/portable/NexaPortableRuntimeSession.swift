@@ -1,6 +1,9 @@
 import Combine
 import SwiftUI
 import NexaRuntimeFFI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 private let nexaPortableMaximumDeltaBytes = 32 * 1024 * 1024
 
@@ -69,6 +72,14 @@ final class NexaPortableRuntimeSession: ObservableObject {
     /// Consumed (under `NEXA_ENABLE_OTA_STORE`) by `liveDeferralSignals`.
     private var textInputFocused = false
     private var criticalFlowDepth = 0
+    private var secureStorage: [String: String] = [:]
+    private let sandboxRootURL: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("NexaPortableSandbox", isDirectory: true)
+    }()
+    var customAsyncEffectHandler: (@Sendable (NexaPortableAsyncEffect) async -> NexaGenericCompletion?)?
+    var coreEventObserver: ((NexaNavigationEvent) -> Void)?
 
     func setTextInputFocused(_ focused: Bool) {
         textInputFocused = focused
@@ -162,11 +173,50 @@ final class NexaPortableRuntimeSession: ObservableObject {
         return true
     }
 
+    private func handleCoreEvent(_ event: NexaNavigationEvent) -> Bool {
+        guard event.stableID.hasPrefix("nexa.core.") else { return false }
+        coreEventObserver?(event)
+        switch event.stableID {
+        case "nexa.core.keyboard.dismiss":
+            #if canImport(UIKit)
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            #endif
+        case "nexa.core.haptics.selection":
+            #if canImport(UIKit)
+            UISelectionFeedbackGenerator().selectionChanged()
+            #endif
+        case "nexa.core.haptics.impact":
+            #if canImport(UIKit)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            #endif
+        case "nexa.core.haptics.notification":
+            #if canImport(UIKit)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            #endif
+        case "nexa.core.clipboard.set-text":
+            #if canImport(UIKit)
+            if let result = event.result,
+               case let .utf8(text) = decodeStateValue(tag: result.tag, payload: result.bytes, allowComposite: false) {
+                UIPasteboard.general.string = text
+            }
+            #endif
+        default:
+            break
+        }
+        return true
+    }
+
     private func drainNavigation() -> Bool {
         while true {
             let (status, event) = runtime.pollNavigation()
             if status == NEXA_FFI_QUEUE_EMPTY { return true }
             guard let event else { publishFailure(.runtime(status)); return false }
+            if NexaPortableFastListScrollRegistry.shared.dispatch(event: event) {
+                continue
+            }
+            if handleCoreEvent(event) {
+                continue
+            }
             if let top = awaitingScreens.last, top.depth == navigationPath.count {
                 guard event.result == nil || event.returnID == top.returnID else {
                     publishFailure(.runtime(NEXA_FFI_INVALID_TOKEN))
@@ -184,7 +234,31 @@ final class NexaPortableRuntimeSession: ObservableObject {
         self.runtime = runtime
         pendingLiveActivation = nil
         state = NexaPortableRuntimeSessionState(mountedProgram: nil, failure: nil)
+        try? FileManager.default.createDirectory(at: sandboxRootURL, withIntermediateDirectories: true)
+        runtime.setSandboxRoot(sandboxRootURL.path)
+        syncHostEnvMetrics()
         refresh()
+    }
+
+    func syncHostEnvMetrics() {
+        #if canImport(UIKit)
+        let bounds = UIScreen.main.bounds
+        let traits = UIScreen.main.traitCollection
+        let insets = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?.safeAreaInsets ?? UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        runtime.setEnvMetrics(
+            screenWidth: Double(bounds.width),
+            screenHeight: Double(bounds.height),
+            isDarkMode: traits.userInterfaceStyle == .dark,
+            canGoBack: !navigationPath.isEmpty,
+            insetTop: Double(insets.top),
+            insetBottom: Double(insets.bottom),
+            insetLeading: Double(insets.left),
+            insetTrailing: Double(insets.right)
+        )
+        #endif
     }
 
     /// Runs one verified VM action and refreshes the render tree and binding
@@ -230,12 +304,8 @@ final class NexaPortableRuntimeSession: ObservableObject {
             publishFailure(.runtime(asyncStatus))
             return
         }
-        guard arguments.isEmpty else {
-            publishFailure(.runtime(NEXA_FFI_INVALID_VALUE))
-            return
-        }
 
-        let (status, _) = runtime.invoke(functionID: functionID)
+        let (status, _) = runtime.invoke(functionID: functionID, arguments: arguments)
         guard status == NEXA_FFI_OK else {
             publishFailure(.runtime(status))
             return
@@ -341,55 +411,232 @@ final class NexaPortableRuntimeSession: ObservableObject {
                 return .resumed(taskCompleted: false)
             }
             let grant = NexaPortableCapabilityGrant.timeSleep
-            guard effect.capabilityID == grant.capabilityID,
-                  effect.interruptible == grant.interruptible,
-                  effect.idempotent == grant.idempotent,
-                  effect.arguments.count == 1,
-                  case let .i64(milliseconds) = effect.arguments[0],
-                  milliseconds >= 0,
-                  UInt64(milliseconds) <= UInt64.max / 1_000_000 else {
-                let (status, _) = resumeAsync(effect: effect, completion: .failure(1))
-                return .failed(status == NEXA_FFI_VM_FAILURE ? status : NEXA_FFI_INVALID_VALUE)
-            }
-
-            let waitTask = Task.detached {
-                try await sleep(milliseconds)
-            }
-            let task = taskToken(for: effect.token)
-            // Spawned children drained into the effect queue by the
-            // FFI poll are not in `asyncTasks` (only entry tasks are
-            // inserted at start); track them like entry tasks so the
-            // sleep-servicing guards below apply uniformly.
-            asyncTasks.insert(task)
-            hostSleepTasks[task] = waitTask
-            defer { hostSleepTasks.removeValue(forKey: task) }
-            do {
-                try await withTaskCancellationHandler {
-                    try await waitTask.value
-                } onCancel: {
-                    waitTask.cancel()
+            if effect.capabilityID == grant.capabilityID {
+                guard effect.interruptible == grant.interruptible,
+                      effect.idempotent == grant.idempotent,
+                      effect.arguments.count == 1,
+                      case let .i64(milliseconds) = effect.arguments[0],
+                      milliseconds >= 0,
+                      UInt64(milliseconds) <= UInt64.max / 1_000_000 else {
+                    let (status, _) = resumeAsync(effect: effect, completion: .failure(1))
+                    return .failed(status == NEXA_FFI_VM_FAILURE ? status : NEXA_FFI_INVALID_VALUE)
                 }
-            } catch {
-                // cancelAsync/cancelAllAsyncTasks may already have canceled
-                // both this sleeper and the VM task. Do not resume its now
-                // invalid effect token in that case.
-                if !asyncTasks.contains(task) { return .cancelled }
-                if Task.isCancelled || waitTask.isCancelled {
+
+                let waitTask = Task.detached {
+                    try await sleep(milliseconds)
+                }
+                let task = taskToken(for: effect.token)
+                asyncTasks.insert(task)
+                hostSleepTasks[task] = waitTask
+                defer { hostSleepTasks.removeValue(forKey: task) }
+                do {
+                    try await withTaskCancellationHandler {
+                        try await waitTask.value
+                    } onCancel: {
+                        waitTask.cancel()
+                    }
+                } catch {
+                    if !asyncTasks.contains(task) { return .cancelled }
+                    if Task.isCancelled || waitTask.isCancelled {
+                        let status = cancelAsync(task: task)
+                        return status == NEXA_FFI_OK ? .cancelled : .failed(status)
+                    }
+                    let (status, _) = resumeAsync(effect: effect, completion: .failure(1))
+                    return .failed(status)
+                }
+
+                guard asyncTasks.contains(task) else { return .cancelled }
+                guard !Task.isCancelled else {
                     let status = cancelAsync(task: task)
                     return status == NEXA_FFI_OK ? .cancelled : .failed(status)
                 }
-                let (status, _) = resumeAsync(effect: effect, completion: .failure(1))
-                return .failed(status)
+                let (status, completed) = resumeAsync(effect: effect, completion: .void)
+                guard status == NEXA_FFI_OK, let completed else { return .failed(status) }
+                return .resumed(taskCompleted: completed)
             }
 
-            guard asyncTasks.contains(task) else { return .cancelled }
-            guard !Task.isCancelled else {
-                let status = cancelAsync(task: task)
-                return status == NEXA_FFI_OK ? .cancelled : .failed(status)
+            let completion = await executeExtendedAsyncEffect(effect)
+            let (status, completed) = runtime.resumeGeneric(effect.token, completion)
+            if status == NEXA_FFI_OK {
+                if completed { asyncTasks.remove(taskToken(for: effect.token)) }
+                _ = refresh()
+                return .resumed(taskCompleted: completed)
             }
-            let (status, completed) = resumeAsync(effect: effect, completion: .void)
-            guard status == NEXA_FFI_OK, let completed else { return .failed(status) }
-            return .resumed(taskCompleted: completed)
+            if status == NEXA_FFI_VM_FAILURE {
+                asyncTasks.remove(taskToken(for: effect.token))
+                publishFailure(.runtime(status))
+            } else {
+                publishFailure(.runtime(status))
+            }
+            return .failed(status)
+        }
+    }
+
+    private func executeExtendedAsyncEffect(_ effect: NexaPortableAsyncEffect) async -> NexaGenericCompletion {
+        let capID = effect.capabilityID
+        let args = effect.arguments
+        if let custom = customAsyncEffectHandler, let handled = await custom(effect) {
+            return handled
+        }
+        switch capID {
+        case nexaStableCapabilityID32("nexa.core.file.read-text"):
+            guard case let .utf8(path)? = args.first else { return .failure("invalid path") }
+            do {
+                let text = try String(contentsOfFile: path, encoding: .utf8)
+                return .value(.utf8(text))
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+        case nexaStableCapabilityID32("nexa.core.file.read-bytes"):
+            guard case let .utf8(path)? = args.first else { return .failure("invalid path") }
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                return .value(.bytes(data))
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+        case nexaStableCapabilityID32("nexa.core.file.write-text"):
+            guard args.count >= 2, case let .utf8(path) = args[0], case let .utf8(contents) = args[1] else {
+                return .failure("invalid writeText arguments")
+            }
+            do {
+                let url = URL(fileURLWithPath: path)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try contents.write(to: url, atomically: true, encoding: .utf8)
+                return .value(.bool(true))
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+        case nexaStableCapabilityID32("nexa.core.file.write-bytes"):
+            guard args.count >= 2, case let .utf8(path) = args[0], case let .bytes(data) = args[1] else {
+                return .failure("invalid writeBytes arguments")
+            }
+            do {
+                let url = URL(fileURLWithPath: path)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+                return .value(.bool(true))
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+        case nexaStableCapabilityID32("nexa.core.file.delete"):
+            guard case let .utf8(path)? = args.first else { return .failure("invalid path") }
+            let existed = FileManager.default.fileExists(atPath: path)
+            if !existed { return .value(.bool(false)) }
+            do {
+                try FileManager.default.removeItem(atPath: path)
+                return .value(.bool(true))
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+        case nexaStableCapabilityID32("nexa.core.permissions.status"),
+             nexaStableCapabilityID32("nexa.core.permissions.request"):
+            guard args.count >= 2, case let .i64(rawTypeID) = args[1], let typeID = UInt32(exactly: rawTypeID) else {
+                return .failure("invalid permissions arguments")
+            }
+            // Variant 0 = PermissionStatus.granted
+            return .value(.enumValue(typeID: typeID, variant: 0))
+        case nexaStableCapabilityID32("nexa.core.secure-storage.get"):
+            guard args.count >= 2, case let .utf8(key) = args[0] else { return .failure("invalid key") }
+            let scope = if case let .utf8(s) = args[1] { s } else { "" }
+            let stored = secureStorage["\(scope)::\(key)"]
+            return .value(.optional(stored.map(NexaPortableTLV.utf8)))
+        case nexaStableCapabilityID32("nexa.core.secure-storage.set"):
+            guard args.count >= 3, case let .utf8(key) = args[0], case let .utf8(val) = args[1] else {
+                return .failure("invalid secure-storage.set arguments")
+            }
+            let scope = if case let .utf8(s) = args[2] { s } else { "" }
+            secureStorage["\(scope)::\(key)"] = val
+            return .void
+        case nexaStableCapabilityID32("nexa.core.secure-storage.delete"):
+            guard args.count >= 2, case let .utf8(key) = args[0] else { return .failure("invalid key") }
+            let scope = if case let .utf8(s) = args[1] { s } else { "" }
+            secureStorage.removeValue(forKey: "\(scope)::\(key)")
+            return .void
+        case nexaStableCapabilityID32("nexa.core.secure-storage.clear"):
+            if let first = args.first, case let .utf8(scope) = first, !scope.isEmpty {
+                let prefix = "\(scope)::"
+                secureStorage.keys.filter { $0.hasPrefix(prefix) }.forEach { secureStorage.removeValue(forKey: $0) }
+            } else {
+                secureStorage.removeAll()
+            }
+            return .void
+        case nexaStableCapabilityID32("nexa.core.app-icon.set"):
+            return .void
+        case nexaStableCapabilityID32("nexa.core.network.fetch"):
+            return await performNetworkFetch(args: args, destinationPath: nil)
+        case nexaStableCapabilityID32("nexa.core.network.download"):
+            guard case let .utf8(dest)? = args.first else { return .failure("invalid download path") }
+            return await performNetworkFetch(args: Array(args.dropFirst()), destinationPath: dest)
+        default:
+            return .failure("unsupported async capability \(capID)")
+        }
+    }
+
+    private func performNetworkFetch(args: [NexaPortableAsyncValue], destinationPath: String?) async -> NexaGenericCompletion {
+        guard args.count >= 11,
+              case let .utf8(urlString) = args[0],
+              let url = URL(string: urlString),
+              case let .utf8(method) = args[1],
+              case let .i64(rawNetID) = args[args.count - 2],
+              let netTypeID = UInt32(exactly: rawNetID),
+              case let .i64(rawPairID) = args[args.count - 1],
+              let pairTypeID = UInt32(exactly: rawPairID) else {
+            return .failure("invalid Network request arguments")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method.isEmpty ? "GET" : method
+        switch args[3] {
+        case let .i32(ms) where ms > 0: request.timeoutInterval = Double(ms) / 1000.0
+        case let .i64(ms) where ms > 0: request.timeoutInterval = Double(ms) / 1000.0
+        case let .f64(ms) where ms > 0: request.timeoutInterval = ms / 1000.0
+        default: break
+        }
+        if case let .composite(headerList) = args[2], case let .list(items) = headerList {
+            for item in items {
+                if case let .record(_, fields) = item,
+                   fields.count == 2,
+                   case let .utf8(k) = fields[0],
+                   case let .utf8(v) = fields[1] {
+                    request.setValue(v, forHTTPHeaderField: k)
+                }
+            }
+        }
+        if case let .utf8(body) = args[8], !body.isEmpty {
+            request.httpBody = body.data(using: .utf8)
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let http = response as? HTTPURLResponse
+            let statusCode = Int32(http?.statusCode ?? 200)
+            var headers: [(String, String)] = []
+            if let fields = http?.allHeaderFields {
+                for (k, v) in fields {
+                    headers.append((String(describing: k), String(describing: v)))
+                }
+            }
+            if let destinationPath {
+                let fileURL = URL(fileURLWithPath: destinationPath)
+                try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: fileURL, options: .atomic)
+                return .value(.networkResponse(
+                    typeID: netTypeID,
+                    pairTypeID: pairTypeID,
+                    statusCode: statusCode,
+                    body: destinationPath,
+                    headers: headers
+                ))
+            }
+            let bodyText = String(data: data, encoding: .utf8) ?? data.base64EncodedString()
+            return .value(.networkResponse(
+                typeID: netTypeID,
+                pairTypeID: pairTypeID,
+                statusCode: statusCode,
+                body: bodyText,
+                headers: headers
+            ))
+        } catch {
+            return .failure(error.localizedDescription)
         }
     }
 
@@ -534,11 +781,7 @@ final class NexaPortableRuntimeSession: ObservableObject {
 
         let candidateBindings = candidate.makeBindingStore()
         candidateBindings.replaceSnapshot(decoded.initialBindings)
-        // Keep boxes for entries the delta did not change so unchanged native
-        // subtrees are not invalidated (focus/scroll survive a successful edit).
-        if let activeBindings {
-            candidateBindings.adoptUnchangedStateBoxes(from: activeBindings, entries: decoded.stateValues)
-        }
+        // A provisional mount must not mutate the runtime it could roll back to.
         candidateBindings.replaceStateSnapshot(decoded.stateValues)
         let candidateMount = NexaPortableMountedProgram(
             app: decoded.app,
@@ -602,6 +845,8 @@ final class NexaPortableRuntimeSession: ObservableObject {
         switch node {
         case .text, .button, .navigate:
             return
+        case let .navigateLabel(_, label, _):
+            try validateNode(label)
         case let .image(_, _, _, _, _, _, _, placeholder):
             if let placeholder { try validateNode(placeholder) }
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
@@ -708,6 +953,11 @@ struct NexaPortableRuntimeHost: View {
     @ObservedObject var session: NexaPortableRuntimeSession
     var onMounted: (() -> Void)? = nil
 
+    private struct MountTaskIdentity: Hashable {
+        let owner: ObjectIdentifier
+        let generation: UInt64
+    }
+
     var body: some View {
         if let mounted = session.state.mountedProgram {
             NexaPortableAppHost(
@@ -732,11 +982,13 @@ struct NexaPortableRuntimeHost: View {
                 }
             )
             .environment(\.nexaPortableContentCatalogs, session.contentCatalogResolver)
-            // Keyed by the mounted program generation: a Live activation
-            // swaps the session without recreating this view identity, so a
-            // plain `onAppear` would fire only for the first mount and the
-            // host's health confirmation would never run for the candidate.
-            .task(id: session.state.mountedProgram?.generation) { onMounted?() }
+            // Two sessions may publish the same generation. Only a task
+            // bound to this owner and generation may report it mounted.
+            .task(id: MountTaskIdentity(owner: ObjectIdentifier(session), generation: mounted.generation)) {
+                guard !Task.isCancelled,
+                      session.state.mountedProgram?.generation == mounted.generation else { return }
+                onMounted?()
+            }
         } else {
             NexaPortableNativePrimitives.text("Portable app unavailable.")
         }

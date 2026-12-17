@@ -354,23 +354,28 @@ impl LspServer {
                             .get("textDocument")
                             .and_then(|document| document.get("uri"))
                             .and_then(|value| value.as_str())?;
-                        let position = serde_json::from_value(
-                            params.get("position")?.clone(),
-                        )
-                        .ok()?;
+                        let position =
+                            serde_json::from_value(params.get("position")?.clone()).ok()?;
                         let include_declaration = params
                             .get("context")
                             .and_then(|context| context.get("includeDeclaration"))
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false);
+                        // Many references can point into one large document.
+                        // Build its byte/UTF-16 table at most once per request.
+                        let mut indexes = HashMap::new();
                         Some(
                             references(&self.documents, uri, position, include_declaration)
                                 .into_iter()
                                 .filter_map(|(target_uri, span)| {
                                     let target_source = self.documents.get(&target_uri)?;
+                                    let index =
+                                        indexes.entry(target_uri.clone()).or_insert_with(|| {
+                                            crate::line_index::LineIndex::new(target_source)
+                                        });
                                     Some(json!({
                                         "uri": target_uri,
-                                        "range": crate::line_index::span_to_range(&span, target_source)
+                                        "range": index.span_range(target_source, &span)
                                     }))
                                 })
                                 .collect::<Vec<_>>(),

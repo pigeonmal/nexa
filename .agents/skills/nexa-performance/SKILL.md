@@ -11,7 +11,7 @@ Find real costs with evidence. Do not report a speedup that was never measured.
 
 | Invariant | Why |
 |---|---|
-| No `AnyView` in Swift release view trees or virtualized list cells | Type erasure forces a heap allocation per layout pass. Specialize with generic parameters: the generated runtime declares `NexaFastList<RowContent: View, HeaderContent: View>` and `NexaFastSectionedList<RowContent: View, HeaderContent: View>`, with defaulted parameters where a slot is unused (`NexaFastList<_, EmptyView>`). Its use inside debug portable dev host is a separate concern. |
+| Avoid `AnyView` in generated SwiftUI hot paths and virtualized list cells | Type erasure can obscure view identity and add allocation or update costs. Preserve the specialized generic content slots; profile the affected path rather than assigning a fixed cost to type erasure. |
 | No boxed primitive state in Kotlin | `mutableStateOf(0.0)` allocates `MutableState<java.lang.Double>` and boxes on every mutation. Use `mutableIntStateOf`, `mutableLongStateOf`, `mutableDoubleStateOf`. |
 | No reflection, string member lookup, or untyped containers | These defeat AOT entirely. |
 | `FastList` work proportional to visible rows | Eagerly materializing the full collection or rebuilding on every scroll frame is the defect. |
@@ -33,43 +33,39 @@ finding, state which of these three produced it.
 ## Workflow
 
 1. **Locate the output.** `nexa audit App.nx --target ios|android` for capability reachability, or
-   read the generated units under the build directory. Separate release AOT output from
-   the portable dev host, which is debug-only and whose execution infrastructure is not
-   release overhead.
+   read the generated units under the build directory. Record whether the artifact is pure AOT,
+   portable development, Release OTA portable, or Release OTA hybrid. A debug or simulator
+   measurement cannot stand in for a Release OTA measurement.
 2. **Find the hot path.** Name the specific construct: which `.nx` source, which generated
    function, which Compose recomposition scope.
 3. **Measure it.** iOS: Instruments *Allocations* and *Time Profiler* while scrolling.
    Android: Android Studio *Memory Profiler* and *Layout Inspector* for recomposition counts.
 4. **Fix and re-measure.** A fix without a second measurement is a proposal, not a result.
 
-### AOT, portable dev host, and hot-reload measurements
+### Build isolation and runtime measurements
 
-- AOT and the portable dev host may share a native primitive without making Release execute bytecode. Verify the
-  generated Release source uses direct SwiftUI/Compose calls, inspect the optimized artifact for
-  portable dev host code, and measure the Release build. Do not estimate shipped overhead from
-  the size of the shared source file: Swift dead stripping and Android R8/resource shrinking can
-  remove unused helpers, so inspect each platform's actual Release settings and output.
+- Shared native primitives do not make pure AOT execute bytecode. Inspect the optimized pure AOT
+  artifact for accidental VM, dev, or update dependencies. Do not estimate shipped overhead from
+  source size: Swift dead stripping and Android R8/resource shrinking can remove unused helpers.
 - For reload latency, use a real source edit on a running simulator/emulator and verify the changed
-  value becomes visible. Record end-to-end latency and the watcher, compile/publish, and native apply
-  portions; a fast compiler alone does not prove a fast reload. The repo's paired check is
-  [`tests/hot-reload-latency.sh`](../../../tests/hot-reload-latency.sh). Recent fixture runs applied
-  edits in about 95–105 ms with native patch application around 1 ms; treat that as an observed
-  baseline, not a platform-independent guarantee.
+  value is presented. Record save-to-frame latency separately from watcher, compile/publish, and
+  native apply. Use the [hot-reload harnesses](../../../docs/architecture.md#hot-reload); the
+  [roadmap](../../../docs/status.md#measured-gates-phase-8-baseline) records historical results,
+  not performance guarantees for a new build.
 - Compare AOT and portable dev host screenshots and accessibility trees on the same platform using
   [`tests/hot-reload-aot-parity.sh`](../../../tests/hot-reload-aot-parity.sh). Include interaction
   flows; screenshot similarity alone misses wrong actions, accessibility semantics, and frames.
+- For a Release OTA or hybrid claim, follow the [physical-device capture procedure](../../../docs/architecture/release-ota-performance-evidence.md).
+  Check behavior and actual execution mode before comparing times. A host build, synthetic VM
+  microbenchmark, or structurally valid report is not physical-device evidence.
 
 ### Asset-catalog size
 
 - Report the executable, app bundle, APK/AAB, and embedded assets separately. A large `.app` bundle
   may be dominated by `Assets.car`, not generated UI code. On macOS, inspect it with
   `assetutil --info <path-to-Assets.car>` and group `SizeOnDisk` by asset type and name.
-- App icons can dominate: a recent Todo build had six alternate icons, each compiled into standard,
-  dark, and tinted 1024×1024 renditions for iPhone and iPad. Those 36 icon renditions accounted for
-  about 29.7 MiB of a 40 MiB simulator app bundle, while the app executable was 8.5 MiB. Count the
-  configured alternate icon sets before attributing bundle size to the runtime. In this example,
-  each alternate icon accounts for roughly 5 MiB, so removing one is expected to save about that
-  much.
+- Alternate icon renditions can dominate an asset catalog. Measure them in the actual artifact
+  before attributing bundle size to the runtime or predicting savings.
 
 ## Platform-specific traps
 
@@ -83,10 +79,9 @@ every sub-pixel offset change, allocating `LazyListItemInfo` lists and churning 
 backgrounds, and hit targets change drawing and input semantics. Use `derivedStateOf` only when it
 removes meaningful downstream recomposition, not as a wrapper around every read.
 
-**C++ / JNI.** A native class wrapped as `std::unique_ptr` behind a `Long` handle leaks the C++
-heap if `dispose()` is never called. Generated Kotlin wrappers implement `AutoCloseable` with a
-`finalize()` safety net for exactly this reason. iOS uses Swift 6 C++ interop with
-`SWIFT_SHARED_REFERENCE` to avoid Objective-C boxing.
+**C++ / JNI.** Tie native handle release to its owning app, screen, or component. Call
+`close()` or `dispose()` where the generated contract provides it; do not rely on finalization
+for resource cleanup. Use the generated ownership annotations and compare both native paths.
 
 ## Reporting
 

@@ -30,10 +30,11 @@ class NexaPortableDevReceiverTest {
                 connection.receiveProgramFrame(encodeBaseline(programBytes(), 37uL)),
             )
             assertTrue("staging is not an applied or rendered acknowledgement", outbound.isEmpty())
-            assertFalse(connection.confirmMountedCandidate(36uL))
+            val mountedSession = requireNotNull(receiver.presentedSession)
+            assertFalse(connection.confirmMountedCandidate(36uL, mountedSession))
             assertTrue("a stale draw callback cannot acknowledge", outbound.isEmpty())
 
-            assertTrue(connection.confirmMountedCandidate(37uL))
+            assertTrue(connection.confirmMountedCandidate(37uL, mountedSession))
             assertEquals(37uL, receiver.activeRevision)
             assertEquals(1, outbound.size)
             val ack = org.json.JSONObject(outbound.single())

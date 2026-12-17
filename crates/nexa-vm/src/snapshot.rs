@@ -58,6 +58,7 @@ use nexa_program::{
     CollectionItemKey, DeclarationId, MAX_PORTABLE_SNAPSHOT_SLOTS, MAX_SNAPSHOT_TOTAL_BYTES,
     MAX_STATE_VALUE_BYTES, PortableStateField, PortableStateSnapshot, PortableStateValue,
     StateIdentity, StateSchemaEntry, StateSnapshotEntry, TypeFingerprint, TypeKind,
+    route_handoff::{MountedRouteV1, RouteCatalogV1, RouteHandoffError, validate_route_handoff_v1},
 };
 
 use crate::{HeapObject, Value, VerifiedProgram, VmError, VmState};
@@ -1227,7 +1228,72 @@ fn value_from_portable_typed(
     }
 }
 
+/// Candidate preparation stops before any navigation, state mutation, or
+/// lifecycle execution. The caller must not install a partial route result.
+#[derive(Debug)]
+pub enum RouteParameterPreparationError {
+    Contract(RouteHandoffError),
+    UnverifiedSlot(nexa_bytecode::StateId),
+    IncompatibleSlot(nexa_bytecode::StateId),
+    UnsupportedType(nexa_bytecode::StateId),
+    Snapshot(SnapshotCodecError),
+}
+
 impl VerifiedProgram {
+    /// Validate route staging without mutating either active VM state or a
+    /// native navigation stack. The returned state contains only the checked
+    /// scalar parameters keyed by their noncanonical mount IDs. Composite and
+    /// heap-backed arguments need a separate frozen-value policy. This is not
+    /// a full replacement for candidate state. The caller must supply catalogs
+    /// bound to the exact verified programs.
+    pub fn prepare_route_parameters_v1(
+        &self,
+        source: &RouteCatalogV1,
+        candidate: &RouteCatalogV1,
+        path: &[MountedRouteV1],
+        snapshot: &PortableStateSnapshot,
+    ) -> Result<VmState, RouteParameterPreparationError> {
+        let parameters = validate_route_handoff_v1(source, candidate, path, snapshot)
+            .map_err(RouteParameterPreparationError::Contract)?;
+        let mut state = VmState::new();
+        for parameter in parameters {
+            let id = parameter.identity.state_declaration;
+            let canonical = self
+                .state_identity(id)
+                .ok_or(RouteParameterPreparationError::UnverifiedSlot(id))?;
+            let expected = self
+                .state_type(id)
+                .ok_or(RouteParameterPreparationError::UnverifiedSlot(id))?;
+            if canonical.app != parameter.identity.app
+                || canonical.declaration_owner != parameter.identity.declaration_owner
+                || self.state_fingerprint(id) != Some(parameter.fingerprint)
+            {
+                return Err(RouteParameterPreparationError::IncompatibleSlot(id));
+            }
+            if !matches!(
+                expected,
+                RegisterType::Bool
+                    | RegisterType::I32
+                    | RegisterType::I64
+                    | RegisterType::F64
+                    | RegisterType::String
+                    | RegisterType::Bytes
+            ) {
+                return Err(RouteParameterPreparationError::UnsupportedType(id));
+            }
+            let value = value_from_portable_typed(
+                parameter.value,
+                Some(expected),
+                &self.types,
+                0,
+                &mut BTreeMap::new(),
+            )
+            .map_err(RouteParameterPreparationError::Snapshot)?;
+            state.set(parameter.identity, value);
+        }
+        Ok(state)
+    }
+
     /// Project VM state onto the portable snapshot contract using this
     /// program's fingerprints. Entries whose declaration is not declared by
     /// this program are omitted: they cannot transfer into it.
@@ -1306,12 +1372,14 @@ impl VerifiedProgram {
                 .iter()
                 .all(|(_, value)| portable_conversion_within_limits(value, 0, active.heap_map()))
         {
-            let mut state = VmState::new();
-            // ABI 10: carry the heap across identity-guarded forks and
-            // reclaim whatever the transferred roots no longer reach.
-            for (id, object) in active.heap_map().iter() {
-                state.heap_adopt(*id, object.clone());
-            }
+            // Preserve the in-process allocation watermark. Any sweep or
+            // write makes this candidate's heap copy-on-write.
+            let mut state = VmState {
+                heap: active.heap.clone(),
+                heap_bytes: active.heap_bytes,
+                next_heap_id: active.next_heap_id,
+                ..VmState::new()
+            };
             for identity in self.state_identities.values() {
                 match active.get(identity) {
                     Some(value) => state.set(identity.clone(), value.clone()),
@@ -1536,6 +1604,85 @@ mod tests {
     fn verified(fingerprint: u8) -> VerifiedProgram {
         VerifiedProgram::verify(state_program(fingerprint), crate::VmLimits::default())
             .expect("valid test program")
+    }
+
+    #[test]
+    fn route_preparation_checks_verified_type_without_resetting_scoped_arguments() {
+        use nexa_program::TemplateId;
+        use nexa_program::route_handoff::{RouteParameterV1, RouteScreenV1};
+        use std::{collections::BTreeSet, num::NonZeroU64};
+
+        let vm = verified(3);
+        let home = DeclarationId(10);
+        let detail = DeclarationId(11);
+        let fingerprint = TypeFingerprint([3; 32]);
+        let contract = RouteCatalogV1 {
+            app_identity: "snapshot.test".into(),
+            root: home,
+            screens: BTreeMap::from([
+                (
+                    home,
+                    RouteScreenV1 {
+                        template: TemplateId(1),
+                        parameters: vec![],
+                    },
+                ),
+                (
+                    detail,
+                    RouteScreenV1 {
+                        template: TemplateId(2),
+                        parameters: vec![RouteParameterV1 {
+                            owner: DeclarationId(1),
+                            declaration: StateId(5),
+                            fingerprint,
+                        }],
+                    },
+                ),
+            ]),
+            allowed_edges: BTreeSet::from([(home, detail), (detail, detail)]),
+        };
+        let entry = |screen, id| MountedRouteV1 {
+            screen,
+            mount: NonZeroU64::new(id).unwrap(),
+        };
+        let path = [entry(home, 1), entry(detail, 2), entry(detail, 3)];
+        let snapshot = |second: PortableStateValue| {
+            PortableStateSnapshot::new(vec![
+                StateSnapshotEntry {
+                    identity: identity(2, None),
+                    type_fingerprint: fingerprint,
+                    value: PortableStateValue::I32(17),
+                },
+                StateSnapshotEntry {
+                    identity: identity(3, None),
+                    type_fingerprint: fingerprint,
+                    value: second,
+                },
+            ])
+            .expect("valid snapshot structure")
+        };
+
+        let prepared = vm
+            .prepare_route_parameters_v1(
+                &contract,
+                &contract,
+                &path,
+                &snapshot(PortableStateValue::I32(29)),
+            )
+            .expect("verify both visits");
+        assert_eq!(prepared.get(&identity(2, None)), Some(&Value::I32(17)));
+        assert_eq!(prepared.get(&identity(3, None)), Some(&Value::I32(29)));
+        assert!(prepared.get(&identity(0, None)).is_none());
+
+        assert!(matches!(
+            vm.prepare_route_parameters_v1(
+                &contract,
+                &contract,
+                &path,
+                &snapshot(PortableStateValue::String("wrong type".into()))
+            ),
+            Err(RouteParameterPreparationError::Snapshot(_))
+        ));
     }
 
     /// Fork-path micro-benchmark: `verify` (per-function analysis) plus
@@ -2436,6 +2583,39 @@ mod tests {
             source_map: None,
             extensions: vec![],
         }
+    }
+
+    #[test]
+    fn exact_reconciliation_retains_heap_watermark_and_isolates_candidate_sweep() {
+        let vm =
+            VerifiedProgram::verify(abi10_snapshot_program(), crate::VmLimits::default()).unwrap();
+        let identity = vm.state_identity(StateId(6)).unwrap();
+        let mut active = VmState::new();
+        for id in [9, 41] {
+            assert!(active.heap_adopt(
+                id,
+                HeapObject {
+                    type_id: 6,
+                    fields: vec![Value::I32(1)],
+                }
+            ));
+        }
+        active.set(identity.clone(), Value::Object { type_id: 6, id: 9 });
+        active.collect_garbage();
+        assert!(active.heap_object(41).is_none());
+        assert_eq!(active.next_heap_id, 42);
+
+        let mut candidate = vm.reconcile_state(&vm, &active).unwrap();
+        assert_eq!(candidate.next_heap_id, 42);
+        assert_eq!(candidate.heap_bytes(), active.heap_bytes());
+        assert!(std::sync::Arc::ptr_eq(&candidate.heap, &active.heap));
+
+        candidate.remove(&identity);
+        candidate.collect_garbage();
+        assert!(candidate.heap_object(9).is_none());
+        assert!(active.heap_object(9).is_some());
+        assert_eq!(candidate.heap_bytes(), 0);
+        assert_eq!(candidate.next_heap_id, 42);
     }
 
     #[test]

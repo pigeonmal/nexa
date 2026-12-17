@@ -330,6 +330,8 @@ struct NexaOTAPhase7ClosureHarness {
         switch node {
         case let .navigate(_, _, destination):
             return [destination]
+        case let .navigateLabel(_, label, destination):
+            return [destination] + navigateNodes(in: label)
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             return children.flatMap(navigateNodes(in:))
         case let .branch(_, _, child), let .styled(_, _, child), let .componentRef(_, _, child):

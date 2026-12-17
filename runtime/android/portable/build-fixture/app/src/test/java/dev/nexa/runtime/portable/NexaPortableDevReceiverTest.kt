@@ -2,6 +2,7 @@ package dev.nexa.runtime.portable
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -145,6 +146,43 @@ class NexaPortableDevReceiverTest {
         )
         assertSame(confirmed, receiver.session)
         assertEquals(2uL, receiver.activeRevision)
+    }
+
+    @Test
+    fun reconnectAtSameRevisionMustWaitForTheNewPresentedSession() = runBlocking {
+        var opened = 0
+        val receiver = receiver { NexaPortableDevBaselineResult.Ready(FakeSession((++opened).toULong())) }
+        try {
+            receiver.receive(baselineFrame(7uL))
+            val old = requireNotNull(receiver.presentedSession)
+            receiver.rollbackPendingCandidate()
+            receiver.receive(baselineFrame(7uL))
+            val replacement = requireNotNull(receiver.presentedSession)
+            assertTrue(old !== replacement)
+
+            assertEquals(
+                NexaPortableReceiverResult.Rejected(NexaPortableReceiverRejection.NO_PENDING_CANDIDATE),
+                receiver.confirmPresentedCandidate(7uL, old),
+            )
+            assertEquals(
+                NexaPortableReceiverResult.Rejected(NexaPortableReceiverRejection.NO_PENDING_CANDIDATE),
+                receiver.confirmPresentedCandidate(7uL, replacement) { false },
+            )
+            assertSame(replacement, receiver.presentedSession)
+            assertNull(receiver.session)
+            assertTrue(receiver.confirmPresentedCandidate(7uL, replacement) is NexaPortableReceiverResult.CandidateConfirmed)
+        } finally {
+            receiver.close()
+        }
+    }
+
+    @Test
+    fun drawWaitCanExpireWithoutCompletingThePendingGate() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        assertFalse(awaitPortableDevMount(gate, timeoutMs = 1))
+        assertFalse(gate.isCompleted)
+        gate.complete(Unit)
+        assertTrue(awaitPortableDevMount(gate, timeoutMs = 1_000))
     }
 
     private fun receiver(

@@ -149,6 +149,23 @@ fn bundle(
     .expect("bundle encodes")
 }
 
+fn install_cohort_bundle(fx: &Fixture, release_sequence: u64, percent: u8) -> Vec<u8> {
+    let legacy = bundle(
+        fx,
+        release_sequence,
+        ActivationPolicy::Live,
+        Some(percent),
+        0,
+        StorageMigration::SameOrNewerCompatible,
+    );
+    let mut artifact = BundleArtifact::decode(&legacy).expect("legacy fixture decodes");
+    let mut manifest = artifact.signed_manifest.manifest;
+    manifest.schema_version = BundleManifest::INSTALL_COHORT_SCHEMA_VERSION;
+    artifact.signed_manifest =
+        sign_bundle_manifest(KEY_ID, manifest, &fx.signing_key).expect("install cohort signs");
+    artifact.encode().expect("install cohort artifact encodes")
+}
+
 fn initialize(
     fx: &Fixture,
     dir: &Path,
@@ -375,6 +392,289 @@ fn out_of_cohort_with_lkg_falls_back_to_lkg_and_halt_is_respected() {
     ));
     assert_eq!(selected.release_sequence, 4);
     assert_eq!(selected.rollout_percent, Some(100));
+}
+
+#[test]
+fn signed_install_cohort_is_private_and_stable_across_reopen_and_raises() {
+    fn record(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path.join("install-state.json")).unwrap()).unwrap()
+    }
+
+    let probe = fixture("probe");
+    let host_id = host_with_bucket(&probe, 5, |bucket| bucket >= 25);
+    let fx = fixture(&host_id);
+    let dir = nexa_testkit::TempDir::new("nexa-rollout-private-install");
+    let protected = nexa_testkit::TempDir::new("nexa-rollout-no-backup");
+    let seed_path = protected.path().join("install-rollout-v1");
+    let mut store = initialize(&fx, dir.path(), ActivationPolicy::Live, 0);
+    assert!(record(dir.path()).get("install_rollout_identity").is_none());
+
+    let opt_in = install_cohort_bundle(&fx, 2, 0);
+    let mut altered = BundleArtifact::decode(&opt_in).unwrap();
+    // Altering the cohort schema without signing is not a migration.
+    altered.signed_manifest.manifest.schema_version = BundleManifest::SCHEMA_VERSION;
+    assert!(matches!(
+        store.stage_bundle(&altered.encode().unwrap()),
+        Err(UpdateError::SignatureInvalid)
+    ));
+    assert!(record(dir.path()).get("install_rollout_identity").is_none());
+
+    assert!(matches!(
+        store.stage_bundle(&opt_in),
+        Err(UpdateError::Incompatible(_))
+    ));
+    assert_eq!(store.select_for_startup().unwrap().release_sequence, 1);
+    assert!(!seed_path.exists());
+    store
+        .configure_install_rollout_directory(protected.path())
+        .unwrap();
+    store
+        .stage_bundle(&opt_in)
+        .expect("halted install cohort stages");
+    let identity = std::fs::read(&seed_path).unwrap();
+    let commitment = record(dir.path())["candidate_install_commitment"].clone();
+    assert_eq!(identity.len(), 32);
+    assert!(record(dir.path()).get("install_rollout_identity").is_none());
+    // Independent reproduction of the signed schema-2 cohort contract.
+    // The test reads the private sidecar locally; no public API
+    // returns this identity to an app, signer, or telemetry consumer.
+    let mut hash = sha2::Sha256::new();
+    use sha2::Digest;
+    hash.update(b"NEXA-OTA-INSTALL-COHORT-V1\0");
+    hash.update(&identity);
+    for domain in [fx.host.app_id.as_str(), CHANNEL] {
+        hash.update((domain.len() as u64).to_le_bytes());
+        hash.update(domain.as_bytes());
+    }
+    let digest = hash.finalize();
+    let bucket = (u64::from_le_bytes(digest[..8].try_into().unwrap()) % 100) as u8;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&seed_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(matches!(
+        store.prepare_live(None),
+        Err(UpdateError::Incompatible(_))
+    ));
+    assert!(store.verified_candidate().is_err());
+    assert_eq!(store.select_for_startup().unwrap().release_sequence, 1);
+    drop(store);
+
+    let mut reopened = InstallStore::open(
+        dir.path(),
+        1,
+        &fx.baseline_bytes,
+        fx.trusted.clone(),
+        fx.host.clone(),
+    )
+    .expect("opt-in store reopens");
+    assert_eq!(std::fs::read(&seed_path).unwrap(), identity);
+    assert_eq!(
+        record(dir.path())["candidate_install_commitment"],
+        commitment
+    );
+    reopened
+        .configure_install_rollout_directory(protected.path())
+        .unwrap();
+    assert!(reopened.verified_candidate().is_err());
+    let halted_digest = Sha256Digest::of(&opt_in);
+    assert!(matches!(
+        reopened.stage_bundle(&install_cohort_bundle(&fx, 2, 100)),
+        Err(UpdateError::Invalid(_))
+    ));
+    assert!(artifact_path(dir.path(), halted_digest).is_file());
+
+    let exact_boundary = install_cohort_bundle(&fx, 3, bucket);
+    reopened
+        .stage_bundle(&exact_boundary)
+        .expect("verified newer release replaces an excluded candidate");
+    assert!(!artifact_path(dir.path(), halted_digest).exists());
+    assert_eq!(std::fs::read(&seed_path).unwrap(), identity);
+    assert!(
+        reopened.verified_candidate().is_err(),
+        "bucket is exclusive"
+    );
+    assert_eq!(reopened.select_for_startup().unwrap().release_sequence, 1);
+
+    reopened
+        .stage_bundle(&install_cohort_bundle(&fx, 4, bucket + 1))
+        .expect("higher percent makes the same bucket eligible");
+    assert!(!artifact_path(dir.path(), Sha256Digest::of(&exact_boundary)).exists());
+    assert_eq!(std::fs::read(&seed_path).unwrap(), identity);
+    assert_eq!(reopened.verified_candidate().unwrap().release_sequence, 4);
+    let active = reopened.select_for_startup().unwrap();
+    assert!(matches!(
+        reopened.stage_bundle(&install_cohort_bundle(&fx, 5, 100)),
+        Err(UpdateError::Invalid(_))
+    ));
+    reopened
+        .confirm_healthy(active.health_attempt.unwrap())
+        .unwrap();
+
+    // A migrated store still applies an explicitly legacy bundle's
+    // old host/release bucket and therefore does not admit this host.
+    let legacy = bundle(
+        &fx,
+        5,
+        ActivationPolicy::NextLaunch,
+        Some(25),
+        0,
+        StorageMigration::SameOrNewerCompatible,
+    );
+    reopened.stage_bundle(&legacy).unwrap();
+    assert_eq!(std::fs::read(&seed_path).unwrap(), identity);
+    assert!(record(dir.path()).get("candidate_rollout_cohort").is_none());
+    assert!(
+        record(dir.path())
+            .get("candidate_install_commitment")
+            .is_none()
+    );
+    assert!(reopened.verified_candidate().is_err());
+    assert_eq!(reopened.select_for_startup().unwrap().release_sequence, 4);
+}
+
+#[test]
+fn restored_ledger_cannot_reenroll_staged_install_candidate_or_import_inline_seed() {
+    let fx = fixture("backup-restore-test-host");
+    let dir = nexa_testkit::TempDir::new("nexa-rollout-backup-ledger");
+    let origin = nexa_testkit::TempDir::new("nexa-rollout-backup-origin");
+    let restored = nexa_testkit::TempDir::new("nexa-rollout-backup-restored");
+    let mut original = initialize(&fx, dir.path(), ActivationPolicy::Live, 0);
+    original
+        .configure_install_rollout_directory(origin.path())
+        .unwrap();
+    original
+        .stage_bundle(&install_cohort_bundle(&fx, 2, 100))
+        .unwrap();
+    assert_eq!(original.verified_candidate().unwrap().release_sequence, 2);
+    drop(original);
+
+    // Reopen the same backed-up store files without the source device's
+    // protected identity. An older experimental inline field is ignored.
+    let record_path = dir.path().join("install-state.json");
+    let mut old_record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    old_record["install_rollout_identity"] = serde_json::json!([42, 42, 42, 42]);
+    std::fs::write(&record_path, serde_json::to_vec(&old_record).unwrap()).unwrap();
+    let mut store = InstallStore::open(
+        dir.path(),
+        1,
+        &fx.baseline_bytes,
+        fx.trusted.clone(),
+        fx.host.clone(),
+    )
+    .unwrap();
+    store
+        .configure_install_rollout_directory(restored.path())
+        .unwrap();
+    assert!(store.verified_candidate().is_err());
+    assert_eq!(store.select_for_startup().unwrap().release_sequence, 1);
+    assert!(!restored.path().join("install-rollout-v1").exists());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    assert!(record.get("install_rollout_identity").is_none());
+    store
+        .stage_bundle(&install_cohort_bundle(&fx, 3, 100))
+        .unwrap();
+    assert_eq!(store.verified_candidate().unwrap().release_sequence, 3);
+    assert!(restored.path().join("install-rollout-v1").is_file());
+}
+
+#[test]
+fn native_carry_only_policy_rejects_storage_changes_before_stage_and_after_upgrade() {
+    let fx = fixture("no-native-storage-migration");
+    let directory = nexa_testkit::TempDir::new("nexa-carry-only-storage");
+    let migration = bundle(
+        &fx,
+        2,
+        ActivationPolicy::Live,
+        None,
+        1,
+        StorageMigration::MigratableFrom(0),
+    );
+    // Reset at the same schema version would still erase data without an executor.
+    let reset = bundle(
+        &fx,
+        2,
+        ActivationPolicy::Live,
+        None,
+        0,
+        StorageMigration::ResetRequired,
+    );
+    let unchanged = bundle(
+        &fx,
+        2,
+        ActivationPolicy::Live,
+        None,
+        0,
+        StorageMigration::SameOrNewerCompatible,
+    );
+    let mut native = initialize(&fx, directory.path(), ActivationPolicy::Live, 0);
+    native.require_carry_only_storage();
+    for candidate in [&migration, &reset] {
+        assert!(matches!(
+            native.stage_bundle(candidate),
+            Err(UpdateError::Incompatible(
+                "host cannot execute persistent storage migrations or resets"
+            ))
+        ));
+        assert!(native.ledger().candidate().is_none());
+        assert_eq!(native.active_storage_schema_version(), 0);
+        assert!(!artifact_path(directory.path(), Sha256Digest::of(candidate)).exists());
+    }
+    drop(native);
+
+    let reopen = || {
+        InstallStore::open(
+            directory.path(),
+            1,
+            &fx.baseline_bytes,
+            fx.trusted.clone(),
+            fx.host.clone(),
+        )
+        .unwrap()
+    };
+    // An external executor can still use the Rust store's existing behavior.
+    let mut older_store = reopen();
+    older_store
+        .stage_bundle(&migration)
+        .expect("host-managed migration remains available");
+    drop(older_store);
+
+    let mut updated_native = reopen();
+    updated_native.require_carry_only_storage();
+    assert!(matches!(
+        updated_native.verified_candidate(),
+        Err(UpdateError::Incompatible(
+            "host cannot execute persistent storage migrations or resets"
+        ))
+    ));
+    assert!(matches!(
+        updated_native.prepare_live(None),
+        Err(UpdateError::Incompatible(
+            "host cannot execute persistent storage migrations or resets"
+        ))
+    ));
+    let fallback = updated_native
+        .select_for_startup()
+        .expect("baseline still boots");
+    assert_eq!(fallback.release_sequence, 1);
+    assert_eq!(fallback.storage_schema_version, 0);
+    assert!(updated_native.ledger().candidate().is_none());
+
+    updated_native
+        .stage_bundle(&unchanged)
+        .expect("same-schema v1 OTA remains supported");
+    let selected = updated_native.select_for_startup().unwrap();
+    assert_eq!(selected.release_sequence, 2);
+    assert_eq!(selected.storage_schema_version, 0);
+    updated_native
+        .confirm_healthy(selected.health_attempt.unwrap())
+        .unwrap();
 }
 
 #[test]

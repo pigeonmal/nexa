@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "sourceLanguage": "en",
+  "strings": {
+    "Nexa Fitness": {
+      "source": "Nexa Fitness",
+      "translations": {}
+    },
+    "Save today's steps": {
+      "source": "Save today's steps",
+      "translations": {}
+    },
+    "Saved steps: {savedSteps}": {
+      "source": "Saved steps: {savedSteps}",
+      "arguments": [
+        "savedSteps"
+      ],
+      "argument_types": [
+        "Int64"
+      ],
+      "translations": {}
+    },
+    "Today's steps": {
+      "source": "Today's steps",
+      "translations": {}
+    },
+    "Workout history · {selectedPeriod}": {
+      "source": "Workout history · {selectedPeriod}",
+      "arguments": [
+        "selectedPeriod"
+      ],
+      "argument_types": [
+        "String"
+      ],
+      "translations": {}
+    },
+    "{steps}": {
+      "source": "{steps}",
+      "arguments": [
+        "steps"
+      ],
+      "argument_types": [
+        "Int64"
+      ],
+      "translations": {}
+    }
+  }
+}

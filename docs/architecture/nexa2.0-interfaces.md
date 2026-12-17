@@ -89,8 +89,8 @@ expressions plus `derived` values materialize into hidden state slots
 recomputed by synthesized functions at every mutating exit (extension
 kind 9 lets the FFI delta path re-run them).
 
-Wave 3 closes the final remaining portable gaps (0 remaining `known_gaps`
-rows in `crates/nexa-compiler/tests/portable_language_coverage.rs`):
+Wave 3 closes the gaps tracked by the `known_gaps` inventory in
+`crates/nexa-compiler/tests/portable_language_coverage.rs`, not all AOT features:
 remote (`https:`) and local-file (`file:`) `Image` sources with optional
 `placeholder` child slots, `searchable` navigation titles (two-way state
 write-back via synthesized setter functions) and custom principal/toolbar
@@ -98,6 +98,20 @@ slots on tag 29, per-instance `ComponentRef` wrapper nodes on custom
 `.nx` components (Other tag 30), and manifest-declared `background task`
 entries (Other tag 31) wired to iOS `BGTaskScheduler` and Android
 `NexaPortableBackgroundTaskScheduler`.
+
+ABI 13 extends standard card `NavigationLink` labels without changing `.nxb`
+1.0 or adding a wire kind. Kind `9` keeps one child slot with one root. A
+non-Text root or newly compiled styled Text requires ABI 13. The rich label
+tree is limited to passive Text, Image, Row, Column and Stack nodes, with no
+nested controls, selectable text or node action references. Old Text payloads
+keep their legacy rendering path. Rich links reject destination arguments
+until the portable host route can deliver them; shared transitions are not
+part of this extension. Physical-device validation of the candidate is pending.
+
+Both native decoder gates compile the same
+[ABI 13 navigation label fixture](../../crates/nexa-compiler/tests/fixtures/portable-navigation-label-abi13.nx)
+and require plain Text, styled Text, and rich Row labels to resolve to the same
+declared destination. This is a decoder agreement check, not a device UI test.
 
 ## Step 2 verification (2026-12-15)
 
@@ -215,8 +229,8 @@ reject them before activation. ABI 2 adds these render conventions:
   remain unsupported and must produce compiler diagnostics.
 - `BuiltinNodeKind::NavigationLink` uses wire kind `9`, one `I64` argument
   containing the destination `TemplateId`, and one child slot containing the
-  label node. This initial portable subset requires that label to lower to one
-  `Text` node; unsupported labels fail closed in the native decoder.
+  label node. Prior to ABI 13, the label must lower to one `Text` node;
+  unsupported labels fail closed in the native decoder.
 - `BuiltinNodeKind::FastList` uses existing wire kind `8`, one `I32` count
   argument (constant or direct app-state binding), and one child slot with a
   single row-template root. The count must be between zero and 100,000. Native
@@ -687,6 +701,23 @@ must match both tokens. These additive calls do not change `.nxb` v1 or NXPD
 v1 encoding.
 
 ## Update and activation boundary
+
+An OTA update replaces portable app behavior and signed resources within an
+already-installed native host contract; it does not install new native plugin
+code, permissions, OS registrations, or runtime ABIs. Those changes require a
+native release. The [OTA boundary inventory](../../crates/nexa-compiler/tests/ota_boundary_inventory.rs)
+separates valid app-language gaps from source errors, wire-only cases and
+host-owned behavior. Compile/encode success is not a two-platform parity result.
+
+Keep rollout policy in the shared store, not in separate platform roots:
+[bundle, cohort, and storage policy](../../crates/nexa-updates/src/lib.rs)
+defines the eligibility rules; [InstallStore](../../crates/nexa-updates/src/install_store.rs)
+owns staging, runtime selection, persistence and health confirmation; the
+[recovery ledger](../../crates/nexa-updates/src/recovery.rs) owns fallback
+transitions. The platform roots apply the store's decisions and report health.
+The [CLI builder](../../crates/nexa-cli/src/ota.rs) checks source and imported
+portable programs before signing; this packaging check does not change the
+wire format or grant additional host capabilities.
 
 OTA bundles carry a signed manifest over the `.nxb` bytes, resource digests,
 host compatibility, release sequence, and capability requirements. Sign with

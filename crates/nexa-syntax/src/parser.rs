@@ -7,8 +7,8 @@ use crate::{
 };
 use nexa_diagnostics::{CompileError, Span};
 
-pub fn parse(tokens: Vec<Token>) -> Result<App, CompileError> {
-    let mut program = parse_program(tokens)?;
+pub fn parse(source: &str, tokens: Vec<Token>) -> Result<App, CompileError> {
+    let mut program = parse_program(source, tokens)?;
     if let Some(import) = program.imports.first() {
         return Err(CompileError::new(
             import.span,
@@ -34,8 +34,9 @@ pub fn parse(tokens: Vec<Token>) -> Result<App, CompileError> {
     Ok(app)
 }
 
-pub fn parse_program(tokens: Vec<Token>) -> Result<Program, CompileError> {
+pub fn parse_program(source: &str, tokens: Vec<Token>) -> Result<Program, CompileError> {
     Parser {
+        source,
         tokens,
         cursor: 0,
         enum_names: std::collections::BTreeSet::new(),
@@ -44,8 +45,9 @@ pub fn parse_program(tokens: Vec<Token>) -> Result<Program, CompileError> {
     .program()
 }
 
-pub fn parse_config(tokens: Vec<Token>) -> Result<Config, CompileError> {
+pub fn parse_config(source: &str, tokens: Vec<Token>) -> Result<Config, CompileError> {
     Parser {
+        source,
         tokens,
         cursor: 0,
         enum_names: std::collections::BTreeSet::new(),
@@ -54,14 +56,15 @@ pub fn parse_config(tokens: Vec<Token>) -> Result<Config, CompileError> {
     .config()
 }
 
-struct Parser {
+struct Parser<'source> {
+    source: &'source str,
     tokens: Vec<Token>,
     cursor: usize,
     enum_names: std::collections::BTreeSet<String>,
     shared_modifiers: &'static [catalog::SharedViewModifierSchema],
 }
 
-impl Parser {
+impl Parser<'_> {
     fn config(mut self) -> Result<Config, CompileError> {
         let span = self.peek().span;
         self.expect_word("config")?;
@@ -3928,7 +3931,19 @@ impl Parser {
         }
         let token = self.advance().clone();
         match token.kind {
-            Kind::String(value) => self.string_expression(value, token.span),
+            Kind::String(value) => {
+                let raw = self
+                    .source
+                    .get(token.span.start..token.span.end)
+                    .is_some_and(|lexeme| lexeme.starts_with("\"\"\""));
+                if raw {
+                    // Raw literal content is already verbatim. It must not be
+                    // reinterpreted as ordinary string interpolation.
+                    Ok(Expr::String(value, token.span))
+                } else {
+                    self.string_expression(value, token.span)
+                }
+            }
             Kind::Regex(pattern, flags) => {
                 let pattern = if flags.is_empty() {
                     pattern
@@ -4197,14 +4212,21 @@ impl Parser {
         source: &str,
         span: Span,
     ) -> Result<Expr, CompileError> {
-        let tokens = lexer::lex(source)?;
+        // The mini-source is decoded string content, so its offsets cannot
+        // be treated as offsets in the original file (escapes change length).
+        let at_literal = |mut error: CompileError| {
+            error.span = span;
+            error
+        };
+        let tokens = lexer::lex(source).map_err(at_literal)?;
         let mut parser = Parser {
+            source,
             tokens,
             cursor: 0,
             enum_names: self.enum_names.clone(),
             shared_modifiers: self.shared_modifiers,
         };
-        let expression = parser.expr()?;
+        let expression = parser.expr().map_err(at_literal)?;
         if !parser.check(&Kind::Eof) {
             return Err(CompileError::new(
                 span,
@@ -5102,6 +5124,7 @@ mod tests {
         }"#;
         let tokens = lexer::lex(source).expect("shared modifier probe lexes");
         let program = Parser {
+            source,
             tokens,
             cursor: 0,
             enum_names: std::collections::BTreeSet::new(),

@@ -11,6 +11,8 @@ struct NexaPortableProgramDecoderHarness {
             ("resolvesOneDirectStateBinding", resolvesOneDirectStateBinding),
             ("resolvesNumericStateBindings", resolvesNumericStateBindingsForNativeText),
             ("decodesNavigation", decodesNavigationAcrossMultipleScreens),
+            ("decodesRichNavigation", decodesRichNavigationLabels),
+            ("decodesSharedNavigationLabelFixture", decodesSharedNavigationLabelFixture),
             ("decodesFastListConstant", decodesFastListWithConstantCount),
             ("decodesFastListBound", decodesFastListWithStateBoundCount),
             ("rejectsInvalidForms", rejectsInvalidNavigationAndFastListForms),
@@ -19,7 +21,7 @@ struct NexaPortableProgramDecoderHarness {
             ("decodesNXVSv2", decodesNXVSv2InstancesAndComposites),
             ("rejectsMalformedNXVS", rejectsMalformedNXVS),
             ("compositeFailsClosed", compositeBoundTextFailsClosedAtMount),
-            ("rejectsABI10", rejectsABI10Programs),
+            ("rejectsFutureABI", rejectsFutureABIPrograms),
             ("resolvesRecordFieldExtraction", resolvesRecordFieldExtraction),
             ("resolvesEnumPayloadExtraction", resolvesEnumPayloadExtractionWithFallback),
             ("resolvesRowIndexedExtraction", resolvesRowIndexedExtraction),
@@ -202,6 +204,124 @@ struct NexaPortableProgramDecoderHarness {
         }
     }
 
+    private static func decodesRichNavigationLabels() throws {
+        func snapshot(
+            abi: UInt32,
+            label: UInt64,
+            labelRoots: [UInt64]? = nil,
+            selectable: Bool = false,
+            arguments: [FixtureValue] = []
+        ) throws -> NexaPortableRuntimeSnapshot {
+            let roots = labelRoots ?? [label]
+            var nodes = [node(id: 103, kind: 9, arguments: [.i64(20)] + arguments, childSlots: [roots])]
+            if roots.contains(104) {
+                nodes.append(node(id: 104, kind: 3, arguments: [.constant(2)], childSlots: [[105]]))
+                nodes.append(node(id: 105, kind: 9, arguments: [.i64(20)], childSlots: [[100]]))
+            }
+            if roots.contains(106) {
+                nodes.append(node(id: 106, kind: 5, arguments: [.constant(4), .styleConstant(field: 200, index: 0)], childSlots: [[100]]))
+            }
+            if roots.contains(102) {
+                nodes.append(node(id: 102, kind: 4, arguments: [.constant(2)], childSlots: [[100, 101]]))
+            }
+            if roots.contains(100) || roots.contains(102) || roots.contains(104) || roots.contains(106) {
+                nodes.append(node(id: 100, kind: 1, arguments: [.constant(0)]))
+            }
+            if roots.contains(101) || roots.contains(102) {
+                nodes.append(node(id: 101, kind: 1, arguments: [.constant(1), .constant(3)]))
+            }
+            return try makeSnapshot(
+                nodes: nodes,
+                roots: [103],
+                constants: [
+                    .string("Open"), .string("Details"), .f64(8),
+                    .style(padding: nil, fontSize: 20, italic: false, alignmentCode: nil, selectable: selectable),
+                    .f64(0),
+                ],
+                minimumRuntimeABI: abi,
+                additionalTemplates: [TemplateFixture(
+                    id: 20,
+                    roots: [200],
+                    nodes: [node(id: 200, kind: 1, arguments: [.constant(1)])]
+                )]
+            )
+        }
+
+        let rich = try NexaPortableProgramDecoder.decode(snapshot(abi: 13, label: 102))
+        guard case let .navigateLabel(id, .row(rowID, spacing, children), destination) = rich.app.screens[0].content,
+              id == 103, destination == 20, rowID == 102, spacing == 8,
+              children.count == 2,
+              case let .text(firstID, .constant(firstText)) = children[0],
+              firstID == 100, firstText == "Open",
+              case let .styled(styledID, style, .text(_, .constant(styledText))) = children[1],
+              styledID == 101, style.fontSize == 20, styledText == "Details" else {
+            throw HarnessError.expectation
+        }
+
+        let styled = try NexaPortableProgramDecoder.decode(snapshot(abi: 13, label: 101))
+        guard case let .navigateLabel(_, .styled(_, style, .text(_, .constant(title))), _) = styled.app.screens[0].content,
+              style.fontSize == 20, title == "Details" else {
+            throw HarnessError.expectation
+        }
+        let legacy = try NexaPortableProgramDecoder.decode(snapshot(abi: 12, label: 101))
+        guard case let .navigate(_, .constant(legacyTitle), _) = legacy.app.screens[0].content,
+              legacyTitle == "Details" else {
+            throw HarnessError.expectation
+        }
+        let text = try NexaPortableProgramDecoder.decode(snapshot(abi: 13, label: 100))
+        guard case let .navigate(_, .constant(plainTitle), _) = text.app.screens[0].content,
+              plainTitle == "Open" else {
+            throw HarnessError.expectation
+        }
+
+        let invalidLabels = [
+            try snapshot(abi: 12, label: 102),
+            try snapshot(abi: 13, label: 102, labelRoots: [100, 101]),
+            try snapshot(abi: 13, label: 104),
+            try snapshot(abi: 13, label: 106),
+            try snapshot(abi: 13, label: 101, selectable: true),
+            try snapshot(abi: 13, label: 102, arguments: [.i64(42)]),
+        ]
+        for invalid in invalidLabels {
+            do {
+                _ = try NexaPortableProgramDecoder.decode(invalid)
+                throw HarnessError.expectation
+            } catch is NexaPortableProgramDecodeError {
+                continue
+            }
+        }
+    }
+
+    /// Compiler-generated fixture also consumed by the Kotlin decoder suite.
+    private static func decodesSharedNavigationLabelFixture() throws {
+        guard let path = ProcessInfo.processInfo.environment["NEXA_NAVIGATION_LABEL_FIXTURE"] else { return }
+        let program = try Data(contentsOf: URL(fileURLWithPath: path))
+        let snapshot = NexaPortableRuntimeSnapshot(
+            generation: 1,
+            stateRevision: 0,
+            program: program,
+            state: NexaPortableStateSnapshot(generation: 1, stateRevision: 0, values: [])
+        )
+        let app = try NexaPortableProgramDecoder.decode(snapshot).app
+        guard app.screens.count == 2,
+              case let .column(_, gap, links) = app.screens[0].content,
+              gap == 4, links.count == 3,
+              case let .navigate(_, .constant(plainTitle), plainDestination) = links[0],
+              case let .navigateLabel(_, .styled(_, style, .text(_, .constant(styledTitle))), styledDestination) = links[1],
+              case let .navigateLabel(_, .row(_, spacing, rowChildren), richDestination) = links[2],
+              plainTitle == "Plain link", styledTitle == "Styled link", style.fontSize == 20,
+              spacing == 8, rowChildren.count == 2,
+              case let .text(_, .constant(prefix)) = rowChildren[0],
+              case let .styled(_, suffixStyle, .text(_, .constant(suffix))) = rowChildren[1],
+              prefix == "Rich prefix", suffix == "Rich suffix", suffixStyle.fontSize == 24,
+              plainDestination == app.screens[1].id,
+              styledDestination == plainDestination, richDestination == plainDestination,
+              case let .text(_, .constant(destinationText)) = app.screens[1].content,
+              destinationText == "Destination" else {
+            throw HarnessError.expectation
+        }
+    }
+
     private static func decodesFastListWithConstantCount() throws {
         let snapshot = try makeSnapshot(
             nodes: [
@@ -297,10 +417,10 @@ struct NexaPortableProgramDecoderHarness {
                     nodes: [node(id: 200, kind: 1, arguments: [.constant(0)])]
                 )]
             ),
-            // Above the ABI 12 host ceiling.
+            // Above the ABI 15 host ceiling.
             try makeSnapshot(
                 nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
-                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 13
+                roots: [100], constants: [.string("Root")], minimumRuntimeABI: 16
             ),
         ]
         for snapshot in invalid {
@@ -921,20 +1041,19 @@ struct NexaPortableProgramDecoderHarness {
         }
     }
 
-    private static func rejectsABI10Programs() throws {
-        // ABI 12 is now the host ceiling (pure String methods, scalar
-        // display conversions, Regex opcodes); ABI 12 programs mount, ABI 13 fails closed.
-        _ = try makeSnapshot(
+    private static func rejectsFutureABIPrograms() throws {
+        let current = try makeSnapshot(
             nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
             roots: [100],
             constants: [.string("Root")],
-            minimumRuntimeABI: 12
+            minimumRuntimeABI: 15
         )
+        _ = try NexaPortableProgramDecoder.decode(current)
         let snapshot = try makeSnapshot(
             nodes: [node(id: 100, kind: 1, arguments: [.constant(0)])],
             roots: [100],
             constants: [.string("Root")],
-            minimumRuntimeABI: 13
+            minimumRuntimeABI: 16
         )
         do {
             _ = try NexaPortableProgramDecoder.decode(snapshot)
@@ -952,6 +1071,7 @@ struct NexaPortableProgramDecoderHarness {
         case constant(UInt32)
         case binding(UInt32)
         case i64(Int64)
+        case styleConstant(field: UInt8, index: UInt32)
         case extraction(
             binding: UInt32,
             rowIndexed: Bool,
@@ -1044,7 +1164,7 @@ struct NexaPortableProgramDecoderHarness {
             case .f64(let value):
                 typesAndConstants.u8(4)
                 typesAndConstants.double(value)
-            case let .style(padding, fontSize, italic, alignmentCode):
+            case let .style(padding, fontSize, italic, alignmentCode, selectable):
                 typesAndConstants.u8(10)
                 func edge(_ values: [Double]?) {
                     if let values {
@@ -1083,7 +1203,7 @@ struct NexaPortableProgramDecoderHarness {
                 typesAndConstants.u8(0)
                 optF64(nil); optF64(nil)
                 typesAndConstants.u8(italic ? 1 : 0)
-                typesAndConstants.u8(0); typesAndConstants.u8(0); typesAndConstants.u8(0)
+                typesAndConstants.u8(0); typesAndConstants.u8(0); typesAndConstants.u8(selectable ? 1 : 0)
                 typesAndConstants.u8(0); typesAndConstants.u8(0)
                 typesAndConstants.u8(0)
                 typesAndConstants.u8(0)
@@ -1137,6 +1257,9 @@ struct NexaPortableProgramDecoderHarness {
                     case .i64(let value):
                         template.u8(6)
                         template.i64(value)
+                    case let .styleConstant(field, index):
+                        template.u8(8); template.u8(field)
+                        template.u8(1); template.u32(index)
                     case let .extraction(binding, rowIndexed, path, fallback):
                         template.u8(7)
                         template.u32(binding)
@@ -1207,7 +1330,7 @@ struct NexaPortableProgramDecoderHarness {
         case i32(Int32)
         case i64(Int64)
         case f64(Double)
-        case style(padding: [Double]?, fontSize: Double?, italic: Bool, alignmentCode: UInt8?)
+        case style(padding: [Double]?, fontSize: Double?, italic: Bool, alignmentCode: UInt8?, selectable: Bool = false)
     }
 
     private static func encodeContainer(_ payloads: [UInt16: Data]) throws -> Data {

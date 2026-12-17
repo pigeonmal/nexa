@@ -323,6 +323,9 @@ internal object NexaPortableBindings {
         System.loadLibrary("nexa_portable_bindings")
     }
 
+    /** Returns the shared Rust Live deferral wire result, or a negative status sentinel. */
+    fun arbitrateLiveDeferral(signalBits: Int): Int = nativeArbitrateLiveDeferral(signalBits)
+
     /** Creates the runtime handle that will own a verified portable program. */
     fun createRuntime(initialGeneration: Long = 0L): NexaPortableRuntimeHandle? {
         if (initialGeneration < 0L) return null
@@ -556,14 +559,22 @@ internal object NexaPortableBindings {
         }
     }
 
-    fun stateSnapshot(handle: Long, generation: ULong, buffers: StateBuffers = StateBuffers()): NexaVmStateSnapshot? {
+    private fun stateSnapshotInfo(handle: Long, generation: ULong, buffers: StateBuffers): SnapshotSizes? {
         if (nativeProgramSnapshotInfo(handle, buffers.info) != STATUS_OK) return null
         val sizes = try {
             decodeSnapshotInfo(buffers.info)
         } catch (_: IllegalArgumentException) {
             return null
         }
-        if (sizes.generation != generation) return null
+        return sizes.takeIf { it.generation == generation }
+    }
+
+    /** Re-check source freshness without copying and decoding the NXVS again. */
+    fun stateSnapshotRevision(handle: Long, generation: ULong, buffers: StateBuffers): ULong? =
+        stateSnapshotInfo(handle, generation, buffers)?.stateRevision
+
+    fun stateSnapshot(handle: Long, generation: ULong, buffers: StateBuffers = StateBuffers()): NexaVmStateSnapshot? {
+        val sizes = stateSnapshotInfo(handle, generation, buffers) ?: return null
         val state = buffers.output(sizes.stateLength)
         if (nativeCopyState(handle, generation.toLong(), sizes.stateRevision.toLong(), state) != STATUS_OK) return null
         return try {
@@ -712,16 +723,32 @@ internal object NexaPortableBindings {
         runtimeHandle: Long,
         functionId: UInt,
         outputBytes: ByteBuffer,
+    ): NexaPortableProgramResult =
+        invoke(runtimeHandle, functionId, emptyList(), outputBytes)
+
+    fun invoke(
+        runtimeHandle: Long,
+        functionId: UInt,
+        arguments: List<NexaPortableValue>,
+        outputBytes: ByteBuffer,
     ): NexaPortableProgramResult {
-        if (runtimeHandle == 0L || !outputBytes.isDirect || outputBytes.isReadOnly) {
+        if (runtimeHandle == 0L || !outputBytes.isDirect || outputBytes.isReadOnly || arguments.size > MAX_ASYNC_ARGUMENTS) {
             return NexaPortableProgramResult.InvalidBuffer
         }
         val output = outputBytes.slice()
         if (output.remaining() > MAX_PROGRAM_BYTES) return NexaPortableProgramResult.InvalidBuffer
         val encodedResult = ByteBuffer.allocateDirect(INVOKE_RESULT_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         val status = try {
-            nativeInvoke(runtimeHandle, functionId.toLong(), encodedResult, output)
+            if (arguments.isEmpty()) {
+                nativeInvoke(runtimeHandle, functionId.toLong(), encodedResult, output)
+            } else {
+                val encodedArgs = NexaPortableAsyncWire.encodeValues(arguments)
+                val argsBuf = NexaPortableAsyncWire.directInput(encodedArgs)
+                nativeInvokeArgs(runtimeHandle, functionId.toLong(), argsBuf, arguments.size, encodedResult, output)
+            }
         } catch (_: IllegalArgumentException) {
+            return NexaPortableProgramResult.InvalidBuffer
+        } catch (_: ArithmeticException) {
             return NexaPortableProgramResult.InvalidBuffer
         }
         if (status == STATUS_BUFFER_TOO_SMALL) {
@@ -1123,6 +1150,9 @@ internal object NexaPortableBindings {
     }
 
     @JvmStatic
+    private external fun nativeArbitrateLiveDeferral(signalBits: Int): Int
+
+    @JvmStatic
     private external fun nativeCreateRuntime(initialGeneration: Long): Long
 
     @JvmStatic
@@ -1187,6 +1217,50 @@ internal object NexaPortableBindings {
         functionId: Long,
         outputResult: ByteBuffer,
         outputBytes: ByteBuffer,
+    ): Int
+
+    @JvmStatic
+    private external fun nativeInvokeArgs(
+        runtimeHandle: Long,
+        functionId: Long,
+        encodedArguments: ByteBuffer,
+        argumentCount: Int,
+        outputResult: ByteBuffer,
+        outputBytes: ByteBuffer,
+    ): Int
+
+    fun setSandboxRoot(handle: Long, path: String): Int =
+        nativeSetSandboxRoot(handle, NexaPortableAsyncWire.directInput(path.encodeToByteArray()))
+
+    fun setEnvMetrics(
+        handle: Long,
+        screenWidth: Double,
+        screenHeight: Double,
+        isDarkMode: Boolean,
+        canGoBack: Boolean,
+        insetTop: Double,
+        insetBottom: Double,
+        insetLeading: Double,
+        insetTrailing: Double,
+    ): Int = nativeSetEnvMetrics(
+        handle, screenWidth, screenHeight, isDarkMode, canGoBack,
+        insetTop, insetBottom, insetLeading, insetTrailing,
+    )
+
+    @JvmStatic
+    private external fun nativeSetSandboxRoot(runtimeHandle: Long, utf8Path: ByteBuffer): Int
+
+    @JvmStatic
+    private external fun nativeSetEnvMetrics(
+        runtimeHandle: Long,
+        screenWidth: Double,
+        screenHeight: Double,
+        isDarkMode: Boolean,
+        canGoBack: Boolean,
+        insetTop: Double,
+        insetBottom: Double,
+        insetLeading: Double,
+        insetTrailing: Double,
     ): Int
 
     @JvmStatic private external fun nativeEnableNavigation(handle: Long): Int

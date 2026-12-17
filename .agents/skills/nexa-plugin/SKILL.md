@@ -59,8 +59,10 @@ typed C++ contract header.
   genuinely part of the shared language contract.
 - Do not implement SQLite, MMKV, maps, or any other catalog integration just because it exists. Build
   what was asked, or establish the plugin-system capability it depends on.
-- There is no package manager or install workflow. Do not describe a plugin as installable; a local
-  `.nx` app declares it with `plugin "path" as Namespace`.
+- Apps can declare a local plugin path or a configured package ID. Resolve local or pinned Git
+  dependencies through the [project configuration](../../../docs/getting-started.md); do not
+  invent a registry or an install command. A new native contract, permission, or dependency
+  requires a rebuilt host, not a signed OTA patch.
 
 ## Contract capabilities
 
@@ -100,21 +102,18 @@ typed C++ contract header.
 
 ## Platform requirements
 
-Read platform requirements from the package's `plugin.config.nx`; run
-`nexa plugin check <package>` after edits. The human-facing root README has a
-generated summary of published packages and their deployment floors; its gate
-is `cargo test -p nexa-cli --test plugin_reference`. `docs/plugins.md` is the
-plugin creation guide, not a catalog of existing packages.
+Read platform requirements from the package's `plugin.config.nx`. The root README's generated
+plugin index is checked by the [generated documentation gates](../../../AGENTS.md#generated-documentation).
+Use [the plugin guide](../../../docs/plugins.md) for authoring, not as a catalog of packages.
 
 ## Worked example
 
-[`examples/plugins/fast-math/`](../../../examples/plugins) is a complete native package: manifest,
+[`examples/plugins/fast-math/`](../../../examples/plugins/fast-math/) is a complete native package: manifest,
 `.nxid` contract, and C++ implementation. Read it before writing your first one.
 
 ## Verification
 
-```bash
-export CARGO_TARGET_DIR=/tmp/nexa-verification-target
-nexa plugin check plugins/<name>
-cargo check --workspace --all-targets && cargo clippy --workspace --all-targets
-```
+Run `nexa plugin check <package-directory>` and verify a consumer app on the supported targets.
+If the framework or generator changed, choose the [repository checks](../../../AGENTS.md#verification)
+and use the checkout's existing Cargo target and wrapper. Report any native checks skipped because
+the SDK or dependencies were unavailable.

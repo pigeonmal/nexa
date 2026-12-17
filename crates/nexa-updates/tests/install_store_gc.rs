@@ -734,6 +734,108 @@ fn live_prepared_and_committed_candidate_survives_gc_until_promotion() {
 }
 
 #[test]
+fn live_crash_before_commit_retries_but_crash_after_commit_rolls_back() {
+    let fx = fixture();
+    let lkg_resources = resources(&[("assets/lkg.bin", patterned(0x71, 2048))]);
+    let live_resources = resources(&[("assets/live.bin", patterned(0x82, 4096))]);
+    let live_bundle = bundle(&fx, 3, ActivationPolicy::Live, live_resources.clone());
+    let live_digest = Sha256Digest::of(&live_bundle);
+
+    for retain_lkg in [false, true] {
+        let dir = nexa_testkit::TempDir::new("nexa-gc-live-crash");
+        let live_path = artifact_path(dir.path(), live_digest);
+        let lkg_digest = {
+            let mut store = initialize_with_policy(&fx, dir.path(), ActivationPolicy::Live);
+            let lkg_digest =
+                retain_lkg.then(|| promote_to_last_known_good(&fx, &mut store, 2, &lkg_resources));
+            store.stage_bundle(&live_bundle).expect("stage live bundle");
+            assert!(matches!(
+                store.prepare_live(None).expect("prepare live bundle"),
+                LiveActivationOutcome::Prepared(_)
+            ));
+            // Process stops before the native swap is committed.
+            lkg_digest
+        };
+
+        let expected_slot = if retain_lkg {
+            RecoverySlot::LastKnownGood
+        } else {
+            RecoverySlot::Baseline
+        };
+        {
+            let mut store = reopen(&fx, dir.path());
+            assert_eq!(store.ledger().active_slot(), expected_slot);
+            assert_eq!(
+                store.ledger().candidate().map(|p| p.digest),
+                Some(live_digest)
+            );
+            assert!(
+                live_path.is_file(),
+                "an uncommitted candidate remains staged"
+            );
+            assert_eq!(
+                store
+                    .verified_candidate()
+                    .expect("candidate still verifies")
+                    .resources,
+                live_resources
+            );
+            let LiveActivationOutcome::Prepared(ticket) = store
+                .prepare_live(None)
+                .expect("prepare again after restart")
+            else {
+                panic!("a clean boundary must allow retry");
+            };
+            store.commit_live(ticket).expect("commit live swap");
+            assert_eq!(store.ledger().active_slot(), RecoverySlot::Candidate);
+            // Process stops after committing, before reporting health.
+        }
+
+        for _ in 0..2 {
+            let mut store = reopen(&fx, dir.path());
+            assert_eq!(store.ledger().active_slot(), expected_slot);
+            assert!(store.ledger().candidate().is_none());
+            assert!(!live_path.exists(), "unhealthy live bundle must be pruned");
+            assert!(baseline_path(&fx, dir.path()).is_file());
+            let selected = store.select_for_startup().expect("fallback selects");
+            if let Some(digest) = lkg_digest {
+                assert_eq!(selected.artifact_digest, digest);
+                assert_eq!(selected.resources, lkg_resources);
+            } else {
+                assert_eq!(selected.release_sequence, 1);
+                assert_eq!(selected.program_bytes, fx.baseline_bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_cached_baseline_repairs_from_embedded_bytes_without_resetting_known_good() {
+    let fx = fixture();
+    let directory = nexa_testkit::TempDir::new("nexa-gc-repair-baseline");
+    let root = directory.path();
+    let mut store = initialize(&fx, root);
+    let known_good = promote_to_last_known_good(&fx, &mut store, 2, &BTreeMap::new());
+    drop(store);
+
+    let ledger_path = root.join("install-state.json");
+    let ledger = std::fs::read(&ledger_path).unwrap();
+    let cache_path = baseline_path(&fx, root);
+    std::fs::remove_file(&cache_path).unwrap();
+    let mut recovered = reopen(&fx, root);
+    assert_eq!(std::fs::read(&cache_path).unwrap(), fx.baseline_bytes);
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), ledger);
+    let healthy = recovered.select_for_startup().unwrap();
+    assert_eq!(healthy.release_sequence, 2);
+    assert_eq!(healthy.artifact_digest, known_good);
+
+    recovered.report_active_failure().unwrap();
+    let fallback = recovered.select_for_startup().unwrap();
+    assert_eq!(fallback.release_sequence, 1);
+    assert_eq!(fallback.program_bytes, fx.baseline_bytes);
+}
+
+#[test]
 fn initialize_prunes_preexisting_stray_artifacts() {
     let fx = fixture();
     let dir = nexa_testkit::TempDir::new("nexa-gc-initialize");

@@ -122,10 +122,20 @@ fn dependency_source(
     } else {
         cached_checkout(project_root, git, revision)?
     };
-    let root = package
-        .as_deref()
-        .map(|subdirectory| repo.join(subdirectory))
-        .unwrap_or(repo);
+    let repository_root =
+        fs::canonicalize(&repo).map_err(|error| format!("{}: {error}", repo.display()))?;
+    let candidate = match &package {
+        Some(subdirectory) => repository_root.join(subdirectory),
+        None => repository_root.clone(),
+    };
+    let root = fs::canonicalize(&candidate)
+        .map_err(|error| format!("{}: {error}", candidate.display()))?;
+    if !root.starts_with(&repository_root) {
+        return Err(format!(
+            "Git dependency `{}` package resolves outside the pinned repository",
+            dependency.alias
+        ));
+    }
     Ok(DependencySource {
         root,
         source: format!("git:{git}"),

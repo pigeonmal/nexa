@@ -46,7 +46,7 @@ enum NexaPortableProgramDecoder {
     ) throws -> NexaPortableDecodedProgram {
         let sections = try decodeContainer(snapshot.program)
         let manifest = try decodeManifest(sections[1], allSections: sections)
-        guard manifest.minimumRuntimeABI <= 12, manifest.semanticContractVersion == 1 else {
+        guard manifest.minimumRuntimeABI <= 15, manifest.semanticContractVersion == 1 else {
             throw NexaPortableProgramDecodeError.unsupportedVersion
         }
         let constants = try decodeConstants(
@@ -1240,6 +1240,8 @@ enum NexaPortableProgramDecoder {
 
         var built: [UInt64: NexaPortableNode] = [:]
         built.reserveCapacity(template.nodes.count)
+        // Post-order classification avoids rewalking branches for every link.
+        var inertNavigationLabels = Set<UInt64>()
         var initialBindings: [NexaPortableBindingUpdate] = []
         var stateBindings: [UInt32: [NexaPortableBindingKey]] = [:]
         var presentation = NexaPortableScreenPresentation()
@@ -1564,6 +1566,18 @@ enum NexaPortableProgramDecoder {
             // primary value bindings (see `styleFieldBindingIDs`).
             let dynamicBindingIDs = Set(styleSplit.dynamicFields.flatMap { styleFieldBindingIDs($0.1) })
             let values = styleSplit.values
+            if minimumRuntimeABI >= 13,
+               [1, 3, 4, 5, 6].contains(node.kind),
+               node.functions.isEmpty,
+               styleSplit.style?.selectable != true,
+               node.children.allSatisfy({ inertNavigationLabels.contains($0) }),
+               styleSplit.dynamicFields.allSatisfy({ field, _ in
+                   // Reserved adapter/control metadata can turn a layout
+                   // node into an interactive native view; do not allow it.
+                   (1...35).contains(field) || (40...41).contains(field) || (50...64).contains(field)
+               }) {
+                inertNavigationLabels.insert(id)
+            }
             var output: NexaPortableNode
             switch node.kind {
             case 1:
@@ -1858,6 +1872,25 @@ enum NexaPortableProgramDecoder {
                 guard minimumRuntimeABI >= 2 else {
                     throw NexaPortableProgramDecodeError.unsupportedVersion
                 }
+                var values = values
+                var fastListComponentRefToken: Int64? = nil
+                var fastListOptions: NexaPortableFastListOptions? = nil
+                if minimumRuntimeABI >= 14 {
+                    if case let .constant(cid)? = values.last,
+                       let constant = constants[safe: Int(cid)],
+                       case let .i64(token) = constant {
+                        fastListComponentRefToken = token
+                        values.removeLast()
+                    }
+                    if values.count >= 2,
+                       case .i64(16) = values[values.count - 2],
+                       case let .constant(cid) = values[values.count - 1],
+                       let constant = constants[safe: Int(cid)],
+                       case let .string(rawOptions) = constant {
+                        fastListOptions = NexaPortableFastListOptions.parse(rawOptions)
+                        values.removeLast(2)
+                    }
+                }
                 // ABI 8 collection plans: [collection extraction,
                 // I64(12)] reuses the count path with a ListLength
                 // extraction count; I64(13) (sections) carries the
@@ -1923,6 +1956,12 @@ enum NexaPortableProgramDecoder {
                             headerTemplates: childSlots[0],
                             rowTemplate: childSlots[1][0]
                         )
+                        if let fastListOptions {
+                            output = .styled(id: id, style: NexaPortableStyleSpec(fastListOptions: fastListOptions), child: output)
+                        }
+                        if let fastListComponentRefToken {
+                            output = .componentRef(id: id, token: fastListComponentRefToken, child: output)
+                        }
                         break
                     }
                     guard abi8Tag == 12 || abi8Tag == 14,
@@ -1962,6 +2001,12 @@ enum NexaPortableProgramDecoder {
                             horizontal: abi8Tag == 14
                         )
                     )
+                    if let fastListOptions {
+                        output = .styled(id: id, style: NexaPortableStyleSpec(fastListOptions: fastListOptions), child: output)
+                    }
+                    if let fastListComponentRefToken {
+                        output = .componentRef(id: id, token: fastListComponentRefToken, child: output)
+                    }
                     break
                 }
                 if horizontalCount && minimumRuntimeABI < 12 {
@@ -2023,40 +2068,52 @@ enum NexaPortableProgramDecoder {
                     throw NexaPortableProgramDecodeError.unsupportedProgramShape("FastList requires one row template")
                 }
                 output = .virtualizedCount(id: id, count: count, rowTemplate: rowTemplate, horizontal: horizontalCount)
+                if let fastListOptions {
+                    output = .styled(id: id, style: NexaPortableStyleSpec(fastListOptions: fastListOptions), child: output)
+                }
+                if let fastListComponentRefToken {
+                    output = .componentRef(id: id, token: fastListComponentRefToken, child: output)
+                }
             case 9:
                 guard minimumRuntimeABI >= 2 else {
                     throw NexaPortableProgramDecodeError.unsupportedVersion
                 }
-                // The label child may itself be styled (ABI 7 wrapper).
-                let labelTitle: NexaPortableText?
-                if childSlots.count == 1, childSlots[0].count == 1 {
-                    switch childSlots[0][0] {
-                    case let .text(_, title):
-                        labelTitle = title
-                    case let .styled(_, _, child):
-                        if case let .text(_, title) = child {
-                            labelTitle = title
-                        } else {
-                            labelTitle = nil
-                        }
-                    default:
-                        labelTitle = nil
-                    }
-                } else {
-                    labelTitle = nil
-                }
-                guard !values.isEmpty,
+                guard (1...37).contains(values.count),
                       node.childSlots.count == 1,
                       childSlots.count == 1,
                       childSlots[0].count == 1,
                       node.functions.isEmpty,
                       case .i64(let rawDestination) = values[0],
                       let destination = UInt32(exactly: rawDestination),
-                      templateIDs.contains(destination),
-                      let title = labelTitle else {
-                    throw NexaPortableProgramDecodeError.unsupportedProgramShape("NavigationLink requires one valid I64 screen destination and one Text label")
+                      templateIDs.contains(destination) else {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                        "NavigationLink requires one valid I64 screen destination and one label root")
                 }
-                output = .navigate(id: id, title: title, destination: UInt64(destination))
+                if minimumRuntimeABI >= 13, !inertNavigationLabels.contains(node.childSlots[0][0]) {
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                        "NavigationLink label must be an inert text, layout, or image subtree")
+                }
+                let label = childSlots[0][0]
+                switch label {
+                case let .text(_, title):
+                    output = .navigate(id: id, title: title, destination: UInt64(destination))
+                case _ where minimumRuntimeABI >= 13:
+                    guard values.count == 1 else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "Rich NavigationLink labels do not support destination arguments")
+                    }
+                    output = .navigateLabel(id: id, label: label, destination: UInt64(destination))
+                case let .styled(_, _, child):
+                    // Previous hosts accepted styled Text but rendered its title only.
+                    guard case let .text(_, title) = child else {
+                        throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                            "NavigationLink requires a Text label below ABI 13")
+                    }
+                    output = .navigate(id: id, title: title, destination: UInt64(destination))
+                default:
+                    throw NexaPortableProgramDecodeError.unsupportedProgramShape(
+                        "NavigationLink requires a Text label below ABI 13")
+                }
                 if values.count > 1 {
                     // ABI 8 navigation arguments (values[1...] in
                     // destination-parameter order) ride the styled

@@ -392,6 +392,8 @@ struct NexaOTALiveHandoffHarness {
         switch node {
         case let .navigate(_, _, destination):
             return [destination]
+        case let .navigateLabel(_, label, destination):
+            return [destination] + navigateNodes(in: label)
         case let .column(_, _, children), let .row(_, _, children), let .stack(_, children):
             return children.flatMap(navigateNodes(in:))
         case let .branch(_, _, child), let .styled(_, _, child), let .componentRef(_, _, child):
@@ -422,6 +424,8 @@ struct NexaOTALiveHandoffHarness {
             return imageNode(in: rowTemplate)
         case let .virtualizedSections(_, _, _, headerTemplates, rowTemplate):
             return (headerTemplates + [rowTemplate]).lazy.compactMap(imageNode(in:)).first
+        case let .navigateLabel(_, label, _):
+            return imageNode(in: label)
         case .text, .button, .navigate:
             return nil
         }

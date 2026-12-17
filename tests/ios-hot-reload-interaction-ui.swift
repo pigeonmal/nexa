@@ -23,6 +23,7 @@ final class NexaHotReloadInteractionTests: XCTestCase {
         app.launch()
 
         XCTAssertTrue(app.staticTexts["Home Screen"].waitForExistence(timeout: 45))
+        XCTAssertFalse(app.buttons["Invalid Root Back"].exists)
         assertDirection(.rightToLeft, in: app)
         let stackUnderlay = app.staticTexts["Stack Underlay"]
         let stackOverlay = app.staticTexts["Stack Overlay V1"]
@@ -74,12 +75,14 @@ final class NexaHotReloadInteractionTests: XCTestCase {
         XCTAssertTrue(openDetails.waitForExistence(timeout: 10))
         openDetails.tap()
         XCTAssertTrue(app.staticTexts["Details V1"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Return to Home"].waitForExistence(timeout: 10))
 
         let pick = app.buttons["Pick contact"]
         XCTAssertTrue(pick.waitForExistence(timeout: 10))
         pick.tap()
         let alice = app.buttons["Choose Alice"]
         XCTAssertTrue(alice.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Hidden Picker Back"].exists)
         alice.tap()
         XCTAssertTrue(app.staticTexts["Picked: Alice"].waitForExistence(timeout: 10))
 

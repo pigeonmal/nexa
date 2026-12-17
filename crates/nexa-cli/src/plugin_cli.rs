@@ -20,11 +20,7 @@ use nexa_plugin_idl::{PluginIdl, manifest};
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
-        Some("new") => init(&args[1..]),
-        Some("init") => {
-            eprintln!("`nexa plugin init` is deprecated; use `nexa plugin new`.");
-            init(&args[1..])
-        }
+        Some("new") => scaffold_command(&args[1..]),
         Some("check") => check(&args[1..]),
         Some("generate") => generate(&args[1..]),
         Some("doc") => document(&args[1..]),
@@ -36,8 +32,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn usage() -> String {
-    "Usage:\n  nexa plugin new <plugin.id> --out <directory> [--name <TypeName>] [--kind native|pure]\n  nexa plugin check <package-directory|native.nxid>\n  nexa plugin generate <package-directory|native.nxid> --target <swift|kotlin|cpp> [--package <name>] [--out <directory>]\n  nexa plugin doc <package-directory|native.nxid> [--out <file>]\n\n`nexa plugin init` is deprecated; use `nexa plugin new`."
+pub(crate) fn usage() -> String {
+    "Usage:\n  nexa plugin new <plugin.id> --out <directory> [--name <TypeName>] [--kind native|pure]\n  nexa plugin check <package-directory|native.nxid>\n  nexa plugin generate <package-directory|native.nxid> --target <swift|kotlin|cpp> [--package <name>] [--out <directory>]\n  nexa plugin doc <package-directory|native.nxid> [--out <file>]"
         .to_owned()
 }
 
@@ -77,7 +73,7 @@ fn document(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn init(args: &[String]) -> Result<(), String> {
+fn scaffold_command(args: &[String]) -> Result<(), String> {
     let mut id = None;
     let mut out = None;
     let mut name = None;
@@ -1123,7 +1119,7 @@ fn collect_files(root: &Path, pattern: &str, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::{kotlin_requires_compose_classpath, run};
-    use std::{fs, path::Path};
+    use std::fs;
 
     #[test]
     fn compose_imports_require_the_generated_android_host_classpath() {
@@ -1139,39 +1135,28 @@ mod tests {
     }
 
     #[test]
-    fn plugin_init_remains_a_deprecated_compatibility_alias() {
-        let new_dir = nexa_testkit::VacantDir::new("nexa-plugin-new");
-        let init_dir = nexa_testkit::VacantDir::new("nexa-plugin-init");
-        let new_args = vec![
-            "new".to_owned(),
-            "dev.example.sensor".to_owned(),
-            "--out".to_owned(),
-            new_dir.path().display().to_string(),
-        ];
-        let init_args = vec![
-            "init".to_owned(),
-            "dev.example.sensor".to_owned(),
-            "--out".to_owned(),
-            init_dir.path().display().to_string(),
-        ];
-        run(&new_args).expect("plugin new should create a package");
-        run(&init_args).expect("plugin init should remain a valid alias");
-
+    fn plugin_new_scaffolds_a_valid_package() {
+        let directory = nexa_testkit::VacantDir::new("nexa-plugin-new");
+        let out = directory.path().display().to_string();
+        run(&[
+            "new".into(),
+            "dev.example.sensor".into(),
+            "--out".into(),
+            out.clone(),
+        ])
+        .expect("plugin new should create a package");
         for file in [
             "native.nxid",
             "plugin.config.nx",
             "ios/Sources/SensorImpl.swift",
             "android/src/main/kotlin/dev/nexa/plugin/SensorImpl.kt",
         ] {
-            assert_eq!(
-                fs::read(new_dir.path().join(file)).expect("new scaffold file"),
-                fs::read(init_dir.path().join(file)).expect("init scaffold file"),
-                "alias output should be identical for {}",
-                Path::new(file).display(),
-            );
+            assert!(directory.path().join(file).is_file(), "missing {file}");
         }
-        let check_args = vec!["check".to_owned(), new_dir.path().display().to_string()];
-        run(&check_args).expect("new scaffold should pass plugin validation");
+        run(&["check".into(), out]).expect("new scaffold should pass plugin validation");
+        let error = run(&["init".into()]).unwrap_err();
+        assert!(error.contains("unknown plugin subcommand `init`"));
+        assert!(error.contains("nexa plugin new"));
     }
 
     #[test]

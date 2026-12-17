@@ -29,3 +29,6 @@ rcgen = "0.13"
 rustls = { version = "0.23", features = ["ring"] }
 tokio-rustls = "0.26"
 futures = "0.3"
+
+[build-dependencies]
+nexa-program = { path = "../nexa-program" }

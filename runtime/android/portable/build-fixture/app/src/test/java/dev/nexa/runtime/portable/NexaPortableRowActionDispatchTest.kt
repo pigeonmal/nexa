@@ -1,6 +1,7 @@
 package dev.nexa.runtime.portable
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,6 +25,35 @@ import org.junit.Test
  *    keeps the static spec color when catalogs are supplied.
  */
 class NexaPortableRowActionDispatchTest {
+
+    @Test
+    fun dynamicStyleOnlyCopiesOverriddenEdgesAndKeepsTintSemantics() {
+        val bindings = NexaPortableBindingState()
+        val authoredMargins = listOf(1.0, 2.0, 3.0, 4.0)
+        val authoredPadding = listOf(5.0, 6.0, 7.0, 8.0)
+        val spec = NexaPortableStyleSpec(
+            padding = authoredPadding,
+            margin = authoredMargins,
+            dynamicFields = listOf(
+                NexaPortableStyleFieldValue(
+                    26, NexaPortableValueSource.ConstantValue(NexaPortableValue.IntValue(11)),
+                ),
+                NexaPortableStyleFieldValue(
+                    29, NexaPortableValueSource.ConstantValue(NexaPortableValue.StringValue("invalid")),
+                ),
+                NexaPortableStyleFieldValue(
+                    41, NexaPortableValueSource.ConstantValue(NexaPortableValue.StringValue("#112233")),
+                ),
+            ),
+        )
+        val resolved = spec.resolvedWithDynamicFields(bindings, rowIndex = null)!!
+        assertSame(authoredMargins, resolved.margin)
+        assertEquals(listOf(5.0, 11.0, 7.0, 8.0), resolved.padding)
+        assertEquals(listOf(5.0, 6.0, 7.0, 8.0), authoredPadding)
+        assertEquals(NexaPortableStyleColor.Rgba(0x11, 0x22, 0x33, 0xff), resolved.tint)
+        assertTrue(resolved.glass)
+        assertTrue(resolved.dynamicFields.isEmpty())
+    }
 
     private val fingerprint = ByteArray(32) { 7 }
 

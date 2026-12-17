@@ -44,11 +44,17 @@ fi
 
 macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
 host_arch="$(uname -m)"
+target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+if [[ "$target_dir" != /* ]]; then target_dir="$repo_root/$target_dir"; fi
+CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" build --locked -p nexa-runtime-ffi --features ota-store --release
+ffi_library="$target_dir/release/libnexa_runtime_ffi.a"
 xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
   -strict-concurrency=complete -parse-as-library -emit-executable \
   -sdk "$macos_sdk" -I runtime/ios/bindings \
   -target "${host_arch}-apple-macosx14.0" \
   -module-cache-path "$scratch/codec-module-cache" \
+  -L "$(dirname "$ffi_library")" -lnexa_runtime_ffi \
+  -Xlinker -rpath -Xlinker "$(dirname "$ffi_library")" \
   -D NEXA_ENABLE_OTA_STORE -Xcc -DNEXA_ENABLE_OTA_STORE \
   runtime/ios/updates/NexaUpdateStoreTypes.swift \
   runtime/ios/updates/NexaUpdateResourceFrame.swift \
@@ -60,10 +66,6 @@ xcrun --sdk macosx swiftc -warnings-as-errors -swift-version 6 \
 
 # Exercise the Swift actor against the real Rust install store and program
 # loader. The fixture key is deterministic and is only trusted by this test.
-target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
-if [[ "$target_dir" != /* ]]; then target_dir="$repo_root/$target_dir"; fi
-python3 "$repo_root/scripts/cargo-safe.py" build --locked -p nexa-runtime-ffi --features ota-store --release
-ffi_library="$target_dir/release/libnexa_runtime_ffi.a"
 CARGO_TARGET_DIR="$target_dir" python3 "$repo_root/scripts/cargo-safe.py" run --quiet --locked \
   --manifest-path runtime/ios/portable/fixture/delta-generator/Cargo.toml -- \
   signed-update runtime/ios/portable/fixture/portable-counter.nxb \

@@ -130,6 +130,45 @@ enum NexaPortableStyleButtonShape: Equatable {
 /// optional (absent = native default); enum codes follow IR declaration
 /// order. Edge insets are [top, bottom, leading, trailing]. Hosts apply
 /// present fields in declaration order via the `.styled` node wrapper.
+struct NexaPortableFastListOptions: Equatable {
+    var itemExtent: Double? = nil
+    var gap: Double = 0
+    var reverseLayout: Bool = false
+    var showDividers: Bool = true
+    var hideHorizontalScrollbar: Bool = false
+    var hideVerticalScrollbar: Bool = false
+    var pageSnap: Bool = false
+
+    static func parse(_ raw: String) -> Self {
+        var options = Self()
+        for part in raw.split(separator: ";", omittingEmptySubsequences: true) {
+            let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard kv.count == 2 else { continue }
+            let key = kv[0]
+            let val = String(kv[1])
+            switch key {
+            case "itemExtent":
+                if !val.isEmpty, let v = Double(val), v.isFinite, v > 0 { options.itemExtent = v }
+            case "gap":
+                if let v = Double(val), v.isFinite, v >= 0 { options.gap = v }
+            case "reverse":
+                options.reverseLayout = (val == "1")
+            case "dividers":
+                options.showDividers = (val == "1")
+            case "hideH":
+                options.hideHorizontalScrollbar = (val == "1")
+            case "hideV":
+                options.hideVerticalScrollbar = (val == "1")
+            case "pageSnap":
+                options.pageSnap = (val == "1")
+            default:
+                break
+            }
+        }
+        return options
+    }
+}
+
 struct NexaPortableStyleSpec: Equatable {
     var padding: [Double]? = nil
     var margin: [Double]? = nil
@@ -151,6 +190,7 @@ struct NexaPortableStyleSpec: Equatable {
     var scale: Double? = nil
     var scaleY: Double? = nil
     var offsetY: Double? = nil
+    var fastListOptions: NexaPortableFastListOptions? = nil
     var rotation: Double? = nil
     var blur: Double? = nil
     var clipRounded: Double? = nil
@@ -224,6 +264,8 @@ indirect enum NexaPortableNode: Identifiable {
     /// renders its child (hosts dispatch the hook at transitions).
     case branch(id: UInt64, source: NexaPortableValueSource, child: NexaPortableNode)
     case navigate(id: UInt64, title: NexaPortableText, destination: UInt64)
+    /// ABI 13 preserves a rich NavigationLink label as a portable subtree.
+    case navigateLabel(id: UInt64, label: NexaPortableNode, destination: UInt64)
     case virtualizedCount(id: UInt64, count: NexaPortableCount, rowTemplate: NexaPortableNode, horizontal: Bool)
     /// ABI 8 sectioned FastList (wire tag 13): `sections` is the outer
     /// list length extraction, `collection` walks to the list-of-lists
@@ -248,7 +290,7 @@ indirect enum NexaPortableNode: Identifiable {
         case let .text(id, _), let .column(id, _, _), let .row(id, _, _),
              let .image(id, _, _, _, _, _, _, _),
              let .button(id, _, _), let .stack(id, _), let .branch(id, _, _),
-             let .navigate(id, _, _), let .virtualizedCount(id, _, _, _),
+             let .navigate(id, _, _), let .navigateLabel(id, _, _), let .virtualizedCount(id, _, _, _),
              let .virtualizedSections(id, _, _, _, _),
              let .styled(id, _, _),
              let .componentRef(id, _, _): id

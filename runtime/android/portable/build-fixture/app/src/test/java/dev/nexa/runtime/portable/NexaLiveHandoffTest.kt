@@ -11,8 +11,8 @@ import org.junit.Test
 /**
  * Phase 7 Track 1: native NXAH v1 encoder golden vector (bytes generated
  * by the Rust `AotStateHandoff` encoder; the Rust FFI tests decode the
- * same vector and assert identical entries) plus the deterministic
- * Live-deferral arbitration table. JVM-only; no device or native library.
+ * same vector and assert identical entries) plus the host-side
+ * Live-deferral wire adapter. JVM-only; no device or native library.
  */
 class NexaLiveHandoffTest {
     @Test
@@ -59,70 +59,50 @@ class NexaLiveHandoffTest {
     }
 
     @Test
-    fun deferralArbitrationIsDeterministicWithDocumentedPrecedence() {
-        fun reason(signals: NexaLiveDeferralSignals) =
-            NexaLiveDeferralArbitration.reasonFor(signals)
+    fun deferralAdapterPacksEachObservationAndTrustsKnownRustWireResult() {
+        val observations = listOf(
+            NexaLiveDeferralSignals(nativeTransitionInProgress = true),
+            NexaLiveDeferralSignals(criticalFlowDepth = 2),
+            NexaLiveDeferralSignals(asyncWorkInFlight = true),
+            NexaLiveDeferralSignals(textInputFocused = true),
+            NexaLiveDeferralSignals(navigationIncompatible = true),
+            NexaLiveDeferralSignals(stateSchemaIncompatible = true),
+            NexaLiveDeferralSignals(persistentMigrationNotRollbackSafe = true),
+        )
+        observations.forEachIndexed { index, signals ->
+            assertEquals(1 shl index, NexaLiveDeferralArbitration.signalBits(signals))
+        }
+        assertEquals(0, NexaLiveDeferralArbitration.signalBits(NexaLiveDeferralSignals(criticalFlowDepth = -1)))
 
-        assertEquals(NexaPortableLiveDeferReason.SAFE, reason(NexaLiveDeferralSignals()))
-        assertEquals(
-            NexaPortableLiveDeferReason.UNSAFE_TRANSACTION_BOUNDARY,
-            reason(NexaLiveDeferralSignals(textInputFocused = true)),
-        )
-        assertEquals(
-            NexaPortableLiveDeferReason.NONINTERRUPTIBLE_OPERATION,
-            reason(NexaLiveDeferralSignals(criticalFlowDepth = 1)),
-        )
-        assertEquals(
-            NexaPortableLiveDeferReason.NONINTERRUPTIBLE_OPERATION,
-            reason(NexaLiveDeferralSignals(asyncWorkInFlight = true)),
-        )
-        assertEquals(
-            NexaPortableLiveDeferReason.INCOMPATIBLE_CONTINUATION,
-            reason(NexaLiveDeferralSignals(navigationIncompatible = true)),
-        )
-        assertEquals(
-            NexaPortableLiveDeferReason.INCOMPATIBLE_STATE,
-            reason(NexaLiveDeferralSignals(stateSchemaIncompatible = true)),
-        )
-        assertEquals(
-            NexaPortableLiveDeferReason.PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE,
-            reason(NexaLiveDeferralSignals(persistentMigrationNotRollbackSafe = true)),
-        )
-
-        var all = NexaLiveDeferralSignals(
+        val all = NexaLiveDeferralSignals(
             nativeTransitionInProgress = true,
-            criticalFlowDepth = 2,
-            textInputFocused = true,
+            criticalFlowDepth = 1,
             asyncWorkInFlight = true,
+            textInputFocused = true,
             navigationIncompatible = true,
             stateSchemaIncompatible = true,
             persistentMigrationNotRollbackSafe = true,
         )
-        assertEquals(
-            NexaPortableLiveDeferReason.NATIVE_TRANSITION_IN_PROGRESS,
-            reason(all),
-        )
-        all = all.copy(nativeTransitionInProgress = false)
-        assertEquals(
-            NexaPortableLiveDeferReason.NONINTERRUPTIBLE_OPERATION,
-            reason(all),
-        )
-        all = all.copy(criticalFlowDepth = 0, asyncWorkInFlight = false)
+        for (reason in NexaPortableLiveDeferReason.entries) {
+            assertEquals(reason, NexaLiveDeferralArbitration.reasonFor(all) { bits ->
+                assertEquals(0x7f, bits)
+                reason.wireValue
+            })
+        }
+    }
+
+    @Test
+    fun deferralAdapterFailsClosedOnNativeFailureOrUnknownReason() {
+        val signals = NexaLiveDeferralSignals()
+        for (unknown in listOf(-1, 7, Int.MAX_VALUE)) {
+            assertEquals(
+                NexaPortableLiveDeferReason.UNSAFE_TRANSACTION_BOUNDARY,
+                NexaLiveDeferralArbitration.reasonFor(signals) { unknown },
+            )
+        }
         assertEquals(
             NexaPortableLiveDeferReason.UNSAFE_TRANSACTION_BOUNDARY,
-            reason(all),
-        )
-        all = all.copy(textInputFocused = false)
-        assertEquals(
-            NexaPortableLiveDeferReason.INCOMPATIBLE_CONTINUATION,
-            reason(all),
-        )
-        all = all.copy(navigationIncompatible = false)
-        assertEquals(NexaPortableLiveDeferReason.INCOMPATIBLE_STATE, reason(all))
-        all = all.copy(stateSchemaIncompatible = false)
-        assertEquals(
-            NexaPortableLiveDeferReason.PERSISTENT_MIGRATION_NOT_ROLLBACK_SAFE,
-            reason(all),
+            NexaLiveDeferralArbitration.reasonFor(signals) { throw UnsatisfiedLinkError("legacy bridge") },
         )
     }
 
@@ -207,12 +187,12 @@ class NexaLiveHandoffTest {
             NexaLiveNavigationMapping.map(listOf(7u, 8u), registry, app),
         )
         // A deferral signal derived from an incompatible mapping is the
-        // documented incompatible-continuation reason.
+        // documented navigation observation sent to the arbiter.
         val incompatible = NexaLiveNavigationMapping.map(listOf(7u, 42u), registry, app)
         assertTrue(incompatible is NexaLiveNavigationMappingResult.Incompatible)
         assertEquals(
-            NexaPortableLiveDeferReason.INCOMPATIBLE_CONTINUATION,
-            NexaLiveDeferralArbitration.reasonFor(
+            1 shl 4,
+            NexaLiveDeferralArbitration.signalBits(
                 NexaLiveDeferralSignals(navigationIncompatible = true),
             ),
         )

@@ -33,7 +33,9 @@ app Welcome {
    that fits the request.
 2. **Plan only what matters.** Identify screens, navigation, state ownership, data flow, and native
    capabilities. Choose sensible defaults; ask only for missing information that would change
-   product behavior, data safety, or platform support.
+   product behavior, data safety, or platform support. If an app must update via OTA, check its
+   installed host contract and the [portable boundaries](../../../docs/status.md#portable-ota-boundaries)
+   before choosing features; AOT support does not imply OTA support.
 3. **Check the real API.** Read only the relevant entries in
    [`docs/components/README.md`](../../../docs/components/README.md), then consult the language or navigation
    guide for semantics. The catalog is authoritative; do not guess component names, parameters,
@@ -72,7 +74,7 @@ models/Task.nx         # shared value types
 - App state is for values shared across screens (including long-lived native handles such as databases, engines, and warm ML models); screen state belongs to one destination; component state belongs to one reusable instance.
 - Keep heavyweight native resources warm across tab switches: cancel pending operations in `onDisappear`, rather than disposing and reloading ML models or engines on every tab change.
 - Apps with `screen` declarations must provide a `NavigationStack` root in every top-level UI branch. For first-launch onboarding, switch directly at the `app` root (`if !onboardingCompleted { NavigationStack(root: Onboarding, showNavigationBar: false) } else { ... }`) instead of pushing `Onboarding` from `onAppear` or blocking behind a loading branch.
-- For full-screen layouts, custom headers, edge-to-edge cameras/maps, and onboarding (`PagePager(selected: page) { Tab(index: 0) { ... } }`), pass `showNavigationBar: false` on `NavigationStack`, set `width: Fill, height: Fill` on root containers, and apply `SystemInsets.top` / `SystemInsets.bottom` padding where content meets system bars.
+- For AOT full-screen layouts and custom headers, use `showNavigationBar: false` when appropriate. Keep root sizing and system-bar insets explicit. Do not offer hidden navigation chrome as an OTA feature without verifying the installed host supports it.
 - Avoid duplicated boilerplate: extract shared async workflows, snapshots, and error mapping into top-level `fn` / `async fn` helpers (never declare `fn` inside `screen`, and never nest `Task.launch` inside another `Task.launch`—use sequential `await` inside one task).
 - Annotate `let` bindings explicitly (`let items: Array<T> = []`) when initialized with empty collections, `Json.parse<T>`, `Int64` fallbacks, or `null` branches.
 - Use immutable values for fixed data and typed collections for lists. Use `Signal<T>` when a typed plugin API provides reactive external data.
@@ -97,5 +99,5 @@ The main commands are `nexa create`, `nexa fmt`, `nexa check`, `nexa dev`, `nexa
 ## Visual QA
 
 When a UI task changes appearance or interaction and Argent plus a simulator/emulator are available,
-use the `argent-ui-testing` workflow to exercise both platforms and compare the same screen state.
+use the argent skills workflow to exercise both platforms and compare the same screen state.
 Otherwise, compile both targets and state which device checks could not be run.

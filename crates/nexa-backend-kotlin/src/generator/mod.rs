@@ -6513,7 +6513,14 @@ public class NexaBottomSheetRef {
             );
         }
     });
-    if features.uses_network_api
+    // Route tokens and tab listeners use NexaRuntime even when an app
+    // has no platform API calls, plugins or background tasks.
+    if module
+        .screens
+        .iter()
+        .any(components::navigation::screen_has_non_scalar_route_params)
+        || features.uses_adaptive_tabs
+        || features.uses_network_api
         || features.uses_network_connectivity
         || features.uses_path_api
         || features.uses_permissions

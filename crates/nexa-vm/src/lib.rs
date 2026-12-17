@@ -35,11 +35,15 @@ use nexa_program::{
     TypeFingerprint, TypeKind,
 };
 
+mod native;
 mod snapshot;
 
+pub use native::NativeFunction;
+
 pub use snapshot::{
-    DecodedStateSnapshot, MAX_SNAPSHOT_VALUE_DEPTH, SnapshotCodecError, append_portable_value,
-    decode_portable_value, decode_state_snapshot, encode_portable_value, encode_state_snapshot,
+    DecodedStateSnapshot, MAX_SNAPSHOT_VALUE_DEPTH, RouteParameterPreparationError,
+    SnapshotCodecError, append_portable_value, decode_portable_value, decode_state_snapshot,
+    encode_portable_value, encode_state_snapshot,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -414,52 +418,51 @@ impl VmState {
     /// handles held only in suspended registers stay live by virtue of
     /// the caller retaining the same store).
     pub fn collect_garbage(&mut self) {
-        fn mark(value: &Value, heap: &BTreeMap<u64, HeapObject>, live: &mut BTreeSet<u64>) {
-            match value {
-                Value::Object { id, .. } => {
-                    if live.insert(*id)
-                        && let Some(object) = heap.get(id)
-                    {
-                        for field in &object.fields {
-                            mark(field, heap, live);
-                        }
-                    }
-                }
-                Value::List(items) => {
-                    for item in items {
-                        mark(item, heap, live);
-                    }
-                }
-                Value::Record { fields, .. } => {
-                    for field in fields {
-                        mark(field, heap, live);
-                    }
-                }
-                Value::Enum {
-                    payload: Some(payload),
-                    ..
-                } => {
-                    mark(payload, heap, live);
-                }
-                Value::Enum { .. } => {}
-                Value::Optional(Some(inner)) => {
-                    mark(inner, heap, live);
-                }
-                Value::Optional(None) => {}
-                Value::Closure { captures, .. } => {
-                    for capture in captures {
-                        mark(capture, heap, live);
-                    }
-                }
-                _ => {}
-            }
-        }
         if self.heap.is_empty() {
             return;
         }
         let mut live = BTreeSet::new();
-        for value in self.values.values() {
-            mark(value, &self.heap, &mut live);
+        // Keep only pending siblings, not the whole frontier. A chain of
+        // single fields needs no traversal stack.
+        let mut siblings: Vec<std::slice::Iter<'_, Value>> = Vec::new();
+        for root in self.values.values() {
+            let mut current = Some(root);
+            while let Some(value) = current.take().or_else(|| {
+                while let Some(sibling_iter) = siblings.last_mut() {
+                    if let Some(sibling) = sibling_iter.next() {
+                        return Some(sibling);
+                    }
+                    siblings.pop();
+                }
+                None
+            }) {
+                let children: &[Value] = match value {
+                    Value::Object { id, .. } => {
+                        if live.insert(*id)
+                            && let Some(object) = self.heap.get(id)
+                        {
+                            &object.fields
+                        } else {
+                            &[]
+                        }
+                    }
+                    Value::List(items) => items,
+                    Value::Record { fields, .. } => fields,
+                    Value::Enum {
+                        payload: Some(inner),
+                        ..
+                    }
+                    | Value::Optional(Some(inner)) => std::slice::from_ref(inner.as_ref()),
+                    Value::Closure { captures, .. } => captures,
+                    _ => &[],
+                };
+                if let Some((first, rest)) = children.split_first() {
+                    current = Some(first);
+                    if !rest.is_empty() {
+                        siblings.push(rest.iter());
+                    }
+                }
+            }
         }
         let mut reclaimed_bytes = 0usize;
         if self.heap.keys().all(|id| live.contains(id)) {
@@ -643,7 +646,7 @@ pub struct VmLimits {
 impl Default for VmLimits {
     fn default() -> Self {
         Self {
-            max_steps: 100_000,
+            max_steps: u64::MAX,
             max_call_depth: 64,
             max_registers_per_function: 4_096,
             max_instructions_per_function: 65_536,
@@ -973,6 +976,7 @@ fn same_constant(a: &Constant, b: &Constant) -> bool {
 }
 
 pub struct VerifiedProgram {
+    native: Option<Box<native::NativeDispatch>>,
     instance_id: u64,
     /// Function bodies behind `Arc` so a fork (`verify_fork`) can reuse the
     /// previous generation's unchanged bodies (and their cached analyses)
@@ -994,6 +998,8 @@ pub struct VerifiedProgram {
     state_fingerprints: BTreeMap<StateId, TypeFingerprint>,
     state_initializers: VmState,
     required_state_ids: BTreeSet<StateId>,
+    // Immutable instruction positions only; host signatures are transaction-local.
+    host_call_sites: BTreeMap<FunctionId, Vec<usize>>,
     /// Section-2 type descriptors by ID, retained so portable values can be
     /// reconstructed into nominal VM record/enum values type-awarely (see
     /// `snapshot::VerifiedProgram::state_from_portable`).
@@ -1012,6 +1018,12 @@ pub struct VerifiedProgram {
 
 static NEXT_PROGRAM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecutionEffects<'a> {
+    Normal,
+    Materialize(&'a BTreeMap<FunctionId, (usize, StateId)>),
+}
+
 struct ExecutionContext<'a, H: CapabilityHost> {
     state: &'a mut VmState,
     state_identities: &'a BTreeMap<StateId, StateIdentity>,
@@ -1025,6 +1037,19 @@ struct ExecutionContext<'a, H: CapabilityHost> {
     spawned: Vec<PendingSpawn>,
     /// Handle tokens cancelled during this execution.
     cancelled: Vec<u64>,
+    effects: ExecutionEffects<'a>,
+}
+
+impl<H: CapabilityHost> ExecutionContext<'_, H> {
+    fn require_effects(&self) -> Result<(), VmError> {
+        if self.effects != ExecutionEffects::Normal {
+            // Do not surface this as a host exception that bytecode can catch.
+            return Err(VmError::InvalidProgram(
+                "effects are unavailable during state-only execution".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 enum FrameOutcome {
@@ -1244,9 +1269,21 @@ fn build_state_maps(
 impl VerifiedProgram {
     /// Validate the complete program before exposing it to the executor.
     pub fn verify(program: PortableProgram, limits: VmLimits) -> Result<Self, VmError> {
+        Self::verify_with_native_functions(program, limits, &[])
+    }
+
+    /// Verify normally and bind only compatible, trusted AOT implementations.
+    /// Forked programs inherit the host registry, not its resolved bindings.
+    pub fn verify_with_native_functions(
+        program: PortableProgram,
+        limits: VmLimits,
+        registry: &[NativeFunction],
+    ) -> Result<Self, VmError> {
         program
             .validate()
             .map_err(|error| VmError::InvalidProgram(error.to_string()))?;
+        let native = (!registry.is_empty())
+            .then(|| Box::new(native::NativeDispatch::bind(&program, registry.into())));
         // Move (do not clone) the descriptor tables: `verify` owns the
         // program, and every fork candidate re-verifies a cloned program
         // through this path, so per-descriptor clones dominated fork cost.
@@ -1352,6 +1389,7 @@ impl VerifiedProgram {
         let mut function_results = BTreeMap::new();
         let mut state_types = BTreeMap::new();
         let mut required_state_ids = BTreeSet::new();
+        let mut host_call_sites = BTreeMap::<FunctionId, Vec<usize>>::new();
         for function in functions.values() {
             let result = function_result_type(function)?;
             let arity = infer_function_arity(function, limits.max_analysis_cells)?;
@@ -1364,8 +1402,11 @@ impl VerifiedProgram {
                     result,
                 },
             );
-            for instruction in &function.instructions {
+            for (pc, instruction) in function.instructions.iter().enumerate() {
                 match instruction {
+                    Instruction::CallHost { .. } | Instruction::CallHostAsync { .. } => {
+                        host_call_sites.entry(function.id).or_default().push(pc);
+                    }
                     Instruction::LoadState { dst, state } => {
                         required_state_ids.insert(*state);
                         let register_type =
@@ -1407,6 +1448,7 @@ impl VerifiedProgram {
             })
             .map_err(|_| VmError::ProgramIdentityExhausted)?;
         Ok(Self {
+            native,
             instance_id,
             functions,
             async_entries,
@@ -1419,6 +1461,7 @@ impl VerifiedProgram {
             state_fingerprints,
             state_initializers,
             required_state_ids,
+            host_call_sites,
             types: std::sync::Arc::new(types),
             limits,
             content_catalogs: ContentCatalogs::empty(),
@@ -1593,6 +1636,7 @@ impl VerifiedProgram {
         let mut function_results = BTreeMap::new();
         let mut state_types = BTreeMap::new();
         let mut required_state_ids = BTreeSet::new();
+        let mut host_call_sites = BTreeMap::<FunctionId, Vec<usize>>::new();
         for function in functions.values() {
             let cached = if reused.contains(&function.id) {
                 match (
@@ -1622,8 +1666,11 @@ impl VerifiedProgram {
                     result,
                 },
             );
-            for instruction in &function.instructions {
+            for (pc, instruction) in function.instructions.iter().enumerate() {
                 match instruction {
+                    Instruction::CallHost { .. } | Instruction::CallHostAsync { .. } => {
+                        host_call_sites.entry(function.id).or_default().push(pc);
+                    }
                     Instruction::LoadState { dst, state } => {
                         required_state_ids.insert(*state);
                         let register_type =
@@ -1665,6 +1712,10 @@ impl VerifiedProgram {
             })
             .map_err(|_| VmError::ProgramIdentityExhausted)?;
         Ok(Self {
+            native: previous
+                .native
+                .as_ref()
+                .map(|native| Box::new(native.rebind(program))),
             instance_id,
             functions,
             async_entries,
@@ -1687,6 +1738,7 @@ impl VerifiedProgram {
             state_fingerprints,
             state_initializers,
             required_state_ids,
+            host_call_sites,
             types,
             limits,
             content_catalogs: ContentCatalogs::empty(),
@@ -1750,8 +1802,13 @@ impl VerifiedProgram {
         host: &impl CapabilityHost,
     ) -> Result<BTreeMap<CapabilityId, CapabilitySignature>, VmError> {
         let mut host_signatures = BTreeMap::<CapabilityId, CapabilitySignature>::new();
-        for function in self.functions.values() {
-            for instruction in &function.instructions {
+        for (function_id, call_sites) in &self.host_call_sites {
+            let function = self
+                .functions
+                .get(function_id)
+                .ok_or(VmError::UnknownFunction(*function_id))?;
+            for &pc in call_sites {
+                let instruction = &function.instructions[pc];
                 let (capability, args, dst) = match instruction {
                     Instruction::CallHost {
                         capability,
@@ -1764,7 +1821,7 @@ impl VerifiedProgram {
                         dst,
                         ..
                     } => (*capability, args, *dst),
-                    _ => continue,
+                    _ => unreachable!("verified host call index"),
                 };
                 let descriptor = self
                     .capabilities
@@ -1922,10 +1979,7 @@ impl VerifiedProgram {
             }
         }
         self.check_state(&working_state)?;
-        let mut meter = Meter {
-            steps: 0,
-            limits: self.limits,
-        };
+        let mut meter = Meter::new(self.limits);
         let mut frames = 0usize;
         let mut context = ExecutionContext {
             state: &mut working_state,
@@ -1937,6 +1991,7 @@ impl VerifiedProgram {
             frames: &mut frames,
             spawned: Vec::new(),
             cancelled: Vec::new(),
+            effects: ExecutionEffects::Normal,
         };
         let value = self.run_function(entry, arguments, &mut context)?;
         let spawned = std::mem::take(&mut context.spawned);
@@ -1949,6 +2004,80 @@ impl VerifiedProgram {
         self.commit_spawned(spawned, cancelled);
         *state = working_state;
         Ok(value)
+    }
+
+    /// Runs synchronous bytecode entries as one private state transaction.
+    ///
+    /// The host provides verified signatures only. Native callbacks, host
+    /// invocation, and task operations do not run, including through nested
+    /// calls. If any entry fails, including budget exhaustion, the caller's
+    /// state is unchanged. Listed materializers (including called
+    /// dependencies) may write only at their terminal StoreState; other
+    /// callees may not write state. Heap field mutation is disallowed.
+    /// This does not classify legacy slot metadata as derived by itself.
+    pub fn execute_state_only_batch(
+        &self,
+        entries: &[FunctionId],
+        state: &mut VmState,
+        host: &mut impl CapabilityHost,
+    ) -> Result<(), VmError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut targets = BTreeMap::new();
+        for &id in entries {
+            if self.async_entries.contains(&id) {
+                return Err(VmError::UnsupportedAsyncCall);
+            }
+            let function = self
+                .functions
+                .get(&id)
+                .ok_or(VmError::UnknownFunction(id))?;
+            self.validate_entry_arguments(id, &[], function)?;
+            let [
+                ..,
+                Instruction::StoreState { state: slot, .. },
+                Instruction::Return { value: None },
+            ] = function.instructions.as_slice()
+            else {
+                return Err(VmError::InvalidProgram(
+                    "invalid materialization entry".into(),
+                ));
+            };
+            if targets
+                .insert(id, (function.instructions.len() - 2, *slot))
+                .is_some()
+            {
+                return Err(VmError::InvalidProgram(
+                    "duplicate materialization entry".into(),
+                ));
+            }
+        }
+        let signatures = self.collect_capability_signatures(host)?;
+        let mut working = self.begin_state_transaction(state)?;
+        let mut meter = Meter::new(self.limits);
+        let mut frames = 0;
+        let mut context = ExecutionContext {
+            state: &mut working,
+            state_identities: &self.state_identities,
+            host,
+            host_signatures: &signatures,
+            capabilities: &self.capabilities,
+            meter: &mut meter,
+            frames: &mut frames,
+            spawned: Vec::new(),
+            cancelled: Vec::new(),
+            effects: ExecutionEffects::Materialize(&targets),
+        };
+        for &id in entries {
+            self.run_function(id, &[], &mut context)?;
+        }
+        debug_assert!(context.spawned.is_empty() && context.cancelled.is_empty());
+        drop(context);
+        self.check_state(&working)?;
+        working.collect_garbage();
+        *state = working;
+        Ok(())
     }
 
     /// Begin an async entry and run it until completion or its first host
@@ -1978,10 +2107,7 @@ impl VerifiedProgram {
         let host_signatures = self.collect_capability_signatures(host)?;
         let mut working_state = self.begin_state_transaction(state)?;
         let registers = self.make_registers(entry, arguments, function)?;
-        let mut meter = Meter {
-            steps: 0,
-            limits: self.limits,
-        };
+        let mut meter = Meter::new(self.limits);
         let mut frames = 1;
         let mut context = ExecutionContext {
             state: &mut working_state,
@@ -1993,6 +2119,7 @@ impl VerifiedProgram {
             frames: &mut frames,
             spawned: Vec::new(),
             cancelled: Vec::new(),
+            effects: ExecutionEffects::Normal,
         };
         let outcome =
             self.run_frame_from(entry, 0, registers, true, 1, Vec::new(), &mut context)?;
@@ -2068,6 +2195,7 @@ impl VerifiedProgram {
         let mut registers = task.registers;
         let mut handlers = task.handlers;
         let mut start_pc = task.resume_pc;
+        let mut pending_throw = None;
         match result {
             Ok(result) => {
                 if !option_matches_register_type(result.as_ref(), task.result_type.as_ref()) {
@@ -2102,21 +2230,13 @@ impl VerifiedProgram {
                     &payload,
                 )? {
                     Some(catch_target) => start_pc = catch_target,
-                    None => {
-                        return Err(if was_typed {
-                            VmError::Thrown(payload)
-                        } else {
-                            VmError::HostFailure(message)
-                        });
-                    }
+                    None if was_typed => pending_throw = Some(payload),
+                    None => return Err(VmError::HostFailure(message)),
                 }
             }
         }
-        let mut meter = Meter {
-            steps: 0,
-            limits: self.limits,
-        };
-        let mut frames = 1;
+        let mut meter = Meter::new(self.limits);
+        let mut frames = 0;
         let mut context = ExecutionContext {
             state: &mut working_state,
             state_identities: &self.state_identities,
@@ -2127,6 +2247,7 @@ impl VerifiedProgram {
             frames: &mut frames,
             spawned: Vec::new(),
             cancelled: Vec::new(),
+            effects: ExecutionEffects::Normal,
         };
         // ABI 8 call-stack resume: run the top frame; when it completes
         // and caller frames remain, deliver its return value into the
@@ -2139,15 +2260,31 @@ impl VerifiedProgram {
         let mut current_registers = registers;
         let mut current_handlers = handlers;
         let outcome = loop {
-            match self.run_frame_from(
-                current_function,
-                current_pc,
-                std::mem::take(&mut current_registers),
-                true,
-                task.next_request_id,
-                std::mem::take(&mut current_handlers),
-                &mut context,
-            ) {
+            // Suspended callers still occupy logical call-depth slots.
+            // Recompute after completing or unwinding a frame.
+            *context.frames = below
+                .len()
+                .checked_add(1)
+                .ok_or(VmError::CallDepthExceeded)?;
+            if *context.frames > self.limits.max_call_depth {
+                return Err(VmError::CallDepthExceeded);
+            }
+            // A typed error from the host at the suspension point uses
+            // the same caller stack as a throw from resumed bytecode.
+            let execution = if let Some(payload) = pending_throw.take() {
+                Err(VmError::Thrown(payload))
+            } else {
+                self.run_frame_from(
+                    current_function,
+                    current_pc,
+                    std::mem::take(&mut current_registers),
+                    true,
+                    task.next_request_id,
+                    std::mem::take(&mut current_handlers),
+                    &mut context,
+                )
+            };
+            match execution {
                 Ok(FrameOutcome::Pending(mut frame)) => {
                     frame.callers.extend(below);
                     break FrameOutcome::Pending(frame);
@@ -2600,7 +2737,7 @@ impl VerifiedProgram {
         }
         // Suspended caller frames (ABI 8): bound the whole stack by the
         // same continuation/value limits as the top frame.
-        if frame.callers.len() > self.limits.max_call_depth {
+        if frame.callers.len() >= self.limits.max_call_depth {
             return Err(VmError::ContinuationLimitExceeded);
         }
         for caller in &frame.callers {
@@ -2726,8 +2863,19 @@ impl VerifiedProgram {
             .functions
             .get(&id)
             .ok_or(VmError::UnknownFunction(id))?;
+        // Keep suspension request IDs observable by the host identical.
+        // Async ancestry also permits nested calls to consume request IDs,
+        // so only shortcut frames entered synchronously.
+        if context.effects == ExecutionEffects::Normal
+            && !allow_suspension
+            && self.native.is_some()
+            && let Some(value) = self.try_native(id, function, arguments, context)
+        {
+            return Ok(FrameOutcome::Complete(Some(value)));
+        }
         let registers = self.make_registers(id, arguments, function)?;
         let request_id = if allow_suspension {
+            context.require_effects()?;
             self.next_spawn_request_id.fetch_add(1, Ordering::Relaxed)
         } else {
             0
@@ -2765,6 +2913,11 @@ impl VerifiedProgram {
             });
         }
         let mut pc = start_pc;
+        let materialization_target = match context.effects {
+            ExecutionEffects::Normal => None,
+            ExecutionEffects::Materialize(targets) => targets.get(&id).copied(),
+        };
+        let mut materialized = false;
         // Catch-handler stack for this frame (innermost last). Handlers
         // persist across suspension: they ride in `SuspendedFrame` /
         // `CallerFrame` / `AsyncTask` and are restored here on resume.
@@ -2826,6 +2979,13 @@ impl VerifiedProgram {
                     state: state_id,
                     src,
                 } => {
+                    if matches!(context.effects, ExecutionEffects::Materialize(_))
+                        && materialization_target != Some((pc, *state_id))
+                    {
+                        return Err(VmError::InvalidProgram(
+                            "materialization wrote outside its destination".into(),
+                        ));
+                    }
                     let value = self.read_register(id, *src, function, &registers)?.clone();
                     let identity =
                         context
@@ -2836,6 +2996,7 @@ impl VerifiedProgram {
                                 VmError::InvalidProgram("state store outside schema".into())
                             })?;
                     context.state.set(identity, value);
+                    materialized = materialization_target.is_some();
                 }
                 // Integer arithmetic wraps at the declared width,
                 // matching the language guide and both AOT backends
@@ -2961,10 +3122,9 @@ impl VerifiedProgram {
                     src,
                     delimiter,
                 } => {
-                    let text = self.read_register(id, *src, function, &registers)?.clone();
-                    let delimiter_value = self
-                        .read_register(id, *delimiter, function, &registers)?
-                        .clone();
+                    let text = self.read_register(id, *src, function, &registers)?;
+                    let delimiter_value =
+                        self.read_register(id, *delimiter, function, &registers)?;
                     let (Value::String(text), Value::String(delimiter)) = (text, delimiter_value)
                     else {
                         return Err(VmError::RegisterTypeMismatch {
@@ -2972,16 +3132,7 @@ impl VerifiedProgram {
                             register: *src,
                         });
                     };
-                    let parts: Vec<Value> = if delimiter.is_empty() {
-                        text.chars().map(|c| Value::String(c.to_string())).collect()
-                    } else {
-                        text.split(&delimiter)
-                            .map(|part| Value::String(part.to_owned()))
-                            .collect()
-                    };
-                    if parts.len() > 100_000 {
-                        return Err(VmError::ValueLimitExceeded);
-                    }
+                    let parts = split_string_values(text, delimiter, self.limits.max_value_bytes)?;
                     self.write_register(id, *dst, Value::List(parts), function, &mut registers)?;
                 }
                 Instruction::DisplayI32 { dst, src } => {
@@ -3255,7 +3406,13 @@ impl VerifiedProgram {
                         (Some(compiled), Some(type_id)) => compiled
                             .captures(&text)
                             .map(|captures| {
-                                regex_match_value(&self.types, type_id, &captures, &text)
+                                regex_match_value(
+                                    &self.types,
+                                    type_id,
+                                    &captures,
+                                    &text,
+                                    &mut RegexUtf16Offsets::default(),
+                                )
                             })
                             .map(|record| Value::Optional(Some(Box::new(record)))),
                         _ => None,
@@ -3279,33 +3436,38 @@ impl VerifiedProgram {
                         _ => None,
                     };
                     let items = match (regex_compile(&pattern), match_type_id) {
-                        (Some(compiled), Some(type_id)) => compiled
-                            .captures_iter(&text)
-                            .map(|captures| {
-                                regex_match_value(&self.types, type_id, &captures, &text)
-                            })
-                            .collect(),
+                        (Some(compiled), Some(type_id)) => {
+                            // Group 0 ranges from captures_iter are ordered and non-overlapping.
+                            let mut offsets = RegexUtf16Offsets::default();
+                            let mut items = Vec::new();
+                            for captures in compiled.captures_iter(&text) {
+                                if items.len() >= 100_000 {
+                                    return Err(VmError::ValueLimitExceeded);
+                                }
+                                items.push(regex_match_value(
+                                    &self.types,
+                                    type_id,
+                                    &captures,
+                                    &text,
+                                    &mut offsets,
+                                ));
+                            }
+                            items
+                        }
                         _ => Vec::new(),
                     };
-                    if items.len() > 100_000 {
-                        return Err(VmError::ValueLimitExceeded);
-                    }
                     self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
                 }
                 Instruction::RegexFindAllStrings { dst, pattern, text } => {
                     let (pattern, text) =
                         read_regex_operands(id, *pattern, *text, function, &registers, self)?;
-                    let items: Vec<Value> = regex_compile(&pattern)
-                        .map(|compiled| {
-                            compiled
-                                .find_iter(&text)
-                                .map(|matched| Value::String(matched.as_str().to_owned()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if items.len() > 100_000 {
-                        return Err(VmError::ValueLimitExceeded);
+                    let mut matches = BoundedStringValues::default();
+                    if let Some(compiled) = regex_compile(&pattern) {
+                        for matched in compiled.find_iter(&text) {
+                            matches.push(matched.as_str(), self.limits.max_value_bytes)?;
+                        }
                     }
+                    let items = matches.items;
                     self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
                 }
                 Instruction::RegexReplace {
@@ -3396,9 +3558,9 @@ impl VerifiedProgram {
                         Instruction::Greater { .. } => 2,
                         _ => 3,
                     };
-                    let a = self.read_register(id, *lhs, function, &registers)?.clone();
-                    let b = self.read_register(id, *rhs, function, &registers)?.clone();
-                    let ordering = match (&a, &b) {
+                    let a = self.read_register(id, *lhs, function, &registers)?;
+                    let b = self.read_register(id, *rhs, function, &registers)?;
+                    let ordering = match (a, b) {
                         (Value::I32(x), Value::I32(y)) => Some(x.cmp(y)),
                         (Value::I64(x), Value::I64(y)) => Some(x.cmp(y)),
                         (Value::F64(x), Value::F64(y)) => x.partial_cmp(y),
@@ -3584,6 +3746,7 @@ impl VerifiedProgram {
                     capability,
                     args,
                 } => {
+                    context.require_effects()?;
                     let values = self.read_arguments(id, args, function, &registers)?;
                     let signature = context
                         .host_signatures
@@ -3658,6 +3821,7 @@ impl VerifiedProgram {
                     suspension_id,
                     args,
                 } => {
+                    context.require_effects()?;
                     if !allow_suspension {
                         return Err(VmError::UnsupportedAsyncCall);
                     }
@@ -3711,6 +3875,11 @@ impl VerifiedProgram {
                     return Ok(FrameOutcome::Pending(frame));
                 }
                 Instruction::Return { value } => {
+                    if materialization_target.is_some() && !materialized {
+                        return Err(VmError::InvalidProgram(
+                            "materialization returned without storing its destination".into(),
+                        ));
+                    }
                     let returned = value
                         .map(|register| {
                             self.read_register(id, register, function, &registers)
@@ -3725,13 +3894,8 @@ impl VerifiedProgram {
                             function: id,
                             register: *dst,
                         })?;
-                    let mut values = Vec::with_capacity(fields.len());
-                    for field in fields {
-                        values.push(
-                            self.read_register(id, *field, function, &registers)?
-                                .clone(),
-                        );
-                    }
+                    let values =
+                        self.read_composite_registers(id, fields, function, &registers, 0)?;
                     self.write_register(
                         id,
                         *dst,
@@ -3790,10 +3954,8 @@ impl VerifiedProgram {
                     )?;
                 }
                 Instruction::MakeList { dst, items } => {
-                    let mut values = Vec::with_capacity(items.len());
-                    for item in items {
-                        values.push(self.read_register(id, *item, function, &registers)?.clone());
-                    }
+                    let values =
+                        self.read_composite_registers(id, items, function, &registers, 0)?;
                     self.write_register(id, *dst, Value::List(values), function, &mut registers)?;
                 }
                 Instruction::ListLen { dst, list } => {
@@ -3886,20 +4048,24 @@ impl VerifiedProgram {
                     self.write_register(id, *dst, Value::List(items), function, &mut registers)?;
                 }
                 Instruction::MakeSet { dst, items } => {
-                    let mut values: Vec<Value> = Vec::with_capacity(items.len());
+                    let mut unique: Vec<&Value> = Vec::with_capacity(items.len());
                     for item in items {
-                        let value = self.read_register(id, *item, function, &registers)?.clone();
-                        if !values.contains(&value) {
-                            values.push(value);
+                        let value = self.read_register(id, *item, function, &registers)?;
+                        if !unique.contains(&value) {
+                            unique.push(value);
                         }
                     }
+                    let values =
+                        self.clone_composite_values(unique.len(), 0, unique.into_iter().map(Ok))?;
                     self.write_register(id, *dst, Value::List(values), function, &mut registers)?;
                 }
                 Instruction::MakeMap { dst, pairs } => {
-                    let mut entries: Vec<Value> = Vec::with_capacity(pairs.len());
+                    // Preserve insertion order and last-write-wins, but take
+                    // ownership only of entries that survive duplicate keys.
+                    let mut entries: Vec<&Value> = Vec::with_capacity(pairs.len());
                     for pair in pairs {
-                        let value = self.read_register(id, *pair, function, &registers)?.clone();
-                        let Value::Record { fields, .. } = &value else {
+                        let value = self.read_register(id, *pair, function, &registers)?;
+                        let Value::Record { fields, .. } = value else {
                             return Err(VmError::RegisterTypeMismatch {
                                 function: id,
                                 register: *pair,
@@ -3919,7 +4085,9 @@ impl VerifiedProgram {
                             entries.push(value);
                         }
                     }
-                    self.write_register(id, *dst, Value::List(entries), function, &mut registers)?;
+                    let values =
+                        self.clone_composite_values(entries.len(), 0, entries.into_iter().map(Ok))?;
+                    self.write_register(id, *dst, Value::List(values), function, &mut registers)?;
                 }
                 Instruction::MapGet { dst, map, key } => {
                     let key_value = self.read_register(id, *key, function, &registers)?;
@@ -4048,6 +4216,7 @@ impl VerifiedProgram {
                     function: callee,
                     args,
                 } => {
+                    context.require_effects()?;
                     let background = matches!(instruction, Instruction::SpawnTaskBackground { .. });
                     let values = self.read_arguments(id, args, function, &registers)?;
                     let handle = self.allocate_spawn_handle();
@@ -4080,6 +4249,7 @@ impl VerifiedProgram {
                     }
                 }
                 Instruction::CancelTask { src } => {
+                    context.require_effects()?;
                     let token = match self.read_register(id, *src, function, &registers)? {
                         Value::I64(value) => *value,
                         _ => {
@@ -4248,13 +4418,8 @@ impl VerifiedProgram {
                     if captures.len() > MAX_CLOSURE_CAPTURES {
                         return Err(VmError::ValueLimitExceeded);
                     }
-                    let mut values = Vec::with_capacity(captures.len());
-                    for capture in captures {
-                        values.push(
-                            self.read_register(id, *capture, function, &registers)?
-                                .clone(),
-                        );
-                    }
+                    let values =
+                        self.read_composite_registers(id, captures, function, &registers, 8)?;
                     self.write_register(
                         id,
                         *dst,
@@ -4325,26 +4490,28 @@ impl VerifiedProgram {
                             register: *dst,
                         });
                     };
-                    let mut values = Vec::with_capacity(fields.len());
+                    if context.state.heap.len() >= MAX_HEAP_OBJECTS {
+                        return Err(VmError::HeapLimitExceeded);
+                    }
+                    let remaining_heap_bytes = MAX_HEAP_BYTES
+                        .checked_sub(context.state.heap_bytes)
+                        .ok_or(VmError::HeapLimitExceeded)?;
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(fields.len())
+                        .map_err(|_| VmError::HeapLimitExceeded)?;
                     let mut bytes = 0usize;
                     for field in fields {
-                        let value = self
-                            .read_register(id, *field, function, &registers)?
-                            .clone();
-                        self.check_value(&value)?;
+                        let value = self.read_register(id, *field, function, &registers)?;
+                        let size = value.byte_len();
+                        if size > self.limits.max_value_bytes {
+                            return Err(VmError::ValueLimitExceeded);
+                        }
                         bytes = bytes
-                            .checked_add(value.byte_len())
+                            .checked_add(size)
+                            .filter(|total| *total <= remaining_heap_bytes)
                             .ok_or(VmError::HeapLimitExceeded)?;
-                        values.push(value);
-                    }
-                    if context.state.heap.len() >= MAX_HEAP_OBJECTS
-                        || context
-                            .state
-                            .heap_bytes
-                            .checked_add(bytes)
-                            .is_none_or(|total| total > MAX_HEAP_BYTES)
-                    {
-                        return Err(VmError::HeapLimitExceeded);
+                        values.push(value.clone());
                     }
                     let object_id = context.state.next_heap_id;
                     context.state.next_heap_id =
@@ -4399,6 +4566,7 @@ impl VerifiedProgram {
                     self.write_register(id, *dst, value, function, &mut registers)?;
                 }
                 Instruction::SetObjectField { object, field, src } => {
+                    context.require_effects()?;
                     let (type_id, object_id) =
                         match self.read_register(id, *object, function, &registers)? {
                             Value::Object { type_id, id } => (*type_id, *id),
@@ -4409,8 +4577,8 @@ impl VerifiedProgram {
                                 });
                             }
                         };
-                    let value = self.read_register(id, *src, function, &registers)?.clone();
-                    self.check_value(&value)?;
+                    let value = self.read_register(id, *src, function, &registers)?;
+                    self.check_value(value)?;
                     let expected = match self.types.get(&type_id) {
                         Some(TypeKind::Class(declared)) => declared
                             .get(usize::from(*field))
@@ -4427,8 +4595,10 @@ impl VerifiedProgram {
                             register: *src,
                         });
                     }
-                    let heap_object = std::sync::Arc::make_mut(&mut context.state.heap)
-                        .get_mut(&object_id)
+                    let heap_object = context
+                        .state
+                        .heap
+                        .get(&object_id)
                         .ok_or(VmError::DanglingObject(object_id))?;
                     if heap_object.type_id != type_id {
                         return Err(VmError::RegisterTypeMismatch {
@@ -4436,12 +4606,15 @@ impl VerifiedProgram {
                             register: *object,
                         });
                     }
-                    let slot = heap_object.fields.get_mut(usize::from(*field)).ok_or(
-                        VmError::RegisterTypeMismatch {
-                            function: id,
-                            register: *object,
-                        },
-                    )?;
+                    let field = usize::from(*field);
+                    let slot =
+                        heap_object
+                            .fields
+                            .get(field)
+                            .ok_or(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *object,
+                            })?;
                     let new_total = context
                         .state
                         .heap_bytes
@@ -4450,7 +4623,19 @@ impl VerifiedProgram {
                     if new_total > MAX_HEAP_BYTES {
                         return Err(VmError::HeapLimitExceeded);
                     }
-                    *slot = value;
+                    // Validate using the shared heap before its transactional COW.
+                    let heap_object = std::sync::Arc::make_mut(&mut context.state.heap)
+                        .get_mut(&object_id)
+                        .ok_or(VmError::DanglingObject(object_id))?;
+                    let slot =
+                        heap_object
+                            .fields
+                            .get_mut(field)
+                            .ok_or(VmError::RegisterTypeMismatch {
+                                function: id,
+                                register: *object,
+                            })?;
+                    *slot = value.clone();
                     context.state.heap_bytes = new_total;
                 }
             }
@@ -4496,6 +4681,52 @@ impl VerifiedProgram {
         }
         Ok(values)
     }
+    fn read_composite_registers(
+        &self,
+        id: FunctionId,
+        inputs: &[Register],
+        function: &FunctionBody,
+        registers: &[Option<Value>],
+        fixed_bytes: usize,
+    ) -> Result<Vec<Value>, VmError> {
+        self.clone_composite_values(
+            inputs.len(),
+            fixed_bytes,
+            inputs
+                .iter()
+                .map(|reg| self.read_register(id, *reg, function, registers)),
+        )
+    }
+
+    /// The container's accounted size is monotonic for this final slot list.
+    /// Check it before allocating slots and before each potentially deep clone.
+    fn clone_composite_values<'a>(
+        &self,
+        count: usize,
+        fixed_bytes: usize,
+        values: impl Iterator<Item = Result<&'a Value, VmError>>,
+    ) -> Result<Vec<Value>, VmError> {
+        let limit = self.limits.max_value_bytes;
+        let mut bytes = count
+            .checked_mul(8)
+            .and_then(|bytes| bytes.checked_add(fixed_bytes))
+            .filter(|bytes| *bytes <= limit)
+            .ok_or(VmError::ValueLimitExceeded)?;
+        let mut copied = Vec::new();
+        copied
+            .try_reserve_exact(count)
+            .map_err(|_| VmError::ValueLimitExceeded)?;
+        for value in values {
+            let value = value?;
+            bytes = bytes
+                .checked_add(value.byte_len())
+                .filter(|bytes| *bytes <= limit)
+                .ok_or(VmError::ValueLimitExceeded)?;
+            copied.push(value.clone());
+        }
+        Ok(copied)
+    }
+
     fn read_register<'a>(
         &self,
         id: FunctionId,
@@ -4587,6 +4818,10 @@ struct Meter {
     limits: VmLimits,
 }
 impl Meter {
+    fn new(limits: VmLimits) -> Self {
+        Self { steps: 0, limits }
+    }
+
     fn tick(&mut self) -> Result<(), VmError> {
         self.steps = self
             .steps
@@ -4660,6 +4895,57 @@ fn descriptor_register_type(
         // ABI 10: class descriptors ride managed-heap handles.
         TypeKind::Class(_) => Some(RegisterType::Object(type_id)),
     }
+}
+
+#[derive(Default)]
+struct BoundedStringValues {
+    items: Vec<Value>,
+    bytes: usize,
+}
+
+impl BoundedStringValues {
+    fn push(&mut self, part: &str, byte_limit: usize) -> Result<(), VmError> {
+        if self.items.len() >= 100_000 {
+            return Err(VmError::ValueLimitExceeded);
+        }
+        // Keep this in sync with the per-element overhead in Value::byte_len.
+        let bytes = self
+            .bytes
+            .checked_add(8)
+            .and_then(|total| total.checked_add(part.len()))
+            .filter(|total| *total <= byte_limit)
+            .ok_or(VmError::ValueLimitExceeded)?;
+        self.items
+            .try_reserve(1)
+            .map_err(|_| VmError::ValueLimitExceeded)?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(part.len())
+            .map_err(|_| VmError::ValueLimitExceeded)?;
+        owned.push_str(part);
+        self.items.push(Value::String(owned));
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+fn split_string_values(
+    text: &str,
+    delimiter: &str,
+    byte_limit: usize,
+) -> Result<Vec<Value>, VmError> {
+    let mut parts = BoundedStringValues::default();
+    if delimiter.is_empty() {
+        let mut utf8 = [0; 4];
+        for ch in text.chars() {
+            parts.push(ch.encode_utf8(&mut utf8), byte_limit)?;
+        }
+    } else {
+        for part in text.split(delimiter) {
+            parts.push(part, byte_limit)?;
+        }
+    }
+    Ok(parts.items)
 }
 
 /// Materialize a bounded integer range (ABI 8 `MakeRange`). At most
@@ -5865,8 +6151,18 @@ fn read_regex_operands(
     ))
 }
 
-fn utf16_offset(text: &str, byte_index: usize) -> i64 {
-    text[..byte_index].encode_utf16().count() as i64
+#[derive(Default)]
+struct RegexUtf16Offsets {
+    byte: usize,
+    code_units: i64,
+}
+
+impl RegexUtf16Offsets {
+    fn advance(&mut self, text: &str, byte_index: usize) -> i64 {
+        self.code_units += text[self.byte..byte_index].encode_utf16().count() as i64;
+        self.byte = byte_index;
+        self.code_units
+    }
 }
 
 /// Build a RegexMatch record value: fields are (value, range, groups)
@@ -5877,13 +6173,14 @@ fn regex_match_value(
     match_type_id: u32,
     captures: &regex::Captures<'_>,
     text: &str,
+    offsets: &mut RegexUtf16Offsets,
 ) -> Value {
     let whole = captures.get(0);
     let (lower, upper) = whole
         .map(|matched| {
             (
-                utf16_offset(text, matched.start()),
-                utf16_offset(text, matched.end()),
+                offsets.advance(text, matched.start()),
+                offsets.advance(text, matched.end()),
             )
         })
         .unwrap_or((0, 0));
@@ -5935,6 +6232,7 @@ fn as_f64(value: &Value) -> Result<f64, VmError> {
 
 #[cfg(test)]
 mod tests {
+    mod native_dispatch;
     use super::*;
     use nexa_bytecode::{Instruction, Register};
     use nexa_program::{Manifest, StateSchema, StateSlot, TypesAndConstants};
@@ -6045,6 +6343,377 @@ mod tests {
         );
         portable.manifest.minimum_runtime_abi = 3;
         portable
+    }
+
+    #[test]
+    fn typed_async_failure_unwinds_to_suspended_caller_handler() {
+        let root = FunctionId(1);
+        let helper = FunctionId(2);
+        let slot = StateId(9);
+        for catches in [false, true] {
+            let mut instructions = vec![
+                Instruction::Const {
+                    dst: Register(0),
+                    value: 0,
+                },
+                Instruction::Const {
+                    dst: Register(1),
+                    value: 1,
+                },
+            ];
+            if catches {
+                instructions.push(Instruction::EnterTry {
+                    catch_target: 6,
+                    error_dst: Register(1),
+                });
+            }
+            instructions.push(Instruction::Call {
+                dst: None,
+                function: helper,
+                args: vec![Register(0)],
+            });
+            if catches {
+                instructions.push(Instruction::ExitTry);
+            }
+            instructions.push(Instruction::Return { value: None });
+            if catches {
+                instructions.extend([
+                    Instruction::StoreState {
+                        state: slot,
+                        src: Register(1),
+                    },
+                    Instruction::Return { value: None },
+                ]);
+            }
+            let mut portable = async_program(
+                vec![
+                    FunctionBody {
+                        id: root,
+                        registers: vec![RegisterType::I32, RegisterType::I64],
+                        instructions,
+                    },
+                    FunctionBody {
+                        id: helper,
+                        registers: vec![RegisterType::I32, RegisterType::I64],
+                        instructions: vec![
+                            Instruction::CallHostAsync {
+                                dst: Some(Register(1)),
+                                capability: CapabilityId(4),
+                                suspension_id: 1,
+                                args: vec![Register(0)],
+                            },
+                            Instruction::Return { value: None },
+                        ],
+                    },
+                ],
+                vec![Constant::I32(1), Constant::I64(0)],
+            );
+            portable.manifest.minimum_runtime_abi = 9;
+            portable.state_schema.slots.push(StateSlot {
+                id: slot,
+                declaration_owner: 1,
+                type_fingerprint: [1; 32],
+                initializer_constant: Some(1),
+                dependencies: vec![],
+            });
+            let vm = VerifiedProgram::verify(portable, VmLimits::default()).unwrap();
+            let mut state = VmState::new();
+            let mut host = AsyncRegistryHost {
+                sync_invocations: 0,
+            };
+            let AsyncOutcome::Pending { task, effect } =
+                vm.start_async(root, &[], &mut state, &mut host).unwrap()
+            else {
+                panic!("expected helper to suspend");
+            };
+            let identity = vm.state_identity(slot).unwrap();
+            assert_eq!(state.get(identity), Some(&Value::I64(0)));
+            let resumed = vm.resume_async_typed(
+                task,
+                effect.request_id,
+                Err(HostFailure::Typed(Value::I64(7))),
+                &mut state,
+                &mut host,
+            );
+            if catches {
+                assert!(matches!(
+                    resumed,
+                    Ok(AsyncOutcome::Complete { value: None })
+                ));
+                assert_eq!(state.get(identity), Some(&Value::I64(7)));
+            } else {
+                assert!(matches!(resumed, Err(VmError::Thrown(Value::I64(7)))));
+                assert_eq!(state.get(identity), Some(&Value::I64(0)));
+            }
+        }
+    }
+
+    #[test]
+    fn async_resume_preserves_call_depth_until_the_caller_is_restored() {
+        let root = FunctionId(1);
+        let helper = FunctionId(2);
+        let leaf = FunctionId(3);
+        let call_leaf = Instruction::Call {
+            dst: None,
+            function: leaf,
+            args: vec![],
+        };
+        for (call_in_helper, max_call_depth, rejects) in
+            [(true, 2, true), (true, 3, false), (false, 2, false)]
+        {
+            let entry = FunctionBody {
+                id: root,
+                registers: vec![RegisterType::I32],
+                instructions: vec![
+                    Instruction::Call {
+                        dst: None,
+                        function: helper,
+                        args: vec![Register(0)],
+                    },
+                    call_leaf.clone(),
+                    Instruction::Return { value: None },
+                ],
+            };
+            let mut body = vec![Instruction::CallHostAsync {
+                dst: Some(Register(1)),
+                capability: CapabilityId(4),
+                suspension_id: 1,
+                args: vec![Register(0)],
+            }];
+            if call_in_helper {
+                body.push(call_leaf.clone());
+            }
+            body.push(Instruction::Return { value: None });
+            let mut portable = async_program(
+                vec![
+                    entry,
+                    FunctionBody {
+                        id: helper,
+                        registers: vec![RegisterType::I32, RegisterType::I64],
+                        instructions: body,
+                    },
+                    FunctionBody {
+                        id: leaf,
+                        registers: vec![],
+                        instructions: vec![Instruction::Return { value: None }],
+                    },
+                ],
+                vec![],
+            );
+            portable.manifest.minimum_runtime_abi = 8;
+            let vm = VerifiedProgram::verify(
+                portable,
+                VmLimits {
+                    max_call_depth,
+                    ..VmLimits::default()
+                },
+            )
+            .unwrap();
+            let mut state = VmState::new();
+            let mut host = AsyncRegistryHost {
+                sync_invocations: 0,
+            };
+            let AsyncOutcome::Pending { task, effect } = vm
+                .start_async(root, &[Value::I32(1)], &mut state, &mut host)
+                .unwrap()
+            else {
+                panic!("expected helper to suspend");
+            };
+            let resumed = vm.resume_async(
+                task,
+                effect.request_id,
+                Ok(Some(Value::I64(2))),
+                &mut state,
+                &mut host,
+            );
+            if rejects {
+                assert!(matches!(resumed, Err(VmError::CallDepthExceeded)));
+            } else {
+                assert!(matches!(
+                    resumed,
+                    Ok(AsyncOutcome::Complete { value: None })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn cold_capability_preflight_rebuilds_index_across_forks() {
+        let id = FunctionId(1);
+        let entry = FunctionBody {
+            id,
+            registers: vec![],
+            instructions: vec![Instruction::Return { value: None }],
+        };
+        let cold = FunctionBody {
+            id: FunctionId(2),
+            registers: vec![],
+            instructions: vec![
+                Instruction::CallHostAsync {
+                    dst: None,
+                    capability: CapabilityId(4),
+                    suspension_id: 1,
+                    args: vec![],
+                },
+                Instruction::Return { value: None },
+            ],
+        };
+        let limits = VmLimits::default();
+        let pure = async_program(vec![entry.clone()], vec![]);
+        let before = VerifiedProgram::verify(pure.clone(), limits).unwrap();
+        let with_cold = async_program(vec![cold, entry], vec![]);
+        let added = VerifiedProgram::verify_fork(&before, with_cold.clone(), limits).unwrap();
+        let unchanged = VerifiedProgram::verify_fork(&added, with_cold, limits).unwrap();
+        let removed = VerifiedProgram::verify_fork(&unchanged, pure, limits).unwrap();
+        let run =
+            |vm: &VerifiedProgram| vm.execute(id, &[], &mut VmState::new(), &mut NoCapabilities);
+        assert_eq!(run(&before), Ok(None));
+        assert_eq!(
+            run(&added),
+            Err(VmError::UnsupportedCapability(CapabilityId(4)))
+        );
+        assert_eq!(
+            run(&unchanged),
+            Err(VmError::UnsupportedCapability(CapabilityId(4)))
+        );
+        assert_eq!(run(&removed), Ok(None));
+    }
+
+    #[test]
+    fn gc_traces_a_long_cyclic_object_chain_and_reclaims_unreferenced_bytes() {
+        const CHAIN: u64 = 16_384;
+        let class_id = 6;
+        let mut state = VmState::new();
+        for id in 1..=CHAIN {
+            let next = if id == CHAIN { 1 } else { id + 1 };
+            assert!(state.heap_adopt(
+                id,
+                HeapObject {
+                    type_id: class_id,
+                    fields: vec![Value::Object {
+                        type_id: class_id,
+                        id: next
+                    }],
+                }
+            ));
+        }
+        assert!(state.heap_adopt(
+            CHAIN + 1,
+            HeapObject {
+                type_id: class_id,
+                fields: vec![Value::String("unreachable".into())],
+            }
+        ));
+        state.set(
+            StateIdentity {
+                app: "vm.test".into(),
+                declaration_owner: DeclarationId(1),
+                mounted_instance: 0,
+                collection_item_key: None,
+                state_declaration: StateId(1),
+            },
+            Value::Optional(Some(Box::new(Value::Object {
+                type_id: class_id,
+                id: 1,
+            }))),
+        );
+        state.collect_garbage();
+        assert_eq!(state.heap_len(), CHAIN as usize);
+        assert!(state.heap_object(CHAIN).is_some());
+        assert!(state.heap_object(CHAIN + 1).is_none());
+        assert_eq!(state.heap_bytes(), CHAIN as usize * 16);
+    }
+
+    #[test]
+    fn regex_find_all_strings_applies_list_budget_and_keeps_empty_matches() {
+        let id = FunctionId(1);
+        let mut portable = program(
+            vec![FunctionBody {
+                id,
+                registers: vec![
+                    RegisterType::String,
+                    RegisterType::String,
+                    RegisterType::List(Box::new(RegisterType::String)),
+                ],
+                instructions: vec![
+                    Instruction::RegexFindAllStrings {
+                        dst: Register(2),
+                        pattern: Register(0),
+                        text: Register(1),
+                    },
+                    Instruction::Return {
+                        value: Some(Register(2)),
+                    },
+                ],
+            }],
+            vec![],
+            vec![],
+        );
+        portable.manifest.minimum_runtime_abi = 12;
+        for (pattern, limit, expected) in [
+            (
+                "é|$",
+                18,
+                Ok(Some(Value::List(vec![
+                    Value::String("é".into()),
+                    Value::String(String::new()),
+                ]))),
+            ),
+            ("é|$", 17, Err(VmError::ValueLimitExceeded)),
+            ("(", 17, Ok(Some(Value::List(vec![])))),
+        ] {
+            let vm = VerifiedProgram::verify(
+                portable.clone(),
+                VmLimits {
+                    max_value_bytes: limit,
+                    ..VmLimits::default()
+                },
+            )
+            .expect("regex list program verifies");
+            assert_eq!(
+                vm.execute(
+                    id,
+                    &[Value::String(pattern.into()), Value::String("éx".into())],
+                    &mut VmState::new(),
+                    &mut NoCapabilities,
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn regex_match_ranges_increment_utf16_across_non_bmp_and_empty_matches() {
+        let text = "😀a🧪b";
+        for (regex, expected) in [(r"a|b", [(2, 3), (5, 6)]), (r"a|$", [(2, 3), (6, 6)])] {
+            let pattern = regex::Regex::new(regex).unwrap();
+            let mut offsets = RegexUtf16Offsets::default();
+            let actual: Vec<_> = pattern
+                .find_iter(text)
+                .map(|m| {
+                    (
+                        offsets.advance(text, m.start()),
+                        offsets.advance(text, m.end()),
+                    )
+                })
+                .collect();
+            assert_eq!(actual.as_slice(), &expected);
+        }
+    }
+
+    #[test]
+    fn string_split_applies_list_budget_before_copying_parts() {
+        let expected = vec![Value::String("é".into()), Value::String("".into())];
+        assert_eq!(split_string_values("é,", ",", 18), Ok(expected));
+        assert_eq!(
+            split_string_values("é,", ",", 17),
+            Err(VmError::ValueLimitExceeded)
+        );
+        assert_eq!(
+            split_string_values("é🦀", "", 22),
+            Ok(vec![Value::String("é".into()), Value::String("🦀".into())])
+        );
+        assert_eq!(split_string_values("", "", 0), Ok(vec![]));
     }
 
     #[test]
@@ -6843,6 +7512,149 @@ mod tests {
     }
 
     #[test]
+    fn state_only_batch_discards_earlier_writes_if_nested_host_call_is_reached() {
+        let value_slot = StateId(8);
+        let dependent_slot = StateId(9);
+        let write = FunctionId(1);
+        let nested = FunctionId(2);
+        let effect = FunctionId(3);
+        let dependent = FunctionId(5);
+        let skipped = FunctionId(6);
+        let capability = CapabilityId(4);
+        let mut program = program(
+            vec![
+                FunctionBody {
+                    id: write,
+                    registers: vec![RegisterType::I32],
+                    instructions: vec![
+                        Instruction::Const {
+                            dst: Register(0),
+                            value: 1,
+                        },
+                        Instruction::StoreState {
+                            state: value_slot,
+                            src: Register(0),
+                        },
+                        Instruction::Return { value: None },
+                    ],
+                },
+                FunctionBody {
+                    id: nested,
+                    registers: vec![RegisterType::I32],
+                    instructions: vec![
+                        Instruction::Call {
+                            dst: None,
+                            function: effect,
+                            args: vec![],
+                        },
+                        Instruction::Const {
+                            dst: Register(0),
+                            value: 1,
+                        },
+                        Instruction::StoreState {
+                            state: value_slot,
+                            src: Register(0),
+                        },
+                        Instruction::Return { value: None },
+                    ],
+                },
+                FunctionBody {
+                    id: effect,
+                    registers: vec![],
+                    instructions: vec![
+                        Instruction::CallHost {
+                            dst: None,
+                            capability,
+                            args: vec![],
+                        },
+                        Instruction::Return { value: None },
+                    ],
+                },
+                FunctionBody {
+                    id: dependent,
+                    registers: vec![RegisterType::I32],
+                    instructions: vec![
+                        Instruction::Call {
+                            dst: None,
+                            function: write,
+                            args: vec![],
+                        },
+                        Instruction::LoadState {
+                            dst: Register(0),
+                            state: value_slot,
+                        },
+                        Instruction::StoreState {
+                            state: dependent_slot,
+                            src: Register(0),
+                        },
+                        Instruction::Return { value: None },
+                    ],
+                },
+                FunctionBody {
+                    id: skipped,
+                    registers: vec![RegisterType::I32],
+                    instructions: vec![
+                        Instruction::Const {
+                            dst: Register(0),
+                            value: 1,
+                        },
+                        Instruction::Jump { target: 3 },
+                        Instruction::StoreState {
+                            state: dependent_slot,
+                            src: Register(0),
+                        },
+                        Instruction::Return { value: None },
+                    ],
+                },
+            ],
+            vec![Constant::I32(1), Constant::I32(41)],
+            vec![CapabilityDescriptor {
+                id: capability,
+                stable_id: "test.effect".into(),
+                abi_version: 1,
+            }],
+        );
+        program.state_schema.slots.push(StateSlot {
+            id: value_slot,
+            declaration_owner: 1,
+            type_fingerprint: [1; 32],
+            initializer_constant: Some(0),
+            dependencies: vec![],
+        });
+        program.state_schema.slots.push(StateSlot {
+            id: dependent_slot,
+            declaration_owner: 2,
+            type_fingerprint: [1; 32],
+            initializer_constant: Some(0),
+            dependencies: vec![],
+        });
+        let vm = VerifiedProgram::verify(program, VmLimits::default()).unwrap();
+        let identity = vm.state_identity(value_slot).unwrap();
+        let mut state = VmState::new();
+        state.set(identity.clone(), Value::I32(1));
+        let dependent_identity = vm.state_identity(dependent_slot).unwrap();
+        state.set(dependent_identity.clone(), Value::I32(1));
+        let mut host = CountingHost { calls: 0 };
+        assert!(matches!(
+            vm.execute_state_only_batch(&[write, nested], &mut state, &mut host),
+            Err(VmError::InvalidProgram(_))
+        ));
+        assert_eq!(host.calls, 0);
+        assert_eq!(state.get(identity), Some(&Value::I32(1)));
+        assert!(matches!(
+            vm.execute_state_only_batch(&[write, skipped], &mut state, &mut host),
+            Err(VmError::InvalidProgram(_))
+        ));
+        assert_eq!(state.get(identity), Some(&Value::I32(1)));
+        vm.execute_state_only_batch(&[dependent, write], &mut state, &mut host)
+            .unwrap();
+        assert_eq!(state.get(identity), Some(&Value::I32(41)));
+        assert_eq!(state.get(dependent_identity), Some(&Value::I32(41)));
+        vm.execute(nested, &[], &mut state, &mut host).unwrap();
+        assert_eq!(host.calls, 1);
+    }
+
+    #[test]
     fn declared_capability_is_dispatched_through_typed_host_contract() {
         let function = FunctionBody {
             id: FunctionId(1),
@@ -7036,6 +7848,148 @@ mod tests {
         portable.types_and_constants.types = types;
         portable.manifest.minimum_runtime_abi = 10;
         portable
+    }
+
+    #[test]
+    fn composite_construction_respects_budget_after_deduplication() {
+        let input = Register(0);
+        let output = Register(1);
+        let string = Value::String("abc".into());
+        for (make, limit, expected) in [
+            (
+                Instruction::MakeList {
+                    dst: output,
+                    items: vec![input, input],
+                },
+                21,
+                Err(VmError::ValueLimitExceeded),
+            ),
+            (
+                Instruction::MakeList {
+                    dst: output,
+                    items: vec![input, input],
+                },
+                22,
+                Ok(Some(Value::List(vec![string.clone(); 2]))),
+            ),
+            (
+                Instruction::MakeSet {
+                    dst: output,
+                    items: vec![input; 64],
+                },
+                11,
+                Ok(Some(Value::List(vec![string.clone()]))),
+            ),
+        ] {
+            let vm = VerifiedProgram::verify(
+                abi10_program(
+                    vec![FunctionBody {
+                        id: FunctionId(1),
+                        registers: vec![
+                            RegisterType::String,
+                            RegisterType::List(Box::new(RegisterType::String)),
+                        ],
+                        instructions: vec![
+                            make,
+                            Instruction::Return {
+                                value: Some(output),
+                            },
+                        ],
+                    }],
+                    vec![],
+                    vec![],
+                ),
+                VmLimits {
+                    max_value_bytes: limit,
+                    ..VmLimits::default()
+                },
+            )
+            .expect("verify");
+            assert_eq!(
+                vm.execute(
+                    FunctionId(1),
+                    std::slice::from_ref(&string),
+                    &mut VmState::new(),
+                    &mut NoCapabilities
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn map_budget_counts_only_final_entries_and_preserves_key_order() {
+        use nexa_program::{TypeDescriptor, TypeField};
+        let pair_type = RegisterType::ValueType(3);
+        let vm = VerifiedProgram::verify(
+            abi10_program(
+                vec![FunctionBody {
+                    id: FunctionId(1),
+                    registers: vec![
+                        pair_type.clone(),
+                        pair_type.clone(),
+                        pair_type.clone(),
+                        RegisterType::List(Box::new(pair_type)),
+                    ],
+                    instructions: vec![
+                        Instruction::MakeMap {
+                            dst: Register(3),
+                            pairs: vec![Register(0), Register(1), Register(2)],
+                        },
+                        Instruction::Return {
+                            value: Some(Register(3)),
+                        },
+                    ],
+                }],
+                vec![],
+                vec![
+                    TypeDescriptor {
+                        id: 1,
+                        kind: TypeKind::I32,
+                    },
+                    TypeDescriptor {
+                        id: 2,
+                        kind: TypeKind::String,
+                    },
+                    TypeDescriptor {
+                        id: 3,
+                        kind: TypeKind::Record(vec![
+                            TypeField {
+                                name: "key".into(),
+                                type_id: 1,
+                            },
+                            TypeField {
+                                name: "value".into(),
+                                type_id: 2,
+                            },
+                        ]),
+                    },
+                ],
+            ),
+            VmLimits {
+                max_value_bytes: 50,
+                ..VmLimits::default()
+            },
+        )
+        .expect("verify");
+        let pair = |key, value: &str| Value::Record {
+            type_id: 3,
+            fields: vec![Value::I32(key), Value::String(value.into())],
+        };
+        let args = [
+            pair(1, "can be safely replaced"),
+            pair(2, "b"),
+            pair(1, "a"),
+        ];
+        assert_eq!(
+            vm.execute(
+                FunctionId(1),
+                &args,
+                &mut VmState::new(),
+                &mut NoCapabilities
+            ),
+            Ok(Some(Value::List(vec![pair(1, "a"), pair(2, "b")]))),
+        );
     }
 
     #[test]
@@ -7437,6 +8391,109 @@ mod tests {
                 &mut NoCapabilities,
             ),
             Err(VmError::ValueLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn object_field_write_at_heap_cap_rejects_growth_without_publishing() {
+        let id = FunctionId(1);
+        let class_id = 6;
+        let mut portable = abi10_program(
+            vec![FunctionBody {
+                id,
+                registers: vec![RegisterType::Object(class_id), RegisterType::Bytes],
+                instructions: vec![
+                    Instruction::SetObjectField {
+                        object: Register(0),
+                        field: 0,
+                        src: Register(1),
+                    },
+                    Instruction::Return { value: None },
+                ],
+            }],
+            vec![],
+            vec![
+                nexa_program::TypeDescriptor {
+                    id: 3,
+                    kind: TypeKind::Bytes,
+                },
+                nexa_program::TypeDescriptor {
+                    id: class_id,
+                    kind: TypeKind::Class(vec![nexa_program::TypeField {
+                        name: "payload".into(),
+                        type_id: 3,
+                    }]),
+                },
+            ],
+        );
+        portable.state_schema.slots.push(StateSlot {
+            id: StateId(1),
+            declaration_owner: 1,
+            type_fingerprint: [1; 32],
+            initializer_constant: None,
+            dependencies: vec![],
+        });
+        let limits = VmLimits::default();
+        let block = limits.max_value_bytes;
+        let vm = VerifiedProgram::verify(portable, limits).unwrap();
+        let identity = vm.state_identity(StateId(1)).unwrap();
+        let mut state = VmState::new();
+        let mut remaining = MAX_HEAP_BYTES;
+        let mut next = 1u64;
+        while remaining > 0 {
+            let len = if next == 1 { 1 } else { remaining.min(block) };
+            assert!(state.heap_adopt(
+                next,
+                HeapObject {
+                    type_id: class_id,
+                    fields: vec![Value::Bytes(vec![0; len])],
+                }
+            ));
+            state.set(
+                StateIdentity {
+                    mounted_instance: next - 1,
+                    ..identity.clone()
+                },
+                Value::Object {
+                    type_id: class_id,
+                    id: next,
+                },
+            );
+            remaining -= len;
+            next += 1;
+        }
+        let original_heap = state.heap.clone();
+        let object = Value::Object {
+            type_id: class_id,
+            id: 1,
+        };
+        assert_eq!(
+            vm.execute(
+                id,
+                &[object.clone(), Value::Bytes(vec![1, 2])],
+                &mut state,
+                &mut NoCapabilities
+            ),
+            Err(VmError::HeapLimitExceeded)
+        );
+        assert!(std::sync::Arc::ptr_eq(&state.heap, &original_heap));
+        assert_eq!(
+            state.heap_object(1).unwrap().fields,
+            vec![Value::Bytes(vec![0])]
+        );
+        assert_eq!(
+            vm.execute(
+                id,
+                &[object, Value::Bytes(vec![9])],
+                &mut state,
+                &mut NoCapabilities
+            ),
+            Ok(None)
+        );
+        assert_eq!(state.heap_bytes(), MAX_HEAP_BYTES);
+        assert_eq!(
+            state.heap_object(1).unwrap().fields,
+            vec![Value::Bytes(vec![9])]
         );
     }
 

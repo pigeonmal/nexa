@@ -137,23 +137,87 @@ final class NexaPortableRuntime {
     /// Executes one zero-argument VM entry point. A short first buffer does
     /// not commit VM state, so the retry remains one visible invocation.
     func invoke(functionID: UInt32) -> (NexaFfiStatus, NexaPortableBindingValue?) {
-        guard stateRevision < UInt64.max else { return (NEXA_FFI_INVALID_COUNT, nil) }
-        var required: UInt32 = 0
-        var result = NexaVmResult()
-        let first = nexa_runtime_invoke_v1(handle, functionID, &result, nil, 0, &required)
-        if first == NEXA_FFI_OK {
-            stateRevision += 1
-            return (first, decode(result, bytes: []))
-        }
-        guard first == NEXA_FFI_BUFFER_TOO_SMALL else { return (first, nil) }
+        invoke(functionID: functionID, arguments: [])
+    }
 
-        var bytes = [UInt8](repeating: 0, count: Int(required))
-        let status = bytes.withUnsafeMutableBufferPointer { output in
-            nexa_runtime_invoke_v1(handle, functionID, &result, output.baseAddress, required, &required)
+    /// Executes one synchronous VM entry point with typed scalar arguments.
+    func invoke(functionID: UInt32, arguments: [NexaPortableAsyncValue]) -> (NexaFfiStatus, NexaPortableBindingValue?) {
+        guard stateRevision < UInt64.max,
+              let argumentCount = UInt32(exactly: arguments.count),
+              arguments.count <= 256 else {
+            return (NEXA_FFI_INVALID_COUNT, nil)
         }
-        guard status == NEXA_FFI_OK else { return (status, nil) }
-        stateRevision += 1
-        return (status, decode(result, bytes: bytes))
+        if arguments.isEmpty {
+            var required: UInt32 = 0
+            var result = NexaVmResult()
+            let first = nexa_runtime_invoke_v1(handle, functionID, &result, nil, 0, &required)
+            if first == NEXA_FFI_OK {
+                stateRevision += 1
+                return (first, decode(result, bytes: []))
+            }
+            guard first == NEXA_FFI_BUFFER_TOO_SMALL else { return (first, nil) }
+
+            var bytes = [UInt8](repeating: 0, count: Int(required))
+            let status = bytes.withUnsafeMutableBufferPointer { output in
+                nexa_runtime_invoke_v1(handle, functionID, &result, output.baseAddress, required, &required)
+            }
+            guard status == NEXA_FFI_OK else { return (status, nil) }
+            stateRevision += 1
+            return (status, decode(result, bytes: bytes))
+        }
+        guard let output = withNexaPortableAsyncValues(arguments, { records -> (NexaFfiStatus, NexaPortableBindingValue?) in
+            var required: UInt32 = 0
+            var result = NexaVmResult()
+            let first = nexa_runtime_invoke_args_v1(handle, functionID, records.baseAddress, argumentCount, &result, nil, 0, &required)
+            if first == NEXA_FFI_OK {
+                stateRevision += 1
+                return (first, decode(result, bytes: []))
+            }
+            guard first == NEXA_FFI_BUFFER_TOO_SMALL else { return (first, nil) }
+            var bytes = [UInt8](repeating: 0, count: Int(required))
+            let status = bytes.withUnsafeMutableBufferPointer { buf in
+                nexa_runtime_invoke_args_v1(handle, functionID, records.baseAddress, argumentCount, &result, buf.baseAddress, required, &required)
+            }
+            guard status == NEXA_FFI_OK else { return (status, nil) }
+            stateRevision += 1
+            return (status, decode(result, bytes: bytes))
+        }) else {
+            return (NEXA_FFI_INVALID_COUNT, nil)
+        }
+        return output
+    }
+
+    @discardableResult
+    func setSandboxRoot(_ path: String) -> NexaFfiStatus {
+        let utf8 = Array(path.utf8)
+        return utf8.withUnsafeBufferPointer { buf in
+            let slice = NexaByteSlice(data: buf.baseAddress, length: UInt32(buf.count))
+            return nexa_runtime_set_sandbox_root_v1(handle, slice)
+        }
+    }
+
+    @discardableResult
+    func setEnvMetrics(
+        screenWidth: Double,
+        screenHeight: Double,
+        isDarkMode: Bool,
+        canGoBack: Bool,
+        insetTop: Double,
+        insetBottom: Double,
+        insetLeading: Double,
+        insetTrailing: Double
+    ) -> NexaFfiStatus {
+        nexa_runtime_set_env_metrics_v1(
+            handle,
+            screenWidth,
+            screenHeight,
+            isDarkMode ? 1 : 0,
+            canGoBack ? 1 : 0,
+            insetTop,
+            insetBottom,
+            insetLeading,
+            insetTrailing
+        )
     }
 
     /// Grants one typed native capability before the program is loaded. The

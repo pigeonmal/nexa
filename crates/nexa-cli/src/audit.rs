@@ -188,7 +188,10 @@ pub(super) fn print_help() {
         "Usage: nexa audit <source.nx> [--target <ios|android|all>] [--release-sizes] [--optimization-report] [--out <path>]"
     );
     println!(
-        "Reports compiler and backend timings, generated source size, capabilities, and optional native release package sizes or optimizer decisions."
+        "Writes a JSON report of compiler/backend timings, generated source size and capabilities. --optimization-report includes optimizer decisions."
+    );
+    println!(
+        "--release-sizes builds unsigned local AOT outputs (iOS .app; Android APK/AAB). It does not measure signed OTA payloads, store-delivered or installed size, or runtime performance."
     );
 }
 

@@ -97,6 +97,9 @@ pub fn format_source_with_options(
                     continue;
                 }
                 if matches!(kind, Kind::Semicolon) {
+                    // Bound expression lookahead even after moving the next
+                    // statement to a new line; the parser does not lex newlines.
+                    output.push(';');
                     apply_line_breaks(&mut output, 1);
                     previous = None;
                     continue;
@@ -365,5 +368,26 @@ mod tests {
             formatted
         );
         crate::parse_program(&formatted).expect("formatted arrows remain valid");
+    }
+
+    #[test]
+    fn preserves_statement_boundaries_after_postfix_try() {
+        let source = "fn decode()->Int32{let n=load()?;let fallback:Int32=0;return n+fallback}\n";
+        crate::parse_program(source).expect("source separates the try and typed binding");
+        let formatted = format_source(source).expect("source tokenizes");
+        assert!(formatted.contains("let n = load()?;\n    let fallback: Int32 = 0;"));
+        crate::parse_program(&formatted).expect("formatting does not turn the try into a ternary");
+        let token_kinds = |input: &str| {
+            super::lexer::lex(input)
+                .expect("fixture tokenizes")
+                .into_iter()
+                .map(|token| token.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(token_kinds(source), token_kinds(&formatted));
+        assert_eq!(
+            format_source(&formatted).expect("formatted source tokenizes"),
+            formatted
+        );
     }
 }

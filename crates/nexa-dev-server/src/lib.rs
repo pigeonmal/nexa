@@ -12,7 +12,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -22,13 +22,27 @@ use nexa_dev_protocol::{
     ClientMessage, Diagnostic, EditorRequest, PROGRAM_DELTA_V1, PROTOCOL_VERSION, ServerMessage,
     TargetPlatform, UpdateFormat, decode_client, encode_program_frame, encode_server,
 };
-use tungstenite::{Message, WebSocket, accept};
+use tungstenite::{Message, WebSocket, accept_with_config, protocol::WebSocketConfig};
 
 // The blocking WebSocket read also waits on this interval before the loop can
 // observe a newly published update. Keep that delivery bound small enough for
 // interactive edits while avoiding a busy spin on connected dev clients.
 const READ_TIMEOUT: Duration = Duration::from_millis(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+
+// Editor navigation is best effort. A slow external editor must not
+// accumulate an unbounded queue or block the client hot-reload loop.
+const MAX_PENDING_EDITOR_REQUESTS: usize = 32;
+const MAX_EDITOR_PATH_BYTES: usize = 16 * 1024;
+// Clients send only small JSON controls, never portable programs. Bound both
+// frames and reassembled messages before accepting/decoding such controls.
+const MAX_INBOUND_CONTROL_BYTES: usize = 256 * 1024;
+
+fn client_websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_INBOUND_CONTROL_BYTES))
+        .max_frame_size(Some(MAX_INBOUND_CONTROL_BYTES))
+}
 
 #[derive(Clone)]
 struct Client {
@@ -39,9 +53,15 @@ struct Client {
 /// One encoded broadcast frame shared by all clients that receive the update.
 struct ClientUpdate {
     frame: Message,
-    revision: Option<String>,
-    is_delta: bool,
+    delta_revision: Option<u64>,
     close_after_send: bool,
+}
+
+impl ClientUpdate {
+    fn is_superseded_by(&self, delivered_revision: u64) -> bool {
+        self.delta_revision
+            .is_some_and(|revision| revision <= delivered_revision)
+    }
 }
 
 struct PortableBaseline {
@@ -104,7 +124,8 @@ impl DevServer {
 
         let state = Arc::new(Mutex::new(state));
         let stopping = Arc::new(AtomicBool::new(false));
-        let (editor_request_sender, editor_requests) = mpsc::channel();
+        let (editor_request_sender, editor_requests) =
+            mpsc::sync_channel(MAX_PENDING_EDITOR_REQUESTS);
         let session_token = uuid::Uuid::new_v4().simple().to_string();
         let listener_state = Arc::clone(&state);
         let listener_stopping = Arc::clone(&stopping);
@@ -431,15 +452,14 @@ impl Drop for DevServer {
 }
 
 fn encode_update(message: &ServerMessage) -> Result<Arc<ClientUpdate>, String> {
-    let (revision, is_delta) = match message {
-        ServerMessage::ProgramDelta { delta } => (Some(delta.next_revision.to_string()), true),
-        _ => (None, false),
+    let delta_revision = match message {
+        ServerMessage::ProgramDelta { delta } => Some(delta.next_revision),
+        _ => None,
     };
     let frame = encode_frame(message)?;
     Ok(Arc::new(ClientUpdate {
         frame,
-        revision,
-        is_delta,
+        delta_revision,
         close_after_send: matches!(message, ServerMessage::RebuildRequired { .. }),
     }))
 }
@@ -482,7 +502,7 @@ fn serve_client(
     stopping: Arc<AtomicBool>,
     session_token: String,
     client_id: u64,
-    editor_requests: Sender<EditorRequest>,
+    editor_requests: SyncSender<EditorRequest>,
 ) {
     let _ = stream.set_nodelay(true);
     if stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err()
@@ -490,7 +510,7 @@ fn serve_client(
     {
         return;
     }
-    let mut websocket = match accept(stream) {
+    let mut websocket = match accept_with_config(stream, Some(client_websocket_config())) {
         Ok(websocket) => websocket,
         Err(error) => {
             eprintln!("Nexa dev WebSocket upgrade failed: {error}");
@@ -711,6 +731,7 @@ fn serve_client(
     let _ = websocket.get_mut().set_nodelay(true);
     let _ = websocket.get_mut().set_read_timeout(Some(READ_TIMEOUT));
 
+    let mut delivered_revision = portable_revision;
     let mut pending_revisions = VecDeque::with_capacity(64);
     let mut pending_delta_revisions = std::collections::HashSet::new();
     let mut pending_apply_times = HashMap::new();
@@ -721,20 +742,22 @@ fn serve_client(
     while !stopping.load(Ordering::Acquire) {
         match updates_rx.recv_timeout(READ_TIMEOUT) {
             Ok(update) => {
-                if let Some(revision) = &update.revision {
-                    pending_revisions.push_back(revision.clone());
+                // A resync's full baseline can legitimately overtake
+                // previously queued deltas. They are already represented
+                // by the delivered baseline and must never be replayed.
+                if update.is_superseded_by(delivered_revision) {
+                    continue;
                 }
                 let sent_at = Instant::now();
                 if websocket.send(update.frame.clone()).is_err() {
                     break;
                 }
                 let _ = websocket.flush();
-                if let Some(revision) = update.revision.as_ref() {
-                    if update.is_delta {
-                        pending_delta_revisions.insert(revision.clone());
-                    } else {
-                        pending_delta_revisions.remove(revision);
-                    }
+                if let Some(next_revision) = update.delta_revision {
+                    delivered_revision = next_revision;
+                    let revision = next_revision.to_string();
+                    pending_revisions.push_back(revision.clone());
+                    pending_delta_revisions.insert(revision.clone());
                     pending_apply_times.insert(revision.clone(), sent_at);
                     pending_frame_times.insert(revision.clone(), sent_at);
                     println!(
@@ -794,23 +817,39 @@ fn serve_client(
                 Ok(ClientMessage::RequestFullModule) => {
                     // Portable resync: retransmit the retained baseline.
                     let baseline = state.lock().ok().and_then(|shared| {
+                        // A dropped/unregistered connection can no longer
+                        // receive every delta after a newer baseline.
+                        if !shared.clients.contains_key(&client_id) {
+                            return None;
+                        }
                         shared
                             .portable_baselines
                             .get(&target)
-                            .map(|baseline| baseline.encoded.clone())
+                            .map(|baseline| (baseline.revision, baseline.encoded.clone()))
                     });
-                    let Some(frame) = baseline else {
+                    let Some((revision, frame)) = baseline else {
                         break;
                     };
+                    let sent_at = Instant::now();
                     if websocket.send(frame).is_err() {
                         break;
                     }
+                    delivered_revision = revision;
+                    let revision = revision.to_string();
+                    pending_revisions.clear();
+                    pending_delta_revisions.clear();
+                    pending_apply_times.clear();
+                    pending_frame_times.clear();
+                    pending_revisions.push_back(revision.clone());
+                    pending_apply_times.insert(revision.clone(), sent_at);
+                    pending_frame_times.insert(revision, sent_at);
                     continue;
                 }
                 Ok(ClientMessage::OpenInEditor { file, line, column }) => {
-                    if !file.is_empty() && line > 0 && column > 0 {
-                        let _ = editor_requests.send(EditorRequest { file, line, column });
-                    }
+                    let _ = queue_editor_request(
+                        &editor_requests,
+                        EditorRequest { file, line, column },
+                    );
                 }
                 Ok(ClientMessage::Hello { .. }) => {
                     eprintln!(
@@ -850,6 +889,18 @@ fn serve_client(
     unregister(&state, client_id);
 }
 
+fn queue_editor_request(sender: &SyncSender<EditorRequest>, request: EditorRequest) -> bool {
+    if request.file.is_empty()
+        || request.file.len() > MAX_EDITOR_PATH_BYTES
+        || request.line == 0
+        || request.column == 0
+    {
+        return false;
+    }
+    // Never wait for the CLI to drain requests from the WebSocket reader.
+    sender.try_send(request).is_ok()
+}
+
 fn target_name(target: TargetPlatform) -> &'static str {
     match target {
         TargetPlatform::Ios => "iOS",
@@ -882,4 +933,72 @@ fn token_matches(expected: &str, supplied: &str) -> bool {
         .zip(supplied.bytes())
         .fold(0u8, |difference, (left, right)| difference | (left ^ right))
         == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_control_limits_apply_to_frame_and_complete_message() {
+        let config = client_websocket_config();
+        assert_eq!(config.max_message_size, Some(MAX_INBOUND_CONTROL_BYTES));
+        assert_eq!(config.max_frame_size, Some(MAX_INBOUND_CONTROL_BYTES));
+        // A maximum-length path fits even if each JSON byte is an escape.
+        assert!(MAX_EDITOR_PATH_BYTES * 6 < config.max_message_size.unwrap());
+        assert_eq!(
+            config.max_write_buffer_size,
+            WebSocketConfig::default().max_write_buffer_size,
+        );
+    }
+
+    #[test]
+    fn editor_backlog_keeps_fifo_and_declines_extra_requests_without_waiting() {
+        let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_EDITOR_REQUESTS);
+        let location = |line| EditorRequest {
+            file: "Main.nx".into(),
+            line,
+            column: 1,
+        };
+        for index in 1..=MAX_PENDING_EDITOR_REQUESTS as u32 {
+            assert!(queue_editor_request(&sender, location(index)));
+        }
+        let overflow_line = MAX_PENDING_EDITOR_REQUESTS as u32 + 1;
+        assert!(!queue_editor_request(&sender, location(overflow_line)));
+        for index in 1..=MAX_PENDING_EDITOR_REQUESTS as u32 {
+            assert_eq!(receiver.try_recv().unwrap(), location(index));
+        }
+        assert!(receiver.try_recv().is_err());
+        assert!(queue_editor_request(&sender, location(overflow_line)));
+        assert_eq!(receiver.try_recv().unwrap(), location(overflow_line));
+    }
+
+    #[test]
+    fn editor_path_bound_is_in_bytes_and_does_not_consume_a_queue_entry() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let location = |file| EditorRequest {
+            file,
+            line: 1,
+            column: 1,
+        };
+        let maximum = "é".repeat(MAX_EDITOR_PATH_BYTES / 2);
+        let too_large = format!("{maximum}x");
+        assert!(!queue_editor_request(&sender, location(too_large)));
+        assert!(queue_editor_request(&sender, location(maximum.clone())));
+        assert_eq!(receiver.try_recv().unwrap().file, maximum);
+    }
+
+    #[test]
+    fn resynced_baseline_supersedes_its_deltas_but_not_later_updates_or_controls() {
+        let queued = |delta_revision| ClientUpdate {
+            frame: Message::Text("unused".into()),
+            delta_revision,
+            close_after_send: false,
+        };
+        let resynced_revision = 13;
+        assert!(queued(Some(12)).is_superseded_by(resynced_revision));
+        assert!(queued(Some(13)).is_superseded_by(resynced_revision));
+        assert!(!queued(Some(14)).is_superseded_by(resynced_revision));
+        assert!(!queued(None).is_superseded_by(resynced_revision));
+    }
 }

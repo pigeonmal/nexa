@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 #if canImport(BackgroundTasks)
 import BackgroundTasks
@@ -105,7 +106,19 @@ extension NexaAdapterHost: NSViewRepresentable {
 }
 #endif
 
+private struct NexaPortableFastListOptionsKey: EnvironmentKey {
+    static let defaultValue = NexaPortableFastListOptions()
+}
+
+extension EnvironmentValues {
+    var nexaPortableFastListOptions: NexaPortableFastListOptions {
+        get { self[NexaPortableFastListOptionsKey.self] }
+        set { self[NexaPortableFastListOptionsKey.self] = newValue }
+    }
+}
+
 struct NexaPortableNodeHost: View {
+    @Environment(\.nexaPortableFastListOptions) private var fastListOptions
     let node: NexaPortableNode
     @ObservedObject var bindings: NexaPortableBindingStore
     /// Dispatches one VM action: function id, node-id cancellation
@@ -177,6 +190,7 @@ struct NexaPortableNodeHost: View {
                     }
                 default:
                     NexaPortableNodeHost(node: child, bindings: bindings, dispatch: dispatch, rowIndex: rowIndex, sectionIndex: sectionIndex, rowContext: rowContext, rowCollectionSource: effectiveRowCollectionSource)
+                        .environment(\.nexaPortableFastListOptions, style.fastListOptions ?? fastListOptions)
                 }
             }
             .modifier(NexaPortableStyleModifier(style: resolved, catalogs: contentCatalogs))
@@ -194,7 +208,7 @@ struct NexaPortableNodeHost: View {
                 NexaPortableNativePrimitives.text(text(for: source))
             }
         case let .image(_, resourceKey, byteLength, sha256, fill, accessibilityDescription, remoteURL, placeholder):
-            let resolvedRemoteURL = remoteURL.map { text(for: $0) }
+            let resolvedRemoteURL = remoteURL.map { text(for: $0, localize: false) }
             NexaPortableImageHost(
                 resourceURL: resourceKey.isEmpty ? nil : resourceResolver?.url(
                     for: resourceKey,
@@ -277,7 +291,16 @@ struct NexaPortableNodeHost: View {
                     NexaPortableNativePrimitives.text(text(for: title))
                 }
             }
-        case let .virtualizedCount(_, count, rowTemplate, horizontal):
+        case let .navigateLabel(_, label, destination):
+            NavigationLink(value: destination) {
+                NexaPortableNodeHost(
+                    node: label, bindings: bindings, dispatch: dispatch,
+                    rowIndex: rowIndex, sectionIndex: sectionIndex,
+                    rowContext: rowContext, rowCollectionSource: rowCollectionSource
+                )
+            }
+            .buttonStyle(.plain)
+        case let .virtualizedCount(listID, count, rowTemplate, horizontal):
             switch count {
             case let .extraction(extraction, _):
                 NexaPortableExtractionReader(
@@ -286,22 +309,26 @@ struct NexaPortableNodeHost: View {
                     rowIndex: rowIndex, sectionIndex: sectionIndex
                 ) { value in
                     NexaPortableFastList(
+                        nodeID: listID,
                         count: count.resolvedCount(currentValue: value),
                         rowTemplate: rowTemplate,
                         bindings: bindings,
                         dispatch: dispatch,
                         horizontal: horizontal,
-                        rowCollectionSource: rowCollectionSource
+                        rowCollectionSource: rowCollectionSource,
+                        options: fastListOptions
                     )
                 }
             case .constant, .binding:
                 NexaPortableFastList(
+                    nodeID: listID,
                     count: currentCount(for: count),
                     rowTemplate: rowTemplate,
                     bindings: bindings,
                     dispatch: dispatch,
                     horizontal: horizontal,
-                    rowCollectionSource: rowCollectionSource
+                    rowCollectionSource: rowCollectionSource,
+                    options: fastListOptions
                 )
             }
         case let .componentRef(mountedInstance, token, child):
@@ -351,12 +378,12 @@ struct NexaPortableNodeHost: View {
         }
     }
 
-    private func text(for source: NexaPortableText) -> String {
+    private func text(for source: NexaPortableText, localize: Bool = true) -> String {
         switch source {
         case let .constant(value):
             // Static text constants are their own localization keys; the
             // active artifact's string catalog overlays the compiled value.
-            return contentCatalogs?.localizedText(value, fallback: value) ?? value
+            return (localize ? contentCatalogs?.localizedText(value, fallback: value) : nil) ?? value
         case let .extraction(extractionSource, fallback):
             return nexaPortableFormat(
                 hostExtractedValue(extractionSource),
@@ -368,7 +395,7 @@ struct NexaPortableNodeHost: View {
             // Catalog-present: substitute into the localized format string.
             // Absent key: compiled interpolation rendering (substitute into
             // the key constant itself, which is the compiled format).
-            let template = contentCatalogs?.stringValue(forKey: key) ?? key
+            let template = (localize ? contentCatalogs?.stringValue(forKey: key) : nil) ?? key
             let resolvedArguments = arguments.map { argument -> String in
                 switch argument {
                 case let .constant(value):
@@ -1090,6 +1117,11 @@ private func nexaPortableHostComposite(
     return current
 }
 
+struct NexaPortableSectionRowID: Hashable {
+    let section: Int
+    let row: Int
+}
+
 /// ABI 8 sectioned FastList rendering (wire tag 13): one SwiftUI
 /// `Section` per list-of-lists element, header templates in the
 /// section header (section-index context), row templates keyed by
@@ -1118,7 +1150,7 @@ private struct NexaPortableSectionsList: View {
                             rowContext: NexaPortableRowContext(
                                 collection: collection, rowIndex: row, sectionIndex: section)
                         )
-                        .id("\(section):\(row)")
+                        .id(NexaPortableSectionRowID(section: section, row: row))
                     }
                 } header: {
                     ForEach(headerTemplates) { header in
@@ -1176,6 +1208,93 @@ private func nexaPortableSwiftUIColor(_ color: NexaPortableThemeColor) -> Color 
     )
 }
 
+/// A prior load, including an earlier attempt for the same URL, cannot
+/// publish into a newer source's image state.
+struct NexaPortableImageRequestState<Output> {
+    private var request: URL?
+    private var attempt: UUID?
+    private var output: Output?
+
+    mutating func begin(_ request: URL?) -> UUID {
+        let nonce = UUID()
+        self.request = request
+        attempt = nonce
+        output = nil
+        return nonce
+    }
+
+    mutating func complete(_ output: Output, attempt: UUID) {
+        guard self.attempt == attempt else { return }
+        self.output = output
+    }
+
+    func value(for request: URL?) -> Output? {
+        guard let request, self.request == request else { return nil }
+        return output
+    }
+}
+
+enum NexaPortableRemoteImageLimits {
+    static let maxBytes = 16 * 1024 * 1024
+
+    static func read<Bytes: AsyncSequence>(
+        _ stream: Bytes,
+        limit: Int = NexaPortableRemoteImageLimits.maxBytes
+    ) async throws -> Data? where Bytes.Element == UInt8 {
+        precondition(limit > 0)
+        try Task.checkCancellation()
+        var body = Data()
+        let chunkSize = min(limit, 16 * 1024)
+        var chunk: [UInt8] = []
+        chunk.reserveCapacity(chunkSize)
+        for try await byte in stream {
+            guard chunk.count < limit - body.count else { return nil }
+            chunk.append(byte)
+            if chunk.count == chunkSize {
+                try Task.checkCancellation()
+                body.append(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        try Task.checkCancellation()
+        body.append(contentsOf: chunk)
+        return body.isEmpty ? nil : body
+    }
+
+    static func accepts(width: Int, height: Int) -> Bool {
+        (1...16_384).contains(width) && (1...16_384).contains(height) && width * height <= 16_777_216
+    }
+
+    static func hasSafeDimensions(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(
+            data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary
+        ), let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = properties[kCGImagePropertyPixelWidth] as? Int,
+           let height = properties[kCGImagePropertyPixelHeight] as? Int else { return false }
+        return accepts(width: width, height: height)
+    }
+}
+
+#if canImport(UIKit)
+private func nexaPortableReadRemoteImage(_ request: URL) async throws -> Data? {
+    let worker = Task.detached(priority: .utility) { () throws -> Data? in
+        try Task.checkCancellation()
+        let (bytes, response) = try await URLSession.shared.bytes(from: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              response.expectedContentLength <= Int64(NexaPortableRemoteImageLimits.maxBytes),
+              let data = try await NexaPortableRemoteImageLimits.read(bytes),
+              NexaPortableRemoteImageLimits.hasSafeDimensions(data) else { return nil }
+        try Task.checkCancellation()
+        return data
+    }
+    return try await withTaskCancellationHandler(
+        operation: { try await worker.value },
+        onCancel: { worker.cancel() }
+    )
+}
+#endif
+
 private struct NexaPortableImageHost: View {
     let resourceURL: URL?
     var remoteURLString: String? = nil
@@ -1183,11 +1302,9 @@ private struct NexaPortableImageHost: View {
     let accessibilityDescription: String
     var placeholderColor: Color? = nil
     var placeholderContent: AnyView? = nil
-    var allowLocalFileURLs: Bool = false
-    var allowedHosts: Set<String>? = nil
 
     #if canImport(UIKit)
-    @State private var loadedRemoteImage: UIImage? = nil
+    @State private var remoteImage = NexaPortableImageRequestState<UIImage>()
 
     private var decodedPackagedImage: UIImage? {
         guard let resourceURL,
@@ -1201,19 +1318,10 @@ private struct NexaPortableImageHost: View {
     private var validatedRemoteURL: URL? {
         guard let remoteURLString, !remoteURLString.isEmpty,
               let url = URL(string: remoteURLString),
-              let scheme = url.scheme?.lowercased() else {
+              url.scheme?.lowercased() == "https" else {
             return nil
         }
-        if scheme == "https" {
-            if let allowedHosts, let host = url.host?.lowercased(), !allowedHosts.contains(host) {
-                return nil
-            }
-            return url
-        }
-        if scheme == "file", allowLocalFileURLs {
-            return url
-        }
-        return nil
+        return url
     }
     #endif
 
@@ -1234,36 +1342,33 @@ private struct NexaPortableImageHost: View {
     @ViewBuilder
     var body: some View {
         #if canImport(UIKit)
-        if let activeImage = decodedPackagedImage ?? loadedRemoteImage {
-            Image(uiImage: activeImage)
-                .resizable()
-                .aspectRatio(contentMode: fill ? .fill : .fit)
-                .accessibilityLabel(accessibilityDescription)
-                .accessibilityHidden(accessibilityDescription.isEmpty)
-        } else {
-            placeholderView
-                .task(id: remoteURLString) {
-                    loadedRemoteImage = nil
-                    guard let url = validatedRemoteURL else { return }
-                    if url.isFileURL {
-                        if FileManager.default.isReadableFile(atPath: url.path) {
-                            loadedRemoteImage = UIImage(contentsOfFile: url.path)
-                        }
-                        return
-                    }
-                    do {
-                        let (data, response) = try await URLSession.shared.data(from: url)
-                        if let httpResponse = response as? HTTPURLResponse,
-                           !(200..<300).contains(httpResponse.statusCode) {
-                            return
-                        }
-                        if let image = UIImage(data: data) {
-                            loadedRemoteImage = image
-                        }
-                    } catch {
-                        loadedRemoteImage = nil
-                    }
-                }
+        let packaged = decodedPackagedImage
+        let request = packaged == nil ? validatedRemoteURL : nil
+        // Keep the task mounted when a placeholder becomes an image, so
+        // a subsequent binding change can start a different request.
+        ZStack {
+            if let activeImage = packaged ?? remoteImage.value(for: request) {
+                Image(uiImage: activeImage)
+                    .resizable()
+                    .aspectRatio(contentMode: fill ? .fill : .fit)
+                    .accessibilityLabel(accessibilityDescription)
+                    .accessibilityHidden(accessibilityDescription.isEmpty)
+            } else {
+                placeholderView
+            }
+        }
+        .task(id: request) {
+            guard !Task.isCancelled else { return }
+            let attempt = remoteImage.begin(request)
+            guard let request else { return }
+            do {
+                guard let data = try await nexaPortableReadRemoteImage(request),
+                      !Task.isCancelled, let image = UIImage(data: data),
+                      !Task.isCancelled else { return }
+                remoteImage.complete(image, attempt: attempt)
+            } catch {
+                // Leave this attempt's placeholder in place.
+            }
         }
         #else
         placeholderView
@@ -1311,11 +1416,11 @@ struct NexaPortableAppHost: View {
         NavigationStack(path: sessionPath ?? $path) {
             Group {
                 if let screen = screensByID[program.initialScreen] {
-                    screenView(screen)
+                    screenView(screen, isPushed: false)
                 }
             }
             .navigationDestination(for: UInt64.self) { screenID in
-                if let screen = screensByID[screenID] { screenView(screen) }
+                if let screen = screensByID[screenID] { screenView(screen, isPushed: true) }
             }
         }
         .onAppear {
@@ -1327,7 +1432,7 @@ struct NexaPortableAppHost: View {
     }
 
     @ViewBuilder
-    private func screenView(_ screen: NexaPortableScreen) -> some View {
+    private func screenView(_ screen: NexaPortableScreen, isPushed: Bool) -> some View {
         NexaPortableNodeHost(
             node: screen.content,
             bindings: bindings,
@@ -1342,6 +1447,7 @@ struct NexaPortableAppHost: View {
             .modifier(NexaScreenPresentationModifier(
                 presentation: screen.presentation,
                 title: screen.title,
+                isPushed: isPushed,
                 bindings: bindings,
                 dispatch: { functionID, cancellationScope, arguments in
                     if let dispatchWithArguments {
@@ -1364,6 +1470,7 @@ struct NexaPortableAppHost: View {
 private struct NexaScreenPresentationModifier: ViewModifier {
     let presentation: NexaPortableScreenPresentation
     let title: String
+    let isPushed: Bool
     let bindings: NexaPortableBindingStore
     let dispatch: (UInt32, UInt64, [NexaPortableAsyncValue]) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1416,7 +1523,8 @@ private struct NexaScreenPresentationModifier: ViewModifier {
             .modifier(NexaScreenBarChrome(presentation: presentation, title: title,
                                           titleText: resolve(presentation.navigationTitle),
                                           subtitleText: resolve(presentation.navigationSubtitle),
-                                          backTitleText: resolve(presentation.navigationBackTitle),
+                                          backTitleText: isPushed && presentation.hidesBackButton != true
+                    ? resolve(presentation.navigationBackTitle) : nil,
                                           background: color(resolve(presentation.navigationBackground)),
                                           tint: color(resolve(presentation.navigationTint)),
                                           searchBinding: searchBinding,
@@ -1469,6 +1577,7 @@ private struct NexaScreenBarChrome: ViewModifier {
                                     Text(backTitleText)
                                 }
                             }
+                            .accessibilityLabel(backTitleText)
                         }
                         renderNodes(presentation.leadingToolbarItems)
                     }
@@ -1480,6 +1589,7 @@ private struct NexaScreenBarChrome: ViewModifier {
                                 Text(backTitleText)
                             }
                         }
+                        .accessibilityLabel(backTitleText)
                     }
                 }
                 if !presentation.customTitleContent.isEmpty {

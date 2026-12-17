@@ -313,27 +313,6 @@ final class NexaPortableBindingStore: ObservableObject {
         if structureChanged { stateStructureVersion &+= 1 }
     }
 
-    /// Carries observable boxes from the previous generation's projection
-    /// into this store when the complete entry (identity, type fingerprint,
-    /// value) is unchanged. A live delta then leaves unchanged SwiftUI
-    /// subtrees observing the exact same box object, so their native focus
-    /// and scroll state is not invalidated by the store swap. Boxes are never
-    /// mutated here, so the retained last-known-good projection stays intact.
-    func adoptUnchangedStateBoxes(
-        from previous: NexaPortableBindingStore,
-        entries: [NexaPortableStateValue]
-    ) {
-        var incoming: [NexaPortableStateIdentity: NexaPortableStateValue] = [:]
-        incoming.reserveCapacity(entries.count)
-        for entry in entries where incoming[entry.identity] == nil {
-            incoming[entry.identity] = entry
-        }
-        for (identity, entry) in incoming {
-            guard let box = previous.stateBoxes[identity], box.entry == entry else { continue }
-            stateBoxes[identity] = box
-        }
-    }
-
     /// Resolves the base entry for one extraction source: the row-keyed
     /// instance (`collectionItemKey = .i64(rowIndex)`, any mounted instance)
     /// when row-indexed, else the canonical entry; row-indexed lookups fall

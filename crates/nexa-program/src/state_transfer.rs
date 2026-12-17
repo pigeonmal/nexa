@@ -14,7 +14,7 @@ use std::fmt;
 pub const MAX_PORTABLE_SNAPSHOT_SLOTS: usize = 65_536;
 pub const MAX_STATE_VALUE_BYTES: usize = 1_048_576;
 pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_APP_ID_BYTES: usize = 255;
+pub(crate) const MAX_APP_ID_BYTES: usize = 255;
 const MAX_ITEM_KEY_BYTES: usize = 1_024;
 const MAX_COLLECTION_ITEMS: usize = 65_536;
 const MAX_VALUE_DEPTH: usize = 64;

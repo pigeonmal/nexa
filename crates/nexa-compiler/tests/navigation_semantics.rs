@@ -15,6 +15,49 @@ use nexa_compiler::{IncrementalProjectCompiler, Target};
 use nexa_testkit::TestProject;
 
 #[test]
+fn kotlin_push_for_result_captures_result_id_with_structured_route_arguments() {
+    let source = r#"
+        struct Ticket {
+            id: Int32,
+        }
+        app ResultRoutes {
+            screen Home {
+                state selected: String = ""
+                onAppear async {
+                    let picked = await Navigation.pushForResult(Picker(Ticket(42)))
+                    selected = picked ?? ""
+                }
+                Text(selected)
+            }
+            screen Picker(ticket: Ticket) -> String {
+                Button("Choose") { Navigation.back(result: "picked") }
+            }
+            NavigationStack(root: Home)
+        }
+    "#;
+    let project = TestProject::new("kotlin-structured-route-result");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::Kotlin)
+        .expect("structured route and result should compile");
+    let picker_id = module
+        .screens
+        .iter()
+        .find(|s| s.name == "Picker")
+        .unwrap()
+        .id
+        .0;
+    let rendered = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(rendered.contains(&format!(
+        "composable(route = \"nexa_screen_{picker_id}/{{__nexaArgToken}}?__nexaResultId={{__nexaResultId}}\")"
+    )));
+    assert!(rendered.contains(&format!(
+        "navController.navigate(\"nexa_screen_{picker_id}\" + \"/\" + NexaRuntime.putRouteArg(NexaRouteArgs{picker_id}("
+    )));
+    assert!(rendered.contains("+ \"?__nexaResultId=\" + nexaResultId"));
+    assert!(rendered.contains("NexaNavigationResultRegistry.complete(it, \"picked\")"));
+}
+
+#[test]
 fn navigation_motion_and_shared_transition_contract_reaches_both_backends() {
     let project = TestProject::new("navigation_motion_contract");
     let entry = project.write_app(include_str!("../../../tests/fixtures/navigation-motion.nx"));
@@ -1144,6 +1187,74 @@ fn navigation_commands_generate_valid_native_swift_and_compose_output() {
     ));
     assert!(kotlin_code.contains("NexaRuntime.selectTab(\"tab_profile\")"));
     assert!(kotlin_code.contains("navController.context.startActivity"));
+}
+
+#[test]
+fn kotlin_emits_runtime_support_for_navigation_without_unrelated_capabilities() {
+    let source = r#"
+        struct Ticket {
+            id: Int32,
+        }
+
+        app StandaloneRoutes {
+            screen Home {
+                Button("Open") {
+                    Navigation.push(Details(Ticket(42)))
+                }
+            }
+
+            screen Details(ticket: Ticket) {
+                Text("Ticket ${ticket.id}")
+            }
+
+            NavigationStack(root: Home)
+        }
+    "#;
+    let project = TestProject::new("navigation_runtime_unit");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::Kotlin)
+        .expect("compile route fixture");
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("NexaRuntime.putRouteArg("));
+    assert!(kotlin.contains("NexaRuntime.getRouteArg<"));
+    assert!(kotlin.contains("public object NexaRuntime"));
+    assert!(kotlin.contains("public fun putRouteArg("));
+
+    let scalar_source = source
+        .replace("Details(Ticket(42))", "Details(42)")
+        .replace("ticket: Ticket", "ticket: Int32")
+        .replace("${ticket.id}", "$ticket");
+    let entry = project.write_app(&scalar_source);
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::Kotlin)
+        .expect("compile scalar fixture");
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(!kotlin.contains("NexaRuntime.putRouteArg("));
+    assert!(!kotlin.contains("NexaRuntime.getRouteArg<"));
+    assert!(!kotlin.contains("NexaRouteArgs"));
+}
+
+#[test]
+fn kotlin_emits_tab_listener_runtime_without_screen_parameters_or_api_calls() {
+    let source = r#"
+        app StandaloneTabs {
+            AppBottomBar {
+                Tab(index: 0, label: "Home", icon: Icons.system.home) {
+                    Text("Home")
+                }
+                Tab(index: 1, label: "Saved", icon: Icons.system.star) {
+                    Text("Saved")
+                }
+            }
+        }
+    "#;
+    let project = TestProject::new("tab_runtime_unit");
+    let entry = project.write_app(source);
+    let module = nexa_compiler::compile_file_for_target(&entry, Target::Kotlin)
+        .expect("compile tabs fixture");
+    let kotlin = nexa_backend_kotlin::KotlinBackend.generate(&module);
+    assert!(kotlin.contains("NexaRuntime.registerTabListener"));
+    assert!(kotlin.contains("public object NexaRuntime"));
+    assert!(kotlin.contains("public fun registerTabListener("));
 }
 
 #[test]

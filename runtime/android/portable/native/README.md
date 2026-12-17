@@ -63,6 +63,14 @@ gate cross-compiles the arm64 Rust FFI library. Its optional
 verifies both malformed-program cleanup and a valid compiler-generated app
 load, stateful Button dispatch, and binding refresh through JNI.
 
+On Linux, `bash scripts/check-android-portable-jni-linux.sh` is a host-only
+smoke test using a JDK (17 or later), a C++17 compiler and the installed Rust
+toolchain. It links both production JNI translation units with the Release
+Rust archive and checks binary loading, stateful invocation, unchanged state
+after malformed bytecode, and rejection of an invalid OTA store open. It
+does not exercise Android ART, Compose rendering, device navigation, or
+release performance on a phone.
+
 The JNI adapter wraps `nexa_runtime_create_v1`, so a host can obtain an owned
 runtime handle. `NexaPortableAppBootstrap.openProgram` owns the startup sequence:
 it registers the host-trusted `Time.sleep` grant before load, passes the bounded

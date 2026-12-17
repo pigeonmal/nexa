@@ -850,7 +850,7 @@ fn native_command(command: &str, args: &[String]) -> Result<(), String> {
             // well as the packaged artifact afterward. IPA/AAB files usually
             // contain no Swift source, so a post-package AnyView scan alone
             // cannot prove the generated SwiftUI path stays specialized.
-            verify_pure_aot_release_artifact(&output)?;
+            verify_pure_aot_generated_sources(&output, &project_name, &platform)?;
             BuildMode::Release
         };
         build_platforms(&output, &project_name, &platform, mode, None)
@@ -960,9 +960,6 @@ fn build_command(args: &[String]) -> Result<(), String> {
         print_command_help("build");
         return Ok(());
     }
-    if !args.iter().any(|argument| argument == "--mode") {
-        eprintln!("`nexa build` without `--mode aot` is a legacy alias; use `nexa release`.");
-    }
     let request = release_build_arguments(args)?;
     let native_args = release_native_arguments(request);
     native_command("release", &native_args)
@@ -1039,13 +1036,16 @@ fn release_build_arguments(args: &[String]) -> Result<ReleaseBuildRequest, Strin
     if !release_selected {
         return Err("`nexa build` requires `--release`; use `nexa release` instead".to_owned());
     }
+    let mode = selected_mode.ok_or_else(|| {
+        "`nexa build --release` requires `--mode aot` or `--mode ota`; for an AOT release, you can also use `nexa release`".to_owned()
+    })?;
     if let Some(artifact) = artifact {
         let (platform, platform_flag) = if artifact == "ipa" {
             ("ios", "--ios")
         } else {
             ("android", "--android")
         };
-        match explicit_build_platform(&native_args) {
+        match explicit_build_platform(&native_args).as_deref() {
             Some(selected) if selected != platform => {
                 return Err(format!(
                     "`--{artifact}` requires `--{platform}`, but `{selected}` was selected"
@@ -1056,23 +1056,30 @@ fn release_build_arguments(args: &[String]) -> Result<ReleaseBuildRequest, Strin
         }
     }
     Ok(ReleaseBuildRequest {
-        mode: selected_mode.unwrap_or(ReleaseMode::Aot),
+        mode,
         arguments: native_args,
     })
 }
 
-fn explicit_build_platform(args: &[String]) -> Option<&str> {
-    let mut cursor = 0;
-    while cursor < args.len() {
-        match args[cursor].as_str() {
-            "--ios" => return Some("ios"),
-            "--android" => return Some("android"),
-            "--all" => return Some("all"),
-            "--platform" | "-p" => return args.get(cursor + 1).map(String::as_str),
-            _ => cursor += 1,
-        }
+fn explicit_build_platform(args: &[String]) -> Option<String> {
+    let mut platform = "all".to_owned();
+    let mut selected = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(argument) = args.next() {
+        let value = match argument {
+            "--ios" => "ios",
+            "--android" => "android",
+            "--all" => "all",
+            "--platform" | "-p" => args.next()?,
+            "--out" | "--flavor" | "--arch" | "--host-mode" => {
+                args.next()?;
+                continue;
+            }
+            _ => continue,
+        };
+        select_native_platform(&mut platform, &mut selected, value);
     }
-    None
+    selected.then_some(platform)
 }
 
 fn run_in_language_tests(entry: &Path, platform: &str, locked: bool) -> Result<(), String> {
@@ -2411,8 +2418,16 @@ fn build_ios(root: &Path, app_name: &str, mode: BuildMode) -> Result<(), String>
             // inherit the cost of compiling the host with `-Onone`.
             command.arg("SWIFT_OPTIMIZATION_LEVEL=-O");
             // Simulator DevRuntime hosts need only the active simulator CPU
-            // architecture. Avoid compiling both arm64 and x86_64 on CI.
+            // architecture. Avoid compiling both arm64 and x86_64 on CI or
+            // when xcodebuild falls back to the generic simulator destination.
             command.arg("ONLY_ACTIVE_ARCH=YES");
+            if let Some(arch) = match env::consts::ARCH {
+                "aarch64" => Some("arm64"),
+                "x86_64" => Some("x86_64"),
+                _ => None,
+            } {
+                command.arg(format!("ARCHS={arch}"));
+            }
             command
                 .arg("-derivedDataPath")
                 .arg(root.join("ios-derived"));
@@ -2649,6 +2664,32 @@ fn build_android(root: &Path, mode: BuildMode, dev_port: Option<u16>) -> Result<
                     "Created signed OTA-enabled Android AAB at {}",
                     aab.display()
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_pure_aot_generated_sources(
+    root: &Path,
+    app_name: &str,
+    platform: &str,
+) -> Result<(), String> {
+    // The output tree can retain previous bundles and native build caches.
+    // Scan the selected release source sets; verify the new packages separately.
+    if matches!(platform, "ios" | "all") {
+        verify_pure_aot_release_artifact(&root.join("ios").join(app_name))?;
+        verify_pure_aot_release_artifact(&root.join("ios").join(format!("{app_name}.xcodeproj")))?;
+    }
+    if matches!(platform, "android" | "all") {
+        verify_pure_aot_release_artifact(&root.join("android/app/src/main"))?;
+        for relative in ["android/app/src/release", "android/app/libs"] {
+            let source = root.join(relative);
+            if source
+                .try_exists()
+                .map_err(|error| format!("{}: {error}", source.display()))?
+            {
+                verify_pure_aot_release_artifact(&source)?;
             }
         }
     }
@@ -3718,7 +3759,7 @@ fn print_command_help(command: &str) {
         ),
         "fmt" => println!("Usage: nexa fmt [<file-or-directory> ...] [--check]"),
         "build" => println!(
-            "Usage: nexa build --release --mode <aot|ota> [--ios | --android | --all] [--arch <architecture>] [--flavor <name>] [--out <directory>] [--dry-run] [--locked]\n`aot` creates a pure native app. `ota` creates an OTA-enabled native host with an embedded portable baseline. `nexa ota build` creates signed portable update bundles.\n`nexa build --release` remains a legacy alias for `nexa release`."
+            "Usage: nexa build --release --mode <aot|ota> [--ios | --android | --all] [--arch <architecture>] [--flavor <name>] [--out <directory>] [--dry-run] [--locked]\n`aot` creates a pure native app. `ota` creates an OTA-enabled native host with an embedded portable baseline. `nexa ota build` creates signed portable update bundles.\nFor a pure native release, you can also use `nexa release`."
         ),
         "dev" => {
             println!(
@@ -3733,9 +3774,7 @@ fn print_command_help(command: &str) {
         "release" => println!(
             "Usage: nexa release [--ios | --android | --all] [--arch <architecture>] [--flavor <name>] [--out <directory>] [--dry-run] [--locked]\n`--dry-run` prints the planned steps without running them. Builds an iOS archive or Android AAB. Android signing uses .nexa/signing.properties or NEXA_ANDROID_* environment variables; iOS signing uses Xcode."
         ),
-        "plugin" => println!(
-            "Usage:\n  nexa plugin new <plugin.id> --out <directory> [--name <TypeName>] [--kind native|pure]\n  nexa plugin check <package-directory|native.nxid>\n  nexa plugin generate <package-directory|native.nxid> --target <swift|kotlin|cpp> [--package <name>] [--out <directory>]\n  nexa plugin doc <package-directory|native.nxid> [--out <file>]\n\n`nexa plugin init` is deprecated; use `nexa plugin new`."
-        ),
+        "plugin" => println!("{}", crate::plugin_cli::usage()),
         _ => print_help(),
     }
 }
@@ -3766,6 +3805,54 @@ mod tests {
     };
     use crossterm::style::Color;
     use nexa_testkit::{TempDir, TestProject};
+
+    #[test]
+    fn pure_aot_preflight_ignores_retained_bundles_but_checks_release_sources() {
+        let root = TempDir::new("nexa-aot-source-preflight");
+        let src = root.path().join("android/app/src/main");
+        let bundle = root
+            .path()
+            .join("android/app/build/outputs/bundle/release/app-release.aab");
+        let swift = root.path().join("ios/Fixture");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&swift).unwrap();
+        let xcode = root.path().join("ios/Fixture.xcodeproj");
+        std::fs::create_dir_all(&xcode).unwrap();
+        let descriptor = xcode.join("project.pbxproj");
+        std::fs::write(&descriptor, "path = App.swift;").unwrap();
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::write(src.join("Main.kt"), "class Main\n").unwrap();
+        std::fs::write(swift.join("App.swift"), "struct App {}\n").unwrap();
+        let old = std::process::Command::new("python3")
+            .args([
+                "-c",
+                r#"import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_STORED) as archive:
+    archive.writestr('base/assets/nexa-baseline.nxb', b'NXB\x00old release')
+"#,
+            ])
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert!(old.status.success(), "{old:?}");
+        let old_bytes = std::fs::read(&bundle).unwrap();
+        assert!(super::verify_pure_aot_release_artifact(&bundle).is_err());
+        super::verify_pure_aot_generated_sources(root.path(), "Fixture", "all").unwrap();
+        assert_eq!(std::fs::read(&bundle).unwrap(), old_bytes);
+
+        std::fs::write(&descriptor, "path = NexaPortableBindings.swift;").unwrap();
+        assert!(super::verify_pure_aot_generated_sources(root.path(), "Fixture", "ios").is_err());
+        super::verify_pure_aot_generated_sources(root.path(), "Fixture", "android").unwrap();
+        std::fs::write(&descriptor, "path = App.swift;").unwrap();
+
+        std::fs::write(src.join("NexaDevRuntime.kt"), "class NexaDevRuntime\n").unwrap();
+        assert!(
+            super::verify_pure_aot_generated_sources(root.path(), "Fixture", "android").is_err()
+        );
+        super::verify_pure_aot_generated_sources(root.path(), "Fixture", "ios").unwrap();
+        std::fs::write(swift.join("App.swift"), "let body = AnyView(Text(\"x\"))\n").unwrap();
+        assert!(super::verify_pure_aot_generated_sources(root.path(), "Fixture", "ios").is_err());
+    }
     use std::collections::{HashMap, VecDeque};
     use std::fs;
     use std::path::PathBuf;
@@ -3777,10 +3864,10 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let first_detected_at = Instant::now();
         // Queue the second filesystem event before coalescing so this test
-        // does not depend on a worker thread being scheduled within 40 ms.
+        // does not depend on a worker thread being scheduled within 15 ms.
         sender
             .send(DevConsoleCommand::SourceChanges {
-                paths: vec![PathBuf::from("src/Second.nx")],
+                paths: vec![PathBuf::from("src/First.nx")],
                 detected_at: first_detected_at + Duration::from_millis(10),
             })
             .expect("the coalescer is ready to receive the save burst");
@@ -3794,14 +3881,38 @@ mod tests {
         );
 
         assert!(start.elapsed() >= Duration::from_millis(15));
-        assert_eq!(
-            changes.paths,
-            [
-                PathBuf::from("src/First.nx"),
-                PathBuf::from("src/Second.nx")
-            ]
-        );
+        assert_eq!(changes.paths, [PathBuf::from("src/First.nx")]);
         assert_eq!(changes.detected_at, first_detected_at);
+    }
+
+    #[test]
+    fn dev_watcher_extends_single_file_window_after_a_second_source_joins() {
+        let (sender, receiver) = mpsc::channel();
+        let start = Instant::now();
+        for elapsed in [10, 35] {
+            sender
+                .send(DevConsoleCommand::SourceChanges {
+                    paths: vec![PathBuf::from("Detail.nx")],
+                    detected_at: start + Duration::from_millis(elapsed),
+                })
+                .unwrap();
+        }
+        drop(sender);
+        let mut pending = VecDeque::new();
+        let batch = coalesce_source_changes(
+            vec![PathBuf::from("App.nx")],
+            start,
+            &receiver,
+            &mut pending,
+        );
+        assert_eq!(
+            batch.paths,
+            [PathBuf::from("App.nx"), PathBuf::from("Detail.nx")]
+        );
+        assert!(
+            pending.is_empty(),
+            "the trailing write is part of the same promoted batch"
+        );
     }
 
     #[test]
@@ -4234,7 +4345,7 @@ mod tests {
     }
 
     #[test]
-    fn build_alias_selects_ipa_or_aab_and_forwards_release_options() {
+    fn release_build_selects_ipa_or_aab_and_forwards_release_options() {
         assert_eq!(
             release_build_arguments(&[
                 "--release".to_owned(),
@@ -4252,6 +4363,8 @@ mod tests {
         assert_eq!(
             release_build_arguments(&[
                 "--release".to_owned(),
+                "--mode".to_owned(),
+                "aot".to_owned(),
                 "--ipa".to_owned(),
                 "--out".to_owned(),
                 "ios-release".to_owned(),
@@ -4269,6 +4382,8 @@ mod tests {
         assert_eq!(
             release_build_arguments(&[
                 "--release".to_owned(),
+                "--mode".to_owned(),
+                "aot".to_owned(),
                 "--android".to_owned(),
                 "--aab".to_owned(),
                 "--locked".to_owned(),
@@ -4282,7 +4397,7 @@ mod tests {
     }
 
     #[test]
-    fn build_alias_keeps_ota_as_a_distinct_native_host_mode() {
+    fn release_build_keeps_ota_as_a_distinct_native_host_mode() {
         let request = release_build_arguments(&[
             "--release".to_owned(),
             "--mode".to_owned(),
@@ -4312,11 +4427,33 @@ mod tests {
     }
 
     #[test]
-    fn build_alias_requires_release_and_rejects_mismatched_artifacts() {
+    fn release_build_uses_the_effective_platform_for_single_artifact_requests() {
+        let parse = |args: &[&str]| {
+            let mut explicit = vec!["--mode".to_owned(), "aot".to_owned()];
+            explicit.extend(args.iter().map(|arg| (*arg).to_owned()));
+            release_build_arguments(&explicit)
+        };
+        for args in [
+            ["--release", "--ipa", "--ios", "--android"],
+            ["--release", "--aab", "--android", "--ios"],
+            ["--release", "--ipa", "--ios", "--all"],
+        ] {
+            let outcome = parse(&args);
+            assert!(matches!(outcome, Err(message) if message.contains("`all` was selected")));
+        }
+        assert!(parse(&["--release", "--ipa", "--ios", "-p", "ios"]).is_ok());
+        let output = parse(&["--release", "--aab", "--out", "--ios"]).unwrap();
+        assert_eq!(output.arguments, ["--android", "--out", "--ios"]);
+    }
+
+    #[test]
+    fn release_build_requires_release_and_rejects_mismatched_artifacts() {
         assert!(release_build_arguments(&["--ios".to_owned()]).is_err());
         assert!(
             release_build_arguments(&[
                 "--release".to_owned(),
+                "--mode".to_owned(),
+                "aot".to_owned(),
                 "--android".to_owned(),
                 "--ipa".to_owned(),
             ])
@@ -4325,6 +4462,8 @@ mod tests {
         assert!(
             release_build_arguments(&[
                 "--release".to_owned(),
+                "--mode".to_owned(),
+                "aot".to_owned(),
                 "--ipa".to_owned(),
                 "--aab".to_owned(),
             ])
@@ -4350,6 +4489,14 @@ mod tests {
             .unwrap_err()
             .contains("expected `aot` or `ota`")
         );
+    }
+
+    #[test]
+    fn release_build_requires_explicit_host_mode() {
+        let error =
+            release_build_arguments(&["--release".to_owned(), "--dry-run".to_owned()]).unwrap_err();
+        assert!(error.contains("`--mode aot` or `--mode ota`"));
+        assert!(error.contains("`nexa release`"));
     }
 
     #[test]

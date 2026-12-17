@@ -17,6 +17,7 @@ use nexa_updates::{
     StartupProgram, StartupSelection, TrustedBundleKey, UpdateError,
 };
 use std::path::PathBuf;
+mod mounted_selection;
 
 const MAX_CONFIG_SLICE: usize = 1024 * 1024;
 const MAX_TRUSTED_KEYS: usize = 256;
@@ -121,6 +122,7 @@ struct UpdateStoreState {
     health_tokens: BTreeMap<u64, nexa_updates::HealthAttemptToken>,
     live_tickets: BTreeMap<u64, nexa_updates::LiveActivationTicket>,
     aot_handoffs: BTreeMap<u64, PreparedAotHandoff>,
+    mounted_receipts: mounted_selection::MountedReceipts,
 }
 
 /// NXVS snapshot bytes staged by one successful NXAH import, bound to the
@@ -684,6 +686,33 @@ pub unsafe extern "C" fn nexa_update_store_open_v1(
     config: *const NexaUpdateStoreConfigV1,
     out_store: *mut *mut NexaUpdateStore,
 ) -> NexaUpdateStatusV1 {
+    // SAFETY: this entry point has the same config and output contract.
+    unsafe { open_update_store(config, None, out_store) }
+}
+
+/// Opens the existing store and optionally configures a distinct, app-private
+/// OS backup-excluded directory for signed installation-cohort rollouts.
+/// Unavailable protection leaves legacy boot/update behavior available.
+///
+/// # Safety
+/// `config` and `out_store` must reference readable/writable caller storage.
+/// The non-empty UTF-8 directory slice must be readable for this call and
+/// designate a backup-excluded directory previously prepared by the host.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_update_store_open_with_cohort_directory_v1(
+    config: *const NexaUpdateStoreConfigV1,
+    protected_cohort_directory: NexaByteSlice,
+    out_store: *mut *mut NexaUpdateStore,
+) -> NexaUpdateStatusV1 {
+    // SAFETY: the caller supplies the same config and output plus the slice.
+    unsafe { open_update_store(config, Some(protected_cohort_directory), out_store) }
+}
+
+unsafe fn open_update_store(
+    config: *const NexaUpdateStoreConfigV1,
+    protected_cohort_directory: Option<NexaByteSlice>,
+    out_store: *mut *mut NexaUpdateStore,
+) -> NexaUpdateStatusV1 {
     update_boundary(|| {
         if out_store.is_null() {
             return NexaUpdateStatusV1::NullArgument;
@@ -694,7 +723,13 @@ pub unsafe extern "C" fn nexa_update_store_open_v1(
             Ok(config) => config,
             Err(status) => return status,
         };
-        let store = match open_or_initialize(
+        // A missing/unusable protected path must not strand a v1 app.
+        // No path is persisted or inferred from the ordinary store root.
+        let protected_path = protected_cohort_directory.and_then(|directory| {
+            // SAFETY: the optional slice follows the entry point contract.
+            unsafe { copy_text(directory, "protected rollout cohort directory") }.ok()
+        });
+        let mut store = match open_or_initialize(
             config.root.clone(),
             config.baseline,
             config.baseline_sequence,
@@ -705,6 +740,14 @@ pub unsafe extern "C" fn nexa_update_store_open_v1(
             Ok(store) => store,
             Err(error) => return map_update_error(&error),
         };
+        // The native selection ABI has no migration/reset executor. Do not
+        // acknowledge a schema transition that the generated app never runs.
+        store.require_carry_only_storage();
+        if let Some(path) = protected_path {
+            // If protection is unavailable, the store remains usable in
+            // legacy mode and will refuse schema-2 staging.
+            let _ = store.configure_install_rollout_directory(std::path::Path::new(&path));
+        }
         let handle = Box::new(NexaUpdateStore {
             state: Mutex::new(UpdateStoreState {
                 store,
@@ -714,6 +757,7 @@ pub unsafe extern "C" fn nexa_update_store_open_v1(
                 health_tokens: BTreeMap::new(),
                 live_tickets: BTreeMap::new(),
                 aot_handoffs: BTreeMap::new(),
+                mounted_receipts: Default::default(),
             }),
         });
         // SAFETY: Writable pointer storage is a caller obligation.
@@ -911,6 +955,7 @@ pub unsafe extern "C" fn nexa_update_store_select_startup_v1(
         };
         state.selected = None;
         state.health_tokens.clear();
+        state.mounted_receipts.invalidate();
         let selected = match state.store.select_for_startup() {
             Ok(selected) => selected,
             Err(error) => return map_update_error(&error),
@@ -1058,6 +1103,7 @@ pub unsafe extern "C" fn nexa_update_store_report_active_failure_v1(
         match state.store.report_active_failure() {
             Ok(_) => {
                 state.selected = None;
+                state.mounted_receipts.invalidate();
                 state.health_tokens.clear();
                 state.live_tickets.clear();
                 state.aot_handoffs.clear();
@@ -1086,6 +1132,7 @@ pub unsafe extern "C" fn nexa_update_store_rollback_v1(
         match state.store.rollback() {
             Ok(_) => {
                 state.selected = None;
+                state.mounted_receipts.invalidate();
                 state.health_tokens.clear();
                 state.live_tickets.clear();
                 state.aot_handoffs.clear();
@@ -1179,6 +1226,7 @@ pub unsafe extern "C" fn nexa_update_store_commit_live_v1(
         state.live_tickets.remove(&ticket);
         state.selected = None;
         state.health_tokens.clear();
+        state.mounted_receipts.invalidate();
         state
             .health_tokens
             .insert(health_token, committed.health_attempt);
@@ -2042,6 +2090,225 @@ mod tests {
         assert_eq!(&frame[60..71], b"resource-10");
         assert_eq!(&frame[71..74], b"ten");
         assert_eq!(&frame[28..60], &nexa_updates::Sha256Digest::of(b"ten").0);
+    }
+
+    #[test]
+    fn mounted_selection_and_receipt_bind_runtime_bytes_slot_and_health_attempt() {
+        use super::mounted_selection::{
+            NexaMountedRuntimeIdentityV2, nexa_runtime_load_program_for_mount_v2,
+            nexa_update_store_acknowledge_mounted_v2, nexa_update_store_check_mount_receipt_v2,
+            nexa_update_store_retire_mount_receipt_v2,
+            nexa_update_store_validate_mounted_selection_v2,
+        };
+
+        let directory = TempDir::new("nexa-mount-identity-v2");
+        let bytes = baseline();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = NexaTrustedBundleKeyV1 {
+            key_id: byte_slice(b"test-key"),
+            public_key: signing_key.verifying_key().to_bytes(),
+            valid_from_sequence: 1,
+            revoked_at_sequence: 0,
+            has_revoked_at: 0,
+            reserved: [0; 7],
+        };
+        let mut config = config(directory.path().to_str().unwrap().as_bytes(), &bytes);
+        config.trusted_keys = &key;
+        config.trusted_key_count = 1;
+        let mut store = ptr::null_mut();
+        let bundle = signed_bundle(&bytes, &signing_key, ActivationPolicy::NextLaunch);
+        let mut staged = 0;
+        let mut previous = NexaUpdateSelectionV1::default();
+        let mut selected = NexaUpdateSelectionV1::default();
+
+        // SAFETY: All ABI inputs/outputs are live in this scope and the
+        // calls do not race the destruction below.
+        unsafe {
+            assert_eq!(
+                nexa_update_store_open_v1(&config, &mut store),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(
+                nexa_update_store_stage_bundle_v1(
+                    store,
+                    bundle.as_ptr(),
+                    bundle.len() as u32,
+                    &mut staged
+                ),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(
+                nexa_update_store_select_startup_v1(store, &mut previous),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(
+                nexa_update_store_select_startup_v1(store, &mut selected),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(selected.slot, 3);
+            assert_ne!(selected.health_token, previous.health_token);
+
+            let runtime = nexa_runtime_create_v1(0);
+            let other = nexa_runtime_create_v1(0);
+            let mut identity = NexaMountedRuntimeIdentityV2::default();
+            let mut other_identity = NexaMountedRuntimeIdentityV2::default();
+            let load = |runtime, out| {
+                nexa_runtime_load_program_for_mount_v2(
+                    runtime,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    selected.release_sequence,
+                    5,
+                    out,
+                )
+            };
+            assert_eq!(load(runtime, &mut identity), NexaFfiStatus::Ok);
+            assert_eq!(load(other, &mut other_identity), NexaFfiStatus::Ok);
+            assert_ne!(identity.runtime_instance, other_identity.runtime_instance);
+            assert_eq!(
+                identity.original_program_digest,
+                nexa_updates::Sha256Digest::of(&bytes).0
+            );
+            assert_ne!(identity.original_program_digest, selected.artifact_digest);
+
+            let validate = |runtime, selection, identity| {
+                nexa_update_store_validate_mounted_selection_v2(store, runtime, selection, identity)
+            };
+            assert_eq!(
+                validate(runtime, &selected, &identity),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(
+                validate(other, &selected, &identity),
+                NexaUpdateStatusV1::StaleToken
+            );
+            assert_eq!(
+                validate(runtime, &previous, &identity),
+                NexaUpdateStatusV1::StaleToken
+            );
+
+            let mut wrong = selected;
+            wrong.health_token = previous.health_token;
+            assert_eq!(
+                validate(runtime, &wrong, &identity),
+                NexaUpdateStatusV1::StaleToken
+            );
+            wrong.health_token = 0;
+            assert_eq!(
+                validate(runtime, &wrong, &identity),
+                NexaUpdateStatusV1::StaleToken
+            );
+            wrong = selected;
+            wrong.artifact_digest = identity.original_program_digest;
+            assert_eq!(
+                validate(runtime, &wrong, &identity),
+                NexaUpdateStatusV1::StaleToken
+            );
+            wrong = selected;
+            wrong.slot = 2;
+            assert_eq!(
+                validate(runtime, &wrong, &identity),
+                NexaUpdateStatusV1::StaleToken
+            );
+
+            // The preflight did not consume/confirm the candidate attempt.
+            assert_eq!(
+                validate(runtime, &selected, &identity),
+                NexaUpdateStatusV1::Ok
+            );
+            let mut receipt = 0;
+            assert_eq!(
+                nexa_update_store_acknowledge_mounted_v2(
+                    store,
+                    runtime,
+                    &wrong,
+                    &identity,
+                    &mut receipt
+                ),
+                NexaUpdateStatusV1::StaleToken
+            );
+            assert_eq!(receipt, 0);
+            assert_eq!(
+                nexa_update_store_acknowledge_mounted_v2(
+                    store,
+                    runtime,
+                    &selected,
+                    &identity,
+                    &mut receipt
+                ),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_ne!(receipt, 0);
+            assert_eq!(
+                nexa_update_store_confirm_healthy_v1(store, selected.health_token),
+                NexaUpdateStatusV1::StaleToken
+            );
+            assert_eq!(
+                nexa_update_store_check_mount_receipt_v2(store, other, receipt),
+                NexaUpdateStatusV1::StaleToken
+            );
+            let next_bundle = signed_bundle_with(
+                &bytes,
+                &signing_key,
+                ActivationPolicy::NextLaunch,
+                3,
+                BTreeMap::new(),
+            );
+            assert_eq!(
+                nexa_update_store_stage_bundle_v1(
+                    store,
+                    next_bundle.as_ptr(),
+                    next_bundle.len() as u32,
+                    &mut staged
+                ),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(staged, 3);
+            // Staging cleared the selected data/candidate tokens, not the
+            // already-mounted, now last-known-good runtime.
+            assert_eq!(
+                nexa_update_store_check_mount_receipt_v2(store, runtime, receipt),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(
+                nexa_update_store_retire_mount_receipt_v2(store, 0),
+                NexaUpdateStatusV1::StaleToken
+            );
+            assert_eq!(
+                nexa_update_store_check_mount_receipt_v2(store, runtime, receipt),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(
+                validate(runtime, &selected, &identity),
+                NexaUpdateStatusV1::StaleToken
+            );
+
+            // An untracked replacement cannot refresh a still-owned v2 receipt.
+            assert_eq!(
+                nexa_runtime_load_program_v1(
+                    runtime,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    selected.release_sequence + 1
+                ),
+                NexaFfiStatus::Ok
+            );
+            assert_eq!(
+                nexa_update_store_check_mount_receipt_v2(store, runtime, receipt),
+                NexaUpdateStatusV1::StaleToken
+            );
+            assert_eq!(
+                nexa_update_store_retire_mount_receipt_v2(store, receipt),
+                NexaUpdateStatusV1::Ok
+            );
+            assert_eq!(
+                nexa_update_store_retire_mount_receipt_v2(store, receipt),
+                NexaUpdateStatusV1::StaleToken
+            );
+            nexa_runtime_destroy_v1(other);
+            nexa_runtime_destroy_v1(runtime);
+            nexa_update_store_destroy_v1(store);
+        }
     }
 
     #[test]
