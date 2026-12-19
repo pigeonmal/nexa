@@ -1,0 +1,54 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+# Keep Cargo.lock tracked for reproducible CLI/xtask/runtime builds.
+
+# Generated mobile / plugin artifacts (temp binaries ignored; generated/ code stays
+# tracked or managed via `cargo xtask codegen` so drift is visible in PR diffs)
+*.ipa
+*.aab
+*.apk
+*.dSYM.zip
+*.dSYM
+
+# iOS / Xcode / SwiftPM
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.moved-aside
+*.hmap
+.build/
+.swiftpm/
+Pods/
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+*.hprof
+
+# Secrets & local overrides
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+
+# AI agent local overrides & verbose test logs
+.claude/settings.local.json
+.nexa-logs/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

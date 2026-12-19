@@ -1,0 +1,51 @@
+# Nexa Workspace Root (Phase 0 Foundations)
+# Once you create your first crate under `crates/` or plugin Rust crate under
+# `plugins/*/rust`, add `"crates/*"` and `"plugins/*/rust"` to `members`.
+
+[workspace]
+resolver = "3"
+members = ["xtask"]
+default-members = ["xtask"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88" # Minimum floor required for salsa >= 0.28.5 / 0.28.7
+license = "MIT OR Apache-2.0"
+
+# Every new crate in `crates/` and `plugins/*/rust/` must add:
+#   [lints]
+#   workspace = true
+[workspace.lints.rust]
+unsafe_code = "deny" # Override selectively with // SAFETY: docs in nexa-vm & FFI shims
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Selective high-value restriction lints (avoid enabling the full restriction group)
+unwrap_used = "deny"
+expect_used = "warn"
+indexing_slicing = "deny"
+
+# Recommended dependency pin when Phase 2 crates are added:
+# [workspace.dependencies]
+# salsa = ">=0.28.7" # Remediates RUSTSEC-2026-0308 (fixed in 0.28.5; 0.28.7 adds lookup/sync fixes)
+
+# Pure AOT mobile release profile (default: `ota = false`, zero VM / OTA runtime)
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Lightweight OTA release profile (`ota = true`, optimizes embedded nexa-vm / nexa-ota for size)
+[profile.release-ota]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

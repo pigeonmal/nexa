@@ -1,0 +1,35 @@
+# Clippy configuration tuned for a modular Rust compiler and mobile runtime.
+msrv = "1.88"
+
+# Keep functions small and readable for humans and AI coding agents.
+too-many-lines-threshold = 80
+cognitive-complexity-threshold = 20
+too-many-arguments-threshold = 6
+
+# Keep hot AST/HIR/IR enums compact (<128 B avoids extra memcpy overhead).
+enum-variant-size-threshold = 128
+type-complexity-threshold = 200
+
+doc-valid-idents = [
+    "UIKit",
+    "UIView",
+    "AndroidView",
+    "fbjni",
+    "AOT",
+    "OTA",
+    "IR",
+    "HIR",
+    "CST",
+    "AST",
+    "LSP",
+    "VM",
+    "Ed25519",
+    "WebSocket",
+    "JavaScriptCore",
+    "iOS",
+    "macOS",
+    "GitHub",
+    "GitLab",
+    "CODEOWNERS",
+    "CNG",
+]

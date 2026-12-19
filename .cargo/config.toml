@@ -1,0 +1,15 @@
+# Nexa workspace Cargo configuration.
+# Uses Cargo 1.97+ `[build] warnings = "deny"` instead of `RUSTFLAGS="-D warnings"`
+# so warning checks apply to local crates without invalidating dependency caches.
+
+[build]
+warnings = "deny"
+
+[alias]
+xtask = "run --package xtask --"
+
+# Optional faster linkers (uncomment locally or via ~/.cargo/config.toml):
+# [target.x86_64-unknown-linux-gnu]
+# rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+# [target.aarch64-apple-darwin]
+# rustflags = ["-C", "link-arg=-fuse-ld=lld"]

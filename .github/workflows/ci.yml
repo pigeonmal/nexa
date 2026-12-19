@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Workspace check & Clippy
+        run: |
+          cargo check --workspace --all-targets
+          cargo clippy --workspace --all-targets
+
+      - name: Repo foundations & hygiene gates
+        run: cargo xtask check-all
+
+      - name: Diff budget (PRs only)
+        if: github.event_name == 'pull_request'
+        env:
+          NEXA_DIFF_BASE: origin/${{ github.base_ref }}
+        run: cargo xtask check-diff

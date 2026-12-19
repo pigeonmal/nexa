@@ -1,0 +1,6 @@
+# Pinned to stable Rust 1.100.1 (released Nov 27, 2026) so local builds,
+# AI agents, and CI see identical diagnostics and Clippy lints.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

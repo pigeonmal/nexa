@@ -1,0 +1,16 @@
+# Project owner: @pigeonmal
+# Treat instruction files, hooks, CI, and lockfiles as executable security boundaries.
+
+*                           @pigeonmal
+/AGENTS.md                  @pigeonmal
+/CLAUDE.md                  @pigeonmal
+/.cargo/                    @pigeonmal
+/.githooks/                 @pigeonmal
+/.github/                   @pigeonmal
+/Cargo.toml                 @pigeonmal
+/Cargo.lock                 @pigeonmal
+/clippy.toml                @pigeonmal
+/deny.toml                  @pigeonmal
+/rust-toolchain.toml        @pigeonmal
+/xtask/                     @pigeonmal
+/docs/adr/                  @pigeonmal
